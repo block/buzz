@@ -18,6 +18,9 @@
 //! **The law:** mesh membership is a hint; the Redis fenced generation is the
 //! arbiter. Nothing in this crate grants ownership — see [`wire::FencedHeader`].
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 pub mod endpoint;
 pub mod gossip;
 pub mod membership;
@@ -25,12 +28,14 @@ pub mod peer;
 pub mod registry;
 pub mod runtime;
 pub mod status;
+pub mod telemetry;
 pub mod wire;
 
 // Lane modules — one owner per file (see the mesh thread for lane map):
 //   endpoint.rs, peer.rs        — Mari (transport core)
 //   registry.rs, gossip.rs,
-//   membership.rs, status.rs    — Max (membership + /_mesh)
+//   membership.rs, status.rs,
+//   telemetry.rs                — Max (membership + /_mesh + metrics)
 // Session directory + tunnel routing live relay-side (Perci), consuming the
 // seams below; huddle fan-out lives in buzz-relay's audio module (Dawn).
 

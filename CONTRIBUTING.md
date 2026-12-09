@@ -81,12 +81,11 @@ We review as capacity allows — focused PRs that follow this guide move fastest
 | Tool | Version | Notes |
 |------|---------|-------|
 | Rust | 1.88+ | Install via [rustup](https://rustup.rs/) |
-| Node.js | 24+ | Required for desktop app commands and `just ci` |
-| pnpm | 10+ | Required for desktop app commands and `just ci` |
-| Flutter | 3.47.7+ | Required for mobile app — install via [flutter.dev](https://docs.flutter.dev/get-started/install) |
-| Xcode | 27.0 recommended; 26 supported | Required for iOS builds; see [iOS toolchain setup](mobile/README.md#ios-toolchain) |
-| Docker | 24+ | For Postgres, Redis, MinIO |
+| Node.js | 24+ | Required for web client commands and `just ci` |
+| pnpm | 10+ | Required for web client commands and `just ci` |
+| Docker | 24+ | For Postgres, Redis, MinIO (and opt-in OpenSearch) |
 | `just` | latest | Task runner — `cargo install just` |
+| `cargo-nextest` | 0.9.136+ | Faster unit tests; required for `just test-postgres` and `just test-search` |
 | `lefthook` | 2.1.3 (Hermit-pinned) | Auto-installed by `just hooks` — no manual install needed |
 | `sqlx` migrations | workspace crate | `just migrate` applies embedded migrations from `migrations/` |
 
@@ -102,37 +101,6 @@ Hermit pins Rust, `just`, Node, pnpm, and other tools to the versions in
 (which `just setup` calls automatically) to pre-download all required tools
 upfront. If you don't use Hermit, ensure your toolchain meets the minimum
 versions in the table above.
-
-#### Linux: Tauri system libraries
-
-Hermit pins language toolchains, not system libraries. On Linux, the desktop
-app's Rust crates link against GTK and WebKitGTK, so `just ci` (and any
-`just desktop-tauri-*` recipe) needs these installed system-wide first. On
-Debian/Ubuntu:
-
-```bash
-sudo apt-get install -y --no-install-recommends \
-  build-essential curl file libasound2-dev libayatana-appindicator3-dev \
-  libgtk-3-dev librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev \
-  patchelf wget
-```
-
-This is the same list CI installs (see `.github/workflows/ci.yml`), so matching
-it locally keeps your results comparable to CI. Other distributions ship these
-under different package names — see the
-[Tauri prerequisites](https://tauri.app/start/prerequisites/) for the
-equivalents.
-
-Without them, `just ci` fails partway through `just check` with a pkg-config
-error such as:
-
-```
-The system library `gdk-pixbuf-2.0` required by crate `gdk-pixbuf-sys` was not found.
-```
-
-If you're only touching the relay, CLI, or other server-side crates, you can
-skip this and run the narrower recipes instead — `just fmt-check`, `just
-clippy`, `just test-unit`, and `just test` need no GTK.
 
 ### First-Time Setup
 
@@ -162,35 +130,31 @@ Adminer on `:8082`, Keycloak on `:8180` for local OAuth/OIDC testing, MinIO on
 `:9000` for media storage, and Prometheus on `:9090` for metrics) and runs all
 pending database migrations.
 
-### Running the Relay and Desktop App
+### Running the Relay
 
 ```bash
-just dev   # starts the relay + desktop app in one command
+just relay   # relay on ws://localhost:3000
+just web     # web client dev server (optional, second terminal)
 ```
 
-`just dev` builds all agent tools, starts the relay (`ws://localhost:3000`) in
-the background, and launches the Tauri desktop app. The relay process is
-automatically killed when you quit the app or press Ctrl+C.
+The desktop app is not in this repository. To build or run it, see
+[block/buzz-app](https://github.com/block/buzz-app).
 
-For a split-terminal workflow (relay logs visible separately from Vite output):
+To also run the opt-in local OpenSearch message index (auto-starts the
+`buzz-opensearch` container on `:9200`):
 
 ```bash
-just relay        # terminal 1 — relay on ws://localhost:3000
-just desktop-dev  # terminal 2 — Vite dev server only (no Tauri shell)
+just search=1 relay
 ```
 
 ### Stopping / Resetting
 
 ```bash
 just down    # Stop Docker services, keep data
-just reset   # Wipe all dev state and recreate it; installed Buzz is preserved
+just reset   # Wipe all dev state and recreate it
 ```
 
-Development desktop state uses separate bundle identifiers
-(`xyz.block.buzz.app.dev` and per-worktree variants), a separate keyring service
-(`buzz-desktop-dev`), and `~/.buzz-dev`. `just reset` removes those dev-only
-locations and the local Docker volumes. It does not touch the installed app's
-`xyz.block.buzz.app` data, `buzz-desktop` keyring service, or `~/.buzz` nest.
+`just reset` removes the local Docker volumes and recreates the environment.
 
 ---
 
@@ -202,8 +166,12 @@ locations and the local Docker volumes. It does not touch the installed app's
 just test-unit
 ```
 
-Unit tests are self-contained and run without Docker. They cover event
-parsing, filter matching, auth logic, workflow YAML parsing, and more.
+Unit tests are self-contained and run without Docker. `just test-unit` runs
+`cargo nextest run --workspace --profile unit-ci` (defined in
+`.config/nextest.toml`), so any new non-ignored `#[test]` in the root workspace
+runs in CI automatically. Tests that require PostgreSQL or external services
+must be marked `#[ignore]` and follow the `postgres_tests` / `postgres_*`
+naming convention.
 
 ### Integration Tests (requires running infrastructure)
 
@@ -264,11 +232,20 @@ Set `BUZZ_POSTGRES_ADMIN_URL` to that role's maintenance database, and set
 schema bootstrap. PostgreSQL client tools are resolved from `PATH` unless
 `PG_BIN_DIR` is set. Tests that use Redis read `REDIS_URL`.
 
-With native PostgreSQL and Redis running, the complete lane is below. The
-runner bounds compilation to the packages discovered from the current source
-tree and removes the run-scoped desired-state source database on exit.
-Per-test and source-database cleanup retries transient PostgreSQL disconnect
-races and emits a warning if all five attempts fail.
+Against the local Docker Compose stack, the `just` recipes auto-start the
+needed containers and set the local Postgres/OpenSearch environment variables
+for you (requires `cargo-nextest` and PostgreSQL client tools such as `psql` /
+`createdb` / `dropdb`):
+
+```bash
+just test-search                              # Postgres FTS + OpenSearch tests
+just test-postgres                            # full PostgreSQL-backed lane
+just test-postgres -p buzz-db --lib           # a single package or filter
+```
+
+Against native PostgreSQL and Redis (or CI), run the script directly after
+setting `BUZZ_POSTGRES_ADMIN_URL`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
+and `REDIS_URL`:
 
 ```bash
 ./scripts/postgres-test-run.sh
@@ -298,11 +275,36 @@ Before opening a PR, run the full CI gate locally:
 
 ```bash
 just ci
-# Runs: check + unit tests + desktop build + Tauri check + mobile tests
+# Runs: check + unit tests + web build
 ```
 
 This is the same check that runs in CI. PRs that fail `just ci` will not be
-merged. If `just ci` fails on formatting, `just fix-all` fixes it in one shot (`rustfmt` + Tauri fmt + desktop, web, and mobile formatters).
+merged. If `just ci` fails on formatting, `just fix-all` fixes it in one shot (`rustfmt` + web formatters).
+
+Pull requests also get an advisory **flake check**. `scripts/flake-check.mjs
+select` maps the diff against the base branch to the Rust tests (in the root
+workspace) test files it changed: a hunk inside a Rust test body
+selects that test; a change anywhere else in a test file (imports, helpers,
+the code under test beside Rust tests) or a new file selects the whole file.
+An integration test binary's tests include those of the file modules its
+root declares (`mod x;`, `#[path = "…"] mod x;`), and a change to a helper
+module under a crate's `tests/` selects every integration test binary that
+includes it. The `Flake check (…)` lanes then
+run that selection ten times with retries off; a repetition that fails is
+usually a race in the test or the code under it, worth fixing before it
+lands, though a test that needs infrastructure or the regular lane's
+cross-file concurrency can fail every repetition instead. Some changed tests
+are deliberately not repeated: `#[ignore]`d and Postgres-backed Rust tests,
+and a selection too large for its lane (over 64 KiB of entries).
+A Rust test repeats in every feature graph the regular lanes test its
+package in that lists it (LaunchDarkly, the App Attest development
+feature), since a `#[cfg(feature = …)]` arm
+compiles only in its own graph; the step summary marks a row from a feature
+graph with that feature. A selected test that no such graph lists on the
+Linux runner, such as a macOS-only one, fails its lane by name rather than
+passing unrepeated.
+The lanes skip when no test changed and are not required to merge; their
+step summaries show the selection and the test × iteration table.
 
 ---
 
@@ -399,7 +401,7 @@ required. The scope (in parentheses) is optional but encouraged.
    - How to test it manually (if applicable)
    - Any follow-up work deferred to a future PR
 
-6. **Shows the UI** — any PR that changes the desktop or mobile UI includes
+6. **Shows the UI** — any PR that changes the web UI includes
    before/after screenshots (or a short recording for interactions) in the
    description. We can't run every branch locally — screenshots let us review
    UI changes same-day instead of waiting for someone to build your branch.
@@ -414,6 +416,8 @@ because we can't safely review them without prior discussion:
 - **Cosmetic renames or style-only churn** that doesn't fix a bug or improve
   clarity
 - **Entirely new features** with no prior discussion
+- **Desktop app changes** — the desktop app is not in this repository. Open
+  desktop PRs in [block/buzz-app](https://github.com/block/buzz-app) instead
 - **Drive-by changes bundled into an unrelated fix** — split them out
 
 If you're considering any of these, open an issue first and we'll tell you
@@ -454,20 +458,21 @@ to existing clients.
 ## Ecosystem
 
 Buzz is developed across multiple repositories. This repo (`block/buzz`)
-is the open-source home for all application code — the relay, desktop app,
-mobile app, CLI, and agent harness. Internal repositories handle
+is the open-source home for the relay and CLI.
+The Buzz desktop and web app lives in
+[block/buzz-app](https://github.com/block/buzz-app), and all desktop work goes
+there. The mobile app lives in
+[block/buzz-mobile](https://github.com/block/buzz-mobile). Internal repositories handle
 enterprise-signed builds and infrastructure deployment.
 
-See [AGENTS.md § Ecosystem](AGENTS.md#ecosystem) for the full repo table and
-dependency diagram.
+See [AGENTS.md § Where Buzz lives](AGENTS.md#where-buzz-lives) for the full
+repo table.
 
-**External contributors:** Fork `block/buzz`, open a PR, and CI runs
-automatically. No special access is required.
+**External contributors:** Fork `block/buzz` (or `block/buzz-app` for
+desktop work), open a PR, and CI runs automatically. No special access is
+required.
 
-**Block team members:** See the internal
-[sprout-releases CONTRIBUTING.md](https://github.com/squareup/sprout-releases/blob/main/CONTRIBUTING.md)
-for team access setup, onboarding, and the full repo inventory. See
-[RELEASING.md](RELEASING.md) for the release process.
+See [RELEASING.md](RELEASING.md) for the release process.
 
 ---
 

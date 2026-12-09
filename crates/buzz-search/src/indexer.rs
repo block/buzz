@@ -1,0 +1,1807 @@
+//! The indexer: drains `search_outbox` into the OpenSearch index.
+//!
+//! One relay at a time holds the indexer lease (a session advisory lock);
+//! when it stops, its lock connection closes and another relay takes over.
+//! Rows are deleted only once the index holds their events, so a failed
+//! request leaves them queued.
+//!
+//! A batch holds its community's admission open for up to one request
+//! timeout. Community deletion's quiesce step waits for that batch, and once
+//! the community is quiescing no new batch for it can start.
+//!
+//! Only the lease holder backfills (see `buzz_db::search_backfill`), so a
+//! fleet queues each stored event once, and only while the outbox has room,
+//! so live rows wait behind a bounded number of backfill rows.
+//!
+//! The indexes it writes are the writable generations recorded in Postgres
+//! (`state IN ('active', 'building')`, see `buzz_db::search_index`), read at
+//! the start of every pass. With no active generation recorded, the lease
+//! holder adopts the index from before generations or records and creates the
+//! first one, and it creates any recorded writable generation that does not
+//! exist yet, as one an operator records with `buzz-admin search-index
+//! replace`. An `active` index that is gone, or was created again without its
+//! write alias, is never recreated or replaced automatically: the indexer
+//! reports it (see [`UNAVAILABLE_GAUGE`]) and keeps the rows queued until an
+//! operator replaces it. An unready or broken `building` generation is logged
+//! and skipped for that pass so live indexing into `active` is never paused
+//! or stopped.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use buzz_db::search_index::{self, IndexGeneration, IndexState};
+use buzz_db::search_outbox::{self, GenerationOutcome};
+use buzz_db::{Db, DbError};
+use tracing::{debug, error, info, warn};
+
+use crate::opensearch::{
+    supported_versions_text, supports_mapping_version, SearchIndex, WriteAlias, BULK_TIMEOUT,
+    MAPPING_VERSION,
+};
+use crate::SearchError;
+use buzz_core::CommunityId;
+
+/// Deployment-global advisory lock electing the indexing instance.
+const INDEXER_LOCK_KEY: i64 = 0x4255_5A5A_5345_4152;
+
+/// Outbox rows per batch, and so documents per bulk request.
+const BATCH_SIZE: i64 = 500;
+
+/// Parked rows retried per rate-limited retry pass, smaller than a normal
+/// batch so parked retries never starve live writes.
+const PARKED_BATCH_SIZE: i64 = 50;
+
+/// Minimum wait before retrying parked rows, and between parked retry passes.
+const PARKED_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Backfill queues keys only while the outbox holds fewer rows than this.
+const BACKFILL_OUTBOX_BOUND: i64 = 4 * BATCH_SIZE;
+
+/// How often an idle leader checks the queue, and a follower the lease.
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long one leader pass keeps claiming outbox batches. The next pass
+/// starts at once and first re-reads the active generation, so a busy queue
+/// cannot keep the leader writing a generation an operator has replaced.
+const PASS_DRAIN_BUDGET: Duration = Duration::from_secs(10);
+
+/// How long after its creation (on the Postgres clock) a new index is left
+/// alone before the first write, whichever relay holds the lease. On
+/// OpenSearch Serverless a write sent within two seconds of creating an
+/// index that replaces a deleted one can be acknowledged by the deleted
+/// index, and requests can fail for ten seconds. Writes are confirmed by
+/// index name, so the wait no longer guards against loss; it stays until
+/// that is verified on Serverless.
+const NEW_INDEX_SETTLE: Duration = Duration::from_secs(30);
+
+/// Gauge the indexer lease holder sets to 1 while the active generation's
+/// index cannot be written (gone, created again without its write alias, or
+/// of another mapping version) and to 0 otherwise. Alert on it: rows stay
+/// queued until an operator replaces the index.
+pub const UNAVAILABLE_GAUGE: &str = "buzz_search_index_unavailable";
+
+/// Gauge the indexer lease holder sets each pass to the count of unparked
+/// `search_outbox` rows tagged for the `building` generation (`0` when no
+/// build is running). Surfaces backlog accumulating while a `building`
+/// generation is skipped (settling, backing off, or broken).
+pub const BUILDING_OUTBOX_DEPTH_GAUGE: &str = "buzz_search_building_outbox_depth";
+
+/// Longest wait after repeated failures.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Why a batch was not indexed. Its rows stay queued.
+#[derive(Debug, thiserror::Error)]
+pub enum IndexerError {
+    /// Claiming, reading or completing the batch failed.
+    #[error("outbox: {0}")]
+    Outbox(#[from] DbError),
+    /// The index write failed.
+    #[error("index write: {}", .0.kind())]
+    Index(#[from] SearchError),
+    /// OpenSearch throttled a write (HTTP 429). Not a failure: back off.
+    #[error("index write throttled")]
+    Throttled,
+}
+
+/// What a drain indexed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DrainReport {
+    /// Bulk requests whose rows were completed.
+    pub batches: u64,
+    /// Documents written.
+    pub written: u64,
+    /// Documents removed.
+    pub removed: u64,
+    /// Items that failed transiently; their rows stay queued.
+    pub failed: u64,
+    /// Items OpenSearch refused for good; their rows were parked.
+    pub parked: u64,
+}
+
+impl DrainReport {
+    fn add(&mut self, other: DrainReport) {
+        self.batches += other.batches;
+        self.written += other.written;
+        self.removed += other.removed;
+        self.failed += other.failed;
+        self.parked += other.parked;
+    }
+}
+
+/// How a worker should proceed after applying one batch.
+enum BatchOutcome {
+    Continue,
+    SkipCommunity,
+    Failed(SearchError),
+}
+
+/// A generation a pass writes, and the client aimed at it.
+#[derive(Clone)]
+struct Target {
+    generation: IndexGeneration,
+    index: SearchIndex,
+}
+
+/// Per-generation backoff for `building` generations whose writes failed.
+/// Deferring a failing `building` generation removes it from the active target
+/// list and from `claim_batch_share_for`'s generation filter until its backoff
+/// expires, so its generation-tagged retry rows cannot monopolize the queue
+/// head or stall `active` indexing.
+#[derive(Clone, Default)]
+struct BuildingBackoff {
+    inner: Arc<Mutex<HashMap<i64, BuildingBackoffEntry>>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BuildingBackoffEntry {
+    failures: u32,
+    next_try: Instant,
+}
+
+impl BuildingBackoff {
+    fn is_deferred(&self, generation: i64) -> bool {
+        let now = Instant::now();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&generation)
+            .is_some_and(|entry| entry.next_try > now)
+    }
+
+    fn record_failure(&self, generation: i64) -> Duration {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let failures = map
+            .get(&generation)
+            .map_or(0, |entry| entry.failures)
+            .saturating_add(1);
+        let wait = backoff(failures);
+        map.insert(
+            generation,
+            BuildingBackoffEntry {
+                failures,
+                next_try: Instant::now() + wait,
+            },
+        );
+        wait
+    }
+
+    fn record_success(&self, generation: i64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&generation);
+    }
+
+    fn retain_generations(&self, writable: &[IndexGeneration]) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|generation, _| {
+            writable
+                .iter()
+                .any(|g| g.generation == *generation && g.state == IndexState::Building)
+        });
+    }
+
+    fn clear(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    fn filter_targets(&self, targets: &[Target]) -> Vec<Target> {
+        let now = Instant::now();
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        targets
+            .iter()
+            .filter(|t| {
+                t.generation.state != IndexState::Building
+                    || map
+                        .get(&t.generation.generation)
+                        .is_none_or(|entry| entry.next_try <= now)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// What one leader pass ended with.
+enum PassOutcome {
+    Idle,
+    MoreWork,
+    LeaseLost,
+}
+
+/// Shared handle to the leader's session advisory lock so `pass()` and
+/// concurrent `drain_worker()` tasks can re-check liveness mid-pass.
+#[derive(Clone)]
+struct LeaseGuard {
+    leader: Arc<tokio::sync::Mutex<buzz_db::SessionLeader>>,
+    lost: Arc<AtomicBool>,
+}
+
+impl LeaseGuard {
+    fn new(leader: buzz_db::SessionLeader) -> Self {
+        Self {
+            leader: Arc::new(tokio::sync::Mutex::new(leader)),
+            lost: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    async fn is_live(&self) -> bool {
+        if self.lost.load(Ordering::Relaxed) {
+            return false;
+        }
+        let live = self.leader.lock().await.is_live().await;
+        if !live {
+            self.lost.store(true, Ordering::Relaxed);
+        }
+        live
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+}
+
+/// Moves queued events from `search_outbox` into a [`SearchIndex`].
+#[derive(Debug, Clone)]
+pub struct Indexer {
+    db: Db,
+    index: SearchIndex,
+    batch_size: i64,
+    parked_batch_size: i64,
+    parked_retry_interval: Duration,
+    backfill_bound: i64,
+    workers: usize,
+    new_index_settle: Duration,
+    pass_drain_budget: Duration,
+    published_parked: Arc<Mutex<HashSet<CommunityId>>>,
+    leading: Arc<AtomicBool>,
+}
+
+impl Indexer {
+    /// An indexer reading the outbox from `db` and writing `index`.
+    pub fn new(db: Db, index: SearchIndex) -> Self {
+        Self {
+            db,
+            index,
+            batch_size: BATCH_SIZE,
+            parked_batch_size: PARKED_BATCH_SIZE,
+            parked_retry_interval: PARKED_RETRY_INTERVAL,
+            backfill_bound: BACKFILL_OUTBOX_BOUND,
+            workers: 1,
+            new_index_settle: NEW_INDEX_SETTLE,
+            pass_drain_budget: PASS_DRAIN_BUDGET,
+            published_parked: Arc::new(Mutex::new(HashSet::new())),
+            leading: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Whether [`Indexer::run`] holds the indexer lease right now. The flag
+    /// lags a lost lease by at most one pass.
+    pub fn leading(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.leading)
+    }
+
+    /// Leave a new index alone for `settle` after its creation, and wait as
+    /// long before replacing one found missing, instead of
+    /// [`NEW_INDEX_SETTLE`]. For tests on a cluster that needs no wait.
+    pub fn with_new_index_settle(mut self, settle: Duration) -> Self {
+        self.new_index_settle = settle;
+        self
+    }
+
+    /// Run `workers` (at least one) batches at once when draining, of one
+    /// community or several. This also bounds the bulk requests in flight.
+    pub fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = workers.max(1);
+        self
+    }
+
+    /// Claim at most `rows` outbox rows per bulk request, and backfill as
+    /// many event keys per step (at least one).
+    pub fn with_batch_size(mut self, rows: i64) -> Self {
+        self.batch_size = rows.max(1);
+        self
+    }
+
+    /// Wait at least `interval` before retrying parked rows, and between
+    /// parked retry passes.
+    pub fn with_parked_retry_interval(mut self, interval: Duration) -> Self {
+        self.parked_retry_interval = interval;
+        self
+    }
+
+    /// Backfill only while the outbox holds fewer than `rows` rows.
+    pub fn with_backfill_bound(mut self, rows: i64) -> Self {
+        self.backfill_bound = rows;
+        self
+    }
+
+    /// Stop claiming outbox batches `budget` into a leader pass, instead of
+    /// after [`PASS_DRAIN_BUDGET`], and start the next pass.
+    pub fn with_pass_drain_budget(mut self, budget: Duration) -> Self {
+        self.pass_drain_budget = budget;
+        self
+    }
+
+    /// Queue backfill batches, one community at a time in turn, while the
+    /// outbox holds fewer rows than the backfill bound. Returns the number of
+    /// event keys queued: zero when every community's backfill is complete
+    /// or the outbox is full.
+    ///
+    /// Call it only on the lease holder, as [`Indexer::run`] does, so a
+    /// fleet queues each stored event once. Fills the recorded `building`
+    /// generation if one exists, otherwise the `active` generation (adopting
+    /// the index from before generations if none is recorded).
+    pub async fn backfill(&self) -> Result<u64, IndexerError> {
+        let targets = self.tool_targets().await?;
+        let generation = targets
+            .iter()
+            .find(|t| t.generation.state == IndexState::Building)
+            .or_else(|| {
+                targets
+                    .iter()
+                    .find(|t| t.generation.state == IndexState::Active)
+            })
+            .map(|t| t.generation.generation)
+            .ok_or_else(|| {
+                SearchError::Engine("no writable search index generation is recorded".into())
+            })?;
+        self.backfill_into(generation).await
+    }
+
+    async fn backfill_into(&self, generation: i64) -> Result<u64, IndexerError> {
+        let outbox = self.db.search_outbox_store();
+        let mut queued = 0u64;
+        // With several workers, queue two batches per worker, so each has
+        // full batches and the serial backfill runs less often.
+        let bound = if self.workers > 1 {
+            self.backfill_bound
+                .max(2 * self.workers as i64 * self.batch_size)
+        } else {
+            self.backfill_bound
+        };
+        while outbox.backfill_outbox_below(bound).await? {
+            let Some(step) = outbox
+                .backfill_step(self.batch_size, &[], generation)
+                .await?
+            else {
+                break;
+            };
+            metrics::counter!("buzz_search_backfill_queued_total").increment(step.queued);
+            if step.completed {
+                info!(community = %step.community, queued = step.total_queued, "search backfill complete");
+            } else {
+                debug!(community = %step.community, queued = step.queued, cursor = ?step.cursor, "search backfill step");
+            }
+            queued += step.queued;
+        }
+        // Count every pass, so the exporter never drops the gauge as idle. A
+        // step that found nothing is not proof every backfill is complete: it
+        // also gives up after communities fenced while it chose them.
+        self.publish_backfill_progress().await;
+        Ok(queued)
+    }
+
+    /// Index batches with the configured number of workers until none is
+    /// left to claim. A community whose batch had a failed item is skipped
+    /// for the rest of the pass by that worker, unless every failure was a
+    /// refused item and the rest of the batch succeeded. Throttling stops every worker
+    /// and returns [`IndexerError::Throttled`]; another failure ends its
+    /// worker's drain and is returned once the others are done. Items the
+    /// cluster refuses for good are logged and counted, not returned.
+    ///
+    /// Ends with an info log of the documents written and removed and the
+    /// elapsed time, for measuring throughput.
+    ///
+    /// Writes the recorded active generation, adopting the index from before
+    /// generations if none is recorded; it never creates an index.
+    pub async fn drain(&self) -> Result<DrainReport, IndexerError> {
+        let targets = self.tool_targets().await?;
+        let building_backoff = BuildingBackoff::default();
+        let (report, _) = self
+            .drain_with_lease(None, &targets, &building_backoff)
+            .await?;
+        Ok(report)
+    }
+
+    /// Drain the outbox into `targets`. Under a lease, stop claiming once the
+    /// pass drain budget is spent; the flag returned says so.
+    async fn drain_with_lease(
+        &self,
+        lease: Option<&LeaseGuard>,
+        targets: &[Target],
+        building_backoff: &BuildingBackoff,
+    ) -> Result<(DrainReport, bool), IndexerError> {
+        let started = Instant::now();
+        let deadline = lease.map(|_| started + self.pass_drain_budget);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cut_short = Arc::new(AtomicBool::new(false));
+        let mut report = DrainReport::default();
+        let mut result = Ok(());
+        let mut keep = |worker_report: DrainReport, outcome: Result<(), IndexerError>| {
+            report.add(worker_report);
+            // Keep the first failure; it outranks throttling.
+            if let Err(error) = outcome {
+                if !matches!(
+                    result,
+                    Err(IndexerError::Outbox(_) | IndexerError::Index(_))
+                ) {
+                    result = Err(error);
+                }
+            }
+        };
+        if self.workers == 1 {
+            let mut worker_report = DrainReport::default();
+            let outcome = self
+                .drain_worker(
+                    &mut worker_report,
+                    &stop,
+                    lease,
+                    targets,
+                    building_backoff,
+                    deadline,
+                    &cut_short,
+                )
+                .await;
+            keep(worker_report, outcome);
+        } else {
+            let mut workers = tokio::task::JoinSet::new();
+            for _ in 0..self.workers {
+                let (indexer, stop, lease, targets, building_backoff, cut_short) = (
+                    self.clone(),
+                    Arc::clone(&stop),
+                    lease.cloned(),
+                    targets.to_vec(),
+                    building_backoff.clone(),
+                    Arc::clone(&cut_short),
+                );
+                workers.spawn(async move {
+                    let mut worker_report = DrainReport::default();
+                    let outcome = indexer
+                        .drain_worker(
+                            &mut worker_report,
+                            &stop,
+                            lease.as_ref(),
+                            &targets,
+                            &building_backoff,
+                            deadline,
+                            &cut_short,
+                        )
+                        .await;
+                    (worker_report, outcome)
+                });
+            }
+            while let Some(joined) = workers.join_next().await {
+                match joined {
+                    Ok((worker_report, outcome)) => keep(worker_report, outcome),
+                    Err(error) => keep(
+                        DrainReport::default(),
+                        Err(SearchError::Engine(format!("indexer worker ended: {error}")).into()),
+                    ),
+                }
+            }
+        }
+        if report.batches > 0 {
+            let elapsed = started.elapsed();
+            let indexed = report.written + report.removed;
+            let documents_per_second =
+                (indexed as f64 / elapsed.as_secs_f64().max(1e-3)).round() as u64;
+            // A single clean batch is the steady state; only bursts,
+            // backfills and failures are worth an info line.
+            if report.batches > 1 || report.failed > 0 || report.parked > 0 {
+                info!(
+                    workers = self.workers,
+                    batches = report.batches,
+                    written = report.written,
+                    removed = report.removed,
+                    failed = report.failed,
+                    parked = report.parked,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    documents_per_second,
+                    "search indexer drained the outbox"
+                );
+            } else {
+                debug!(
+                    workers = self.workers,
+                    batches = report.batches,
+                    written = report.written,
+                    removed = report.removed,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    documents_per_second,
+                    "search indexer drained the outbox"
+                );
+            }
+            self.publish_parked_counts().await;
+        }
+        result.map(|()| (report, cut_short.load(Ordering::Relaxed)))
+    }
+
+    /// Retry at most one bounded batch of parked rows whose `parked_at` is
+    /// older than the configured retry interval. Re-reads each message's
+    /// current state from Postgres, so a cluster-side fix or a later edit or
+    /// delete clears the row without operator action.
+    pub async fn retry_parked(&self) -> Result<DrainReport, IndexerError> {
+        let targets = self.tool_targets().await?;
+        let building_backoff = BuildingBackoff::default();
+        self.retry_parked_limit(self.parked_batch_size, &targets, &building_backoff)
+            .await
+    }
+
+    async fn retry_parked_limit(
+        &self,
+        limit: i64,
+        targets: &[Target],
+        building_backoff: &BuildingBackoff,
+    ) -> Result<DrainReport, IndexerError> {
+        let active_targets = building_backoff.filter_targets(targets);
+        let writable_gens: Vec<i64> = active_targets
+            .iter()
+            .map(|t| t.generation.generation)
+            .collect();
+        let Some(batch) = self
+            .db
+            .search_outbox_store()
+            .claim_parked_batch_for(limit, self.parked_retry_interval, &[], &writable_gens)
+            .await?
+        else {
+            return Ok(DrainReport::default());
+        };
+        let mut report = DrainReport::default();
+        let outcome = self
+            .apply_batch(batch, &mut report, None, &active_targets, building_backoff)
+            .await;
+        self.publish_parked_counts().await;
+        match outcome? {
+            BatchOutcome::Continue | BatchOutcome::SkipCommunity => Ok(report),
+            BatchOutcome::Failed(error) => Err(error.into()),
+        }
+    }
+
+    /// One worker's share of a drain. It claims no batch after `deadline`,
+    /// setting `cut_short` instead.
+    #[allow(clippy::too_many_arguments)]
+    async fn drain_worker(
+        &self,
+        report: &mut DrainReport,
+        stop: &AtomicBool,
+        lease: Option<&LeaseGuard>,
+        targets: &[Target],
+        building_backoff: &BuildingBackoff,
+        deadline: Option<Instant>,
+        cut_short: &AtomicBool,
+    ) -> Result<(), IndexerError> {
+        let mut skipped: Vec<CommunityId> = Vec::new();
+        let mut failure = None;
+        while !stop.load(Ordering::Relaxed) {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                cut_short.store(true, Ordering::Relaxed);
+                break;
+            }
+            if let Some(lease) = lease {
+                if !lease.is_live().await {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            let active_targets = building_backoff.filter_targets(targets);
+            let writable_gens: Vec<i64> = active_targets
+                .iter()
+                .map(|t| t.generation.generation)
+                .collect();
+            let Some(batch) = self
+                .db
+                .search_outbox_store()
+                .claim_batch_share_for(self.batch_size, &skipped, self.workers, &writable_gens)
+                .await?
+            else {
+                break;
+            };
+            let community = batch.community();
+            match self
+                .apply_batch(batch, report, Some(stop), &active_targets, building_backoff)
+                .await?
+            {
+                BatchOutcome::Continue => {}
+                BatchOutcome::SkipCommunity => skipped.push(community),
+                BatchOutcome::Failed(error) => {
+                    skipped.push(community);
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        failure.map_or(Ok(()), |error| Err(error.into()))
+    }
+
+    /// Write one claimed batch to every target generation concurrently (each
+    /// within the batch's write budget), settle its outbox rows per
+    /// generation (splitting on divergence, narrowing to newly writable
+    /// generations, and clearing parked rows per generation), and update
+    /// metrics.
+    async fn apply_batch(
+        &self,
+        batch: search_outbox::SearchOutboxBatch,
+        report: &mut DrainReport,
+        stop: Option<&AtomicBool>,
+        targets: &[Target],
+        building_backoff: &BuildingBackoff,
+    ) -> Result<BatchOutcome, IndexerError> {
+        let community = batch.community();
+        if batch.is_empty() {
+            batch.complete_for_generations(&[]).await?;
+            return Ok(BatchOutcome::Continue);
+        }
+        let budget = write_budget(batch.idle_limit);
+
+        // One target's planned write and its result.
+        struct TargetWriteResult {
+            generation: i64,
+            is_active: bool,
+            index_name: String,
+            doc_ids: Vec<[u8; 32]>,
+            removed_ids: Vec<[u8; 32]>,
+            result: Result<crate::opensearch::BulkOutcome, SearchError>,
+        }
+
+        let results: Vec<TargetWriteResult> =
+            if targets.len() == 1 && batch.all_target(targets[0].generation.generation) {
+                // Fast path: single writable generation and every row targets it.
+                let target = &targets[0];
+                let result = target
+                    .index
+                    .write_within(
+                        community,
+                        &batch.documents,
+                        &batch.removed,
+                        batch.version,
+                        budget,
+                    )
+                    .await;
+                vec![TargetWriteResult {
+                    generation: target.generation.generation,
+                    is_active: target.generation.state == IndexState::Active,
+                    index_name: target.index.index_name().to_owned(),
+                    doc_ids: batch.documents.iter().map(|doc| doc.event_id).collect(),
+                    removed_ids: batch.removed.clone(),
+                    result,
+                }]
+            } else {
+                let mut planned = Vec::with_capacity(targets.len());
+                for target in targets {
+                    let (docs, removed) = batch.targets_for(target.generation.generation);
+                    if docs.is_empty() && removed.is_empty() {
+                        continue;
+                    }
+                    planned.push((target, docs, removed));
+                }
+                if planned.len() <= 1 {
+                    let mut out = Vec::with_capacity(planned.len());
+                    for (target, docs, removed) in planned {
+                        let result = target
+                            .index
+                            .write_within(community, &docs, &removed, batch.version, budget)
+                            .await;
+                        out.push(TargetWriteResult {
+                            generation: target.generation.generation,
+                            is_active: target.generation.state == IndexState::Active,
+                            index_name: target.index.index_name().to_owned(),
+                            doc_ids: docs.iter().map(|doc| doc.event_id).collect(),
+                            removed_ids: removed,
+                            result,
+                        });
+                    }
+                    out
+                } else {
+                    // Fan out concurrently to every target generation, each within
+                    // the batch's write budget.
+                    let mut writes = tokio::task::JoinSet::new();
+                    let version = batch.version;
+                    for (order, (target, docs, removed)) in planned.into_iter().enumerate() {
+                        let index = target.index.clone();
+                        let generation = target.generation.generation;
+                        let is_active = target.generation.state == IndexState::Active;
+                        let index_name = target.index.index_name().to_owned();
+                        writes.spawn(async move {
+                            let result = index
+                                .write_within(community, &docs, &removed, version, budget)
+                                .await;
+                            (
+                                order,
+                                TargetWriteResult {
+                                    generation,
+                                    is_active,
+                                    index_name,
+                                    doc_ids: docs.iter().map(|doc| doc.event_id).collect(),
+                                    removed_ids: removed,
+                                    result,
+                                },
+                            )
+                        });
+                    }
+                    let mut ordered = Vec::new();
+                    while let Some(joined) = writes.join_next().await {
+                        match joined {
+                            Ok(item) => ordered.push(item),
+                            Err(error) => {
+                                return Err(SearchError::Engine(format!(
+                                    "indexer fan-out write task ended: {error}"
+                                ))
+                                .into());
+                            }
+                        }
+                    }
+                    ordered.sort_by_key(|(order, _)| *order);
+                    ordered.into_iter().map(|(_, item)| item).collect()
+                }
+            };
+
+        let any_ok = results.iter().any(|r| r.result.is_ok());
+        if !any_ok {
+            // Every target in this batch failed with a whole-request error.
+            let any_active = results.iter().any(|r| r.is_active);
+            let any_rejected = results
+                .iter()
+                .any(|r| matches!(r.result, Err(SearchError::Rejected(_))));
+            if !any_active {
+                // Only `building` target(s) were in this batch: back them off
+                // independently and keep draining `active` without failing the
+                // pass or skipping the community.
+                let mut gen_outcomes = Vec::with_capacity(results.len());
+                for item in results {
+                    let total_items = item.doc_ids.len() + item.removed_ids.len();
+                    report.failed += total_items as u64;
+                    let wait = building_backoff.record_failure(item.generation);
+                    if let Err(error) = item.result {
+                        if matches!(error, SearchError::Rejected(_)) {
+                            metrics::counter!("buzz_search_index_rejected_total")
+                                .increment(total_items as u64);
+                        }
+                        warn!(
+                            %community,
+                            generation = item.generation,
+                            index = %item.index_name,
+                            items = total_items,
+                            backoff_ms = wait.as_millis() as u64,
+                            error = %error.kind(),
+                            "building search index write failed; deferring it so active indexing continues"
+                        );
+                    }
+                    let mut all = item.doc_ids;
+                    all.extend(item.removed_ids);
+                    gen_outcomes.push(GenerationOutcome {
+                        generation: item.generation,
+                        retry: all,
+                        park: Vec::new(),
+                    });
+                }
+                if batch.is_parked() && any_rejected {
+                    batch.complete_for_generations(&gen_outcomes).await?;
+                }
+                return Ok(BatchOutcome::Continue);
+            }
+            let mut active_non_rejected_error: Option<SearchError> = None;
+            if any_rejected {
+                let mut gen_outcomes = Vec::with_capacity(results.len());
+                for item in results {
+                    let total_items = item.doc_ids.len() + item.removed_ids.len();
+                    if let Err(error) = item.result {
+                        match error {
+                            SearchError::Rejected(_) => {
+                                warn!(
+                                    %community,
+                                    generation = item.generation,
+                                    index = %item.index_name,
+                                    items = total_items,
+                                    error = %error.kind(),
+                                    "search index rejected a batch; its rows stay queued"
+                                );
+                                metrics::counter!("buzz_search_index_rejected_total")
+                                    .increment(total_items as u64);
+                                if !item.is_active {
+                                    building_backoff.record_failure(item.generation);
+                                }
+                            }
+                            other if !item.is_active => {
+                                // Isolate building failures from active: back
+                                // off building independently so active's
+                                // whole-request rejection only skips this
+                                // community instead of backing off the whole
+                                // drain.
+                                report.failed += total_items as u64;
+                                let wait = building_backoff.record_failure(item.generation);
+                                warn!(
+                                    %community,
+                                    generation = item.generation,
+                                    index = %item.index_name,
+                                    items = total_items,
+                                    backoff_ms = wait.as_millis() as u64,
+                                    error = %other.kind(),
+                                    "building search index write failed; deferring it so active indexing continues"
+                                );
+                            }
+                            other => {
+                                // Preserve an active non-rejected failure (e.g.
+                                // transport/503) so the worker backs off rather
+                                // than treating mixed errors as a pure
+                                // rejection.
+                                active_non_rejected_error.get_or_insert(other);
+                            }
+                        }
+                    }
+                    let mut all = item.doc_ids;
+                    all.extend(item.removed_ids);
+                    gen_outcomes.push(GenerationOutcome {
+                        generation: item.generation,
+                        retry: all,
+                        park: Vec::new(),
+                    });
+                }
+                if let Some(error) = active_non_rejected_error {
+                    return Err(error.into());
+                }
+                if batch.is_parked() {
+                    batch.complete_for_generations(&gen_outcomes).await?;
+                }
+                return Ok(BatchOutcome::SkipCommunity);
+            }
+            // Non-rejected whole-request error on every target (including
+            // active): roll back and return the first error so the worker backs
+            // off.
+            for item in results {
+                if let Err(error) = item.result {
+                    return Err(error.into());
+                }
+            }
+            // Unreachable when results is non-empty, safe when empty.
+            batch.complete_for_generations(&[]).await?;
+            return Ok(BatchOutcome::Continue);
+        }
+
+        // At least one target returned a BulkOutcome: settle per generation so
+        // succeeded generations are not rewritten on retry.
+        let mut gen_outcomes = Vec::with_capacity(results.len());
+        let mut total_written = 0u64;
+        let mut total_removed = 0u64;
+        let mut active_written = 0u64;
+        let mut active_removed = 0u64;
+        let mut total_failed = 0u64;
+        let mut total_parked = 0u64;
+        let mut any_throttled = false;
+        let mut active_rejected_request = false;
+        let mut first_active_failure: Option<SearchError> = None;
+        let mut failed_building: Vec<(i64, String, String)> = Vec::new();
+        let mut succeeded_building: Vec<i64> = Vec::new();
+
+        for item in results {
+            match item.result {
+                Ok(outcome) => {
+                    let written = item
+                        .doc_ids
+                        .iter()
+                        .filter(|id| !outcome.failed.contains(id) && !outcome.rejected.contains(id))
+                        .count() as u64;
+                    let removed = item
+                        .removed_ids
+                        .iter()
+                        .filter(|id| !outcome.failed.contains(id) && !outcome.rejected.contains(id))
+                        .count() as u64;
+                    total_written += written;
+                    total_removed += removed;
+                    if item.is_active {
+                        active_written += written;
+                        active_removed += removed;
+                    }
+                    total_failed += outcome.failed.len() as u64;
+                    total_parked += outcome.rejected.len() as u64;
+
+                    let reason = outcome.reason.as_deref().unwrap_or("unknown");
+                    if !outcome.rejected.is_empty() {
+                        let rejected_reason = outcome.rejected_reason.as_deref().unwrap_or(reason);
+                        let sample_event_id = hex::encode(outcome.rejected[0]);
+                        warn!(
+                            %community,
+                            generation = item.generation,
+                            index = %item.index_name,
+                            items = outcome.rejected.len(),
+                            reason = rejected_reason,
+                            sample_event_id,
+                            "search index rejected documents; their rows were parked"
+                        );
+                        metrics::counter!("buzz_search_index_rejected_total")
+                            .increment(outcome.rejected.len() as u64);
+                    }
+                    if outcome.misrouted > 0 {
+                        warn!(
+                            %community,
+                            generation = item.generation,
+                            items = outcome.misrouted,
+                            index = %item.index_name,
+                            "search index acknowledged writes in another index; their rows stay queued"
+                        );
+                        metrics::counter!("buzz_search_index_misrouted_total")
+                            .increment(outcome.misrouted as u64);
+                    }
+                    if outcome.conflicts > 0 {
+                        error!(
+                            %community,
+                            generation = item.generation,
+                            index = %item.index_name,
+                            items = outcome.conflicts,
+                            "search index holds a newer version than the batch writing it; the version sequence went back; its rows stay queued"
+                        );
+                        metrics::counter!("buzz_search_index_version_conflicts_total")
+                            .increment(outcome.conflicts as u64);
+                    }
+                    if outcome.throttled {
+                        any_throttled = true;
+                    } else if !outcome.failed.is_empty() {
+                        let msg = format!("{} bulk items failed ({reason})", outcome.failed.len());
+                        if item.is_active {
+                            first_active_failure.get_or_insert_with(|| SearchError::Engine(msg));
+                        } else {
+                            failed_building.push((item.generation, item.index_name.clone(), msg));
+                        }
+                    } else if !item.is_active {
+                        succeeded_building.push(item.generation);
+                    }
+                    gen_outcomes.push(GenerationOutcome {
+                        generation: item.generation,
+                        retry: outcome.failed,
+                        park: outcome.rejected,
+                    });
+                }
+                Err(error @ SearchError::Rejected(_)) => {
+                    let total_items = item.doc_ids.len() + item.removed_ids.len();
+                    warn!(
+                        %community,
+                        generation = item.generation,
+                        index = %item.index_name,
+                        items = total_items,
+                        error = %error.kind(),
+                        "search index rejected a batch; its rows stay queued for this generation"
+                    );
+                    metrics::counter!("buzz_search_index_rejected_total")
+                        .increment(total_items as u64);
+                    if item.is_active {
+                        active_rejected_request = true;
+                    } else {
+                        failed_building.push((
+                            item.generation,
+                            item.index_name.clone(),
+                            error.kind().to_owned(),
+                        ));
+                    }
+                    total_failed += total_items as u64;
+                    let mut all = item.doc_ids;
+                    all.extend(item.removed_ids);
+                    gen_outcomes.push(GenerationOutcome {
+                        generation: item.generation,
+                        retry: all,
+                        park: Vec::new(),
+                    });
+                }
+                Err(error) => {
+                    let total_items = item.doc_ids.len() + item.removed_ids.len();
+                    total_failed += total_items as u64;
+                    if item.is_active {
+                        first_active_failure.get_or_insert(error);
+                    } else {
+                        failed_building.push((
+                            item.generation,
+                            item.index_name.clone(),
+                            error.kind().to_owned(),
+                        ));
+                    }
+                    let mut all = item.doc_ids;
+                    all.extend(item.removed_ids);
+                    gen_outcomes.push(GenerationOutcome {
+                        generation: item.generation,
+                        retry: all,
+                        park: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        batch.complete_for_generations(&gen_outcomes).await?;
+        // Count the active generation only so throughput metrics do not double
+        // while a building generation is dual-written.
+        metrics::counter!("buzz_search_indexed_documents_total", "op" => "write")
+            .increment(active_written);
+        metrics::counter!("buzz_search_indexed_documents_total", "op" => "remove")
+            .increment(active_removed);
+        report.batches += 1;
+        report.written += total_written;
+        report.removed += total_removed;
+        report.failed += total_failed;
+        report.parked += total_parked;
+
+        for generation in succeeded_building {
+            building_backoff.record_success(generation);
+        }
+        if !any_throttled {
+            for (generation, index_name, reason) in failed_building {
+                let wait = building_backoff.record_failure(generation);
+                warn!(
+                    %community,
+                    generation,
+                    index = %index_name,
+                    backoff_ms = wait.as_millis() as u64,
+                    reason,
+                    "building search index write failed; deferring it so active indexing continues"
+                );
+            }
+        }
+
+        if any_throttled {
+            // Intentional: both active and building share one OpenSearch
+            // cluster, so a throttle from either pauses all workers to let the
+            // cluster recover rather than piling more load onto it.
+            if let Some(stop) = stop {
+                stop.store(true, Ordering::Relaxed);
+            }
+            return Err(IndexerError::Throttled);
+        }
+        if let Some(error) = first_active_failure {
+            return Ok(BatchOutcome::Failed(error));
+        }
+        if active_rejected_request {
+            return Ok(BatchOutcome::SkipCommunity);
+        }
+        Ok(BatchOutcome::Continue)
+    }
+
+    /// Set `buzz_search_outbox_parked` for communities with parked rows and
+    /// reset to 0 any community whose parked rows have cleared (including
+    /// deleted communities).
+    async fn publish_parked_counts(&self) {
+        match self.db.search_outbox_store().parked_counts().await {
+            Ok(counts) => {
+                let mut current = HashSet::with_capacity(counts.len());
+                for (community, count) in counts {
+                    metrics::gauge!("buzz_search_outbox_parked", "community" => community.to_string())
+                        .set(count as f64);
+                    current.insert(community);
+                }
+                let mut prev = self
+                    .published_parked
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for gone in prev.difference(&current) {
+                    metrics::gauge!("buzz_search_outbox_parked", "community" => gone.to_string())
+                        .set(0.0);
+                }
+                *prev = current;
+            }
+            Err(error) => warn!(%error, "could not read parked search outbox counts"),
+        }
+    }
+
+    /// Reset the gauges only the lease holder publishes, when this relay
+    /// loses the indexer lease.
+    fn clear_lease_gauges(&self) {
+        self.clear_published_parked();
+        metrics::gauge!(UNAVAILABLE_GAUGE).set(0.0);
+        metrics::gauge!(BUILDING_OUTBOX_DEPTH_GAUGE).set(0.0);
+    }
+
+    /// Reset previously published `buzz_search_outbox_parked` gauges to 0 when
+    /// this relay loses the indexer lease so it does not keep exporting stale
+    /// non-zero counts after handoff.
+    fn clear_published_parked(&self) {
+        let mut prev = self
+            .published_parked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for community in prev.drain() {
+            metrics::gauge!("buzz_search_outbox_parked", "community" => community.to_string())
+                .set(0.0);
+        }
+    }
+
+    /// Set `buzz_search_backfill_remaining_communities` from the stored
+    /// progress of the `building` generation while one exists, otherwise the
+    /// `active` generation (every community when none is recorded): on taking
+    /// the lease, after clearing progress, and after every backfill.
+    async fn publish_backfill_progress(&self) {
+        let remaining = match self.db.search_index_store().writable().await {
+            // Generation numbers start at 1, so no progress counts for 0.
+            Ok(writable) => {
+                let target_generation = writable
+                    .iter()
+                    .find(|g| g.state == IndexState::Building)
+                    .or_else(|| writable.iter().find(|g| g.state == IndexState::Active))
+                    .map_or(0, |g| g.generation);
+                self.db
+                    .search_outbox_store()
+                    .backfill_remaining(target_generation)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match remaining {
+            Ok(remaining) => {
+                metrics::gauge!("buzz_search_backfill_remaining_communities").set(remaining as f64)
+            }
+            Err(error) => warn!(%error, "could not read search backfill progress"),
+        }
+    }
+
+    /// Set [`BUILDING_OUTBOX_DEPTH_GAUGE`] from the count of unparked outbox
+    /// rows tagged for the `building` generation, or `0` when no build exists.
+    async fn publish_building_outbox_depth(&self) {
+        let depth = match self.db.search_index_store().writable().await {
+            Ok(writable) => {
+                if let Some(building) = writable.iter().find(|g| g.state == IndexState::Building) {
+                    self.db
+                        .search_outbox_store()
+                        .generation_queued_count(building.generation)
+                        .await
+                } else {
+                    Ok(0)
+                }
+            }
+            Err(error) => Err(error),
+        };
+        match depth {
+            Ok(depth) => metrics::gauge!(BUILDING_OUTBOX_DEPTH_GAUGE).set(depth as f64),
+            Err(error) => warn!(%error, "could not read building search outbox depth"),
+        }
+    }
+
+    /// Every recorded writable generation (`active` and `building`), adopting
+    /// the index from before generations if none is recorded, for the public
+    /// tool entry points ([`Indexer::drain`] and [`Indexer::retry_parked`]).
+    /// Never creates an index or waits.
+    async fn tool_targets(&self) -> Result<Vec<Target>, IndexerError> {
+        let mut writable = self.db.search_index_store().writable().await?;
+        if !writable.iter().any(|g| g.state == IndexState::Active) {
+            let adopted = self.adopt().await?.ok_or_else(|| {
+                SearchError::Engine("no search index is recorded or found to adopt".into())
+            })?;
+            writable.push(adopted);
+            writable.sort_by_key(|g| g.generation);
+        }
+        let mut targets = Vec::with_capacity(writable.len());
+        for generation in writable {
+            targets.push(self.tool_checked_target(generation).await?);
+        }
+        Ok(targets)
+    }
+
+    async fn tool_checked_target(
+        &self,
+        generation: IndexGeneration,
+    ) -> Result<Target, IndexerError> {
+        let target = self.checked(generation)?;
+        if target.index.write_alias().await? != WriteAlias::Attached {
+            return Err(SearchError::Engine(format!(
+                "search index {} is not in place; an operator replaces it with \
+                 `buzz-admin search-index replace`",
+                target.generation.index_name
+            ))
+            .into());
+        }
+        Ok(target)
+    }
+
+    /// Record the index the alias from before generations points at as the
+    /// first generation, if there is one, and return the active generation.
+    /// Backfill progress without a generation belongs to it.
+    ///
+    /// The write alias is attached before the generation is recorded, so a
+    /// recorded index found without it was created again by something else,
+    /// such as a relay from before generations, under the reused name.
+    async fn adopt(&self) -> Result<Option<IndexGeneration>, IndexerError> {
+        let Some(name) = self.index.legacy_target().await? else {
+            return Ok(None);
+        };
+        let version = mapping_version_of(&name).ok_or_else(|| {
+            SearchError::Engine(format!("cannot read the mapping version of index {name}"))
+        })?;
+        let names = SearchIndex::adopted_names(&name);
+        let adopted = self.index.at_names(&names, version);
+        if adopted.write_alias().await? == WriteAlias::Detached {
+            adopted.attach_write_alias().await?;
+        }
+        let active = self
+            .db
+            .search_index_store()
+            .register_first(names, version, true)
+            .await?;
+        info!(index = %active.index_name, generation = active.generation, "recorded the search index");
+        Ok(Some(active))
+    }
+
+    /// `generation` with a client aimed at it, if this relay writes its
+    /// mapping version.
+    fn checked(&self, generation: IndexGeneration) -> Result<Target, IndexerError> {
+        self.index.check_prefix(&generation.index_name)?;
+        if !supports_mapping_version(generation.mapping_version) {
+            return Err(SearchError::Engine(format!(
+                "search index {} has mapping version {}, this relay writes {}: \
+                 run `buzz-admin search-index replace --active {}` at this version to rebuild it",
+                generation.index_name,
+                generation.mapping_version,
+                supported_versions_text(),
+                generation.generation
+            ))
+            .into());
+        }
+        Ok(Target {
+            index: self.index.at(&generation),
+            generation,
+        })
+    }
+
+    /// Every writable generation (`active` and `building`) this pass writes,
+    /// made ready: recorded (adopting the index from before generations, or
+    /// recording the first one), created with its write alias, and at least
+    /// the settle time old unless `settled` already names it.
+    ///
+    /// Only the `active` generation is required for the pass: an `active`
+    /// index this relay cannot write is an error that sets
+    /// [`UNAVAILABLE_GAUGE`] and stops the pass; a ready `active` index clears
+    /// it. A `building` generation that is not yet created, still settling, or
+    /// broken is logged and omitted from the returned targets so live indexing
+    /// into `active` never pauses or stops. (`complete_for_generations`
+    /// narrows `NULL` rows to any writable generation omitted here.)
+    async fn prepare(
+        &self,
+        lease: &LeaseGuard,
+        settled: &mut HashSet<i64>,
+        building_backoff: &BuildingBackoff,
+    ) -> Result<Result<Vec<Target>, PassOutcome>, IndexerError> {
+        let generations = self.db.search_index_store();
+        let mut writable = generations.writable().await?;
+        building_backoff.retain_generations(&writable);
+        if !writable.iter().any(|g| g.state == IndexState::Active) {
+            if !lease.is_live().await {
+                return Ok(Err(PassOutcome::LeaseLost));
+            }
+            let active = match self.adopt().await? {
+                Some(generation) => generation,
+                None => {
+                    // First setup: no index to adopt. Any progress left
+                    // from an index that went away described that one.
+                    let reset = self.db.search_outbox_store().backfill_reset().await?;
+                    info!(
+                        communities = reset,
+                        "no search index recorded; creating the first and backfilling every community"
+                    );
+                    self.publish_backfill_progress().await;
+                    if !lease.is_live().await {
+                        return Ok(Err(PassOutcome::LeaseLost));
+                    }
+                    generations
+                        .register_first(
+                            self.index.generation_names(search_index::FIRST_GENERATION),
+                            MAPPING_VERSION as i32,
+                            false,
+                        )
+                        .await?
+                }
+            };
+            writable.push(active);
+            writable.sort_by_key(|g| g.generation);
+        }
+
+        let mut targets = Vec::with_capacity(writable.len());
+        for generation in writable {
+            match self
+                .prepare_generation(lease, settled, building_backoff, generation)
+                .await?
+            {
+                Ok(Some(target)) => targets.push(target),
+                Ok(None) => {}
+                Err(outcome) => return Ok(Err(outcome)),
+            }
+        }
+        if !lease.is_live().await {
+            return Ok(Err(PassOutcome::LeaseLost));
+        }
+        metrics::gauge!(UNAVAILABLE_GAUGE).set(0.0);
+        Ok(Ok(targets))
+    }
+
+    async fn prepare_generation(
+        &self,
+        lease: &LeaseGuard,
+        settled: &mut HashSet<i64>,
+        building_backoff: &BuildingBackoff,
+        mut generation: IndexGeneration,
+    ) -> Result<Result<Option<Target>, PassOutcome>, IndexerError> {
+        let is_building = generation.state == IndexState::Building;
+        if is_building && building_backoff.is_deferred(generation.generation) {
+            debug!(
+                index = %generation.index_name,
+                generation = generation.generation,
+                "building search index is backed off; skipping it this pass so active indexing continues"
+            );
+            return Ok(Ok(None));
+        }
+        let index = match self.checked(generation.clone()) {
+            Ok(target) => target.index,
+            Err(error) if is_building => {
+                let wait = building_backoff.record_failure(generation.generation);
+                warn!(
+                    index = %generation.index_name,
+                    generation = generation.generation,
+                    backoff_ms = wait.as_millis() as u64,
+                    error = %error,
+                    "building search index is not ready; deferring it so active indexing continues"
+                );
+                return Ok(Ok(None));
+            }
+            // An active index of another mapping version (or bad prefix) is
+            // never written.
+            Err(error) => return Err(unavailable(error)),
+        };
+
+        let alias_state = match index.write_alias_state().await {
+            Ok(state) => state,
+            Err(error) if is_building => {
+                let wait = building_backoff.record_failure(generation.generation);
+                warn!(
+                    index = %generation.index_name,
+                    generation = generation.generation,
+                    backoff_ms = wait.as_millis() as u64,
+                    error = %error,
+                    "failed to check building search index; deferring it so active indexing continues"
+                );
+                return Ok(Ok(None));
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        let alias = match alias_state {
+            Ok(alias) => alias,
+            Err(targets) if is_building => {
+                let wait = building_backoff.record_failure(generation.generation);
+                warn!(
+                    index = %generation.index_name,
+                    generation = generation.generation,
+                    backoff_ms = wait.as_millis() as u64,
+                    targets = ?targets,
+                    "building search index write alias points elsewhere; deferring it so active indexing continues"
+                );
+                return Ok(Ok(None));
+            }
+            Err(targets) => {
+                return Err(unavailable(SearchError::Engine(format!(
+                    "the write alias of search index {} points at {targets:?}; rows stay queued \
+                     until an operator points it back or runs \
+                     `buzz-admin search-index replace --active {}`",
+                    generation.index_name, generation.generation
+                ))));
+            }
+        };
+
+        match alias {
+            WriteAlias::Attached => {}
+            WriteAlias::Missing if generation.created_age.is_none() => {
+                // Recorded, not yet created (or the create's answer was lost,
+                // which `create` tells apart). Nothing is backfilled into it
+                // yet.
+                self.publish_backfill_progress().await;
+                if !lease.is_live().await {
+                    return Ok(Err(PassOutcome::LeaseLost));
+                }
+                match index.create().await {
+                    Ok(true) => {
+                        info!(
+                            index = %generation.index_name,
+                            generation = generation.generation,
+                            "created the search index"
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(error) if is_building => {
+                        let wait = building_backoff.record_failure(generation.generation);
+                        warn!(
+                            index = %generation.index_name,
+                            generation = generation.generation,
+                            backoff_ms = wait.as_millis() as u64,
+                            error = %error,
+                            "failed to create building search index; deferring it so active indexing continues"
+                        );
+                        return Ok(Ok(None));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            WriteAlias::Missing if is_building => {
+                let wait = building_backoff.record_failure(generation.generation);
+                warn!(
+                    index = %generation.index_name,
+                    generation = generation.generation,
+                    backoff_ms = wait.as_millis() as u64,
+                    "building search index is gone; deferring it so active indexing continues"
+                );
+                return Ok(Ok(None));
+            }
+            WriteAlias::Missing => {
+                return Err(unavailable(SearchError::Engine(format!(
+                    "search index {} is gone; rows stay queued until an operator runs \
+                     `buzz-admin search-index replace --active {}`",
+                    generation.index_name, generation.generation
+                ))));
+            }
+            WriteAlias::Detached if is_building => {
+                let wait = building_backoff.record_failure(generation.generation);
+                warn!(
+                    index = %generation.index_name,
+                    generation = generation.generation,
+                    backoff_ms = wait.as_millis() as u64,
+                    "building search index exists without its write alias; deferring it so active indexing continues"
+                );
+                return Ok(Ok(None));
+            }
+            WriteAlias::Detached if generation.created_age.is_none() => {
+                // Recorded, not yet created, and something else holds the
+                // name: never adopt an index this relay did not create.
+                return Err(unavailable(SearchError::Engine(format!(
+                    "search index {} exists without its write alias before it was created",
+                    generation.index_name
+                ))));
+            }
+            WriteAlias::Detached => {
+                return Err(unavailable(SearchError::Engine(format!(
+                    "search index {} was created again without its write alias, as by a relay \
+                     from before index generations; upgrade every relay, then run \
+                     `buzz-admin search-index replace --active {}`",
+                    generation.index_name, generation.generation
+                ))));
+            }
+        }
+
+        if generation.created_age.is_none() {
+            // The index exists now: its settle time starts here. If the
+            // generation is no longer writable (e.g. `abort` retired it while
+            // we were creating the index), delete the orphan index and skip it.
+            let still_writable = self
+                .db
+                .search_index_store()
+                .mark_created(generation.generation)
+                .await?;
+            if !still_writable {
+                warn!(
+                    index = %generation.index_name,
+                    generation = generation.generation,
+                    "search index generation is no longer writable after index creation; deleting orphan index"
+                );
+                if let Err(err) = self.index.at(&generation).delete().await {
+                    error!(
+                        index = %generation.index_name,
+                        generation = generation.generation,
+                        error = %err,
+                        "failed to delete orphan search index; delete it manually"
+                    );
+                }
+                return Ok(Ok(None));
+            }
+            generation.created_age = Some(Duration::ZERO);
+        }
+
+        if !settled.contains(&generation.generation) {
+            let age = generation.created_age.unwrap_or_default();
+            if is_building {
+                // Never pause live writes to `active` while a newly created
+                // `building` generation settles: omit it until its age reaches
+                // the settle time.
+                if age < self.new_index_settle {
+                    debug!(
+                        index = %generation.index_name,
+                        generation = generation.generation,
+                        remaining_ms = self.new_index_settle.saturating_sub(age).as_millis() as u64,
+                        "building search index is still settling; deferring writes to it"
+                    );
+                    return Ok(Ok(None));
+                }
+                settled.insert(generation.generation);
+            } else {
+                // Another relay may have created the active index and lost the
+                // lease before its wait ended.
+                tokio::time::sleep(self.new_index_settle.saturating_sub(age)).await;
+                settled.insert(generation.generation);
+            }
+        }
+
+        Ok(Ok(Some(Target { generation, index })))
+    }
+
+    /// One leader pass: make sure every writable recorded index exists, top
+    /// the outbox up with backfill, then drain. Checking the indexes every
+    /// pass (one request per writable index when its write alias is in place)
+    /// notices an index that went away, and creating them here rather than at
+    /// startup means an unreachable cluster never delays serving. Backfilling
+    /// before draining keeps it going while a rejected batch's rows stay
+    /// queued. Returns whether backfill queued anything, parked rows cleared
+    /// or the drain ran out of budget, in which case the next pass should
+    /// follow at once.
+    ///
+    /// `settled` names the generations this lease holder has made sure are at
+    /// least the settle time old.
+    async fn pass(
+        &self,
+        lease: &LeaseGuard,
+        settled: &mut HashSet<i64>,
+        building_backoff: &BuildingBackoff,
+        last_parked_retry: &mut Option<Instant>,
+        parked_recovering: &mut bool,
+    ) -> Result<PassOutcome, IndexerError> {
+        let targets = match self.prepare(lease, settled, building_backoff).await? {
+            Ok(targets) => targets,
+            Err(outcome) => return Ok(outcome),
+        };
+        let active_generation = targets
+            .iter()
+            .find(|t| t.generation.state == IndexState::Active)
+            .map(|t| t.generation.generation)
+            .ok_or_else(|| {
+                SearchError::Engine("no active search index generation prepared".into())
+            })?;
+        // Backfill the settled `building` generation when present; otherwise
+        // `active`. If a `building` generation exists in Postgres but is still
+        // settling (omitted from `targets`), `search_backfill::step`'s
+        // transaction fence sees `building != active` and does nothing.
+        let backfill_generation = targets
+            .iter()
+            .find(|t| t.generation.state == IndexState::Building)
+            .map(|t| t.generation.generation)
+            .unwrap_or(active_generation);
+        let backfilled = self.backfill_into(backfill_generation).await?;
+        let drained = self
+            .drain_with_lease(Some(lease), &targets, building_backoff)
+            .await;
+        if lease.is_lost() {
+            return Ok(PassOutcome::LeaseLost);
+        }
+        self.publish_building_outbox_depth().await;
+        if matches!(drained, Err(IndexerError::Throttled)) {
+            return Err(IndexerError::Throttled);
+        }
+        let mut parked_cleared = false;
+        if last_parked_retry.is_none_or(|last| last.elapsed() >= self.parked_retry_interval) {
+            if !lease.is_live().await {
+                return Ok(PassOutcome::LeaseLost);
+            }
+            *last_parked_retry = Some(Instant::now());
+            let limit = if *parked_recovering {
+                self.batch_size
+            } else {
+                self.parked_batch_size
+            };
+            match self
+                .retry_parked_limit(limit, &targets, building_backoff)
+                .await
+            {
+                Ok(report) if report.written > 0 || report.removed > 0 => {
+                    // A cluster fix or message change cleared parked rows;
+                    // continue draining parked rows in full batches on the
+                    // next pass instead of waiting a full retry interval.
+                    *last_parked_retry = None;
+                    *parked_recovering = true;
+                    parked_cleared = true;
+                }
+                Ok(_) => {
+                    *parked_recovering = false;
+                }
+                Err(IndexerError::Throttled) => {
+                    *parked_recovering = false;
+                    return Err(IndexerError::Throttled);
+                }
+                Err(error) => {
+                    *parked_recovering = false;
+                    warn!(%error, "parked search outbox retry failed; rows stay parked");
+                }
+            }
+        }
+        let (_, cut_short) = drained?;
+        Ok(if backfilled > 0 || parked_cleared || cut_short {
+            PassOutcome::MoreWork
+        } else {
+            PassOutcome::Idle
+        })
+    }
+
+    /// Hold the indexer lease and keep the index up to date, forever. Abort
+    /// the task to stop; that closes the lease connection and lets another
+    /// instance take over.
+    ///
+    /// Every wait is jittered, so instances restarted together spread their
+    /// lease attempts instead of polling Postgres in step. Failed lease
+    /// attempts and failed passes back off up to [`MAX_BACKOFF`]; so does
+    /// throttling, which is counted and logged apart from failures.
+    pub async fn run(self) {
+        tokio::time::sleep(POLL_INTERVAL.mul_f64(rand::random::<f64>())).await;
+        let mut leader: Option<LeaseGuard> = None;
+        let mut settled: HashSet<i64> = HashSet::new();
+        let building_backoff = BuildingBackoff::default();
+        let mut last_parked_retry: Option<Instant> = None;
+        let mut parked_recovering = false;
+        let mut failures = 0u32;
+        let mut throttled = 0u32;
+        loop {
+            if let Some(guard) = leader.as_ref() {
+                if !guard.is_live().await {
+                    warn!("search indexer lease session lost; re-electing");
+                    leader = None;
+                    settled.clear();
+                    building_backoff.clear();
+                    parked_recovering = false;
+                    self.clear_lease_gauges();
+                    self.leading.store(false, Ordering::Relaxed);
+                }
+            }
+            if leader.is_none() {
+                match self.db.try_lock_session_leader(INDEXER_LOCK_KEY).await {
+                    Ok(Some(acquired)) => {
+                        info!("acquired the search indexer lease");
+                        leader = Some(LeaseGuard::new(acquired));
+                        self.leading.store(true, Ordering::Relaxed);
+                        settled.clear();
+                        building_backoff.clear();
+                        last_parked_retry = None;
+                        parked_recovering = false;
+                        failures = 0;
+                        self.publish_backfill_progress().await;
+                        self.publish_building_outbox_depth().await;
+                        self.publish_parked_counts().await;
+                    }
+                    Ok(None) => failures = 0,
+                    Err(error) => {
+                        failures = failures.saturating_add(1);
+                        warn!(%error, failures, "search indexer lease attempt failed");
+                    }
+                }
+            }
+            let mut backfilling = false;
+            if let Some(guard) = leader.as_ref() {
+                match self
+                    .pass(
+                        guard,
+                        &mut settled,
+                        &building_backoff,
+                        &mut last_parked_retry,
+                        &mut parked_recovering,
+                    )
+                    .await
+                {
+                    Ok(PassOutcome::Idle) => {
+                        failures = 0;
+                        throttled = 0;
+                    }
+                    Ok(PassOutcome::MoreWork) => {
+                        failures = 0;
+                        throttled = 0;
+                        backfilling = true;
+                    }
+                    Ok(PassOutcome::LeaseLost) => {
+                        warn!("search indexer lease session lost mid-pass; re-electing");
+                        leader = None;
+                        settled.clear();
+                        building_backoff.clear();
+                        parked_recovering = false;
+                        self.clear_lease_gauges();
+                        self.leading.store(false, Ordering::Relaxed);
+                    }
+                    Err(IndexerError::Throttled) => {
+                        throttled = throttled.saturating_add(1);
+                        metrics::counter!("buzz_search_indexer_throttled_total").increment(1);
+                        info!(throttled, "search index throttled the indexer; backing off");
+                    }
+                    Err(error) => {
+                        failures = failures.saturating_add(1);
+                        warn!(%error, failures, "search indexing failed; rows stay queued");
+                    }
+                }
+            }
+            if backfilling {
+                // More backfill, parked rows or a drain cut short by its
+                // budget: the next pass now, after re-checking the lease.
+                tokio::task::yield_now().await;
+                continue;
+            }
+            tokio::time::sleep(backoff(failures.max(throttled))).await;
+        }
+    }
+}
+
+/// `error`, after reporting that the active index cannot be written.
+fn unavailable(error: impl Into<IndexerError>) -> IndexerError {
+    let error = error.into();
+    metrics::gauge!(UNAVAILABLE_GAUGE).set(1.0);
+    error!(%error, "search index unavailable; rows stay queued");
+    error
+}
+
+/// The mapping version an index name carries: `...messages-v{N}`, possibly
+/// followed by `-g{generation}-{suffix}`.
+fn mapping_version_of(index_name: &str) -> Option<i32> {
+    let (_, rest) = index_name.rsplit_once("messages-v")?;
+    let digits = rest.split('-').next()?;
+    digits.parse().ok().filter(|version| *version > 0)
+}
+
+/// How long a batch's index write may take in all. The batch's transaction
+/// is idle meanwhile, so the write must end well before Postgres would end
+/// an idle transaction (`idle_limit`): past that the batch is lost with its
+/// request still in flight, and every retry is lost the same way.
+fn write_budget(idle_limit: Option<Duration>) -> Duration {
+    idle_limit.map_or(BULK_TIMEOUT, |limit| BULK_TIMEOUT.min(limit.mul_f64(0.75)))
+}
+
+/// The wait before the next attempt: the poll interval, doubled per
+/// consecutive failure up to [`MAX_BACKOFF`], scaled by a random factor
+/// between one half and one.
+fn backoff(failures: u32) -> Duration {
+    let ceiling = POLL_INTERVAL
+        .saturating_mul(1 << failures.min(4))
+        .min(MAX_BACKOFF);
+    ceiling.mul_f64(0.5 + rand::random::<f64>() / 2.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_names_carry_their_mapping_version() {
+        assert_eq!(mapping_version_of("buzz-messages-v3"), Some(3));
+        assert_eq!(mapping_version_of("test-x-messages-v12-g4"), Some(12));
+        assert_eq!(mapping_version_of("buzz-messages"), None);
+        assert_eq!(mapping_version_of("buzz-messages-v0"), None);
+    }
+
+    #[test]
+    fn write_budget_ends_well_before_the_idle_limit() {
+        assert_eq!(write_budget(None), Duration::from_secs(60));
+        assert_eq!(
+            write_budget(Some(Duration::from_secs(60))),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            write_budget(Some(Duration::from_secs(120))),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn backoff_grows_to_a_cap_with_jitter() {
+        let idle: Vec<Duration> = (0..64).map(|_| backoff(0)).collect();
+        assert!(idle
+            .iter()
+            .all(|wait| *wait >= POLL_INTERVAL / 2 && *wait <= POLL_INTERVAL));
+        assert!(
+            idle.iter().any(|wait| *wait != idle[0]),
+            "idle waits are jittered: {idle:?}"
+        );
+        for failures in 1..10 {
+            let wait = backoff(failures);
+            assert!(wait <= MAX_BACKOFF, "{failures}: {wait:?}");
+            assert!(wait >= POLL_INTERVAL, "{failures}: {wait:?}");
+        }
+        assert!(backoff(8) >= MAX_BACKOFF / 2);
+    }
+}

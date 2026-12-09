@@ -1,6 +1,7 @@
 // Typing indicators (kind:20002) submitted through HTTP POST /events.
 use super::postgres_tests::bridge_handler_test_state;
 use super::*;
+use buzz_db::Scope;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -23,7 +24,11 @@ impl Fixture {
             .await
             .unwrap();
         let host = format!("typing-{}.local", Uuid::new_v4());
-        state.db.ensure_configured_community(&host).await.unwrap();
+        state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap();
         let community = crate::tenant::bind_community(&state.db, &host)
             .await
             .unwrap()
@@ -77,9 +82,13 @@ impl Fixture {
     /// Subscribes to the channel's Redis topic; acknowledged before returning,
     /// so a later publish is not missed.
     async fn subscribe_channel(&self) -> redis::aio::PubSub {
+        self.subscribe_to(self.channel).await
+    }
+
+    async fn subscribe_to(&self, channel: Uuid) -> redis::aio::PubSub {
         let topic = buzz_pubsub::EventTopicKey {
             community_id: self.community,
-            topic: buzz_pubsub::EventTopic::Channel(self.channel),
+            topic: buzz_pubsub::EventTopic::Channel(channel),
         }
         .redis_channel();
         let client = redis::Client::open(self.state.config.redis_url.as_str()).unwrap();
@@ -135,6 +144,53 @@ async fn non_member_typing_is_rejected() {
     assert_eq!(body["error"], "restricted: not a channel member", "{body}");
 }
 
+/// A group takes no posts, so a member's typing indicator into it is refused
+/// with the takes-no-posts reason (a non-member still gets the membership
+/// refusal first) and nothing reaches the group's topic, while the same
+/// member's typing in a stream is broadcast.
+/// Mutation: drop the group check from `publish_channel_ephemeral` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn typing_into_a_group_is_rejected() {
+    let f = Fixture::new().await;
+    let group = Uuid::new_v4();
+    sqlx::query("INSERT INTO channels(community_id,id,name,visibility,channel_type,created_by,admin_adds) VALUES($1,$2,$2::text,'open'::channel_visibility,'group',$3,true)")
+        .bind(f.community.as_uuid()).bind(group).bind(f.member.public_key().as_bytes().as_slice()).execute(&f.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO channel_members(community_id,channel_id,pubkey,role) VALUES($1,$2,$3,'owner')",
+    )
+    .bind(f.community.as_uuid())
+    .bind(group)
+    .bind(f.member.public_key().as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let outsider = Keys::generate();
+    let pubsub = f.subscribe_to(group).await;
+
+    for (sender, reason) in [
+        (
+            &f.member,
+            "invalid: a group is a list of people and takes no posts",
+        ),
+        // The group is open, so the gate asks a non-member to join first.
+        (
+            &outsider,
+            "restricted: only members can post in this channel",
+        ),
+    ] {
+        let (status, body) = f.post(sender, &f.typing(sender, Some(group))).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], reason, "{body}");
+    }
+    assert_nothing_published(pubsub, "typing indicator into a group").await;
+
+    let (status, body) = f
+        .post(&f.member, &f.typing(&f.member, Some(f.channel)))
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn timed_out_member_typing_is_rejected() {
@@ -142,7 +198,7 @@ async fn timed_out_member_typing_is_rejected() {
     f.state
         .db
         .timeout_community_member(
-            f.community,
+            Scope::Home(f.community),
             f.member.public_key().as_bytes(),
             Keys::generate().public_key().as_bytes(),
             chrono::Utc::now() + chrono::Duration::hours(1),
@@ -163,10 +219,11 @@ async fn timed_out_member_typing_is_rejected() {
 #[ignore = "requires Postgres and Redis"]
 async fn typing_uses_cached_restriction_row() {
     let f = Fixture::new().await;
-    f.state.restriction_cache.insert(
+    f.state.seed_restriction(
         (f.community, f.member.public_key().to_bytes().to_vec()),
         buzz_db::moderation::RestrictionState {
             banned: true,
+            own_banned: true,
             muted_until: None,
         },
     );
@@ -188,7 +245,7 @@ async fn typing_ban_gate_uses_cached_restriction_row() {
     f.state
         .db
         .ban_community_member(
-            f.community,
+            Scope::Home(f.community),
             &member,
             Keys::generate().public_key().as_bytes(),
             None,
@@ -196,10 +253,11 @@ async fn typing_ban_gate_uses_cached_restriction_row() {
         )
         .await
         .unwrap();
-    f.state.restriction_cache.insert(
+    f.state.seed_restriction(
         (f.community, member),
         buzz_db::moderation::RestrictionState {
             banned: false,
+            own_banned: false,
             muted_until: None,
         },
     );
@@ -209,17 +267,19 @@ async fn typing_ban_gate_uses_cached_restriction_row() {
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
 }
 
-/// Only typing uses the cached ban gate: a persistent post reads ban state
-/// fresh, so a stale cached ban does not refuse a member Postgres cleared.
-/// Mutation: use the cached ban gate for every kind → RED.
+/// A persistent post takes the same cached ban gate as typing: a fresh
+/// cached ban refuses a member Postgres never restricted.
+/// Mutation: read ban state fresh in the HTTP membership gate and in ingest
+/// → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
-async fn persistent_post_ban_gate_reads_fresh() {
+async fn persistent_post_ban_gate_uses_cached_restriction_row() {
     let f = Fixture::new().await;
-    f.state.restriction_cache.insert(
+    f.state.seed_restriction(
         (f.community, f.member.public_key().to_bytes().to_vec()),
         buzz_db::moderation::RestrictionState {
             banned: true,
+            own_banned: true,
             muted_until: None,
         },
     );
@@ -228,17 +288,16 @@ async fn persistent_post_ban_gate_reads_fresh() {
         .sign_with_keys(&f.member)
         .unwrap();
     let (status, body) = f.post(&f.member, &message).await;
-    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-    assert_eq!(body["accepted"], true, "{body}");
+    assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
 }
 
 /// HTTP typing reads the cached serving state, like the WebSocket path.
-/// Mutation: call the uncached `is_serving_active` → RED.
+/// Mutation: call the uncached `is_community_active` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn typing_uses_cached_serving_state() {
     let f = Fixture::new().await;
-    f.state.serving_active_cache.insert(f.community, false);
+    f.state.community_active.seed(f.community, false);
     let (status, body) = f
         .post(&f.member, &f.typing(&f.member, Some(f.channel)))
         .await;

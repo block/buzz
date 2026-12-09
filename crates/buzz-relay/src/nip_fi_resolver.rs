@@ -30,6 +30,7 @@
 //! number; a "not found" read while the sequence moved is not cached.
 //! Snapshot reads are lock-free.
 
+use buzz_db::Scope;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -160,7 +161,7 @@ pub trait BindingSource: Send + Sync + 'static {
 impl BindingSource for buzz_db::Db {
     fn load<'a>(&'a self, registry: &'a [String], max_rows: usize) -> BoxFuture<'a, SnapshotRows> {
         async move {
-            self.load_nip_fi_binding_snapshot(registry, max_rows)
+            self.load_nip_fi_binding_snapshot(Scope::Fleet, registry, max_rows)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -173,7 +174,7 @@ impl BindingSource for buzz_db::Db {
         registry: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<String>, String>> {
         async move {
-            self.lookup_nip_fi_admission_binding(host, registry)
+            self.lookup_nip_fi_admission_binding(Scope::Fleet, host, registry)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -353,6 +354,15 @@ impl DatabaseResolver {
             Ok(Some((binding, read_started))) => Ok((binding, self.fresh_until(read_started))),
             Ok(None) | Err(()) => Err(UNAVAILABLE),
         }
+    }
+
+    /// Whether this pod knows `raw_host` binds no community: the host can
+    /// never be bound, or a completed lookup found no binding and its
+    /// negative entry is still live. A failed, timed-out or shed lookup
+    /// confirms nothing.
+    pub(crate) fn confirms_unmapped(&self, raw_host: &str) -> bool {
+        let host = normalize_host(raw_host);
+        !self.policy.is_bindable(&host) || self.negatively_cached(&host)
     }
 
     /// Record that this pod just committed a binding for `host`: drop its

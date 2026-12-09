@@ -1,1 +1,1 @@
-../../../desktop/src-tauri/src/managed_agents/nest_skill.md
+../../../.agents/skills/sprout-cli/SKILL.md

@@ -32,7 +32,7 @@ pub enum ConfigError {
 /// # Role resolution (nip98 mode only)
 ///
 /// In `nip98` mode the authenticated pubkey is resolved to an
-/// `AdminPrincipal` at request time via [`crate::api::admin::auth::resolve_admin_principal`]:
+/// `AdminPrincipal` at request time via [`crate::api::admin::auth::lookup_admin_principal`]:
 /// - `Operator/Config` if pubkey ∈ `RELAY_OPERATOR_PUBKEYS`
 /// - `Operator/OwnerFallback` if pubkey == `RELAY_OWNER_PUBKEY` **and**
 ///   `RELAY_OPERATOR_PUBKEYS` is empty (evaluated from config, never runtime rows)
@@ -127,10 +127,11 @@ pub struct Config {
     /// `0` (the default) disables bounded-staleness replica routing; see
     /// [`buzz_db::DbConfig::replica_read_max_age_ms`].
     pub replica_read_max_age_ms: u64,
-    /// Replica freshness budget for fleet usage telemetry
-    /// (`BUZZ_USAGE_METRICS_REPLICA_MAX_AGE_MS`). Independent of serving-read
-    /// routing; defaults to 30 seconds and `0` disables telemetry DB queries.
-    pub usage_metrics_replica_max_age_ms: u64,
+    /// Replica fence heartbeat interval in milliseconds
+    /// (`BUZZ_REPLICA_FENCE_PROBE_INTERVAL_MS`). Unset (`0`) selects the
+    /// default; set values must lie within the accepted range. See
+    /// [`buzz_db::DbConfig::replica_fence_probe_interval_ms`].
+    pub replica_fence_probe_interval_ms: u64,
 
     /// Upper bound, in milliseconds, of the per-connection random delay applied
     /// when sending the `1012 Service Restart` close frame during graceful
@@ -147,12 +148,6 @@ pub struct Config {
     pub drain_jitter_ms: u64,
     /// Redis connection URL used by the pub/sub manager.
     pub redis_url: String,
-    /// Maximum connections in the shared Redis pool. Defaults to 16.
-    ///
-    /// deadpool's own default is `CPU_COUNT * 2`, which on a 2-vCPU relay
-    /// pod is only 4 — small enough that rate-limit checks, presence, and
-    /// pub/sub publishes queue behind each other under load.
-    pub redis_pool_size: usize,
     /// Maximum connections in the Postgres writer/reader pools. Defaults to 50.
     ///
     /// The `buzz-db` default of 20 was sized for a handful of pods against
@@ -166,10 +161,28 @@ pub struct Config {
     /// independently so reader capacity can be tuned against the replica's
     /// headroom without touching the writer pool.
     pub db_read_pool_size: Option<u32>,
+    /// Dedicated primary search pool ceiling (BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE).
+    pub db_primary_search_pool_size: Option<u32>,
+    /// Warm floor of the read-replica pool (`BUZZ_DB_READ_POOL_MIN`). `None`
+    /// keeps one fifth of the reader ceiling. See
+    /// [`buzz_db::DbConfig::read_min_connections`].
+    pub db_read_pool_min: Option<u32>,
+    /// Connection lifetime ceiling for the writer and reader pools
+    /// (`BUZZ_DB_MAX_LIFETIME_SECS`). `None` keeps the `buzz-db` default.
+    /// See [`buzz_db::DbConfig::max_lifetime_secs`].
+    pub db_max_lifetime_secs: Option<u64>,
+    /// Retirement window before that ceiling
+    /// (`BUZZ_DB_MAX_LIFETIME_JITTER_SECS`; `0` disables). `None` keeps the
+    /// `buzz-db` default. See
+    /// [`buzz_db::DbConfig::max_lifetime_jitter_secs`].
+    pub db_max_lifetime_jitter_secs: Option<u64>,
     /// Public WebSocket URL of this relay, advertised in NIP-11.
     pub relay_url: String,
     /// Public WebSocket URL of the dedicated device-pairing relay, when configured.
     pub pairing_relay_url: Option<String>,
+    /// HTTPS origin of the webhook gateway's user API, advertised in NIP-11.
+    /// Unset when `BUZZ_WEBHOOK_GATEWAY_API` is absent or empty.
+    pub webhook_gateway_api: Option<String>,
     /// Maximum number of concurrent WebSocket connections.
     pub max_connections: usize,
     /// Maximum number of concurrently executing message handlers.
@@ -180,6 +193,9 @@ pub struct Config {
     pub max_frame_bytes: usize,
     /// Number of consecutive buffer-full events tolerated before cancelling a slow client.
     pub slow_client_grace_limit: u8,
+    /// `BUZZ_CLIENT_IP_HEADER`: the request header whose IP access lines log
+    /// as `client_ip`. `None` logs only the TCP `peer_addr`.
+    pub client_ip_header: Option<axum::http::HeaderName>,
     /// Authentication provider configuration.
     pub auth: buzz_auth::AuthConfig,
     /// Whether REST API requests must present a valid token. Independent of
@@ -187,6 +203,10 @@ pub struct Config {
     pub require_auth_token: bool,
     /// Opt-in private accessory API; disabled until explicitly deployed.
     pub buzz_v1_enabled: bool,
+    /// Opt-in NIP-CL compact membership projection; dark by default.
+    pub membership_snapshot_enabled: bool,
+    /// Opt-in NIP-CL public memberships, independent of self discovery.
+    pub membership_public_enabled: bool,
     /// Author-time unread tracking duration, independent of NIP-RS retention.
     pub buzz_v1_retention_seconds: u32,
     /// Comma-separated list of allowed CORS origins.
@@ -211,7 +231,7 @@ pub struct Config {
     pub partition_manager_create_enabled: bool,
     /// Whether the partition manager may replace an empty right-edge catch-all
     /// with dedicated monthlies. Also enables periodic (not only startup) DDL.
-    /// Requires `partition_manager_create_enabled`.
+    /// On by default; requires `partition_manager_create_enabled`.
     pub partition_manager_advance_enabled: bool,
 
     /// When true, NIP-42 pubkey-only authentication (no API token) is
@@ -282,15 +302,39 @@ pub struct Config {
     /// Unlike `relay_owner_pubkey` (a role *within* the deployment community),
     /// operators span tenants: they may create new communities and bootstrap
     /// initial owners, but hold no implicit tenant membership row.
-    /// Empty (the default) disables community provisioning entirely — fail closed.
+    /// When empty, only explicit Staff operators can use the management endpoints.
     ///
     /// Set via `RELAY_OPERATOR_PUBKEYS` as a comma-separated list of 64-char
     /// hex pubkeys. Invalid entries are rejected at startup (config error), not
     /// skipped — a typo must not silently disable an operator.
     pub relay_operator_pubkeys: Vec<String>,
 
+    /// Serve multiple communities (default true). When false, only the
+    /// normalized `relay_url` authority serves ordinary traffic; existing extra
+    /// communities remain available to authenticated management and cleanup.
+    /// Canonical startup bootstrap is preserved. Changes require a restart.
+    /// Set via `BUZZ_MULTI_COMMUNITY_RELAY=true|false`.
+    pub multi_community_relay: bool,
+
     /// Configured operator-listener identities and their HTTP(S) delivery URLs.
     pub operator_listener_delivery_urls: HashMap<String, url::Url>,
+
+    /// Endpoint receiving each new per-community storage snapshot
+    /// (`BUZZ_STORAGE_USAGE_URL`). Unset disables storage-usage delivery.
+    pub storage_usage_delivery_url: Option<url::Url>,
+
+    /// OpenSearch cluster for message search (`BUZZ_OPENSEARCH_URL`, with
+    /// optional `BUZZ_OPENSEARCH_USERNAME` and `BUZZ_OPENSEARCH_PASSWORD`, or
+    /// `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` and `BUZZ_OPENSEARCH_AWS_REGION`).
+    /// When set, admitted messages are queued in the search outbox and the
+    /// indexer keeps the index up to date; searches still use Postgres.
+    pub opensearch: Option<buzz_search::opensearch::OpenSearchConfig>,
+
+    /// Search indexer workers on the lease-holding instance
+    /// (`BUZZ_SEARCH_INDEXER_WORKERS`, default 1): how many bulk requests,
+    /// each holding a database connection, it keeps in flight. Workers can
+    /// share one community's queue.
+    pub search_indexer_workers: usize,
 
     /// Allow NIP-OA owner attestation for relay membership.
     ///
@@ -312,6 +356,8 @@ pub struct Config {
 
     /// Media storage configuration (S3/MinIO).
     pub media: buzz_media::MediaConfig,
+    /// Channel media authorization rollout: off, shadow, or enforce.
+    pub media_read_mode: crate::api::media_access::MediaReadMode,
     /// Maximum concurrent media uploads handled by one relay process.
     pub media_max_concurrent_uploads: usize,
     /// Maximum concurrent media uploads accepted from one pubkey.
@@ -323,6 +369,23 @@ pub struct Config {
     /// This does not control the separate `moderation_actions` audit trail.
     /// Set `BUZZ_AUDIT_ENABLED=false` for deployments that do not require it.
     pub audit_enabled: bool,
+
+    /// Whether a kind:9007 may create a group (`channel_type = group`), and
+    /// NIP-11 advertises `buzz-groups`. Defaults to true. With
+    /// `BUZZ_GROUPS_ENABLED=false` the relay refuses group creates but keeps
+    /// enforcing every group rule on groups that already exist.
+    pub groups_enabled: bool,
+
+    /// Which workflow runs may direct agents. With `owner` (owner-only agent
+    /// mentions), a workflow message carries `buzz:workflow-mention` tags only
+    /// if its run was started by the workflow's owner or by a timer and every
+    /// step of the definition is `send_message` or `delay`. Use `owner` when
+    /// people other than a workflow's owner can trigger it.
+    ///
+    /// Default: `any`. Set via `BUZZ_WORKFLOW_AGENT_MENTIONS=any|owner`.
+    pub workflow_agent_mentions: buzz_workflow::AgentMentions,
+    /// Permit plain HTTP for outbound workflow webhooks. Defaults to false.
+    pub workflow_allow_http_webhooks: bool,
 
     /// Optional override for ephemeral channel TTL (in seconds).
     /// When set, any channel created with a TTL tag will use this value instead
@@ -379,15 +442,19 @@ pub struct Config {
     /// documents or age attestation are configured.
     pub join_policy: Option<JoinPolicyConfig>,
 
+    /// Absolute UTC Unix-second cutoff for legacy v1 invites; unset drains naturally.
+    pub invite_v1_invalid_after: Option<u64>,
+
     /// Deployment-admin API and SPA configuration. Absent means the surface is disabled.
     pub admin: Option<AdminConfig>,
 
     /// Optional path to the web UI `dist/` directory.
-    /// When set, the relay serves the invite landing page and its static assets.
+    /// When set, the relay serves the invite landing page, the `/open/` link
+    /// page and their static assets.
     /// When unset, no static file serving happens (relay behaves as before).
     pub web_dir: Option<std::path::PathBuf>,
     /// Whether the configured web bundle serves Git browser routes in addition
-    /// to the public invite landing page. Defaults to false.
+    /// to the public invite and `/open/` link pages. Defaults to false.
     pub serve_git_web_gui: bool,
 
     /// NIP-FI federated-identity enforcement configuration.
@@ -404,6 +471,10 @@ pub struct Config {
     /// Parsed whatever the NIP-FI mode, since creation happens in every mode.
     pub nip_fi_provision_binding: Option<buzz_auth::ProvisionBindingPolicy>,
 
+    /// Permit new community FI policy enables and disables. Default off; receipt
+    /// recovery/status remain available (`BUZZ_NIP_FI_CHANGES`).
+    pub nip_fi_changes: bool,
+
     /// Database resolver bounds (`BUZZ_NIP_FI_RESOLVER_*`,
     /// `BUZZ_NIP_FI_SNAPSHOT_*`). Validated in every mode, so a bad value
     /// fails the deploy that sets it, not the later switch to shadow.
@@ -413,6 +484,41 @@ pub struct Config {
 fn parse_bind_addr(raw: &str) -> Result<SocketAddr, ConfigError> {
     raw.parse::<SocketAddr>()
         .map_err(|e| ConfigError::InvalidBindAddr(e.to_string()))
+}
+
+fn parse_invite_v1_cutoff(raw: Option<&str>) -> Result<Option<u64>, ConfigError> {
+    raw.map(|value| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .ok()
+            .filter(|time| time.offset().local_minus_utc() == 0 && time.timestamp_subsec_nanos() == 0)
+            .and_then(|time| u64::try_from(time.timestamp()).ok())
+            .ok_or_else(|| ConfigError::InvalidValue(
+                "BUZZ_INVITE_V1_INVALID_AFTER must be a UTC RFC3339 timestamp with whole seconds".into(),
+            ))
+    }).transpose()
+}
+
+fn invite_v1_cutoff_from_env() -> Result<Option<u64>, ConfigError> {
+    match std::env::var("BUZZ_INVITE_V1_INVALID_AFTER") {
+        Ok(raw) => parse_invite_v1_cutoff(Some(&raw)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidValue(
+            "BUZZ_INVITE_V1_INVALID_AFTER must be valid Unicode".into(),
+        )),
+    }
+}
+
+/// An empty value turns the setting off; header names match case-insensitively.
+fn parse_client_ip_header(raw: &str) -> Result<Option<axum::http::HeaderName>, ConfigError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    axum::http::HeaderName::from_bytes(raw.to_ascii_lowercase().as_bytes())
+        .map(Some)
+        .map_err(|_| {
+            ConfigError::InvalidValue(format!("BUZZ_CLIENT_IP_HEADER is not a header name: {raw}"))
+        })
 }
 
 fn positive_u64_from_env(name: &str, default: u64) -> Result<u64, ConfigError> {
@@ -425,6 +531,38 @@ fn positive_u64_from_env(name: &str, default: u64) -> Result<u64, ConfigError> {
         Err(std::env::VarError::NotPresent) => Ok(default),
         Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidValue(format!(
             "{name} must be valid Unicode"
+        ))),
+    }
+}
+
+const MAX_VIDEO_DURATION_SECS_VAR: &str = "BUZZ_MAX_VIDEO_DURATION_SECS";
+
+/// Reads `BUZZ_MAX_VIDEO_DURATION_SECS`. A malformed, zero, or out-of-range
+/// value fails startup instead of silently keeping the default limit.
+fn max_video_duration_secs_from_env() -> Result<u32, ConfigError> {
+    parse_max_video_duration_secs(std::env::var(MAX_VIDEO_DURATION_SECS_VAR))
+}
+
+fn parse_max_video_duration_secs(
+    raw: Result<String, std::env::VarError>,
+) -> Result<u32, ConfigError> {
+    const NAME: &str = MAX_VIDEO_DURATION_SECS_VAR;
+    match raw {
+        Ok(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|secs| *secs > 0)
+            .ok_or_else(|| {
+                ConfigError::InvalidValue(format!(
+                    "{NAME} must be a positive integer no greater than {}",
+                    u32::MAX
+                ))
+            }),
+        Err(std::env::VarError::NotPresent) => {
+            Ok(buzz_media::config::DEFAULT_MAX_VIDEO_DURATION_SECS)
+        }
+        Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidValue(format!(
+            "{NAME} must be valid Unicode"
         ))),
     }
 }
@@ -488,6 +626,31 @@ fn parse_operator_api_origin(raw: &str) -> Result<String, ConfigError> {
     Ok(raw.trim_end_matches('/').to_string())
 }
 
+fn parse_webhook_gateway_api(raw: &str) -> Result<String, ConfigError> {
+    url::Url::parse(raw)
+        .ok()
+        .filter(|url| {
+            url.scheme() == "https"
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+        .map(|url| url.origin().ascii_serialization())
+        .ok_or_else(|| {
+            ConfigError::InvalidValue(
+                "BUZZ_WEBHOOK_GATEWAY_API must be an https origin with no credentials, path, query, or fragment"
+                    .to_string(),
+            )
+        })
+}
+
+/// The gateway's platform-neutral delivery route, and its APNs-named alias,
+/// which gateways keep serving until relays have moved to the neutral route.
+const PUSH_GATEWAY_DELIVERY_PATHS: [&str; 2] = ["/v1/deliveries", "/v1/deliveries/apns"];
+
 fn parse_push_gateway_delivery_url(raw: &str) -> Result<url::Url, ConfigError> {
     let url = url::Url::parse(raw.trim()).map_err(|e| {
         ConfigError::InvalidValue(format!(
@@ -499,12 +662,12 @@ fn parse_push_gateway_delivery_url(raw: &str) -> Result<url::Url, ConfigError> {
         || (url.scheme() == "https" && url.port().is_some())
         || !url.username().is_empty()
         || url.password().is_some()
-        || url.path() != "/v1/deliveries/apns"
+        || !PUSH_GATEWAY_DELIVERY_PATHS.contains(&url.path())
         || url.query().is_some()
         || url.fragment().is_some()
     {
         return Err(ConfigError::InvalidValue(
-            "BUZZ_PUSH_GATEWAY_DELIVERY_URL must be an exact HTTP(S) /v1/deliveries/apns URL without credentials, query, or fragment; explicit ports are supported only for HTTP"
+            "BUZZ_PUSH_GATEWAY_DELIVERY_URL must be an exact HTTP(S) /v1/deliveries (or the older /v1/deliveries/apns) URL without credentials, query, or fragment; explicit ports are supported only for HTTP"
                 .to_string(),
         ));
     }
@@ -563,7 +726,7 @@ fn parse_operator_listener_delivery_urls(
     Ok(endpoints)
 }
 
-fn parse_bool(name: &str, default: bool) -> Result<bool, ConfigError> {
+pub(crate) fn parse_bool(name: &str, default: bool) -> Result<bool, ConfigError> {
     match std::env::var(name) {
         Err(std::env::VarError::NotPresent) => Ok(default),
         Err(error) => Err(ConfigError::InvalidValue(format!(
@@ -576,6 +739,19 @@ fn parse_bool(name: &str, default: bool) -> Result<bool, ConfigError> {
                 "{name} must be true or false"
             ))),
         },
+    }
+}
+
+fn parse_workflow_agent_mentions() -> Result<buzz_workflow::AgentMentions, ConfigError> {
+    const NAME: &str = "BUZZ_WORKFLOW_AGENT_MENTIONS";
+    match std::env::var(NAME) {
+        Err(std::env::VarError::NotPresent) => Ok(buzz_workflow::AgentMentions::Any),
+        Err(error) => Err(ConfigError::InvalidValue(format!(
+            "{NAME} must be valid UTF-8: {error}"
+        ))),
+        Ok(value) => value
+            .parse()
+            .map_err(|error| ConfigError::InvalidValue(format!("{NAME}: {error}"))),
     }
 }
 
@@ -663,15 +839,27 @@ impl Config {
             })?,
             Err(_) => 0,
         };
-        let usage_metrics_replica_max_age_ms =
-            match std::env::var("BUZZ_USAGE_METRICS_REPLICA_MAX_AGE_MS") {
-                Ok(raw) => raw.trim().parse::<u64>().map_err(|_| {
-                    ConfigError::InvalidValue(
-                        "BUZZ_USAGE_METRICS_REPLICA_MAX_AGE_MS must be a non-negative integer"
-                            .to_string(),
-                    )
-                })?,
-                Err(_) => 30_000,
+
+        // Fence heartbeat interval: unset or empty selects the default. An
+        // out-of-range value fails startup rather than being clamped, so the
+        // deployed cadence is always the configured one.
+        let replica_fence_probe_interval_ms =
+            match std::env::var("BUZZ_REPLICA_FENCE_PROBE_INTERVAL_MS") {
+                Ok(raw) if !raw.trim().is_empty() => {
+                    let min = buzz_db::replica_fence::MIN_PROBE_INTERVAL.as_millis() as u64;
+                    let max = buzz_db::replica_fence::MAX_PROBE_INTERVAL.as_millis() as u64;
+                    raw.trim()
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|ms| (min..=max).contains(ms))
+                        .ok_or_else(|| {
+                            ConfigError::InvalidValue(format!(
+                                "BUZZ_REPLICA_FENCE_PROBE_INTERVAL_MS must be an integer \
+                                 between {min} and {max}"
+                            ))
+                        })?
+                }
+                _ => 0,
             };
 
         // Drain jitter: 0 = off (default). Clamp oversized values so every
@@ -696,12 +884,6 @@ impl Config {
         let redis_url =
             std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
 
-        let redis_pool_size = std::env::var("BUZZ_REDIS_POOL_SIZE")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(16);
-
         let db_pool_size = std::env::var("BUZZ_DB_POOL_SIZE")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
@@ -712,6 +894,24 @@ impl Config {
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| v > 0);
+
+        let db_primary_search_pool_size = std::env::var("BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok());
+
+        let db_read_pool_min = std::env::var("BUZZ_DB_READ_POOL_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0);
+
+        let db_max_lifetime_secs = std::env::var("BUZZ_DB_MAX_LIFETIME_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0);
+
+        let db_max_lifetime_jitter_secs = std::env::var("BUZZ_DB_MAX_LIFETIME_JITTER_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
 
         let relay_url =
             std::env::var("RELAY_URL").unwrap_or_else(|_| "ws://localhost:3000".to_string());
@@ -733,6 +933,12 @@ impl Config {
                 }
                 Ok(value)
             })
+            .transpose()?;
+
+        let webhook_gateway_api = std::env::var("BUZZ_WEBHOOK_GATEWAY_API")
+            .ok()
+            .filter(|raw| !raw.trim().is_empty())
+            .map(|raw| parse_webhook_gateway_api(raw.trim()))
             .transpose()?;
 
         let max_connections = std::env::var("BUZZ_MAX_CONNECTIONS")
@@ -760,6 +966,9 @@ impl Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(15);
+
+        let client_ip_header =
+            parse_client_ip_header(&std::env::var("BUZZ_CLIENT_IP_HEADER").unwrap_or_default())?;
 
         let require_auth_token = std::env::var("BUZZ_REQUIRE_AUTH_TOKEN")
             .map(|v| v == "true" || v == "1")
@@ -852,6 +1061,24 @@ impl Config {
             .map(|raw| parse_operator_api_origin(&raw))
             .transpose()?;
 
+        let multi_community_relay = match std::env::var("BUZZ_MULTI_COMMUNITY_RELAY") {
+            Ok(value) => value.parse::<bool>().map_err(|_| {
+                ConfigError::InvalidValue(
+                    "BUZZ_MULTI_COMMUNITY_RELAY must be true or false".to_string(),
+                )
+            })?,
+            Err(std::env::VarError::NotPresent) => true,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(ConfigError::InvalidValue(
+                    "BUZZ_MULTI_COMMUNITY_RELAY must be true or false".to_string(),
+                ))
+            }
+        };
+        if !multi_community_relay && crate::tenant::relay_url_authority(&relay_url).is_empty() {
+            return Err(ConfigError::InvalidValue(
+                "RELAY_URL must have a host when BUZZ_MULTI_COMMUNITY_RELAY=false".to_owned(),
+            ));
+        }
         let relay_operator_pubkeys = match std::env::var("RELAY_OPERATOR_PUBKEYS") {
             Ok(raw) => {
                 let mut pubkeys = Vec::new();
@@ -901,6 +1128,42 @@ impl Config {
                 )));
             }
         };
+        let storage_usage_delivery_url = match std::env::var("BUZZ_STORAGE_USAGE_URL") {
+            Ok(raw) => Some(
+                crate::storage_usage_delivery::parse_delivery_url(&raw)
+                    .map_err(ConfigError::InvalidValue)?,
+            ),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => {
+                return Err(ConfigError::InvalidValue(format!(
+                    "BUZZ_STORAGE_USAGE_URL must be valid UTF-8: {error}"
+                )));
+            }
+        };
+        let opensearch = buzz_search::opensearch::OpenSearchConfig::parse_parts(
+            optional_utf8_env("BUZZ_OPENSEARCH_URL")?,
+            optional_utf8_env("BUZZ_OPENSEARCH_USERNAME")?,
+            optional_utf8_env("BUZZ_OPENSEARCH_PASSWORD")?,
+        )
+        .map_err(ConfigError::InvalidValue)?;
+        let aws_region = match optional_utf8_env("AWS_REGION")? {
+            Some(region) if !region.trim().is_empty() => Some(region),
+            _ => optional_utf8_env("AWS_DEFAULT_REGION")?,
+        };
+        let opensearch = buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
+            opensearch,
+            optional_utf8_env("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE")?,
+            optional_utf8_env("BUZZ_OPENSEARCH_AWS_REGION")?,
+            aws_region,
+        )
+        .map_err(ConfigError::InvalidValue)?;
+        let search_indexer_workers =
+            parse_search_indexer_workers(optional_utf8_env("BUZZ_SEARCH_INDEXER_WORKERS")?)
+                .map_err(ConfigError::InvalidValue)?;
+        if opensearch.is_some() {
+            check_indexer_workers_fit_pool(search_indexer_workers, db_pool_size)
+                .map_err(ConfigError::InvalidValue)?;
+        }
         if !operator_listener_delivery_urls.is_empty() && relay_operator_api_origin.is_none() {
             error!(
                 "BUZZ_OPERATOR_LISTENERS is set but RELAY_OPERATOR_API_ORIGIN is not — operator-listener registration requests will reject every request until RELAY_OPERATOR_API_ORIGIN is set"
@@ -953,9 +1216,10 @@ impl Config {
         );
         let partition_manager_create_enabled =
             parse_bool("BUZZ_PARTITION_MANAGER_CREATE_ENABLED", true)?;
-        // Off by default: each environment opts in after its canary.
+        // On by default: a fresh install's migrated catch-all covers months
+        // from 2026-07, and only advancement replaces it with monthlies.
         let partition_manager_advance_enabled =
-            parse_bool("BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED", false)?;
+            parse_bool("BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED", true)?;
 
         let s3_addressing_style = match std::env::var("BUZZ_S3_ADDRESSING_STYLE") {
             Ok(value) => value.parse().map_err(ConfigError::InvalidValue)?,
@@ -965,6 +1229,15 @@ impl Config {
                     "BUZZ_S3_ADDRESSING_STYLE must be valid Unicode and one of 'path' or 'virtual'"
                         .to_string(),
                 ));
+            }
+        };
+        let media_read_mode = match std::env::var("BUZZ_MEDIA_READ_MODE") {
+            Ok(value) => value.parse().map_err(ConfigError::InvalidValue)?,
+            Err(std::env::VarError::NotPresent) => crate::api::media_access::MediaReadMode::Off,
+            Err(_) => {
+                return Err(ConfigError::InvalidValue(
+                    "BUZZ_MEDIA_READ_MODE must be valid Unicode".into(),
+                ))
             }
         };
         let media = buzz_media::MediaConfig {
@@ -991,6 +1264,7 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(500 * 1024 * 1024),
+            max_video_duration_secs: max_video_duration_secs_from_env()?,
             max_file_bytes: std::env::var("BUZZ_MAX_FILE_BYTES")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1185,6 +1459,8 @@ impl Config {
         let privacy_markdown = read_policy_markdown("BUZZ_PRIVACY_POLICY_MARKDOWN")?;
         let age_attestation_required = parse_optional_bool("BUZZ_AGE_ATTESTATION_REQUIRED")?;
         let audit_enabled = parse_bool("BUZZ_AUDIT_ENABLED", true)?;
+        let groups_enabled = parse_bool("BUZZ_GROUPS_ENABLED", true)?;
+        let workflow_agent_mentions = parse_workflow_agent_mentions()?;
         let join_policy = if terms_markdown.is_none()
             && privacy_markdown.is_none()
             && !age_attestation_required
@@ -1399,22 +1675,31 @@ impl Config {
             database_url,
             read_database_url,
             replica_read_max_age_ms,
-            usage_metrics_replica_max_age_ms,
+            replica_fence_probe_interval_ms,
             drain_jitter_ms,
             redis_url,
-            redis_pool_size,
             db_pool_size,
             db_read_pool_size,
+            db_primary_search_pool_size,
+            db_read_pool_min,
+            db_max_lifetime_secs,
+            db_max_lifetime_jitter_secs,
             relay_url,
             pairing_relay_url,
+            webhook_gateway_api,
             max_connections,
             max_concurrent_handlers,
             send_buffer_size,
             max_frame_bytes,
             slow_client_grace_limit,
+            client_ip_header,
             auth,
             require_auth_token,
             buzz_v1_enabled,
+            membership_snapshot_enabled: std::env::var("BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED")
+                .is_ok_and(|v| v == "true"),
+            membership_public_enabled: std::env::var("BUZZ_MEMBERSHIP_PUBLIC_ENABLED")
+                .is_ok_and(|v| v == "true"),
             buzz_v1_retention_seconds,
             cors_origins,
             relay_private_key,
@@ -1432,14 +1717,22 @@ impl Config {
             relay_owner_pubkey,
             relay_operator_api_origin,
             relay_operator_pubkeys,
+            multi_community_relay,
             operator_listener_delivery_urls,
+            storage_usage_delivery_url,
+            opensearch,
+            search_indexer_workers,
             allow_nip_oa_auth,
             klipy,
             media,
+            media_read_mode,
             media_max_concurrent_uploads,
             media_max_concurrent_uploads_per_pubkey,
             media_uploads_per_minute,
             audit_enabled,
+            groups_enabled,
+            workflow_agent_mentions,
+            workflow_allow_http_webhooks: parse_optional_bool("BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS")?,
             ephemeral_ttl_override,
             git_repo_path,
             git_pack_cache_path,
@@ -1456,10 +1749,12 @@ impl Config {
             push_gateway_timeout,
             operator_listener_timeout,
             join_policy,
+            invite_v1_invalid_after: invite_v1_cutoff_from_env()?,
             admin,
             web_dir,
             serve_git_web_gui,
             nip_fi_provision_binding,
+            nip_fi_changes: parse_bool("BUZZ_NIP_FI_CHANGES", false)?,
             nip_fi_resolver_bounds,
             nip_fi,
         })
@@ -1493,9 +1788,102 @@ impl Config {
     }
 }
 
+/// An environment variable that must be UTF-8 if set.
+fn optional_utf8_env(name: &str) -> Result<Option<String>, ConfigError> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(ConfigError::InvalidValue(format!(
+            "{name} must be valid UTF-8: {error}"
+        ))),
+    }
+}
+
+/// Parse the search indexer worker count: a whole number from 1 to 32,
+/// default 1.
+fn parse_search_indexer_workers(value: Option<String>) -> Result<usize, String> {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return Ok(1);
+    };
+    value
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|workers| (1..=32).contains(workers))
+        .ok_or_else(|| "BUZZ_SEARCH_INDEXER_WORKERS must be a whole number from 1 to 32".into())
+}
+
+/// Each indexer worker holds a database connection for the length of a bulk
+/// request, so more workers than half the pool can leave the relay's own
+/// requests waiting for a connection whenever the cluster is slow.
+fn check_indexer_workers_fit_pool(workers: usize, pool_size: u32) -> Result<(), String> {
+    if workers.saturating_mul(2) <= pool_size as usize {
+        return Ok(());
+    }
+    Err(format!(
+        "BUZZ_SEARCH_INDEXER_WORKERS ({workers}) must be at most half of BUZZ_DB_POOL_SIZE \
+         ({pool_size}): each worker holds a database connection while it writes to OpenSearch"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_indexer_workers_default_to_one_and_are_bounded() {
+        let some = |value: &str| Some(value.to_string());
+        assert_eq!(parse_search_indexer_workers(None), Ok(1));
+        assert_eq!(parse_search_indexer_workers(some(" ")), Ok(1));
+        assert_eq!(parse_search_indexer_workers(some("4")), Ok(4));
+        for invalid in ["0", "33", "-1", "two"] {
+            assert!(
+                parse_search_indexer_workers(some(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(check_indexer_workers_fit_pool(8, 16).is_ok());
+        assert!(check_indexer_workers_fit_pool(8, 15).is_err());
+    }
+
+    #[test]
+    fn opensearch_from_env_needs_only_url() {
+        let _guards = env_guards();
+        let vars = [
+            "BUZZ_OPENSEARCH_URL",
+            "BUZZ_OPENSEARCH_USERNAME",
+            "BUZZ_OPENSEARCH_PASSWORD",
+            "BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE",
+            "BUZZ_OPENSEARCH_AWS_REGION",
+        ];
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = vars
+            .iter()
+            .map(|&name| (name, std::env::var_os(name)))
+            .collect();
+        for &name in &vars {
+            std::env::remove_var(name);
+        }
+
+        let unset = Config::from_env();
+        std::env::set_var("BUZZ_OPENSEARCH_URL", "http://localhost:9200");
+        let with_url = Config::from_env();
+
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+
+        assert!(unset.expect("config without URL").opensearch.is_none());
+        let opensearch = with_url
+            .expect("config with BUZZ_OPENSEARCH_URL alone")
+            .opensearch
+            .expect("opensearch enabled");
+        assert_eq!(opensearch.url, "http://localhost:9200/");
+        assert!(opensearch.basic_auth.is_none());
+        assert!(opensearch.aws_sigv4.is_none());
+    }
 
     #[test]
     fn klipy_config_debug_redacts_the_api_key() {
@@ -1530,6 +1918,92 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cfg = ENV_MUTEX.lock().unwrap();
         (fi, cfg)
+    }
+
+    #[test]
+    fn nip_fi_changes_are_explicitly_default_off() {
+        let (_fi, _cfg) = env_guards();
+        let before = std::env::var("BUZZ_NIP_FI_CHANGES").ok();
+        std::env::remove_var("BUZZ_NIP_FI_CHANGES");
+        assert!(!Config::from_env().unwrap().nip_fi_changes);
+        for value in ["true", "TRUE", "1", "on", " On "] {
+            std::env::set_var("BUZZ_NIP_FI_CHANGES", value);
+            assert!(Config::from_env().unwrap().nip_fi_changes, "{value}");
+        }
+        for value in ["false", "FALSE", "0", "off", "", " Off "] {
+            std::env::set_var("BUZZ_NIP_FI_CHANGES", value);
+            assert!(!Config::from_env().unwrap().nip_fi_changes, "{value}");
+        }
+        std::env::set_var("BUZZ_NIP_FI_CHANGES", "treu");
+        assert!(
+            matches!(Config::from_env(), Err(ConfigError::InvalidValue(message))
+            if message.contains("BUZZ_NIP_FI_CHANGES must be true or false"))
+        );
+        match before {
+            Some(value) => std::env::set_var("BUZZ_NIP_FI_CHANGES", value),
+            None => std::env::remove_var("BUZZ_NIP_FI_CHANGES"),
+        }
+    }
+
+    #[test]
+    fn max_video_duration_parse_defaults_and_rejects_bad_values() {
+        use std::env::VarError;
+        assert_eq!(
+            parse_max_video_duration_secs(Err(VarError::NotPresent)).unwrap(),
+            1800
+        );
+        assert_eq!(
+            parse_max_video_duration_secs(Ok("3600".into())).unwrap(),
+            3600
+        );
+        assert_eq!(
+            parse_max_video_duration_secs(Ok("4294967295".into())).unwrap(),
+            u32::MAX
+        );
+        // Invalid values are checked through the pure parser so no test ever
+        // puts an invalid value into the shared process environment.
+        for invalid in ["0", "-1", "30m", "", " 60", "4294967296"] {
+            assert!(
+                matches!(
+                    parse_max_video_duration_secs(Ok(invalid.into())),
+                    Err(ConfigError::InvalidValue(message))
+                    if message.contains(MAX_VIDEO_DURATION_SECS_VAR)
+                ),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    /// Restores one environment variable on drop, including after a failed
+    /// assertion.
+    struct RestoreEnv {
+        name: &'static str,
+        before: Option<String>,
+    }
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.before.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    #[test]
+    fn config_from_env_reads_max_video_duration() {
+        let (_fi, _cfg) = env_guards();
+        let _restore = RestoreEnv {
+            name: MAX_VIDEO_DURATION_SECS_VAR,
+            before: std::env::var(MAX_VIDEO_DURATION_SECS_VAR).ok(),
+        };
+        // Only valid values go into the environment: other tests may call
+        // `Config::from_env()` without these locks.
+        std::env::set_var(MAX_VIDEO_DURATION_SECS_VAR, "3600");
+        assert_eq!(
+            Config::from_env().unwrap().media.max_video_duration_secs,
+            3600
+        );
     }
 
     // The three `source=database` startup guards. Mutation: dropping any one
@@ -1663,20 +2137,42 @@ mod tests {
     }
 
     #[test]
+    fn multi_community_relay_is_strict_and_default_enabled() {
+        let _guards = env_guards();
+        std::env::remove_var("BUZZ_MULTI_COMMUNITY_RELAY");
+        assert!(Config::from_env().expect("unset").multi_community_relay);
+        for (value, expected) in [("false", false), ("true", true)] {
+            std::env::set_var("BUZZ_MULTI_COMMUNITY_RELAY", value);
+            let config = Config::from_env();
+            std::env::remove_var("BUZZ_MULTI_COMMUNITY_RELAY");
+            assert_eq!(
+                config.expect("valid policy").multi_community_relay,
+                expected
+            );
+        }
+        for value in ["", "FALSE", "1", "typo"] {
+            std::env::set_var("BUZZ_MULTI_COMMUNITY_RELAY", value);
+            let result = Config::from_env();
+            std::env::remove_var("BUZZ_MULTI_COMMUNITY_RELAY");
+            assert!(matches!(result, Err(ConfigError::InvalidValue(ref message))
+                if message.contains("BUZZ_MULTI_COMMUNITY_RELAY")));
+        }
+    }
+
+    #[test]
     fn defaults_are_valid() {
         let _guards = env_guards();
         let config = Config::from_env().expect("default config");
         assert!(config.bind_addr.port() > 0);
         assert!(!config.database_url.is_empty());
         assert!(!config.redis_url.is_empty());
-        assert_eq!(config.redis_pool_size, 16);
         assert_eq!(config.db_pool_size, 50);
         assert!(config.max_connections > 0);
         assert!(config.send_buffer_size > 0);
         assert_eq!(config.max_frame_bytes, DEFAULT_MAX_FRAME_BYTES);
         assert_eq!(config.partition_audit_interval, Duration::from_secs(900));
         assert!(config.partition_manager_create_enabled);
-        assert!(!config.partition_manager_advance_enabled);
+        assert!(config.partition_manager_advance_enabled);
         assert!(config.slow_client_grace_limit > 0);
         assert!(
             !config.pubkey_allowlist_enabled,
@@ -1692,7 +2188,7 @@ mod tests {
         );
         assert!(
             config.relay_operator_pubkeys.is_empty(),
-            "relay_operator_pubkeys should default empty (provisioning disabled)"
+            "relay_operator_pubkeys should default empty"
         );
         assert!(
             !config.allow_nip_oa_auth,
@@ -1757,8 +2253,6 @@ mod tests {
         values: &[(&str, Option<&str>)],
     ) -> (Result<Config, ConfigError>, String) {
         use std::sync::{Arc, Mutex};
-
-        let _tracing = crate::test_support::tracing_dispatch_lock();
 
         #[derive(Clone)]
         struct CapturingMakeWriter {
@@ -1835,6 +2329,10 @@ mod tests {
 
     #[test]
     fn admin_token_set_is_ignored_and_warns_at_startup() {
+        // Tracing lock before the env locks: other tests hold the tracing lock
+        // while `Config::for_test()` takes `NIP_FI_ENV_LOCK`, so the reverse
+        // order here deadlocks the suite.
+        let _tracing = crate::test_support::tracing_dispatch_lock();
         let _guards = env_guards();
         // Token authentication was removed. A lingering BUZZ_ADMIN_TOKEN with a
         // host is ignored (logged as a warning) and never changes the resolved
@@ -1962,6 +2460,10 @@ mod tests {
 
     #[test]
     fn admin_token_without_a_host_is_ignored_and_warns() {
+        // Tracing lock before the env locks: other tests hold the tracing lock
+        // while `Config::for_test()` takes `NIP_FI_ENV_LOCK`, so the reverse
+        // order here deadlocks the suite.
+        let _tracing = crate::test_support::tracing_dispatch_lock();
         let _guards = env_guards();
         // Even without BUZZ_ADMIN_HOST, a lingering BUZZ_ADMIN_TOKEN is ignored
         // (logged as a warning) — token auth was removed and the admin surface
@@ -2182,7 +2684,7 @@ mod tests {
     }
 
     #[test]
-    fn partition_manager_advance_is_opt_in_and_parses_strictly() {
+    fn partition_manager_advance_defaults_on_and_parses_strictly() {
         let _guards = env_guards();
         let previous = std::env::var_os("BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED");
 
@@ -2190,6 +2692,8 @@ mod tests {
         let default = Config::from_env().expect("default config");
         std::env::set_var("BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED", " TRUE ");
         let enabled = Config::from_env().expect("enabled config");
+        std::env::set_var("BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED", "false");
+        let disabled = Config::from_env().expect("disabled config");
         std::env::set_var("BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED", "enable-maybe");
         let invalid = Config::from_env();
 
@@ -2199,8 +2703,9 @@ mod tests {
             std::env::remove_var("BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED");
         }
 
-        assert!(!default.partition_manager_advance_enabled);
+        assert!(default.partition_manager_advance_enabled);
         assert!(enabled.partition_manager_advance_enabled);
+        assert!(!disabled.partition_manager_advance_enabled);
         assert!(matches!(
             invalid,
             Err(ConfigError::InvalidValue(ref message))
@@ -2264,31 +2769,6 @@ mod tests {
     }
 
     #[test]
-    fn redis_pool_size_env_override_and_invalid_fallback() {
-        let _guards = env_guards();
-        let previous = std::env::var_os("BUZZ_REDIS_POOL_SIZE");
-
-        std::env::set_var("BUZZ_REDIS_POOL_SIZE", "32");
-        let overridden = Config::from_env().expect("config").redis_pool_size;
-
-        std::env::set_var("BUZZ_REDIS_POOL_SIZE", "0");
-        let zero = Config::from_env().expect("config").redis_pool_size;
-
-        std::env::set_var("BUZZ_REDIS_POOL_SIZE", "not-a-number");
-        let junk = Config::from_env().expect("config").redis_pool_size;
-
-        if let Some(value) = previous {
-            std::env::set_var("BUZZ_REDIS_POOL_SIZE", value);
-        } else {
-            std::env::remove_var("BUZZ_REDIS_POOL_SIZE");
-        }
-
-        assert_eq!(overridden, 32);
-        assert_eq!(zero, 16, "zero must fall back to the default");
-        assert_eq!(junk, 16, "unparsable value must fall back to the default");
-    }
-
-    #[test]
     fn db_pool_size_env_override_and_invalid_fallback() {
         let _guards = env_guards();
         let previous = std::env::var_os("BUZZ_DB_POOL_SIZE");
@@ -2340,6 +2820,56 @@ mod tests {
         assert_eq!(overridden, Some(40));
         assert_eq!(zero, None, "zero must fall back to inheriting");
         assert_eq!(junk, None, "unparsable value must fall back to inheriting");
+    }
+
+    #[test]
+    fn db_pool_tuning_env_overrides_and_invalid_fallback() {
+        let _guards = env_guards();
+        let keys = [
+            "BUZZ_DB_READ_POOL_MIN",
+            "BUZZ_DB_MAX_LIFETIME_SECS",
+            "BUZZ_DB_MAX_LIFETIME_JITTER_SECS",
+        ];
+        let previous: Vec<_> = keys.iter().map(std::env::var_os).collect();
+        let read = |values: [Option<&str>; 3]| {
+            for (key, value) in keys.iter().zip(values) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            let config = Config::from_env().expect("config");
+            (
+                config.db_read_pool_min,
+                config.db_max_lifetime_secs,
+                config.db_max_lifetime_jitter_secs,
+            )
+        };
+
+        let unset = read([None, None, None]);
+        let overridden = read([Some("30"), Some(" 600 "), Some("120")]);
+        let zero = read([Some("0"), Some("0"), Some("0")]);
+        let junk = read([Some("x"), Some("-5"), Some("soon")]);
+
+        for (key, value) in keys.iter().zip(previous) {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+
+        assert_eq!(
+            unset,
+            (None, None, None),
+            "unset keeps the buzz-db defaults"
+        );
+        assert_eq!(overridden, (Some(30), Some(600), Some(120)));
+        assert_eq!(
+            zero,
+            (None, None, Some(0)),
+            "zero floor and lifetime fall back; zero jitter disables it"
+        );
+        assert_eq!(junk, (None, None, None), "unparsable values fall back");
     }
 
     #[test]
@@ -2423,32 +2953,41 @@ mod tests {
     }
 
     #[test]
-    fn usage_metrics_replica_budget_defaults_on_independently_of_serving_reads() {
-        let _guard = ENV_MUTEX.lock().unwrap();
-        let previous_usage = std::env::var_os("BUZZ_USAGE_METRICS_REPLICA_MAX_AGE_MS");
-        let previous_serving = std::env::var_os("BUZZ_REPLICA_READ_MAX_AGE_MS");
+    fn replica_fence_probe_interval_defaults_and_rejects_out_of_range() {
+        let _guards = env_guards();
+        let previous = std::env::var_os("BUZZ_REPLICA_FENCE_PROBE_INTERVAL_MS");
+        let read = |value: Option<&str>| {
+            match value {
+                Some(value) => std::env::set_var("BUZZ_REPLICA_FENCE_PROBE_INTERVAL_MS", value),
+                None => std::env::remove_var("BUZZ_REPLICA_FENCE_PROBE_INTERVAL_MS"),
+            }
+            Config::from_env().map(|config| config.replica_fence_probe_interval_ms)
+        };
 
-        std::env::remove_var("BUZZ_USAGE_METRICS_REPLICA_MAX_AGE_MS");
-        std::env::remove_var("BUZZ_REPLICA_READ_MAX_AGE_MS");
-        let defaults = Config::from_env().expect("config");
+        let unset = read(None);
+        let empty = read(Some(" "));
+        let set = read(Some("500"));
+        let rejected =
+            ["soon", "0", "299", "10001", "-400"].map(|value| (value, read(Some(value))));
 
-        std::env::set_var("BUZZ_USAGE_METRICS_REPLICA_MAX_AGE_MS", "0");
-        let disabled = Config::from_env().expect("config");
-
-        if let Some(value) = previous_usage {
-            std::env::set_var("BUZZ_USAGE_METRICS_REPLICA_MAX_AGE_MS", value);
+        if let Some(value) = previous {
+            std::env::set_var("BUZZ_REPLICA_FENCE_PROBE_INTERVAL_MS", value);
         } else {
-            std::env::remove_var("BUZZ_USAGE_METRICS_REPLICA_MAX_AGE_MS");
-        }
-        if let Some(value) = previous_serving {
-            std::env::set_var("BUZZ_REPLICA_READ_MAX_AGE_MS", value);
-        } else {
-            std::env::remove_var("BUZZ_REPLICA_READ_MAX_AGE_MS");
+            std::env::remove_var("BUZZ_REPLICA_FENCE_PROBE_INTERVAL_MS");
         }
 
-        assert_eq!(defaults.replica_read_max_age_ms, 0);
-        assert_eq!(defaults.usage_metrics_replica_max_age_ms, 30_000);
-        assert_eq!(disabled.usage_metrics_replica_max_age_ms, 0);
+        assert_eq!(unset.expect("unset"), 0, "unset selects the default");
+        assert_eq!(empty.expect("empty"), 0, "empty selects the default");
+        assert_eq!(set.expect("set"), 500);
+        for (value, result) in rejected {
+            match result {
+                Err(ConfigError::InvalidValue(message)) => assert!(
+                    message.contains("BUZZ_REPLICA_FENCE_PROBE_INTERVAL_MS"),
+                    "{value}: {message}"
+                ),
+                other => panic!("{value} must fail startup, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -2517,6 +3056,77 @@ mod tests {
             std::env::set_var("BUZZ_AUDIT_ENABLED", value);
         } else {
             std::env::remove_var("BUZZ_AUDIT_ENABLED");
+        }
+    }
+
+    #[test]
+    fn group_creation_defaults_on_and_accepts_explicit_off() {
+        const NAME: &str = "BUZZ_GROUPS_ENABLED";
+        let _guards = env_guards();
+        let previous = std::env::var_os(NAME);
+        for (value, expected) in [(None, true), (Some("true"), true), (Some("false"), false)] {
+            match value {
+                Some(value) => std::env::set_var(NAME, value),
+                None => std::env::remove_var(NAME),
+            }
+            assert_eq!(Config::from_env().unwrap().groups_enabled, expected);
+        }
+        std::env::set_var(NAME, "sometimes");
+        let invalid = Config::from_env();
+        match previous {
+            Some(value) => std::env::set_var(NAME, value),
+            None => std::env::remove_var(NAME),
+        }
+        assert!(matches!(
+            invalid,
+            Err(ConfigError::InvalidValue(ref message)) if message.contains(NAME)
+        ));
+    }
+
+    #[test]
+    fn workflow_http_webhooks_require_operator_opt_in() {
+        const NAME: &str = "BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS";
+        let _guards = env_guards();
+        let previous = std::env::var_os(NAME);
+        for (value, expected) in [(None, false), (Some("false"), false), (Some("true"), true)] {
+            match value {
+                Some(value) => std::env::set_var(NAME, value),
+                None => std::env::remove_var(NAME),
+            }
+            assert_eq!(
+                Config::from_env().unwrap().workflow_allow_http_webhooks,
+                expected
+            );
+        }
+        match previous {
+            Some(value) => std::env::set_var(NAME, value),
+            None => std::env::remove_var(NAME),
+        }
+    }
+
+    #[test]
+    fn workflow_agent_mentions_defaults_to_any_and_rejects_other_values() {
+        use buzz_workflow::AgentMentions;
+        const NAME: &str = "BUZZ_WORKFLOW_AGENT_MENTIONS";
+        let _guards = env_guards();
+        let previous = std::env::var_os(NAME);
+        std::env::remove_var(NAME);
+        assert_eq!(parse_workflow_agent_mentions().unwrap(), AgentMentions::Any);
+        std::env::set_var(NAME, "any");
+        assert_eq!(parse_workflow_agent_mentions().unwrap(), AgentMentions::Any);
+        std::env::set_var(NAME, "owner");
+        assert_eq!(
+            parse_workflow_agent_mentions().unwrap(),
+            AgentMentions::Owner
+        );
+        for invalid in ["true", "", "OWNER"] {
+            std::env::set_var(NAME, invalid);
+            assert!(parse_workflow_agent_mentions().is_err(), "{invalid:?}");
+        }
+        if let Some(value) = previous {
+            std::env::set_var(NAME, value);
+        } else {
+            std::env::remove_var(NAME);
         }
     }
 
@@ -2687,7 +3297,7 @@ mod tests {
 
         std::env::set_var(
             "BUZZ_PUSH_GATEWAY_DELIVERY_URL",
-            "https://push.example/v1/deliveries/apns",
+            "https://push.example/v1/deliveries",
         );
         let config = Config::from_env().expect("enabled push config");
         assert!(config.push_enabled);
@@ -2696,7 +3306,7 @@ mod tests {
                 .push_gateway_delivery_url
                 .as_ref()
                 .map(url::Url::as_str),
-            Some("https://push.example/v1/deliveries/apns")
+            Some("https://push.example/v1/deliveries")
         );
 
         std::env::set_var("BUZZ_PUSH_GATEWAY_DELIVERY_URL", "");
@@ -2743,16 +3353,30 @@ mod tests {
 
     #[test]
     fn push_gateway_url_is_exact_and_fail_closed() {
-        assert!(parse_push_gateway_delivery_url("https://push.example/v1/deliveries/apns").is_ok());
-        let delivery_url = "http://push.example:8080/v1/deliveries/apns";
-        assert_eq!(
-            parse_push_gateway_delivery_url(delivery_url)
-                .unwrap()
-                .as_str(),
-            delivery_url
-        );
-        assert!(parse_push_gateway_delivery_url("http://push-gateway/v1/deliveries/apns").is_ok());
+        for delivery_url in [
+            "https://push.example/v1/deliveries",
+            "https://push.example/v1/deliveries/apns",
+            "http://push.example:8080/v1/deliveries",
+            "http://push.example:8080/v1/deliveries/apns",
+            "http://push-gateway/v1/deliveries",
+            "http://push-gateway/v1/deliveries/apns",
+        ] {
+            assert_eq!(
+                parse_push_gateway_delivery_url(delivery_url)
+                    .unwrap()
+                    .as_str(),
+                delivery_url
+            );
+        }
         for invalid in [
+            "http://push-gateway:8080/v1/deliveries?token=x",
+            "http://user@push-gateway:8080/v1/deliveries",
+            "http://push-gateway:8080/v1/deliveries#fragment",
+            "https://push.example:8443/v1/deliveries",
+            "https://push.example/v1/deliveries/",
+            "https://push.example/v1/deliveries?token=x",
+            "https://user@push.example/v1/deliveries",
+            "https://push.example/v1/deliveries/other",
             "ftp://push.example/v1/deliveries/apns",
             "http://push-gateway:8080/v1/deliveries/apns?token=x",
             "http://user@push-gateway:8080/v1/deliveries/apns",
@@ -2908,6 +3532,17 @@ mod tests {
     }
 
     #[test]
+    fn client_ip_header_is_off_when_empty_and_case_insensitive() {
+        assert_eq!(parse_client_ip_header("").unwrap(), None);
+        assert_eq!(parse_client_ip_header("  ").unwrap(), None);
+        assert_eq!(
+            parse_client_ip_header(" CF-Connecting-IP ").unwrap(),
+            Some(axum::http::HeaderName::from_static("cf-connecting-ip"))
+        );
+        assert!(parse_client_ip_header("not a header").is_err());
+    }
+
+    #[test]
     fn invalid_bind_addr_returns_error() {
         assert!(matches!(
             parse_bind_addr("not-an-addr"),
@@ -2932,6 +3567,58 @@ mod tests {
             result,
             Err(ConfigError::InvalidValue(ref msg)) if msg.contains("BUZZ_PAIRING_RELAY_URL")
         ));
+    }
+
+    #[test]
+    fn webhook_gateway_api_accepts_only_bare_https_origins() {
+        let _guards = env_guards();
+        for (input, expected) in [
+            ("https://gateway.example.org", "https://gateway.example.org"),
+            (
+                " https://gateway.example.org/ ",
+                "https://gateway.example.org",
+            ),
+            (
+                "https://Gateway.Example.org:8443",
+                "https://gateway.example.org:8443",
+            ),
+        ] {
+            std::env::set_var("BUZZ_WEBHOOK_GATEWAY_API", input);
+            let config = Config::from_env().expect("config");
+            assert_eq!(
+                config.webhook_gateway_api.as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
+        for input in [
+            "http://gateway.example.org",
+            "https://gateway.example.org/v1",
+            "https://gateway.example.org/?x=1",
+            "https://gateway.example.org/#frag",
+            "https://user:pw@gateway.example.org",
+            "gateway.example.org",
+        ] {
+            std::env::set_var("BUZZ_WEBHOOK_GATEWAY_API", input);
+            let result = Config::from_env();
+            assert!(
+                matches!(
+                    result,
+                    Err(ConfigError::InvalidValue(ref msg)) if msg.contains("BUZZ_WEBHOOK_GATEWAY_API")
+                ),
+                "{input}"
+            );
+        }
+        std::env::set_var("BUZZ_WEBHOOK_GATEWAY_API", " ");
+        assert_eq!(
+            Config::from_env().expect("config").webhook_gateway_api,
+            None
+        );
+        std::env::remove_var("BUZZ_WEBHOOK_GATEWAY_API");
+        assert_eq!(
+            Config::from_env().expect("config").webhook_gateway_api,
+            None
+        );
     }
 
     #[test]
@@ -2984,5 +3671,29 @@ mod tests {
             matches!(result, Err(ConfigError::InvalidValue(ref msg)) if msg.contains("BUZZ_GIT_REPO_PATH")),
             "expected InvalidValue mentioning BUZZ_GIT_REPO_PATH, got {result:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod invite_cutoff_tests {
+    use super::*;
+
+    #[test]
+    fn cutoff_configuration_is_optional_and_strict() {
+        assert_eq!(parse_invite_v1_cutoff(None).unwrap(), None);
+        assert_eq!(
+            parse_invite_v1_cutoff(Some("1970-01-01T00:01:40Z")).unwrap(),
+            Some(100)
+        );
+        for raw in [
+            "",
+            "tomorrow",
+            "100",
+            "2026-10-10T00:00:00+01:00",
+            "1969-12-31T23:59:59Z",
+            "2026-10-10T00:00:00.1Z",
+        ] {
+            assert!(parse_invite_v1_cutoff(Some(raw)).is_err(), "{raw}");
+        }
     }
 }

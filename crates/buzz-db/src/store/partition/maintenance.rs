@@ -1,4 +1,4 @@
-//! Serialized, bounded partition DDL for `events` and `delivery_log`.
+//! Serialized, bounded partition DDL for `events`.
 //!
 //! The manager issues only two kinds of change: creating a month that no
 //! partition covers, and replacing an empty right-edge catch-all with
@@ -11,7 +11,8 @@
 //!    lock, then the catch-all, in the order writers take them, waiting only on
 //!    the parent and failing fast on any other contention;
 //! 3. re-audits under those locks and refuses if the plan changed; and
-//! 4. re-audits the changed catalog and verifies index and constraint
+//! 4. copies the parent's explicit table-level SELECT grants to new children;
+//! 5. re-audits the changed catalog and verifies index and constraint
 //!    inheritance before commit.
 //!
 //! A populated catch-all is always refused before any lock is taken: moving
@@ -22,7 +23,7 @@ use std::time::Duration;
 use chrono::{DateTime, Datelike, Utc};
 use serde::Serialize;
 use sqlx::{Connection, PgConnection, PgPool, Row};
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{
     add_months, audit_partition_catalog_at, audit_table_on, month_start, partition_name,
@@ -315,6 +316,38 @@ fn plan_maintenance(
     })
 }
 
+impl PartitionTableAudit {
+    /// Whether rows timestamped now route to an empty catch-all that a
+    /// maintenance pass under `policy` would replace.
+    ///
+    /// Only the current month counts: a catch-all that serves just the far
+    /// end of the lookahead window is the routine monthly advance, which can
+    /// wait for the next pass. Any layout the planner refuses, such as an
+    /// occupied catch-all, needs an operator and is false.
+    pub fn awaits_catch_all_advance(&self, policy: PartitionMaintenancePolicy) -> bool {
+        self.months
+            .first()
+            .is_some_and(|month| month.kind == MonthCoverageKind::CoveredByCatchAll)
+            && matches!(
+                plan_maintenance(self, policy),
+                MaintenancePlan::Apply(MaintenanceChange {
+                    catch_all: Some(_),
+                    ..
+                })
+            )
+    }
+}
+
+impl PartitionAudit {
+    /// Whether any managed parent awaits catch-all advancement. See
+    /// [`PartitionTableAudit::awaits_catch_all_advance`].
+    pub fn awaits_catch_all_advance(&self, policy: PartitionMaintenancePolicy) -> bool {
+        self.tables
+            .iter()
+            .any(|table| table.awaits_catch_all_advance(policy))
+    }
+}
+
 /// Audit, then issue only the DDL `policy` permits, one bounded transaction per table.
 ///
 /// A table that is already at the desired layout, or whose required DDL is
@@ -522,7 +555,42 @@ async fn apply_change(
     now: DateTime<Utc>,
 ) -> Result<LockedAttempt> {
     let mut transaction = connection.begin().await?;
-    configure_maintenance_transaction(&mut transaction).await?;
+    let attempt = attempt_change(&mut transaction, table, months_ahead, policy, now).await;
+    // End the transaction before the next table starts, on failure too.
+    // PostgreSQL sends a failed statement's error before its backend aborts
+    // and releases the advisory lock, and a dropped transaction only queues
+    // its ROLLBACK. Either way the next table's probe could find the lock
+    // still held and report `skipped_locked`. A completed ROLLBACK proves the
+    // lock is free.
+    match attempt {
+        Ok(LockedAttempt::Committed(change)) => {
+            transaction.commit().await?;
+            Ok(LockedAttempt::Committed(change))
+        }
+        Ok(attempt) => {
+            transaction.rollback().await?;
+            Ok(attempt)
+        }
+        Err(error) => {
+            if let Err(rollback) = transaction.rollback().await {
+                warn!(table, %rollback, "partition maintenance rollback failed");
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Plan and apply `table`'s change inside the caller's transaction. A
+/// `Committed` result is ready to commit; [`apply_change`] ends the
+/// transaction on every path.
+async fn attempt_change(
+    transaction: &mut PgConnection,
+    table: &'static str,
+    months_ahead: i32,
+    policy: PartitionMaintenancePolicy,
+    now: DateTime<Utc>,
+) -> Result<LockedAttempt> {
+    configure_maintenance_transaction(transaction).await?;
 
     let acquired: bool = crate::observability::observe_advisory_lock(
         crate::observability::LockType::PartitionMaintenance,
@@ -535,28 +603,18 @@ async fn apply_change(
     )
     .await?;
     if !acquired {
-        transaction.rollback().await?;
         return Ok(LockedAttempt::SkippedLocked);
     }
 
     // Re-plan while serialized against other managers but before any table
     // lock. A runner that lost a race sees the winner's committed layout here
     // and stops, instead of mistaking the winner's monthlies for collisions.
-    let serialized = audit_table_on(&mut transaction, table, months_ahead, now).await?;
+    let serialized = audit_table_on(transaction, table, months_ahead, now).await?;
     let expected = match plan_maintenance(&serialized, policy) {
         MaintenancePlan::Apply(change) => change,
-        MaintenancePlan::Noop => {
-            transaction.rollback().await?;
-            return Ok(LockedAttempt::Unchanged);
-        }
-        MaintenancePlan::Disabled => {
-            transaction.rollback().await?;
-            return Ok(LockedAttempt::Disabled);
-        }
-        MaintenancePlan::Refuse(reason) => {
-            transaction.rollback().await?;
-            return Ok(LockedAttempt::Refused(reason));
-        }
+        MaintenancePlan::Noop => return Ok(LockedAttempt::Unchanged),
+        MaintenancePlan::Disabled => return Ok(LockedAttempt::Disabled),
+        MaintenancePlan::Refuse(reason) => return Ok(LockedAttempt::Refused(reason)),
     };
     // Reject misnamed relations before any lock can cost a parent outage.
     if let Some(name) = colliding_relation(
@@ -566,28 +624,26 @@ async fn apply_change(
     )
     .await?
     {
-        transaction.rollback().await?;
         return Ok(LockedAttempt::Refused(collision_message(&name)));
     }
 
     // Refuse an unproven lock set before taking any lock.
-    let parent = maintenance_parent(&mut transaction, table).await?;
+    let parent = maintenance_parent(transaction, table).await?;
     if let Some(reason) = parent.refusal {
-        transaction.rollback().await?;
         return Ok(LockedAttempt::Refused(reason));
     }
     if let Some(catch_all) = &expected.catch_all {
-        if let Some(reason) = catch_all_foreign_key_refusal(&mut transaction, catch_all).await? {
-            transaction.rollback().await?;
+        if let Some(reason) = catch_all_foreign_key_refusal(transaction, catch_all).await? {
             return Ok(LockedAttempt::Refused(reason));
         }
     }
+    // scope-lint: fleet: partition maintenance locks a partitioned table and its counterparts for every community
     // Parent first, in the order writers lock: an insert takes the parent and
     // then the foreign-key counterparts its constraint check reads. Waiting on
     // a counterpart while holding the parent could deadlock with such a writer.
     // ONLY: without it PostgreSQL locks every historical child in turn.
     lock(
-        &mut transaction,
+        transaction,
         &format!(
             "LOCK TABLE ONLY {} IN ACCESS EXCLUSIVE MODE",
             qualified_relation_name(&parent.schema, table)
@@ -599,9 +655,8 @@ async fn apply_change(
     // attaching would then wait on its table while holding the parent. Adding
     // or dropping a foreign key on or to the parent needs a lock that
     // conflicts with this one, so the set cannot change from here on.
-    let parent = maintenance_parent(&mut transaction, table).await?;
+    let parent = maintenance_parent(transaction, table).await?;
     if let Some(reason) = parent.refusal {
-        transaction.rollback().await?;
         return Ok(LockedAttempt::Refused(reason));
     }
     // Attaching a partition adds its foreign key under SHARE ROW EXCLUSIVE on
@@ -614,7 +669,7 @@ async fn apply_change(
     // catch-all with any other foreign key is refused before and after its lock.
     for counterpart in &parent.counterparts {
         lock(
-            &mut transaction,
+            transaction,
             &format!("LOCK TABLE ONLY {counterpart} IN SHARE ROW EXCLUSIVE MODE NOWAIT"),
         )
         .await?;
@@ -623,7 +678,7 @@ async fn apply_change(
     // child while holding the parent.
     if let Some(catch_all) = &expected.catch_all {
         lock(
-            &mut transaction,
+            transaction,
             &format!(
                 "LOCK TABLE ONLY {} IN ACCESS EXCLUSIVE MODE NOWAIT",
                 qualified_relation_name(&catch_all.schema, &catch_all.name)
@@ -632,30 +687,19 @@ async fn apply_change(
         .await?;
         // Foreign-key DDL on or to the catch-all conflicts with this lock but
         // not with the parent's, so only this check is authoritative.
-        if let Some(reason) = catch_all_foreign_key_refusal(&mut transaction, catch_all).await? {
-            transaction.rollback().await?;
+        if let Some(reason) = catch_all_foreign_key_refusal(transaction, catch_all).await? {
             return Ok(LockedAttempt::Refused(reason));
         }
     }
 
     // Close the window between the serialized audit and the table locks.
-    let locked = audit_table_on(&mut transaction, table, months_ahead, now).await?;
+    let locked = audit_table_on(transaction, table, months_ahead, now).await?;
     match plan_maintenance(&locked, policy) {
         MaintenancePlan::Apply(change) if change == expected => {}
-        MaintenancePlan::Noop => {
-            transaction.rollback().await?;
-            return Ok(LockedAttempt::Unchanged);
-        }
-        MaintenancePlan::Disabled => {
-            transaction.rollback().await?;
-            return Ok(LockedAttempt::Disabled);
-        }
-        MaintenancePlan::Refuse(reason) => {
-            transaction.rollback().await?;
-            return Ok(LockedAttempt::Refused(reason));
-        }
+        MaintenancePlan::Noop => return Ok(LockedAttempt::Unchanged),
+        MaintenancePlan::Disabled => return Ok(LockedAttempt::Disabled),
+        MaintenancePlan::Refuse(reason) => return Ok(LockedAttempt::Refused(reason)),
         MaintenancePlan::Apply(_) => {
-            transaction.rollback().await?;
             return Err(DbError::InvalidData(
                 "partition catalog changed between the audit and the maintenance locks".to_string(),
             ));
@@ -665,7 +709,7 @@ async fn apply_change(
     let parent_relation = qualified_relation_name(&parent.schema, table);
     if let Some(catch_all) = &expected.catch_all {
         execute_ddl(
-            &mut transaction,
+            transaction,
             format!(
                 "DROP TABLE {}",
                 qualified_relation_name(&catch_all.schema, &catch_all.name)
@@ -676,7 +720,7 @@ async fn apply_change(
     for month in &expected.create {
         let end = next_month(*month)?;
         execute_ddl(
-            &mut transaction,
+            transaction,
             format!(
                 "CREATE TABLE {} PARTITION OF {parent_relation} \
                  FOR VALUES FROM ('{}') TO ('{}')",
@@ -689,7 +733,7 @@ async fn apply_change(
     }
     if let Some(catch_all) = &expected.catch_all {
         execute_ddl(
-            &mut transaction,
+            transaction,
             format!(
                 "CREATE TABLE {} PARTITION OF {parent_relation} \
                  FOR VALUES FROM ('{}') TO (MAXVALUE)",
@@ -700,18 +744,49 @@ async fn apply_change(
         .await?;
     }
 
-    let after = audit_table_on(&mut transaction, table, months_ahead, now).await?;
-    let verified = verify_applied(&locked, &after, &expected).and(
-        verify_inheritance(&mut transaction, parent.oid, &expected.target_names(table)).await?,
-    );
+    let new_children = expected.target_names(table);
+    grant_parent_readers(transaction, parent.oid, &parent.schema, &new_children).await?;
+
+    let after = audit_table_on(transaction, table, months_ahead, now).await?;
+    let verified = verify_applied(&locked, &after, &expected)
+        .and(verify_inheritance(transaction, parent.oid, &new_children).await?);
     if let Err(reason) = verified {
-        transaction.rollback().await?;
         return Err(DbError::InvalidData(format!(
             "partition maintenance failed its postcondition and rolled back: {reason}"
         )));
     }
-    transaction.commit().await?;
     Ok(LockedAttempt::Committed(expected))
+}
+
+/// The parent ACL is the reader policy; never copy writes or grant options.
+/// `quote_ident` handles role names containing quotes.
+/// PUBLIC is an ACL grantee too, but must remain an unquoted SQL keyword.
+async fn grant_parent_readers(
+    connection: &mut PgConnection,
+    parent_oid: i64,
+    schema: &str,
+    children: &[String],
+) -> Result<()> {
+    let grants: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT pg_catalog.format(\
+             'GRANT SELECT ON TABLE %I.%I TO %s', $2::text, child, \
+             CASE WHEN acl.grantee = 0 THEN 'PUBLIC' \
+                  ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(acl.grantee)) END) \
+         FROM pg_catalog.pg_class parent \
+         CROSS JOIN LATERAL pg_catalog.aclexplode(parent.relacl) acl \
+         CROSS JOIN pg_catalog.unnest($3::text[]) child \
+         WHERE parent.oid = $1::bigint::oid \
+           AND acl.privilege_type = 'SELECT' AND acl.grantee <> parent.relowner",
+    )
+    .bind(parent_oid)
+    .bind(schema)
+    .bind(children)
+    .fetch_all(&mut *connection)
+    .await?;
+    for grant in grants {
+        execute_ddl(connection, grant).await?;
+    }
+    Ok(())
 }
 
 async fn configure_maintenance_transaction(connection: &mut PgConnection) -> Result<()> {
@@ -735,6 +810,7 @@ async fn configure_maintenance_transaction(connection: &mut PgConnection) -> Res
 }
 
 async fn lock(connection: &mut PgConnection, sql: &str) -> Result<()> {
+    // scope-lint: fleet: partition maintenance LOCK/DDL covers whole tables, all communities
     sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
         .execute(&mut *connection)
         .await?;
@@ -742,6 +818,7 @@ async fn lock(connection: &mut PgConnection, sql: &str) -> Result<()> {
 }
 
 async fn execute_ddl(connection: &mut PgConnection, sql: String) -> Result<()> {
+    // scope-lint: fleet: partition maintenance DDL covers whole tables, all communities
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(&mut *connection)
         .await?;
@@ -1058,14 +1135,19 @@ async fn verify_inheritance(
 
 fn classify_error(error: &DbError) -> PartitionMaintenanceOutcome {
     match error {
-        DbError::Sqlx(sqlx::Error::Database(database)) => match database.code().as_deref() {
-            // A deadlock victim lost a lock race; the next pass retries.
-            Some("55P03" | "40P01") => PartitionMaintenanceOutcome::LockTimeout,
-            Some("57014" | "25P03") => PartitionMaintenanceOutcome::Deadline,
+        // A deadlock victim lost a lock race; the next pass retries.
+        DbError::LockTimeout(_) | DbError::Deadlock(_) => PartitionMaintenanceOutcome::LockTimeout,
+        DbError::Cancelled(_) => PartitionMaintenanceOutcome::Deadline,
+        _ => match error.driver() {
+            // idle_in_transaction_session_timeout
+            Some(sqlx::Error::Database(database))
+                if database.code().as_deref() == Some("25P03") =>
+            {
+                PartitionMaintenanceOutcome::Deadline
+            }
+            Some(sqlx::Error::PoolTimedOut) => PartitionMaintenanceOutcome::Deadline,
             _ => PartitionMaintenanceOutcome::Error,
         },
-        DbError::Sqlx(sqlx::Error::PoolTimedOut) => PartitionMaintenanceOutcome::Deadline,
-        _ => PartitionMaintenanceOutcome::Error,
     }
 }
 

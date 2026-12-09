@@ -4,7 +4,7 @@ default-run = "buzz-relay"
 # Independent version: buzz-relay ships as a pinnable artifact
 # (ghcr.io/block/buzz), released on its own cadence via `just release-relay`.
 # It does NOT inherit the workspace version.
-version = "0.2.1"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,9 +16,13 @@ name = "buzz-relay"
 path = "src/main.rs"
 
 [dependencies]
-buzz-core = { workspace = true }
+buzz-core = { workspace = true, features = ["http-client"] }
 buzz-conformance = { workspace = true }
+buzz-git-gate = { path = "../buzz-git-gate" }
 buzz-db = { workspace = true }
+# The relay chooses its flag provider at startup (BUZZ_FEATURE_FLAGS_PROVIDER),
+# so every build carries the LaunchDarkly adapter; it is inert unless selected.
+buzz-feature-flags = { workspace = true, features = ["launchdarkly"] }
 buzz-datastore-tracing = { workspace = true }
 buzz-deletion = { workspace = true }
 buzz-auth = { workspace = true }
@@ -56,14 +60,12 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 dashmap = { workspace = true }
 futures-util = { workspace = true }
-deadpool-redis = { workspace = true }
 redis = { workspace = true }
 # Redis TLS (rediss://, e.g. ElastiCache) uses rustls, which needs a process
 # CryptoProvider installed at startup. Both aws-lc-rs and ring are compiled in
 # transitively, so rustls can't auto-select one — we install ring explicitly in
 # main(). Mirrors buzz-acp's rustls setup for wss://.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-sqlx = { workspace = true }
 reqwest = { workspace = true }
 base64 = "0.22"
 buzz-sdk = { workspace = true }
@@ -86,6 +88,8 @@ lru             = { workspace = true }
 metrics         = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 metrics-util    = { workspace = true }
+# The secret scan at the git door (api::git::scan); already in the graph.
+regex = "1"
 pulldown-cmark = { version = "0.13.4", default-features = false, features = ["html"] }
 async-compression = { version = "0.4.42", features = ["tokio", "gzip"] }
 
@@ -93,6 +97,11 @@ async-compression = { version = "0.4.42", features = ["tokio", "gzip"] }
 dev = ["buzz-auth/dev"]
 
 [dev-dependencies]
+buzz-db = { workspace = true, features = ["test-support"] }
+# Tests seed and inspect rows directly. Production code reaches the
+# database only through buzz-db.
+sqlx = { workspace = true }
+buzz-cli = { path = "../buzz-cli" }
 # Generate ephemeral P-256 signing fixtures; already in the runtime dependency graph.
 ring = "0.17"
 # The mesh-llm smoke harnesses moved to `crates/buzz-mesh-smoke`. A

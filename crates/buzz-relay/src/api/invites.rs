@@ -1,9 +1,16 @@
 //! Relay invite HTTP API — mint and claim stateless invite codes.
 //!
-//! Routes (both NIP-98 signed, outside the Nostr event data plane):
+//! Routes (all NIP-98 signed, outside the Nostr event data plane):
 //!
 //! - `POST /api/invites` — mint an invite code. Caller must hold the `owner`
 //!   or `admin` role in the tenant community (mirrors the kind:9030 authz).
+//!   On relays that require membership, an invite that never expires also
+//!   needs `confirm_never_expires`.
+//! - `GET /api/invites` — list the community's v2 invites, newest first.
+//!   Owner/admin only. Never returns a code or its hash.
+//! - `POST /api/invites/revoke` — revoke one v2 invite by `id` or by `code`.
+//!   Owners and admins can revoke any invite; a member can revoke one they
+//!   created. Idempotent; existing members stay. Never echoes the code.
 //! - `POST /api/invites/claim` — claim an invite code. Deliberately **exempt
 //!   from the relay-membership gate**: the whole point is that the caller is
 //!   not a member yet. NIP-98 proves control of the joining pubkey; the HMAC
@@ -12,6 +19,7 @@
 //! Token format, key derivation, and security trade-offs live in
 //! [`crate::invite_token`].
 
+use buzz_db::Scope;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +32,10 @@ use axum::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::handlers::side_effects::{publish_nip43_member_added, publish_nip43_membership_list};
+use crate::access::{AccessSlot, AuthReason, AuthResult};
+use crate::handlers::side_effects::{
+    auto_join_default_channels, fan_out_nip43_membership_list, publish_nip43_member_added,
+};
 use crate::nip_fi_http::admit_nip_fi_http_on_state;
 use buzz_core::invite::{
     hash_v2_code, validate_v2_code, DEFAULT_INVITE_TTL_SECS, MAX_INVITE_TTL_SECS, MAX_INVITE_USES,
@@ -33,8 +44,13 @@ use buzz_core::invite::{
 
 use crate::invite_token;
 use crate::state::AppState;
+use buzz_db::relay_invite::InviteExpiry;
 
 use super::{api_error, bridge, internal_error};
+mod claim_auth;
+mod manage;
+use claim_auth::{authenticate, map_claim_error};
+pub use manage::{list_invites, revoke_invite};
 
 /// Fixed-window size for the per-pubkey claim rate limiter.
 pub(crate) const CLAIM_RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -46,12 +62,17 @@ const CLAIM_RATE_LIMIT: u32 = 10;
 /// bound is required in addition to expiry.
 pub(crate) const CLAIM_RATE_CACHE_CAPACITY: u64 = 10_000;
 
+/// Refusal for an invite that never expires on a relay that requires membership.
+/// Buzz matches this exact text to offer the confirmation, so keep it stable.
+pub(crate) const NEVER_EXPIRES_REFUSAL: &str =
+    "invites that never expire are not allowed on relays that require membership";
+
 /// Body for `POST /api/invites`.
 #[derive(Debug, Default, Deserialize)]
 pub struct MintInviteRequest {
     /// Requested lifetime in seconds. Must be between
     /// [`MIN_INVITE_TTL_SECS`] and
-    /// [`invite_token::MAX_INVITE_TTL_SECS`]; defaults to 72 h.
+    /// [`invite_token::MAX_INVITE_TTL_SECS`]; defaults to 30 days.
     #[serde(default)]
     pub ttl_secs: Option<u64>,
     /// Maximum number of uses before the invite is exhausted. `None` (omitted
@@ -59,20 +80,47 @@ pub struct MintInviteRequest {
     /// must be an integer from 1 through [`MAX_INVITE_USES`].
     #[serde(default)]
     pub max_uses: Option<i32>,
+    /// `true` mints an invite that never expires; it stays claimable until
+    /// revoked or exhausted. Cannot be combined with `ttl_secs`. On relays
+    /// that require membership it is refused with 403 unless
+    /// `confirm_never_expires` is also set.
+    #[serde(default)]
+    pub never_expires: bool,
+    /// Confirms an invite that never expires on a relay that requires
+    /// membership. Only valid with `never_expires`.
+    #[serde(default)]
+    pub confirm_never_expires: bool,
 }
 
-fn validate_mint_request(
+pub(crate) fn validate_mint_request(
     request: &MintInviteRequest,
-) -> Result<(u64, Option<i32>), (StatusCode, Json<Value>)> {
-    let ttl = request.ttl_secs.unwrap_or(DEFAULT_INVITE_TTL_SECS);
-    if !(MIN_INVITE_TTL_SECS..=MAX_INVITE_TTL_SECS).contains(&ttl) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            &format!(
-                "ttl_secs must be between {} and {MAX_INVITE_TTL_SECS}",
-                MIN_INVITE_TTL_SECS
-            ),
-        ));
+) -> Result<(InviteExpiry, Option<i32>), (StatusCode, Json<Value>)> {
+    let expiry = match (request.never_expires, request.ttl_secs) {
+        (true, Some(_)) => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "never_expires cannot be combined with ttl_secs",
+            ))
+        }
+        (true, None) => InviteExpiry::Never,
+        (false, _) if request.confirm_never_expires => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "confirm_never_expires requires never_expires",
+            ))
+        }
+        (false, ttl) => InviteExpiry::After(ttl.unwrap_or(DEFAULT_INVITE_TTL_SECS)),
+    };
+    if let InviteExpiry::After(ttl) = expiry {
+        if !(MIN_INVITE_TTL_SECS..=MAX_INVITE_TTL_SECS).contains(&ttl) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "ttl_secs must be between {} and {MAX_INVITE_TTL_SECS}",
+                    MIN_INVITE_TTL_SECS
+                ),
+            ));
+        }
     }
 
     if let Some(max_uses) = request.max_uses {
@@ -84,7 +132,7 @@ fn validate_mint_request(
         }
     }
 
-    Ok((ttl, request.max_uses))
+    Ok((expiry, request.max_uses))
 }
 
 /// Body for `POST /api/invites/claim`.
@@ -226,40 +274,13 @@ pub async fn accept_policy(
     Ok(Json(serde_json::json!({ "receipt": receipt })))
 }
 
-/// Shared prelude: bind the tenant from the Host header and verify the NIP-98
-/// signature + replay for `path`.
-async fn authenticate(
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    path: &str,
-    body: &[u8],
-) -> Result<(buzz_core::TenantContext, nostr::PublicKey), (StatusCode, Json<Value>)> {
-    let raw_host = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let tenant = crate::tenant::bind_community(&state.db, raw_host)
-        .await
-        .map_err(|_| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "relay: no community is configured for this host",
-            )
-        })?;
-
-    let url = bridge::nip98_expected_url(&state.config.relay_url, &tenant, path);
-    let bridge::VerifiedBridgeAuth {
-        pubkey,
-        event_id_bytes,
-        ..
-    } = bridge::verify_nip98_exempt_invite_claim(headers, "POST", &url, Some(body))?;
-    bridge::check_nip98_replay(state, &tenant, event_id_bytes).await?;
-
-    Ok((tenant, pubkey))
-}
-
-fn map_mint_error(error: buzz_db::DbError) -> (StatusCode, Json<Value>) {
+pub(crate) fn map_mint_error(error: buzz_db::DbError) -> (StatusCode, Json<Value>) {
     match error {
+        buzz_db::DbError::InviteRestricted => api_error(StatusCode::FORBIDDEN, "invite_restricted"),
+        buzz_db::DbError::InviteIssuerNotAdmin => api_error(
+            StatusCode::FORBIDDEN,
+            "only relay owners and admins can create invites",
+        ),
         buzz_db::DbError::InvalidData(message) | buzz_db::DbError::DeletionSafety(message) => {
             api_error(StatusCode::BAD_REQUEST, &message)
         }
@@ -274,80 +295,162 @@ fn map_mint_error(error: buzz_db::DbError) -> (StatusCode, Json<Value>) {
 /// Mint an invite code — `POST /api/invites`, NIP-98 signed by an owner/admin.
 ///
 /// Returns the code, its expiry, and a shareable landing-page URL on the
-/// tenant host.
+/// tenant host. On relays that require membership, a request for an invite
+/// that never expires gets 403 unless it sets `confirm_never_expires`.
 pub async fn mint_invite(
     State(state): State<Arc<AppState>>,
+    slot: AccessSlot,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     // NIP-FI gate wraps the entire handler so the denial is emitted as exact
     // text/plain bytes. [FI-TRACE-AUTHORITY-UNIFORM]
-    mint_invite_checked(state, headers, body).await
+    mint_invite_checked(state, slot, headers, body).await
 }
 
-#[allow(clippy::result_large_err)] // Response is the natural error type for axum handlers
 async fn mint_invite_checked(
     state: Arc<AppState>,
+    slot: AccessSlot,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
 
-    let Some(tenant) = crate::nip_fi_shadow::bind_tenant(&state, &headers).await else {
-        return api_error(
+    let gate = InviteGate::Admin("only relay owners and admins can create invites");
+    let (tenant, pubkey) =
+        match admit_invite_caller(&state, &slot, &headers, "POST", "/api/invites", &body, gate)
+            .await
+        {
+            Ok(admitted) => admitted,
+            Err(response) => return response,
+        };
+
+    // The request's access line carries the minted invite.
+    match mint_invite_inner(&state, body, tenant, pubkey).await {
+        Ok((json, minted)) => {
+            slot.detail(minted);
+            json.into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The last HTTP admission step of an invite-management route.
+#[derive(Clone, Copy)]
+pub(crate) enum InviteGate {
+    /// Owner or admin; the message is the route's refusal.
+    Admin(&'static str),
+    /// Any member. The database transaction makes the final role decision.
+    Member,
+}
+
+/// Admission shared by the invite-management routes, in order: tenant bind,
+/// NIP-98 through NIP-FI admission for `method` and `path_and_query`, the
+/// shared API rate limit, replay, relay membership and ban, the NIP-OA owner
+/// link, then `gate`. Claim has its own limiter and does not come here.
+#[allow(clippy::result_large_err)] // Response is the natural error type for axum handlers
+pub(crate) async fn admit_invite_caller(
+    state: &Arc<AppState>,
+    slot: &AccessSlot,
+    headers: &HeaderMap,
+    method: &'static str,
+    path_and_query: &str,
+    body: &axum::body::Bytes,
+    gate: InviteGate,
+) -> Result<(buzz_core::TenantContext, nostr::PublicKey), axum::response::Response> {
+    use axum::response::IntoResponse as _;
+
+    let Some(tenant) = crate::nip_fi_shadow::bind_tenant(state, headers).await else {
+        return Err(api_error(
             StatusCode::NOT_FOUND,
             "relay: no community is configured for this host",
         )
-        .into_response();
+        .into_response());
     };
 
-    let url = bridge::nip98_expected_url(&state.config.relay_url, &tenant, "/api/invites");
+    let url = bridge::nip98_expected_url(&state.config.relay_url, &tenant, path_and_query);
+    let has_body = method != "GET";
 
     // NIP-FI admission: NIP-98 extraction runs inside the closure, followed by
     // assertion verify → pair → deny-map in fixed order. The proven pubkey is
     // only available through the returned NipFiAdmission. [FI-TRACE-AUTHORITY-UNIFORM]
-    let admission = match admit_nip_fi_http_on_state(
-        &state,
-        &headers,
+    let admission = admit_nip_fi_http_on_state(
+        state,
+        headers,
+        slot,
         bridge::make_nip98_closure_for_admission(
+            slot.clone(),
             headers.clone(),
-            "POST",
+            method,
             url,
-            Some(body.to_vec()),
-            true, // invites always require NIP-98; no X-Pubkey dev fallback
-            true, // POST bodies must be covered by a payload tag
+            has_body.then(|| body.to_vec()),
+            true,     // invites always require NIP-98; no X-Pubkey dev fallback
+            has_body, // POST bodies must be covered by a payload tag
         ),
     )
-    .await
-    {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-    let pubkey = *admission.proven_pubkey();
-    let (event_id_bytes, signed_created_at) = admission.into_extra();
+    .await?;
+    let mut caller = bridge::ProvenCaller::new(admission, slot, &tenant);
+    let pubkey = caller.pubkey;
 
-    // Replay detection runs after NIP-98+assertion admission (both proofs verified).
-    if let Err(e) = bridge::check_nip98_replay(&state, &tenant, event_id_bytes).await {
-        return e.into_response();
-    }
+    // The shared per-pubkey API limit, then replay detection, after
+    // NIP-98+assertion admission (both proofs verified).
+    caller
+        .rate_limit_and_replay(state, &tenant)
+        .await
+        .map_err(|e| e.into_response())?;
 
     // Membership and community ban, same step as the other NIP-98 routes.
-    if let Err(e) = super::relay_members::enforce_relay_membership(
-        &state,
-        tenant.community(),
+    let membership = super::relay_members::enforce_relay_membership(
+        state,
+        &tenant,
         pubkey.as_bytes(),
-        super::relay_members::extract_auth_tag_header(&headers),
-        signed_created_at,
+        super::relay_members::extract_auth_tag_header(headers),
+        caller.signed_at,
+        caller.token_owner,
     )
-    .await
-    {
-        return e.into_response();
+    .await;
+    let membership = match gate {
+        InviteGate::Admin(_) => caller.check(
+            membership,
+            super::relay_members::MembershipRefusal::auth_result,
+        ),
+        InviteGate::Member => caller.admit_member(membership),
+    };
+    // The shared gate records the verified owner; a different stored owner
+    // keeps this route's own refusal code.
+    if let Err(e) = membership {
+        if let super::relay_members::MembershipRefusal::Api(AuthReason::OwnerMismatch, _) = e {
+            return Err(api_error(StatusCode::FORBIDDEN, "invite_owner_mismatch").into_response());
+        }
+        return Err(e.into_response());
     }
 
-    match mint_invite_inner(&state, body, tenant, pubkey).await {
-        Ok(json) => json.into_response(),
-        Err(e) => e.into_response(),
+    if let InviteGate::Admin(refusal) = gate {
+        // Authz mirrors kind:9030 (add member): owner or admin only.
+        let member = caller
+            .check(
+                state
+                    .db
+                    .get_relay_member(Scope::Home(tenant.community()), &pubkey.to_hex())
+                    .await,
+                |_| AuthResult::Denied(AuthReason::AuthorizationUnavailable),
+            )
+            .map_err(|e| internal_error(&format!("invite role lookup: {e}")).into_response())?;
+        // The role gate is the route's last admission step.
+        let role = member.map(|m| m.role).unwrap_or_default();
+        caller
+            .admit(
+                if role == "owner" || role == "admin" {
+                    Ok(())
+                } else {
+                    Err(())
+                },
+                |()| AuthResult::Denied(AuthReason::NotRelayAdmin),
+            )
+            .map_err(|()| api_error(StatusCode::FORBIDDEN, refusal).into_response())?;
     }
+
+    Ok((tenant, pubkey))
 }
 
 async fn mint_invite_inner(
@@ -355,22 +458,8 @@ async fn mint_invite_inner(
     body: axum::body::Bytes,
     tenant: buzz_core::TenantContext,
     pubkey: nostr::PublicKey,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    // Authz mirrors kind:9030 (add member): owner or admin only.
+) -> Result<(Json<Value>, crate::access::Detail), (StatusCode, Json<Value>)> {
     let sender_hex = pubkey.to_hex();
-    let member = state
-        .db
-        .get_relay_member(tenant.community(), &sender_hex)
-        .await
-        .map_err(|e| internal_error(&format!("invite mint role lookup: {e}")))?;
-    let role = member.map(|m| m.role).unwrap_or_default();
-    if role != "owner" && role != "admin" {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "only relay owners and admins can create invites",
-        ));
-    }
-
     let request: MintInviteRequest = if body.is_empty() {
         MintInviteRequest::default()
     } else {
@@ -382,15 +471,48 @@ async fn mint_invite_inner(
         })?
     };
 
-    let (ttl, max_uses) = validate_mint_request(&request)?;
+    let (expiry, max_uses) = validate_mint_request(&request)?;
+    if matches!(expiry, InviteExpiry::Never)
+        && !request.confirm_never_expires
+        && crate::members_only::for_tenant(state, &tenant)
+            .await
+            .map_err(|e| internal_error(&e))?
+    {
+        return Err(api_error(StatusCode::FORBIDDEN, NEVER_EXPIRES_REFUSAL));
+    }
 
     // Mint a v2 opaque, database-backed invite.
     let invite = state
         .db
-        .mint_relay_invite(tenant.community(), &sender_hex, ttl, max_uses)
+        .mint_relay_invite_as_admin(
+            Scope::Home(tenant.community()),
+            &sender_hex,
+            expiry,
+            max_uses,
+        )
         .await
         .map_err(map_mint_error)?;
 
+    let minted = crate::access::Detail {
+        invite_id: Some(invite.invite_id),
+        expires_at: invite.expires_at.map(|at| at.timestamp()),
+        max_uses: invite.max_uses,
+        ..Default::default()
+    };
+
+    Ok((
+        Json(minted_invite_json(state, tenant.host(), &invite)),
+        minted,
+    ))
+}
+
+/// The mint response contract shared by every mint route: the invite id, the
+/// code, its expiry in Unix seconds (`null` for a link that never expires), its use limits, and the landing-page URL on `host`.
+pub(crate) fn minted_invite_json(
+    state: &AppState,
+    host: &str,
+    invite: &buzz_db::relay_invite::MintedInvite,
+) -> Value {
     // Same TLS-posture logic as nip98_expected_url: wss deployments get an
     // https landing page URL, ws dev/test deployments get http.
     let scheme = if state.config.relay_url.trim_start().starts_with("wss://") {
@@ -398,26 +520,14 @@ async fn mint_invite_inner(
     } else {
         "http"
     };
-
-    tracing::info!(
-        community = %tenant.community(),
-        minted_by = %sender_hex,
-        invite_id = %invite.invite_id,
-        expires_at = %invite.expires_at,
-        max_uses = ?invite.max_uses,
-        "relay invite minted"
-    );
-
-    // expires_at as unix seconds for the response contract.
-    let expires_at_unix = invite.expires_at.timestamp() as u64;
-
-    Ok(Json(serde_json::json!({
+    serde_json::json!({
+        "invite_id": invite.invite_id,
         "code": invite.code,
-        "expires_at": expires_at_unix,
+        "expires_at": invite.expires_at.map(|at| at.timestamp()),
         "max_uses": invite.max_uses,
         "uses_remaining": invite.uses_remaining,
-        "url": format!("{scheme}://{}/invite/{}", tenant.host(), invite.code),
-    })))
+        "url": format!("{scheme}://{host}/invite/{}", invite.code),
+    })
 }
 
 /// Claim an invite code — `POST /api/invites/claim`, NIP-98 signed by the
@@ -428,22 +538,43 @@ async fn mint_invite_inner(
 /// code is never fallen back to v1 verification.
 pub async fn claim_invite(
     State(state): State<Arc<AppState>>,
+    slot: AccessSlot,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let (tenant, pubkey) = authenticate(&state, &headers, "/api/invites/claim", &body).await?;
+    let (tenant, pubkey, verified_owner) =
+        authenticate(&state, &slot, &headers, "/api/invites/claim", &body).await?;
+    // The request's access line carries whether the claim joined.
+    let claimed = claim_invite_authed(&state, &slot, tenant, pubkey, verified_owner, &body).await;
+    if let Ok(Json(json)) = &claimed {
+        slot.detail(crate::access::Detail {
+            joined: Some(json["status"] == "joined"),
+            ..Default::default()
+        });
+    }
+    claimed
+}
 
-    if claim_rate_limited(&state, tenant.community(), &pubkey) {
+async fn claim_invite_authed(
+    state: &Arc<AppState>,
+    slot: &AccessSlot,
+    tenant: buzz_core::TenantContext,
+    pubkey: nostr::PublicKey,
+    verified_owner: Option<nostr::PublicKey>,
+    body: &[u8],
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if claim_rate_limited(state, tenant.community(), &pubkey) {
         return Err(api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "too many invite claim attempts, slow down",
         ));
     }
 
-    let request: ClaimInviteRequest = serde_json::from_slice(&body)
+    let request: ClaimInviteRequest = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid claim JSON: {e}")))?;
 
     let claimer_hex = pubkey.to_hex();
+    let owner_hex = verified_owner.map(|owner| owner.to_hex());
     let key = invite_token::derive_invite_key(&state.relay_keypair);
 
     // --- v2 database-backed path ---
@@ -466,10 +597,10 @@ pub async fn claim_invite(
         }
 
         let token_hash = hash_v2_code(&request.code);
-        let outcome = state
+        let write = state
             .db
-            .claim_relay_invite(
-                tenant.community(),
+            .claim_relay_invite_with_owner(
+                Scope::Home(tenant.community()),
                 &token_hash,
                 &claimer_hex,
                 state
@@ -477,33 +608,36 @@ pub async fn claim_invite(
                     .join_policy
                     .as_ref()
                     .map(|policy| policy.version.as_str()),
+                owner_hex.as_deref(),
+                &state.relay_keypair,
             )
             .await
-            .map_err(|e| internal_error(&format!("v2 invite claim: {e}")))?;
-
-        return match outcome {
-            buzz_db::relay_invite::ClaimOutcome::Joined { .. } => {
-                tracing::info!(
-                    community = %tenant.community(),
-                    member = %claimer_hex,
-                    "relay member added via v2 invite"
-                );
-                // NIP-43 side effects only on Joined, never on other outcomes.
-                if let Err(e) = publish_nip43_member_added(&tenant, &state, &claimer_hex).await {
-                    tracing::warn!(
-                        "failed to publish NIP-43 member-added delta after v2 claim: {e}"
-                    );
-                }
-                if let Err(e) = publish_nip43_membership_list(&tenant, &state).await {
-                    tracing::warn!("failed to publish NIP-43 membership list after v2 claim: {e}");
-                }
-                Ok(Json(serde_json::json!({
-                    "status": "joined",
-                    "community_id": tenant.community().to_string(),
-                    "host": tenant.host(),
-                    "role": "member",
-                })))
-            }
+            .map_err(|e| map_claim_error(slot, e))?;
+        metrics::counter!("buzz_users_created_total", "community" => tenant.host().to_owned())
+            .increment(write.outcome.users_created);
+        if write.outcome.owner_link_created {
+            state.disconnect_unowned_agent_clusterwide(&tenant, pubkey.as_bytes());
+        }
+        // Publish the member-added delta only on Joined; successful repeated
+        // claims may still have durable default-channel work to finish.
+        let joined = matches!(
+            write.outcome.outcome,
+            buzz_db::relay_invite::ClaimOutcome::Joined { .. }
+        );
+        if matches!(
+            write.outcome.outcome,
+            buzz_db::relay_invite::ClaimOutcome::Joined { .. }
+                | buzz_db::relay_invite::ClaimOutcome::AlreadyMember { .. }
+        ) {
+            finish_committed_claim(&tenant, state, &claimer_hex, write.snapshot, joined).await;
+        }
+        return match write.outcome.outcome {
+            buzz_db::relay_invite::ClaimOutcome::Joined { .. } => Ok(Json(serde_json::json!({
+                "status": "joined",
+                "community_id": tenant.community().to_string(),
+                "host": tenant.host(),
+                "role": "member",
+            }))),
             buzz_db::relay_invite::ClaimOutcome::AlreadyMember { .. } => {
                 Ok(Json(serde_json::json!({
                     "status": "already_member",
@@ -518,6 +652,17 @@ pub async fn claim_invite(
             buzz_db::relay_invite::ClaimOutcome::Exhausted => {
                 Err(api_error(StatusCode::FORBIDDEN, "invite_exhausted"))
             }
+            // Deliberately indistinguishable, even for an issuer timeout whose
+            // link works again later: a claim never reveals the issuer's
+            // moderation state.
+            buzz_db::relay_invite::ClaimOutcome::Revoked
+            | buzz_db::relay_invite::ClaimOutcome::IssuerRestricted => {
+                Err(api_error(StatusCode::FORBIDDEN, "invite_invalid"))
+            }
+            buzz_db::relay_invite::ClaimOutcome::Restricted => {
+                slot.finish(AuthResult::Denied(AuthReason::Restricted));
+                Err(api_error(StatusCode::FORBIDDEN, "invite_restricted"))
+            }
             buzz_db::relay_invite::ClaimOutcome::Invalid => {
                 Err(api_error(StatusCode::FORBIDDEN, "invite_invalid"))
             }
@@ -525,16 +670,18 @@ pub async fn claim_invite(
     }
 
     // --- v1 HMAC path (stateless tokens, drain window) ---
-    let payload = invite_token::verify_invite(&key, tenant.community(), &request.code).map_err(
-        |e| match e {
-            // Expired is post-MAC: revealing it helps the UX without helping a forger.
-            invite_token::InviteError::Expired => {
-                api_error(StatusCode::FORBIDDEN, "invite_expired")
-            }
-            // Everything else stays coarse so the endpoint is a poor oracle.
-            _ => api_error(StatusCode::FORBIDDEN, "invite_invalid"),
-        },
-    )?;
+    let payload = invite_token::verify_invite_with_cutoff(
+        &key,
+        tenant.community(),
+        &request.code,
+        state.config.invite_v1_invalid_after,
+    )
+    .map_err(|e| match e {
+        // Expired is post-MAC: revealing it helps the UX without helping a forger.
+        invite_token::InviteError::Expired => api_error(StatusCode::FORBIDDEN, "invite_expired"),
+        // Everything else stays coarse so the endpoint is a poor oracle.
+        _ => api_error(StatusCode::FORBIDDEN, "invite_invalid"),
+    })?;
 
     if let Some(policy) = &state.config.join_policy {
         let receipt = request
@@ -545,10 +692,10 @@ pub async fn claim_invite(
             .map_err(|_| api_error(StatusCode::FORBIDDEN, "join_policy_required"))?;
     }
 
-    let was_inserted = state
+    let write = state
         .db
-        .claim_relay_membership(
-            tenant.community(),
+        .claim_relay_membership_with_owner(
+            Scope::Home(tenant.community()),
             &claimer_hex,
             &payload.r,
             state
@@ -556,23 +703,18 @@ pub async fn claim_invite(
                 .join_policy
                 .as_ref()
                 .map(|policy| policy.version.as_str()),
+            owner_hex.as_deref(),
+            &state.relay_keypair,
         )
         .await
-        .map_err(|e| internal_error(&format!("invite claim insert: {e}")))?;
-
-    if was_inserted {
-        tracing::info!(
-            community = %tenant.community(),
-            member = %claimer_hex,
-            "relay member added via invite"
-        );
-        if let Err(e) = publish_nip43_member_added(&tenant, &state, &claimer_hex).await {
-            tracing::warn!("failed to publish NIP-43 member-added delta after claim: {e}");
-        }
-        if let Err(e) = publish_nip43_membership_list(&tenant, &state).await {
-            tracing::warn!("failed to publish NIP-43 membership list after claim: {e}");
-        }
+        .map_err(|e| map_claim_error(slot, e))?;
+    metrics::counter!("buzz_users_created_total", "community" => tenant.host().to_owned())
+        .increment(write.outcome.users_created);
+    if write.outcome.owner_link_created {
+        state.disconnect_unowned_agent_clusterwide(&tenant, pubkey.as_bytes());
     }
+    let was_inserted = write.outcome.inserted;
+    finish_committed_claim(&tenant, state, &claimer_hex, write.snapshot, was_inserted).await;
 
     Ok(Json(serde_json::json!({
         "status": if was_inserted { "joined" } else { "already_member" },
@@ -580,6 +722,39 @@ pub async fn claim_invite(
         "host": tenant.host(),
         "role": payload.r,
     })))
+}
+
+/// The follow-up of a claim whose roster write committed: the NIP-43
+/// membership-list fan-out, the member-added delta for new members, and
+/// any unfinished default-channel joins (including on a repeated claim).
+///
+/// It runs on its own task, which the handler awaits, so the response still
+/// waits for the joins. A client that disconnects first makes the server
+/// drop the handler's future: that detaches the task rather than cancelling
+/// it partway. The durable token also survives a relay restart.
+async fn finish_committed_claim(
+    tenant: &buzz_core::TenantContext,
+    state: &Arc<AppState>,
+    claimer_hex: &str,
+    snapshot: Option<buzz_core::StoredEvent>,
+    joined: bool,
+) {
+    let follow_up = tokio::spawn({
+        let (tenant, state, claimer_hex) =
+            (tenant.clone(), Arc::clone(state), claimer_hex.to_owned());
+        async move {
+            fan_out_nip43_membership_list(&tenant, &state, snapshot).await;
+            if joined {
+                if let Err(e) = publish_nip43_member_added(&tenant, &state, &claimer_hex).await {
+                    tracing::warn!("failed to publish NIP-43 member-added delta after claim: {e}");
+                }
+            }
+            auto_join_default_channels(&tenant, &state, &claimer_hex, None).await;
+        }
+    });
+    if let Err(e) = follow_up.await {
+        tracing::error!(member = %claimer_hex, error = %e, "invite claim follow-up task failed");
+    }
 }
 
 /// Fixed-window rate limit on claim attempts, keyed by community and claimer
@@ -610,6 +785,11 @@ fn claim_key_rate_limited(
 
 #[cfg(test)]
 mod postgres_tests {
+    use buzz_db::Scope;
+    mod manage_tests;
+    mod owner_admission_tests;
+    mod recovery_postgres_tests;
+    mod restriction_tests;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -745,19 +925,19 @@ mod postgres_tests {
 
         let pool = sqlx::PgPool::connect(&database_url).await.ok()?;
         let db = buzz_db::Db::from_pool(pool.clone());
-        db.ensure_configured_community(host).await.ok()?;
-
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
+        db.ensure_configured_community(Scope::Fleet, host)
+            .await
             .ok()?;
+
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).ok()?;
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .ok()?,
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -776,6 +956,13 @@ mod postgres_tests {
             media_storage,
         );
         state.nip98_replay = Arc::new(AlwaysFreshReplayGuard);
+        // Real Redis for the shared API rate limit, which fails closed.
+        let limiter = buzz_pubsub::redis_connection(
+            &std::env::var("REDIS_URL").unwrap_or("redis://127.0.0.1:6379".into()),
+        )
+        .ok()?;
+        state.admission_rate_limiter =
+            Arc::new(buzz_pubsub::rate_limiter::RedisRateLimiter::new(limiter));
         Some(Arc::new(state))
     }
 
@@ -824,11 +1011,14 @@ mod postgres_tests {
     async fn event_count(state: &AppState, community: buzz_core::CommunityId, kind: i32) -> i64 {
         state
             .db
-            .count_events(&buzz_db::EventQuery {
-                kinds: Some(vec![kind]),
-                global_only: true,
-                ..buzz_db::EventQuery::for_community(community)
-            })
+            .count_events(
+                Scope::Home(community),
+                &buzz_db::EventQuery {
+                    kinds: Some(vec![kind]),
+                    global_only: true,
+                    ..buzz_db::EventQuery::for_community(community)
+                },
+            )
             .await
             .expect("count side-effect events")
     }
@@ -860,26 +1050,41 @@ mod postgres_tests {
 
     #[test]
     fn mint_request_validation_enforces_bounds_without_a_database() {
-        use super::validate_mint_request;
+        use super::{validate_mint_request, InviteExpiry};
 
         for (request, expected) in [
             (
                 super::MintInviteRequest::default(),
-                (crate::invite_token::DEFAULT_INVITE_TTL_SECS, None),
+                (
+                    InviteExpiry::After(crate::invite_token::DEFAULT_INVITE_TTL_SECS),
+                    None,
+                ),
             ),
             (
                 super::MintInviteRequest {
                     ttl_secs: Some(MIN_INVITE_TTL_SECS),
                     max_uses: Some(1),
+                    ..Default::default()
                 },
-                (MIN_INVITE_TTL_SECS, Some(1)),
+                (InviteExpiry::After(MIN_INVITE_TTL_SECS), Some(1)),
             ),
             (
                 super::MintInviteRequest {
                     ttl_secs: Some(MAX_INVITE_TTL_SECS),
                     max_uses: Some(MAX_INVITE_USES),
+                    ..Default::default()
                 },
-                (MAX_INVITE_TTL_SECS, Some(MAX_INVITE_USES)),
+                (
+                    InviteExpiry::After(MAX_INVITE_TTL_SECS),
+                    Some(MAX_INVITE_USES),
+                ),
+            ),
+            (
+                super::MintInviteRequest {
+                    never_expires: true,
+                    ..Default::default()
+                },
+                (InviteExpiry::Never, None),
             ),
         ] {
             assert_eq!(
@@ -890,24 +1095,39 @@ mod postgres_tests {
 
         for request in [
             super::MintInviteRequest {
+                ttl_secs: Some(3600),
+                max_uses: None,
+                never_expires: true,
+                ..Default::default()
+            },
+            super::MintInviteRequest {
+                confirm_never_expires: true,
+                ..Default::default()
+            },
+            super::MintInviteRequest {
                 ttl_secs: None,
                 max_uses: Some(0),
+                ..Default::default()
             },
             super::MintInviteRequest {
                 ttl_secs: None,
                 max_uses: Some(-1),
+                ..Default::default()
             },
             super::MintInviteRequest {
                 ttl_secs: None,
                 max_uses: Some(MAX_INVITE_USES + 1),
+                ..Default::default()
             },
             super::MintInviteRequest {
                 ttl_secs: Some(MIN_INVITE_TTL_SECS - 1),
                 max_uses: None,
+                ..Default::default()
             },
             super::MintInviteRequest {
                 ttl_secs: Some(MAX_INVITE_TTL_SECS + 1),
                 max_uses: None,
+                ..Default::default()
             },
         ] {
             assert_eq!(
@@ -929,14 +1149,21 @@ mod postgres_tests {
             .expect("requires reachable Postgres and relay test state");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
-        state
+        let _ = state
             .db
-            .add_relay_member(community.id, &owner.public_key().to_hex(), "owner", None)
+            .add_relay_member(
+                Scope::Home(community.id),
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &nostr::Keys::generate(),
+            )
             .await
+            .map(|write| write.outcome)
             .expect("seed owner");
 
         for body in [
@@ -945,6 +1172,9 @@ mod postgres_tests {
             serde_json::json!({ "max_uses": MAX_INVITE_USES + 1 }),
             serde_json::json!({ "ttl_secs": MIN_INVITE_TTL_SECS - 1 }),
             serde_json::json!({ "ttl_secs": MAX_INVITE_TTL_SECS + 1 }),
+            serde_json::json!({ "never_expires": true, "ttl_secs": 3600 }),
+            serde_json::json!({ "confirm_never_expires": true }),
+            serde_json::json!({ "ttl_secs": 3600, "confirm_never_expires": true }),
         ] {
             let response = post_json(
                 state.clone(),
@@ -974,6 +1204,69 @@ mod postgres_tests {
             )
             .await;
             assert_eq!(response.status(), StatusCode::OK, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn mint_never_expires_needs_confirmation_when_membership_is_required() {
+        let host = format!("invites-never-{}.example", Uuid::new_v4().simple());
+        let owner = Keys::generate();
+        let state = invite_test_state(&host)
+            .await
+            .expect("requires reachable Postgres and relay test state");
+        let community = state
+            .db
+            .lookup_community_by_host(Scope::Fleet, &host)
+            .await
+            .expect("lookup")
+            .expect("community exists");
+        let _ = state
+            .db
+            .add_relay_member(
+                Scope::Home(community.id),
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &nostr::Keys::generate(),
+            )
+            .await
+            .expect("seed owner");
+        let mut open = (*state).clone();
+        let mut config = (*open.config).clone();
+        config.require_relay_membership = false;
+        open.config = Arc::new(config);
+        let open = Arc::new(open);
+
+        let never = serde_json::json!({ "never_expires": true });
+        let confirmed = serde_json::json!({ "never_expires": true, "confirm_never_expires": true });
+        for (state, body, expected) in [
+            (&state, &never, StatusCode::FORBIDDEN),
+            (&state, &confirmed, StatusCode::OK),
+            (&open, &never, StatusCode::OK),
+            (&open, &confirmed, StatusCode::OK),
+        ] {
+            let response = post_json(
+                state.clone(),
+                &host,
+                "/api/invites",
+                &owner,
+                body.to_string(),
+            )
+            .await;
+            assert_eq!(response.status(), expected, "{body}");
+            let bytes = to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            let json: Value = serde_json::from_slice(&bytes).expect("json");
+            if expected == StatusCode::FORBIDDEN {
+                assert_eq!(
+                    json["error"],
+                    "invites that never expire are not allowed on relays that require membership"
+                );
+            } else {
+                assert_eq!(json["expires_at"], Value::Null, "{json}");
+            }
         }
     }
 
@@ -1040,14 +1333,21 @@ mod postgres_tests {
             .expect("requires reachable Postgres and relay test state");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         state
             .db
-            .add_relay_member(community.id, &owner.public_key().to_hex(), "owner", None)
+            .add_relay_member(
+                Scope::Home(community.id),
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &nostr::Keys::generate(),
+            )
             .await
+            .map(|write| write.outcome)
             .expect("seed owner");
         let before_delta_count = event_count(
             &state,
@@ -1172,6 +1472,652 @@ mod postgres_tests {
         );
     }
 
+    /// How many kind:44100 notifications name `member_hex` across the
+    /// community, one per channel the relay joined them to.
+    async fn added_notification_count(
+        state: &AppState,
+        community: buzz_core::CommunityId,
+        member_hex: &str,
+    ) -> i64 {
+        state
+            .db
+            .count_events(
+                Scope::Home(community),
+                &buzz_db::EventQuery {
+                    kinds: Some(vec![buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32]),
+                    p_tag_hex: Some(member_hex.to_string()),
+                    global_only: true,
+                    ..buzz_db::EventQuery::for_community(community)
+                },
+            )
+            .await
+            .expect("count 44100")
+    }
+
+    /// How many `member_joined` kind:40099 notices in `channel_id` target
+    /// `member_hex`.
+    async fn member_joined_notice_count(
+        state: &AppState,
+        community: buzz_core::CommunityId,
+        channel_id: Uuid,
+        member_hex: &str,
+    ) -> usize {
+        state
+            .db
+            .query_events(
+                Scope::Channel(community, channel_id),
+                &buzz_db::EventQuery {
+                    kinds: Some(vec![40099]),
+                    channel_id: Some(channel_id),
+                    ..buzz_db::EventQuery::for_community(community)
+                },
+            )
+            .await
+            .expect("query 40099")
+            .iter()
+            .filter_map(|stored| serde_json::from_str::<Value>(&stored.event.content).ok())
+            .filter(|content| content["type"] == "member_joined" && content["target"] == member_hex)
+            .count()
+    }
+
+    /// The channel roles the relay holds for `keys` in `channels`, in order.
+    async fn channel_roles(
+        state: &AppState,
+        community: buzz_core::CommunityId,
+        channels: &[Uuid],
+        keys: &Keys,
+    ) -> Vec<Option<String>> {
+        let mut roles = Vec::new();
+        for channel_id in channels {
+            roles.push(
+                state
+                    .db
+                    .get_member_role(
+                        Scope::Channel(community, *channel_id),
+                        &keys.public_key().to_bytes(),
+                    )
+                    .await
+                    .expect("member role"),
+            );
+        }
+        roles
+    }
+
+    /// Wait until a session blocked by `blocker_pid` waits for the channel
+    /// row lock `put_member` takes, failing if `task` finishes first.
+    async fn wait_for_put_member_behind<T>(
+        pool: &sqlx::PgPool,
+        blocker_pid: i32,
+        task: &tokio::task::JoinHandle<T>,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' \
+                   AND $1 = ANY(pg_blocking_pids(pid)) \
+                   AND query LIKE 'SELECT archived_at, deleted_at IS NOT NULL FROM channels %FOR NO KEY UPDATE')",
+            )
+            .bind(blocker_pid)
+            .fetch_one(pool)
+            .await
+            .expect("read lock waiters");
+            if waiting {
+                return;
+            }
+            assert!(
+                !task.is_finished(),
+                "the join finished without waiting for the held channel row"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the join never waited for the held channel row"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Claiming an invite joins the new member to the community's effective
+    /// default channels, once. Four channels flagged by the relay owner:
+    /// one open, one archived after flagging, one made private after
+    /// flagging, plus an unflagged control. A v2 claim joins the open one
+    /// only, with its kind:39002 roster, one kind:44100 and one
+    /// `member_joined` notice; a kind:9022 leave followed by a re-claim is
+    /// `already_member` and does not re-add. The v1 token path joins the same
+    /// way. The archived guard the shared join body owns is bound directly.
+    /// Mutation: delete `auto_join_default_channels` at either claim site →
+    /// RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn claim_auto_joins_default_channels_once() {
+        use crate::handlers::group_state_postgres_tests::{
+            create_channel, edit_channel, group_state_tags, http_auth,
+        };
+        use crate::handlers::ingest::ingest_event;
+        use crate::handlers::side_effects::join_channel_as_self;
+
+        let host = format!("invites-auto-join-{}.example", Uuid::new_v4().simple());
+        let owner = Keys::generate();
+        let state = invite_test_state(&host)
+            .await
+            .expect("requires reachable Postgres and relay test state");
+        let community = state
+            .db
+            .lookup_community_by_host(Scope::Fleet, &host)
+            .await
+            .expect("lookup")
+            .expect("community exists")
+            .id;
+        let tenant = buzz_core::TenantContext::resolved(community, &host);
+        state
+            .db
+            .add_relay_member(
+                Scope::Home(community),
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &Keys::generate(),
+            )
+            .await
+            .map(|write| write.outcome)
+            .expect("seed owner");
+
+        let flagged = create_channel(&state, &tenant, &owner, &[]).await;
+        let archived = create_channel(&state, &tenant, &owner, &[]).await;
+        let private = create_channel(&state, &tenant, &owner, &[]).await;
+        let control = create_channel(&state, &tenant, &owner, &[]).await;
+        for channel_id in [flagged, archived, private] {
+            edit_channel(
+                &state,
+                &tenant,
+                &owner,
+                channel_id,
+                &[&["auto_join", "true"]],
+            )
+            .await
+            .expect("relay owner flags channel");
+        }
+        edit_channel(&state, &tenant, &owner, archived, &[&["archived", "true"]])
+            .await
+            .expect("archive after flagging");
+        edit_channel(
+            &state,
+            &tenant,
+            &owner,
+            private,
+            &[&["visibility", "private"]],
+        )
+        .await
+        .expect("make private after flagging");
+        let channels = [flagged, archived, private, control];
+
+        let joiner = Keys::generate();
+        let joiner_hex = joiner.public_key().to_hex();
+        let archived_refusal =
+            join_channel_as_self(&tenant, &state, archived, &joiner.public_key().to_bytes())
+                .await
+                .expect_err("self-join of an archived channel");
+        assert!(
+            archived_refusal.to_string().contains("archived"),
+            "{archived_refusal}"
+        );
+        assert_eq!(
+            added_notification_count(&state, community, &joiner_hex).await,
+            0
+        );
+
+        let code = mint_code(
+            state.clone(),
+            &host,
+            &owner,
+            serde_json::json!({ "max_uses": 1 }),
+        )
+        .await;
+        let claim_body = serde_json::json!({ "code": code }).to_string();
+        let response = post_json(
+            state.clone(),
+            &host,
+            "/api/invites/claim",
+            &joiner,
+            claim_body.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(read_json(response).await["status"], "joined");
+        assert_eq!(
+            channel_roles(&state, community, &channels, &joiner).await,
+            [Some("member".to_string()), None, None, None],
+            "joined to the effective default channel only"
+        );
+        assert!(
+            group_state_tags(&state, &tenant, flagged, 39002)
+                .await
+                .iter()
+                .any(|tag| tag[0] == "p" && tag[1] == joiner_hex),
+            "kind:39002 of the default channel lists the new member"
+        );
+        assert_eq!(
+            added_notification_count(&state, community, &joiner_hex).await,
+            1
+        );
+        assert_eq!(
+            member_joined_notice_count(&state, community, flagged, &joiner_hex).await,
+            1
+        );
+
+        // Leaving is respected: a re-claim is a no-op, not a re-add.
+        let leave = EventBuilder::new(Kind::Custom(9022), "")
+            .tags([Tag::parse(["h", &flagged.to_string()]).unwrap()])
+            .sign_with_keys(&joiner)
+            .expect("sign 9022");
+        let left = ingest_event(&state, &tenant, leave, http_auth(&joiner))
+            .await
+            .expect("ingest 9022");
+        assert!(left.accepted, "{:?}", left.message);
+        assert_eq!(
+            channel_roles(&state, community, &[flagged], &joiner).await,
+            [None]
+        );
+        let response = post_json(
+            state.clone(),
+            &host,
+            "/api/invites/claim",
+            &joiner,
+            claim_body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(read_json(response).await["status"], "already_member");
+        assert_eq!(
+            channel_roles(&state, community, &channels, &joiner).await,
+            [None, None, None, None],
+            "a re-claim must not resurrect a kind:9022 leave"
+        );
+        assert_eq!(
+            added_notification_count(&state, community, &joiner_hex).await,
+            1
+        );
+        assert_eq!(
+            member_joined_notice_count(&state, community, flagged, &joiner_hex).await,
+            1
+        );
+
+        // The v1 HMAC token path joins the same way.
+        let v1_joiner = Keys::generate();
+        let v1_joiner_hex = v1_joiner.public_key().to_hex();
+        let v1_code = forge_v1_invite_code(&state, community, unix_now() + 3600);
+        let response = post_json(
+            state.clone(),
+            &host,
+            "/api/invites/claim",
+            &v1_joiner,
+            serde_json::json!({ "code": v1_code }).to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(read_json(response).await["status"], "joined");
+        assert_eq!(
+            channel_roles(&state, community, &channels, &v1_joiner).await,
+            [Some("member".to_string()), None, None, None]
+        );
+        assert_eq!(
+            added_notification_count(&state, community, &v1_joiner_hex).await,
+            1
+        );
+    }
+
+    /// A default channel archived after the auto-join listed it is skipped:
+    /// no membership row, no kind:39002 roster entry, no kind:44100 and no
+    /// `member_joined` notice. The test holds an uncommitted archive of the
+    /// listed channel, so the auto-join reads the committed channel state and
+    /// then waits for the membership write's channel row lock. The archive
+    /// commits and the join resumes on an archived channel. Mutation: drop the channel row lock or the archived refusal
+    /// from `put_members` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn auto_join_skips_a_default_channel_archived_while_it_joins() {
+        use crate::handlers::group_state_postgres_tests::{
+            create_channel, edit_channel, group_state_tags,
+        };
+        use crate::handlers::side_effects::auto_join_default_channels;
+
+        let host = format!(
+            "invites-auto-join-archive-{}.example",
+            Uuid::new_v4().simple()
+        );
+        let owner = Keys::generate();
+        let state = invite_test_state(&host)
+            .await
+            .expect("requires reachable Postgres and relay test state");
+        let community = state
+            .db
+            .lookup_community_by_host(Scope::Fleet, &host)
+            .await
+            .expect("lookup")
+            .expect("community exists")
+            .id;
+        let tenant = buzz_core::TenantContext::resolved(community, &host);
+        let joiner = Keys::generate();
+        let joiner_hex = joiner.public_key().to_hex();
+        let _ = state
+            .db
+            .add_relay_member(
+                Scope::Home(community),
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &Keys::generate(),
+            )
+            .await
+            .expect("seed relay owner");
+        let _ = state
+            .db
+            .add_relay_member_with_default_channels(
+                Scope::Home(community),
+                &joiner_hex,
+                "member",
+                &joiner_hex,
+                &Keys::generate(),
+            )
+            .await
+            .expect("seed pending default-channel admission");
+        let starter = create_channel(&state, &tenant, &owner, &[]).await;
+        edit_channel(&state, &tenant, &owner, starter, &[&["auto_join", "true"]])
+            .await
+            .expect("relay owner flags channel");
+
+        let pool = state.db.pool().clone();
+        let mut archive = pool.begin().await.expect("begin archive");
+        let archive_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *archive)
+            .await
+            .expect("archive backend pid");
+        sqlx::query("UPDATE channels SET archived_at = NOW() WHERE community_id = $1 AND id = $2")
+            .bind(community.as_uuid())
+            .bind(starter)
+            .execute(&mut *archive)
+            .await
+            .expect("archive the default channel");
+
+        let auto_join = tokio::spawn({
+            let state = Arc::clone(&state);
+            let tenant = tenant.clone();
+            let joiner_hex = joiner_hex.clone();
+            async move { auto_join_default_channels(&tenant, &state, &joiner_hex, None).await }
+        });
+        // Wait until the join is blocked on the channel row lock in
+        // the membership write, behind the archive, so it has already listed
+        // the channel.
+        wait_for_put_member_behind(&pool, archive_pid, &auto_join).await;
+        archive.commit().await.expect("commit archive");
+        tokio::time::timeout(Duration::from_secs(10), auto_join)
+            .await
+            .expect("the auto-join returns after the archive commits")
+            .expect("auto-join task must not panic");
+
+        assert_eq!(
+            channel_roles(&state, community, &[starter], &joiner).await,
+            [None],
+            "an archived default channel must not admit the new member"
+        );
+        assert!(
+            !group_state_tags(&state, &tenant, starter, 39002)
+                .await
+                .iter()
+                .any(|tag| tag[0] == "p" && tag[1] == joiner_hex),
+            "kind:39002 must not list the new member"
+        );
+        assert_eq!(
+            added_notification_count(&state, community, &joiner_hex).await,
+            0
+        );
+        assert_eq!(
+            member_joined_notice_count(&state, community, starter, &joiner_hex).await,
+            0
+        );
+    }
+
+    /// A client that disconnects mid-claim does not cut the auto-join short.
+    /// The server drops the handler's future on a disconnect; the test does
+    /// the same by aborting the request while the auto-join waits in
+    /// `put_member` behind a held lock on the first default channel's row.
+    /// Once the lock is released, the claimer still joins both default
+    /// channels, for a v2 and a v1 claim. Mutation: run the follow-up inline
+    /// in the handler again → RED (the claimer joins no channel).
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn claim_follow_up_survives_a_client_disconnect() {
+        use crate::handlers::group_state_postgres_tests::{create_channel, edit_channel};
+
+        let host = format!(
+            "invites-auto-join-disconnect-{}.example",
+            Uuid::new_v4().simple()
+        );
+        let owner = Keys::generate();
+        let state = invite_test_state(&host)
+            .await
+            .expect("requires reachable Postgres and relay test state");
+        let community = state
+            .db
+            .lookup_community_by_host(Scope::Fleet, &host)
+            .await
+            .expect("lookup")
+            .expect("community exists")
+            .id;
+        let tenant = buzz_core::TenantContext::resolved(community, &host);
+        state
+            .db
+            .add_relay_member(
+                Scope::Home(community),
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &Keys::generate(),
+            )
+            .await
+            .map(|write| write.outcome)
+            .expect("seed owner");
+        let first = create_channel(&state, &tenant, &owner, &[]).await;
+        let second = create_channel(&state, &tenant, &owner, &[]).await;
+        for channel_id in [first, second] {
+            edit_channel(
+                &state,
+                &tenant,
+                &owner,
+                channel_id,
+                &[&["auto_join", "true"]],
+            )
+            .await
+            .expect("relay owner flags channel");
+        }
+
+        let v2_code = mint_code(
+            state.clone(),
+            &host,
+            &owner,
+            serde_json::json!({ "max_uses": 1 }),
+        )
+        .await;
+        let v1_code = forge_v1_invite_code(&state, community, unix_now() + 3600);
+        let pool = state.db.pool().clone();
+        for code in [v2_code, v1_code] {
+            let joiner = Keys::generate();
+            let joiner_hex = joiner.public_key().to_hex();
+            let mut hold = pool.begin().await.expect("begin hold");
+            let hold_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *hold)
+                .await
+                .expect("hold backend pid");
+            sqlx::query("SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 FOR UPDATE")
+                .bind(community.as_uuid())
+                .bind(first)
+                .execute(&mut *hold)
+                .await
+                .expect("hold the first default channel's row");
+
+            let claim = tokio::spawn({
+                let (state, host, joiner) = (state.clone(), host.clone(), joiner.clone());
+                let body = serde_json::json!({ "code": code }).to_string();
+                async move { post_json(state, &host, "/api/invites/claim", &joiner, body).await }
+            });
+            wait_for_put_member_behind(&pool, hold_pid, &claim).await;
+            claim.abort();
+            assert!(
+                claim
+                    .await
+                    .expect_err("the claim was still waiting")
+                    .is_cancelled(),
+                "the claim request was dropped"
+            );
+            hold.rollback().await.expect("release the held row");
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while added_notification_count(&state, community, &joiner_hex).await < 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the auto-join stopped with the dropped claim: {:?}",
+                    channel_roles(&state, community, &[first, second], &joiner).await
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                channel_roles(&state, community, &[first, second], &joiner).await,
+                [Some("member".to_string()), Some("member".to_string())]
+            );
+        }
+    }
+
+    /// A mint and a claim each write one access line carrying what they
+    /// did, and the invite code reaches no log.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires Postgres"]
+    async fn mint_and_claim_write_one_line_each_without_the_code() {
+        let host = format!("invites-{}.example", Uuid::new_v4().simple());
+        let (owner, joiner) = (Keys::generate(), Keys::generate());
+        let state = invite_test_state(&host).await.expect("local Postgres");
+        let community = state
+            .db
+            .lookup_community_by_host(Scope::Fleet, &host)
+            .await
+            .expect("lookup")
+            .expect("community exists");
+        let _ = state
+            .db
+            .add_relay_member(
+                Scope::Home(community.id),
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &nostr::Keys::generate(),
+            )
+            .await
+            .expect("seed owner");
+
+        let (_guard, out) = crate::access::tests::capture_scoped();
+        let code = mint_code(
+            state.clone(),
+            &host,
+            &owner,
+            serde_json::json!({ "max_uses": 3 }),
+        )
+        .await;
+        let mint = out.lines();
+        assert_eq!(mint.len(), 1, "{mint:?}");
+        assert_eq!(mint[0]["route"], "/api/invites", "{}", mint[0]);
+        assert_eq!(mint[0]["status"], 200, "{}", mint[0]);
+        assert_eq!(mint[0]["max_uses"], 3, "{}", mint[0]);
+        assert!(mint[0]["invite_id"].is_string(), "{}", mint[0]);
+        assert!(mint[0]["expires_at"].is_i64(), "{}", mint[0]);
+
+        let response = post_json(
+            state,
+            &host,
+            "/api/invites/claim",
+            &joiner,
+            serde_json::json!({ "code": code }).to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let lines = out.lines();
+        assert_eq!(lines.len(), 2, "one line per request: {lines:?}");
+        assert_eq!(lines[1]["route"], "/api/invites/claim", "{}", lines[1]);
+        assert_eq!(lines[1]["joined"], true, "{}", lines[1]);
+        assert_eq!(
+            lines[1]["pubkey"],
+            joiner.public_key().to_hex(),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            !out.raw().contains(&code),
+            "invite code logged: {}",
+            out.raw()
+        );
+    }
+
+    /// A member who is not an owner or admin is refused a mint, and a banned
+    /// claimer is refused a claim: each logs `denied` with its reason, never
+    /// the membership admission's `success`.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires Postgres"]
+    async fn invite_refusals_after_membership_log_denied() {
+        let host = format!("invites-{}.example", Uuid::new_v4().simple());
+        let (owner, member, banned) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let state = invite_test_state(&host).await.expect("local Postgres");
+        let community = state
+            .db
+            .lookup_community_by_host(Scope::Fleet, &host)
+            .await
+            .expect("lookup")
+            .expect("community exists")
+            .id;
+        for (key, role) in [(&owner, "owner"), (&member, "member")] {
+            let _ = state
+                .db
+                .add_relay_member(
+                    Scope::Home(community),
+                    &key.public_key().to_hex(),
+                    role,
+                    None,
+                    &Keys::generate(),
+                )
+                .await
+                .expect("seed member");
+        }
+        let code = mint_code(state.clone(), &host, &owner, serde_json::json!({})).await;
+        state
+            .db
+            .ban_community_member(
+                Scope::Home(community),
+                banned.public_key().as_bytes(),
+                owner.public_key().as_bytes(),
+                None,
+                None,
+            )
+            .await
+            .expect("seed ban");
+
+        let (_guard, out) = crate::access::tests::capture_scoped();
+        let mint = post_json(state.clone(), &host, "/api/invites", &member, "{}".into()).await;
+        assert_eq!(mint.status(), StatusCode::FORBIDDEN);
+        let claim = post_json(
+            state,
+            &host,
+            "/api/invites/claim",
+            &banned,
+            serde_json::json!({ "code": code }).to_string(),
+        )
+        .await;
+        assert_eq!(claim.status(), StatusCode::FORBIDDEN);
+        assert_eq!(read_json(claim).await["error"], "invite_restricted");
+        let lines = out.lines();
+        assert_eq!(lines.len(), 2, "one line per request: {lines:?}");
+        for (line, reason) in lines.iter().zip(["not_relay_admin", "restricted"]) {
+            assert_eq!(line["outcome"], "denied", "{line}");
+            assert_eq!(line["reason"], reason, "{line}");
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn owner_mints_and_new_pubkey_claims() {
@@ -1183,15 +2129,22 @@ mod postgres_tests {
         };
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         let community_id = community.id;
         state
             .db
-            .add_relay_member(community_id, &owner.public_key().to_hex(), "owner", None)
+            .add_relay_member(
+                Scope::Home(community_id),
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &nostr::Keys::generate(),
+            )
             .await
+            .map(|write| write.outcome)
             .expect("seed owner");
 
         // Mint.
@@ -1226,7 +2179,7 @@ mod postgres_tests {
 
         let member = state
             .db
-            .get_relay_member(community_id, &joiner.public_key().to_hex())
+            .get_relay_member(Scope::Home(community_id), &joiner.public_key().to_hex())
             .await
             .expect("member lookup")
             .expect("joiner is now a member");
@@ -1265,14 +2218,21 @@ mod postgres_tests {
 
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         state
             .db
-            .add_relay_member(community.id, &owner.public_key().to_hex(), "owner", None)
+            .add_relay_member(
+                Scope::Home(community.id),
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &nostr::Keys::generate(),
+            )
             .await
+            .map(|write| write.outcome)
             .expect("seed owner");
 
         // Mint an invite.
@@ -1432,7 +2392,7 @@ mod postgres_tests {
 
         let member = state
             .db
-            .get_relay_member(community.id, &joiner.public_key().to_hex())
+            .get_relay_member(Scope::Home(community.id), &joiner.public_key().to_hex())
             .await
             .expect("member lookup")
             .expect("joiner is now a member");
@@ -1441,7 +2401,7 @@ mod postgres_tests {
             state
                 .db
                 .has_join_policy_acceptance(
-                    community.id,
+                    Scope::Home(community.id),
                     &joiner.public_key().to_hex(),
                     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 )
@@ -1462,15 +2422,22 @@ mod postgres_tests {
         };
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         let community_id = community.id;
         state
             .db
-            .add_relay_member(community_id, &member.public_key().to_hex(), "member", None)
+            .add_relay_member(
+                Scope::Home(community_id),
+                &member.public_key().to_hex(),
+                "member",
+                None,
+                &nostr::Keys::generate(),
+            )
             .await
+            .map(|write| write.outcome)
             .expect("seed member");
 
         for keys in [&member, &outsider] {
@@ -1500,13 +2467,13 @@ mod postgres_tests {
 
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         let is_member = state
             .db
-            .is_relay_member(community.id, &joiner.public_key().to_hex())
+            .is_relay_member(Scope::Home(community.id), &joiner.public_key().to_hex())
             .await
             .expect("member check");
         assert!(!is_member, "invalid code must not admit anyone");
@@ -1524,19 +2491,26 @@ mod postgres_tests {
         };
         state
             .db
-            .ensure_configured_community(&host_b)
+            .ensure_configured_community(Scope::Fleet, &host_b)
             .await
             .expect("second community");
         let community_a = state
             .db
-            .lookup_community_by_host(&host_a)
+            .lookup_community_by_host(Scope::Fleet, &host_a)
             .await
             .expect("lookup")
             .expect("community a");
         state
             .db
-            .add_relay_member(community_a.id, &owner.public_key().to_hex(), "owner", None)
+            .add_relay_member(
+                Scope::Home(community_a.id),
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &nostr::Keys::generate(),
+            )
             .await
+            .map(|write| write.outcome)
             .expect("seed owner");
 
         let response = post_json(
@@ -1557,24 +2531,27 @@ mod postgres_tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
-    /// Forge an already-expired invite payload signed with the relay's derived
-    /// invite key. `mint_invite` clamps ttl to 60s minimum, so the only way to
-    /// produce an expired code is to build the payload by hand at the token
-    /// layer.
-    fn forge_expired_invite_code(
-        state: &AppState,
-        community: buzz_core::CommunityId,
-        seconds_ago: u64,
-    ) -> String {
-        let key = derive_invite_key(&state.relay_keypair);
-        let now = std::time::SystemTime::now()
+    fn unix_now() -> u64 {
+        std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time")
-            .as_secs();
+            .as_secs()
+    }
+
+    /// Forge a v1 HMAC invite payload expiring at `expires_at`, signed with
+    /// the relay's derived invite key. `mint_invite` only mints v2 codes now
+    /// and clamps ttl to 60s minimum, so v1 and expired codes are built by
+    /// hand at the token layer.
+    fn forge_v1_invite_code(
+        state: &AppState,
+        community: buzz_core::CommunityId,
+        expires_at: u64,
+    ) -> String {
+        let key = derive_invite_key(&state.relay_keypair);
         let payload = InvitePayload {
             c: community.as_uuid().to_string(),
             r: "member".to_string(),
-            e: now.saturating_sub(seconds_ago),
+            e: expires_at,
             n: "test-nonce".to_string(),
         };
         let payload_bytes = serde_json::to_vec(&payload).expect("payload serializes");
@@ -1602,11 +2579,11 @@ mod postgres_tests {
             .expect("requires reachable Postgres and relay test state");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
-        let code = forge_expired_invite_code(&state, community.id, 10);
+        let code = forge_v1_invite_code(&state, community.id, unix_now() - 10);
 
         let body = serde_json::json!({ "code": code }).to_string();
         let response = post_json(state.clone(), &host, "/api/invites/claim", &joiner, body).await;
@@ -1623,7 +2600,7 @@ mod postgres_tests {
 
         let is_member = state
             .db
-            .is_relay_member(community.id, &joiner.public_key().to_hex())
+            .is_relay_member(Scope::Home(community.id), &joiner.public_key().to_hex())
             .await
             .expect("member check");
         assert!(!is_member, "expired code must not admit anyone");
@@ -1681,14 +2658,21 @@ mod postgres_tests {
 
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         state
             .db
-            .add_relay_member(community.id, &owner.public_key().to_hex(), "owner", None)
+            .add_relay_member(
+                Scope::Home(community.id),
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &nostr::Keys::generate(),
+            )
             .await
+            .map(|write| write.outcome)
             .expect("seed owner");
 
         // Mint a valid code so the replay under test is on the claim path.
@@ -1896,11 +2880,7 @@ mod postgres_tests {
     const NIP_FI_TEST_ISSUER: &str = "https://issuer.example";
     const NIP_FI_TEST_AUDIENCE: &str = "https://relay.example";
     const NIP_FI_TEST_KID: &str = "test-key-1";
-    const NIP_FI_TEST_EC_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
-        MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\n\
-        WZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\n\
-        zhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n\
-        -----END PRIVATE KEY-----\n";
+    const NIP_FI_TEST_EC_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n"; // sadscan:disable np.pem.1 kingfisher.privkey.2 -- public ES256 test fixture
 
     /// Clone `base` into an Enforce-mode state. With `with_verifier`, a real
     /// ES256 verifier over the static test key is injected so a signed
@@ -2108,14 +3088,21 @@ mod postgres_tests {
     async fn seed_nip_fi_owner(state: &AppState, host: &str, owner: &Keys) {
         let community = state
             .db
-            .lookup_community_by_host(host)
+            .lookup_community_by_host(Scope::Fleet, host)
             .await
             .expect("lookup")
             .expect("community exists");
         state
             .db
-            .add_relay_member(community.id, &owner.public_key().to_hex(), "owner", None)
+            .add_relay_member(
+                Scope::Home(community.id),
+                &owner.public_key().to_hex(),
+                "owner",
+                None,
+                &nostr::Keys::generate(),
+            )
             .await
+            .map(|write| write.outcome)
             .expect("seed owner");
     }
 }

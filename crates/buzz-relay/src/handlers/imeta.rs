@@ -1,6 +1,7 @@
 //! imeta tag validation helpers — shared between ingest pipeline and bridge.
 
 use buzz_core::tenant::TenantContext;
+use buzz_media::thumbnail::Thumb;
 use buzz_media::validation::mime_to_ext;
 
 /// Validate imeta tags for correctness and safety.
@@ -100,9 +101,8 @@ pub fn validate_imeta_tags(tags: &[Vec<String>], media_base_url: &str) -> Result
                     has_size = true;
                 }
                 "thumb" => {
-                    if !is_local_media_url(value, media_base_url) || !value.ends_with(".thumb.jpg")
-                    {
-                        return Err("imeta thumb must be a local .thumb.jpg path".into());
+                    if !is_local_media_url(value, media_base_url) || !value.contains(".thumb.") {
+                        return Err("imeta thumb must be a local thumbnail path".into());
                     }
                     thumb_value = value.to_string();
                 }
@@ -204,13 +204,26 @@ pub fn validate_imeta_tags(tags: &[Vec<String>], media_base_url: &str) -> Result
     Ok(())
 }
 
+/// Error returned by [`verify_imeta_blobs`], distinguishing permanent client
+/// metadata/missing-blob failures from transient storage backend errors.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ImetaBlobError {
+    /// Permanent validation failure (blob missing, metadata mismatch, bad path).
+    #[error("{0}")]
+    Invalid(String),
+    /// Transient media storage failure (S3/network error); callers should retry
+    /// rather than treating the attachment as permanently missing.
+    #[error("error: {0}")]
+    Storage(String),
+}
+
 /// Verify that every imeta tag references a blob that actually exists in storage
 /// and that the claimed metadata (size, MIME) matches the sidecar.
 pub async fn verify_imeta_blobs(
     ctx: &TenantContext,
     tags: &[Vec<String>],
     storage: &buzz_media::MediaStorage,
-) -> Result<(), String> {
+) -> Result<(), ImetaBlobError> {
     for tag in tags {
         let mut x_value = String::new();
         let mut m_value = String::new();
@@ -242,89 +255,114 @@ pub async fn verify_imeta_blobs(
         let sidecar = storage
             .get_sidecar(ctx, &x_value)
             .await
-            .map_err(|_| format!("imeta references nonexistent blob: {x_value}"))?;
+            .map_err(|e| match e {
+                buzz_media::MediaError::NotFound => {
+                    ImetaBlobError::Invalid(format!("imeta references nonexistent blob: {x_value}"))
+                }
+                other => ImetaBlobError::Storage(format!(
+                    "storage error reading sidecar {x_value}: {other}"
+                )),
+            })?;
 
         // 2. HEAD the actual blob object
         let blob_key = format!("{x_value}.{}", sidecar.ext);
-        let blob_exists = storage
-            .head(&blob_key)
-            .await
-            .map_err(|e| format!("storage error checking blob {x_value}: {e}"))?;
+        let blob_exists = storage.head(&blob_key).await.map_err(|e| {
+            ImetaBlobError::Storage(format!("storage error checking blob {x_value}: {e}"))
+        })?;
         if !blob_exists {
-            return Err(format!("imeta blob object missing in storage: {x_value}"));
+            return Err(ImetaBlobError::Invalid(format!(
+                "imeta blob object missing in storage: {x_value}"
+            )));
         }
 
         // 3. Cross-check claimed metadata against sidecar.
         if !m_value.is_empty() && sidecar.mime_type != m_value {
-            return Err(format!(
+            return Err(ImetaBlobError::Invalid(format!(
                 "imeta m ({m_value}) does not match stored MIME ({})",
                 sidecar.mime_type
-            ));
+            )));
         }
         if size_value > 0 && sidecar.size != size_value {
-            return Err(format!(
+            return Err(ImetaBlobError::Invalid(format!(
                 "imeta size ({size_value}) does not match stored size ({})",
                 sidecar.size
-            ));
+            )));
         }
         if let Some(stored_dur) = sidecar.duration_secs {
             if duration_value > 0.0 && (duration_value - stored_dur).abs() > 0.1 {
-                return Err(format!(
+                return Err(ImetaBlobError::Invalid(format!(
                     "imeta duration ({duration_value}) does not match stored duration ({stored_dur})"
-                ));
+                )));
             }
         }
 
         // 4. If thumb is claimed, HEAD the thumbnail object too.
         if !thumb_value.is_empty() {
-            let thumb_key = format!("{x_value}.thumb.jpg");
-            let thumb_exists = storage
-                .head(&thumb_key)
-                .await
-                .map_err(|e| format!("storage error checking thumbnail: {e}"))?;
+            let (_, thumb) = thumb_value
+                .rsplit('/')
+                .next()
+                .and_then(Thumb::parse)
+                .ok_or_else(|| {
+                    ImetaBlobError::Invalid(format!(
+                        "imeta thumb is not a thumbnail path: {thumb_value}"
+                    ))
+                })?;
+            let thumb_key = thumb.key(&x_value);
+            let thumb_exists = storage.head(&thumb_key).await.map_err(|e| {
+                ImetaBlobError::Storage(format!("storage error checking thumbnail: {e}"))
+            })?;
             if !thumb_exists {
-                return Err(format!(
+                return Err(ImetaBlobError::Invalid(format!(
                     "imeta thumb references missing thumbnail: {x_value}"
-                ));
+                )));
             }
         }
 
         // 5. If image (poster frame) is claimed, verify sidecar + blob.
         if !image_value.is_empty() {
-            let img_hash = extract_hash_from_media_url(&image_value)
-                .ok_or_else(|| format!("imeta image URL has no extractable hash: {image_value}"))?;
+            let img_hash = extract_hash_from_media_url(&image_value).ok_or_else(|| {
+                ImetaBlobError::Invalid(format!(
+                    "imeta image URL has no extractable hash: {image_value}"
+                ))
+            })?;
 
             let img_sidecar = storage
                 .get_sidecar(ctx, img_hash)
                 .await
-                .map_err(|_| format!("imeta image references nonexistent poster: {img_hash}"))?;
+                .map_err(|e| match e {
+                    buzz_media::MediaError::NotFound => ImetaBlobError::Invalid(format!(
+                        "imeta image references nonexistent poster: {img_hash}"
+                    )),
+                    other => ImetaBlobError::Storage(format!(
+                        "storage error reading poster sidecar {img_hash}: {other}"
+                    )),
+                })?;
 
             const IMAGE_MIMES: &[&str] = &["image/jpeg", "image/png", "image/gif", "image/webp"];
             if !IMAGE_MIMES.contains(&img_sidecar.mime_type.as_str()) {
-                return Err(format!(
+                return Err(ImetaBlobError::Invalid(format!(
                     "imeta image poster MIME must be image type, got {}",
                     img_sidecar.mime_type
-                ));
+                )));
             }
 
             if let Some(url_ext) = extract_ext_from_media_url(&image_value) {
                 if url_ext != img_sidecar.ext {
-                    return Err(format!(
+                    return Err(ImetaBlobError::Invalid(format!(
                         "imeta image extension ({url_ext}) does not match stored extension ({})",
                         img_sidecar.ext
-                    ));
+                    )));
                 }
             }
 
             let img_key = format!("{img_hash}.{}", img_sidecar.ext);
-            let img_exists = storage
-                .head(&img_key)
-                .await
-                .map_err(|e| format!("storage error checking poster image: {e}"))?;
+            let img_exists = storage.head(&img_key).await.map_err(|e| {
+                ImetaBlobError::Storage(format!("storage error checking poster image: {e}"))
+            })?;
             if !img_exists {
-                return Err(format!(
+                return Err(ImetaBlobError::Invalid(format!(
                     "imeta image references missing poster frame: {img_hash}"
-                ));
+                )));
             }
         }
     }
@@ -458,8 +496,7 @@ fn is_local_media_url(url: &str, media_base_url: &str) -> bool {
             let hash = segments[0];
             hash.len() == 64
                 && hash.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
-                && segments[1] == "thumb"
-                && segments[2] == "jpg"
+                && Thumb::parse(path_after_media).is_some()
         }
         _ => false,
     }
@@ -556,6 +593,27 @@ mod tests {
             "size 100".into(),
         ];
         assert!(validate_imeta_tags(&[tag], BASE).is_ok());
+    }
+
+    #[test]
+    fn test_imeta_thumb_accepts_stored_variants_only() {
+        let tag = |thumb: &str| {
+            vec![
+                "imeta".into(),
+                format!("url /media/{HASH}.png"),
+                "m image/png".into(),
+                format!("x {HASH}"),
+                "size 100".into(),
+                format!("thumb /media/{HASH}.thumb.{thumb}"),
+            ]
+        };
+        assert!(validate_imeta_tags(&[tag("webp")], BASE).is_ok());
+        assert!(validate_imeta_tags(&[tag("jpg")], BASE).is_ok());
+        let err = validate_imeta_tags(&[tag("png")], BASE).unwrap_err();
+        assert!(
+            err.contains("thumb must be a local thumbnail path"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ buzz-core = { workspace = true }
 buzz-db   = { workspace = true }
 buzz-deletion = { workspace = true }
 hex         = { workspace = true }
+metrics     = { workspace = true }
 serde       = { workspace = true }
 serde_json  = { workspace = true }
 serde_yaml  = { workspace = true }
@@ -27,5 +28,12 @@ tracing     = { workspace = true }
 thiserror   = { workspace = true }
 reqwest     = { workspace = true, optional = true }
 
+[dev-dependencies]
+buzz-db = { workspace = true, features = ["test-support"] }
+# Tests build their own pools and schemas directly. Production code
+# reaches the database only through buzz-db.
+sqlx = { workspace = true }
+tracing-subscriber = { workspace = true }
+
 [features]
-reqwest = ["dep:reqwest"]
+reqwest = ["dep:reqwest", "buzz-core/http-client"]

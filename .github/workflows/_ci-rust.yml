@@ -5,7 +5,7 @@ on:
       rust:
         required: true
         type: boolean
-      desktop_rust:
+      git_gate:
         required: true
         type: boolean
       lane:
@@ -22,54 +22,73 @@ on:
 env:
   CARGO_TERM_COLOR: always
   BUZZ_TEST_POSTGRES_PASSWORD: buzz_dev
-  PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.cache/ms-playwright
 
 jobs:
   rust-lint:
     name: Rust Lint
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust || inputs.desktop_rust)
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
-        with:
-          save-if: ${{ github.event_name != 'pull_request' }}
-      - name: Format check
-        run: just fmt-check
-      - name: Desktop Tauri format check
-        run: just desktop-tauri-fmt-check
-      - name: Clippy
-        run: just clippy
-
-  unit-tests:
-    name: Unit Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      - uses: $/.github/actions/setup
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Format check
+        run: just fmt-check
+      - name: Clippy
+        run: just clippy
+      - name: SQLx boundary
+        run: just sqlx-boundary-check
+      - name: Migration lint
+        run: just migration-lint
+      - name: Scope lint
+        run: just scope-lint-check
+
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: $/.github/actions/setup
       - uses: rui314/setup-mold@7e4f20ad28a2e8ca6fd0892ccf72e2abb706b9c3 # v1
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
-          key: sherpa-cache-v1
+          # Named so the advisory flake lane (_ci-flake.yml) can restore it;
+          # with shared-key set, rust-cache ignores `key`, so the cache-bust
+          # suffix lives here. Bump it to discard every saved cache.
+          shared-key: unit-tests-sherpa-cache-v1
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Install cargo-nextest
         uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
         with:
           tool: cargo-nextest@0.9.136
+      # Verus ships as one ~450 MB archive, so allow each attempt longer than
+      # the default deadline. A PR fetches it only when a path that can change
+      # the proof changed (ci.yml `git-gate`); main proves every commit.
+      - name: Fetch Verus
+        if: github.event_name == 'push' || inputs.git_gate
+        env:
+          CI_HERMIT_ATTEMPT_SECONDS: "300"
+        run: scripts/ci-hermit-retry.sh ./bin/verus --version
+      # Proves the governed Git decision. Cargo erases the proofs, so the
+      # unit tests below do not check what this step checks.
+      - name: Verify Git gate
+        if: github.event_name == 'push' || inputs.git_gate
+        run: just verify-git-gate
       - name: Unit tests
         run: just test-unit
 
   server-cross-compile:
     name: Server Cross-Compile
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     if: inputs.lane == 'cross-compile' && (github.event_name == 'push' || inputs.rust)
     permissions:
@@ -82,7 +101,9 @@ jobs:
           - aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      - uses: $/.github/actions/setup
+        with:
+          cache-key: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
           key: cross-${{ matrix.target }}
@@ -108,10 +129,13 @@ jobs:
   windows-rust:
     name: Windows Rust (x86_64-pc-windows-msvc)
     runs-on: windows-latest
-    # Windows runners are slow and this compiles the workspace + Tauri crate
-    # cold across four steps; budget generously.
-    timeout-minutes: 45
-    if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust || inputs.desktop_rust)
+    # With no rust-cache (after a toolchain bump or eviction), the steps took
+    # 39-41m on main (2026-10-22..26): clippy 17-18m, the rest ~5m, plus ~16m
+    # of desktop crate steps this job no longer runs. The cache save that
+    # follows takes ~4.5m and runs inside this cap. If the cap kills it,
+    # nothing is saved and the next push is cold again.
+    timeout-minutes: 60
+    if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
     permissions:
       contents: read
     env:
@@ -120,31 +144,17 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       # MSVC needs windows.h (aws-lc-sys et al.), so this runs on a real Windows
       # runner — hermit, used by the Linux jobs, does not provide MSVC. The
-      # toolchain (1.95.0 + clippy via profile = default) comes from the
+      # toolchain (1.98.1, minimal profile plus clippy and rustfmt) comes from the
       # repo-root rust-toolchain.toml, which the runner's preinstalled rustup
       # honors on demand; the host triple already is x86_64-pc-windows-msvc.
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
-          workspaces: |
-            .
-            desktop/src-tauri
           key: windows-msvc
           save-if: ${{ github.event_name != 'pull_request' }}
-      # Tauri validates externalBin at compile time, so the Tauri-crate steps
-      # below fail without these stubs. Mirrors scripts/bundle-sidecars.sh's
-      # Windows naming (binaries/<bin>-<triple>.exe); empty files suffice for a
-      # type-check since nothing executes them.
-      - name: Create sidecar placeholders
-        shell: bash
-        run: |
-          mkdir -p desktop/src-tauri/binaries
-          for bin in buzz-acp buzz-agent buzz-dev-mcp git-credential-nostr buzz; do
-            touch "desktop/src-tauri/binaries/${bin}-${TARGET}.exe"
-          done
+      # Clippy type-checks everything `cargo check` would, so no separate
+      # workspace check step.
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets --target $env:TARGET -- -D warnings
-      - name: Check (workspace)
-        run: cargo check --workspace --all-targets --target $env:TARGET
       - name: Test (buzz-dev-mcp)
         # The Windows-only bash resolver lives in buzz-dev-mcp; its unit tests
         # only gate if this crate is tested ON Windows.
@@ -197,21 +207,13 @@ jobs:
           git -c user.name=ci -c user.email=ci@example.com commit -q --allow-empty -m smoke
           git log -1 --format=%s | grep -qx smoke
           echo "Host bash resolved and functional; git commit round-trip passed"
-      - name: Check (Tauri crate)
-        run: cargo check --manifest-path desktop/src-tauri/Cargo.toml --workspace --all-targets --target $env:TARGET
-        env:
-          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-      - name: Test (Tauri crate)
-        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml --target $env:TARGET
-        env:
-          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 
   results:
     name: Results
     if: ${{ always() }}
     needs: [rust-lint, unit-tests, server-cross-compile, windows-rust]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
     outputs:

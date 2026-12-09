@@ -12,7 +12,11 @@ use uuid::Uuid;
 
 use crate::error::Result;
 use crate::Db;
+use crate::Scope;
 use buzz_datastore_tracing::datastore_span;
+
+mod delivery;
+pub use delivery::due_wake_communities;
 
 async fn acquire_operation_connection(
     pool: &PgPool,
@@ -205,7 +209,7 @@ pub async fn accept_lease_event(
     let author = event.pubkey.as_bytes();
     let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
         pool,
-        community,
+        crate::WriteScope::Community(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -363,6 +367,7 @@ pub async fn accept_lease_event(
     crate::store::event_follow_up::after_admitted_insert(
         &mut tx,
         event.id.as_bytes().as_slice(),
+        created_at,
         30350,
         None,
     )
@@ -872,6 +877,7 @@ where
             acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
                 .await?;
         // Exclude fenced tenants so they cannot occupy the queue head.
+        // scope-lint: fleet: picks the next community with due push work
         let candidate: Option<Uuid> = sqlx::query_scalar(
             "SELECT q.community_id FROM push_match_queue q \
              JOIN communities c ON c.id = q.community_id \
@@ -996,6 +1002,7 @@ pub async fn reap_exhausted_matches(pool: &PgPool) -> Result<u64> {
     let mut connection =
         acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
             .await?;
+    // scope-lint: fleet: finds the communities to sweep; deletes run per community
     let communities: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT community_id FROM push_match_queue WHERE attempts >= $1 \
          AND (state='pending' OR (state='matching' AND lease_until < now()))",
@@ -1244,6 +1251,49 @@ pub async fn revalidate_wake_for_send(
         })
 }
 
+/// Whether a lease author still passes the relay's connection gate: no active
+/// ban on them or their recorded owner, and `admission`. Mirrors
+/// `operator_listener::load_deliverable_event`.
+pub async fn author_admitted(
+    pool: &PgPool,
+    community: CommunityId,
+    author: &[u8],
+    admission: crate::operator_listener::DeliveryAdmission,
+) -> Result<bool> {
+    let mut connection =
+        acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
+            .await?;
+    Ok(sqlx::query_scalar(
+        "WITH principals AS ( \
+             SELECT $2::bytea AS pubkey \
+             UNION ALL \
+             SELECT agent_owner_pubkey FROM users \
+             WHERE community_id = $1 AND pubkey = $2 AND agent_owner_pubkey IS NOT NULL \
+         ) \
+         SELECT (NOT $5 OR EXISTS ( \
+                    SELECT 1 FROM pubkey_allowlist a \
+                    WHERE a.community_id = $1 AND a.pubkey = $2)) \
+            AND NOT EXISTS ( \
+                    SELECT 1 FROM community_bans b \
+                    WHERE b.community_id = $1 AND b.pubkey IN (SELECT pubkey FROM principals) \
+                      AND b.banned AND (b.ban_expires_at IS NULL OR b.ban_expires_at > now())) \
+            AND (NOT ($3 OR COALESCE(( \
+                    SELECT require_relay_membership FROM communities WHERE id = $1), true)) \
+                 OR EXISTS ( \
+                    SELECT 1 FROM relay_members rm \
+                    WHERE rm.community_id = $1 AND rm.pubkey IN ( \
+                        SELECT encode(p.pubkey, 'hex') FROM principals p \
+                        WHERE $4 OR p.pubkey = $2)))",
+    )
+    .bind(community.as_uuid())
+    .bind(author)
+    .bind(admission.require_membership)
+    .bind(admission.allow_owner_membership)
+    .bind(admission.require_allowlist)
+    .fetch_one(&mut *connection)
+    .await?)
+}
+
 /// Mark a fenced claim delivered. Stale workers cannot complete a newer claim.
 pub async fn complete_wake(
     pool: &PgPool,
@@ -1413,144 +1463,227 @@ fn row_to_claimed_wake(row: sqlx::postgres::PgRow) -> Result<ClaimedWake> {
 
 impl Db {
     /// Exclusively claim a batch of due matcher jobs from one community.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "claim_due_push_match_batch", system = "postgresql")]
     pub async fn claim_due_push_match_batch(
         &self,
+        scope: Scope,
         limit: i64,
         lease_until: DateTime<Utc>,
     ) -> Result<Option<crate::push::ClaimedMatchBatch>> {
+        scope.fleet_key()?;
         crate::push::claim_due_match_batch(&self.pool, limit, lease_until).await
     }
 
     /// Load active endpoint-enabled leases eligible for push matching.
+    ///
+    /// Scope: [`Scope::Community`]. A cross-scope read: it reads every user's
+    /// active lease rows in the community. Lease writes address those rows
+    /// by [`Scope::User`], the lease author.
     #[datastore_span(name = "active_push_match_leases", system = "postgresql")]
     pub async fn active_push_match_leases(
         &self,
-        community: CommunityId,
+        scope: Scope,
     ) -> Result<Vec<crate::push::MatchLease>> {
+        let community = scope.whole_community_key()?;
         crate::push::active_match_leases(&self.pool, community).await
     }
 
     /// Complete matcher jobs from one claimed batch while the fence holds.
+    ///
+    /// Scope: [`Scope::Community`]. The jobs are found by event id, and the
+    /// batch's events can be in any channel.
     #[datastore_span(name = "complete_push_match_batch", system = "postgresql")]
     pub async fn complete_push_match_batch(
         &self,
-        community: CommunityId,
+        scope: Scope,
         claim_id: uuid::Uuid,
         event_ids: &[Vec<u8>],
     ) -> Result<u64> {
+        let community = scope.whole_community_key()?;
         crate::push::complete_match_batch(&self.pool, community, claim_id, event_ids).await
     }
 
     /// Release fenced matcher claims from one batch for retry.
+    ///
+    /// Scope: [`Scope::Community`]. The jobs are found by event id, and the
+    /// batch's events can be in any channel.
     #[datastore_span(name = "retry_push_match_batch", system = "postgresql")]
     pub async fn retry_push_match_batch(
         &self,
-        community: CommunityId,
+        scope: Scope,
         claim_id: uuid::Uuid,
         event_ids: &[Vec<u8>],
         next: DateTime<Utc>,
     ) -> Result<u64> {
+        let community = scope.whole_community_key()?;
         crate::push::retry_match_batch(&self.pool, community, claim_id, event_ids, next).await
     }
 
     /// Delete exhausted matcher jobs (periodic sweep, off the claim path).
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "reap_exhausted_push_matches", system = "postgresql")]
-    pub async fn reap_exhausted_push_matches(&self) -> Result<u64> {
+    pub async fn reap_exhausted_push_matches(&self, scope: Scope) -> Result<u64> {
+        scope.fleet_key()?;
         crate::push::reap_exhausted_matches(&self.pool).await
     }
 
     /// Idempotently enqueue a wake for a matched lease and event.
+    ///
+    /// Scope: [`Scope::User`], the lease author.
     #[datastore_span(name = "enqueue_push_wake", system = "postgresql")]
     pub async fn enqueue_push_wake(
         &self,
-        community: CommunityId,
-        author: &[u8],
+        scope: Scope,
         installation_id: &str,
         wake: crate::push::NewWake<'_>,
     ) -> Result<crate::push::EnqueueWakeOutcome> {
-        crate::push::enqueue_wake(&self.pool, community, author, installation_id, wake).await
+        let (community, author) = scope.user_key()?;
+        crate::push::enqueue_wake(
+            &self.pool,
+            community,
+            author.as_bytes(),
+            installation_id,
+            wake,
+        )
+        .await
     }
 
     /// Set-wise [`Self::enqueue_push_wake`]: one transaction per batch.
+    ///
+    /// Scope: [`Scope::Community`]. A cross-scope write: a batch can carry wakes
+    /// for many authors, and it locks each author's lease row
+    /// ([`Scope::User`]) to fence its wakes by lease generation.
     #[datastore_span(name = "enqueue_push_wakes", system = "postgresql")]
     pub async fn enqueue_push_wakes(
         &self,
-        community: CommunityId,
+        scope: Scope,
         requests: &[crate::push::WakeRequest],
     ) -> Result<Vec<crate::push::EnqueueWakeOutcome>> {
+        let community = scope.whole_community_key()?;
         crate::push::enqueue_wakes(&self.pool, community, requests).await
     }
 
+    /// Discover the next bounded page of communities with eligible delivery work.
+    ///
+    /// Continue after the last returned ID until empty, then start a new sweep.
+    /// Discovery is advisory: claims and send-time validation remain authoritative.
+    ///
+    /// Scope: [`Scope::Fleet`].
+    #[datastore_span(name = "due_push_wake_communities", system = "postgresql")]
+    pub async fn due_push_wake_communities(
+        &self,
+        scope: Scope,
+        after: Option<CommunityId>,
+    ) -> Result<Vec<CommunityId>> {
+        scope.fleet_key()?;
+        due_wake_communities(&self.pool, after).await
+    }
+
     /// Exclusively claim due wake jobs for one community.
+    ///
+    /// Scope: [`Scope::Community`]. It joins each wake's source event, which
+    /// can be in any channel, and returns its channel. A cross-scope read and
+    /// write: it claims due wakes for every author in the community and joins
+    /// each author's lease row ([`Scope::User`]).
     #[datastore_span(name = "claim_due_push_wakes", system = "postgresql")]
     pub async fn claim_due_push_wakes(
         &self,
-        community: CommunityId,
+        scope: Scope,
         limit: i64,
         lease_until: DateTime<Utc>,
     ) -> Result<Vec<crate::push::ClaimedWake>> {
+        let community = scope.whole_community_key()?;
         crate::push::claim_due_wakes(&self.pool, community, limit, lease_until).await
     }
 
     /// Revalidate a wake's claim, source event, and current lease before send.
+    ///
+    /// Scope: [`Scope::Community`]. It rereads the wake's source event, which
+    /// can be in any channel. A cross-scope read: it also reads the wake
+    /// author's current lease row ([`Scope::User`]).
     #[datastore_span(name = "revalidate_push_wake", system = "postgresql")]
     pub async fn revalidate_push_wake(
         &self,
-        community: CommunityId,
+        scope: Scope,
         id: Uuid,
         claim_id: Uuid,
     ) -> Result<crate::push::RevalidateWakeOutcome> {
+        let community = scope.whole_community_key()?;
         crate::push::revalidate_wake_for_send(&self.pool, community, id, claim_id).await
     }
 
-    /// Mark a fenced wake claim delivered.
-    #[datastore_span(name = "complete_push_wake", system = "postgresql")]
-    pub async fn complete_push_wake(
+    /// Whether a lease author still passes the relay's connection gate.
+    ///
+    /// Scope: [`Scope::User`], the lease author. A cross-scope read: it reads
+    /// the author's allowlist row, and the ban and member rows of the author
+    /// and, for an agent, its owner.
+    #[datastore_span(name = "push_author_admitted", system = "postgresql")]
+    pub async fn push_author_admitted(
         &self,
-        community: CommunityId,
-        id: Uuid,
-        claim_id: Uuid,
+        scope: Scope,
+        admission: crate::operator_listener::DeliveryAdmission,
     ) -> Result<bool> {
+        let (community, author) = scope.user_key()?;
+        crate::push::author_admitted(&self.pool, community, author.as_bytes(), admission).await
+    }
+
+    /// Mark a fenced wake claim delivered.
+    ///
+    /// Scope: [`Scope::Community`]. A cross-scope point write: the wake is found by
+    /// id and claim token, and its row belongs to the lease author's outbox
+    /// ([`Scope::User`]).
+    #[datastore_span(name = "complete_push_wake", system = "postgresql")]
+    pub async fn complete_push_wake(&self, scope: Scope, id: Uuid, claim_id: Uuid) -> Result<bool> {
+        let community = scope.whole_community_key()?;
         crate::push::complete_wake(&self.pool, community, id, claim_id).await
     }
 
     /// Release a fenced wake claim for retry at the supplied time.
+    ///
+    /// Scope: [`Scope::Community`]. A cross-scope point write: the wake is found by
+    /// id and claim token, and its row belongs to the lease author's outbox
+    /// ([`Scope::User`]).
     #[datastore_span(name = "retry_push_wake", system = "postgresql")]
     pub async fn retry_push_wake(
         &self,
-        community: CommunityId,
+        scope: Scope,
         id: Uuid,
         claim_id: Uuid,
         next: DateTime<Utc>,
     ) -> Result<bool> {
+        let community = scope.whole_community_key()?;
         crate::push::retry_wake(&self.pool, community, id, claim_id, next).await
     }
 
     /// Mark a fenced wake claim terminally failed.
+    ///
+    /// Scope: [`Scope::Community`]. A cross-scope point write: the wake is found by
+    /// id and claim token, and its row belongs to the lease author's outbox
+    /// ([`Scope::User`]).
     #[datastore_span(name = "fail_push_wake", system = "postgresql")]
-    pub async fn fail_push_wake(
-        &self,
-        community: CommunityId,
-        id: Uuid,
-        claim_id: Uuid,
-    ) -> Result<bool> {
+    pub async fn fail_push_wake(&self, scope: Scope, id: Uuid, claim_id: Uuid) -> Result<bool> {
+        let community = scope.whole_community_key()?;
         crate::push::fail_wake(&self.pool, community, id, claim_id).await
     }
 
     /// Disable an endpoint only if the specified lease generation is current.
+    ///
+    /// Scope: [`Scope::User`], the lease author.
     #[datastore_span(name = "disable_push_endpoint", system = "postgresql")]
     pub async fn disable_push_endpoint(
         &self,
-        community: CommunityId,
-        author: &[u8],
+        scope: Scope,
         installation_id: &str,
         generation: i64,
     ) -> Result<bool> {
+        let (community, author) = scope.user_key()?;
         crate::push::disable_endpoint_generation(
             &self.pool,
             community,
-            author,
+            author.as_bytes(),
             installation_id,
             generation,
         )
@@ -1558,17 +1691,30 @@ impl Db {
     }
 
     /// Atomically persist a validated kind:30350 event and its effective lease.
+    ///
+    /// Scope: [`Scope::User`], the lease author. The author must be the
+    /// event's pubkey; the lease is written under the event's author. It also
+    /// replaces the author's channel-less kind:30350 event, a home row. An
+    /// activating lease also takes the community-wide push-gate lock
+    /// exclusively, which serializes it against the community's push enqueue
+    /// worker.
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "accept_push_lease_event", system = "postgresql")]
     pub async fn accept_push_lease_event(
         &self,
-        community: CommunityId,
+        scope: Scope,
         event: &nostr::Event,
         installation_id: &str,
         version: crate::push::LeaseVersion<'_>,
         active: Option<crate::push::ActiveLease<'_>>,
         max_active_leases: i64,
     ) -> Result<crate::push::AcceptLeaseOutcome> {
+        let (community, author) = scope.user_key()?;
+        if author != event.pubkey {
+            return Err(crate::error::DbError::InvalidData(
+                "push lease scope user must be the event author".to_owned(),
+            ));
+        }
         crate::push::accept_lease_event(
             &self.pool,
             community,
@@ -1583,9 +1729,101 @@ impl Db {
 }
 
 #[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use crate::error::DbError;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// A wrong scope kind is rejected before any statement runs, so a pool
+    /// that never connects is enough.
+    #[tokio::test]
+    async fn push_calls_reject_the_wrong_scope_kind() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .expect("lazy pool");
+        pool.close().await;
+        let db = Db::from_pool(pool);
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+
+        let err = db
+            .reap_exhausted_push_matches(Scope::Home(community))
+            .await
+            .expect_err("a community scope is not the fleet");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = db
+            .complete_push_wake(Scope::Fleet, Uuid::new_v4(), Uuid::new_v4())
+            .await
+            .expect_err("fleet scope is not the whole community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        // Cross-user wake and lease calls take the whole community, not the
+        // home channel.
+        let err = db
+            .complete_push_wake(Scope::Home(community), Uuid::new_v4(), Uuid::new_v4())
+            .await
+            .expect_err("home scope is not the whole community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = db
+            .active_push_match_leases(Scope::Home(community))
+            .await
+            .expect_err("home scope is not the whole community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = db
+            .disable_push_endpoint(Scope::Home(community), "phone", 1)
+            .await
+            .expect_err("home scope is not a user");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
+
+    /// A push lease is written under its event's author, so a user scope for
+    /// anyone else is refused.
+    #[tokio::test]
+    async fn push_lease_rejects_a_user_scope_that_is_not_the_author() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .expect("lazy pool");
+        pool.close().await;
+        let db = Db::from_pool(pool);
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let author = nostr::Keys::generate();
+        let other = nostr::Keys::generate();
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(30350), "")
+            .sign_with_keys(&author)
+            .expect("sign");
+        let version = LeaseVersion {
+            source_event_id: event.id.as_bytes(),
+            source_created_at: 1,
+            generation: 1,
+            expires_at: 2,
+        };
+
+        let err = db
+            .accept_push_lease_event(
+                Scope::User(community, other.public_key()),
+                &event,
+                "install",
+                version,
+                None,
+                1,
+            )
+            .await
+            .expect_err("the scope user is not the author");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
+}
+
+#[cfg(test)]
+#[path = "push/delivery_postgres_tests.rs"]
+mod delivery_postgres_tests;
+
+#[cfg(test)]
 mod postgres_tests {
     use super::*;
     use crate::migration;
+    use crate::Scope;
     use sqlx::postgres::PgPoolOptions;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1618,7 +1856,9 @@ mod postgres_tests {
         })
         .await
         .expect("connect application writer");
-        let result = db.insert_event(community, event, channel).await;
+        let result = db
+            .insert_event(Scope::channel_or_home(community, channel), event)
+            .await;
         db.push_enqueue
             .as_ref()
             .expect("enabled producer")
@@ -1638,7 +1878,7 @@ mod postgres_tests {
             .expect("sign lease event")
     }
 
-    async fn make_community(pool: &PgPool) -> CommunityId {
+    pub(super) async fn make_community(pool: &PgPool) -> CommunityId {
         let id = Uuid::new_v4();
         sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
             .bind(id)
@@ -1658,7 +1898,7 @@ mod postgres_tests {
         }
     }
 
-    async fn activate(
+    pub(super) async fn activate(
         pool: &PgPool,
         community: CommunityId,
         author: &[u8],
@@ -1684,6 +1924,64 @@ mod postgres_tests {
             .expect("activate lease"),
             ReplaceLeaseOutcome::Accepted
         );
+    }
+
+    /// A client that lost the relay's acknowledgment of its opt-out reads the
+    /// lease back to learn what the relay holds: its own installation's
+    /// newest event, which is the inactive replacement.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn author_reads_back_the_inactive_replacement() {
+        let pool = setup_pool().await;
+        let community = make_community(&pool).await;
+        let keys = nostr::Keys::generate();
+        let endpoint = [42; 32];
+        let subscriptions = serde_json::json!([]);
+        let active = lease_event(&keys, "install", 100);
+        let inactive = lease_event(&keys, "install", 200);
+        for (event, generation, lease) in [
+            (
+                &active,
+                1,
+                Some(ActiveLease {
+                    endpoint_hash: &endpoint,
+                    endpoint_grant: "opaque-grant",
+                    max_class: "default",
+                    subscriptions: &subscriptions,
+                }),
+            ),
+            (&inactive, 2, None),
+        ] {
+            let outcome = accept_lease_event(
+                &pool,
+                community,
+                event,
+                "install",
+                LeaseVersion {
+                    source_event_id: event.id.as_bytes(),
+                    source_created_at: event.created_at.as_secs() as i64,
+                    generation,
+                    expires_at: i64::MAX / 2,
+                },
+                lease,
+                16,
+            )
+            .await
+            .expect("accept lease event");
+            assert_eq!(outcome, AcceptLeaseOutcome::Accepted);
+        }
+
+        let mut query = crate::event::EventQuery::for_community(community);
+        query.kinds = Some(vec![30_350]);
+        query.authors = Some(vec![keys.public_key().to_bytes().to_vec()]);
+        query.d_tag = Some("install".to_string());
+        query.reader = Some(keys.public_key().to_bytes().to_vec());
+        query.limit = Some(1);
+        let events = crate::event::query_events(&pool, &query)
+            .await
+            .expect("query lease");
+        let ids: Vec<_> = events.iter().map(|e| e.event.id).collect();
+        assert_eq!(ids, vec![inactive.id]);
     }
 
     #[tokio::test]
@@ -2087,7 +2385,7 @@ mod postgres_tests {
         assert_eq!(total, 3, "one row per distinct (endpoint, event) key");
     }
 
-    async fn enqueue_one(
+    pub(super) async fn enqueue_one(
         pool: &PgPool,
         community: CommunityId,
         author: &[u8],
@@ -2627,7 +2925,7 @@ mod postgres_tests {
         .expect("seed matcher row");
     }
 
-    async fn quiesce_test_community(pool: &PgPool, community: CommunityId) {
+    pub(super) async fn quiesce_test_community(pool: &PgPool, community: CommunityId) {
         let mut lifecycle = pool.begin().await.expect("begin lifecycle fixture");
         sqlx::query(
             "SELECT set_config('buzz.deletion_executor_community', $1, true), \
@@ -2649,10 +2947,6 @@ mod postgres_tests {
     #[ignore = "requires Postgres"]
     async fn matcher_claim_skips_quiescing_tenant_while_active_bystanders_progress() {
         let pool = setup_pool().await;
-        sqlx::query("DELETE FROM push_match_queue")
-            .execute(&pool)
-            .await
-            .expect("drain active matcher queue");
         let active_a = make_community(&pool).await;
         let target = make_community(&pool).await;
         let active_x = make_community(&pool).await;
@@ -2679,10 +2973,6 @@ mod postgres_tests {
     #[ignore = "requires Postgres"]
     async fn exhausted_match_reaper_skips_quiescing_tenant_and_reaps_active_bystanders() {
         let pool = setup_pool().await;
-        sqlx::query("DELETE FROM push_match_queue")
-            .execute(&pool)
-            .await
-            .expect("drain active matcher queue");
         let active_a = make_community(&pool).await;
         let target = make_community(&pool).await;
         let active_x = make_community(&pool).await;
@@ -2870,6 +3160,8 @@ mod postgres_tests {
                     &pool,
                     community,
                     raced.id.as_bytes().to_vec(),
+                    DateTime::from_timestamp(raced.created_at.as_secs() as i64, 0)
+                        .expect("signed timestamp"),
                     (held_tx, release_rx),
                 )
                 .await

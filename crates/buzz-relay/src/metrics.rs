@@ -43,13 +43,15 @@ pub(crate) enum AuthOutcome {
     NotRelayMember,
     /// NIP-FI key pairing mismatch: the NIP-42 key differs from the asserted key.
     PairingMismatch,
+    /// Shed by the AUTH concurrency cap (`buzz.relay.concurrency.auth`).
+    ConcurrencyLimit,
     Timeout,
     Disconnect,
     Shutdown,
 }
 
 impl AuthOutcome {
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Success,
         Self::Invalid,
         Self::Banned,
@@ -59,6 +61,7 @@ impl AuthOutcome {
         Self::RelayMembershipCheckError,
         Self::NotRelayMember,
         Self::PairingMismatch,
+        Self::ConcurrencyLimit,
         Self::Timeout,
         Self::Disconnect,
         Self::Shutdown,
@@ -75,6 +78,7 @@ impl AuthOutcome {
             Self::RelayMembershipCheckError => "relay_membership_check_error",
             Self::NotRelayMember => "not_relay_member",
             Self::PairingMismatch => "pairing_mismatch",
+            Self::ConcurrencyLimit => "concurrency_limit",
             Self::Timeout => "timeout",
             Self::Disconnect => "disconnect",
             Self::Shutdown => "shutdown",
@@ -110,6 +114,15 @@ const LATENCY_BUCKETS_MS: [f64; 11] = [
 /// Seconds-scale buckets for internal processing histograms (event, search, audit).
 const DURATION_BUCKETS_S: [f64; 10] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0];
 
+/// Datastore operation buckets: [`DURATION_BUCKETS_S`] plus edges between 1s
+/// and 30s. They add resolution around the default writer acquire timeout
+/// (3s), lock timeout (5s) and event read deadline (20s). With the shared
+/// edges, every sample from 1s to 5s fell in one bucket and nothing above 5s
+/// had a finite bucket.
+const DB_OPERATION_DURATION_BUCKETS_S: [f64; 15] = [
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0,
+];
+
 /// Readiness buckets concentrate resolution near the two-second failure budget.
 const READINESS_DURATION_BUCKETS_S: [f64; 15] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5,
@@ -132,6 +145,13 @@ const GIT_DURATION_BUCKETS_S: [f64; 13] = [
     0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
 ];
 
+/// Mesh dial and reconcile-pass buckets. A pass dials peers serially, so a
+/// large or stale peer table can stretch it to minutes; the default
+/// five-second ceiling would hide exactly the stall these exist to show.
+const MESH_DURATION_BUCKETS_S: [f64; 14] = [
+    0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+];
+
 /// Byte buckets for hydrated repositories and streamed clone/fetch responses.
 const GIT_BYTES_BUCKETS: [f64; 9] = [
     0.0,
@@ -148,11 +168,21 @@ const GIT_BYTES_BUCKETS: [f64; 9] = [
 /// Pack-count buckets bounded by the manifest's maximum pack count.
 const GIT_PACK_BUCKETS: [f64; 9] = [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
 
+/// Seconds buckets for search latency, per backend.
+const SEARCH_DURATION_BUCKETS_S: [f64; 12] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 2.0, 5.0, 10.0,
+];
+
+/// Ratio buckets for the shadow search's top-hit overlap.
+const SEARCH_OVERLAP_BUCKETS: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+
 /// Integer-count buckets for fan-out recipient histograms.
 const FANOUT_BUCKETS: [f64; 9] = [0.0, 1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0, 1000.0];
 
-fn configured_prometheus_builder(gauge_idle_timeout_secs: u64) -> PrometheusBuilder {
-    PrometheusBuilder::new()
+fn configured_prometheus_builder(
+    gauge_idle_timeout_secs: u64,
+) -> Result<PrometheusBuilder, BuildError> {
+    let builder = PrometheusBuilder::new()
         // Remove gauge series that the relay intentionally stops emitting.
         .idle_timeout(
             MetricKindMask::GAUGE,
@@ -162,85 +192,93 @@ fn configured_prometheus_builder(gauge_idle_timeout_secs: u64) -> PrometheusBuil
         .set_buckets_for_metric(
             Matcher::Full("http_request_latency_ms".to_owned()),
             &LATENCY_BUCKETS_MS,
-        )
-        .expect("valid ms bucket boundaries")
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("buzz_search_duration_seconds".to_owned()),
+            &SEARCH_DURATION_BUCKETS_S,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("buzz_search_shadow_overlap_ratio".to_owned()),
+            &SEARCH_OVERLAP_BUCKETS,
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_hydrate_seconds".to_owned()),
             &GIT_DURATION_BUCKETS_S,
-        )
-        .expect("valid git hydration duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_upload_pack_stream_seconds".to_owned()),
             &GIT_DURATION_BUCKETS_S,
-        )
-        .expect("valid git stream duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_pack_cache_populate_seconds".to_owned()),
             &GIT_DURATION_BUCKETS_S,
-        )
-        .expect("valid git cache population duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_pack_cache_population_wait_seconds".to_owned()),
             &GIT_DURATION_BUCKETS_S,
-        )
-        .expect("valid git cache population wait bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_pack_compaction_seconds".to_owned()),
             &GIT_DURATION_BUCKETS_S,
-        )
-        .expect("valid git compaction duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_readiness_check_duration_seconds".to_owned()),
             &READINESS_DURATION_BUCKETS_S,
-        )
-        .expect("valid readiness duration bucket boundaries")
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("buzz_redis_ping_seconds".to_owned()),
+            &READINESS_DURATION_BUCKETS_S,
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_db_pool_acquire_duration_seconds".to_owned()),
             &DB_POOL_ACQUIRE_DURATION_BUCKETS_S,
-        )
-        .expect("valid DB pool acquisition duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_db_connection_step_duration_seconds".to_owned()),
             &DB_CONNECTION_STEP_DURATION_BUCKETS_S,
-        )
-        .expect("valid DB connection-step duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_hydrate_bytes".to_owned()),
             &GIT_BYTES_BUCKETS,
-        )
-        .expect("valid git hydration byte bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_upload_pack_stream_bytes".to_owned()),
             &GIT_BYTES_BUCKETS,
-        )
-        .expect("valid git stream byte bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_pack_compaction_bytes".to_owned()),
             &GIT_BYTES_BUCKETS,
-        )
-        .expect("valid git compaction byte bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_hydrate_packs".to_owned()),
             &GIT_PACK_BUCKETS,
-        )
-        .expect("valid git pack-count bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_pack_compaction_packs_before".to_owned()),
             &GIT_PACK_BUCKETS,
-        )
-        .expect("valid git compaction input pack-count bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_pack_compaction_packs_after".to_owned()),
             &GIT_PACK_BUCKETS,
-        )
-        .expect("valid git compaction output pack-count bucket boundaries")
-        .set_buckets_for_metric(Matcher::Suffix("_seconds".to_owned()), &DURATION_BUCKETS_S)
-        .expect("valid seconds bucket boundaries")
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full(buzz_relay_mesh::telemetry::DIAL_DURATION_SECONDS.to_owned()),
+            &MESH_DURATION_BUCKETS_S,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full(buzz_relay_mesh::telemetry::RECONCILE_PASS_SECONDS.to_owned()),
+            &MESH_DURATION_BUCKETS_S,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("buzz_db_operation_duration_seconds".to_owned()),
+            &DB_OPERATION_DURATION_BUCKETS_S,
+        )?
+        .set_buckets_for_metric(Matcher::Suffix("_seconds".to_owned()), &DURATION_BUCKETS_S)?
         .set_buckets_for_metric(
             Matcher::Full("buzz_fanout_recipients".to_owned()),
             &FANOUT_BUCKETS,
-        )
-        .expect("valid fanout bucket boundaries")
+        )?;
+    Ok(builder)
 }
 
 /// A bounded class of metrics installation failure.
@@ -287,6 +325,7 @@ impl MetricsInstallError {
 /// coverage is authoritative for exporter availability.
 pub fn try_install(port: u16, gauge_idle_timeout_secs: u64) -> Result<(), MetricsInstallError> {
     let (recorder, exporter) = configured_prometheus_builder(gauge_idle_timeout_secs)
+        .map_err(MetricsInstallError::Build)?
         .with_http_listener(([0, 0, 0, 0], port))
         .build()
         .map_err(MetricsInstallError::Build)?;
@@ -296,9 +335,13 @@ pub fn try_install(port: u16, gauge_idle_timeout_secs: u64) -> Result<(), Metric
     describe_readiness_metrics();
     describe_community_admission_metrics();
     describe_db_pool_metrics();
+    describe_redis_metrics();
     describe_auth_metrics();
+    describe_ws_read_metrics();
     crate::startup_steps::describe_metrics();
+    buzz_relay_mesh::telemetry::describe_metrics();
     initialize_auth_metric_series();
+    initialize_ws_read_metric_series();
     initialize_partition_audit_metric_series();
     tokio::spawn(exporter);
     Ok(())
@@ -352,6 +395,48 @@ pub(crate) fn describe_community_admission_metrics() {
     );
 }
 
+/// Register the shared Redis command-connection probe.
+pub(crate) fn describe_redis_metrics() {
+    metrics::describe_histogram!(
+        "buzz_redis_ping_seconds",
+        metrics::Unit::Seconds,
+        "Round trip of a periodic PING on the shared Redis command connection, including time queued behind other commands"
+    );
+    metrics::describe_counter!(
+        "buzz_redis_ping_failures_total",
+        "Periodic PINGs on the shared Redis command connection that failed or timed out"
+    );
+}
+
+/// PING the shared Redis command connection once and record the round trip.
+///
+/// Every Redis command shares that connection, so the round trip is the
+/// delay an ordinary command sees right now. Bounded by the connection's
+/// connect and response timeouts.
+pub async fn probe_redis_command_connection(connection: &buzz_pubsub::RedisConnection) {
+    let started = std::time::Instant::now();
+    let ping = redis::cmd("PING")
+        .query_async::<String>(&mut connection.clone())
+        .await;
+    match ping {
+        Ok(_) => record_redis_ping(Some(started.elapsed())),
+        Err(error) => {
+            tracing::warn!(%error, "Redis PING probe failed");
+            record_redis_ping(None);
+        }
+    }
+}
+
+/// Record one probe result: the round trip, or `None` for a failure.
+fn record_redis_ping(round_trip: Option<Duration>) {
+    match round_trip {
+        Some(elapsed) => {
+            metrics::histogram!("buzz_redis_ping_seconds").record(elapsed.as_secs_f64())
+        }
+        None => metrics::counter!("buzz_redis_ping_failures_total").increment(1),
+    }
+}
+
 /// Register the frozen operation-aware pool-acquisition contract.
 pub(crate) fn describe_db_pool_metrics() {
     metrics::describe_counter!(
@@ -396,6 +481,10 @@ pub(crate) fn describe_db_pool_metrics() {
         "buzz_db_pool_configured",
         "Whether a physical Postgres pool role is configured, where 1 is configured and 0 is not configured"
     );
+    metrics::describe_counter!(
+        "buzz_db_pool_lifetime_retired_total",
+        "Postgres pool connections closed on release at their jittered lifetime retirement point, by pool role (writer, reader, audit)"
+    );
 }
 
 /// Named utilization snapshots for every physical Postgres pool role.
@@ -408,13 +497,15 @@ pub struct DbPoolMetricsInput {
     pub audit: Option<buzz_db::DbPoolStats>,
     /// Search pool utilization.
     pub search: buzz_db::DbPoolStats,
+    /// Optional dedicated primary search pool utilization.
+    pub search_primary: Option<buzz_db::DbPoolStats>,
 }
 
 /// Record fixed-cardinality utilization for every physical Postgres pool role.
 ///
 /// Optional roles emit zero-valued utilization when absent so the unified
-/// scrape always contains four roles by two states, four maximum-capacity
-/// series, and four configured series. The original writer and reader gauges
+/// scrape always contains a fixed set of roles, each with two utilization states,
+/// one maximum-capacity series, and one configured series. The original writer and reader gauges
 /// are also emitted unchanged for dashboard compatibility.
 pub fn record_db_pool_metrics(input: DbPoolMetricsInput) {
     let DbPoolMetricsInput {
@@ -422,8 +513,9 @@ pub fn record_db_pool_metrics(input: DbPoolMetricsInput) {
         reader,
         audit,
         search,
+        search_primary,
     } = input;
-    let pools = [Some(writer), reader, audit, Some(search)];
+    let pools = [Some(writer), reader, audit, Some(search), search_primary];
     for (role, stats) in buzz_db::DbPoolRole::ALL.into_iter().zip(pools) {
         let role = role.as_str();
         let configured = stats.is_some();
@@ -523,6 +615,182 @@ pub(crate) fn initialize_auth_metric_series() {
     metrics::gauge!("buzz_ws_authenticated_connections_active").set(0.0);
 }
 
+/// The `type` label of each WebSocket read counted by [`record_ws_read`].
+const WS_READ_TYPES: [&str; 3] = ["req", "count", "sync"];
+
+/// Register the WebSocket read counter.
+fn describe_ws_read_metrics() {
+    metrics::describe_counter!(
+        "buzz_ws_reads_total",
+        "WebSocket REQ (including NIP-AR sync) and COUNT frames received, by type, whatever the log level"
+    );
+    metrics::describe_counter!(
+        "buzz_reads_total",
+        "HTTP /query and /count reads and WebSocket REQ, COUNT and sync reads, by transport, actor_type (agent, human, unknown) and filter shape"
+    );
+    metrics::describe_histogram!(
+        "buzz_ws_read_seconds",
+        metrics::Unit::Seconds,
+        "WebSocket REQ, sync and COUNT reads from handler start to their end (REQ: EOSE queued; sync: initial set; COUNT: total sent), by type, outcome and reason, whatever the log level"
+    );
+}
+
+/// Export every WebSocket read series and every read-attribution series at zero.
+fn initialize_ws_read_metric_series() {
+    for kind in WS_READ_TYPES {
+        metrics::counter!("buzz_ws_reads_total", "type" => kind).increment(0);
+    }
+    for transport in READ_TRANSPORTS {
+        for actor in ACTOR_TYPES {
+            for shape in ReadShape::ALL {
+                record_reads(transport, actor, shape, 0);
+            }
+        }
+    }
+}
+
+/// The `transport` label of [`record_read`].
+const READ_TRANSPORTS: [&str; 2] = ["http", "ws"];
+
+/// Every `actor_type` label value: see [`actor_type`].
+const ACTOR_TYPES: [&str; 3] = ["agent", "human", "unknown"];
+
+/// The `actor_type` metric label for a caller. `agent`: admitted with an
+/// agent owner (a verified NIP-OA tag or NIP-FI agent token, or on a socket
+/// the stored owner). `human`: admitted without one. `unknown`: not yet
+/// admitted. Metric-labeling only, never used for authorization.
+pub(crate) const fn actor_type(admitted_agent: Option<bool>) -> &'static str {
+    match admitted_agent {
+        Some(true) => "agent",
+        Some(false) => "human",
+        None => "unknown",
+    }
+}
+
+/// The `shape` label of a read: the most specific tag any of its filters
+/// selects on, in this order. `mentions`: `#p`. `dtag`: `#d`. `etag_atag`:
+/// `#e` or `#a`. `channel`: `#h`. `other`: none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReadShape {
+    Mentions,
+    Dtag,
+    EtagAtag,
+    Channel,
+    Other,
+}
+
+impl ReadShape {
+    const ALL: [Self; 5] = [
+        Self::Mentions,
+        Self::Dtag,
+        Self::EtagAtag,
+        Self::Channel,
+        Self::Other,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mentions => "mentions",
+            Self::Dtag => "dtag",
+            Self::EtagAtag => "etag_atag",
+            Self::Channel => "channel",
+            Self::Other => "other",
+        }
+    }
+
+    /// The shape of one filter's single-letter tag name.
+    const fn of_tag(tag: char) -> Self {
+        match tag {
+            'p' => Self::Mentions,
+            'd' => Self::Dtag,
+            'e' | 'a' => Self::EtagAtag,
+            'h' => Self::Channel,
+            _ => Self::Other,
+        }
+    }
+
+    /// The shape of a read made of parsed `filters`.
+    pub(crate) fn of_filters(filters: &[nostr::Filter]) -> Self {
+        filters
+            .iter()
+            .flat_map(|filter| filter.generic_tags.keys())
+            .map(|tag| Self::of_tag(tag.as_char()))
+            .min()
+            .unwrap_or(Self::Other)
+    }
+
+    /// The shape of raw JSON filters, by their `#x` keys.
+    pub(crate) fn of_raw<'a>(filters: impl IntoIterator<Item = &'a serde_json::Value>) -> Self {
+        Self::of_names(
+            filters
+                .into_iter()
+                .filter_map(serde_json::Value::as_object)
+                .flat_map(|filter| filter.keys())
+                .filter_map(|key| key.strip_prefix('#')),
+        )
+    }
+
+    /// The shape of a parsed NIP-AR sync: its channels plus its predicates.
+    pub(crate) fn of_sync(sync: &buzz_core::artifact_sync::ArtifactSyncFilter) -> Self {
+        Self::of_names(sync.tags.iter().map(|(name, _)| name.as_str())).min(Self::Channel)
+    }
+
+    /// The most specific shape among tag names; only single letters count.
+    fn of_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let mut letters = name.chars();
+                match (letters.next(), letters.next()) {
+                    (Some(tag), None) => Some(Self::of_tag(tag)),
+                    _ => None,
+                }
+            })
+            .min()
+            .unwrap_or(Self::Other)
+    }
+}
+
+fn record_reads(transport: &'static str, actor: &'static str, shape: ReadShape, n: u64) {
+    metrics::counter!(
+        "buzz_reads_total",
+        "transport" => transport,
+        "actor_type" => actor,
+        "shape" => shape.as_str(),
+    )
+    .increment(n);
+}
+
+/// Count one read (an HTTP `/query` or `/count`, or a WebSocket REQ, COUNT
+/// or sync) by `transport`, the caller's [`actor_type`] and its [`ReadShape`].
+/// Every label is a fixed set, so the counter has 30 series.
+pub(crate) fn record_read(transport: &'static str, actor: &'static str, shape: ReadShape) {
+    record_reads(transport, actor, shape, 1);
+}
+
+/// Count one parsed WebSocket REQ, sync or COUNT frame, before admission.
+pub(crate) fn record_ws_read(kind: &'static str) {
+    metrics::counter!("buzz_ws_reads_total", "type" => kind).increment(1);
+}
+
+/// Record how one WebSocket read ended and how long it took. `outcome` is
+/// `served`, `denied`, `error` or `aborted`; `reason` is the fixed denial or
+/// error code, or `none`.
+pub(crate) fn record_ws_read_finished(
+    kind: &'static str,
+    outcome: &'static str,
+    reason: Option<&'static str>,
+    seconds: f64,
+) {
+    metrics::histogram!(
+        "buzz_ws_read_seconds",
+        "type" => kind,
+        "outcome" => outcome,
+        "reason" => reason.unwrap_or("none"),
+    )
+    .record(seconds);
+}
+
 /// Export the partition audit counters at zero before the first audit, so
 /// `increase()`-based alerts count the first failure and every new outcome.
 pub(crate) fn initialize_partition_audit_metric_series() {
@@ -583,9 +851,59 @@ pub(crate) fn readiness_test_recorder_with_idle_timeout(
     metrics_exporter_prometheus::PrometheusRecorder,
     metrics_exporter_prometheus::PrometheusHandle,
 ) {
-    let recorder = configured_prometheus_builder(gauge_idle_timeout_secs).build_recorder();
+    let recorder = configured_prometheus_builder(gauge_idle_timeout_secs)
+        .expect("valid test metrics buckets")
+        .build_recorder();
     let handle = recorder.handle();
     (recorder, handle)
+}
+
+/// Request-local event classification shared by the bridge and outer timer.
+/// Unknown covers failures before parsing; invalid covers malformed event JSON.
+#[derive(Clone, Default)]
+pub struct EventMetricType(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl EventMetricType {
+    pub(crate) fn parsed(&self, kind: u32) {
+        // Reserve 0 and 1 for pre-parse outcomes without colliding with event kinds.
+        self.0
+            .store(u64::from(kind) + 2, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn invalid(&self) {
+        self.0.store(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn label(&self) -> String {
+        use buzz_core::kind::*;
+
+        let kind = match self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => return "unknown".to_owned(),
+            1 => return "invalid".to_owned(),
+            encoded => (encoded - 2) as u32,
+        };
+        match kind {
+            KIND_STREAM_MESSAGE
+            | KIND_STREAM_MESSAGE_V2
+            | KIND_TEXT_NOTE
+            | KIND_FORUM_POST
+            | KIND_FORUM_COMMENT => "message".to_owned(),
+            KIND_PROFILE | KIND_AGENT_PROFILE => "profile_update".to_owned(),
+            KIND_IA_ARCHIVE_REQUEST => "identity_archive".to_owned(),
+            KIND_IA_UNARCHIVE_REQUEST => "identity_unarchive".to_owned(),
+            KIND_REACTION => "reaction".to_owned(),
+            KIND_TYPING_INDICATOR => "typing".to_owned(),
+            _ => {
+                let registered =
+                    i32::try_from(kind).map_or_else(|_| "other".to_owned(), registered_kind_label);
+                if registered == "other" {
+                    registered
+                } else {
+                    format!("kind_{registered}")
+                }
+            }
+        }
+    }
 }
 
 /// Axum middleware that records CAKE framework HTTP metrics.
@@ -600,7 +918,8 @@ pub(crate) fn readiness_test_recorder_with_idle_timeout(
 /// - `code`: exact HTTP status code (e.g. "200", "404")
 /// - `caller`: upstream service from Istio `x-envoy-downstream-service-cluster` header
 /// - `action`: matched route pattern (e.g. `/api/channels/{channel_id}`)
-pub async fn track_metrics(req: Request, next: Next) -> Response {
+/// - `event_type`: bounded event class on `/events` only; `unknown` before parsing
+pub async fn track_metrics(mut req: Request, next: Next) -> Response {
     // Use the route pattern (e.g. "/api/channels/{channel_id}"), NOT the raw URI.
     // Falling back to raw URI on 404s would create unbounded cardinality from scanners.
     let path = req
@@ -636,12 +955,21 @@ pub async fn track_metrics(req: Request, next: Next) -> Response {
         .unwrap_or("unknown")
         .to_owned();
 
+    // Share classification without reading, buffering or re-parsing the body.
+    // The bridge sets it only when its normal admission/parse path reaches it.
+    let event_type = (action == "/events").then(EventMetricType::default);
+    if let Some(event_type) = &event_type {
+        req.extensions_mut().insert(event_type.clone());
+    }
     let start = Instant::now();
     let response = next.run(req).await;
     let status = response.status().as_u16().to_string();
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    let labels = [("code", status), ("caller", caller), ("action", action)];
+    let mut labels = vec![("code", status), ("caller", caller), ("action", action)];
+    if let Some(event_type) = event_type {
+        labels.push(("event_type", event_type.label()));
+    }
     metrics::counter!("http_requests_total", &labels).increment(1);
     metrics::histogram!("http_request_latency_ms", &labels).record(latency_ms);
 
@@ -653,6 +981,243 @@ mod contract_tests {
     use std::time::Duration;
 
     const OUTCOMES: [&str; 4] = ["success", "timeout", "error", "cancelled"];
+
+    #[test]
+    fn event_type_labels_are_bounded_and_request_local() {
+        let classification = super::EventMetricType::default();
+        assert_eq!(classification.label(), "unknown");
+        for (kind, expected) in [
+            (0, "profile_update"),
+            (10100, "profile_update"),
+            (1, "message"),
+            (9, "message"),
+            (40002, "message"),
+            (45001, "message"),
+            (45003, "message"),
+            (9035, "identity_archive"),
+            (9036, "identity_unarchive"),
+            (7, "reaction"),
+            (20002, "typing"),
+            (3, "kind_3"),
+            (30621, "kind_30621"),
+            (30999, "other"),
+            (u32::MAX - 1, "other"),
+            (u32::MAX, "other"),
+        ] {
+            classification.parsed(kind);
+            assert_eq!(classification.label(), expected);
+        }
+        for &kind in buzz_core::kind::ALL_KINDS {
+            classification.parsed(kind);
+            assert_ne!(classification.label(), "other", "registered kind {kind}");
+        }
+        classification.invalid();
+        assert_eq!(classification.label(), "invalid");
+        assert_eq!(super::EventMetricType::default().label(), "unknown");
+    }
+
+    #[tokio::test]
+    async fn event_metrics_time_full_request_and_preserve_early_failures() {
+        use axum::{body::Body, middleware, routing::post, Extension, Router};
+        use tower::ServiceExt;
+        let app =
+            Router::new()
+                .route(
+                    "/events",
+                    post(
+                        |Extension(classification): Extension<super::EventMetricType>,
+                         body: String| async move {
+                            if body == "archive" {
+                                classification.parsed(buzz_core::kind::KIND_IA_ARCHIVE_REQUEST);
+                            } else if body == "registered" {
+                                classification.parsed(buzz_core::kind::KIND_PROJECT);
+                            } else if body == "unregistered" {
+                                classification.parsed(30999);
+                            } else {
+                                classification.invalid();
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            axum::http::StatusCode::BAD_REQUEST
+                        },
+                    ),
+                )
+                .route("/query", post(|| async { axum::http::StatusCode::OK }))
+                .layer(middleware::from_fn(
+                    |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                        if req.headers().contains_key("x-refuse-admission") {
+                            return axum::http::StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        next.run(req).await
+                    },
+                ))
+                .layer(middleware::from_fn(super::track_metrics));
+        use axum::response::IntoResponse;
+        let (recorder, handle) = super::readiness_test_recorder();
+        for body in [
+            "archive",
+            "registered",
+            "unregistered",
+            "invalid",
+            "auth-refused",
+        ] {
+            let mut request = axum::http::Request::builder().uri("/events").method("POST");
+            if body == "auth-refused" {
+                request = request.header("x-refuse-admission", "true");
+            }
+            let request = request.body(Body::from(body)).expect("request");
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let response = app.clone().oneshot(request).await.expect("response");
+            assert_eq!(
+                response.status(),
+                if body == "auth-refused" {
+                    axum::http::StatusCode::UNAUTHORIZED
+                } else {
+                    axum::http::StatusCode::BAD_REQUEST
+                }
+            );
+        }
+        let exported = handle.render();
+        for label in [
+            "identity_archive",
+            "kind_30621",
+            "other",
+            "invalid",
+            "unknown",
+        ] {
+            assert!(
+                exported
+                    .lines()
+                    .any(|line| line.starts_with("http_requests_total{")
+                        && line.contains(&format!("event_type=\"{label}\""))
+                        && line.ends_with(" 1")),
+                "{exported}"
+            );
+            assert!(
+                exported
+                    .lines()
+                    .any(|line| line.starts_with("http_request_latency_ms_count{")
+                        && line.contains(&format!("event_type=\"{label}\""))),
+                "{exported}"
+            );
+        }
+        for label in ["identity_archive", "kind_30621", "other", "invalid"] {
+            let sum: f64 = sample_value(
+                &exported,
+                "http_request_latency_ms_sum{",
+                &[("event_type", label)],
+            )
+            .parse()
+            .expect("latency sample");
+            assert!(sum >= 10.0, "the whole handler must be timed: {exported}");
+        }
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        app.oneshot(
+            axum::http::Request::builder()
+                .uri("/query")
+                .method("POST")
+                .body(Body::empty())
+                .expect("query request"),
+        )
+        .await
+        .expect("query response");
+        let exported = handle.render();
+        let query = exported
+            .lines()
+            .find(|line| {
+                line.starts_with("http_requests_total{") && line.contains("action=\"/query\"")
+            })
+            .expect("non-event request counted");
+        assert!(!query.contains("event_type="), "{query}");
+    }
+
+    #[test]
+    fn redis_ping_probe_exports_bucketed_round_trips_and_failures() {
+        let (recorder, handle) = super::readiness_test_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            super::describe_redis_metrics();
+            super::record_redis_ping(Some(Duration::from_millis(3)));
+            super::record_redis_ping(None);
+        });
+        let scrape = handle.render();
+        assert!(
+            scrape.contains("buzz_redis_ping_seconds_bucket{le=\"0.005\"} 1"),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_redis_ping_seconds_count 1"),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_redis_ping_failures_total 1"),
+            "{scrape}"
+        );
+    }
+
+    /// `le` edges of every `<metric>_bucket` line in a scrape, in order.
+    fn bucket_edges<'a>(scrape: &'a str, metric: &str) -> Vec<&'a str> {
+        let prefix = format!("{metric}_bucket{{");
+        scrape
+            .lines()
+            .filter(|line| line.starts_with(&prefix))
+            .filter_map(|line| line.split("le=\"").nth(1)?.split_once('"'))
+            .map(|(edge, _)| edge)
+            .collect()
+    }
+
+    #[test]
+    fn datastore_operation_duration_resolves_seconds_scale_waits() {
+        let (recorder, handle) = super::readiness_test_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            metrics::histogram!("buzz_db_operation_duration_seconds", "operation" => "probe")
+                .record(2.5);
+            metrics::histogram!("buzz_event_processing_seconds").record(2.5);
+        });
+        let scrape = handle.render();
+        assert_eq!(
+            bucket_edges(&scrape, "buzz_db_operation_duration_seconds"),
+            [
+                "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2", "3",
+                "5", "10", "20", "30", "+Inf",
+            ],
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains(
+                "buzz_db_operation_duration_seconds_bucket{operation=\"probe\",le=\"2\"} 0"
+            ),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains(
+                "buzz_db_operation_duration_seconds_bucket{operation=\"probe\",le=\"3\"} 1"
+            ),
+            "{scrape}"
+        );
+        // Other `_seconds` histograms keep the shared buckets.
+        assert_eq!(
+            bucket_edges(&scrape, "buzz_event_processing_seconds"),
+            ["0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "5", "+Inf",],
+            "{scrape}"
+        );
+    }
+
+    #[tokio::test]
+    async fn redis_ping_probe_counts_an_unreachable_connection_as_a_failure() {
+        let (recorder, handle) = super::readiness_test_recorder();
+        let connection =
+            buzz_pubsub::redis_connection("redis://127.0.0.1:1").expect("lazy connection");
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        super::probe_redis_command_connection(&connection).await;
+        let scrape = handle.render();
+        assert!(
+            scrape.contains("buzz_redis_ping_failures_total 1"),
+            "{scrape}"
+        );
+        assert!(
+            !scrape.contains("buzz_redis_ping_seconds_count"),
+            "{scrape}"
+        );
+    }
 
     fn label_keys(line: &str) -> BTreeSet<&str> {
         line.split_once('{')
@@ -697,6 +1262,7 @@ mod contract_tests {
                     idle: 1,
                     max: 10,
                 },
+                search_primary: None,
             });
         });
 
@@ -713,26 +1279,26 @@ mod contract_tests {
             .lines()
             .filter(|line| line.starts_with("buzz_db_pool_configured{"))
             .collect::<Vec<_>>();
-        assert_eq!(connections.len(), 8, "unexpected scrape:\n{scrape}");
-        assert_eq!(max_connections.len(), 4, "unexpected scrape:\n{scrape}");
-        assert_eq!(configured.len(), 4, "unexpected scrape:\n{scrape}");
+        assert_eq!(connections.len(), 10, "unexpected scrape:\n{scrape}");
+        assert_eq!(max_connections.len(), 5, "unexpected scrape:\n{scrape}");
+        assert_eq!(configured.len(), 5, "unexpected scrape:\n{scrape}");
         assert_eq!(
             connections.len() + max_connections.len() + configured.len(),
-            16,
-            "physical pool contract must stay fixed at 16 raw series:\n{scrape}"
+            20,
+            "physical pool contract must stay fixed at 20 raw series:\n{scrape}"
         );
 
         let roles = connections
             .iter()
             .filter_map(|line| {
-                ["writer", "reader", "audit", "search"]
+                ["writer", "reader", "audit", "search", "search_primary"]
                     .into_iter()
                     .find(|role| line.contains(&format!(r#"pool_role="{role}""#)))
             })
             .collect::<BTreeSet<_>>();
         assert_eq!(
             roles,
-            BTreeSet::from(["writer", "reader", "audit", "search"])
+            BTreeSet::from(["writer", "reader", "audit", "search", "search_primary"])
         );
         assert!(connections
             .iter()
@@ -817,6 +1383,7 @@ mod contract_tests {
                     idle: 1,
                     max: 10,
                 },
+                search_primary: None,
             });
         });
 
@@ -857,6 +1424,11 @@ mod contract_tests {
                 reader: None,
                 audit: Some(buzz_db::DbPoolStats::from_pool(&audit_pool)),
                 search: buzz_db::DbPoolStats::from_pool(&search_pool),
+                search_primary: Some(buzz_db::DbPoolStats {
+                    size: 2,
+                    idle: 1,
+                    max: 2,
+                }),
             });
         });
 
@@ -876,6 +1448,14 @@ mod contract_tests {
                 &[("pool_role", "search")]
             ),
             "10"
+        );
+        assert_eq!(
+            sample_value(
+                &scrape,
+                "buzz_db_pool_max_connections{",
+                &[("pool_role", "search_primary")]
+            ),
+            "2"
         );
     }
 
@@ -1032,6 +1612,112 @@ mod contract_tests {
     }
 
     #[test]
+    fn ws_reads_count_by_type_from_zero() {
+        let (recorder, handle) = super::readiness_test_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            super::describe_ws_read_metrics();
+            super::initialize_ws_read_metric_series();
+            assert!(handle
+                .render()
+                .contains("buzz_ws_reads_total{type=\"count\"} 0"));
+            super::record_ws_read("req");
+            super::record_ws_read("req");
+            super::record_ws_read("count");
+        });
+        let scrape = handle.render();
+        assert!(
+            scrape.contains("buzz_ws_reads_total{type=\"req\"} 2"),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_ws_reads_total{type=\"count\"} 1"),
+            "{scrape}"
+        );
+    }
+
+    #[test]
+    fn read_shape_takes_the_most_specific_tag_of_any_filter() {
+        use super::ReadShape;
+        let parsed = |json: serde_json::Value| -> Vec<nostr::Filter> {
+            serde_json::from_value(json).expect("filters")
+        };
+        let cases = [
+            (serde_json::json!([{"kinds": [1]}]), ReadShape::Other),
+            (serde_json::json!([{"#h": ["c"]}]), ReadShape::Channel),
+            (serde_json::json!([{"#a": ["x"]}]), ReadShape::EtagAtag),
+            (
+                serde_json::json!([{"#e": ["x"]}, {"#h": ["c"]}]),
+                ReadShape::EtagAtag,
+            ),
+            (
+                serde_json::json!([{"#d": ["x"], "#e": ["y"]}]),
+                ReadShape::Dtag,
+            ),
+            (
+                serde_json::json!([{"#h": ["c"]}, {"#d": ["x"], "#p": ["abababababababababababababababababababababababababababababababab"]}]),
+                ReadShape::Mentions,
+            ),
+            // Tag names are case-sensitive: `#P` is not a mention read.
+            (serde_json::json!([{"#P": ["x"]}]), ReadShape::Other),
+            (serde_json::json!([]), ReadShape::Other),
+        ];
+        for (filters, shape) in cases {
+            assert_eq!(
+                ReadShape::of_raw(filters.as_array().unwrap()),
+                shape,
+                "{filters}"
+            );
+            assert_eq!(
+                ReadShape::of_filters(&parsed(filters.clone())),
+                shape,
+                "{filters}"
+            );
+        }
+        // A NIP-AR sync gets the shape its raw filter gets.
+        let channel = uuid::Uuid::new_v4().to_string();
+        for (sync, shape) in [
+            (
+                serde_json::json!({"artifact": "current", "#h": [channel]}),
+                ReadShape::Channel,
+            ),
+            (
+                serde_json::json!({"artifact": "current", "#h": [channel], "#d": ["x"], "#type": ["t"]}),
+                ReadShape::Dtag,
+            ),
+        ] {
+            let parsed = buzz_core::artifact_sync::parse_sync(&sync).expect("valid sync");
+            assert_eq!(ReadShape::of_sync(&parsed), shape, "{sync}");
+            assert_eq!(ReadShape::of_raw([&sync]), shape, "{sync}");
+        }
+        // Raw artifact reads carry keys `nostr::Filter` would reject.
+        let artifact = serde_json::json!([{"artifact": "current", "#p": ["abababababababababababababababababababababababababababababababab"], "#1": ["x"]}]);
+        assert_eq!(
+            ReadShape::of_raw(artifact.as_array().unwrap()),
+            ReadShape::Mentions
+        );
+    }
+
+    #[test]
+    fn read_counter_exports_every_fixed_series_at_zero() {
+        let (recorder, handle) = super::readiness_test_recorder();
+        metrics::with_local_recorder(&recorder, super::initialize_ws_read_metric_series);
+        let zeros = handle
+            .render()
+            .lines()
+            .filter(|line| line.starts_with("buzz_reads_total{") && line.ends_with(" 0"))
+            .count();
+        assert_eq!(zeros, 2 * 3 * 5);
+        assert_eq!(
+            [
+                super::actor_type(Some(true)),
+                super::actor_type(Some(false)),
+                super::actor_type(None),
+            ],
+            super::ACTOR_TYPES
+        );
+    }
+
+    #[test]
     fn production_builder_exports_bounded_auth_contract_and_stable_zeros() {
         let (recorder, handle) = super::readiness_test_recorder();
         metrics::with_local_recorder(&recorder, || {
@@ -1156,7 +1842,9 @@ mod tests {
     async fn recorder_conflict_is_typed_in_an_isolated_process() {
         const CHILD_ENV: &str = "BUZZ_TEST_METRICS_RECORDER_CONFLICT";
         if std::env::var_os(CHILD_ENV).is_some() {
-            let recorder = configured_prometheus_builder(300).build_recorder();
+            let recorder = configured_prometheus_builder(300)
+                .expect("valid test metrics buckets")
+                .build_recorder();
             metrics::set_global_recorder(recorder).expect("install first recorder");
             let error = try_install(0, 300).expect_err("second recorder must fail");
             assert_eq!(error.failure(), MetricsInstallFailure::RecorderConflict);
@@ -1180,7 +1868,7 @@ mod partition_alert_tests {
 
     const RUNS: &str = "buzz_partition_audit_runs_total";
     const LAST_SUCCESS: &str = "buzz_partition_audit_last_success_timestamp_seconds";
-    const MANAGED_TABLES: [&str; 2] = ["delivery_log", "events"];
+    const MANAGED_TABLES: [&str; 1] = ["events"];
 
     /// Sample value by `table` label for every sample of `metric` in a scrape.
     /// Counters with several `outcome` labels keep the last sample per table.

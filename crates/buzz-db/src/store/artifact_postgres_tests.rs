@@ -1,6 +1,6 @@
 //! PostgreSQL regression tests for the production artifact transaction/query seams.
 use super::artifact::ArtifactOutcome;
-use crate::Db;
+use crate::{Db, Scope};
 use buzz_core::{artifact, CommunityId};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use sqlx::PgPool;
@@ -23,7 +23,10 @@ impl Fixture {
         if std::env::var("BUZZ_TEST_SCHEMA_MODE").as_deref() != Ok("desired") {
             crate::migration::run_migrations(&pool).await.unwrap();
         }
-        let db = Db::from_pool(pool);
+        Self::on(Db::from_pool(pool)).await
+    }
+    /// The fixture on `db`, which is already migrated.
+    async fn on(db: Db) -> Self {
         db.maintain_partitions(
             1,
             crate::partition::PartitionMaintenancePolicy {
@@ -94,7 +97,13 @@ impl Fixture {
     async fn accept(&self, e: &Event, source: Option<Uuid>) -> ArtifactOutcome {
         let env = artifact::validate(e).unwrap();
         self.db
-            .accept_artifact(self.community, e, &env, source, &self.relay)
+            .accept_artifact(
+                Scope::Channel(self.community, env.home),
+                e,
+                &env,
+                source,
+                &self.relay,
+            )
             .await
             .unwrap()
     }
@@ -109,7 +118,7 @@ impl Fixture {
     ) -> (Vec<buzz_core::StoredEvent>, i64) {
         self.db
             .query_artifacts(
-                self.community,
+                Scope::Community(self.community),
                 key.public_key().as_bytes(),
                 &artifact::parse_query(&value).unwrap(),
                 count,
@@ -206,7 +215,12 @@ async fn lifecycle_cas_queries_move_redaction_and_retention() {
     // everywhere and may then be purged.
     assert!(f
         .db
-        .soft_delete_event_and_update_thread(f.community, moved.id.as_bytes(), None, None)
+        .soft_delete_event_and_update_thread(
+            Scope::Community(f.community),
+            moved.id.as_bytes(),
+            None,
+            None
+        )
         .await
         .unwrap());
     assert_eq!(f.count(&f.owner, all.clone()).await, 0);
@@ -221,7 +235,12 @@ async fn lifecycle_cas_queries_move_redaction_and_retention() {
     );
     assert!(f
         .db
-        .soft_delete_event_and_update_thread(f.community, removal.event.id.as_bytes(), None, None)
+        .soft_delete_event_and_update_thread(
+            Scope::Community(f.community),
+            removal.event.id.as_bytes(),
+            None,
+            None
+        )
         .await
         .is_err());
 
@@ -297,6 +316,115 @@ async fn system_channel_artifacts_are_read_only_by_name() {
     }
 }
 
+/// An artifact in an unlisted open channel is read by a non-member only
+/// through a query whose `#h` names that channel; a member reads it as usual.
+/// Mutation: drop the unlisted condition from `query_artifacts` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn unlisted_channel_artifacts_are_read_by_name_for_non_members() {
+    let f = Fixture::new().await;
+    let unlisted = Uuid::new_v4();
+    sqlx::query("INSERT INTO channels(community_id,id,name,visibility,channel_type,created_by,unlisted) VALUES($1,$2,$3,'open','stream',$4,TRUE)")
+        .bind(f.community.as_uuid())
+        .bind(unlisted)
+        .bind(unlisted.to_string())
+        .bind(f.owner.public_key().to_bytes().as_slice())
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_members(community_id,channel_id,pubkey,role) VALUES($1,$2,$3,'owner')",
+    )
+    .bind(f.community.as_uuid())
+    .bind(unlisted)
+    .bind(f.owner.public_key().to_bytes().as_slice())
+    .execute(&f.db.pool)
+    .await
+    .unwrap();
+    for home in [f.a, unlisted] {
+        let create = f.revision(Uuid::new_v4(), "create", home, None, &f.owner, vec![]);
+        assert!(matches!(
+            f.accept(&create, None).await,
+            ArtifactOutcome::Accepted(_)
+        ));
+    }
+    let unnamed = serde_json::json!({"artifact":"current"});
+    let named = serde_json::json!({"artifact":"current","#h":[unlisted.to_string()]});
+    let homes = |events: Vec<buzz_core::StoredEvent>| {
+        let mut homes: Vec<_> = events.iter().map(|e| e.channel_id).collect();
+        homes.sort();
+        homes
+    };
+
+    // The member reads both without naming either.
+    let (events, _) = f.query(&f.owner, unnamed.clone(), false).await;
+    let mut both = vec![Some(f.a), Some(unlisted)];
+    both.sort();
+    assert_eq!(homes(events), both, "member without #h");
+
+    // A non-member reads the unlisted one only by naming it.
+    let (events, _) = f.query(&f.peer, unnamed.clone(), false).await;
+    assert_eq!(homes(events), [Some(f.a)], "non-member without #h");
+    assert_eq!(f.count(&f.peer, unnamed).await, 1);
+    let (events, _) = f.query(&f.peer, named.clone(), false).await;
+    assert_eq!(homes(events), [Some(unlisted)], "non-member #h names it");
+    assert_eq!(f.count(&f.peer, named).await, 1);
+}
+
+/// An artifact in a channel of a type added later is read only by a query
+/// whose `#h` names that channel, like a system channel (NIP-CL).
+/// Mutation: put back `c.channel_type <> 'system'` in `query_artifacts` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifacts_of_a_later_channel_type_are_read_only_by_name() {
+    use super::legacy_channel_types_postgres_tests::{scratch_db_with_future_type, FUTURE_TYPE};
+    let (db, _scratch) = scratch_db_with_future_type().await;
+    let f = Fixture::on(db).await;
+    let later = Uuid::new_v4();
+    sqlx::query("INSERT INTO channels(community_id,id,name,visibility,channel_type,created_by) VALUES($1,$2,$3,'open',$4::channel_type,$5)")
+        .bind(f.community.as_uuid())
+        .bind(later)
+        .bind(later.to_string())
+        .bind(FUTURE_TYPE)
+        .bind(f.owner.public_key().to_bytes().as_slice())
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    let mut ds = Vec::new();
+    for home in [f.a, later] {
+        let d = Uuid::new_v4();
+        let create = f.revision(d, "create", home, None, &f.owner, vec![]);
+        assert!(matches!(
+            f.accept(&create, None).await,
+            ArtifactOutcome::Accepted(_)
+        ));
+        let update = f.revision(d, "update", home, Some(&create), &f.owner, vec![]);
+        assert!(matches!(
+            f.accept(&update, None).await,
+            ArtifactOutcome::Accepted(_)
+        ));
+        ds.push(d.to_string());
+    }
+    // History needs `#d`; both queries name both artifacts.
+    for (view, per_channel) in [("current", 1), ("history", 2)] {
+        let unnamed = serde_json::json!({ "artifact": view, "#d": ds });
+        let (events, _) = f.query(&f.owner, unnamed.clone(), false).await;
+        let homes: Vec<_> = events.iter().map(|e| e.channel_id).collect();
+        assert_eq!(homes, vec![Some(f.a); per_channel], "{view} without #h");
+        assert_eq!(f.count(&f.owner, unnamed).await, per_channel as i64);
+
+        let named = serde_json::json!({ "artifact": view, "#d": ds, "#h": [later.to_string()] });
+        let (events, _) = f.query(&f.owner, named.clone(), false).await;
+        let homes: Vec<_> = events.iter().map(|e| e.channel_id).collect();
+        assert_eq!(
+            homes,
+            vec![Some(later); per_channel],
+            "{view} #h names the channel"
+        );
+        assert_eq!(f.count(&f.owner, named).await, per_channel as i64);
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn repeated_moves_get_distinct_source_safe_markers() {
@@ -358,7 +486,7 @@ async fn root_anchor_and_tenant_boundaries() {
         .tags([Tag::parse(["h", &f.a.to_string()]).unwrap()])
         .sign_with_keys(&f.owner)
         .unwrap();
-    f.db.insert_event(f.community, &anchor, Some(f.a))
+    f.db.insert_event(Scope::Channel(f.community, f.a), &anchor)
         .await
         .unwrap();
     let root = || vec![vec!["root".to_string(), anchor.id.to_hex()]];
@@ -387,7 +515,7 @@ async fn root_anchor_and_tenant_boundaries() {
     let other = Fixture::new().await;
     assert!(!other
         .db
-        .artifact_accepted(other.community, create.id.as_bytes())
+        .artifact_accepted(Scope::Community(other.community), create.id.as_bytes())
         .await
         .unwrap());
     let same_id = other.revision(d, "create", other.a, None, &other.owner, vec![]);
@@ -451,7 +579,13 @@ async fn quiescing_community_rejects_artifact_at_admission_before_coordinate_loc
         .unwrap();
     let error = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        f.db.accept_artifact(f.community, &create, &env, None, &f.relay),
+        f.db.accept_artifact(
+            Scope::Channel(f.community, env.home),
+            &create,
+            &env,
+            None,
+            &f.relay,
+        ),
     )
     .await
     .expect("admission must reject before waiting on the coordinate lock")
@@ -578,4 +712,157 @@ async fn head_outside_authorized_channel_matches_missing_head() {
         f.accept(&update, None).await,
         ArtifactOutcome::Accepted(_)
     ));
+}
+
+/// Sync's complete-set read: keyset pages by `d` share one snapshot, so a
+/// change committed after it opens is in no page. Mutation: drop the
+/// `REPEATABLE READ` statement → the late create appears in a later page →
+/// RED. Mutation: drop the `a.artifact_id>` keyset bound → pages repeat → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn sync_snapshot_pages_are_one_cut_and_head_includes_deletions() {
+    let f = Fixture::new().await;
+    let mut ids: Vec<Uuid> = (0..5).map(|_| Uuid::new_v4()).collect();
+    ids.sort();
+    let mut heads = vec![];
+    for d in &ids {
+        let create = f.revision(*d, "create", f.a, None, &f.owner, vec![]);
+        assert!(matches!(
+            f.accept(&create, None).await,
+            ArtifactOutcome::Accepted(_)
+        ));
+        heads.push(create);
+    }
+    // A deleted artifact leaves the set but stays visible to the head view.
+    let deleted = f.revision(ids[4], "delete", f.a, Some(&heads[4]), &f.owner, vec![]);
+    assert!(matches!(
+        f.accept(&deleted, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+    let reader = f.owner.public_key();
+    let mut snapshot =
+        f.db.open_artifact_snapshot(Scope::Channels(f.community, vec![f.a]), reader.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+    let first = snapshot.next_page(&[], 2).await.unwrap();
+    // Committed after the snapshot opened, and its `d` sorts after the first
+    // page, so only a fresh snapshot per page would return it.
+    let late = loop {
+        let d = Uuid::new_v4();
+        if d > ids[1] {
+            break d;
+        }
+    };
+    let late_create = f.revision(late, "create", f.a, None, &f.owner, vec![]);
+    assert!(matches!(
+        f.accept(&late_create, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+    let mut seen: Vec<_> = first.iter().map(|e| e.event.id).collect();
+    loop {
+        let page = snapshot.next_page(&[], 2).await.unwrap();
+        if page.is_empty() {
+            break;
+        }
+        seen.extend(page.iter().map(|e| e.event.id));
+    }
+    snapshot.finish().await.unwrap();
+    assert_eq!(seen, heads[..4].iter().map(|e| e.id).collect::<Vec<_>>());
+
+    // Predicates apply inside the snapshot.
+    let mut filtered =
+        f.db.open_artifact_snapshot(Scope::Channels(f.community, vec![f.a]), reader.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+    let none = filtered
+        .next_page(&[("type".into(), vec!["other".into()])], 10)
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+
+    // A private channel the reader cannot read refuses the whole sync.
+    assert!(matches!(
+        f.db.open_artifact_snapshot(
+            Scope::Channels(f.community, vec![f.a, f.b]),
+            f.peer.public_key().as_bytes()
+        )
+        .await
+        .unwrap(),
+        Err(super::artifact_query::SnapshotDenied::Restricted)
+    ));
+    // So does a channel that does not exist.
+    assert!(matches!(
+        f.db.open_artifact_snapshot(
+            Scope::Channels(f.community, vec![Uuid::new_v4()]),
+            reader.as_bytes()
+        )
+        .await
+        .unwrap(),
+        Err(super::artifact_query::SnapshotDenied::Restricted)
+    ));
+
+    let (head, is_deletion) =
+        f.db.artifact_head(
+            Scope::Community(f.community),
+            reader.as_bytes(),
+            ids[4],
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.event.id, deleted.id);
+    assert!(is_deletion);
+    let (head, is_deletion) =
+        f.db.artifact_head(
+            Scope::Community(f.community),
+            reader.as_bytes(),
+            ids[0],
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.event.id, heads[0].id);
+    assert!(!is_deletion);
+    let (view, _) = f
+        .query(
+            &f.owner,
+            serde_json::json!({"artifact":"head","#d":[ids[4], ids[0]]}),
+            false,
+        )
+        .await;
+    let mut view: Vec<_> = view.iter().map(|e| e.event.id).collect();
+    view.sort();
+    let mut expected = vec![deleted.id, heads[0].id];
+    expected.sort();
+    assert_eq!(view, expected);
+    assert_eq!(
+        f.count(
+            &f.owner,
+            serde_json::json!({"artifact":"current","#d":[ids[4]]})
+        )
+        .await,
+        0
+    );
+    // A reader who cannot read the head's channel learns nothing.
+    let private = Uuid::new_v4();
+    let create = f.revision(private, "create", f.b, None, &f.owner, vec![]);
+    assert!(matches!(
+        f.accept(&create, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+    assert!(f
+        .db
+        .artifact_head(
+            Scope::Community(f.community),
+            f.peer.public_key().as_bytes(),
+            private,
+            &[]
+        )
+        .await
+        .unwrap()
+        .is_none());
 }

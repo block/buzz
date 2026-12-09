@@ -1,7 +1,7 @@
 //! Live writer-admission regressions. A one-connection pool runs with ordinary
 //! PostgreSQL triggers disabled, so a missing application check is observable.
 
-use crate::{Db, DbError};
+use crate::{Db, DbError, Scope};
 use buzz_core::CommunityId;
 use uuid::Uuid;
 
@@ -94,18 +94,18 @@ async fn allowlist_writers_require_application_admission() {
     let (db, communities) = fixture().await;
     for community in &communities[1..] {
         assert_fenced(
-            db.add_to_allowlist(*community, &[1; 32], &[2; 32], None)
+            db.add_to_allowlist(Scope::Home(*community), &[1; 32], &[2; 32], None)
                 .await
                 .expect_err("allowlist add must reject"),
         );
         assert_fenced(
-            db.remove_from_allowlist(*community, &[1; 32])
+            db.remove_from_allowlist(Scope::Home(*community), &[1; 32])
                 .await
                 .expect_err("allowlist remove must reject"),
         );
     }
     assert!(db
-        .add_to_allowlist(communities[0], &[1; 32], &[2; 32], None)
+        .add_to_allowlist(Scope::Home(communities[0]), &[1; 32], &[2; 32], None)
         .await
         .expect("active allowlist add succeeds"));
 }
@@ -141,14 +141,28 @@ async fn relay_member_writers_require_application_admission() {
     let pubkey = "d".repeat(64);
     for community in &communities[1..] {
         assert_fenced(
-            super::relay_members::add_relay_member(&db.pool, *community, &pubkey, "member", None)
-                .await
-                .expect_err("member add must reject"),
+            super::relay_members::add_relay_member(
+                &db.pool,
+                *community,
+                &pubkey,
+                "member",
+                None,
+                &nostr::Keys::generate(),
+            )
+            .await
+            .map(|write| write.outcome)
+            .expect_err("member add must reject"),
         );
         assert_fenced(
-            super::relay_members::remove_relay_member(&db.pool, *community, &pubkey)
-                .await
-                .expect_err("member remove must reject"),
+            super::relay_members::remove_relay_member(
+                &db.pool,
+                *community,
+                &pubkey,
+                &nostr::Keys::generate(),
+            )
+            .await
+            .map(|write| write.outcome)
+            .expect_err("member remove must reject"),
         );
     }
     assert!(super::relay_members::add_relay_member(
@@ -157,8 +171,10 @@ async fn relay_member_writers_require_application_admission() {
         &pubkey,
         "member",
         None,
+        &nostr::Keys::generate(),
     )
     .await
+    .map(|write| write.outcome)
     .expect("active member add succeeds"));
 }
 
@@ -172,7 +188,7 @@ async fn relay_invite_writers_require_application_admission() {
                 &db.pool,
                 *community,
                 &"e".repeat(64),
-                3600,
+                super::relay_invite::InviteExpiry::After(3600),
                 Some(1),
             )
             .await
@@ -185,16 +201,18 @@ async fn relay_invite_writers_require_application_admission() {
                 &[3; 32],
                 &"f".repeat(64),
                 None,
+                &nostr::Keys::generate(),
             )
             .await
+            .map(|write| write.outcome)
             .expect_err("invite claim must reject before row lock"),
         );
     }
-    super::relay_invite::mint_relay_invite(
+    crate::test_support::mint_issued_invite(
         &db.pool,
         communities[0],
         &"e".repeat(64),
-        3600,
+        super::relay_invite::InviteExpiry::After(3600),
         Some(1),
     )
     .await
@@ -300,9 +318,16 @@ async fn workflow_writers_require_application_admission() {
             .expect_err("workflow create must reject"),
         );
         assert_fenced(
-            super::workflow::create_workflow_run(&db.pool, *community, Uuid::new_v4(), None, None)
-                .await
-                .expect_err("workflow run create must reject"),
+            super::workflow::create_workflow_run(
+                &db.pool,
+                *community,
+                Uuid::new_v4(),
+                None,
+                None,
+                &super::workflow::RunCause::Schedule,
+            )
+            .await
+            .expect_err("workflow run create must reject"),
         );
         assert_fenced(
             super::workflow::claim_scheduled_workflow_fire(
@@ -328,8 +353,8 @@ async fn workflow_writers_require_application_admission() {
         assert_fenced(
             super::workflow::create_approval(
                 &db.pool,
+                *community,
                 super::workflow::CreateApprovalParams {
-                    community_id: *community,
                     token: "fenced-approval",
                     workflow_id: Uuid::new_v4(),
                     run_id: Uuid::new_v4(),
@@ -355,6 +380,11 @@ async fn workflow_writers_require_application_admission() {
             .expect_err("approval update must reject"),
         );
     }
+    // The fixture's session runs with foreign-key triggers off, so the owner
+    // must exist for the workflow writer's own reference check.
+    super::user::ensure_user(&db.pool, communities[0], &[1; 32])
+        .await
+        .expect("active workflow owner");
     super::workflow::create_workflow(
         &db.pool,
         communities[0],
@@ -417,6 +447,7 @@ async fn channel_and_membership_writers_require_application_admission() {
                 &creator,
                 None,
                 &[],
+                false,
             )
             .await
             .expect_err("channel create must reject"),
@@ -449,6 +480,7 @@ async fn channel_and_membership_writers_require_application_admission() {
         &creator,
         None,
         &[],
+        false,
     )
     .await
     .expect("active channel create succeeds");
@@ -471,9 +503,16 @@ async fn dm_writers_require_application_admission() {
     let participants: [&[u8]; 2] = [&[1; 32], &[2; 32]];
     for community in &communities[1..] {
         assert_fenced(
-            super::dm::create_dm(&db.pool, *community, &participants, participants[0])
-                .await
-                .expect_err("DM create must reject"),
+            super::dm::create_dm(
+                &db.pool,
+                *community,
+                &participants,
+                participants[0],
+                false,
+                &|_: &str, _: &[u8]| Ok(()),
+            )
+            .await
+            .expect_err("DM create must reject"),
         );
         assert_fenced(
             super::dm::hide_dm(&db.pool, *community, Uuid::new_v4(), participants[0])
@@ -481,9 +520,16 @@ async fn dm_writers_require_application_admission() {
                 .expect_err("DM hide must reject"),
         );
     }
-    super::dm::create_dm(&db.pool, communities[0], &participants, participants[0])
-        .await
-        .expect("active DM create succeeds");
+    super::dm::create_dm(
+        &db.pool,
+        communities[0],
+        &participants,
+        participants[0],
+        false,
+        &|_: &str, _: &[u8]| Ok(()),
+    )
+    .await
+    .expect("active DM create succeeds");
 }
 
 #[tokio::test]
@@ -520,6 +566,7 @@ async fn thread_metadata_writer_requires_application_admission() {
         &[1; 32],
         None,
         &[],
+        false,
     )
     .await
     .expect("active channel");
@@ -567,6 +614,7 @@ async fn relay_admin_domain_writer_requires_application_admission() {
         &[1; 32],
         None,
         &[],
+        false,
     )
     .await
     .expect("active channel");
@@ -600,7 +648,7 @@ async fn personal_read_writer_requires_application_admission() {
     };
     for community in &communities[1..] {
         assert_fenced(
-            db.apply_personal_read_intent(*community, &actor.public_key(), &intent)
+            db.apply_personal_read_intent(Scope::User(*community, actor.public_key()), &intent)
                 .await
                 .expect_err("personal read must reject before account lock"),
         );
@@ -615,13 +663,14 @@ async fn personal_read_writer_requires_application_admission() {
         &actor.public_key().to_bytes(),
         None,
         &[],
+        false,
     )
     .await
     .expect("active channel");
     let event = EventBuilder::new(Kind::Custom(9), "read")
         .sign_with_keys(&Keys::generate())
         .expect("sign event");
-    db.insert_event(communities[0], &event, Some(channel.id))
+    db.insert_event(Scope::Channel(communities[0], channel.id), &event)
         .await
         .expect("insert active event");
     let intent = super::personal_read::ReadIntent::MarkThrough {
@@ -632,7 +681,7 @@ async fn personal_read_writer_requires_application_admission() {
         message_id: event.id.to_hex(),
     };
     assert_eq!(
-        db.apply_personal_read_intent(communities[0], &actor.public_key(), &intent)
+        db.apply_personal_read_intent(Scope::User(communities[0], actor.public_key()), &intent)
             .await
             .expect("active personal read succeeds"),
         super::personal_read::IntentOutcome::Applied
@@ -661,16 +710,26 @@ async fn allowlist_backfill_requires_application_admission() {
     }
     for community in &communities[1..] {
         assert_fenced(
-            super::relay_members::backfill_from_allowlist(&db.pool, *community)
-                .await
-                .expect_err("backfill into a write-fenced community must reject"),
+            super::relay_members::backfill_from_allowlist(
+                &db.pool,
+                *community,
+                &nostr::Keys::generate(),
+            )
+            .await
+            .map(|write| write.outcome)
+            .expect_err("backfill into a write-fenced community must reject"),
         );
         assert_eq!(count_relay_members(&db, *community).await, 0);
     }
     assert_eq!(
-        super::relay_members::backfill_from_allowlist(&db.pool, communities[0])
-            .await
-            .expect("active backfill succeeds"),
+        super::relay_members::backfill_from_allowlist(
+            &db.pool,
+            communities[0],
+            &nostr::Keys::generate()
+        )
+        .await
+        .map(|write| write.outcome)
+        .expect("active backfill succeeds"),
         1
     );
     assert_eq!(count_relay_members(&db, communities[0]).await, 1);
@@ -684,9 +743,14 @@ async fn allowlist_backfill_requires_application_admission() {
         .await
         .expect("seed existing member");
     assert_eq!(
-        super::relay_members::backfill_from_allowlist(&db.pool, communities[1])
-            .await
-            .expect("no-op backfill does not need admission"),
+        super::relay_members::backfill_from_allowlist(
+            &db.pool,
+            communities[1],
+            &nostr::Keys::generate()
+        )
+        .await
+        .map(|write| write.outcome)
+        .expect("no-op backfill does not need admission"),
         0
     );
     assert_eq!(count_relay_members(&db, communities[1]).await, 1);
@@ -700,9 +764,14 @@ async fn empty_allowlist_backfill_skips_admission() {
     let (db, communities) = fixture().await;
     for community in &communities[1..] {
         assert_eq!(
-            super::relay_members::backfill_from_allowlist(&db.pool, *community)
-                .await
-                .expect("empty-allowlist backfill does not need admission"),
+            super::relay_members::backfill_from_allowlist(
+                &db.pool,
+                *community,
+                &nostr::Keys::generate()
+            )
+            .await
+            .map(|write| write.outcome)
+            .expect("empty-allowlist backfill does not need admission"),
             0
         );
         assert_eq!(count_relay_members(&db, *community).await, 0);
@@ -726,14 +795,22 @@ async fn owner_mutations_report_pending_deletion_when_admission_refuses() {
     let next_owner = "1".repeat(64);
 
     assert_eq!(
-        super::relay_members::transfer_ownership(&db.pool, quiescing, &next_owner, &owner)
-            .await
-            .expect("transfer returns a result"),
+        super::relay_members::transfer_ownership(
+            &db.pool,
+            quiescing,
+            &next_owner,
+            &owner,
+            &nostr::Keys::generate()
+        )
+        .await
+        .map(|write| write.outcome)
+        .expect("transfer returns a result"),
         super::relay_members::TransferResult::DeletionPending
     );
     assert_eq!(
-        db.provision_owner(quiescing, &owner)
+        db.provision_owner(Scope::Home(quiescing), &owner, &nostr::Keys::generate())
             .await
+            .map(|write| write.outcome)
             .expect("provision returns a result"),
         super::relay_members::ProvisionOwnerResult::DeletionPending
     );
@@ -741,14 +818,22 @@ async fn owner_mutations_report_pending_deletion_when_admission_refuses() {
     // Without a deletion request the refusal stays a lifecycle conflict.
     let fenced = communities[2];
     assert_eq!(
-        super::relay_members::transfer_ownership(&db.pool, fenced, &next_owner, &owner)
-            .await
-            .expect("transfer returns a result"),
+        super::relay_members::transfer_ownership(
+            &db.pool,
+            fenced,
+            &next_owner,
+            &owner,
+            &nostr::Keys::generate()
+        )
+        .await
+        .map(|write| write.outcome)
+        .expect("transfer returns a result"),
         super::relay_members::TransferResult::LifecycleConflict
     );
     assert_eq!(
-        db.provision_owner(fenced, &owner)
+        db.provision_owner(Scope::Home(fenced), &owner, &nostr::Keys::generate())
             .await
+            .map(|write| write.outcome)
             .expect("provision returns a result"),
         super::relay_members::ProvisionOwnerResult::LifecycleConflict
     );
@@ -774,11 +859,12 @@ async fn invite_sweep_admits_active_tenant_and_skips_quiescing_tenant() {
         .await
         .expect("seed invite");
     }
-    assert_eq!(
+    // Other tests' expired or revoked rows share the table, so count per tenant.
+    assert!(
         super::relay_invite::reap_expired_relay_invites(&db.pool, cutoff)
             .await
-            .unwrap(),
-        1
+            .unwrap()
+            >= 1
     );
     for (community, expected) in [(communities[0], 0), (communities[1], 1)] {
         let count: i64 =
@@ -1001,41 +1087,6 @@ async fn fleet_sweep_returns_committed_results_when_database_drops_mid_page() {
         2,
         "the sweep must stop at the unavailable tenant"
     );
-}
-
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn d_tag_backfill_admits_active_tenant_and_skips_quiescing_tenant() {
-    let (db, communities) = fixture().await;
-    crate::test_support::reject_legacy_sql_fence_predicate(&db.pool).await;
-    for (index, community) in communities[..2].iter().enumerate() {
-        sqlx::query(
-            "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig) \
-             VALUES ($1, $2, $3, to_timestamp(1), 30023, '[[\"d\",\"tag\"]]'::jsonb, '', $4)",
-        )
-        .bind(community.as_uuid())
-        .bind(vec![index as u8; 32])
-        .bind(vec![2_u8; 32])
-        .bind(vec![3_u8; 64])
-        .execute(&db.pool)
-        .await
-        .expect("seed addressable event");
-    }
-    assert_eq!(db.backfill_d_tags().await.unwrap(), 1);
-    let active: Option<String> =
-        sqlx::query_scalar("SELECT d_tag FROM events WHERE community_id = $1")
-            .bind(communities[0].as_uuid())
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    let quiescing: Option<String> =
-        sqlx::query_scalar("SELECT d_tag FROM events WHERE community_id = $1")
-            .bind(communities[1].as_uuid())
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(active.as_deref(), Some("tag"));
-    assert_eq!(quiescing, None);
 }
 
 #[tokio::test]

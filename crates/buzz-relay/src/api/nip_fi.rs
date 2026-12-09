@@ -138,17 +138,28 @@ pub async fn disconnect(
             // Issuer-scoped: the deny entry is keyed by (caller_iss, k), so only
             // sessions admitted under caller_iss are closed. [FI-TRACE-DENY-SET]
             // Shadow keeps the deny entry but closes nothing.
+            // The command's scope, widened by any stronger active entry.
+            let scope = state.nip_fi_deny_map.as_ref().map_or(cmd.scope, |map| {
+                map.close_scope(
+                    &cmd.caller_iss,
+                    &cmd.target_pubkey,
+                    cmd.scope,
+                    chrono::Utc::now(),
+                )
+            });
             let closed = if !state.config.nip_fi.mode.observes_only() {
                 state
                     .conn_manager
-                    .disconnect_nip_fi(&cmd.caller_iss, &pubkey_bytes)
-                    + state
-                        .community_connections
-                        .disconnect_nip_fi(&cmd.caller_iss, &pubkey_bytes)
+                    .disconnect_nip_fi(&cmd.caller_iss, &pubkey_bytes, scope)
+                    + state.community_connections.disconnect_nip_fi(
+                        &cmd.caller_iss,
+                        &pubkey_bytes,
+                        scope,
+                    )
             } else {
                 state
                     .nip_fi_shadow_sessions
-                    .would_close(&cmd.caller_iss, &pubkey_bytes);
+                    .would_close(&cmd.caller_iss, &pubkey_bytes, scope);
                 0
             };
             if closed > 0 {
@@ -186,6 +197,10 @@ pub async fn disconnect(
                         );
                     }
                 });
+            }
+
+            if !mode.observes_only() {
+                state.notify_scheduled_send_wake();
             }
 
             disconnected_response()
@@ -245,14 +260,259 @@ pub fn disconnect_publish_channel(mode: NipFiMode) -> &'static str {
 }
 
 /// Channels this pod receives disconnects on.  Shadow also hears enforce's
-/// real disconnects so its deny record matches.
-pub fn disconnect_subscribe_channels(mode: NipFiMode) -> &'static [&'static str] {
+/// real disconnects so its deny record matches.  An enforce pod hears shadow
+/// disconnects only with `accept_shadow` (`BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS`),
+/// for the deploy that switches shadow → enforce.
+pub fn disconnect_subscribe_channels(
+    mode: NipFiMode,
+    accept_shadow: bool,
+) -> &'static [&'static str] {
     use buzz_pubsub::conn_control::{NIP_FI_DISCONNECT_CHANNEL, NIP_FI_SHADOW_DISCONNECT_CHANNEL};
-    if mode.observes_only() {
+    if mode.observes_only() || accept_shadow {
         &[NIP_FI_DISCONNECT_CHANNEL, NIP_FI_SHADOW_DISCONNECT_CHANNEL]
     } else {
         &[NIP_FI_DISCONNECT_CHANNEL]
     }
+}
+
+/// Stores this pod restores its deny map from, matching
+/// [`disconnect_subscribe_channels`]: always the enforce Postgres namespace,
+/// plus the shadow namespace on a shadow pod or with `accept_shadow`.
+pub fn restore_sources(
+    db: buzz_db::Db,
+    mode: NipFiMode,
+    accept_shadow: bool,
+) -> Vec<Arc<dyn buzz_auth::CommandReplayGuard>> {
+    let mut sources: Vec<Arc<dyn buzz_auth::CommandReplayGuard>> = vec![Arc::new(
+        crate::nip_fi_store::PostgresCommandReplayGuard::for_restore(
+            db.clone(),
+            buzz_db::NipFiDisconnectMode::Enforce,
+        ),
+    )];
+    if mode.observes_only() || accept_shadow {
+        sources.push(Arc::new(
+            crate::nip_fi_store::PostgresCommandReplayGuard::for_restore(
+                db,
+                buzz_db::NipFiDisconnectMode::Shadow,
+            ),
+        ));
+    }
+    sources
+}
+
+/// Load every stored deny entry from `sources` into this pod's map.  `Ok`
+/// only when every entry was recorded; a store error or a capacity miss is
+/// `Err`, and the caller keeps admission closed.
+///
+/// Entries are merged first; sessions are closed afterwards, only for targets
+/// the merge added or extended, on every exit, so a retry that finds an entry
+/// unchanged never hides a close.  A capacity or poison miss gets the same
+/// failsafe close as live delivery.  A failure does not end the pass: every
+/// remaining entry, issuer and source is still merged or closed, and the
+/// first failure is returned.
+pub async fn restore_nip_fi_denies(
+    state: &crate::state::AppState,
+    sources: &[Arc<dyn buzz_auth::CommandReplayGuard>],
+) -> Result<(), &'static str> {
+    let Some(deny_map) = state.nip_fi_deny_map.as_deref() else {
+        return Ok(());
+    };
+    let mut changed = Vec::new();
+    let result = merge_stored_denies(state, deny_map, sources, &mut changed).await;
+    for message in &changed {
+        close_nip_fi_sessions(state, message, "restored");
+    }
+    result
+}
+
+async fn merge_stored_denies(
+    state: &crate::state::AppState,
+    deny_map: &buzz_auth::NipFiDenyMap,
+    sources: &[Arc<dyn buzz_auth::CommandReplayGuard>],
+    changed: &mut Vec<buzz_pubsub::NipFiDisconnect>,
+) -> Result<(), &'static str> {
+    use buzz_auth::CrossPodMergeResult;
+    // Keep going past a failure so every reachable target is closed in this
+    // pass; the first failure still fails the restore.
+    let mut result = Ok(());
+    for source in sources {
+        for issuer in deny_map.issuers() {
+            let now = chrono::Utc::now();
+            let entries = match source.load_denies(&issuer, now).await {
+                Ok(entries) => entries,
+                Err(buzz_auth::LoadDeniesError::Store(_)) => {
+                    result = result.and(Err("store"));
+                    continue;
+                }
+                // Apply the records that decoded; the restore still fails.
+                Err(buzz_auth::LoadDeniesError::Unreadable { readable, .. }) => {
+                    result = result.and(Err("unreadable"));
+                    readable
+                }
+            };
+            for (key, entry) in entries {
+                let message = buzz_pubsub::NipFiDisconnect {
+                    issuer: issuer.clone(),
+                    pubkey_bytes: key.to_bytes().to_vec(),
+                    until_unix: entry.until.timestamp(),
+                    until_unix_nanos: entry.until.timestamp_subsec_nanos(),
+                    revoke_through: entry.scope.revoke_through(),
+                };
+                // Judge expiry at the merge, not at the read before it.
+                match merge_nip_fi_disconnect(state, &message, chrono::Utc::now) {
+                    NipFiDisconnectApplyResult::Applied(CrossPodMergeResult::Merged) => {
+                        changed.push(message)
+                    }
+                    NipFiDisconnectApplyResult::Applied(CrossPodMergeResult::Unchanged) => {}
+                    NipFiDisconnectApplyResult::Applied(merge) => {
+                        close_after_merge(state, &message, merge);
+                        result = result.and(Err("capacity"));
+                    }
+                    NipFiDisconnectApplyResult::Disabled | NipFiDisconnectApplyResult::Rejected => {
+                        // Unreachable with consistent config; close defensively.
+                        close_nip_fi_sessions(state, &message, "rejected");
+                        result = result.and(Err("capacity"));
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+/// The single owner of this pod's deny map restoration and cross-pod
+/// consumer.
+///
+/// Admission (every `is_denied`) stays closed until a restore completes for
+/// the current generation.  Each loss of the Redis subscription, and each
+/// broadcast lag, opens a new generation and restores again, so a restore
+/// overtaken by a newer subscription can never reopen admission.  Order per
+/// generation: subscription confirmed → load stores → apply messages that
+/// arrived meanwhile → reopen.  Never returns while the broadcast is open.
+pub async fn run_nip_fi_disconnect_consumer(
+    state: Arc<crate::state::AppState>,
+    mut rx: tokio::sync::broadcast::Receiver<buzz_pubsub::NipFiDisconnect>,
+    mut subscription: tokio::sync::watch::Receiver<buzz_pubsub::NipFiSubscription>,
+    sources: Vec<Arc<dyn buzz_auth::CommandReplayGuard>>,
+) {
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+    let mode = state.config.nip_fi.mode;
+    let Some(deny_map) = state.nip_fi_deny_map.clone() else {
+        return;
+    };
+    let retry = std::time::Duration::from_secs(1);
+    'generation: loop {
+        let generation = deny_map.begin_restore();
+        // Wait for a confirmed subscription.
+        let epoch = loop {
+            let current = *subscription.borrow_and_update();
+            if current.live {
+                break current.epoch;
+            }
+            if subscription.changed().await.is_err() {
+                return;
+            }
+        };
+        // Restore; retry while the subscription stays the same.
+        while let Err(reason) = restore_nip_fi_denies(&state, &sources).await {
+            metrics::counter!("buzz_nip_fi_deny_restore_failures_total", "reason" => reason)
+                .increment(1);
+            tracing::warn!(
+                reason,
+                "nip-fi: deny restore failed; admission stays closed"
+            );
+            // Keep closing revoked sessions while admission stays closed.
+            // The deadline is fixed, so traffic cannot postpone the retry.
+            let wait = tokio::time::sleep(retry);
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    () = &mut wait => break,
+                    msg = rx.recv() => match msg {
+                        Ok(msg) => {
+                            if !retained(apply_nip_fi_disconnect(&state, &msg, chrono::Utc::now)) {
+                                continue 'generation;
+                            }
+                        }
+                        Err(RecvError::Lagged(n)) => {
+                            count_disconnect_event(mode, "buzz_nip_fi_disconnect_lag_total", "cross_pod", "lag", n);
+                            continue 'generation;
+                        }
+                        Err(RecvError::Closed) => return,
+                    },
+                }
+            }
+            if subscription.borrow().epoch != epoch {
+                continue 'generation;
+            }
+        }
+        // Apply what arrived during the restore.
+        loop {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    if !retained(apply_nip_fi_disconnect(&state, &msg, chrono::Utc::now)) {
+                        continue 'generation;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Lagged(n)) => {
+                    count_disconnect_event(
+                        mode,
+                        "buzz_nip_fi_disconnect_lag_total",
+                        "cross_pod",
+                        "lag",
+                        n,
+                    );
+                    continue 'generation;
+                }
+                Err(TryRecvError::Closed) => return,
+            }
+        }
+        if subscription.borrow().epoch != epoch || !deny_map.finish_restore(generation) {
+            continue;
+        }
+        loop {
+            tokio::select! {
+                msg = rx.recv() => match msg {
+                    Ok(msg) => {
+                        if !retained(apply_nip_fi_disconnect(&state, &msg, chrono::Utc::now)) {
+                            tracing::warn!("NIP-FI deny not retained; closing admission and restoring");
+                            continue 'generation;
+                        }
+                    }
+                    Err(RecvError::Lagged(n)) => {
+                        count_disconnect_event(mode, "buzz_nip_fi_disconnect_lag_total", "cross_pod", "lag", n);
+                        tracing::warn!("NIP-FI disconnect consumer lagged by {n} messages; restoring");
+                        continue 'generation;
+                    }
+                    Err(RecvError::Closed) => {
+                        tracing::error!("NIP-FI disconnect broadcast channel closed");
+                        return;
+                    }
+                },
+                changed = subscription.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    continue 'generation;
+                }
+            }
+        }
+    }
+}
+
+/// Whether a consumed disconnect left the deny map complete.  A capacity miss
+/// or poisoned shard did not record the deny, so admission must close and the
+/// consumer restore until the active union fits.  A rejected message (unknown
+/// issuer, bad key) carries no deny this pod could hold.
+fn retained(result: NipFiDisconnectApplyResult) -> bool {
+    !matches!(
+        result,
+        NipFiDisconnectApplyResult::Applied(
+            buzz_auth::CrossPodMergeResult::CapacityExceeded
+                | buzz_auth::CrossPodMergeResult::ShardPoisoned
+        )
+    )
 }
 
 /// Count a disconnect-path event on its `real` counter, or in shadow on
@@ -273,16 +533,27 @@ pub fn count_disconnect_event(
     }
 }
 
-/// Command replay guard for this pod.  Shadow claims under its own key
-/// prefix, so a shadow accept never uses up the enforce claim.
+/// Command replay and durable disconnect guard for this pod.  Shadow claims
+/// under its own Postgres `mode = 'shadow'` namespace, so a shadow accept
+/// never consumes the enforce claim.
 pub fn command_replay_guard(
-    pool: deadpool_redis::Pool,
+    db: buzz_db::Db,
     mode: NipFiMode,
+    max_connection_lifetime_secs: u64,
+    max_retained_records_per_issuer: i64,
 ) -> Arc<dyn buzz_auth::CommandReplayGuard> {
     if mode.observes_only() {
-        Arc::new(buzz_pubsub::RedisCommandReplayGuard::shadow(pool))
+        Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::shadow(
+            db,
+            max_connection_lifetime_secs,
+            max_retained_records_per_issuer,
+        ))
     } else {
-        Arc::new(buzz_pubsub::RedisCommandReplayGuard::new(pool))
+        Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::new(
+            db,
+            max_connection_lifetime_secs,
+            max_retained_records_per_issuer,
+        ))
     }
 }
 
@@ -314,6 +585,7 @@ pub fn nip_fi_disconnect_message(cmd: &buzz_auth::CommandResult) -> buzz_pubsub:
         pubkey_bytes: cmd.target_pubkey.to_bytes().to_vec(),
         until_unix: cmd.until.timestamp(),
         until_unix_nanos: cmd.until.timestamp_subsec_nanos(),
+        revoke_through: cmd.scope.revoke_through(),
     }
 }
 
@@ -333,7 +605,20 @@ pub fn nip_fi_disconnect_message(cmd: &buzz_auth::CommandResult) -> buzz_pubsub:
 pub fn apply_nip_fi_disconnect(
     state: &crate::state::AppState,
     message: &buzz_pubsub::NipFiDisconnect,
-    now: chrono::DateTime<chrono::Utc>,
+    now: impl Fn() -> chrono::DateTime<chrono::Utc>,
+) -> NipFiDisconnectApplyResult {
+    let result = merge_nip_fi_disconnect(state, message, now);
+    if let NipFiDisconnectApplyResult::Applied(merge) = result {
+        close_after_merge(state, message, merge);
+    }
+    result
+}
+
+/// Validate, clamp and merge one disconnect into the deny map; closes nothing.
+fn merge_nip_fi_disconnect(
+    state: &crate::state::AppState,
+    message: &buzz_pubsub::NipFiDisconnect,
+    now: impl Fn() -> chrono::DateTime<chrono::Utc>,
 ) -> NipFiDisconnectApplyResult {
     let deny_map = match state.nip_fi_deny_map.as_deref() {
         Some(m) => m,
@@ -375,6 +660,15 @@ pub fn apply_nip_fi_disconnect(
                 return NipFiDisconnectApplyResult::Rejected;
             }
         };
+    if let Some(c) = message.revoke_through {
+        if chrono::DateTime::from_timestamp(c, 0).is_none() {
+            tracing::warn!(
+                revoke_through = c,
+                "nip-fi cross-pod: unrepresentable revoke_through — rejected"
+            );
+            return NipFiDisconnectApplyResult::Rejected;
+        }
+    }
 
     // Clamp `until` to this pod's ceiling rather than rejecting it.  The origin
     // pod already verified `until` against its own clock and returned 200; a
@@ -382,34 +676,69 @@ pub fn apply_nip_fi_disconnect(
     // at-ceiling command and leave the target's sessions open.
     let skew = chrono::Duration::seconds(policy.skew_seconds() as i64);
     let max_age = chrono::Duration::seconds(policy.maximum_assertion_age_seconds() as i64);
-    if let Some(ceiling) = now
+    if let Some(ceiling) = now()
         .checked_add_signed(skew)
         .and_then(|t| t.checked_add_signed(max_age))
     {
         until = until.min(ceiling);
     }
 
-    // Merge the deny entry.
-    use buzz_auth::CrossPodMergeResult;
-    let merge_result = deny_map.merge_cross_pod_deny(&message.issuer, &pubkey, until, now);
-
-    // Close sessions for all merge outcomes except UnknownIssuer, never in shadow.
-    let close_sessions = |reason: &str| {
-        if state.config.nip_fi.mode.observes_only() {
-            let sessions = &state.nip_fi_shadow_sessions;
-            return sessions.would_close(&message.issuer, &message.pubkey_bytes);
-        }
-        let closed = state
-            .conn_manager
-            .disconnect_nip_fi(&message.issuer, &message.pubkey_bytes)
-            + state
-                .community_connections
-                .disconnect_nip_fi(&message.issuer, &message.pubkey_bytes);
-        if closed > 0 {
-            tracing::debug!(closed, reason = reason, "nip-fi cross-pod: closed sessions");
-        }
+    let entry = buzz_auth::DenyEntry {
+        until,
+        scope: buzz_auth::DenyScope::from_revoke_through(message.revoke_through),
     };
+    NipFiDisconnectApplyResult::Applied(deny_map.merge_cross_pod_deny(
+        &message.issuer,
+        &pubkey,
+        entry,
+        &now,
+    ))
+}
 
+/// Close (or, in shadow, record would-close for) the sessions of the
+/// message's target that its scope covers, widened by any stronger active
+/// entry the deny map holds for it.
+fn close_nip_fi_sessions(
+    state: &crate::state::AppState,
+    message: &buzz_pubsub::NipFiDisconnect,
+    reason: &str,
+) {
+    let command = buzz_auth::DenyScope::from_revoke_through(message.revoke_through);
+    let scope = match (
+        state.nip_fi_deny_map.as_deref(),
+        nostr::PublicKey::from_slice(&message.pubkey_bytes),
+    ) {
+        (Some(deny_map), Ok(pubkey)) => {
+            deny_map.close_scope(&message.issuer, &pubkey, command, chrono::Utc::now())
+        }
+        _ => command,
+    };
+    if state.config.nip_fi.mode.observes_only() {
+        let sessions = &state.nip_fi_shadow_sessions;
+        return sessions.would_close(&message.issuer, &message.pubkey_bytes, scope);
+    }
+    let closed =
+        state
+            .conn_manager
+            .disconnect_nip_fi(&message.issuer, &message.pubkey_bytes, scope)
+            + state.community_connections.disconnect_nip_fi(
+                &message.issuer,
+                &message.pubkey_bytes,
+                scope,
+            );
+    if closed > 0 {
+        tracing::debug!(closed, reason = reason, "nip-fi cross-pod: closed sessions");
+    }
+}
+
+/// Close the target's sessions for every merge outcome except
+/// `UnknownIssuer`, and log/metric the failsafe outcomes.
+fn close_after_merge(
+    state: &crate::state::AppState,
+    message: &buzz_pubsub::NipFiDisconnect,
+    merge_result: buzz_auth::CrossPodMergeResult,
+) {
+    use buzz_auth::CrossPodMergeResult;
     let mode = state.config.nip_fi.mode;
     // What a capacity or poison failsafe does to targeted sessions here.
     let action = if mode.observes_only() {
@@ -417,9 +746,9 @@ pub fn apply_nip_fi_disconnect(
     } else {
         "targeted sessions closed"
     };
-    match &merge_result {
-        CrossPodMergeResult::Merged => {
-            close_sessions("merged");
+    match merge_result {
+        CrossPodMergeResult::Merged | CrossPodMergeResult::Unchanged => {
+            close_nip_fi_sessions(state, message, "merged");
         }
         CrossPodMergeResult::UnknownIssuer => {
             tracing::warn!("nip-fi cross-pod: merge returned UnknownIssuer — rejected");
@@ -429,7 +758,7 @@ pub fn apply_nip_fi_disconnect(
                 action,
                 "nip-fi cross-pod: deny set full for issuer — no map entry (capacity miss; issuer re-push is the recovery path)"
             );
-            close_sessions("capacity-exceeded");
+            close_nip_fi_sessions(state, message, "capacity-exceeded");
             let real = "buzz_nip_fi_cross_pod_capacity_exceeded_total";
             count_disconnect_event(mode, real, "cross_pod", "capacity", 1);
         }
@@ -438,13 +767,11 @@ pub fn apply_nip_fi_disconnect(
                 action,
                 "nip-fi cross-pod: issuer shard is poisoned (fail-closed)"
             );
-            close_sessions("poisoned shard failsafe");
+            close_nip_fi_sessions(state, message, "poisoned shard failsafe");
             let real = "buzz_nip_fi_cross_pod_shard_poison_total";
             count_disconnect_event(mode, real, "cross_pod", "poison", 1);
         }
     }
-
-    NipFiDisconnectApplyResult::Applied(merge_result)
 }
 
 /// Build the NIP-FI command components from the issuer policies and key source.
@@ -743,7 +1070,7 @@ mod tests {
 // verified: the tests GO RED if either state field is absent (503 unavailable).
 
 #[cfg(test)]
-mod route_integration_tests {
+pub(crate) mod route_integration_tests {
     use super::*;
     use axum::{
         body::Body,
@@ -759,8 +1086,8 @@ mod route_integration_tests {
     // ── Shared test key material ────────────────────────────────────────────
 
     // ES256 key pair — same material as command.rs tests, known-good.
-    const TEST_PRIVATE_KEY_PEM: &str =
-        "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n";
+    pub(crate) const TEST_PRIVATE_KEY_PEM: &str =
+        "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n"; // sadscan:disable np.pem.1 kingfisher.privkey.2 -- unchanged public ES256 test fixture
 
     const TEST_ISS: &str = "https://idp.test.example.com";
     const TEST_AUD: &str = "https://relay.test.example.com";
@@ -768,7 +1095,7 @@ mod route_integration_tests {
     const TEST_PATH: &str = "/api/nip-fi/disconnect";
 
     // Key ID used in both the JWKS and the JWT header.
-    const TEST_KID: &str = "route-test-key-1";
+    pub(crate) const TEST_KID: &str = "route-test-key-1";
 
     fn test_public_jwk() -> jsonwebtoken::jwk::Jwk {
         // Public-key coordinates extracted from TEST_PRIVATE_KEY_PEM (P-256),
@@ -785,7 +1112,7 @@ mod route_integration_tests {
         .expect("valid test JWK")
     }
 
-    fn test_jwks() -> jsonwebtoken::jwk::JwkSet {
+    pub(crate) fn test_jwks() -> jsonwebtoken::jwk::JwkSet {
         jsonwebtoken::jwk::JwkSet {
             keys: vec![test_public_jwk()],
         }
@@ -817,7 +1144,7 @@ mod route_integration_tests {
         jwks_config(TEST_ISS)
     }
 
-    fn jwks_config(iss: &str) -> buzz_auth::IssuerJwksConfig {
+    pub(crate) fn jwks_config(iss: &str) -> buzz_auth::IssuerJwksConfig {
         use buzz_auth::{IssuerJwksConfig, JwksSourceContract};
         let contract = JwksSourceContract::new(format!("{iss}/.well-known/jwks.json"), 300, 86400)
             .expect("valid JWKS contract");
@@ -869,17 +1196,15 @@ mod route_integration_tests {
 
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("redis pool");
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .expect("pubsub"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -971,17 +1296,16 @@ mod route_integration_tests {
             let config = crate::config::Config::for_test();
             let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
             let db = buzz_db::Db::from_pool(pool.clone());
-            let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-                .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-                .unwrap();
+            let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
             let pubsub = Arc::new(
                 buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                     .await
                     .unwrap(),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -1232,17 +1556,16 @@ mod route_integration_tests {
             config.nip_fi.registry.insert(test_issuer_policy());
             let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
             let db = buzz_db::Db::from_pool(pool.clone());
-            let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-                .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-                .unwrap();
+            let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
             let pubsub = Arc::new(
                 buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                     .await
                     .unwrap(),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -1285,8 +1608,9 @@ mod route_integration_tests {
             pubkey_bytes: k_a.to_bytes().to_vec(),
             until_unix,
             until_unix_nanos: 0,
+            revoke_through: None,
         };
-        let result_a = apply_nip_fi_disconnect(&state, &msg_a, now);
+        let result_a = apply_nip_fi_disconnect(&state, &msg_a, || now);
         assert_eq!(
             result_a,
             NipFiDisconnectApplyResult::Applied(CrossPodMergeResult::Merged),
@@ -1300,12 +1624,17 @@ mod route_integration_tests {
         let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
 
         let ctrl_b = CommunityConnectionControl::new(cancel_b.clone());
-        ctrl_b.set_proven_identity(k_b.to_bytes().to_vec(), Some(TEST_ISS.to_owned()));
+        ctrl_b.set_proven_identity(
+            k_b.to_bytes().to_vec(),
+            Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
+        );
         let _guard_b = registry.register(uuid::Uuid::new_v4(), community, ctrl_b);
 
         let ctrl_unrelated = CommunityConnectionControl::new(cancel_unrelated.clone());
-        ctrl_unrelated
-            .set_proven_identity(k_unrelated.to_bytes().to_vec(), Some(TEST_ISS.to_owned()));
+        ctrl_unrelated.set_proven_identity(
+            k_unrelated.to_bytes().to_vec(),
+            Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
+        );
         let _guard_unrelated = registry.register(uuid::Uuid::new_v4(), community, ctrl_unrelated);
 
         // Deliver k_b — capacity exhausted, no map entry added.
@@ -1314,8 +1643,9 @@ mod route_integration_tests {
             pubkey_bytes: k_b.to_bytes().to_vec(),
             until_unix,
             until_unix_nanos: 0,
+            revoke_through: None,
         };
-        let result_b = apply_nip_fi_disconnect(&state, &msg_b, now);
+        let result_b = apply_nip_fi_disconnect(&state, &msg_b, || now);
         assert_eq!(
             result_b,
             NipFiDisconnectApplyResult::Applied(CrossPodMergeResult::CapacityExceeded),
@@ -1420,7 +1750,7 @@ mod route_integration_tests {
                 state.conn_manager.set_authenticated_identity(
                     conn_id,
                     pubkey_bytes,
-                    Some(TEST_ISS.to_owned()),
+                    Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
                 );
                 (conn_id, cancel)
             };
@@ -1432,17 +1762,16 @@ mod route_integration_tests {
             config.nip_fi.registry.insert(test_issuer_policy());
             let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
             let db = buzz_db::Db::from_pool(pool.clone());
-            let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-                .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-                .unwrap();
+            let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
             let pubsub = Arc::new(
                 buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                     .await
                     .unwrap(),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -1485,7 +1814,11 @@ mod route_integration_tests {
         let cancel_audio_target = CancellationToken::new();
         let _audio_target_guard = {
             let ctrl = CommunityConnectionControl::new(cancel_audio_target.clone());
-            audio_post_auth_register(&ctrl, target.to_bytes().to_vec(), Some(TEST_ISS.to_owned()));
+            audio_post_auth_register(
+                &ctrl,
+                target.to_bytes().to_vec(),
+                Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
+            );
             audio_registry.register(Uuid::new_v4(), community, ctrl)
         };
 
@@ -1498,7 +1831,7 @@ mod route_integration_tests {
             audio_post_auth_register(
                 &ctrl,
                 unrelated.to_bytes().to_vec(),
-                Some(TEST_ISS.to_owned()),
+                Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
             );
             audio_registry.register(Uuid::new_v4(), community, ctrl)
         };
@@ -1509,8 +1842,9 @@ mod route_integration_tests {
             pubkey_bytes: target.to_bytes().to_vec(),
             until_unix,
             until_unix_nanos: 0,
+            revoke_through: None,
         };
-        let result = apply_nip_fi_disconnect(&state, &msg, now);
+        let result = apply_nip_fi_disconnect(&state, &msg, || now);
         assert_eq!(
             result,
             NipFiDisconnectApplyResult::Applied(CrossPodMergeResult::Merged),
@@ -1551,7 +1885,7 @@ mod route_integration_tests {
             audio_post_auth_register(
                 &ctrl,
                 target2.to_bytes().to_vec(),
-                Some(TEST_ISS.to_owned()),
+                Some(crate::nip_fi_core::NipFiSession::new(TEST_ISS, None)),
             );
             audio_registry.register(Uuid::new_v4(), community, ctrl)
         };
@@ -1564,8 +1898,9 @@ mod route_integration_tests {
             pubkey_bytes: filler.to_bytes().to_vec(),
             until_unix,
             until_unix_nanos: 0,
+            revoke_through: None,
         };
-        let fill_result = apply_nip_fi_disconnect(&state, &msg_fill, now);
+        let fill_result = apply_nip_fi_disconnect(&state, &msg_fill, || now);
         assert_eq!(
             fill_result,
             NipFiDisconnectApplyResult::Applied(CrossPodMergeResult::Merged),
@@ -1578,8 +1913,9 @@ mod route_integration_tests {
             pubkey_bytes: target2.to_bytes().to_vec(),
             until_unix,
             until_unix_nanos: 0,
+            revoke_through: None,
         };
-        let result2 = apply_nip_fi_disconnect(&state, &msg2, now);
+        let result2 = apply_nip_fi_disconnect(&state, &msg2, || now);
         assert_eq!(
             result2,
             NipFiDisconnectApplyResult::Applied(CrossPodMergeResult::CapacityExceeded),
@@ -1623,17 +1959,16 @@ mod route_integration_tests {
             config.nip_fi.registry.insert(test_issuer_policy());
             let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
             let db = buzz_db::Db::from_pool(pool.clone());
-            let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-                .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-                .unwrap();
+            let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
             let pubsub = Arc::new(
                 buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                     .await
                     .unwrap(),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -1676,6 +2011,7 @@ mod route_integration_tests {
             caller_sub: TEST_SUB.to_owned(),
             target_pubkey: target,
             until: t_frac,
+            scope: buzz_auth::DenyScope::WholeKey,
         };
 
         // Publisher seam → encode → decode.
@@ -1692,7 +2028,7 @@ mod route_integration_tests {
 
         // Consumer seam: apply with now = t_frac - 1ns (just inside the deadline).
         let now_inside = t_frac - chrono::Duration::nanoseconds(1);
-        let result = apply_nip_fi_disconnect(&state, &decoded, now_inside);
+        let result = apply_nip_fi_disconnect(&state, &decoded, || now_inside);
         assert_eq!(
             result,
             NipFiDisconnectApplyResult::Applied(CrossPodMergeResult::Merged),
@@ -1751,17 +2087,15 @@ mod route_integration_tests {
         let config = crate::config::Config::for_test();
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .unwrap();
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .unwrap(),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -1930,6 +2264,9 @@ mod route_integration_tests {
             },
         )];
         config.nip_fi = NipFiRelayConfig {
+            enforce_percent: 0,
+            profile_policies: Vec::new(),
+            accept_shadow_disconnects: false,
             source: Default::default(),
             mode: NipFiMode::Enforce,
             registry: registry.clone(),
@@ -1937,21 +2274,21 @@ mod route_integration_tests {
             command_configs: cmd_configs.clone(),
             max_connection_lifetime_secs: 3600,
             communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
+            max_retained_disconnect_records_per_issuer:
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .unwrap();
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .unwrap(),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -2089,6 +2426,16 @@ mod route_integration_tests {
 
     impl IssuerSessions {
         fn register(state: &crate::state::AppState, issuer: &str, key: &nostr::PublicKey) -> Self {
+            Self::register_issued(state, issuer, key, chrono::Utc::now())
+        }
+
+        /// Sessions admitted by an assertion with verified `iat` `issued_at`.
+        fn register_issued(
+            state: &crate::state::AppState,
+            issuer: &str,
+            key: &nostr::PublicKey,
+            issued_at: chrono::DateTime<chrono::Utc>,
+        ) -> Self {
             use crate::state::CommunityConnectionControl;
             use tokio::sync::mpsc;
             use tokio_util::sync::CancellationToken;
@@ -2111,14 +2458,18 @@ mod route_integration_tests {
             state.conn_manager.set_authenticated_identity(
                 conn_id,
                 key.to_bytes().to_vec(),
-                Some(issuer.to_owned()),
+                Some(crate::nip_fi_core::NipFiSession::issued_at(
+                    issuer, None, issued_at,
+                )),
             );
             let audio = CancellationToken::new();
             let ctrl = CommunityConnectionControl::new(audio.clone());
             crate::audio::handler::audio_post_auth_register(
                 &ctrl,
                 key.to_bytes().to_vec(),
-                Some(issuer.to_owned()),
+                Some(crate::nip_fi_core::NipFiSession::issued_at(
+                    issuer, None, issued_at,
+                )),
             );
             let _audio_guard =
                 state
@@ -2172,23 +2523,195 @@ mod route_integration_tests {
         under_b.assert_open("issuer B");
     }
 
+    // ── revoke_through: cutoff-scoped close scans ────────────────────────────
+
+    fn at(secs: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    fn cutoff_message(key: &nostr::PublicKey, c: i64) -> buzz_pubsub::NipFiDisconnect {
+        buzz_pubsub::NipFiDisconnect {
+            revoke_through: Some(c),
+            ..cross_pod_message(key)
+        }
+    }
+
+    #[tokio::test]
+    async fn route_cutoff_closes_old_sessions_and_keeps_fresh_ones_across_redelivery() {
+        let state = build_test_state(1000).await;
+        let key = nostr::Keys::generate().public_key();
+        let c = chrono::Utc::now().timestamp();
+        let old = IssuerSessions::register_issued(&state, TEST_ISS, &key, at(c));
+        let fresh = IssuerSessions::register_issued(&state, TEST_ISS, &key, at(c + 1));
+
+        let token = mint_token(
+            &key.to_hex(),
+            300,
+            serde_json::json!({ "revoke_through": c }),
+        );
+        let resp = do_request(
+            Arc::clone(&state),
+            "POST",
+            vec![
+                ("Content-Type", "application/json".into()),
+                (CLIENT_ATTACHED_HEADER, format!("Bearer {token}")),
+            ],
+            Some(serde_json::json!({"pubkey": key.to_hex()})),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        old.assert_closed("iat == C");
+        fresh.assert_open("iat > C after the route");
+
+        // The issuer's periodic redelivery, and a restore replaying the same
+        // record, arrive as cross-pod messages: still cutoff-scoped.
+        for _ in 0..3 {
+            apply_nip_fi_disconnect(&state, &cutoff_message(&key, c), chrono::Utc::now);
+        }
+        fresh.assert_open("iat > C after redelivery");
+        let deny_map = state.nip_fi_deny_map.as_ref().unwrap();
+        assert!(deny_map.denies(TEST_ISS, &key, at(c), chrono::Utc::now()));
+        assert!(!deny_map.denies(TEST_ISS, &key, at(c + 1), chrono::Utc::now()));
+    }
+
+    #[tokio::test]
+    async fn cross_pod_cutoff_closes_only_old_sessions_on_another_pod() {
+        let state = cross_pod_state(10).await;
+        let key = nostr::Keys::generate().public_key();
+        let c = chrono::Utc::now().timestamp();
+        let old = IssuerSessions::register_issued(&state, TEST_ISS, &key, at(c - 30));
+        let fresh = IssuerSessions::register_issued(&state, TEST_ISS, &key, at(c + 1));
+        let result = apply_nip_fi_disconnect(&state, &cutoff_message(&key, c), chrono::Utc::now);
+        assert_eq!(
+            result,
+            NipFiDisconnectApplyResult::Applied(buzz_auth::CrossPodMergeResult::Merged)
+        );
+        old.assert_closed("old session");
+        fresh.assert_open("fresh session");
+    }
+
+    #[tokio::test]
+    async fn cutoff_delivery_over_an_active_whole_key_entry_closes_every_session() {
+        let state = cross_pod_state(10).await;
+        let key = nostr::Keys::generate().public_key();
+        let now = chrono::Utc::now();
+        apply_nip_fi_disconnect(&state, &cross_pod_message(&key), || now);
+        let c = now.timestamp();
+        let fresh = IssuerSessions::register_issued(&state, TEST_ISS, &key, at(c + 1));
+        apply_nip_fi_disconnect(&state, &cutoff_message(&key, c), || now);
+        fresh.assert_closed("the stronger merged whole-key deny applies");
+    }
+
+    #[tokio::test]
+    async fn past_until_cutoff_still_closes_its_scope_without_changing_the_deny() {
+        let state = cross_pod_state(10).await;
+        let key = nostr::Keys::generate().public_key();
+        let now = chrono::Utc::now();
+        let c = now.timestamp();
+        let old = IssuerSessions::register_issued(&state, TEST_ISS, &key, at(c));
+        let fresh = IssuerSessions::register_issued(&state, TEST_ISS, &key, at(c + 1));
+        let message = buzz_pubsub::NipFiDisconnect {
+            until_unix: c - 1,
+            ..cutoff_message(&key, c)
+        };
+        apply_nip_fi_disconnect(&state, &message, || now);
+        old.assert_closed("scoped close still runs");
+        fresh.assert_open("fresh session");
+        let deny_map = state.nip_fi_deny_map.as_ref().unwrap();
+        assert!(
+            !deny_map.is_denied(TEST_ISS, &key, now),
+            "no active deny created"
+        );
+    }
+
+    /// The route's published bus message carries the cutoff: another pod
+    /// that decodes it closes only `iat <= C` and keeps the fresh session.
+    #[tokio::test]
+    async fn published_cutoff_reaches_another_pod_cutoff_scoped() {
+        let key = nostr::Keys::generate().public_key();
+        let c = chrono::Utc::now().timestamp();
+        let cmd = buzz_auth::CommandResult {
+            caller_iss: TEST_ISS.to_owned(),
+            caller_sub: TEST_SUB.to_owned(),
+            target_pubkey: key,
+            until: chrono::Utc::now() + chrono::Duration::seconds(300),
+            scope: buzz_auth::DenyScope::IssuedThrough(c),
+        };
+        let encoded = buzz_pubsub::encode_nip_fi_disconnect(&nip_fi_disconnect_message(&cmd))
+            .expect("encode");
+        let decoded = buzz_pubsub::decode_nip_fi_disconnect(&encoded).expect("decode");
+        let other_pod = cross_pod_state(10).await;
+        let old = IssuerSessions::register_issued(&other_pod, TEST_ISS, &key, at(c));
+        let fresh = IssuerSessions::register_issued(&other_pod, TEST_ISS, &key, at(c + 1));
+        apply_nip_fi_disconnect(&other_pod, &decoded, chrono::Utc::now);
+        old.assert_closed("iat == C on the other pod");
+        fresh.assert_open("iat > C on the other pod");
+    }
+
+    /// The route widens its close to a stronger active entry: a cutoff
+    /// command over an active whole-key deny closes a fresh session too.
+    #[tokio::test]
+    async fn route_cutoff_over_an_active_whole_key_entry_closes_every_session() {
+        let state = build_test_state(1000).await;
+        let key = nostr::Keys::generate().public_key();
+        let now = chrono::Utc::now();
+        let c = now.timestamp();
+        state
+            .nip_fi_deny_map
+            .as_ref()
+            .unwrap()
+            .merge_cross_pod_deny(
+                TEST_ISS,
+                &key,
+                buzz_auth::DenyEntry::whole_key(now + chrono::Duration::seconds(300)),
+                || now,
+            );
+        let fresh = IssuerSessions::register_issued(&state, TEST_ISS, &key, at(c + 1));
+        let token = mint_token(
+            &key.to_hex(),
+            300,
+            serde_json::json!({ "revoke_through": c }),
+        );
+        let resp = do_request(
+            Arc::clone(&state),
+            "POST",
+            vec![
+                ("Content-Type", "application/json".into()),
+                (CLIENT_ATTACHED_HEADER, format!("Bearer {token}")),
+            ],
+            Some(serde_json::json!({"pubkey": key.to_hex()})),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        fresh.assert_closed("the stronger active whole-key deny applies on the route");
+    }
+
+    #[test]
+    fn legacy_bus_message_without_revoke_through_is_whole_key() {
+        let json = r#"{"issuer":"i","pubkey_bytes":[],"until_unix":1}"#;
+        let decoded: buzz_pubsub::NipFiDisconnect = serde_json::from_str(json).unwrap();
+        assert_eq!(decoded.revoke_through, None);
+        assert_eq!(
+            buzz_auth::DenyScope::from_revoke_through(decoded.revoke_through),
+            buzz_auth::DenyScope::WholeKey
+        );
+    }
+
     /// State whose registry and deny map know only issuer A (`TEST_ISS`).
     async fn cross_pod_state(capacity: usize) -> Arc<crate::state::AppState> {
         let mut config = crate::config::Config::for_test();
         config.nip_fi.registry.insert(test_issuer_policy());
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
         let db = buzz_db::Db::from_pool(pool.clone());
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .unwrap();
+        let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
         let pubsub = Arc::new(
             buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                 .await
                 .unwrap(),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -2222,6 +2745,7 @@ mod route_integration_tests {
             pubkey_bytes: key.to_bytes().to_vec(),
             until_unix: (chrono::Utc::now() + chrono::Duration::seconds(300)).timestamp(),
             until_unix_nanos: 0,
+            revoke_through: None,
         }
     }
 
@@ -2235,7 +2759,7 @@ mod route_integration_tests {
         let under_a = IssuerSessions::register(state, TEST_ISS, &key);
         let under_b = IssuerSessions::register(state, OTHER_ISS, &key);
 
-        let result = apply_nip_fi_disconnect(state, &cross_pod_message(&key), chrono::Utc::now());
+        let result = apply_nip_fi_disconnect(state, &cross_pod_message(&key), chrono::Utc::now);
 
         assert_eq!(result, NipFiDisconnectApplyResult::Applied(expected));
         under_a.assert_closed("issuer A");
@@ -2253,7 +2777,7 @@ mod route_integration_tests {
         let state = cross_pod_state(1).await;
         let filler = nostr::Keys::generate().public_key();
         assert_eq!(
-            apply_nip_fi_disconnect(&state, &cross_pod_message(&filler), chrono::Utc::now()),
+            apply_nip_fi_disconnect(&state, &cross_pod_message(&filler), chrono::Utc::now),
             NipFiDisconnectApplyResult::Applied(buzz_auth::CrossPodMergeResult::Merged),
         );
         assert_cross_pod_closes_only_issuer_a(
@@ -2316,7 +2840,7 @@ mod route_integration_tests {
             let _guard = metrics::set_default_local_recorder(&recorder);
             for state in [&full, &full, &poisoned] {
                 let key = nostr::Keys::generate().public_key();
-                apply_nip_fi_disconnect(state, &cross_pod_message(&key), chrono::Utc::now());
+                apply_nip_fi_disconnect(state, &cross_pod_message(&key), chrono::Utc::now);
             }
             let mut series: Vec<String> = snapshotter
                 .snapshot()
@@ -2355,7 +2879,7 @@ mod route_integration_tests {
         let sessions = IssuerSessions::register(state, TEST_ISS, key);
         let now = cross_pod_now();
 
-        let result = apply_nip_fi_disconnect(state, message, now);
+        let result = apply_nip_fi_disconnect(state, message, || now);
 
         assert_eq!(result, NipFiDisconnectApplyResult::Rejected);
         sessions.assert_open("rejected message");
@@ -2397,6 +2921,19 @@ mod route_integration_tests {
     }
 
     #[tokio::test]
+    async fn cross_pod_unrepresentable_revoke_through_rejected() {
+        let state = cross_pod_state(10).await;
+        for c in [i64::MIN, i64::MAX] {
+            let key = nostr::Keys::generate().public_key();
+            let message = buzz_pubsub::NipFiDisconnect {
+                revoke_through: Some(c),
+                ..cross_pod_message(&key)
+            };
+            assert_cross_pod_rejected(&state, &key, &message);
+        }
+    }
+
+    #[tokio::test]
     async fn cross_pod_without_deny_map_is_disabled() {
         let mut config = crate::config::Config::for_test();
         config.nip_fi.registry.insert(test_issuer_policy());
@@ -2405,7 +2942,7 @@ mod route_integration_tests {
         let key = nostr::Keys::generate().public_key();
         let sessions = IssuerSessions::register(&state, TEST_ISS, &key);
 
-        let result = apply_nip_fi_disconnect(&state, &cross_pod_message(&key), cross_pod_now());
+        let result = apply_nip_fi_disconnect(&state, &cross_pod_message(&key), cross_pod_now);
 
         assert_eq!(result, NipFiDisconnectApplyResult::Disabled);
         sessions.assert_open("disabled consumer");
@@ -2426,7 +2963,7 @@ mod route_integration_tests {
             ..cross_pod_message(&key)
         };
 
-        let result = apply_nip_fi_disconnect(&state, &message, now);
+        let result = apply_nip_fi_disconnect(&state, &message, || now);
 
         assert_eq!(
             result,
@@ -2481,7 +3018,101 @@ mod route_integration_tests {
             state.config.nip_fi.registry.clone(),
             key_source,
         )));
+        state.nip_fi_policy = Arc::new(crate::nip_fi_policy::OptionalPolicy);
         Arc::new(state)
+    }
+
+    struct RequiredPolicy;
+    impl crate::nip_fi_policy::PolicySource for RequiredPolicy {
+        fn lookup<'a>(
+            &'a self,
+            _host: &'a str,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<Option<buzz_db::community_auth::CommunityAuthPolicy>, ()>,
+        > {
+            Box::pin(async {
+                Ok(Some(buzz_db::community_auth::CommunityAuthPolicy {
+                    community_id: uuid::Uuid::nil(),
+                    requires_nip_fi: true,
+                    policy_generation: 1,
+                    require_relay_membership: false,
+                }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)] // Real Axum admission closure.
+    async fn required_mode_matrix_validates_crypto_only_when_enabled() {
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        for mode in [
+            buzz_auth::NipFiMode::Off,
+            buzz_auth::NipFiMode::Shadow,
+            buzz_auth::NipFiMode::Enforce,
+        ] {
+            let mut state = (*http_enforce_state().await).clone();
+            Arc::make_mut(&mut state.config).nip_fi.mode = mode;
+            Arc::make_mut(&mut state.config)
+                .nip_fi
+                .max_connection_lifetime_secs = 3600;
+            state.nip_fi_policy = Arc::new(RequiredPolicy);
+            let key = nostr::Keys::generate().public_key();
+            let now = chrono::Utc::now().timestamp();
+            for bad in ["valid", "issuer", "audience", "key", "expiry", "signature"] {
+                let mut claims = serde_json::json!({"iss": TEST_ISS, "aud": TEST_AUD,
+                    "sub": TEST_SUB, "iat": now, "exp": now + 600,
+                    "nostr_pubkey": key.to_hex()});
+                match bad {
+                    "issuer" => claims["iss"] = serde_json::json!("https://untrusted.example"),
+                    "audience" => claims["aud"] = serde_json::json!("https://other.example"),
+                    "key" => {
+                        claims["nostr_pubkey"] =
+                            serde_json::json!(nostr::Keys::generate().public_key().to_hex())
+                    }
+                    "expiry" => {
+                        claims["iat"] = serde_json::json!(now - 1200);
+                        claims["exp"] = serde_json::json!(now - 600);
+                    }
+                    _ => {}
+                }
+                let mut header = Header::new(Algorithm::ES256);
+                header.typ = Some("nip-fi+jwt".to_owned());
+                header.kid = Some(TEST_KID.to_owned());
+                let encoding = EncodingKey::from_ec_pem(TEST_PRIVATE_KEY_PEM.as_bytes()).unwrap();
+                let mut token = encode(&header, &claims, &encoding).unwrap();
+                if bad == "signature" {
+                    let at = token.rfind('.').unwrap() + 1;
+                    let replacement = if token.as_bytes()[at] == b'A' {
+                        "B"
+                    } else {
+                        "A"
+                    };
+                    token.replace_range(at..at + 1, replacement);
+                }
+                let mut headers = crate::nip_fi_core::test_support::host_headers();
+                headers.insert(
+                    CLIENT_ATTACHED_HEADER,
+                    format!("Bearer {token}").parse().unwrap(),
+                );
+                let result = crate::nip_fi_http::admit_nip_fi_http_on_state(
+                    &state,
+                    &headers,
+                    &crate::access::AccessSlot::default(),
+                    || Ok(crate::nip_fi_http::Nip98Proof::new(key, ())),
+                )
+                .await;
+                if mode.is_off() || bad == "valid" {
+                    assert!(result.is_ok(), "{mode:?} valid assertion");
+                } else {
+                    assert_eq!(
+                        result.err().unwrap().status(),
+                        StatusCode::FORBIDDEN,
+                        "{mode:?} {bad}"
+                    );
+                }
+            }
+        }
     }
 
     /// Deny `key` under issuer A through the real disconnect route.
@@ -2524,9 +3155,12 @@ mod route_integration_tests {
                 .parse()
                 .expect("header value"),
         );
-        crate::nip_fi_http::admit_nip_fi_http_on_state(state, &headers, || {
-            Ok(crate::nip_fi_http::Nip98Proof::new(*key, ()))
-        })
+        crate::nip_fi_http::admit_nip_fi_http_on_state(
+            state,
+            &headers,
+            &crate::access::AccessSlot::default(),
+            || Ok(crate::nip_fi_http::Nip98Proof::new(*key, ())),
+        )
         .await
         .map(|_| ())
     }
@@ -2642,7 +3276,9 @@ mod route_integration_tests {
         // Off mode: the command route still records the entry, but HTTP
         // admission never consults the deny map — the NIP-98 closure result is
         // returned unchanged, byte for byte.
-        let state = build_test_state(1000).await;
+        let mut state = (*build_test_state(1000).await).clone();
+        state.nip_fi_policy = Arc::new(crate::nip_fi_policy::OptionalPolicy);
+        let state = Arc::new(state);
         assert!(matches!(
             state.config.nip_fi.mode,
             buzz_auth::NipFiMode::Off
@@ -2658,12 +3294,14 @@ mod route_integration_tests {
             "control: the route recorded the deny entry"
         );
 
-        let admitted =
-            crate::nip_fi_http::admit_nip_fi_http_on_state(&state, &HeaderMap::new(), || {
-                Ok(crate::nip_fi_http::Nip98Proof::new(key, 7u8))
-            })
-            .await
-            .expect("Off mode admits on NIP-98 success regardless of deny entries");
+        let admitted = crate::nip_fi_http::admit_nip_fi_http_on_state(
+            &state,
+            &crate::nip_fi_core::test_support::host_headers(),
+            &crate::access::AccessSlot::default(),
+            || Ok(crate::nip_fi_http::Nip98Proof::new(key, 7u8)),
+        )
+        .await
+        .expect("Off mode admits on NIP-98 success regardless of deny entries");
         assert_eq!(admitted.proven_pubkey(), &key);
         assert!(admitted.assertion().is_none());
         assert_eq!(*admitted.extra(), 7);
@@ -2677,7 +3315,8 @@ mod route_integration_tests {
         };
         let resp = crate::nip_fi_http::admit_nip_fi_http_on_state::<(), _>(
             &state,
-            &HeaderMap::new(),
+            &crate::nip_fi_core::test_support::host_headers(),
+            &crate::access::AccessSlot::default(),
             || Err(legacy()),
         )
         .await
@@ -3342,15 +3981,26 @@ mod route_integration_tests {
     impl buzz_auth::CommandReplayGuard for CountingReplayGuard {
         fn try_claim<'a>(
             &'a self,
-            issuer: &'a str,
-            jti: &'a str,
-            ttl_secs: u64,
+            claim: buzz_auth::CommandClaim<'a>,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<bool, buzz_auth::AuthError>> + Send + 'a>,
+            Box<
+                dyn std::future::Future<
+                        Output = Result<buzz_auth::ClaimOutcome, buzz_auth::AuthError>,
+                    > + Send
+                    + 'a,
+            >,
         > {
             self.claims
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.try_claim(issuer, jti, ttl_secs)
+            self.inner.try_claim(claim)
+        }
+
+        fn load_denies<'a>(
+            &'a self,
+            issuer: &'a str,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> buzz_auth::LoadDenies<'a> {
+            self.inner.load_denies(issuer, now)
         }
     }
 
@@ -3419,27 +4069,964 @@ mod route_integration_tests {
         forged_command_leaves_shared_claim_unconsumed(guard.clone(), Some(&guard), false).await;
     }
 
-    struct FailingReplayGuard;
+    // ── Durable deny store: restore and unknown outcomes ────────────────────
+
+    /// A pod whose registry holds the test issuer (so restores apply), sharing
+    /// `store` as production pods share Redis.
+    async fn store_pod(
+        capacity: usize,
+        store: Arc<dyn buzz_auth::CommandReplayGuard>,
+    ) -> Arc<AppState> {
+        let mut config = crate::config::Config::for_test();
+        config.nip_fi.registry.insert(test_issuer_policy());
+        let mut state = build_test_app_state(capacity, config).await;
+        state.nip_fi_command_replay = store;
+        Arc::new(state)
+    }
+
+    /// Restart: a fresh pod is closed until it restores, then denies exactly
+    /// what other pods accepted.
+    #[tokio::test]
+    async fn restarted_pod_restores_denies_from_the_shared_store() {
+        let store: Arc<dyn buzz_auth::CommandReplayGuard> =
+            Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let pod_a = store_pod(1000, Arc::clone(&store)).await;
+        let key = nostr::Keys::generate().public_key();
+        let token = mint_token(&key.to_hex(), 300, serde_json::json!({}));
+        assert_eq!(
+            post_command(&pod_a, &token, &key.to_hex()).await.0,
+            StatusCode::OK
+        );
+
+        let pod_b = store_pod(1000, Arc::clone(&store)).await;
+        let deny_map = pod_b.nip_fi_deny_map.as_deref().unwrap();
+        let generation = deny_map.begin_restore();
+        let other = nostr::Keys::generate().public_key();
+        assert!(is_denied(&pod_b, &other), "closed before restore");
+        restore_nip_fi_denies(&pod_b, &[store])
+            .await
+            .expect("restore");
+        assert!(deny_map.finish_restore(generation));
+        assert!(is_denied(&pod_b, &key), "restored deny");
+        assert!(!is_denied(&pod_b, &other), "only restored keys are denied");
+    }
+
+    /// Redis down at startup: the subscription never confirms, so the
+    /// consumer never restores and admission stays closed.  A store that
+    /// fails to load keeps it closed too.
+    #[tokio::test]
+    async fn unavailable_store_keeps_admission_closed() {
+        let pod = store_pod(
+            1000,
+            Arc::new(buzz_auth::InMemoryCommandReplayGuard::default()),
+        )
+        .await;
+        let key = nostr::Keys::generate().public_key();
+        pod.nip_fi_deny_map.as_deref().unwrap().begin_restore();
+        let (sub_tx, sub_rx) =
+            tokio::sync::watch::channel(buzz_pubsub::NipFiSubscription::default());
+        let consumer = tokio::spawn(run_nip_fi_disconnect_consumer(
+            Arc::clone(&pod),
+            pod.pubsub.subscribe_nip_fi_disconnect(),
+            sub_rx,
+            vec![Arc::new(FailingReplayGuard {
+                load_fails: true,
+                ..Default::default()
+            })],
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(is_denied(&pod, &key), "no subscription: closed");
+        sub_tx.send_modify(|s| {
+            s.epoch += 1;
+            s.live = true;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(is_denied(&pod, &key), "store unreadable: closed");
+        assert_eq!(
+            restore_nip_fi_denies(
+                &pod,
+                &[Arc::new(FailingReplayGuard {
+                    load_fails: true,
+                    ..Default::default()
+                })]
+            )
+            .await,
+            Err("store")
+        );
+        consumer.abort();
+    }
+
+    /// The consumer reopens admission once subscribed and restored, and
+    /// closes it again when the subscription is lost.
+    #[tokio::test]
+    async fn consumer_reopens_only_for_a_live_restored_subscription() {
+        let store: Arc<dyn buzz_auth::CommandReplayGuard> =
+            Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let pod = store_pod(1000, Arc::clone(&store)).await;
+        let key = nostr::Keys::generate().public_key();
+        pod.nip_fi_deny_map.as_deref().unwrap().begin_restore();
+        let (sub_tx, sub_rx) =
+            tokio::sync::watch::channel(buzz_pubsub::NipFiSubscription::default());
+        let consumer = tokio::spawn(run_nip_fi_disconnect_consumer(
+            Arc::clone(&pod),
+            pod.pubsub.subscribe_nip_fi_disconnect(),
+            sub_rx,
+            vec![store],
+        ));
+        let set = |live| {
+            sub_tx.send_modify(|s| {
+                s.epoch += 1;
+                s.live = live;
+            })
+        };
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(50));
+        set(true);
+        settle().await;
+        assert!(!is_denied(&pod, &key), "open once restored");
+        set(false);
+        settle().await;
+        assert!(
+            is_denied(&pod, &key),
+            "closed after losing the subscription"
+        );
+        set(true);
+        settle().await;
+        assert!(!is_denied(&pod, &key), "open again after a fresh restore");
+        consumer.abort();
+    }
+
+    /// A store whose first load misses `hidden` (a deny accepted while that
+    /// snapshot was being read), and which counts its loads.
+    struct StaleFirstLoad {
+        inner: Arc<buzz_auth::InMemoryCommandReplayGuard>,
+        hidden: std::sync::Mutex<Option<nostr::PublicKey>>,
+        loads: tokio::sync::watch::Sender<usize>,
+    }
+
+    impl StaleFirstLoad {
+        fn new(
+            inner: Arc<buzz_auth::InMemoryCommandReplayGuard>,
+            hidden: Option<nostr::PublicKey>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                hidden: std::sync::Mutex::new(hidden),
+                loads: tokio::sync::watch::channel(0).0,
+            })
+        }
+
+        /// Waits until the consumer has started its `n`th restore load.
+        async fn loaded(&self, n: usize) {
+            let mut loads = self.loads.subscribe();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                loads.wait_for(|loads| *loads >= n),
+            )
+            .await
+            .expect("consumer progress")
+            .unwrap();
+        }
+    }
+
+    /// Waits until `pod`'s consumer has reopened admission.
+    async fn restored(pod: &AppState) {
+        let map = pod.nip_fi_deny_map.as_deref().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !map.is_restored() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("restored");
+    }
+
+    impl buzz_auth::CommandReplayGuard for StaleFirstLoad {
+        fn try_claim<'a>(
+            &'a self,
+            claim: buzz_auth::CommandClaim<'a>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<buzz_auth::ClaimOutcome, buzz_auth::AuthError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            self.inner.try_claim(claim)
+        }
+
+        fn load_denies<'a>(
+            &'a self,
+            issuer: &'a str,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> buzz_auth::LoadDenies<'a> {
+            Box::pin(async move {
+                self.loads.send_modify(|loads| *loads += 1);
+                let hidden = self.hidden.lock().unwrap().take();
+                let mut denies = self.inner.load_denies(issuer, now).await?;
+                denies.retain(|(key, _)| Some(*key) != hidden);
+                Ok(denies)
+            })
+        }
+    }
+
+    /// Reads from `inner`, reports the read on `read`, then holds the answer
+    /// until `release`, so a test controls the time between read and merge.
+    struct GatedLoad {
+        inner: buzz_auth::InMemoryCommandReplayGuard,
+        read: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl buzz_auth::CommandReplayGuard for GatedLoad {
+        fn try_claim<'a>(
+            &'a self,
+            claim: buzz_auth::CommandClaim<'a>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<buzz_auth::ClaimOutcome, buzz_auth::AuthError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            self.inner.try_claim(claim)
+        }
+
+        fn load_denies<'a>(
+            &'a self,
+            issuer: &'a str,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> buzz_auth::LoadDenies<'a> {
+            Box::pin(async move {
+                let denies = self.inner.load_denies(issuer, now).await;
+                self.read.notify_one();
+                self.release.notified().await;
+                denies
+            })
+        }
+    }
+
+    /// Restore judges expiry when it merges, not when it started reading: a
+    /// whole key that lapses during a slow load no longer overrides the
+    /// stored cutoff.
+    #[tokio::test]
+    async fn restore_judges_expiry_at_the_merge() {
+        use buzz_auth::CommandReplayGuard as _;
+        let source = Arc::new(GatedLoad {
+            inner: buzz_auth::InMemoryCommandReplayGuard::default(),
+            read: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let key = nostr::Keys::generate().public_key();
+        let now = chrono::Utc::now();
+        let c = now.timestamp();
+        let outcome = source
+            .try_claim(buzz_auth::CommandClaim {
+                issuer: TEST_ISS,
+                jti: "cutoff",
+                ttl_secs: 60,
+                target: &key,
+                until: now + chrono::Duration::seconds(120),
+                scope: buzz_auth::DenyScope::IssuedThrough(c),
+                capacity: 10,
+                now,
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome, buzz_auth::ClaimOutcome::Claimed);
+        let dyn_source: Arc<dyn buzz_auth::CommandReplayGuard> = source.clone();
+        let pod = store_pod(10, Arc::clone(&dyn_source)).await;
+        let deny_map = pod.nip_fi_deny_map.as_deref().unwrap();
+        let lapse = chrono::Utc::now() + chrono::Duration::milliseconds(200);
+        deny_map.merge_cross_pod_deny(
+            TEST_ISS,
+            &key,
+            buzz_auth::DenyEntry::whole_key(lapse),
+            chrono::Utc::now,
+        );
+        let generation = deny_map.begin_restore();
+        let sources = [dyn_source];
+        let restore = restore_nip_fi_denies(&pod, &sources);
+        tokio::pin!(restore);
+        tokio::select! {
+            _ = &mut restore => panic!("restore finished before the gated read"),
+            () = source.read.notified() => {}
+        }
+        assert!(
+            chrono::Utc::now() < lapse,
+            "the whole key is live at the read"
+        );
+        let wait = (lapse - chrono::Utc::now()).to_std().unwrap_or_default();
+        tokio::time::sleep(wait + std::time::Duration::from_millis(50)).await;
+        source.release.notify_one();
+        assert_eq!(restore.await, Ok(()));
+        assert!(deny_map.finish_restore(generation));
+        let after = chrono::DateTime::from_timestamp(c, 0).unwrap() + chrono::Duration::seconds(1);
+        assert!(
+            !deny_map.denies(TEST_ISS, &key, after, chrono::Utc::now()),
+            "the whole key lapsed before the merge and gave way to the cutoff"
+        );
+    }
+
+    /// Records a deny for `target` in `store` as another pod's accept would.
+    async fn store_deny(
+        store: &buzz_auth::InMemoryCommandReplayGuard,
+        target: &nostr::PublicKey,
+    ) -> buzz_pubsub::NipFiDisconnect {
+        store_deny_for(store, TEST_ISS, target).await
+    }
+
+    async fn store_deny_for(
+        store: &buzz_auth::InMemoryCommandReplayGuard,
+        issuer: &str,
+        target: &nostr::PublicKey,
+    ) -> buzz_pubsub::NipFiDisconnect {
+        use buzz_auth::CommandReplayGuard as _;
+        let until = chrono::Utc::now() + chrono::Duration::seconds(300);
+        let jti = uuid::Uuid::new_v4().to_string();
+        let outcome = store
+            .try_claim(buzz_auth::CommandClaim {
+                issuer,
+                jti: &jti,
+                ttl_secs: 60,
+                target,
+                until,
+                scope: buzz_auth::DenyScope::WholeKey,
+                capacity: 10,
+                now: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome, buzz_auth::ClaimOutcome::Claimed);
+        buzz_pubsub::NipFiDisconnect {
+            issuer: issuer.to_owned(),
+            pubkey_bytes: target.to_bytes().to_vec(),
+            until_unix: until.timestamp(),
+            until_unix_nanos: until.timestamp_subsec_nanos(),
+            revoke_through: None,
+        }
+    }
+
+    /// Runs the consumer for a capacity-one pod over `source`, fed by the
+    /// returned broadcast sender, with a live subscription.
+    async fn capacity_one_consumer(
+        source: Arc<dyn buzz_auth::CommandReplayGuard>,
+    ) -> (
+        Arc<AppState>,
+        tokio::sync::broadcast::Sender<buzz_pubsub::NipFiDisconnect>,
+        tokio::sync::watch::Sender<buzz_pubsub::NipFiSubscription>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let pod = store_pod(1, Arc::clone(&source)).await;
+        pod.nip_fi_deny_map.as_deref().unwrap().begin_restore();
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let (sub_tx, sub_rx) =
+            tokio::sync::watch::channel(buzz_pubsub::NipFiSubscription::default());
+        let consumer = tokio::spawn(run_nip_fi_disconnect_consumer(
+            Arc::clone(&pod),
+            rx,
+            sub_rx,
+            vec![source],
+        ));
+        (pod, tx, sub_tx, consumer)
+    }
+
+    fn go_live(sub_tx: &tokio::sync::watch::Sender<buzz_pubsub::NipFiSubscription>) {
+        sub_tx.send_modify(|s| {
+            s.epoch += 1;
+            s.live = true;
+        });
+    }
+
+    /// A partly unreadable load on a shadow pod applies the readable records
+    /// through the shadow close path, which closes no real session, and
+    /// still fails, so the generation never finishes.
+    #[tokio::test]
+    async fn shadow_partial_restore_observes_and_stays_unrestored() {
+        let source = Arc::new(FailingReplayGuard {
+            load_unreadable: true.into(),
+            ..Default::default()
+        });
+        let key = nostr::Keys::generate().public_key();
+        let message = store_deny(&source.inner, &key).await;
+        let mut config = crate::config::Config::for_test();
+        config.nip_fi.mode = NipFiMode::Shadow;
+        config.nip_fi.registry.insert(test_issuer_policy());
+        let mut state = build_test_app_state(10, config).await;
+        state.nip_fi_command_replay = Arc::clone(&source) as _;
+        let pod = Arc::new(state);
+        let deny_map = pod.nip_fi_deny_map.as_deref().unwrap();
+        let session = IssuerSessions::register(&pod, TEST_ISS, &key);
+        deny_map.begin_restore();
+        assert_eq!(
+            restore_nip_fi_denies(&pod, &[source as _]).await,
+            Err("unreadable")
+        );
+        session.assert_open("shadow only observes");
+        assert!(
+            !deny_map.is_restored(),
+            "a partial load leaves it restoring"
+        );
+        assert_eq!(
+            merge_nip_fi_disconnect(&pod, &message, chrono::Utc::now),
+            NipFiDisconnectApplyResult::Applied(buzz_auth::CrossPodMergeResult::Unchanged),
+            "the readable record was applied"
+        );
+    }
+
+    /// The consumer's own timer retries a partly unreadable restore: the
+    /// first attempt applies the readable record and stays closed; once the
+    /// bad record is gone the next attempt reopens.
+    #[tokio::test]
+    async fn consumer_retries_a_partly_unreadable_restore() {
+        let source = Arc::new(FailingReplayGuard {
+            load_unreadable: true.into(),
+            ..Default::default()
+        });
+        let (revoked, bystander) = (
+            nostr::Keys::generate().public_key(),
+            nostr::Keys::generate().public_key(),
+        );
+        store_deny(&source.inner, &revoked).await;
+        let pod = store_pod(10, Arc::clone(&source) as _).await;
+        let deny_map = pod.nip_fi_deny_map.as_deref().unwrap();
+        deny_map.begin_restore();
+        let sessions = [&revoked, &bystander].map(|k| IssuerSessions::register(&pod, TEST_ISS, k));
+        let (_tx, rx) = tokio::sync::broadcast::channel(16);
+        let (sub_tx, sub_rx) =
+            tokio::sync::watch::channel(buzz_pubsub::NipFiSubscription::default());
+        let consumer = tokio::spawn(run_nip_fi_disconnect_consumer(
+            Arc::clone(&pod),
+            rx,
+            sub_rx,
+            vec![Arc::clone(&source) as _],
+        ));
+        tokio::time::pause();
+        go_live(&sub_tx);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(source.loads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        sessions[0].assert_closed("readable record past a bad one");
+        sessions[1].assert_open("not revoked");
+        assert!(!deny_map.is_restored(), "unreadable keeps admission closed");
+
+        source
+            .load_unreadable
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        assert_eq!(source.loads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(deny_map.is_restored(), "the timer's retry reopens");
+        assert!(!is_denied(&pod, &bystander));
+        assert!(is_denied(&pod, &revoked));
+        consumer.abort();
+    }
+
+    /// While restores keep failing, delivered disconnects still close their
+    /// sessions, admission stays closed, and steady traffic does not postpone
+    /// the next restore attempt.
+    #[tokio::test]
+    async fn failing_restore_still_closes_revoked_sessions() {
+        let store = Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let failing = Arc::new(FailingReplayGuard {
+            load_fails: true,
+            ..Default::default()
+        });
+        let pod = store_pod(10, Arc::clone(&failing) as _).await;
+        pod.nip_fi_deny_map.as_deref().unwrap().begin_restore();
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let (sub_tx, sub_rx) =
+            tokio::sync::watch::channel(buzz_pubsub::NipFiSubscription::default());
+        let consumer = tokio::spawn(run_nip_fi_disconnect_consumer(
+            Arc::clone(&pod),
+            rx,
+            sub_rx,
+            vec![Arc::clone(&failing) as _],
+        ));
+        let (a, b, bystander, other) = (
+            nostr::Keys::generate().public_key(),
+            nostr::Keys::generate().public_key(),
+            nostr::Keys::generate().public_key(),
+            nostr::Keys::generate().public_key(),
+        );
+        let sessions = [&a, &b, &bystander].map(|k| IssuerSessions::register(&pod, TEST_ISS, k));
+        // Controlled time from here on: the retry deadline, not scheduler
+        // pauses, decides how many loads happen.
+        tokio::time::pause();
+        go_live(&sub_tx);
+        // Steady traffic, a message every 100ms for 2.5s, spanning two retry
+        // deadlines.
+        let messages = [store_deny(&store, &a).await, store_deny(&store, &b).await];
+        let start = tokio::time::Instant::now();
+        let mut i = 0;
+        while start.elapsed() < std::time::Duration::from_millis(2500) {
+            tx.send(messages[i % 2].clone()).unwrap();
+            i += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        sessions[0].assert_closed("revoked during a failing restore");
+        sessions[1].assert_closed("revoked during a failing restore");
+        sessions[2].assert_open("not revoked");
+        assert!(is_denied(&pod, &other), "admission stays closed");
+        assert!(
+            failing.loads.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "traffic must not postpone the retry"
+        );
+        consumer.abort();
+    }
+
+    /// A deny that arrives during the restore and does not fit keeps the pod
+    /// closed: it restores again and finds the union over capacity.
+    #[tokio::test]
+    async fn capacity_miss_during_handoff_keeps_admission_closed() {
+        let store = Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let (a, b, other) = (
+            nostr::Keys::generate().public_key(),
+            nostr::Keys::generate().public_key(),
+            nostr::Keys::generate().public_key(),
+        );
+        store_deny(&store, &a).await;
+        let message = store_deny(&store, &b).await;
+        let source = StaleFirstLoad::new(Arc::clone(&store), Some(b));
+        let (pod, tx, sub_tx, consumer) = capacity_one_consumer(source.clone()).await;
+        tx.send(message).unwrap();
+        go_live(&sub_tx);
+        // The second load is the restore the missed deny forced.
+        source.loaded(2).await;
+        assert!(
+            !pod.nip_fi_deny_map.as_deref().unwrap().is_restored(),
+            "a missed deny never reopens admission"
+        );
+        assert!(is_denied(&pod, &other));
+        consumer.abort();
+    }
+
+    /// A live deny that does not fit after a successful restore closes
+    /// admission again until the active union fits.
+    #[tokio::test]
+    async fn capacity_miss_after_restore_closes_admission() {
+        let store = Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let (a, b, other) = (
+            nostr::Keys::generate().public_key(),
+            nostr::Keys::generate().public_key(),
+            nostr::Keys::generate().public_key(),
+        );
+        store_deny(&store, &a).await;
+        let source = StaleFirstLoad::new(Arc::clone(&store), None);
+        let (pod, tx, sub_tx, consumer) = capacity_one_consumer(source.clone()).await;
+        go_live(&sub_tx);
+        restored(&pod).await;
+        assert!(!is_denied(&pod, &other), "open once restored");
+        tx.send(store_deny(&store, &b).await).unwrap();
+        source.loaded(2).await;
+        assert!(
+            !pod.nip_fi_deny_map.as_deref().unwrap().is_restored(),
+            "closed after the miss"
+        );
+        assert!(is_denied(&pod, &other));
+        consumer.abort();
+    }
+
+    /// A Redis error before the script ran: 503, and the same signed command
+    /// succeeds on retry.
+    #[tokio::test]
+    async fn store_error_before_apply_returns_503_and_the_command_retries() {
+        let store = Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let failing = store_pod(
+            1000,
+            Arc::new(FailingReplayGuard {
+                inner: Arc::clone(&store),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let healthy = store_pod(1000, store).await;
+        let key = nostr::Keys::generate().public_key();
+        let token = mint_token(&key.to_hex(), 300, serde_json::json!({}));
+        assert_eq!(
+            post_command(&failing, &token, &key.to_hex()).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(!is_denied(&failing, &key));
+        assert_eq!(
+            post_command(&healthy, &token, &key.to_hex()).await.0,
+            StatusCode::OK
+        );
+    }
+
+    /// The script ran but its reply was lost: 503; the same command is then a
+    /// replay (403), a fresh command succeeds, and the stored deny restores.
+    #[tokio::test]
+    async fn lost_reply_returns_503_and_needs_a_fresh_command() {
+        let store = Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let lossy = store_pod(
+            1000,
+            Arc::new(FailingReplayGuard {
+                inner: Arc::clone(&store),
+                applies: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+        let healthy = store_pod(
+            1000,
+            Arc::clone(&store) as Arc<dyn buzz_auth::CommandReplayGuard>,
+        )
+        .await;
+        let key = nostr::Keys::generate().public_key();
+        let token = mint_token(&key.to_hex(), 300, serde_json::json!({}));
+        assert_eq!(
+            post_command(&lossy, &token, &key.to_hex()).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            post_command(&healthy, &token, &key.to_hex()).await.0,
+            StatusCode::FORBIDDEN,
+            "same jti is a replay"
+        );
+
+        let store: Arc<dyn buzz_auth::CommandReplayGuard> = store;
+        let restarted = store_pod(1000, Arc::clone(&store)).await;
+        restore_nip_fi_denies(&restarted, std::slice::from_ref(&store))
+            .await
+            .expect("restore");
+        assert!(is_denied(&restarted, &key), "the applied deny was stored");
+
+        let fresh = mint_token(&key.to_hex(), 300, serde_json::json!({}));
+        assert_eq!(
+            post_command(&healthy, &fresh, &key.to_hex()).await.0,
+            StatusCode::OK
+        );
+    }
+
+    /// Capacity holds across pods: each pod's local map has room, but the
+    /// shared store refuses the second distinct key.
+    #[tokio::test]
+    async fn deny_set_capacity_is_enforced_across_pods() {
+        let store: Arc<dyn buzz_auth::CommandReplayGuard> =
+            Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let pod_a = store_pod(1, Arc::clone(&store)).await;
+        let pod_b = store_pod(1, store).await;
+        let (a, b) = (
+            nostr::Keys::generate().public_key(),
+            nostr::Keys::generate().public_key(),
+        );
+        let token_a = mint_token(&a.to_hex(), 300, serde_json::json!({}));
+        let token_b = mint_token(&b.to_hex(), 300, serde_json::json!({}));
+        assert_eq!(
+            post_command(&pod_a, &token_a, &a.to_hex()).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            post_command(&pod_b, &token_b, &b.to_hex()).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(!is_denied(&pod_b, &b), "a full shared set records nothing");
+    }
+
+    /// A restore that does not fit the local map is a failure, never a
+    /// truncated success.
+    #[tokio::test]
+    async fn over_capacity_restore_is_not_complete() {
+        let store: Arc<dyn buzz_auth::CommandReplayGuard> =
+            Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let writer = store_pod(10, Arc::clone(&store)).await;
+        for _ in 0..2 {
+            let key = nostr::Keys::generate().public_key();
+            let token = mint_token(&key.to_hex(), 300, serde_json::json!({}));
+            assert_eq!(
+                post_command(&writer, &token, &key.to_hex()).await.0,
+                StatusCode::OK
+            );
+        }
+        let small = store_pod(1, Arc::clone(&store)).await;
+        assert_eq!(
+            restore_nip_fi_denies(&small, &[store]).await,
+            Err("capacity")
+        );
+    }
+
+    /// A restore closes sessions only for targets it added or extended; a
+    /// target whose held entry already covers the stored one stays open.
+    #[tokio::test]
+    async fn restore_closes_only_added_or_extended_targets() {
+        let store = Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let keys: Vec<_> = (0..3)
+            .map(|_| nostr::Keys::generate().public_key())
+            .collect();
+        let (held, extended) = (&keys[0], &keys[2]);
+        for key in &keys {
+            store_deny(&store, key).await;
+        }
+        let source: Arc<dyn buzz_auth::CommandReplayGuard> = store;
+        let pod = store_pod(10, Arc::clone(&source)).await;
+        let map = pod.nip_fi_deny_map.as_deref().unwrap();
+        let now = chrono::Utc::now();
+        map.merge_cross_pod_deny(TEST_ISS, held, now + chrono::Duration::hours(1), || now);
+        map.merge_cross_pod_deny(
+            TEST_ISS,
+            extended,
+            now + chrono::Duration::seconds(5),
+            || now,
+        );
+        let sessions: Vec<_> = keys
+            .iter()
+            .map(|k| IssuerSessions::register(&pod, TEST_ISS, k))
+            .collect();
+        map.begin_restore();
+        restore_nip_fi_denies(&pod, &[source])
+            .await
+            .expect("restore");
+        sessions[0].assert_open("held entry unchanged");
+        sessions[1].assert_closed("entry added");
+        sessions[2].assert_closed("entry extended");
+    }
+
+    /// A restore that fails part-way still closes every target it can reach:
+    /// a failure ends neither the pass over entries, nor over issuers and
+    /// sources, and the first failure still fails the restore.
+    #[tokio::test]
+    async fn failed_restore_still_closes_targets_it_added() {
+        let store = Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let keys = [(); 3].map(|()| nostr::Keys::generate().public_key());
+        for key in &keys {
+            store_deny(&store, key).await;
+        }
+        let closed = |pod: &AppState| {
+            assert!(
+                is_denied(pod, &nostr::Keys::generate().public_key()),
+                "admission stays closed"
+            );
+        };
+
+        // Capacity: the first entry fits, the next two miss.
+        let full = store_pod(1, Arc::clone(&store) as _).await;
+        let sessions = keys
+            .each_ref()
+            .map(|k| IssuerSessions::register(&full, TEST_ISS, k));
+        full.nip_fi_deny_map.as_deref().unwrap().begin_restore();
+        assert_eq!(
+            restore_nip_fi_denies(&full, &[Arc::clone(&store) as _]).await,
+            Err("capacity")
+        );
+        for session in &sessions {
+            session.assert_closed("target past a capacity miss");
+        }
+        closed(&full);
+
+        // Store: a failing source, then a healthy one.
+        let pod = store_pod(10, Arc::clone(&store) as _).await;
+        let sessions = keys
+            .each_ref()
+            .map(|k| IssuerSessions::register(&pod, TEST_ISS, k));
+        pod.nip_fi_deny_map.as_deref().unwrap().begin_restore();
+        let failing = Arc::new(FailingReplayGuard {
+            load_fails: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            restore_nip_fi_denies(&pod, &[failing, Arc::clone(&store) as _]).await,
+            Err("store")
+        );
+        for session in &sessions {
+            session.assert_closed("source after a store error");
+        }
+        closed(&pod);
+
+        // Store: the first issuer the map visits fails to load; the healthy
+        // issuer after it still closes.
+        const OTHER_ISS: &str = "https://other-issuer.example";
+        let mut config = crate::config::Config::for_test();
+        config.nip_fi.registry.insert(test_issuer_policy());
+        config.nip_fi.registry.insert(issuer_policy(OTHER_ISS));
+        let mut state = build_test_app_state(10, config).await;
+        let capacity = |issuer: &str| IssuerCapacity {
+            issuer: issuer.to_owned(),
+            capacity: 10,
+        };
+        let map = NipFiDenyMap::new(10, vec![capacity(TEST_ISS), capacity(OTHER_ISS)]);
+        let mut order = map.issuers().into_iter();
+        let (failed, healthy) = (order.next().unwrap(), order.next().unwrap());
+        state.nip_fi_deny_map = Some(Arc::new(map));
+        let pod = Arc::new(state);
+        let inner = Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let (a, b) = (
+            nostr::Keys::generate().public_key(),
+            nostr::Keys::generate().public_key(),
+        );
+        store_deny_for(&inner, &failed, &a).await;
+        store_deny_for(&inner, &healthy, &b).await;
+        let source = Arc::new(FailingReplayGuard {
+            inner,
+            fail_issuer: Some(failed),
+            ..Default::default()
+        });
+        let session = IssuerSessions::register(&pod, &healthy, &b);
+        pod.nip_fi_deny_map.as_deref().unwrap().begin_restore();
+        assert_eq!(
+            restore_nip_fi_denies(&pod, &[source as _]).await,
+            Err("store")
+        );
+        session.assert_closed("issuer after a store error");
+        closed(&pod);
+
+        // Unreadable: a bad stored record is reported apart from an outage.
+        let pod = store_pod(10, Arc::clone(&store) as _).await;
+        let sessions = keys
+            .each_ref()
+            .map(|k| IssuerSessions::register(&pod, TEST_ISS, k));
+        pod.nip_fi_deny_map.as_deref().unwrap().begin_restore();
+        let unreadable = Arc::new(FailingReplayGuard {
+            load_unreadable: true.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            restore_nip_fi_denies(&pod, &[unreadable, Arc::clone(&store) as _]).await,
+            Err("unreadable")
+        );
+        for session in &sessions {
+            session.assert_closed("source after an unreadable record");
+        }
+        closed(&pod);
+    }
+
+    /// Live delivery still closes sessions when the entry is unchanged.
+    #[tokio::test]
+    async fn live_unchanged_delivery_closes_sessions() {
+        let store = Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let key = nostr::Keys::generate().public_key();
+        let message = store_deny(&store, &key).await;
+        let pod = store_pod(10, store).await;
+        let now = chrono::Utc::now();
+        pod.nip_fi_deny_map
+            .as_deref()
+            .unwrap()
+            .merge_cross_pod_deny(TEST_ISS, &key, now + chrono::Duration::hours(1), || now);
+        let sessions = IssuerSessions::register(&pod, TEST_ISS, &key);
+        assert_eq!(
+            apply_nip_fi_disconnect(&pod, &message, || now),
+            NipFiDisconnectApplyResult::Applied(buzz_auth::CrossPodMergeResult::Unchanged)
+        );
+        sessions.assert_closed("unchanged live delivery");
+    }
+
+    /// A broadcast lag after a restore restores again: overflow the channel
+    /// with retained messages while a newer store entry no longer fits, and
+    /// the pod stays closed.
+    #[tokio::test]
+    async fn lag_after_restore_restores_again() {
+        let store = Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        let a = nostr::Keys::generate().public_key();
+        let message = store_deny(&store, &a).await;
+        let source = StaleFirstLoad::new(Arc::clone(&store), None);
+        let (pod, tx, sub_tx, consumer) = capacity_one_consumer(source.clone()).await;
+        go_live(&sub_tx);
+        restored(&pod).await;
+        store_deny(&store, &nostr::Keys::generate().public_key()).await;
+        for _ in 0..17 {
+            tx.send(message.clone()).unwrap();
+        }
+        source.loaded(2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !pod.nip_fi_deny_map.as_deref().unwrap().is_restored(),
+            "a lag restores again"
+        );
+        consumer.abort();
+    }
+
+    #[tokio::test]
+    async fn subscribe_channels_and_restore_sources_follow_mode_and_bridge() {
+        use buzz_pubsub::conn_control::{
+            NIP_FI_DISCONNECT_CHANNEL as E, NIP_FI_SHADOW_DISCONNECT_CHANNEL as S,
+        };
+        let db = || {
+            let pool = sqlx::PgPool::connect_lazy("postgres://buzz:buzz_dev@127.0.0.1:5432/buzz")
+                .expect("lazy pool");
+            buzz_db::Db::from_pool(pool)
+        };
+        for (mode, bridge, channels) in [
+            (NipFiMode::Enforce, false, &[E][..]),
+            (NipFiMode::Enforce, true, &[E, S][..]),
+            (NipFiMode::Shadow, false, &[E, S][..]),
+        ] {
+            assert_eq!(
+                disconnect_subscribe_channels(mode, bridge),
+                channels,
+                "{mode:?} {bridge}"
+            );
+            assert_eq!(
+                restore_sources(db(), mode, bridge).len(),
+                channels.len(),
+                "{mode:?} {bridge}"
+            );
+        }
+    }
+
+    /// Fails every claim.  With `applies`, the claim is applied to `inner`
+    /// first and only the reply is lost.
+    #[derive(Default)]
+    struct FailingReplayGuard {
+        inner: Arc<buzz_auth::InMemoryCommandReplayGuard>,
+        applies: bool,
+        load_fails: bool,
+        /// Fails loads as an undecodable stored record, still returning
+        /// `inner`'s records as the readable ones.
+        load_unreadable: std::sync::atomic::AtomicBool,
+        /// Fails loads for this issuer only.
+        fail_issuer: Option<String>,
+        loads: std::sync::atomic::AtomicUsize,
+    }
 
     impl buzz_auth::CommandReplayGuard for FailingReplayGuard {
         fn try_claim<'a>(
             &'a self,
-            _issuer: &'a str,
-            _jti: &'a str,
-            _ttl_secs: u64,
+            claim: buzz_auth::CommandClaim<'a>,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<bool, buzz_auth::AuthError>> + Send + 'a>,
+            Box<
+                dyn std::future::Future<
+                        Output = Result<buzz_auth::ClaimOutcome, buzz_auth::AuthError>,
+                    > + Send
+                    + 'a,
+            >,
         > {
-            Box::pin(async {
+            Box::pin(async move {
+                if self.applies {
+                    self.inner.try_claim(claim).await?;
+                }
                 Err(buzz_auth::AuthError::Internal(
                     "simulated Redis outage".into(),
                 ))
             })
         }
+
+        fn load_denies<'a>(
+            &'a self,
+            issuer: &'a str,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> buzz_auth::LoadDenies<'a> {
+            self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.load_fails || self.fail_issuer.as_deref() == Some(issuer) {
+                return Box::pin(async {
+                    Err(buzz_auth::AuthError::Internal("simulated Redis outage".into()).into())
+                });
+            }
+            if self
+                .load_unreadable
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Box::pin(async move {
+                    Err(buzz_auth::LoadDeniesError::Unreadable {
+                        record: "simulated bad record".into(),
+                        readable: self.inner.load_denies(issuer, now).await?,
+                    })
+                });
+            }
+            self.inner.load_denies(issuer, now)
+        }
     }
 
     async fn guard_error_fails_closed_without_effect(observe_publishes: bool) {
-        let state = pod(1000, Arc::new(FailingReplayGuard)).await;
+        let state = pod(1000, Arc::new(FailingReplayGuard::default())).await;
         let key = nostr::Keys::generate().public_key();
         let sessions = IssuerSessions::register(&state, TEST_ISS, &key);
         let token = mint_token(&key.to_hex(), 300, serde_json::json!({}));
@@ -3508,125 +5095,465 @@ mod route_integration_tests {
         .await;
     }
 
-    mod external_infra_redis {
+    mod store_postgres_tests {
         use super::*;
+        use buzz_auth::{CommandClaim, DenyEntry, DenyScope, LoadDeniesError};
+        use buzz_db::NipFiDisconnectMode;
 
-        fn redis_guard() -> Arc<dyn buzz_auth::CommandReplayGuard> {
-            let url = std::env::var("BUZZ_TEST_REDIS_URL")
-                .or_else(|_| std::env::var("REDIS_URL"))
-                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-            let pool = deadpool_redis::Config::from_url(url)
-                .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-                .expect("redis pool");
-            Arc::new(buzz_pubsub::RedisCommandReplayGuard::new(pool))
+        fn test_db_url() -> String {
+            crate::test_support::database_url()
         }
 
-        async fn pod_in(mode: NipFiMode) -> Arc<AppState> {
+        fn test_redis_url() -> String {
+            std::env::var("BUZZ_TEST_REDIS_URL")
+                .or_else(|_| std::env::var("REDIS_URL"))
+                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into())
+        }
+
+        /// Ephemeral migrated Postgres database private to one test case so
+        /// parallel tests never collide on per-issuer capacity or shared DB
+        /// migration state.
+        struct TestScratchDb {
+            admin_url: String,
+            db_name: String,
+            db_url: String,
+            db: buzz_db::Db,
+        }
+
+        impl TestScratchDb {
+            async fn migrated() -> Self {
+                let admin_url = test_db_url();
+                let mut parsed = url::Url::parse(&admin_url).expect("parse database url");
+                let db_name = format!("buzz_nip_fi_{}", uuid::Uuid::new_v4().simple());
+                let admin_pool = sqlx::PgPool::connect(&admin_url)
+                    .await
+                    .expect("connect admin postgres");
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
+                    .execute(&admin_pool)
+                    .await
+                    .expect("create scratch db");
+                admin_pool.close().await;
+                parsed.set_path(&format!("/{db_name}"));
+                let db_url = parsed.to_string();
+                let pool = sqlx::PgPool::connect(&db_url)
+                    .await
+                    .expect("connect scratch postgres");
+                let db = buzz_db::Db::from_pool(pool);
+                db.migrate().await.expect("migrate scratch postgres");
+                Self {
+                    admin_url,
+                    db_name,
+                    db_url,
+                    db,
+                }
+            }
+        }
+
+        impl Drop for TestScratchDb {
+            fn drop(&mut self) {
+                let admin_url = self.admin_url.clone();
+                let db_name = self.db_name.clone();
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("cleanup runtime");
+                    rt.block_on(async move {
+                        if let Ok(pool) = sqlx::PgPool::connect(&admin_url).await {
+                            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                                "DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"
+                            )))
+                            .execute(&pool)
+                            .await;
+                            pool.close().await;
+                        }
+                    });
+                });
+            }
+        }
+
+        async fn migrated_db() -> TestScratchDb {
+            TestScratchDb::migrated().await
+        }
+
+        fn unique_issuer() -> String {
+            format!("https://idp-{}.example", uuid::Uuid::new_v4())
+        }
+
+        fn pg_guard(
+            db: buzz_db::Db,
+            mode: NipFiDisconnectMode,
+        ) -> Arc<dyn buzz_auth::CommandReplayGuard> {
+            match mode {
+                NipFiDisconnectMode::Enforce => {
+                    Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::new(
+                        db,
+                        3600,
+                        buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
+                    ))
+                }
+                NipFiDisconnectMode::Shadow => {
+                    Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::shadow(
+                        db,
+                        3600,
+                        buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
+                    ))
+                }
+            }
+        }
+
+        async fn pod_in(scratch: &TestScratchDb, mode: NipFiMode) -> Arc<AppState> {
+            let db = &scratch.db;
             let mut config = crate::config::Config::for_test();
+            config.database_url = scratch.db_url.clone();
+            config.redis_url = test_redis_url();
             config.nip_fi.mode = mode;
+            config.nip_fi.max_connection_lifetime_secs = 3600;
             config.nip_fi.registry.insert(test_issuer_policy());
             let mut state = build_test_app_state(1000, config).await;
-            state.nip_fi_command_replay =
-                command_replay_guard(state.redis_pool.clone(), state.config.nip_fi.mode);
+            state.db = db.clone();
+            state.nip_fi_command_replay = command_replay_guard(
+                db.clone(),
+                state.config.nip_fi.mode,
+                state.config.nip_fi.max_connection_lifetime_secs,
+                state
+                    .config
+                    .nip_fi
+                    .max_retained_disconnect_records_per_issuer,
+            );
             Arc::new(state)
         }
 
-        /// Shadow startup goes through the same `AppState::new` as production:
-        /// it builds the assertion verifier, installs a command verifier on
-        /// the shared key source, and claims commands under the shadow replay
-        /// prefix, leaving the enforce claim for an enforce pod.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn app_state_new_in_shadow_builds_verifiers_and_shadow_replay_guard() {
-            use crate::nip_fi_config::NipFiRelayConfig;
-            use buzz_auth::CommandReplayGuard as _;
+        fn claim<'a>(
+            issuer: &'a str,
+            jti: &'a str,
+            target: &'a nostr::PublicKey,
+            until: chrono::DateTime<chrono::Utc>,
+            scope: DenyScope,
+            capacity: usize,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> CommandClaim<'a> {
+            CommandClaim {
+                issuer,
+                jti,
+                ttl_secs: 300,
+                target,
+                until,
+                scope,
+                capacity,
+                now,
+            }
+        }
 
-            let mut config = crate::config::Config::for_test();
-            config.redis_url = std::env::var("BUZZ_TEST_REDIS_URL")
-                .or_else(|_| std::env::var("REDIS_URL"))
-                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-            let mut registry = IssuerRegistry::new();
-            registry.insert(test_issuer_policy());
-            let command_configs = vec![(
-                TEST_ISS.to_owned(),
-                CommandIssuerEnvConfig {
-                    maximum_command_age_seconds: Some(30),
-                    authorized_principals: Some(vec![TEST_SUB.to_owned()]),
-                    deny_set_capacity: Some(100),
-                },
-            )];
-            config.nip_fi = NipFiRelayConfig {
-                source: Default::default(),
-                mode: NipFiMode::Shadow,
-                registry: registry.clone(),
-                jwks_configs: vec![test_jwks_config()],
-                command_configs: command_configs.clone(),
-                max_connection_lifetime_secs: 3600,
-                communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
-            };
-            let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
-            let db = buzz_db::Db::from_pool(pool.clone());
-            let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-                .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-                .unwrap();
-            let pubsub = Arc::new(
-                buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
+        /// PostgresCommandReplayGuard contract: active merge & exact sub-second
+        /// `until` round-trip, unreadable cutoff fails load closed while still
+        /// returning readable records, cross-pod replay denial, forged command
+        /// non-consumption, and deny-set-full retryability.
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn pg_store_merge_unreadable_replay_and_capacity() {
+            let scratch = migrated_db().await;
+            let db = scratch.db.clone();
+            let guard = pg_guard(db.clone(), NipFiDisconnectMode::Enforce);
+            let now = chrono::Utc::now();
+
+            // 1. Active merge preserves max(until) at exact nanos and widens scope
+            // across all ordering combinations:
+            // - shorter later cutoff keeps max(until) and later cutoff
+            // - longer earlier cutoff extends until without narrowing cutoff
+            // - whole-key widens cutoff
+            // - later cutoff never narrows an existing whole-key entry
+            let issuer = unique_issuer();
+            let key = nostr::Keys::generate().public_key();
+            let long_until =
+                chrono::DateTime::from_timestamp(now.timestamp() + 300, 987_654_321).unwrap();
+            let longer_until =
+                chrono::DateTime::from_timestamp(now.timestamp() + 420, 654_321_987).unwrap();
+            let short_until =
+                chrono::DateTime::from_timestamp(now.timestamp() + 120, 111_000_000).unwrap();
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &issuer,
+                        "jti-1",
+                        &key,
+                        long_until,
+                        DenyScope::IssuedThrough(now.timestamp() - 20),
+                        10,
+                        now,
+                    ))
                     .await
                     .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
             );
-            let (mut state, _) = crate::state::AppState::new(
-                config.clone(),
-                db.clone(),
-                redis_pool.clone(),
-                buzz_audit::AuditService::new(pool.clone()),
-                pubsub,
-                buzz_auth::AuthService::new(config.auth.clone()),
-                buzz_search::SearchService::new(pool),
-                Arc::new(buzz_workflow::WorkflowEngine::new(
-                    db,
-                    buzz_workflow::WorkflowConfig::default(),
-                )),
-                nostr::Keys::generate(),
-                buzz_media::MediaStorage::new(&config.media).unwrap(),
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &issuer,
+                        "jti-2",
+                        &key,
+                        short_until,
+                        DenyScope::IssuedThrough(now.timestamp() - 5),
+                        10,
+                        now,
+                    ))
+                    .await
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
             );
-            assert!(
-                state.nip_fi_verifier.is_some(),
-                "shadow must build the verifier"
+            assert_eq!(
+                guard.load_denies(&issuer, now).await.unwrap(),
+                vec![(
+                    key,
+                    DenyEntry {
+                        until: long_until,
+                        scope: DenyScope::IssuedThrough(now.timestamp() - 5),
+                    }
+                )]
             );
-            let source = state.nip_fi_jwks_source.clone().expect("shared key source");
-            super::super::install_nip_fi_command_components(
-                &mut state.nip_fi_deny_map,
-                &mut state.nip_fi_command_verifier,
-                NipFiMode::Shadow,
-                &registry,
-                Arc::clone(&source),
-                &command_configs,
-            )
-            .expect("shadow installs the command verifier");
-            source.seed_snapshot_for_test(TEST_ISS, test_jwks()).await;
-            let target = nostr::Keys::generate().public_key();
-            let command = mint_token(&target.to_hex(), 300, serde_json::json!({}));
-            let verifier = state.nip_fi_command_verifier.as_ref().unwrap();
-            let verified =
-                verifier.verify_at(&command, "POST", TEST_PATH, &target, chrono::Utc::now());
-            assert!(verified.is_ok(), "shadow verifies commands: {verified:?}");
+            // Longer-earlier-cutoff extends until without narrowing the cutoff.
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &issuer,
+                        "jti-2b",
+                        &key,
+                        longer_until,
+                        DenyScope::IssuedThrough(now.timestamp() - 30),
+                        10,
+                        now,
+                    ))
+                    .await
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
+            );
+            assert_eq!(
+                guard.load_denies(&issuer, now).await.unwrap(),
+                vec![(
+                    key,
+                    DenyEntry {
+                        until: longer_until,
+                        scope: DenyScope::IssuedThrough(now.timestamp() - 5),
+                    }
+                )]
+            );
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &issuer,
+                        "jti-3",
+                        &key,
+                        short_until,
+                        DenyScope::WholeKey,
+                        10,
+                        now,
+                    ))
+                    .await
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
+            );
+            // Later cutoff never narrows an existing whole-key entry.
+            let latest_until = chrono::DateTime::from_timestamp(now.timestamp() + 480, 0).unwrap();
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &issuer,
+                        "jti-4",
+                        &key,
+                        latest_until,
+                        DenyScope::IssuedThrough(now.timestamp() + 10),
+                        10,
+                        now,
+                    ))
+                    .await
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
+            );
+            assert_eq!(
+                guard.load_denies(&issuer, now).await.unwrap(),
+                vec![(key, DenyEntry::whole_key(latest_until))]
+            );
 
-            let jti = uuid::Uuid::new_v4().to_string();
-            assert!(state
-                .nip_fi_command_replay
-                .try_claim(TEST_ISS, &jti, 60)
+            // 2. Unreadable stored cutoff fails load_denies closed while
+            // returning readable entries, refuses active merges over it, and
+            // leaves both the jti unconsumed and the corrupted row unchanged.
+            let bad_issuer = unique_issuer();
+            let good = nostr::Keys::generate().public_key();
+            let bad = nostr::Keys::generate().public_key();
+            let until = now + chrono::Duration::seconds(300);
+            guard
+                .try_claim(claim(
+                    &bad_issuer,
+                    "good-jti",
+                    &good,
+                    until,
+                    DenyScope::IssuedThrough(now.timestamp() - 10),
+                    10,
+                    now,
+                ))
                 .await
-                .unwrap());
-            let shadow = buzz_pubsub::RedisCommandReplayGuard::shadow(redis_pool.clone());
-            let enforce = buzz_pubsub::RedisCommandReplayGuard::new(redis_pool);
-            assert!(
-                !shadow.try_claim(TEST_ISS, &jti, 60).await.unwrap(),
-                "claim is shadow-prefixed"
+                .unwrap();
+            // Drop the schema range CHECK in this scratch DB so we can test the
+            // defense-in-depth Rust decode/merge rejection path.
+            sqlx::query(
+                "ALTER TABLE nip_fi_disconnects \
+                 DROP CONSTRAINT nip_fi_disconnects_revoke_through_check",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO nip_fi_disconnects ( \
+                     mode, issuer, target_pubkey, is_active, revoke_through, \
+                     recorded_at_secs, recorded_at_nanos, until_secs, until_nanos, retain_until_secs \
+                 ) VALUES ('enforce', $1, $2, true, $3, $4, 0, $5, 0, $6)",
+            )
+            .bind(&bad_issuer)
+            .bind(bad.to_bytes().as_slice())
+            .bind(i64::MAX)
+            .bind(now.timestamp())
+            .bind(until.timestamp())
+            .bind(until.timestamp() + 3600)
+            .execute(db.pool())
+            .await
+            .unwrap();
+            match guard
+                .load_denies(&bad_issuer, now)
+                .await
+                .expect_err("out-of-range cutoff must fail load_denies")
+            {
+                LoadDeniesError::Unreadable { readable, .. } => {
+                    assert!(readable.iter().any(|(k, e)| *k == good
+                        && e.scope == DenyScope::IssuedThrough(now.timestamp() - 10)));
+                    assert!(readable
+                        .iter()
+                        .any(|(k, e)| *k == bad && e.scope == DenyScope::WholeKey));
+                }
+                other => panic!("expected Unreadable, got {other:?}"),
+            }
+            assert!(guard
+                .try_claim(claim(
+                    &bad_issuer,
+                    "merge-over-bad",
+                    &bad,
+                    until + chrono::Duration::seconds(60),
+                    DenyScope::IssuedThrough(now.timestamp()),
+                    10,
+                    now,
+                ))
+                .await
+                .is_err());
+            // The corrupted row must remain unchanged and the jti unconsumed.
+            let (stored_cutoff, stored_until): (Option<i64>, i64) = sqlx::query_as(
+                "SELECT revoke_through, until_secs FROM nip_fi_disconnects \
+                 WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2 AND is_active",
+            )
+            .bind(&bad_issuer)
+            .bind(bad.to_bytes().as_slice())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(stored_cutoff, Some(i64::MAX), "corrupted row unchanged");
+            assert_eq!(stored_until, until.timestamp(), "corrupted until unchanged");
+            let jti_consumed: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM nip_fi_command_replays \
+                 WHERE mode = 'enforce' AND issuer = $1 AND jti = 'merge-over-bad')",
+            )
+            .bind(&bad_issuer)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert!(!jti_consumed, "failed merge must leave jti unconsumed");
+            // Once the corrupted row is removed, the same jti succeeds.
+            sqlx::query(
+                "DELETE FROM nip_fi_disconnects \
+                 WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2",
+            )
+            .bind(&bad_issuer)
+            .bind(bad.to_bytes().as_slice())
+            .execute(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &bad_issuer,
+                        "merge-over-bad",
+                        &bad,
+                        until + chrono::Duration::seconds(60),
+                        DenyScope::IssuedThrough(now.timestamp()),
+                        10,
+                        now,
+                    ))
+                    .await
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
             );
-            assert!(
-                enforce.try_claim(TEST_ISS, &jti, 60).await.unwrap(),
-                "enforce claim untouched"
+
+            // 3. Cross-pod replay denial, forged-command non-consumption, and
+            // deny-set-full retryability on the real Postgres guard.
+            command_replayed_on_second_pod_is_denied_without_effect(
+                pg_guard(db.clone(), NipFiDisconnectMode::Enforce),
+                pg_guard(db.clone(), NipFiDisconnectMode::Enforce),
+                true,
+            )
+            .await;
+            forged_command_leaves_shared_claim_unconsumed(
+                pg_guard(db.clone(), NipFiDisconnectMode::Enforce),
+                None,
+                true,
+            )
+            .await;
+            // Clean TEST_ISS rows before testing exact capacity=1 retryability.
+            sqlx::query("DELETE FROM nip_fi_disconnects WHERE issuer = $1")
+                .bind(TEST_ISS)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            deny_set_full_leaves_command_retryable(pg_guard(db, NipFiDisconnectMode::Enforce))
+                .await;
+        }
+
+        /// During a Redis outage, `POST /api/nip-fi/disconnect` still commits
+        /// to Postgres, closes local sessions, and answers `200`; another pod
+        /// restores the deny from Postgres once its subscription comes back.
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn disconnect_during_redis_outage_returns_200_and_restores_from_postgres() {
+            let scratch = migrated_db().await;
+            let db = scratch.db.clone();
+            let mut config = crate::config::Config::for_test();
+            config.database_url = scratch.db_url.clone();
+            config.redis_url = "redis://127.0.0.1:1".into();
+            config.nip_fi.mode = NipFiMode::Enforce;
+            config.nip_fi.max_connection_lifetime_secs = 3600;
+            config.nip_fi.registry.insert(test_issuer_policy());
+            let mut state = build_test_app_state(1000, config).await;
+            state.db = db.clone();
+            state.nip_fi_command_replay = command_replay_guard(
+                db.clone(),
+                NipFiMode::Enforce,
+                3600,
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
             );
+            let pod = Arc::new(state);
+
+            let key = nostr::Keys::generate().public_key();
+            let sessions = IssuerSessions::register(&pod, TEST_ISS, &key);
+            let token = mint_token(&key.to_hex(), 300, serde_json::json!({}));
+
+            let (status, body) = post_command(&pod, &token, &key.to_hex()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(&body[..], br#"{"disconnected": true}"#);
+            assert!(is_denied(&pod, &key), "local deny map updated");
+            sessions.assert_closed("local sessions closed despite Redis outage");
+
+            let peer = pod_in(&scratch, NipFiMode::Enforce).await;
+            let sources = restore_sources(db.clone(), NipFiMode::Enforce, false);
+            restore_nip_fi_denies(&peer, &sources)
+                .await
+                .expect("peer restore from postgres");
+            assert!(is_denied(&peer, &key), "peer restored deny from postgres");
         }
 
         /// Run `state`'s production disconnect subscriber and apply what it
@@ -3636,13 +5563,13 @@ mod route_integration_tests {
             state: &Arc<AppState>,
         ) -> tokio::sync::mpsc::UnboundedReceiver<Vec<u8>> {
             let mut rx = state.pubsub.subscribe_nip_fi_disconnect();
-            let channels = disconnect_subscribe_channels(state.config.nip_fi.mode);
+            let channels = disconnect_subscribe_channels(state.config.nip_fi.mode, false);
             tokio::spawn(Arc::clone(&state.pubsub).run_nip_fi_disconnect_subscriber(channels));
             let consumer = Arc::clone(state);
             let (seen_tx, seen) = tokio::sync::mpsc::unbounded_channel();
             tokio::spawn(async move {
                 while let Ok(msg) = rx.recv().await {
-                    apply_nip_fi_disconnect(&consumer, &msg, chrono::Utc::now());
+                    apply_nip_fi_disconnect(&consumer, &msg, chrono::Utc::now);
                     let _ = seen_tx.send(msg.pubkey_bytes);
                 }
             });
@@ -3685,25 +5612,129 @@ mod route_integration_tests {
             panic!("disconnect subscriber never received the target");
         }
 
-        // Pins finding 1 (disconnect half): a shadow disconnect goes out only
-        // on the shadow channel, so an enforce pod denies and closes nothing.
-        // Other shadow pods receive it and record the deny; no shadow pod
-        // closes a session, whether the command came from shadow or enforce.
-        // Mutation: publishing shadow commands on `NIP_FI_DISCONNECT_CHANNEL`
-        // closes the enforce session; letting a shadow pod close on a
-        // received command fails `assert_open` on the shadow pods.
+        /// Shadow isolation, bridge restore, and startup wiring (`AppState::new`):
+        /// shadow claims stay disjoint from enforce, shadow pub/sub never reaches
+        /// enforce pods (while enforce reaches shadow without closing sessions),
+        /// and enforce restores shadow denies only with `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS`.
         #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn shadow_disconnect_never_reaches_an_enforce_pod() {
-            let shadow = pod_in(NipFiMode::Shadow).await;
-            let peer = pod_in(NipFiMode::Shadow).await;
-            let enforce = pod_in(NipFiMode::Enforce).await;
+        #[ignore = "requires Postgres and Redis"]
+        async fn shadow_isolation_bridge_and_startup_wiring() {
+            use crate::nip_fi_config::NipFiRelayConfig;
+
+            let scratch = migrated_db().await;
+            let db = scratch.db.clone();
+
+            // 1. Production `AppState::new` in Shadow builds verifiers and claims
+            // under `mode = 'shadow'`, leaving `mode = 'enforce'` unclaimed.
+            let mut config = crate::config::Config::for_test();
+            config.database_url = scratch.db_url.clone();
+            config.redis_url = test_redis_url();
+            let mut registry = IssuerRegistry::new();
+            registry.insert(test_issuer_policy());
+            let command_configs = vec![(
+                TEST_ISS.to_owned(),
+                CommandIssuerEnvConfig {
+                    maximum_command_age_seconds: Some(30),
+                    authorized_principals: Some(vec![TEST_SUB.to_owned()]),
+                    deny_set_capacity: Some(100),
+                },
+            )];
+            config.nip_fi = NipFiRelayConfig {
+                enforce_percent: 0,
+                profile_policies: Vec::new(),
+                accept_shadow_disconnects: false,
+                source: Default::default(),
+                mode: NipFiMode::Shadow,
+                registry: registry.clone(),
+                jwks_configs: vec![test_jwks_config()],
+                command_configs: command_configs.clone(),
+                max_connection_lifetime_secs: 3600,
+                communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
+                max_retained_disconnect_records_per_issuer:
+                    buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
+            };
+            let pool = db.pool().clone();
+            let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
+            let pubsub = Arc::new(
+                buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
+                    .await
+                    .unwrap(),
+            );
+            let (mut boot_state, _) = crate::state::AppState::new(
+                config.clone(),
+                db.clone(),
+                redis_pool,
+                buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone())),
+                pubsub,
+                buzz_auth::AuthService::new(config.auth.clone()),
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool)),
+                Arc::new(buzz_workflow::WorkflowEngine::new(
+                    db.clone(),
+                    buzz_workflow::WorkflowConfig::default(),
+                )),
+                nostr::Keys::generate(),
+                buzz_media::MediaStorage::new(&config.media).unwrap(),
+            );
+            assert!(boot_state.nip_fi_verifier.is_some());
+            let source = boot_state.nip_fi_jwks_source.clone().expect("key source");
+            super::super::install_nip_fi_command_components(
+                &mut boot_state.nip_fi_deny_map,
+                &mut boot_state.nip_fi_command_verifier,
+                NipFiMode::Shadow,
+                &registry,
+                Arc::clone(&source),
+                &command_configs,
+            )
+            .expect("shadow installs command verifier");
+            source.seed_snapshot_for_test(TEST_ISS, test_jwks()).await;
+            let boot_state = Arc::new(boot_state);
+            let boot_key = nostr::Keys::generate().public_key();
+            let boot_token = mint_token(&boot_key.to_hex(), 300, serde_json::json!({}));
+            assert_eq!(
+                post_command(&boot_state, &boot_token, &boot_key.to_hex())
+                    .await
+                    .0,
+                StatusCode::OK,
+                "AppState::new shadow guard must claim via real production wiring"
+            );
+            let boot_shadow_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM nip_fi_disconnects \
+                 WHERE mode = 'shadow' AND issuer = $1 AND target_pubkey = $2 AND is_active",
+            )
+            .bind(TEST_ISS)
+            .bind(boot_key.to_bytes().as_slice())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            let boot_enforce_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM nip_fi_disconnects \
+                 WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2",
+            )
+            .bind(TEST_ISS)
+            .bind(boot_key.to_bytes().as_slice())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                boot_shadow_rows, 1,
+                "AppState::new claimed under mode=shadow"
+            );
+            assert_eq!(
+                boot_enforce_rows, 0,
+                "AppState::new left mode=enforce unclaimed"
+            );
+
+            // 2. Shadow vs enforce pub/sub isolation + disjoint replay claims + bridge restore.
+            let shadow = pod_in(&scratch, NipFiMode::Shadow).await;
+            let peer = pod_in(&scratch, NipFiMode::Shadow).await;
+            let enforce = pod_in(&scratch, NipFiMode::Enforce).await;
             let mut enforce_seen = listen(&enforce);
             let mut shadow_seen = listen(&shadow);
             let mut peer_seen = listen(&peer);
             await_probe(&mut enforce_seen, &enforce).await;
             await_probe(&mut shadow_seen, &enforce).await;
             await_probe(&mut peer_seen, &enforce).await;
+
             let key = nostr::Keys::generate().public_key();
             let on_shadow = IssuerSessions::register(&shadow, TEST_ISS, &key);
             let on_peer = IssuerSessions::register(&peer, TEST_ISS, &key);
@@ -3713,83 +5744,42 @@ mod route_integration_tests {
             let (status, body) = post_command(&shadow, &token, &key.to_hex()).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(&body[..], br#"{"disconnected": true}"#);
-            assert!(is_denied(&shadow, &key), "shadow records its deny");
+            assert!(is_denied(&shadow, &key));
             on_shadow.assert_open("shadow pod");
             drain_publishes(&shadow).await;
-            // Anything the enforce pod would hear from that publish has
-            // arrived once a later enforce-channel probe has.
             await_probe(&mut enforce_seen, &enforce).await;
-            assert!(!is_denied(&enforce, &key), "enforce records no shadow deny");
+            assert!(!is_denied(&enforce, &key), "enforce ignores shadow pub/sub");
             on_enforce.assert_open("enforce pod");
             await_target(&mut peer_seen, &key).await;
-            assert!(
-                is_denied(&peer, &key),
-                "a second shadow pod records the deny"
+            assert!(is_denied(&peer, &key), "peer shadow pod records deny");
+            on_peer.assert_open("peer shadow pod");
+
+            // Bridge restore: enforce sees shadow deny only when accept_shadow_disconnects=true.
+            for (bridge, denied) in [(false, false), (true, true)] {
+                let fresh_enforce = pod_in(&scratch, NipFiMode::Enforce).await;
+                let sources = restore_sources(db.clone(), NipFiMode::Enforce, bridge);
+                restore_nip_fi_denies(&fresh_enforce, &sources)
+                    .await
+                    .expect("restore");
+                assert_eq!(is_denied(&fresh_enforce, &key), denied, "bridge={bridge}");
+            }
+
+            // Disjoint replay claims: shadow claim leaves enforce claim usable,
+            // while shadow rejects its own replay, and enforce disconnect reaches shadow without closing.
+            let target_on_shadow = IssuerSessions::register(&shadow, TEST_ISS, &key);
+            assert_eq!(
+                post_command(&enforce, &token, &key.to_hex()).await.0,
+                StatusCode::OK,
+                "enforce accepts token already claimed in shadow"
             );
-            on_peer.assert_open("second shadow pod");
-
-            // An enforce disconnect reaching a shadow pod records the deny
-            // and closes nothing there.
-            let target = nostr::Keys::generate().public_key();
-            let target_on_shadow = IssuerSessions::register(&shadow, TEST_ISS, &target);
-            let token = mint_token(&target.to_hex(), 300, serde_json::json!({}));
-            let (status, _) = post_command(&enforce, &token, &target.to_hex()).await;
-            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                post_command(&shadow, &token, &key.to_hex()).await.0,
+                StatusCode::FORBIDDEN,
+                "shadow rejects its own replay"
+            );
             drain_publishes(&enforce).await;
-            await_target(&mut shadow_seen, &target).await;
-            assert!(is_denied(&shadow, &target), "shadow records enforce's deny");
-            target_on_shadow.assert_open("shadow pod, enforce command");
-        }
-
-        // Pins finding 1 (replay half): shadow and enforce share one Redis
-        // but claim under disjoint prefixes, so a shadow accept leaves the
-        // command usable by enforce, while shadow still rejects its own
-        // replay.  Mutation: a shadow guard on the enforce prefix makes the
-        // enforce use a 403.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn shadow_command_claim_never_uses_up_enforce_claim() {
-            let shadow = pod_in(NipFiMode::Shadow).await;
-            let enforce = pod_in(NipFiMode::Enforce).await;
-            let key = nostr::Keys::generate().public_key();
-            let token = mint_token(&key.to_hex(), 300, serde_json::json!({}));
-
-            let (status, _) = post_command(&shadow, &token, &key.to_hex()).await;
-            assert_eq!(status, StatusCode::OK, "shadow accepts first use");
-            let (status, _) = post_command(&enforce, &token, &key.to_hex()).await;
-            assert_eq!(status, StatusCode::OK, "enforce still accepts it");
-            let (status, body) = post_command(&shadow, &token, &key.to_hex()).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "shadow rejects its replay");
-            assert_eq!(body.as_ref(), b"authorization denied\n");
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_command_replay_on_second_pod_is_denied() {
-            command_replayed_on_second_pod_is_denied_without_effect(
-                redis_guard(),
-                redis_guard(),
-                true,
-            )
-            .await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_forged_command_does_not_consume_shared_claim() {
-            forged_command_leaves_shared_claim_unconsumed(redis_guard(), None, true).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_guard_error_publishes_nothing() {
-            guard_error_fails_closed_without_effect(true).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_deny_set_full_leaves_shared_claim_retryable() {
-            deny_set_full_leaves_command_retryable(redis_guard()).await;
+            await_target(&mut shadow_seen, &key).await;
+            target_on_shadow.assert_open("shadow pod never closes on enforce command");
         }
     }
 
@@ -3797,7 +5787,7 @@ mod route_integration_tests {
     /// communities, Redis carries the disconnect between pods, and every
     /// admission runs the production path end to end.
     mod postgres_tests {
-        use super::external_infra_redis::{await_probe, await_target, listen};
+        use super::store_postgres_tests::{await_probe, await_target, listen};
         use super::*;
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, Message};
@@ -3839,8 +5829,15 @@ mod route_integration_tests {
                 &[TEST_ISS],
             );
             let mut state = build_test_app_state(1000, config).await;
-            state.nip_fi_command_replay =
-                command_replay_guard(state.redis_pool.clone(), state.config.nip_fi.mode);
+            state.nip_fi_command_replay = command_replay_guard(
+                state.db.clone(),
+                state.config.nip_fi.mode,
+                state.config.nip_fi.max_connection_lifetime_secs,
+                state
+                    .config
+                    .nip_fi
+                    .max_retained_disconnect_records_per_issuer,
+            );
             let key_source = Arc::new(
                 ProductionJwksSource::new(
                     vec![test_jwks_config()],

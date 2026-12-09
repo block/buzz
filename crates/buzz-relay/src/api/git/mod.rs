@@ -5,6 +5,9 @@
 //! - `transport` — Smart HTTP protocol (info/refs, upload-pack, receive-pack)
 //! - `hook` — Pre-receive hook script and injection
 //! - `policy` — Internal policy endpoint (HMAC-authenticated callback from hook)
+//! - `land` — The governed land: the transaction in which a change takes effect
+//! - `reads` — The record of every read of a governed repository
+//! - `scan` — The secret scan of everything a push brings, read before the land
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -22,14 +25,20 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::state::AppState;
 
+pub(crate) mod authority;
 pub mod binding;
 pub mod cas_publish;
+pub(crate) mod gate;
 pub mod hook;
 pub mod hydrate;
+mod introducers;
+pub(crate) mod land;
 pub mod manifest;
 pub mod manifest_event;
 pub mod pack_cache;
 pub mod policy;
+pub(crate) mod reads;
+mod scan;
 mod settings;
 pub mod store;
 pub mod transport;
@@ -62,7 +71,9 @@ async fn require_localhost(req: Request<Body>, next: Next) -> Response {
 pub fn git_policy_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/internal/git/policy", post(policy::hook_policy_check))
-        .layer(RequestBodyLimitLayer::new(1024 * 1024)) // 1 MB
-        .layer(middleware::from_fn(require_localhost))
+        // Scope both guards to this path; Router::layer also wraps the default
+        // fallback, which would reject unrelated unknown URLs after merging.
+        .route_layer(RequestBodyLimitLayer::new(1024 * 1024)) // 1 MB
+        .route_layer(middleware::from_fn(require_localhost))
         .with_state(state)
 }
