@@ -353,6 +353,7 @@ gcheck signer-not-author         LandsUnderCurrentAuthority    signed     signer
 gcheck unsigned-lands-under-signed-rule LandsUnderCurrentAuthority signed unsigned-lands-under-signed-rule
 gcheck signer-not-principal      ReceiptsMatchDecisions        signed     signer-not-principal
 gcheck receipt-omits-signers     ReceiptsMatchDecisions        signed     receipt-omits-signers
+gcheck receipt-swaps-signers     ReceiptsMatchDecisions        signed     receipt-swaps-signers
 gcheck receipt-at-accept         ReceiptsMatchDecisions        fence      receipt-at-accept
 gcheck receipt-at-publish        ReceiptsMatchDecisions        check      receipt-at-publish
 gcheck unfenced-accept           RefsMoveOnlyByLanding         fence      unfenced-accept

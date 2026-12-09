@@ -37,7 +37,10 @@
 (* "signed" has every change to main need one approval and signed        *)
 (* commits.  d signed c1 and approves it alone; c approves the unsigned x1;  *)
 (* g signed c2, and c and g's owner b approve it.  Neither d nor b may      *)
-(* fill the slot: signing is their work, whoever pushes it.  The commits   *)
+(* fill the slot: signing is their work, whoever pushes it.  b also moves  *)
+(* feat to c1 and main to c2 in one push, which c may approve: its receipt  *)
+(* names d for feat and d and g for main, so it shows which ref each        *)
+(* signer came with.  The commits                                           *)
 (* are shown already, as if a branch carried them, so reviewers can see    *)
 (* them; a change to main still brings them to main.                       *)
 (* "named" has c's approvals name their base, as the relay's do, under a  *)
@@ -145,7 +148,8 @@ MCProposals ==
       [] S = "review"    -> {Push(a, One(feat, c1)), Push(g, One(feat, c2)),
                              Push(c, One(main, c1)), Push(c, One(main, c2))}
       [] S = "named"     -> {Push(b, One(main, c1)), Push(b, One(main, c2))}
-      [] S = "signed"    -> {Push(b, One(main, c1)), Push(b, One(main, x1)), Push(a, One(main, c2))}
+      [] S = "signed"    -> {Push(b, One(main, c1)), Push(b, One(main, x1)), Push(a, One(main, c2)),
+                             Push(b, {<<feat, c1>>, <<main, c2>>})}
       [] S \in {"fresh", "staleok"} ->
                             {Push(b, One(feat, c2)), Push(b, One(main, c1)), Push(b, One(main, c2))}
       [] S \in {"check", "owners"} -> {Push(b, One(feat, c1)), Push(b, One(main, c1))}

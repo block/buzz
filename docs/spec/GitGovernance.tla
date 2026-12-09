@@ -626,11 +626,16 @@ EvidenceFor(p, c) ==
             /\ \E x \in rules : x.req = "review" \/ (x.req = "codeowners" /\ a.by \in OwnersFor(c))}
     IN {CHOOSE a \in eligible : a.by = k : k \in {a.by : a \in eligible}}
 
+\* Another ref change of the same push, if it has one (for a seeded error).
+OtherCmd(p, c) == IF \E d \in p.cmds : d # c THEN CHOOSE d \in p.cmds : d # c ELSE c
+
 Decision(p, ok) ==
     [by |-> p.by, for |-> Principal(p.by), repo |-> p.repo, cmds |-> p.cmds, ok |-> ok,
      rules |-> {<<c.ref, EffectiveRules(p.repo, c.ref)>> : c \in p.cmds},
-     signers |-> IF "receipt-omits-signers" \in Faults THEN {}
-                 ELSE UNION {Signers(c) : c \in p.cmds},
+     signers |-> CASE "receipt-omits-signers" \in Faults -> {}
+                   [] "receipt-swaps-signers" \in Faults ->
+                        UNION {{<<c.ref, k>> : k \in Signers(OtherCmd(p, c))} : c \in p.cmds}
+                   [] OTHER -> UNION {{<<c.ref, k>> : k \in Signers(c)} : c \in p.cmds},
      evidence |-> IF "receipt-omits-evidence" \in Faults THEN {}
                   ELSE UNION {EvidenceFor(p, c) : c \in p.cmds},
      checks   |-> IF "receipt-omits-checks" \in Faults THEN {}
@@ -936,7 +941,7 @@ IsReceiptOf(x, p, ok) ==
     /\ x.by = p.by /\ x.for = Person(p.by) /\ x.repo = p.repo
     /\ x.cmds = p.cmds /\ x.ok = ok
     /\ x.rules = {<<c.ref, Governing(p.repo, c.ref)>> : c \in p.cmds}
-    /\ x.signers = UNION {SignedIn(c) : c \in p.cmds}
+    /\ x.signers = UNION {{<<c.ref, k>> : k \in SignedIn(c)} : c \in p.cmds}
     /\ \A a \in x.evidence : \E c \in p.cmds : a.ref = c.ref
     /\ \A c \in p.cmds :
         LET actual == {a \in x.evidence : a.ref = c.ref}
