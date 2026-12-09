@@ -6501,6 +6501,50 @@ mod external_infra {
         }
     }
 
+    /// Governance turned on over a pending legacy push (`governUnreconciled`
+    /// in `GitCache.qnt`): the cache is m1 on the row's m0. Once governed,
+    /// adoption is refused and m1 doesn't trail m0, so every later write
+    /// would refuse with 409. The first floor, or a repository's first
+    /// rules, adopts m1 before it applies; writes then build on m1.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn r9_governing_adopts_a_pending_legacy_push_first() {
+        use super::super::super::land::{committed_for_write, coordinate};
+        for document in ["floor", "rules"] {
+            let f = Fixture::new().await;
+            let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
+            let m0 = f.snapshot().await;
+            let (_, d1) = legacy_publish(&f, "legacy-push").await;
+            let row = f
+                .state
+                .db
+                .git_repo_manifest(f.tenant.community(), &repo)
+                .await
+                .unwrap();
+            assert_eq!(row.as_deref(), Some(m0.digest.as_str()), "{document}");
+            if document == "floor" {
+                f.floor().await;
+            } else {
+                f.govern(
+                    &f.owner,
+                    &format!("rules:{repo}"),
+                    &buzz_core::governance::ExpectedHead::Absent,
+                    r#"{"version":1,"body":{"type":"rules","rules":[]}}"#,
+                )
+                .await;
+            }
+            let write = committed_for_write(&f.state, &f.tenant, &repo)
+                .await
+                .map(|loaded| loaded.map(|(_, digest, _)| digest))
+                .map_err(|refused| refused.status());
+            assert_eq!(
+                write,
+                Ok(Some(d1)),
+                "{document}: writes build on the legacy push"
+            );
+        }
+    }
+
     // ---- PR 9873 r9 lane A: stranded repositories ----------------------
 
     /// Hydrate `loaded` as receive-pack does into a fresh scratch dir named

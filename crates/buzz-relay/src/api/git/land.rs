@@ -655,6 +655,34 @@ pub(super) async fn committed_for_read(
     Ok(Some((row, manifest)))
 }
 
+/// Before governance first applies to `repo`, adopt any legacy chain built
+/// on its row, as a load would while it is still ungoverned: once governed,
+/// adoption is refused and that chain would strand every later write. A
+/// repository with no row, a cache at or trailing the row, or one that is
+/// already stranded (a fork, a longer chain) is left as it is. Errors refuse
+/// the governance write.
+pub(crate) async fn adopt_before_governing(
+    state: &AppState,
+    tenant: &TenantContext,
+    repo: &RepoCoordinate,
+) -> Result<(), Response> {
+    let row = state
+        .db
+        .git_repo_manifest(tenant.community(), repo)
+        .await
+        .map_err(unavailable)?;
+    let Some(row) = row else {
+        return Ok(());
+    };
+    let cache = load_pointer(&state.git_store, tenant, &repo.owner, &repo.name)
+        .await
+        .map_err(|e| hydrate_failed(repo, e))?;
+    if cache.as_ref().is_some_and(|(_, digest, _)| *digest != row) {
+        adopted(state, tenant, repo, &row, cache.as_ref()).await?;
+    }
+    Ok(())
+}
+
 /// Whether `cache` trails the committed `row`: it holds no state (absent,
 /// or exactly the announce-time seed, which can win its race with a first
 /// push's cache write), or it is an ancestor of the row within

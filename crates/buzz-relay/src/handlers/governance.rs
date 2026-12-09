@@ -45,6 +45,52 @@ async fn link_nip_oa_owner(
     Ok(())
 }
 
+/// A document's first version can bring a repository under governance: the
+/// floor every repository, the others their own. Adopt each one's pending
+/// legacy pushes first, which governance would otherwise strand
+/// (`docs/git-on-object-storage.md`, rollout).
+async fn adopt_before_governing(
+    tenant: &TenantContext,
+    state: &AppState,
+    event: &Event,
+    command: &Command,
+) -> Result<(), IngestError> {
+    use buzz_core::governance::{DocumentId, ExpectedHead};
+    if command.expected != ExpectedHead::Absent {
+        return Ok(());
+    }
+    let repos = match &command.document {
+        DocumentId::Trusted => return Ok(()),
+        // Only a community admin's floor can apply (`authorize` decides),
+        // so nobody else's command costs a sweep.
+        DocumentId::Floor => {
+            let signer = state
+                .db
+                .get_relay_member(
+                    buzz_db::Scope::Home(tenant.community()),
+                    &event.pubkey.to_hex(),
+                )
+                .await
+                .map_err(db_error)?;
+            if !signer.is_some_and(|m| matches!(m.role.as_str(), "owner" | "admin")) {
+                return Ok(());
+            }
+            state
+                .db
+                .git_repos_with_manifest(tenant.community())
+                .await
+                .map_err(db_error)?
+        }
+        document => document.repo().into_iter().cloned().collect(),
+    };
+    for repo in &repos {
+        crate::api::git::land::adopt_before_governing(state, tenant, repo)
+            .await
+            .map_err(|_| IngestError::Internal("error: governance unavailable".into()))?;
+    }
+    Ok(())
+}
+
 pub(super) async fn apply(
     tenant: &TenantContext,
     state: &AppState,
@@ -57,6 +103,7 @@ pub(super) async fn apply(
         ));
     }
     link_nip_oa_owner(tenant, state, event).await?;
+    adopt_before_governing(tenant, state, event, &command).await?;
     let mut tx = state
         .db
         .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))

@@ -303,7 +303,11 @@ Anything else (a fork, a longer chain), and any such
 write to a governed repository, refuses every further push and
 default-branch change with 409 ("repository state was changed outside this
 relay's commit point"), while reads keep serving the row's committed
-manifest. There is no supported command to reconcile the two manifests.
+manifest. Turning governance on adopts first: before a repository's first
+rules, labels or binding, or a community's first floor, applies, a pending
+legacy chain on each affected repository's row is adopted, so governance
+never freezes a push it would have taken. A first floor reads the pointer of
+every repository in the community once. There is no supported command to reconcile the two manifests.
 Do not edit the pointer or the row by hand to clear it: promoting a manifest
 in the row skips the land's decision and writes no receipt. (Repairing a
 stale kind:30618 event is a different problem; it does not reconcile
