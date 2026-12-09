@@ -524,3 +524,52 @@ async fn closed_git_governance_requires_the_recorded_owners_admission() {
         "removing owner admission revokes all Git policy routes"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn governance_routes_require_the_whole_owner_chain() {
+    let f = Fixture::new().await;
+    // The agent's owner is itself an agent, owned by `top`.
+    let top = Keys::generate();
+    sqlx::query("INSERT INTO users (community_id,pubkey,agent_owner_pubkey) VALUES ($1,$2,$3)")
+        .bind(f.community.as_uuid())
+        .bind(f.owner.public_key().as_bytes())
+        .bind(top.public_key().as_bytes())
+        .execute(f.db.pool())
+        .await
+        .expect("owner's owner");
+    for ch in [f.channel, f.next] {
+        f.role(ch, &f.agent, Some("admin")).await;
+    }
+    let floor = || async {
+        let mut tx =
+            f.db.begin_event_write_transaction(crate::WriteScope::Community(f.community))
+                .await
+                .expect("tx");
+        let read = authorize_read(
+            &mut tx,
+            &DocumentId::Floor,
+            f.agent.public_key().as_bytes(),
+            true,
+        )
+        .await
+        .is_ok();
+        tx.rollback().await.expect("rollback");
+        read
+    };
+    assert_eq!(
+        f.admission_outcomes(true).await,
+        [true; 4],
+        "chain admitted"
+    );
+    assert!(floor().await, "chain admitted: floor read");
+    sqlx::query("INSERT INTO community_bans (community_id,pubkey,banned,actor_pubkey) VALUES ($1,$2,true,$2)")
+        .bind(f.community.as_uuid()).bind(top.public_key().as_bytes())
+        .execute(f.db.pool()).await.expect("ban top");
+    assert_eq!(
+        f.admission_outcomes(true).await,
+        [false; 4],
+        "top owner banned (read, receipts, rules, bind)"
+    );
+    assert!(!floor().await, "top owner banned: floor read");
+}

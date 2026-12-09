@@ -258,7 +258,7 @@ async fn repo_admin(
     open: bool,
 ) -> Result<bool> {
     let facts = crate::git_land::key_facts(tx, ch, key).await?;
-    if !facts.git_admitted(open) {
+    if !facts.read_admitted(tx, key, open, true).await? {
         return Ok(false);
     }
     let own_admin = admin(facts.key.channel_role.as_deref());
@@ -376,7 +376,7 @@ pub async fn authorize_read(
     if let Some(repo) = id.repo() {
         let ch = repo_channel(tx, repo).await?;
         let facts = crate::git_land::key_facts(tx, ch, actor).await?;
-        if !facts.git_admitted(open) {
+        if !facts.read_admitted(tx, actor, open, true).await? {
             return Err(denied());
         }
         let own_read = reader(facts.key.channel_role.as_deref());
@@ -393,8 +393,8 @@ pub async fn authorize_read(
     } else {
         // A community document governs every key with a place in the
         // community: a relay member, or a role in any live channel of it
-        // other than a DM, archived or not, guest included. An agent's owner
-        // must also be admitted.
+        // other than a DM, archived or not, guest included. An agent's whole
+        // owner chain must also be admitted.
         let community = tx.community();
         let member: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM relay_members WHERE community_id=$1 AND pubkey=encode($2,'hex')) \
@@ -410,7 +410,7 @@ pub async fn authorize_read(
             return Err(denied());
         }
         let facts = crate::git_land::key_facts(tx, Uuid::nil(), actor).await?;
-        if !facts.git_admitted(open) {
+        if !facts.read_admitted(tx, actor, open, true).await? {
             return Err(denied());
         }
     }

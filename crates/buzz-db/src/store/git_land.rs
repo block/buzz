@@ -83,7 +83,7 @@ impl KeyFacts {
                 .is_none_or(|(_, owner)| owner.admitted(open))
     }
 
-    /// Check Git read admission for the reader and its complete recorded owner chain.
+    /// Check Git admission for the key and its complete recorded owner chain.
     /// The caller chooses whether the read holds roster locks until its transaction ends.
     pub async fn read_admitted(
         &self,
@@ -329,8 +329,11 @@ pub async fn rebind(tx: &mut CommunityTx, repo: &RepoCoordinate, channel: Uuid) 
 /// owner's, so neither can be removed before commit.
 ///
 /// The owner's row is locked first: removing a member locks its row and then
-/// its agents', so the same order here cannot deadlock with it. Only one level
-/// is read: an owner's own owner is never locked. The owner link itself
+/// its agents', so at one level the same order cannot deadlock with it. Only
+/// one level is read here. `read_admitted` and `controlling_person` lock
+/// further owners afterwards, in chain order. That reverses a removal's
+/// owner-then-agents order, so removing a key two levels up can deadlock with
+/// it; Postgres then aborts one side, which fails closed. The owner link itself
 /// cannot move under the land, which holds admission.
 pub async fn key_facts(tx: &mut CommunityTx, channel: Uuid, key: &[u8]) -> Result<KeyFacts> {
     let community = tx.community();
