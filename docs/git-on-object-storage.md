@@ -1140,10 +1140,13 @@ Each fault module violates the invariant named in the table; `adoptForkOnly`
 also violates `noStrand`, since a fork it adopts strands the next load. The
 enable adopts first: after the command is authorized it sweeps the
 repository through `adopted`, refuses the command if that check fails, and
-then commits governance. A repository with no row is left for its first
-load to seed. The sweep and the commit are two steps, and a legacy relay
+then commits governance. The model takes "after the command is
+authorized" as a precondition of `sweep` and doesn't prove that ordering;
+the code's test that a denied command leaves the row untouched does. A
+repository with no row is left for its first load to seed. The sweep and the commit are two steps, and a legacy relay
 can't be fenced between them, so a legacy push while an enable is in flight
-is outside the rollout rules (it strands the repository as before). Every chain within the bounds is shorter than
+is outside the rollout rules (it strands the repository as before): legacy
+writers must be quiescent for the whole enable. Every chain within the bounds is shorter than
 `CHAIN_HOPS`, so the model doesn't check that a longer chain is refused. The
 read is modeled as `committed_for_read` at af113b968: it adopts or serves
 the row, and never seeds or refuses. The push's load is one action that can refuse, so a
