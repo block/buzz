@@ -662,32 +662,135 @@ async fn history_route_reasons<F: std::future::Future>(future: F) -> (F::Output,
     (output, reasons)
 }
 
-/// An addressed REQ's initial history is read from the writer, which holds
-/// every event committed before its live interest was confirmed. A replica
-/// that lags could miss one and EOSE would then promise a complete history
-/// with no live copy to follow. An ordinary REQ keeps its routed read.
-///
-/// Mutation: route the addressed history through `query_events_routed` in
-/// `handle_req` → no `complete_history` decision is recorded.
-#[tokio::test]
-#[ignore = "requires Postgres and Redis"]
-async fn an_addressed_req_reads_its_history_from_the_writer() {
+/// `relay` with the same database also serving as its read replica, the
+/// fence open on one beat "sent" now and a read budget, so routed reads can
+/// take the replica.
+async fn relay_with_reader() -> Fixture {
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .expect("connect");
+    relay_with_reader_pool(pool).await
+}
+
+/// [`relay_with_reader`] with `reader` serving as the read replica.
+async fn relay_with_reader_pool(reader: sqlx::PgPool) -> Fixture {
     let f = relay(None).await;
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .expect("connect");
+    let mut db = buzz_db::Db::from_pools(pool, reader);
+    db.set_replica_read_max_age_for_tests(Some(Duration::from_secs(30)));
+    let mut state = (*f.state).clone();
+    state.db = db;
+    Fixture {
+        state: Arc::new(state),
+        ..f
+    }
+}
+
+/// An addressed REQ's initial history reads a replica only once it has
+/// replayed a heartbeat sent after the REQ's live interest was confirmed: a
+/// replica that lags could miss a mention committed before the confirm, and
+/// EOSE would then promise a complete history with no live copy to follow.
+/// Without such a beat the REQ ends with the retryable live-unavailable
+/// CLOSED and no EOSE, and nothing is read on the writer. An ordinary REQ
+/// keeps its routed read.
+///
+/// Mutation: take `live_since` before the confirm in `handle_req` (for
+/// example when the connection opens) → the first addressed read is served by
+/// the replica on the earlier beat.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn an_addressed_req_reads_a_replica_only_after_a_beat_sent_since_its_confirm() {
+    let f = relay_with_reader().await;
     start_redis_delivery(&f).await;
     let bob = Keys::generate();
     let mut reader = Reader::connect(&f, &bob, None);
+    let fence = Arc::clone(f.state.db.fence());
+    fence.force_open_for_tests(chrono::Utc::now());
 
+    // The only beat predates the confirm, and no probe runs: retryable CLOSED.
     let (frames, reasons) = history_route_reasons(reader.req(&f, "m", vec![mentions(&bob)])).await;
-    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
-    assert_eq!(reasons, vec!["complete_history".to_owned()]);
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [Frame::Closed { reason }] if reason == crate::addressed::LIVE_UNAVAILABLE
+        ),
+        "{frames:?}"
+    );
+    assert_eq!(reasons, vec!["heartbeat_behind_live".to_owned()]);
 
     let (frames, reasons) =
         history_route_reasons(reader.req(&f, "h", vec![history_filter(&bob)])).await;
     assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
-    assert!(
-        !reasons.is_empty() && !reasons.contains(&"complete_history".to_owned()),
-        "control: an ordinary REQ is routed, not pinned: {reasons:?}"
+    assert_eq!(
+        reasons,
+        vec!["fresh".to_owned()],
+        "control: an ordinary REQ takes the replica on the same beat"
     );
+
+    // A beat sent while the addressed read waits: the replica.
+    let beat = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        fence.force_open_for_tests(chrono::Utc::now());
+    });
+    let (frames, reasons) = history_route_reasons(reader.req(&f, "m2", vec![mentions(&bob)])).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    assert_eq!(reasons, vec!["sent_since".to_owned()]);
+    beat.await.expect("beat task");
+}
+
+/// An addressed REQ whose replica history page is cancelled by its statement
+/// deadline ends with the retryable live-unavailable CLOSED NIP-LM names, not
+/// the query-timeout reason, and no EOSE; nothing is read on the writer.
+///
+/// Mutation: map an addressed statement cancel to `QUERY_TIMED_OUT_CLOSED` in
+/// `history_read_closed_reason` → the CLOSED reason differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn an_addressed_history_timeout_closes_as_live_unavailable() {
+    use sqlx::Connection as _;
+    use std::str::FromStr as _;
+    let options = sqlx::postgres::PgConnectOptions::from_str(&crate::test_support::database_url())
+        .expect("url")
+        .options([("statement_timeout", "300")]);
+    let reader = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options)
+        .await
+        .expect("reader");
+    let f = relay_with_reader_pool(reader).await;
+    start_redis_delivery(&f).await;
+    let bob = Keys::generate();
+    let mut reader = Reader::connect(&f, &bob, None);
+    f.state.db.fence().force_open_for_tests(chrono::Utc::now());
+
+    // Hold the events table so the replica page waits past its deadline. A
+    // beat sent during the wait lets the proof pass first.
+    let mut locker = sqlx::PgConnection::connect(&crate::test_support::database_url())
+        .await
+        .expect("locker");
+    sqlx::query("BEGIN").execute(&mut locker).await.unwrap();
+    sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut locker)
+        .await
+        .expect("lock events");
+    let fence = Arc::clone(f.state.db.fence());
+    let beat = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        fence.force_open_for_tests(chrono::Utc::now());
+    });
+
+    let (frames, reasons) = history_route_reasons(reader.req(&f, "m", vec![mentions(&bob)])).await;
+    sqlx::query("ROLLBACK").execute(&mut locker).await.unwrap();
+    beat.await.expect("beat task");
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [Frame::Closed { reason }] if reason == crate::addressed::LIVE_UNAVAILABLE
+        ),
+        "{frames:?}"
+    );
+    assert_eq!(reasons, vec!["statement_cancelled".to_owned()]);
 }
 
 /// An addressed REQ whose EOSE cannot be queued ends the connection: otherwise

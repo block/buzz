@@ -96,8 +96,10 @@ once for each.
 Before the relay replays history it confirms that live delivery is in place on
 every node-to-node link it needs. If it cannot, it sends `["CLOSED", <sub id>,
 "error: live mention delivery unavailable"]` and no history, so that a client
-does not take a replay with a gap behind it as complete. The client may send
-the REQ again.
+does not take a replay with a gap behind it as complete. It sends the same
+`CLOSED`, with no `EOSE`, whenever it cannot read that history completely,
+including when the read runs out of time (see the costs below). The client
+may send the REQ again.
 
 Some losses after EOSE the relay can see and ends the subscription or the
 connection for, so the client replays history from a `since` before the loss:
@@ -163,11 +165,15 @@ its periodic history read until the new subscription is live.
   timestamp-only paging could return the same full page again. The client
   repeats from the last row of each page and stops on a short page,
   deduplicating by event ID.
-- Each such REQ reads its history from the relay's primary database, since a
-  lagging replica could miss a mention committed before live delivery was in
-  place. When replica reads are enabled (`BUZZ_REPLICA_READ_MAX_AGE_MS`) this
-  stays true, so a fleet-wide reconnect puts one primary read per addressed
-  REQ on top of the 2 topic confirmations each one makes.
+- Each such REQ reads its history only from a database replica that has
+  replayed every write committed before live delivery was in place, so a
+  lagging replica cannot drop a mention from both the history and the live
+  stream. This can add up to about two of the relay's replica heartbeat
+  intervals to the history page during a reconnect. When no such replica is
+  available in time, the relay does not fall back to its primary database: it
+  ends the subscription with the retryable `CLOSED` from "Readiness and link
+  loss", and the client resubscribes with backoff. A relay with no replica
+  reads its primary, as for every other read.
 
 ## Limits of this extension
 

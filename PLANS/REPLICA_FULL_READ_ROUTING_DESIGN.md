@@ -69,7 +69,7 @@ path; they carry their own soundness notes at their definitions in
 | `bridge_query` (default `/query` filter) | routed | Display reads over the HTTP bridge; bounded staleness acceptable. |
 | `bridge_query` + `consistency: strong` | **writer** | Client-declared write-influencing read (canvas save precondition, restore precondition, post-write ancestry verification). |
 | `req_historical` (WS REQ historical page) | routed | Display backfill of a subscription; per-row re-filter absorbs a briefly-stale row. |
-| `req_historical` of a live mention REQ (`query_events_complete_history`) | **writer** | The REQ's first live interest was confirmed before this read, so a replica that lags would miss a mention committed just before it and then send EOSE with no live copy to follow. |
+| `req_historical` of a live mention REQ (`query_events_live_history`) | replica past the live confirm, else **rejected** | The REQ's live interest was confirmed before this read, so a replica that lags would miss a mention committed just before it and then send EOSE with no live copy to follow. Only a reader session that has replayed a heartbeat sent after the confirm serves it; otherwise the REQ is closed retryably rather than read on the writer. Writer only with replica routing off. |
 | `bridge_thread_aux` (`AuxReader::Routed`, thread aux page) | routed | Thread reply hydration; display, post-verified against the fence wall. |
 | `bridge_count_fallback` (`query_events_routed_bounded`) | routed (bounded arm) | COUNT fallback that materializes rows; bounded arm only, never covered. |
 | `count_req_fallback` (`query_events_routed_bounded`) | routed (bounded arm) | WS COUNT fallback that materializes rows; bounded arm only. |

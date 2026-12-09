@@ -604,6 +604,9 @@ pub async fn handle_admitted_req(
         access.error("live_delivery_unavailable");
         return;
     }
+    // Every mention live delivery now misses was committed before this
+    // instant, so the history read below must include all of them.
+    let live_since = std::time::Instant::now();
 
     debug!(conn_id = %conn_id, sub_id = %sub_id, "Subscription registered");
 
@@ -687,13 +690,18 @@ pub async fn handle_admitted_req(
             |(idx, per_filter_channel, params)| {
                 let db = db.clone();
                 async move {
-                    // A live mention REQ confirmed its live interest before
-                    // this read, so the read must see everything committed
+                    // A live mention REQ confirmed its live interest at
+                    // `live_since`, so the read must see everything committed
                     // before it: a lagging replica would miss a mention that
                     // neither this page nor the live stream then delivers.
                     let filter_events = if addressed {
-                        db.query_events_complete_history(params.scope(), "req_historical", &params)
-                            .await
+                        db.query_events_live_history(
+                            params.scope(),
+                            "req_historical",
+                            &params,
+                            live_since,
+                        )
+                        .await
                     } else {
                         db.query_events_routed(params.scope(), "req_historical", &params)
                             .await
@@ -721,14 +729,16 @@ pub async fn handle_admitted_req(
                         error_kind = %e.kind(),
                         "Historical query failed"
                     );
-                    access.error(if e.is_statement_cancelled() {
+                    access.error(if e.is_live_history_unavailable() {
+                        "live_history_unavailable"
+                    } else if e.is_statement_cancelled() {
                         "query_timed_out"
                     } else {
                         "database_error"
                     });
                     // CLOSED, never EOSE: EOSE tells the client it has every
                     // stored event, so a resuming client would skip this history.
-                    return Some(history_read_closed_reason(&e));
+                    return Some(history_read_closed_reason(&e, addressed));
                 }
             };
 
@@ -2090,9 +2100,13 @@ pub(crate) const QUERY_TIMED_OUT_CLOSED: &str = "error: query timed out";
 /// error stays in the relay log, and clients treat it as retryable.
 pub(crate) const DATABASE_ERROR_CLOSED: &str = "error: database error";
 
-/// CLOSED reason for a failed REQ history read.
-fn history_read_closed_reason(e: &buzz_db::DbError) -> &'static str {
-    if e.is_statement_cancelled() {
+/// CLOSED reason for a failed REQ history read. A live mention REQ whose
+/// history could not be read completely, for any reason, gets the retryable
+/// live-unavailable reason NIP-LM tells clients to back off and resubscribe on.
+fn history_read_closed_reason(e: &buzz_db::DbError, addressed: bool) -> &'static str {
+    if addressed || e.is_live_history_unavailable() {
+        crate::addressed::LIVE_UNAVAILABLE
+    } else if e.is_statement_cancelled() {
         QUERY_TIMED_OUT_CLOSED
     } else {
         DATABASE_ERROR_CLOSED
