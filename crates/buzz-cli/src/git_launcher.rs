@@ -108,6 +108,15 @@ pub fn resolve(dir: &Path, args: &[String]) -> Result<Option<Target>, CliError> 
     }
     let service = if sub == "push" { RECEIVE } else { UPLOAD };
     let rest = &args[1..];
+    let mut list = git(dir);
+    list.arg("remote");
+    let remotes = output(list)?.unwrap_or_default();
+    if several_remotes(dir, sub, rest, &remotes)? {
+        return Err(CliError::Usage(
+            "`buzz git` reaches one repository per command; this one can fetch from several remotes"
+                .into(),
+        ));
+    }
 
     // An explicit URL names the repository.
     let urls: Vec<&String> = rest.iter().filter(|a| is_http(a)).collect();
@@ -141,9 +150,6 @@ pub fn resolve(dir: &Path, args: &[String]) -> Result<Option<Target>, CliError> 
     }
 
     // A named remote, else the one this branch uses.
-    let mut list = git(dir);
-    list.arg("remote");
-    let remotes = output(list)?.unwrap_or_default();
     let named = rest
         .iter()
         .find(|a| remotes.lines().any(|r| r == a.as_str()))
@@ -156,6 +162,46 @@ pub fn resolve(dir: &Path, args: &[String]) -> Result<Option<Target>, CliError> 
         },
     };
     remote_target(dir, &remote, service)
+}
+
+/// Whether Git can fetch from more than one remote here: a `fetch`, `pull`
+/// or `remote` naming several remotes (`fetch --multiple a b`), `--all` (Git
+/// also takes `--al`), a `remotes.<group>`, `remote update`, or a fetch that
+/// names no repository under `fetch.all`. The launcher routes only one.
+fn several_remotes(
+    dir: &Path,
+    sub: &str,
+    rest: &[String],
+    remotes: &str,
+) -> Result<bool, CliError> {
+    let is_remote = |a: &String| remotes.lines().any(|r| r == a);
+    let named = rest.iter().filter(|a| is_remote(a)).count();
+    match sub {
+        "remote" => {
+            let verb = rest.iter().find(|a| !a.starts_with('-'));
+            return Ok(named > 1 || verb.is_some_and(|v| v == "update"));
+        }
+        "fetch" | "pull" => {}
+        _ => return Ok(false),
+    }
+    if named > 1
+        || rest
+            .iter()
+            .any(|a| a.len() >= 4 && "--all".starts_with(a.as_str()))
+    {
+        return Ok(true);
+    }
+    for a in rest.iter().filter(|a| !a.starts_with('-')) {
+        if config(dir, &format!("remotes.{a}"))?.is_some() {
+            return Ok(true);
+        }
+    }
+    if named > 0 || rest.iter().any(|a| is_http(a) || a == "--no-all") {
+        return Ok(false);
+    }
+    let mut all = git(dir);
+    all.args(["config", "--type=bool", "--get", "fetch.all"]);
+    Ok(output(all)?.as_deref() == Some("true"))
 }
 
 /// Git's own order: `branch.<b>.pushRemote`, `remote.pushDefault`,
@@ -488,6 +534,48 @@ mod tests {
         assert!(err.contains("2 push URLs"), "{err}");
         // A fetch from the same remote is still one repository.
         assert_eq!(url(d, &["fetch"]).unwrap().0, "https://h.example/git/o/r");
+    }
+
+    #[test]
+    fn a_fetch_from_several_remotes_is_refused() {
+        let r = repo();
+        let d = r.path();
+        sh(d, &["config", "remotes.both", "origin upstream"]);
+        let refused = |a: &[&str]| {
+            let err = resolve(d, &args(a)).unwrap_err().to_string();
+            assert!(err.contains("one repository per command"), "{a:?}: {err}");
+        };
+        for a in [
+            &["fetch", "--all"][..],
+            &["fetch", "--al"],
+            &["fetch", "--multiple", "origin", "upstream"],
+            &["fetch", "-m", "origin", "upstream"],
+            &["fetch", "both"],
+            &["pull", "--all"],
+            &["pull", "both"],
+            &["remote", "update"],
+            &["remote", "-v", "update", "both"],
+            &["remote", "show", "origin", "upstream"],
+        ] {
+            refused(a);
+        }
+        // A fetch that names one remote, or opts out, fetches only that one.
+        sh(d, &["config", "fetch.all", "true"]);
+        for a in [&["fetch"][..], &["pull"], &["fetch", "-j", "4"]] {
+            refused(a);
+        }
+        assert_eq!(
+            url(d, &["fetch", "upstream"]).unwrap().0,
+            "https://h.example/git/o/up"
+        );
+        assert_eq!(
+            url(d, &["fetch", "--no-all"]).unwrap().0,
+            "https://h.example/git/o/r"
+        );
+        assert_eq!(
+            url(d, &["remote", "show", "origin"]).unwrap().0,
+            "https://h.example/git/o/r"
+        );
     }
 
     #[test]

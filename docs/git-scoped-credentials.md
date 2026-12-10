@@ -55,6 +55,10 @@ from the one Git contacts:
   the subcommand, or `cd` first.
 - Aliases.
 - A remote with several push or fetch URLs.
+- A fetch that can reach several remotes: `fetch`/`pull --all` or
+  `--multiple`, a `remotes.<group>`, `remote update`, a `remote` command
+  naming several remotes, or a fetch naming no repository under `fetch.all`.
+  Name one remote instead.
 - A URL that a user `insteadOf`/`pushInsteadOf` rule rewrites in a way the
   per-invocation route cannot take over.
 
@@ -65,9 +69,13 @@ scope.
 
 ## Limits
 
-- **Lifetime.** The credential lasts 10 minutes from when `buzz git`
-  starts. Each request still gets a fresh proof. A single smart-HTTP
-  request is bounded at 60 minutes.
+- **Lifetime.** With the Buzz desktop, the handle lasts 10 minutes from
+  when `buzz git` starts. In CI there is no fixed deadline: the launcher's
+  proxy signs for as long as Git runs, and it stops when Git exits. Each
+  request carries the agent's FI assertion, reused until 30 seconds before
+  its `exp` (or half its life, if sooner) and then minted again from the
+  enrollment grant. Either way, each request gets a fresh proof, and a
+  single smart-HTTP request is bounded at 60 minutes.
 - **Scope.** The credential bounds the Git process tree, which includes
   hooks Git runs. It does not bound a shell that already holds
   `BUZZ_CREDENTIAL_PROVIDER` (see `docs/local-credential-provider.md`).
