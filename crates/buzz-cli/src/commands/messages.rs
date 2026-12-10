@@ -229,7 +229,7 @@ fn content_tags(
         let owners: Vec<&Member> = mention.outranked.iter().filter_map(|p| member(p)).collect();
         let meant = matches!(&mention.read, Read::Tag(pk) if member(pk).is_some_and(Member::reads_over_verified));
         match mention.read {
-            _ if !owners.is_empty() && !meant => fixes.push(match owners.as_slice() {
+            _ if !owners.is_empty() && !meant => fixes.push(format!("{}{}", match owners.as_slice() {
                 [owner] => {
                     let name = owner.verified.as_ref().map_or("", |v| v.display_name.as_str());
                     format!(
@@ -245,7 +245,12 @@ fn content_tags(
                         .collect::<Vec<_>>()
                         .join(", "),
                 ),
-            }),
+            }, match &mention.read {
+                Read::Tag(pk) => member(pk).map_or(String::new(), |m| {
+                    format!("; to tag {}, write {}", m.shown_name.as_deref().unwrap_or(pk), m.tagging_name(members))
+                }),
+                _ => String::new(),
+            })),
             Read::Tag(pubkey) => found.tags.push((mention.start, pubkey)),
             Read::Shared(_) if has_explicit_mentions => found.guessed.push(written[1..].to_owned()),
             Read::Shared(pubkeys) => fixes.push(format!(
@@ -439,7 +444,7 @@ async fn resolve_content_mentions(
                         )
                     })
                 })
-                .buffered(READS_IN_FLIGHT)
+                .buffer_unordered(READS_IN_FLIGHT)
                 .try_collect()
                 .await?;
         Ok::<_, CliError>(pages.concat())
@@ -2699,8 +2704,14 @@ mod tests {
             (
                 "@Ada Quill please review",
                 &[],
-                Err("write @Ada Quill ({A})"),
+                Err("write @Ada Quill ({A}); to tag Ada Quill please, write @Ada Quill please ({J})"),
             ),
+            (
+                "@ada quill please review",
+                &[],
+                Err("write @Ada Quill please ({J})"),
+            ),
+            ("@Ada Quill please ({J}) review", &[], Ok(&["J"])),
             ("@AQUILL JR", &[], Ok(&["A"])),
             ("@Hal hi", &[], Ok(&["H"])),
             ("see @aquill.dev nostr:{npub C}", &["C"], Ok(&["C"])),

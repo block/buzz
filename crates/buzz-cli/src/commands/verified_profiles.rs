@@ -101,11 +101,7 @@ pub(crate) async fn discover_authority(client: &BuzzClient) -> Result<Option<Aut
     let raw = match client.get_public("/").await {
         Ok(raw) => raw,
         Err(CliError::Relay { status: 404, .. }) => return Ok(None),
-        Err(e) => {
-            return Err(CliError::Other(format!(
-                "failed to fetch relay info document: {e}"
-            )))
-        }
+        Err(e) => return Err(e),
     };
     let info: Value = serde_json::from_str(&raw)
         .map_err(|e| CliError::Other(format!("relay info document is not JSON: {e}")))?;
@@ -136,7 +132,7 @@ pub(crate) async fn fetch_verified_profiles(
             })?;
             Ok::<_, CliError>((chunk, events))
         })
-        .buffered(READS_IN_FLIGHT)
+        .buffer_unordered(READS_IN_FLIGHT)
         .try_collect::<Vec<_>>()
         .await?;
     let mut verified = HashMap::new();
@@ -562,7 +558,10 @@ mod tests {
             if missing {
                 assert!(found.unwrap().is_none(), "{status} {body}");
             } else {
-                assert!(found.is_err(), "{status} {body}");
+                // Only a rate limit is worth retrying.
+                let error = found.unwrap_err();
+                let retryable = crate::error::is_retryable_error(&error);
+                assert_eq!(retryable, status == 429, "{status} {body}: {error}");
             }
         }
     }
