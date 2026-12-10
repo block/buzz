@@ -529,7 +529,6 @@ async fn insert_event_on(
     let id_bytes = event.id.as_bytes();
     let pubkey_bytes = event.pubkey.to_bytes();
     let sig_bytes = event.sig.serialize();
-    let tags_json = serde_json::to_value(&event.tags)?;
     // Cast chain: nostr Kind (u16) → i32 (Postgres INT column). Safe: all Buzz kinds fit in i32.
     let kind_i32 = event_kind_i32(event);
     let created_at_secs = event.created_at.as_secs() as i64;
@@ -538,7 +537,7 @@ async fn insert_event_on(
     let received_at = Utc::now();
     let d_tag = extract_d_tag(event);
     let not_before = extract_not_before(event);
-    crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
+    crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &event.tags)
         .await?;
     let result = sqlx::query(
         r#"
@@ -552,7 +551,7 @@ async fn insert_event_on(
     .bind(pubkey_bytes.as_slice())
     .bind(created_at)
     .bind(kind_i32)
-    .bind(&tags_json)
+    .bind(sqlx::types::Json(&event.tags))
     .bind(&event.content)
     .bind(sig_bytes.as_slice())
     .bind(received_at)
@@ -1584,9 +1583,33 @@ fn push_artifact_d_tag_predicate(
     qb.push(")");
 }
 
+fn reconstruct_event_from_parts(
+    id_bytes: &[u8],
+    pubkey_bytes: &[u8],
+    created_at_secs: i64,
+    kind_u16: u16,
+    tags: Vec<nostr::Tag>,
+    content: String,
+    sig_bytes: &[u8],
+) -> std::result::Result<nostr::Event, &'static str> {
+    let id = nostr::EventId::from_slice(id_bytes).map_err(|_| "id")?;
+    let pubkey = nostr::PublicKey::from_slice(pubkey_bytes).map_err(|_| "pubkey")?;
+    let created_at_u64 = u64::try_from(created_at_secs).map_err(|_| "created_at")?;
+    let sig = nostr::secp256k1::schnorr::Signature::from_slice(sig_bytes).map_err(|_| "sig")?;
+    Ok(nostr::Event::new(
+        id,
+        pubkey,
+        nostr::Timestamp::from_secs(created_at_u64),
+        nostr::Kind::from_u16(kind_u16),
+        tags,
+        content,
+        sig,
+    ))
+}
+
 pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<StoredEvent>> {
-    let id_bytes: Vec<u8> = row.try_get("id")?;
-    let pubkey_bytes: Vec<u8> = row.try_get("pubkey")?;
+    let id_bytes: &[u8] = row.try_get("id")?;
+    let pubkey_bytes: &[u8] = row.try_get("pubkey")?;
     // Bulk erasure retains an unsigned, hidden structural row. Never reconstruct
     // or expose it as a signed event, even through including-deleted lookups.
     if pubkey_bytes.is_empty() {
@@ -1594,9 +1617,8 @@ pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<S
     }
     let created_at: DateTime<Utc> = row.try_get("created_at")?;
     let kind_i32: i32 = row.try_get("kind")?;
-    let tags_json: serde_json::Value = row.try_get("tags")?;
     let content: String = row.try_get("content")?;
-    let sig_bytes: Vec<u8> = row.try_get("sig")?;
+    let sig_bytes: &[u8] = row.try_get("sig")?;
     let received_at: DateTime<Utc> = row.try_get("received_at")?;
 
     let channel_id: Option<Uuid> = row.try_get("channel_id")?;
@@ -1605,22 +1627,37 @@ pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<S
     let kind_u16 = u16::try_from(kind_i32)
         .map_err(|_| DbError::InvalidData(format!("kind out of u16 range: {kind_i32}")))?;
 
-    let event_json = serde_json::json!({
-        "id": hex::encode(&id_bytes),
-        "pubkey": hex::encode(&pubkey_bytes),
-        "created_at": created_at.timestamp(),
-        "kind": kind_u16,
-        "tags": tags_json,
-        "content": content,
-        "sig": hex::encode(&sig_bytes),
-    });
+    let tags = match row.try_get::<sqlx::types::Json<Vec<nostr::Tag>>, _>("tags") {
+        Ok(sqlx::types::Json(tags)) => tags,
+        Err(err @ sqlx::Error::ColumnDecode { .. }) => {
+            if let sqlx::Error::ColumnDecode { ref source, .. } = err {
+                if let Some(serde_err) = source.downcast_ref::<serde_json::Error>() {
+                    // Do not log raw serde messages that can echo offending row content.
+                    tracing::warn!(
+                        field = "tags",
+                        category = ?serde_err.classify(),
+                        "failed to reconstruct event from DB row",
+                    );
+                    return Ok(None);
+                }
+            }
+            return Err(err.into());
+        }
+        Err(e) => return Err(e.into()),
+    };
 
-    // Avoid the Value → String → parse round-trip: deserialize directly from the Value.
-    let event: nostr::Event = match serde_json::from_value(event_json) {
-        Ok(e) => e,
-        Err(e) => {
-            // serde messages can quote the offending value; keep only its class.
-            tracing::warn!(category = ?e.classify(), "failed to reconstruct event from DB row");
+    let event = match reconstruct_event_from_parts(
+        id_bytes,
+        pubkey_bytes,
+        created_at.timestamp(),
+        kind_u16,
+        tags,
+        content,
+        sig_bytes,
+    ) {
+        Ok(event) => event,
+        Err(field) => {
+            tracing::warn!(field, "failed to reconstruct event from DB row");
             return Ok(None);
         }
     };
@@ -2200,7 +2237,6 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     let id_bytes = event.id.as_bytes();
     let pubkey_bytes = event.pubkey.to_bytes();
     let sig_bytes = event.sig.serialize();
-    let tags_json = serde_json::to_value(&event.tags)?;
     let kind_i32 = event_kind_i32(event);
     let created_at_secs = event.created_at.as_secs() as i64;
     let created_at = DateTime::from_timestamp(created_at_secs, 0)
@@ -2209,7 +2245,7 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     let d_tag = extract_d_tag(event);
     let not_before = extract_not_before(event);
 
-    crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
+    crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &event.tags)
         .await?;
 
     // The relay resolves ancestry before opening this transaction. A bulk
@@ -2243,7 +2279,7 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     .bind(pubkey_bytes.as_slice())
     .bind(created_at)
     .bind(kind_i32)
-    .bind(&tags_json)
+    .bind(sqlx::types::Json(&event.tags))
     .bind(&event.content)
     .bind(sig_bytes.as_slice())
     .bind(received_at)
@@ -4244,6 +4280,91 @@ mod scope_rejection_tests {
             panic!("a scope for another channel is not the request channel");
         };
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
+}
+
+#[cfg(test)]
+mod row_reconstruction_tests {
+    use super::reconstruct_event_from_parts;
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    #[test]
+    fn direct_row_reconstruction_matches_signed_event_and_rejects_corrupt_fields() {
+        let keys = Keys::generate();
+        let original = EventBuilder::new(Kind::Custom(9), "hello direct bytes")
+            .tags([
+                Tag::parse(["h", "00000000-0000-0000-0000-000000000001"]).unwrap(),
+                Tag::parse(["p", &keys.public_key().to_hex()]).unwrap(),
+            ])
+            .sign_with_keys(&keys)
+            .expect("sign");
+
+        let tags: Vec<Tag> = original.tags.iter().cloned().collect();
+        let rebuilt = reconstruct_event_from_parts(
+            original.id.as_bytes(),
+            &original.pubkey.to_bytes(),
+            original.created_at.as_secs() as i64,
+            original.kind.as_u16(),
+            tags.clone(),
+            original.content.clone(),
+            &original.sig.serialize(),
+        )
+        .expect("valid parts reconstruct");
+
+        assert_eq!(rebuilt, original);
+        assert_eq!(
+            serde_json::to_string(&rebuilt).unwrap(),
+            serde_json::to_string(&original).unwrap()
+        );
+
+        assert_eq!(
+            reconstruct_event_from_parts(
+                &[0u8; 31],
+                &original.pubkey.to_bytes(),
+                original.created_at.as_secs() as i64,
+                9,
+                tags.clone(),
+                String::new(),
+                &original.sig.serialize(),
+            ),
+            Err("id")
+        );
+        assert_eq!(
+            reconstruct_event_from_parts(
+                original.id.as_bytes(),
+                &[0u8; 31],
+                original.created_at.as_secs() as i64,
+                9,
+                tags.clone(),
+                String::new(),
+                &original.sig.serialize(),
+            ),
+            Err("pubkey")
+        );
+        assert_eq!(
+            reconstruct_event_from_parts(
+                original.id.as_bytes(),
+                &original.pubkey.to_bytes(),
+                -1,
+                9,
+                tags.clone(),
+                String::new(),
+                &original.sig.serialize(),
+            ),
+            Err("created_at")
+        );
+        assert_eq!(
+            reconstruct_event_from_parts(
+                original.id.as_bytes(),
+                &original.pubkey.to_bytes(),
+                original.created_at.as_secs() as i64,
+                9,
+                tags,
+                String::new(),
+                &[0u8; 63],
+            ),
+            Err("sig")
+        );
     }
 }
 

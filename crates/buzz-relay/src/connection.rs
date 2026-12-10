@@ -1302,7 +1302,7 @@ async fn recv_loop(
                             break;
                         }
                         trace!(len = text.len(), "frame received");
-                        let frame = handle_text_message(text.to_string(), Arc::clone(&conn), Arc::clone(&state));
+                        let frame = handle_text_message(text, Arc::clone(&conn), Arc::clone(&state));
                         if let Some(task) = run_frame(frame, &cancel).await {
                             return (ws_recv, Some(task));
                         }
@@ -1327,7 +1327,7 @@ async fn recv_loop(
                         // Binary frames: attempt UTF-8 decode and treat as text. Some clients
                         // (notably certain Nostr libraries) send text payloads in binary frames.
                         // NIP-01 is text-only, but accepting binary is a common relay extension.
-                        if let Ok(text) = String::from_utf8(bytes.to_vec()) {
+                        if let Ok(text) = axum::extract::ws::Utf8Bytes::try_from(bytes) {
                             let frame = handle_text_message(text, Arc::clone(&conn), Arc::clone(&state));
                             if let Some(task) = run_frame(frame, &cancel).await {
                                 return (ws_recv, Some(task));
@@ -1401,7 +1401,11 @@ pub(crate) async fn await_client_close(mut ws_recv: futures_util::stream::SplitS
     }
 }
 
-async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Arc<AppState>) {
+async fn handle_text_message(
+    text: impl std::ops::Deref<Target = str>,
+    conn: Arc<ConnectionState>,
+    state: Arc<AppState>,
+) {
     // B2: Frame admission fence. If the connection's NIP-FI session has already
     // expired (cancel fired by the expiry task), drop this frame before any
     // handler dispatch. This closes the window where a buffered EVENT/REQ/AUTH
