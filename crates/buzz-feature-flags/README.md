@@ -145,7 +145,9 @@ zero and pick the first positive-weight variation.
   exception: an operational limit (a concurrency cap) may be set by a flag
   when the flag can only *tighten* it. The consumer clamps the value to a
   ceiling fixed at startup, and a missing, non-positive or unavailable value
-  means the ceiling. Shedding under such a limit must be retryable.
+  means the ceiling. Shedding under such a limit must be retryable. Likewise,
+  a flag may pause background work whose queue is durable (the search
+  indexer), when pausing loses nothing and the default runs it.
 - Flags must not weaken authorization, tenant isolation, ordering guarantees,
   transaction/consistency behavior, or schema invariants.
 - Declared defaults choose the established safe path.

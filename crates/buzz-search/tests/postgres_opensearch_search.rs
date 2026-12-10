@@ -48,6 +48,8 @@ search_suite_tests! {
     fn prefix_mode_preserves_storage_level_privacy_exclusions,
 }
 
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_core::CommunityId;
@@ -56,10 +58,13 @@ use buzz_db::search_outbox::SearchDocument;
 use buzz_db::user_deletion::content_batches::ContentBatchOptions;
 use buzz_db::user_deletion::ExecutionMode;
 use buzz_db::{search_outbox, Db, DbConfig, Scope, SearchIndexerPool};
+use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
 use buzz_search::generations::{self, Retired};
-use buzz_search::indexer::{Indexer, IndexerError};
+use buzz_search::indexer::{Indexer, IndexerError, WORKERS_GAUGE};
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex, MAPPING_VERSION};
-use buzz_search::SearchService;
+use buzz_search::{
+    SearchService, BACKFILL_ENABLED_FLAG, INDEXER_ENABLED_FLAG, INDEXER_WORKERS_FLAG,
+};
 use nostr::{Event, Keys};
 use opensearch::http::transport::Transport;
 use opensearch::indices::{IndicesCreateParts, IndicesExistsParts};
@@ -279,6 +284,260 @@ async fn the_lease_holder_indexes_while_the_serving_pool_is_full() {
             .expect("insert");
         wait_until_indexed(&db, &index).await;
     }
+
+    task.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// The relay's indexer flags, changeable while the indexer runs, like a
+/// LaunchDarkly flag. They answer only the process context.
+struct LiveIndexerFlags {
+    indexing: AtomicBool,
+    backfill: AtomicBool,
+    workers: AtomicI64,
+}
+
+impl LiveIndexerFlags {
+    /// Every flag at its default.
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            indexing: AtomicBool::new(true),
+            backfill: AtomicBool::new(true),
+            workers: AtomicI64::new(0),
+        })
+    }
+}
+
+impl FlagEvaluator for LiveIndexerFlags {
+    fn evaluate_bool(&self, flag: BooleanFlag, context: &EvaluationContext) -> bool {
+        assert_eq!(*context, EvaluationContext::for_process());
+        if flag == INDEXER_ENABLED_FLAG {
+            self.indexing.load(Ordering::SeqCst)
+        } else if flag == BACKFILL_ENABLED_FLAG {
+            self.backfill.load(Ordering::SeqCst)
+        } else {
+            flag.default()
+        }
+    }
+
+    fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64 {
+        assert_eq!(*context, EvaluationContext::for_process());
+        if flag == INDEXER_WORKERS_FLAG {
+            self.workers.load(Ordering::SeqCst)
+        } else {
+            flag.default()
+        }
+    }
+}
+
+async fn wait_until_leading(leading: &AtomicBool) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !leading.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the indexer takes the lease");
+}
+
+/// While `buzz.relay.search.indexer-enabled` is off, the lease holder keeps
+/// the lease but neither records an index nor indexes: a new row stays
+/// queued. Turning the flag back on indexes it, with no restart.
+/// Mutation: ignore `settings.indexing` in `run` → RED (the row is indexed
+/// while paused).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_paused_indexer_keeps_the_lease_and_the_queue() {
+    let db = sync_db().await;
+    let (index, _) = sync_index().await;
+    let community = search_suite::mk_community(db.pool(), "paused.example").await;
+    let keys = Keys::generate();
+    let flags = LiveIndexerFlags::new();
+    flags.indexing.store(false, Ordering::SeqCst);
+    let indexer = Indexer::new(db.clone(), index.clone())
+        .with_new_index_settle(Duration::ZERO)
+        .with_flags(flags.clone());
+    let leading = indexer.leading();
+    let task = tokio::spawn(indexer.run());
+    wait_until_leading(&leading).await;
+
+    let queued = message(&keys, "pauseword queued");
+    db.insert_event(Scope::Home(community), &queued)
+        .await
+        .expect("insert");
+    // Longer than a poll interval: an indexing lease holder drains it.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        search_outbox::depth(db.pool()).await.expect("depth"),
+        1,
+        "a paused indexer indexed the row"
+    );
+    assert!(
+        leading.load(Ordering::Relaxed),
+        "a paused indexer kept the lease"
+    );
+    assert!(
+        buzz_db::search_index::active(db.pool())
+            .await
+            .expect("read generations")
+            .is_none(),
+        "a paused indexer recorded an index"
+    );
+
+    flags.indexing.store(true, Ordering::SeqCst);
+    wait_until_indexed(&db, &index).await;
+    let service = SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        index.clone(),
+    );
+    assert_eq!(
+        find(&service, community, "pauseword").await,
+        vec![*queued.id.as_bytes()]
+    );
+
+    task.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// While `buzz.relay.search.backfill-enabled` is off, stored messages are not
+/// queued, and the backfill is not reported complete, but a new message is
+/// indexed. Turning the flag back on backfills them, with no restart.
+/// Mutation: backfill in `pass` whatever the flag says → RED (the stored
+/// messages are found while paused).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_paused_backfill_still_indexes_new_messages() {
+    let db = unsynced_db().await;
+    let (index, _) = sync_index().await;
+    let community = search_suite::mk_community(db.pool(), "backfill-paused.example").await;
+    let keys = Keys::generate();
+    for n in 0..3 {
+        db.insert_event(
+            Scope::Home(community),
+            &message_at(&keys, &format!("histword {n}"), -10 - n),
+        )
+        .await
+        .expect("insert");
+    }
+    db.enable_search_outbox().await.expect("enable outbox");
+    let flags = LiveIndexerFlags::new();
+    flags.backfill.store(false, Ordering::SeqCst);
+    let indexer = Indexer::new(db.clone(), index.clone())
+        .with_new_index_settle(Duration::ZERO)
+        .with_flags(flags.clone());
+    let leading = indexer.leading();
+    let task = tokio::spawn(indexer.run());
+    wait_until_leading(&leading).await;
+
+    // A pass backfills before it drains, so once this row is indexed a
+    // backfill would have queued the stored messages too.
+    let live = message(&keys, "histword live");
+    db.insert_event(Scope::Home(community), &live)
+        .await
+        .expect("insert");
+    wait_until_indexed(&db, &index).await;
+    let service = SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        index.clone(),
+    )
+    .with_index_registry(db.search_index_store());
+    assert_eq!(
+        find(&service, community, "histword").await,
+        vec![*live.id.as_bytes()]
+    );
+    let remaining = buzz_db::search_backfill::remaining(db.pool(), active_generation(&db).await)
+        .await
+        .expect("remaining");
+    assert_eq!(remaining, 1, "a paused backfill reads as incomplete");
+
+    flags.backfill.store(true, Ordering::SeqCst);
+    wait_until_found(&db, &index, &service, community, "histword", 4).await;
+    let remaining = buzz_db::search_backfill::remaining(db.pool(), active_generation(&db).await)
+        .await
+        .expect("remaining");
+    assert_eq!(remaining, 0);
+
+    task.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// `buzz.relay.search.indexer-workers` lowers the drain workers below the
+/// startup count, and `0` restores it; the gauge reports the count in
+/// effect. With one worker in effect, nothing else is indexed while the
+/// cluster holds one bulk request, though four communities have rows queued.
+/// Mutation: drain with the startup count instead of the flag's → RED (other
+/// workers index while the request is held).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_workers_flag_lowers_the_drain_workers() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let workers_gauge = || {
+        scrape.render().lines().find_map(|line| {
+            line.strip_prefix(&format!("{WORKERS_GAUGE} "))
+                .map(str::to_owned)
+        })
+    };
+
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    let proxy = Proxy::start().await;
+    let keys = Keys::generate();
+    for n in 0..4 {
+        let community =
+            search_suite::mk_community(db.pool(), &format!("workers-{n}.example")).await;
+        for m in 0..3 {
+            db.insert_event(
+                Scope::Home(community),
+                &message(&keys, &format!("workerword {n} {m}")),
+            )
+            .await
+            .expect("insert");
+        }
+    }
+    let (arrived, held) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    proxy
+        .set(Bulk::Hold {
+            arrived,
+            release: released,
+        })
+        .await;
+    let flags = LiveIndexerFlags::new();
+    flags.workers.store(1, Ordering::SeqCst);
+    let task = tokio::spawn(
+        Indexer::new(db.clone(), proxy.index(&prefix))
+            .with_workers(4)
+            .with_batch_size(1)
+            .with_new_index_settle(Duration::ZERO)
+            .with_flags(flags.clone())
+            .run(),
+    );
+    tokio::time::timeout(Duration::from_secs(30), held)
+        .await
+        .expect("a bulk request arrives")
+        .expect("arrived signal");
+    let queued = search_outbox::depth(db.pool()).await.expect("depth");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        search_outbox::depth(db.pool()).await.expect("depth"),
+        queued,
+        "another worker indexed while the only one in effect was held"
+    );
+    assert_eq!(workers_gauge().as_deref(), Some("1"));
+    release.send(()).expect("release the held request");
+    wait_until_indexed(&db, &index).await;
+
+    flags.workers.store(0, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while workers_gauge().as_deref() != Some("4") {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("0 restores the startup count");
 
     task.abort();
     index.delete().await.expect("delete index");

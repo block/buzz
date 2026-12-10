@@ -11,7 +11,7 @@ messages stored before it was set. Searches run on Postgres unless the
 | `BUZZ_OPENSEARCH_USERNAME`, `BUZZ_OPENSEARCH_PASSWORD` | Optional basic auth. Set both or neither. |
 | `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | Optional AWS SigV4 request signing, for Amazon OpenSearch Service: `es` for a managed domain, `aoss` for a Serverless collection. Unset turns signing off. Not combined with basic auth. |
 | `BUZZ_OPENSEARCH_AWS_REGION` | Region to sign for. Defaults to `AWS_REGION`, then `AWS_DEFAULT_REGION`. Signing needs one of them. |
-| `BUZZ_SEARCH_INDEXER_WORKERS` | Indexer workers on the relay that holds the lease: 1 to 32, default 1. Each holds one connection, in an open transaction, for the length of a bulk request. The connections come from the indexer's own writer pool, not `BUZZ_DB_POOL_SIZE`, so a slow cluster never takes connections from serving writes. That pool allows the workers plus two (the lease holder's other queries and the outbox depth sampler) and opens connections only on the relay that holds the lease. A relay that loses the lease keeps its idle ones until the pool's reaper finds them older than `BUZZ_DB_MAX_LIFETIME_SECS` or idle for 10 minutes; the reaper runs every `BUZZ_DB_MAX_LIFETIME_SECS` or every 10 minutes, whichever is shorter, so with the default 300-second lifetime they close within about 10 minutes. Budget Postgres `max_connections` for up to that many writer connections beyond `BUZZ_DB_POOL_SIZE` on the lease holder, and on the previous one until its connections close. |
+| `BUZZ_SEARCH_INDEXER_WORKERS` | Indexer workers on the relay that holds the lease: 1 to 32, default 1. Each holds one connection, in an open transaction, for the length of a bulk request. The connections come from the indexer's own writer pool, not `BUZZ_DB_POOL_SIZE`, so a slow cluster never takes connections from serving writes. That pool allows the workers plus two (the lease holder's other queries and the outbox depth sampler) and opens connections only on the relay that holds the lease. A relay that loses the lease keeps its idle ones until the pool's reaper finds them older than `BUZZ_DB_MAX_LIFETIME_SECS` or idle for 10 minutes; the reaper runs every `BUZZ_DB_MAX_LIFETIME_SECS` or every 10 minutes, whichever is shorter, so with the default 300-second lifetime they close within about 10 minutes. Budget Postgres `max_connections` for up to that many writer connections beyond `BUZZ_DB_POOL_SIZE` on the lease holder, and on the previous one until its connections close. The `buzz.relay.search.indexer-workers` flag can lower the count while the relay runs, never raise it ([Controlling the indexer at runtime](#controlling-the-indexer-at-runtime)). |
 
 ## AWS request signing
 
@@ -42,7 +42,10 @@ load that takes too long but does not stop a helper that hangs.
    only its own writes, so one without the setting leaves the index without
    the messages it stores and with the ones it deletes. A relay with it
    refuses to start before the migrations have run. The backfill starts with
-   the first relay to hold the lease.
+   the first relay to hold the lease. To queue writes before anything is
+   indexed, set `buzz.relay.search.indexer-enabled` to `false` before this
+   deploy and back to `true` when indexing should start
+   ([Controlling the indexer at runtime](#controlling-the-indexer-at-runtime)).
 
 If a relay without the setting ran after the backfill started, wait until
 every relay has it, then replace the index while searches run on
@@ -232,7 +235,9 @@ mapping version, and a relay of another version refuses to write it.
    command again. It refuses the active generation. Until a generation is
    retired, community deletion keeps purging its index.
 
-To pause indexing, unset `BUZZ_OPENSEARCH_URL` and restart the relays. Queued
+To pause indexing without a restart, set `buzz.relay.search.indexer-enabled`
+to `false` ([Controlling the indexer at runtime](#controlling-the-indexer-at-runtime)).
+To turn it off for good, unset `BUZZ_OPENSEARCH_URL` and restart the relays. Queued
 rows stay until it is back on. Keep `BUZZ_OPENSEARCH_URL` (and its auth or
 SigV4 settings) configured on `buzz-admin deletions` while the index still
 exists: once indexing has ever run, the database marks the index as maintained
@@ -281,6 +286,62 @@ restore or cut-over:
 psql -c "SELECT setval('search_index_version', GREATEST((SELECT last_value FROM search_index_version) + 1000000000000, 10000000000000000 + (EXTRACT(EPOCH FROM now())::bigint * 1000000)))"
 ```
 
+## Controlling the indexer at runtime
+
+Three flags, evaluated in the process (`relay`) context, steer the relay
+that holds the indexer lease. It reads them at the start of every pass, so a
+change applies within about 15 seconds (one pass of up to 10 seconds plus the
+5-second poll), plus the flag provider's own delay, with no restart. A pass
+already running finishes under the values it started with; no claim in
+flight is cancelled. Unset, unreadable or deleted flags, and a provider that
+is unavailable or panics, mean the defaults. The `environment` provider is
+read only at startup.
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `buzz.relay.search.indexer-workers` | `0` | A positive value sets the drain workers, clamped to `BUZZ_SEARCH_INDEXER_WORKERS`. `0`, a negative value or no value means `BUZZ_SEARCH_INDEXER_WORKERS`. It also scales the backfill bound (two batches queued per worker) and each batch's share of a community's queue. |
+| `buzz.relay.search.backfill-enabled` | `true` | `false` pauses backfill. |
+| `buzz.relay.search.indexer-enabled` | `true` | `false` pauses all indexing. |
+
+`BUZZ_SEARCH_INDEXER_WORKERS` stays the ceiling because the indexer's pool is
+sized from it. To ramp throughput without restarts, deploy with a high
+ceiling (up to 32, after budgeting the connections above) and
+`buzz.relay.search.indexer-workers` at `1`, then raise the flag step by step
+while you watch `buzz_search_indexed_documents_total`, the cluster's load and
+throttling (`buzz_search_indexer_throttled_total`). Set it back to `0` to run
+at the ceiling.
+
+**Backfill paused.** No `search_backfill` step runs: neither into `active`
+nor into a blue/green `building` generation, so the stored messages of a
+community not yet backfilled are not queued. Everything else continues: rows
+already queued (backfill rows included), live inserts, edits and deletes,
+dual writes to a `building` generation, parked retries, and creating a
+recorded generation's index. Nothing reports the backfill complete while it
+is paused: `buzz_search_backfill_remaining_communities` and
+`buzz-admin search-index list` keep the communities left, so
+`search-index start` (which needs `active`'s backfill complete) and
+`promote` (which needs `building`'s) refuse unless overridden.
+
+**Indexing paused.** The lease holder sends nothing to OpenSearch: no index
+check, adoption or creation (a deployment with no index yet gets none), no
+backfill, drain or parked retry. It keeps the lease, so no other relay takes
+over, and checks the lease and the flags every poll. Writes keep queueing in
+`search_outbox`; nothing is lost, and the queue drains once the flag is back
+on. `buzz_search_outbox_depth`, `buzz_search_index_lag_seconds`,
+`buzz_search_outbox_parked`, `buzz_search_building_outbox_depth` and
+`buzz_search_backfill_remaining_communities` keep reporting, so the queue's
+growth stays visible. `buzz_search_index_unavailable` reads `0`, as on a relay
+without the lease, because the index is not checked. Blue/green `promote`
+refuses while rows tagged for the `building` generation, or live rows older
+than its lag limit, wait in the queue. Community deletion does not depend on
+the indexer: it purges and verifies the index itself, a paused indexer holds
+no batch for its quiesce step to wait for, and the community's queued rows
+are deleted with its other data.
+
+Use it to turn on outbox writes before indexing starts, and to stop indexing
+while OpenSearch is unhealthy. Alert on `buzz_search_indexer_enabled` being
+`0` for longer than intended.
+
 ## What to watch
 
 | Metric | Act when |
@@ -299,6 +360,13 @@ psql -c "SELECT setval('search_index_version', GREATEST((SELECT last_value FROM 
 | `buzz_search_requests_total{backend="opensearch", outcome="error"}` | It rises: at `2` each one is a failed search. `outcome="timeout"` counts the searches that ran out of time apart. |
 | `buzz_search_opensearch_skipped_total` | Searches at `1` or `2` that ran on Postgres anyway, by `reason`. `unindexed_kinds` is a search naming a kind the index does not hold (people search) or no kinds, and `unsupported_syntax` a full-text search with a `"phrase"`, a `-word` exclusion or `or`, which the index does not parse yet. `shadow_busy` rising means shadows are being dropped because 32 are already in flight. |
 | `buzz_search_backend_flag_invalid_total` | It is not zero: `buzz.relay.search.backend` holds a value other than `0`, `1` or `2`, which means `0`. |
+| `buzz_search_indexer_workers` | The drain workers in effect: `BUZZ_SEARCH_INDEXER_WORKERS`, lowered by `buzz.relay.search.indexer-workers`. Plot it beside `buzz_search_indexed_documents_total`. It reports the setting even while indexing is paused. |
+| `buzz_search_indexer_enabled` | It is `0` for longer than intended: `buzz.relay.search.indexer-enabled` pauses all indexing, and the queue grows. |
+| `buzz_search_backfill_enabled` | It is `0` for longer than intended: `buzz.relay.search.backfill-enabled` pauses backfill. |
+
+Only the indexer lease holder sets the last three, every pass and every
+poll while paused; a relay that loses the lease sets them to `0`, and other
+relays never set them. Read them with `max` across relays.
 
 None of these metrics has a community label except `buzz_search_outbox_parked`,
 which has a series only for a community with parked rows (one whose rows
