@@ -196,12 +196,14 @@ async fn admitted(
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut *tx)
         .await?;
-    // Serving writers already hold the shared form of this lock. Keep the
-    // exclusive section short: at most one bounded batch, never the whole run.
-    // This lock no longer keeps replies and reactions off the events a batch
-    // erases: their writers lock the event `FOR KEY SHARE`, and the batch locks
-    // it `FOR UPDATE` (`grouped::execute`). It still orders the outbox check
-    // below against an indexer's first read.
+    // Serving writers hold the shared form of this lock, so taking it
+    // exclusive keeps every writer out of the community while the batch runs:
+    // that is the exclusion in force today. Keep the section short: at most one
+    // bounded batch, never the whole run. The batch does not depend on it for
+    // replies and reactions: their writers lock the event they name
+    // `FOR KEY SHARE` and the batch locks it `FOR UPDATE` (`grouped::execute`),
+    // which `parent_locks_postgres_tests` proves with this lock bypassed. The
+    // lock still orders the outbox check below against an indexer's first read.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(crate::deletion::community_deletion_lock_key(
             crate::CommunityId::from_uuid(community),

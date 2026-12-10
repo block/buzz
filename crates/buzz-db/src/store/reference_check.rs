@@ -156,7 +156,10 @@ pub(crate) async fn require_workflow_run(
 /// it wait.
 ///
 /// `events` is partitioned by `created_at`. The key includes it, so Postgres
-/// prunes to the one partition before it locks.
+/// prunes to the one partition before it locks. The statement is not cached
+/// (`.persistent(false)`): on PostgreSQL 16 a cached statement may switch to a
+/// generic plan, which takes a relation lock on every partition before runtime
+/// pruning. An unnamed statement is planned with its bound parameters.
 ///
 /// The caller decides what a missing row means. Call it after the child row's
 /// write, as a foreign key's check runs: a transaction that locks the child
@@ -177,6 +180,7 @@ pub(crate) async fn lock_event(
     .bind(event_id)
     .bind(created_at)
     .bind(live_only)
+    .persistent(false)
     .fetch_optional(conn)
     .await?
     .is_some())

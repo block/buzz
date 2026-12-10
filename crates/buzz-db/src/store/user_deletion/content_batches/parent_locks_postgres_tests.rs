@@ -455,7 +455,7 @@ async fn reaction_writer_holds_no_target_lock_while_it_waits_for_its_reaction_ro
 }
 
 /// `lock_event` names the partition key, so Postgres locks one monthly
-/// partition, and `live_only` refuses a soft-deleted row.
+/// partition even when the plan cache is forced generic, and `live_only` refuses a soft-deleted row.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn lock_event_locks_one_partition_and_honors_live_only() {
@@ -476,6 +476,14 @@ async fn lock_event_locks_one_partition_and_honors_live_only() {
     )
     .await
     .unwrap();
+    // Force a generic plan: a cached statement would take a relation lock on
+    // every `events` partition before pruning on PostgreSQL 16. The helper's
+    // unnamed statement is planned with its parameters, so only the target
+    // partition is locked. Removing `.persistent(false)` fails this test.
+    sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+        .execute(tx.conn())
+        .await
+        .unwrap();
     let created = timestamp(&january);
     let locked = crate::store::reference_check::lock_event(
         tx.conn(),
