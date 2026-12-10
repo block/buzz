@@ -195,8 +195,8 @@ impl Member {
 struct ContentTags {
     /// Each `@` that shows as a member's tag, with that member's pubkey.
     tags: Vec<(usize, String)>,
-    /// Whether some `@word` names no one, or several people.
-    guessed: bool,
+    /// Each `@word` that names no one, or several people, without its `@`.
+    guessed: Vec<String>,
 }
 
 /// The members a message's `@name`s tag, read with the desktop renderer's
@@ -234,7 +234,7 @@ fn content_tags(
                 ));
             }
             Read::Tag(pubkey) => found.tags.push((mention.start, pubkey)),
-            Read::Shared(_) if has_explicit_mentions => found.guessed = true,
+            Read::Shared(_) if has_explicit_mentions => found.guessed.push(written[1..].to_owned()),
             Read::Shared(pubkeys) => fixes.push(format!(
                 "'{written}' names several members; write one of {}",
                 pubkeys
@@ -255,7 +255,7 @@ fn content_tags(
                     m.tagging_name(members)
                 )),
                 None if !content[at..].starts_with(mention_render::word) => {}
-                None if has_explicit_mentions => found.guessed = true,
+                None if has_explicit_mentions => found.guessed.push(written[1..].to_owned()),
                 None => fixes.push(format!(
                     "mention '{written}' does not match a current channel member; write the person's @username, or nostr:npub… for anyone else"
                 )),
@@ -298,8 +298,8 @@ fn written_len(rest: &str) -> usize {
 
 /// Refuse a message whose tags the desktop would not show as written: an
 /// `@name` picked for a member that doesn't show as their tag among the
-/// tagged people, or, beside a guessed `@word`, an explicit recipient
-/// with no tag in the text.
+/// tagged people, or an explicit recipient with no tag in the text beside
+/// a guessed `@word` that starts one of their names, in any case.
 fn check_rendered_tags(
     content: &str,
     members: &[Member],
@@ -331,18 +331,25 @@ fn check_rendered_tags(
             ));
         }
     }
-    if found.guessed {
-        for pubkey in explicit {
-            if let (false, false, Some(m)) = (
-                shows(None, pubkey),
-                uri_pubkeys.contains(pubkey),
-                member(pubkey),
-            ) {
-                fixes.push(format!(
-                    "--mention {pubkey} has no tag in the text; to tag them write {}",
-                    m.tagging_name(members)
-                ));
-            }
+    let could_name = |m: &&Member| {
+        let names = m
+            .rendered_names()
+            .into_iter()
+            .chain(m.kind0_name.as_deref());
+        names
+            .flat_map(|n| found.guessed.iter().map(move |w| (n, w)))
+            .any(|(name, word)| mention_render::ci_len(name, word).is_some())
+    };
+    for pubkey in explicit {
+        if let (false, false, Some(m)) = (
+            shows(None, pubkey),
+            uri_pubkeys.contains(pubkey),
+            member(pubkey).filter(could_name),
+        ) {
+            fixes.push(format!(
+                "--mention {pubkey} has no tag in the text; to tag them write {}",
+                m.tagging_name(members)
+            ));
         }
     }
     refuse(fixes)
@@ -2558,12 +2565,12 @@ mod tests {
     /// "Ada"), Bea's kind:0 also says "Ada Quill", two people say "Sam",
     /// Émile is verified as "Émile Ñuñez" / `emile`, Finn's kind:0 says
     /// "aquill jr", Hal's says " " then "Hal", and Ida's and Jo's say
-    /// "Ada Quill," and "Ada Quill please". `{X}` stands for X's hex
+    /// "Ada Quill," and "Ada Quill please", and Kit's says "aquill please". `{X}` stands for X's hex
     /// pubkey and `{10 X}` for its first 10 characters; Gil is not a member.
     #[tokio::test]
     async fn send_tags_what_the_desktop_shows_and_refuses_the_rest() {
         let authority = Keys::generate();
-        let keys: Vec<(&str, Keys)> = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
+        let keys: Vec<(&str, Keys)> = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K"]
             .into_iter()
             .map(|k| (k, Keys::generate()))
             .collect();
@@ -2587,7 +2594,7 @@ mod tests {
             let content = json!({ "display_name": " ", "name": name }).to_string();
             signed(keys, 0, &content, vec![])
         };
-        let members: Vec<String> = ["A", "B", "C", "D", "E", "F", "H", "I", "J"]
+        let members: Vec<String> = ["A", "B", "C", "D", "E", "F", "H", "I", "J", "K"]
             .map(hex)
             .to_vec();
         let mut member_tags = vec![vec!["d", SEND_TEST_CHANNEL]];
@@ -2602,6 +2609,7 @@ mod tests {
             kind0("H", "Hal"),
             kind0("I", "Ada Quill,"),
             kind0("J", "Ada Quill please"),
+            kind0("K", "aquill please"),
             verified_profile(&authority, &hex("A"), "aquill", "Ada Quill"),
             verified_profile(&authority, &hex("E"), "emile", "Émile Ñuñez"),
         ];
@@ -2638,6 +2646,9 @@ mod tests {
             ("hi @Ada Quill", &[], Ok(&["A"])),
             ("hi @Ada Quill ({10 B})", &[], Ok(&["B"])),
             ("@aquill jr", &[], Ok(&["A"])),
+            ("@aquill Please review", &[], Ok(&["A"])),
+            ("@AQUILL please review", &[], Ok(&["A"])),
+            ("bump @types/node", &["A"], Ok(&["A"])),
             (
                 "@Ada Quill, please review",
                 &[],
@@ -2677,12 +2688,13 @@ mod tests {
                 &[],
                 Err("'@Bill' does not match a current channel member"),
             ),
+            ("hey @Bill", &["A"], Ok(&["A"])),
             (
-                "hey @Bill",
+                "hey @Ad",
                 &["A"],
                 Err("--mention {A} has no tag in the text; to tag them write @aquill"),
             ),
-            ("hey (@Bill)", &["A"], Err("--mention {A} has no tag")),
+            ("hey (@aq)", &["A"], Err("--mention {A} has no tag")),
         ];
         for (text, explicit, expected) in cases {
             published.lock().unwrap().clear();
