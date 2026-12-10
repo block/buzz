@@ -1,72 +1,118 @@
 //! Which `@name`s in a message the desktop renders as a person's tag.
 //!
 //! A port of `profileMentionParts` in buzz-app's
-//! `src/features/messages/profile-mentions.ts`, so `messages send` can refuse
-//! an `@name` that would notify someone but show as plain text. It keeps the
-//! renderer's rules: exact case for names, any case for a verified username,
-//! a hyphen or `.word` continuing a username, the ` (<64-hex pubkey>)`
-//! namesake qualifier, and its code, link and URL exclusions.
+//! `src/features/messages/profile-mentions.ts`. `messages send` both picks
+//! its tags and checks them with this one scanner, so what it tags and what
+//! it refuses can't disagree. It keeps the renderer's rules: exact case for
+//! names, any case for a verified username, a hyphen or `.word` continuing a
+//! username, the ` (<64-hex pubkey>)` namesake qualifier, and its code, link
+//! and URL exclusions. Case folds per character on both sides.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeSet;
 
-/// A tagged person as the renderer knows them.
+/// A person as the renderer knows them.
 pub(super) struct Person<'a> {
     /// Lowercase hex pubkey.
     pub pubkey: &'a str,
-    /// Every name their tag binds by: their shown name and verified names.
+    /// Every name their tag binds by.
     pub names: Vec<&'a str>,
     /// Their checked verified username.
     pub handle: Option<&'a str>,
 }
 
-/// The tags `text` renders among `people`: each one's `@` offset and pubkey.
-pub(super) fn bound_mentions(text: &str, people: &[Person<'_>]) -> Vec<(usize, String)> {
-    let mut names: Vec<(&str, HashSet<&str>)> = Vec::new();
-    let mut handles: HashMap<String, HashSet<&str>> = HashMap::new();
+/// One `@` the renderer could read as a mention.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Mention {
+    /// The `@` offset.
+    pub start: usize,
+    pub read: Read,
+    /// The pubkey of a verified person whose username reads at `start` but
+    /// whose tag loses to a longer name.
+    pub lost_handle: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Read {
+    /// Shows as this person's tag.
+    Tag(String),
+    /// Names these people, so shows as no one's tag.
+    Shared(Vec<String>),
+    /// Stays text: a name read in the wrong case, or followed by the
+    /// qualifier of a key none of its holders has.
+    Literal { qualifier: Option<String> },
+    /// Reads no one's name.
+    Unknown,
+}
+
+struct Name<'a> {
+    text: &'a str,
+    chars: usize,
+    keys: BTreeSet<&'a str>,
+}
+
+/// Every mention `text` shows among `people`, in order.
+pub(super) fn read_mentions(text: &str, people: &[Person<'_>]) -> Vec<Mention> {
+    let mut names: Vec<Name<'_>> = Vec::new();
+    let mut handles: Vec<Name<'_>> = Vec::new();
+    fn add<'a>(list: &mut Vec<Name<'a>>, name: &'a str, pubkey: &'a str, exact: bool) {
+        let same = |known: &Name<'_>| {
+            if exact {
+                known.text == name
+            } else {
+                ci_len(known.text, name) == Some(known.text.len())
+            }
+        };
+        match list.iter_mut().find(|known| same(known)) {
+            Some(known) => {
+                known.keys.insert(pubkey);
+            }
+            None => list.push(Name {
+                text: name,
+                chars: name.chars().count(),
+                keys: BTreeSet::from([pubkey]),
+            }),
+        }
+    }
     for person in people {
         if let Some(handle) = person.handle {
-            handles
-                .entry(handle.to_lowercase())
-                .or_default()
-                .insert(person.pubkey);
+            add(&mut handles, handle, person.pubkey, false);
         }
         for name in person.names.iter().copied() {
-            if name.is_empty() || name.contains(['\r', '\n']) {
-                continue;
-            }
-            match names.iter_mut().find(|(known, _)| *known == name) {
-                Some((_, keys)) => {
-                    keys.insert(person.pubkey);
-                }
-                None => names.push((name, HashSet::from([person.pubkey]))),
+            if !name.is_empty() && !name.contains(['\r', '\n']) {
+                add(&mut names, name, person.pubkey, true);
             }
         }
     }
-    // Every username continues past a hyphen, so none names anyone before one.
-    let usernames: HashSet<&String> = handles.keys().collect();
     // Ambiguous long names still consume their span, never a shorter prefix.
-    names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
-
-    let ci = |at: usize, name: &str| {
-        text.get(at..at + name.len())
-            .is_some_and(|s| s.to_lowercase() == name.to_lowercase())
+    names.sort_by_key(|name| std::cmp::Reverse(name.chars));
+    let is_username = |name: &str| {
+        handles
+            .iter()
+            .any(|h| ci_len(h.text, name) == Some(h.text.len()))
     };
-    let fits = |at: usize, name: &str| {
-        let rest = &text[at + name.len()..];
-        let mut chars = rest.chars();
+    let fits = |end: usize, name: &str| {
+        let mut chars = text[end..].chars();
         let next = chars.next();
         let continues = match next {
             Some('-') => true,
             Some('.') => chars.next().is_some_and(|c| word(c) || c == '-'),
             _ => false,
         };
-        !next.is_some_and(word) && !(continues && usernames.contains(&name.to_lowercase()))
+        !next.is_some_and(word) && !(continues && is_username(name))
     };
+    // The byte end of `name` read in any case at `at`, where it fits.
+    let reads = |at: usize, name: &str| {
+        ci_len(&text[at..], name)
+            .map(|len| at + len)
+            .filter(|&end| fits(end, name))
+    };
+    let keys = |name: &Name<'_>| name.keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
 
-    let mut bound = Vec::new();
+    let mut links = LinkEnds::default();
+    let mut found = Vec::new();
     let mut i = 0;
     while i < text.len() {
-        let protected = protected_end(text, i);
+        let protected = protected_end(text, i, &mut links);
         if protected > i {
             i = protected;
             continue;
@@ -76,76 +122,101 @@ pub(super) fn bound_mentions(text: &str, people: &[Person<'_>]) -> Vec<(usize, S
             continue;
         }
         let at = i + 1;
+        let mut mention = |read, lost_handle| {
+            found.push(Mention {
+                start: i,
+                read,
+                lost_handle,
+            })
+        };
         // A qualified span names its signed key, so its name may differ in case.
-        let qualified = names.iter().find_map(|(name, keys)| {
-            let hex = qualifier(text.get(at + name.len()..).filter(|_| ci(at, name))?)?;
-            keys.contains(hex.as_str())
-                .then(|| (hex, name.len() + 2 + 64 + 1))
+        let qualified = names.iter().find_map(|name| {
+            let end = ci_len(&text[at..], name.text).map(|len| at + len)?;
+            let hex = qualifier(&text[end..])?;
+            name.keys.contains(hex.as_str()).then_some((hex, end))
         });
-        if let Some((hex, len)) = qualified {
-            bound.push((i, hex));
-            i = at + len;
+        if let Some((hex, end)) = qualified {
+            mention(Read::Tag(hex), None);
+            i = end + QUALIFIER_LEN;
             continue;
         }
-        let named = names
-            .iter()
-            .find(|(name, _)| text[at..].starts_with(name) && fits(at, name));
-        let reads = |name: &str| ci(at, name) && fits(at, name);
+        let named = names.iter().find(|name| {
+            text[at..].starts_with(name.text) && fits(at + name.text.len(), name.text)
+        });
         // A verified handle, in any case, outranks a namesake's other name;
         // only a longer name outranks it.
         let handle = handles
             .iter()
-            .filter(|(handle, _)| reads(handle))
-            .max_by_key(|(handle, _)| handle.len());
-        let longer = handle.and_then(|(handle, _)| {
-            names
-                .iter()
-                .find(|(name, _)| name.len() > handle.len() && reads(name))
+            .filter_map(|h| Some((h, reads(at, h.text)?)))
+            .max_by_key(|(h, _)| h.chars);
+        let longer = handle.and_then(|(h, _)| {
+            names.iter().find_map(|name| {
+                Some((name, reads(at, name.text).filter(|_| name.chars > h.chars)?))
+            })
         });
-        let empty = HashSet::new();
-        let candidate: Option<(usize, &HashSet<&str>)> = match (longer, handle) {
-            (Some((longer, _)), Some((handle, _))) => Some(match named {
-                Some((name, keys)) if name.len() > handle.len() => (name.len(), keys),
-                _ => (longer.len(), &empty),
-            }),
-            (None, Some((handle, keys))) => Some((handle.len(), keys)),
-            _ => named.map(|(name, keys)| (name.len(), keys)),
+        let lost = |h: &Name<'_>| match h.keys.iter().collect::<Vec<_>>().as_slice() {
+            [key] => Some(key.to_string()),
+            _ => None,
         };
-        let Some((len, keys)) = candidate else {
-            i += 1;
-            continue;
+        let (end, read, lost_handle) = match (longer, handle) {
+            (Some((_, longer_end)), Some((h, _))) => match named {
+                Some(name) if name.chars > h.chars => {
+                    (at + name.text.len(), binding(keys(name)), lost(h))
+                }
+                _ => (longer_end, Read::Literal { qualifier: None }, lost(h)),
+            },
+            (None, Some((h, end))) => (end, binding(keys(h)), None),
+            _ => match named {
+                Some(name) => (at + name.text.len(), binding(keys(name)), None),
+                None => {
+                    mention(Read::Unknown, None);
+                    i += 1;
+                    continue;
+                }
+            },
         };
-        let end = at + len;
         // A qualifier no signed key with this name carries stays literal.
-        if qualifier(&text[end..]).is_some() {
-            i = end + 2 + 64 + 1;
+        if let Some(hex) = qualifier(&text[end..]) {
+            mention(
+                Read::Literal {
+                    qualifier: Some(hex),
+                },
+                lost_handle,
+            );
+            i = end + QUALIFIER_LEN;
             continue;
         }
-        if let [key] = keys.iter().collect::<Vec<_>>().as_slice() {
-            bound.push((i, key.to_string()));
-        }
+        mention(read, lost_handle);
         i = end;
     }
-    bound
+    found
+}
+
+fn binding(mut keys: Vec<String>) -> Read {
+    if keys.len() == 1 {
+        Read::Tag(keys.remove(0))
+    } else {
+        Read::Shared(keys)
+    }
 }
 
 /// The offset of every `@` the renderer could read as a mention: outside
 /// code, links and URLs, and not after a word character, `@`, `/` or `\\`.
 pub(super) fn mention_starts(text: &str) -> Vec<usize> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i < text.len() {
-        let protected = protected_end(text, i);
-        if protected > i {
-            i = protected;
-            continue;
+    read_mentions(text, &[]).iter().map(|m| m.start).collect()
+}
+
+/// The bytes of `text` that spell `name` from its start in any case,
+/// folding each character on both sides.
+pub(super) fn ci_len(text: &str, name: &str) -> Option<usize> {
+    let mut chars = text.char_indices();
+    for n in name.chars() {
+        let (_, t) = chars.next()?;
+        if !t.to_lowercase().eq(n.to_lowercase()) {
+            return None;
         }
-        if mention_start(text, i) {
-            starts.push(i);
-        }
-        i += text[i..].chars().next().map_or(1, char::len_utf8);
     }
-    starts
+    Some(chars.next().map_or(text.len(), |(at, _)| at))
 }
 
 fn mention_start(text: &str, i: usize) -> bool {
@@ -154,9 +225,12 @@ fn mention_start(text: &str, i: usize) -> bool {
 }
 
 /// `\p{L}\p{N}_`.
-fn word(c: char) -> bool {
+pub(super) fn word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
+
+/// ` (` + 64 hex + `)`.
+const QUALIFIER_LEN: usize = 2 + 64 + 1;
 
 /// The lowercase pubkey of a leading ` (<64 hex>)` namesake qualifier.
 fn qualifier(rest: &str) -> Option<String> {
@@ -166,7 +240,7 @@ fn qualifier(rest: &str) -> Option<String> {
 }
 
 /// The end of code, a link or a URL starting at `start`, or `start` itself.
-fn protected_end(text: &str, start: usize) -> usize {
+fn protected_end(text: &str, start: usize, links: &mut LinkEnds) -> usize {
     let rest = &text[start..];
     if start == 0 || text[..start].ends_with('\n') {
         let line_end = text[start..].find('\n').map(|n| start + n);
@@ -229,7 +303,7 @@ fn protected_end(text: &str, start: usize) -> usize {
             .map_or(text.len(), |n| start + span.len() + n + span.len());
     }
     if rest.starts_with('[') || rest.starts_with("![") {
-        if let Some(end) = link_end(text, start) {
+        if let Some(end) = links.end(text, start) {
             return end;
         }
     }
@@ -262,49 +336,88 @@ fn protected_end(text: &str, start: usize) -> usize {
     }
 }
 
-/// The end of the inline or reference link at `start` (`[label](dest)` or
+/// The end of the inline or reference link at an index (`[label](dest)` or
 /// `[label][ref]`, also after `!`). A label ends at the first `]` on its line
-/// and a destination at the first `)`.
-fn link_end(text: &str, start: usize) -> Option<usize> {
-    let find = |from: usize, stop: char| {
-        text.get(from..)?
-            .find([stop, '\n'])
-            .map(|n| from + n)
-            .filter(|&at| text[at..].starts_with(stop))
-    };
-    let label = find(
-        start + if text[start..].starts_with('!') { 2 } else { 1 },
-        ']',
-    )?;
-    let after = &text[label + 1..];
-    if after.starts_with('(') {
-        find(label + 2, ')').map(|end| end + 1)
-    } else if after.starts_with('[') {
-        find(label + 2, ']').map(|end| end + 1)
-    } else {
-        None
+/// and a destination at the first `)`. Each search keeps its last answer,
+/// which also holds for a later index before that answer, so one scan of a
+/// text in order stays linear in its length, also through a run of `[`.
+#[derive(Default)]
+struct LinkEnds {
+    label: Search,
+    reference: Search,
+    destination: Search,
+}
+
+struct Search {
+    from: usize,
+    found: usize,
+}
+
+impl Default for Search {
+    fn default() -> Self {
+        Search {
+            from: usize::MAX,
+            found: 0,
+        }
+    }
+}
+
+impl Search {
+    /// The first `stop` or newline at or after `index`, else the text's end.
+    fn next(&mut self, text: &str, index: usize, stop: char) -> usize {
+        if index < self.from || index > self.found {
+            self.found = text
+                .get(index..)
+                .and_then(|rest| rest.find([stop, '\n']))
+                .map_or(text.len(), |n| index + n);
+            self.from = index;
+        }
+        self.found
+    }
+}
+
+impl LinkEnds {
+    fn end(&mut self, text: &str, start: usize) -> Option<usize> {
+        let opening = if text[start..].starts_with('!') { 2 } else { 1 };
+        let label = self.label.next(text, start + opening, ']');
+        if !text[label..].starts_with(']') {
+            return None;
+        }
+        let after = &text[label + 1..];
+        let (search, stop) = if after.starts_with('(') {
+            (&mut self.destination, ')')
+        } else if after.starts_with('[') {
+            (&mut self.reference, ']')
+        } else {
+            return None;
+        };
+        let end = search.next(text, label + 2, stop);
+        text[end..].starts_with(stop).then_some(end + 1)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{bound_mentions, mention_starts, Person};
+    use super::{mention_starts, read_mentions, Person, Read};
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-    fn will() -> Person<'static> {
+    fn ada() -> Person<'static> {
         Person {
             pubkey: A,
-            names: vec!["Will Pfleger", "wpfleger"],
-            handle: Some("wpfleger"),
+            names: vec!["Ada Quill", "aquill"],
+            handle: Some("aquill"),
         }
     }
 
     fn tags(text: &str, people: &[Person<'_>]) -> Vec<String> {
-        let mut tagged: Vec<String> = bound_mentions(text, people)
+        let mut tagged: Vec<String> = read_mentions(text, people)
             .into_iter()
-            .map(|(_, pubkey)| pubkey)
+            .filter_map(|m| match m.read {
+                Read::Tag(pubkey) => Some(pubkey),
+                _ => None,
+            })
             .collect();
         tagged.sort();
         tagged.dedup();
@@ -312,29 +425,35 @@ mod tests {
     }
 
     #[test]
-    fn verified_names_tag_and_a_stale_kind0_name_does_not() {
+    fn verified_names_tag_and_other_text_does_not() {
         for text in [
-            "hi @Will Pfleger!",
-            "hi @wpfleger",
-            "hi @WPFLEGER.",
-            "(@wpfleger)",
+            "hi @Ada Quill!",
+            "hi @aquill",
+            "hi @AQUILL.",
+            "(@aquill)",
+            "```\ncode\n```\n@aquill",
+            "[a]\n@aquill",
         ] {
-            assert_eq!(tags(text, &[will()]), vec![A], "{text}");
+            assert_eq!(tags(text, &[ada()]), vec![A], "{text}");
         }
         for text in [
-            "hi @Will",
-            "hi @will pfleger",
-            "a@wpfleger",
-            "@wpfleger-bot",
-            "`@wpfleger`",
-            "[@wpfleger](https://x.test)",
-            "https://x.test/@wpfleger",
-            "    @wpfleger",
-            "```\n@wpfleger\n```",
+            "hi @Ada",
+            "hi @ada quill",
+            "a@aquill",
+            "/@aquill",
+            "\\@aquill",
+            "@aquill-bot",
+            "@aquill.dev",
+            "`@aquill`",
+            "[@aquill](https://x.test)",
+            "[@aquill][ref]",
+            "https://x.test/@aquill",
+            "    @aquill",
+            "```\n@aquill\n```",
+            "```\n@aquill\n    ```\n@aquill",
         ] {
-            assert!(tags(text, &[will()]).is_empty(), "{text}");
+            assert!(tags(text, &[ada()]).is_empty(), "{text}");
         }
-        assert_eq!(tags("```\ncode\n```\n@wpfleger", &[will()]), vec![A]);
     }
 
     #[test]
@@ -343,40 +462,72 @@ mod tests {
     }
 
     #[test]
-    fn namesakes_tag_only_with_the_pubkey_qualifier() {
-        let people = [
-            Person {
-                pubkey: A,
-                names: vec!["Sam"],
-                handle: None,
-            },
-            Person {
-                pubkey: B,
-                names: vec!["Sam"],
-                handle: None,
-            },
-        ];
-        assert!(tags("@Sam", &people).is_empty());
+    fn case_folds_per_character_outside_ascii() {
+        let people = [Person {
+            pubkey: A,
+            names: vec!["Émile Ñuñez", "émile"],
+            handle: Some("émile"),
+        }];
+        assert_eq!(tags("@ÉMILE!", &people), vec![A]);
+        assert_eq!(tags("@Émile Ñuñez", &people), vec![A]);
+        assert_eq!(
+            read_mentions("@ÉMILE ÑUÑEZ", &people)[0].read,
+            Read::Literal { qualifier: None }
+        );
+        // Folding `İ` changes its byte length; it must not shift the span.
+        assert!(tags("@İmile", &people).is_empty());
+    }
+
+    #[test]
+    fn namesakes_tag_only_with_a_known_pubkey_qualifier() {
+        let sam = |pubkey| Person {
+            pubkey,
+            names: vec!["Sam"],
+            handle: None,
+        };
+        let people = [sam(A), sam(B)];
+        assert_eq!(
+            read_mentions("@Sam", &people)[0].read,
+            Read::Shared(vec![A.into(), B.into()])
+        );
         assert_eq!(
             tags(&format!("@sam ({})", B.to_uppercase()), &people),
             vec![B]
         );
         let stranger = "c".repeat(64);
-        assert!(tags(&format!("@Sam ({stranger})"), &people).is_empty());
+        let text = format!("@Sam ({stranger}) @Sam ({A})");
+        let read = read_mentions(&text, &people);
+        assert_eq!(
+            read[0].read,
+            Read::Literal {
+                qualifier: Some(stranger)
+            }
+        );
+        // The literal qualifier is skipped, not rescanned.
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[1].read, Read::Tag(A.into()));
     }
 
     #[test]
     fn a_handle_outranks_a_namesakes_name_but_not_a_longer_one() {
         let people = [
-            will(),
+            ada(),
             Person {
                 pubkey: B,
-                names: vec!["wpfleger", "wpfleger jr"],
+                names: vec!["aquill", "aquill jr"],
                 handle: None,
             },
         ];
-        assert_eq!(tags("@wpfleger", &people), vec![A]);
-        assert_eq!(tags("@wpfleger jr", &people), vec![B]);
-        assert!(tags("@WPFLEGER JR", &people).is_empty());
+        assert_eq!(tags("@aquill", &people), vec![A]);
+        let longer = read_mentions("@aquill jr", &people);
+        assert_eq!(longer[0].read, Read::Tag(B.into()));
+        assert_eq!(longer[0].lost_handle.as_deref(), Some(A));
+        assert!(tags("@AQUILL JR", &people).is_empty());
+    }
+
+    #[test]
+    fn a_run_of_brackets_stays_linear() {
+        let text = format!("{}@aquill", "[".repeat(200_000));
+        assert_eq!(tags(&text, &[ada()]), vec![A]);
     }
 }
