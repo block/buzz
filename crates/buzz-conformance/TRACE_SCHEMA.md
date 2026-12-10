@@ -135,6 +135,7 @@ normalized away the violation. The checker assumes you *did not*.
 | `crates/buzz-relay/src/conformance/tracers.rs` | `NoopTracer` (prod default), `JsonlTracer` |
 | `crates/buzz-relay/src/handlers/ingest.rs` | `AuthCheck`, `WriteInsert`, `WriteInsertGlobal`, `WriteDuplicate`, outer-wrapper `SanitizedError` |
 | `crates/buzz-relay/src/handlers/req.rs` | **held back** — additive patch for integration onto Max's req.rs work |
+| `crates/buzz-relay/src/api/git/read_trace.rs` | Git read `read` steps: armed at `info_refs` and `upload_pack` entry, `served` after the decision, `refused` on any earlier return |
 
 ## Where the checker lives
 

@@ -42,7 +42,9 @@ use super::hydrate::{
     hydrate_loaded_for_write, hydrate_manifest_for_read, materialize_branch_refs, HydrateError,
     HydratedRepo, HydrationOptions,
 };
+use super::read_trace::ReadTrace;
 use crate::state::AppState;
+use buzz_conformance::git_read::ReadDoor;
 use buzz_core::TenantContext;
 use buzz_db::Scope;
 
@@ -957,7 +959,8 @@ const READ_PICKS: usize = 3;
 /// it names) and decide that `caller` is shown it ([`super::reads::decide`]),
 /// picking again if a land moved the repository in between. Refused if the
 /// caller may no longer read it, recorded if it is governed: no record, no
-/// read. `None`: there is nothing to show, and nothing was decided.
+/// read. Shown with the audit sequence number of its record, if any.
+/// `None`: there is nothing to show, and nothing was decided.
 #[allow(clippy::too_many_arguments)] // the caller's identity, authority and what it is shown
 pub(super) async fn read_picked<T, F>(
     db: &buzz_db::Db,
@@ -967,7 +970,7 @@ pub(super) async fn read_picked<T, F>(
     open: bool,
     door: super::reads::Door,
     mut pick: impl FnMut() -> F,
-) -> Result<Option<(String, T)>, Response>
+) -> Result<Option<(String, T, Option<u64>)>, Response>
 where
     F: Future<Output = Result<Option<(String, T)>, Response>>,
 {
@@ -987,11 +990,11 @@ where
         )
         .await;
         match decided {
-            Ok(Decision::Shown) => return Ok(Some((digest, picked))),
-            Ok(Decision::Refused) => {
+            Ok((Decision::Shown, record)) => return Ok(Some((digest, picked, record))),
+            Ok((Decision::Refused, _)) => {
                 return Err((StatusCode::NOT_FOUND, "repository not found").into_response())
             }
-            Ok(Decision::Moved) => continue,
+            Ok((Decision::Moved, _)) => continue,
             Err(e) => {
                 error!(repo = %repo, error = %e, "git read: record failed (deny)");
                 return Err((
@@ -1018,8 +1021,8 @@ pub struct InfoRefsQuery {
 #[derive(Deserialize)]
 /// Path parameters for git repo routes: `{owner}/{repo}`.
 pub struct GitRepoParams {
-    owner: String,
-    repo: String,
+    pub(super) owner: String,
+    pub(super) repo: String,
 }
 
 /// Longest refname the fast path will emit. `is_safe_refname` enforces an
@@ -1220,6 +1223,19 @@ pub async fn info_refs(
     Query(query): Query<InfoRefsQuery>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Response> {
+    let trace = ReadTrace::arm(&state, &auth, &params, ReadDoor::InfoRefs);
+    let served = info_refs_inner(&state, &auth, &params, &query, &headers, &trace).await;
+    trace.finish(served)
+}
+
+async fn info_refs_inner(
+    state: &Arc<AppState>,
+    auth: &GitAuth,
+    params: &GitRepoParams,
+    query: &InfoRefsQuery,
+    headers: &axum::http::HeaderMap,
+    trace: &ReadTrace,
+) -> Result<Response, Response> {
     // Validate service parameter: exact allowlist.
     let service = match query.service.as_str() {
         "git-upload-pack" | "git-receive-pack" => &query.service,
@@ -1230,7 +1246,7 @@ pub async fn info_refs(
     // SEC-005: channel-membership gate before any manifest load, hydration,
     // or subprocess work. Both services — the receive-pack advertisement
     // leaks the ref list just like the upload-pack one.
-    let open = community_open(&state, &auth.tenant).await?;
+    let open = community_open(state, &auth.tenant).await?;
     authorize_git_read(
         &state.db,
         auth.tenant.community(),
@@ -1245,19 +1261,21 @@ pub async fn info_refs(
     // permit — and decide the read of it: both paths are about this state.
     // `Ok(None)` = pointer absent = repo never existed → 404.
     let repo = super::land::coordinate(&params.owner, repo_name);
-    let Some((_, manifest)) = read_picked(
+    let Some((digest, manifest, record)) = read_picked(
         &state.db,
         auth.tenant.community(),
         &repo,
         &auth.pubkey,
         open,
         super::reads::Door::Fetch,
-        || super::land::committed_for_read(&state, &auth.tenant, &repo),
+        || super::land::committed_for_read(state, &auth.tenant, &repo),
     )
     .await?
     else {
         return Err((StatusCode::NOT_FOUND, "repository not found").into_response());
     };
+    // An advertisement carries no filter: a client sends one with a fetch.
+    trace.served(&digest, record, None);
 
     // Track C fast path: only for clone advertisement. The receive-pack
     // advertisement carries a different capability set (report-status,
@@ -1265,7 +1283,7 @@ pub async fn info_refs(
     // the subprocess path below, as does an upload-pack advertisement of a
     // tagged repo.
     let upload_pack = service == "git-upload-pack";
-    let protocol_v2 = upload_pack && requested_git_v2(&headers);
+    let protocol_v2 = upload_pack && requested_git_v2(headers);
     if upload_pack && fast_path_eligible(&manifest) {
         let body = build_upload_pack_advertisement(&manifest, protocol_v2);
         return Ok(Response::builder()
@@ -1278,7 +1296,7 @@ pub async fn info_refs(
             .body(Body::from(body))
             .unwrap());
     }
-    info_refs_subprocess(&state, service, &params, manifest, protocol_v2).await
+    info_refs_subprocess(state, service, params, manifest, protocol_v2).await
 }
 
 /// Subprocess-backed `info/refs` advertisement: hydrate the published state
@@ -1516,13 +1534,26 @@ pub async fn upload_pack(
     AxumPath(params): AxumPath<GitRepoParams>,
     body: Body,
 ) -> Result<Response, Response> {
+    let trace = ReadTrace::arm(&state, &auth, &params, ReadDoor::UploadPack);
+    let served = upload_pack_inner(&state, &auth, &headers, &params, body, &trace).await;
+    trace.finish(served)
+}
+
+async fn upload_pack_inner(
+    state: &Arc<AppState>,
+    auth: &GitAuth,
+    headers: &axum::http::HeaderMap,
+    params: &GitRepoParams,
+    body: Body,
+    trace: &ReadTrace,
+) -> Result<Response, Response> {
     let repo_name = validate_repo_id(&params.owner, &params.repo)?;
 
     // SEC-005: the reused NIP-98 token means the GET advertisement's
     // authorization cannot stand in for POST-time membership — gate this
     // door independently, before body decode work is driven or hydration
     // starts.
-    let open = community_open(&state, &auth.tenant).await?;
+    let open = community_open(state, &auth.tenant).await?;
     authorize_git_read(
         &state.db,
         auth.tenant.community(),
@@ -1533,9 +1564,9 @@ pub async fn upload_pack(
     )
     .await?;
 
-    let protocol_v2 = requested_git_v2(&headers);
-    let body = decode_git_request_body(&headers, body, UPLOAD_PACK_MAX_DECODED_BYTES);
-    let permit = acquire_git_permit(&state, "upload_pack")?;
+    let protocol_v2 = requested_git_v2(headers);
+    let body = decode_git_request_body(headers, body, UPLOAD_PACK_MAX_DECODED_BYTES);
+    let permit = acquire_git_permit(state, "upload_pack")?;
 
     let repo = super::land::coordinate(&params.owner, repo_name);
     let committed = read_picked(
@@ -1548,9 +1579,10 @@ pub async fn upload_pack(
         || super::land::committed_for_read(state.as_ref(), &auth.tenant, &repo),
     )
     .await?;
-    let Some((_, manifest)) = committed else {
+    let Some((digest, manifest, record)) = committed else {
         return Err((StatusCode::NOT_FOUND, "repository not found").into_response());
     };
+    let body = trace.served_with_filter(&digest, record, body).await?;
     let (body, refs_only) = if protocol_v2
         && fast_path_eligible(&manifest)
         && manifest

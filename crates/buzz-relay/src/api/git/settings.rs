@@ -119,7 +119,9 @@ impl DefaultBranchSnapshot {
             },
         )
         .await?;
-        picked.map(|(_, snapshot)| snapshot).ok_or_else(unpublished)
+        picked
+            .map(|(_, snapshot, _)| snapshot)
+            .ok_or_else(unpublished)
     }
 
     fn response(&self) -> Value {
@@ -410,7 +412,7 @@ async fn get_default_branch(
     // A read serves the committed row, as fetch does, even where writes
     // refuse until an operator reconciles the cache.
     let repo = super::land::coordinate(&owner, repo_name);
-    let (digest, manifest) = super::transport::read_picked(
+    let (digest, manifest, _) = super::transport::read_picked(
         &state.db,
         auth.tenant.community(),
         &repo,

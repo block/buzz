@@ -45,7 +45,8 @@ pub(crate) enum Decision {
 
 /// Decide `reader`'s read of `repo` through `door`, after the door picked
 /// what it shows (`manifest`, the digest a Git door shows), in a
-/// transaction of its own: [`decide_in`], then [`record_in`].
+/// transaction of its own: [`decide_in`], then [`record_in`]. A shown
+/// read comes with the audit sequence number it was recorded at, if it was.
 #[allow(clippy::too_many_arguments)] // the reader's identity, authority and what it is shown
 pub(crate) async fn decide(
     db: &buzz_db::Db,
@@ -55,7 +56,7 @@ pub(crate) async fn decide(
     open: bool,
     door: Door,
     manifest: Option<&str>,
-) -> Result<Decision, AuditError> {
+) -> Result<(Decision, Option<u64>), AuditError> {
     #[cfg(test)]
     crate::nip_fi_test_hooks::after_git_read_picked(community).await;
     if let Some(snapshot) = db
@@ -66,7 +67,7 @@ pub(crate) async fn decide(
             && snapshot.manifest.is_some()
             && snapshot.manifest.as_deref() != manifest
         {
-            return Ok(Decision::Moved);
+            return Ok((Decision::Moved, None));
         }
         let facts = snapshot.facts;
         let allowed = snapshot.admitted
@@ -80,11 +81,11 @@ pub(crate) async fn decide(
             )
             .is_some();
         if !allowed {
-            return Ok(Decision::Refused);
+            return Ok((Decision::Refused, None));
         }
         #[cfg(test)]
         crate::nip_fi_test_hooks::after_git_read_decided(community).await;
-        return Ok(Decision::Shown);
+        return Ok((Decision::Shown, None));
     }
     let mut tx = db
         .begin_event_write_transaction(buzz_db::WriteScope::Community(community))
@@ -92,15 +93,15 @@ pub(crate) async fn decide(
     let decision = decide_in(&mut tx, repo, reader, open, manifest).await?;
     if decision != Decision::Shown {
         tx.rollback().await?;
-        return Ok(decision);
+        return Ok((decision, None));
     }
     #[cfg(test)]
     crate::nip_fi_test_hooks::after_git_read_held(community).await;
-    record_in(&mut tx, repo, reader, door, manifest).await?;
+    let record = record_in(&mut tx, repo, reader, door, manifest).await?;
     tx.commit().await?;
     #[cfg(test)]
     crate::nip_fi_test_hooks::after_git_read_decided(community).await;
-    Ok(decision)
+    Ok((decision, record))
 }
 
 /// Decide the read in `tx`, taking the locks a land holds, in its order:
@@ -148,16 +149,16 @@ pub(crate) async fn decide_in(
 }
 
 /// Record a shown read of `repo` in `tx`, if it is governed, with the
-/// manifest a Git door shows.
+/// manifest a Git door shows: the audit sequence number of the row.
 pub(crate) async fn record_in(
     tx: &mut buzz_db::CommunityTx,
     repo: &RepoCoordinate,
     reader: &[u8],
     door: Door,
     manifest: Option<&str>,
-) -> Result<(), AuditError> {
+) -> Result<Option<u64>, AuditError> {
     if !buzz_db::governance::governed(tx, repo).await? {
-        return Ok(());
+        return Ok(None);
     }
     let door = match door {
         Door::Fetch => "fetch",
@@ -174,6 +175,6 @@ pub(crate) async fn record_in(
         object_id: Some(repo.to_string()),
         detail,
     };
-    AuditService::log_in_transaction(tx, entry).await?;
-    Ok(())
+    let entry = AuditService::log_in_transaction(tx, entry).await?;
+    Ok(u64::try_from(entry.seq).ok())
 }

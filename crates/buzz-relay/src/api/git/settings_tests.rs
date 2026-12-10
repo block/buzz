@@ -3044,6 +3044,302 @@ mod external_infra {
         server.abort();
     }
 
+    #[derive(Default)]
+    struct VecReadTracer(std::sync::Mutex<Vec<buzz_conformance::git_read::ReadStep>>);
+
+    impl buzz_conformance::git_read::ReadTracer for VecReadTracer {
+        fn record(&self, step: buzz_conformance::git_read::ReadStep) {
+            self.0.lock().unwrap().push(step);
+        }
+    }
+
+    /// The read doors, end to end on real relay traces: both discovery
+    /// services, ls-refs, a full and a filtered clone, a deferred blob
+    /// fetch, a filter Git refuses after the read was authorized, and early
+    /// refusals. The relay's `read` steps, with the governed fact and the
+    /// committed `git_read` rows read from storage, pass `check_read_trace`;
+    /// with any one row missing they fail it.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn governed_read_traces_check_against_the_read_record() {
+        use buzz_conformance::git_read::{
+            check_read_trace, ReadAction, ReadDoor, ReadOutcome, ReadStep,
+        };
+        use buzz_conformance::{ActorLabel, OpaqueId};
+        let mut f = Fixture::new().await;
+        let tracer = Arc::new(VecReadTracer::default());
+        let mut state = (*f.state).clone();
+        state.read_tracer = tracer.clone();
+        f.state = Arc::new(state);
+        f.floor().await;
+        let stranger = Keys::generate();
+        let owner = f.owner.public_key().to_hex();
+        let repo = super::super::super::land::coordinate(&owner, &f.repo).to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        sqlx::query("UPDATE communities SET host = $1 WHERE id = $2")
+            .bind(addr.to_string())
+            .bind(f.tenant.community().as_uuid())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let router = super::super::super::transport::git_router(f.state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let repo_url = format!("http://{addr}/git/{owner}/{}", f.repo);
+        let auth = |keys: &Keys| {
+            format!(
+                "http.extraHeader=Authorization: {}",
+                token(keys, "GET", &repo_url, None)
+            )
+        };
+        let member = auth(&f.member);
+        let mut trace = vec![ReadStep::new(ReadAction::Governed {
+            repo: OpaqueId(repo.clone()),
+        })];
+        let keep = |trace: &mut Vec<ReadStep>| trace.extend(tracer.0.lock().unwrap().clone());
+        let scratch = f.scratch.path();
+        let served = |door, filter: Option<&str>| {
+            (door, filter.map(str::to_owned), ReadOutcome::Served, true)
+        };
+        let refused = |door| (door, None, ReadOutcome::Refused, false);
+        use ReadDoor::{InfoRefs, UploadPack};
+
+        for (label, keys, args, ok, expected) in [
+            (
+                "ls-remote",
+                &member,
+                vec!["ls-remote", repo_url.as_str()],
+                true,
+                vec![served(InfoRefs, None), served(UploadPack, None)],
+            ),
+            (
+                "full clone",
+                &member,
+                vec!["clone", "--no-checkout", repo_url.as_str(), "full"],
+                true,
+                vec![
+                    served(InfoRefs, None),
+                    served(UploadPack, None),
+                    served(UploadPack, None),
+                ],
+            ),
+            (
+                "filtered clone",
+                &member,
+                vec![
+                    "clone",
+                    "--filter=blob:none",
+                    "--no-checkout",
+                    repo_url.as_str(),
+                    "partial",
+                ],
+                true,
+                vec![
+                    served(InfoRefs, None),
+                    served(UploadPack, None),
+                    served(UploadPack, Some("blob:none")),
+                ],
+            ),
+            (
+                // Authorized and recorded; then Git refuses the filter.
+                "refused filter",
+                &member,
+                vec![
+                    "clone",
+                    "--filter=blob:limit=1",
+                    "--no-checkout",
+                    repo_url.as_str(),
+                    "limit",
+                ],
+                false,
+                vec![
+                    served(InfoRefs, None),
+                    served(UploadPack, None),
+                    served(UploadPack, Some("blob:limit=1")),
+                ],
+            ),
+            (
+                "stranger",
+                &auth(&stranger),
+                vec!["ls-remote", repo_url.as_str()],
+                false,
+                vec![refused(InfoRefs)],
+            ),
+        ] {
+            let mut args_with_auth = vec!["-c", keys.as_str(), "-c", "protocol.version=2"];
+            args_with_auth.extend(args);
+            {
+                let (seen_ok, steps) = {
+                    let mut command = tokio::process::Command::new("git");
+                    command.current_dir(scratch).args(&args_with_auth);
+                    super::super::super::transport::harden_git_env(&mut command);
+                    let ok = command.output().await.unwrap().status.success();
+                    let snapshot = tracer.0.lock().unwrap().clone();
+                    keep(&mut trace);
+                    tracer.0.lock().unwrap().clear();
+                    (ok, snapshot)
+                };
+                let steps: Vec<_> = steps
+                    .into_iter()
+                    .map(|step| match step.action {
+                        ReadAction::Read {
+                            door,
+                            filter,
+                            outcome,
+                            record,
+                            ..
+                        } => (door, filter, outcome, record.is_some()),
+                        other => panic!("{label}: {other:?}"),
+                    })
+                    .collect();
+                assert_eq!((seen_ok, steps), (ok, expected), "{label}");
+            }
+        }
+
+        // The deferred blob of the filtered clone, fetched on demand: one more
+        // filtered fetch, served and recorded.
+        let partial = scratch.join("partial");
+        let lazy = [
+            "-c",
+            member.as_str(),
+            "cat-file",
+            "-p",
+            "origin/main:main.txt",
+        ];
+        let mut command = tokio::process::Command::new("git");
+        command.current_dir(&partial).args(lazy);
+        super::super::super::transport::harden_git_env(&mut command);
+        let output = command.output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "deferred fetch: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lazy_steps = tracer.0.lock().unwrap().clone();
+        keep(&mut trace);
+        tracer.0.lock().unwrap().clear();
+        assert!(
+            lazy_steps.iter().any(|step| matches!(
+                &step.action,
+                ReadAction::Read {
+                    door: UploadPack,
+                    outcome: ReadOutcome::Served,
+                    record: Some(_),
+                    filter: Some(_),
+                    ..
+                }
+            )),
+            "deferred fetch: {lazy_steps:?}"
+        );
+
+        // Early refusals and the push advertisement, by request.
+        let host = addr.to_string();
+        for (label, service, keys, status, outcome) in [
+            (
+                "receive-pack discovery",
+                "git-receive-pack",
+                &f.member,
+                StatusCode::OK,
+                ReadOutcome::Served,
+            ),
+            (
+                "receive-pack stranger",
+                "git-receive-pack",
+                &stranger,
+                StatusCode::NOT_FOUND,
+                ReadOutcome::Refused,
+            ),
+            (
+                "unknown service",
+                "git-upload-archive",
+                &f.member,
+                StatusCode::BAD_REQUEST,
+                ReadOutcome::Refused,
+            ),
+        ] {
+            let request = Request::builder()
+                .uri(format!(
+                    "/git/{owner}/{}/info/refs?service={service}",
+                    f.repo
+                ))
+                .header("host", &host)
+                .header("authorization", token(keys, "GET", &repo_url, None))
+                .body(Body::empty())
+                .unwrap();
+            let response = super::super::super::transport::git_router(f.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            let steps = tracer.0.lock().unwrap().clone();
+            keep(&mut trace);
+            tracer.0.lock().unwrap().clear();
+            let shown: Vec<_> = steps
+                .iter()
+                .map(|step| match &step.action {
+                    ReadAction::Read {
+                        door,
+                        filter,
+                        outcome,
+                        ..
+                    } => (*door, filter.clone(), *outcome),
+                    other => panic!("{label}: {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                (response.status(), shown),
+                (status, vec![(InfoRefs, None, outcome)]),
+                "{label}"
+            );
+        }
+        server.abort();
+
+        // What storage committed: the fetch door's rows for this repository.
+        let rows: Vec<(i64, Vec<u8>, String)> = sqlx::query_as(
+            "SELECT seq, actor_pubkey, detail->>'manifest' FROM audit_log \
+             WHERE community_id=$1 AND action='git_read' AND object_id=$2 \
+             AND detail->>'door'='fetch' ORDER BY seq",
+        )
+        .bind(f.tenant.community().as_uuid())
+        .bind(&repo)
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        let receipts: Vec<_> = rows
+            .into_iter()
+            .map(|(seq, actor, manifest)| {
+                ReadStep::new(ReadAction::Receipt {
+                    seq: u64::try_from(seq).unwrap(),
+                    repo: OpaqueId(repo.clone()),
+                    actor: ActorLabel(hex::encode(actor)),
+                    manifest: OpaqueId(manifest),
+                })
+            })
+            .collect();
+        let required = ["governed", "read", "receipt"];
+        let replay = [trace.clone(), receipts.clone()].concat();
+        check_read_trace(&replay, &required).expect("the recorded trace checks");
+        let served_count = trace
+            .iter()
+            .filter(|step| {
+                matches!(
+                    step.action,
+                    ReadAction::Read {
+                        outcome: ReadOutcome::Served,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(receipts.len(), served_count, "one row per served read");
+        for missing in 0..receipts.len() {
+            let mut short = receipts.clone();
+            short.remove(missing);
+            check_read_trace(&[trace.clone(), short].concat(), &required)
+                .expect_err("a read whose row is missing fails replay");
+        }
+    }
+
     /// Seeds state-for-community, and evidence-for-community as far as the
     /// relay has an evidence door: the doors that show a repository's state
     /// are the repository's, not the community's. A community member who
@@ -3215,7 +3511,7 @@ mod external_infra {
                 Some(&picked),
             )
         };
-        assert_eq!(read().await.unwrap(), Decision::Shown);
+        assert_eq!(read().await.unwrap().0, Decision::Shown);
 
         // Compare eight clients against the same community. During the
         // concurrent land, a moved read picks the new committed digest.
@@ -3235,6 +3531,7 @@ mod external_infra {
                     )
                     .await
                     .unwrap()
+                    .0
                     {
                         Decision::Shown => return,
                         Decision::Refused => panic!("reader lost access during the sample"),
@@ -3300,7 +3597,10 @@ mod external_infra {
         );
         assert_eq!(f.reads(&f.member).await.len(), 128);
         assert_eq!(
-            result.expect("read waited for the repository row").unwrap(),
+            result
+                .expect("read waited for the repository row")
+                .unwrap()
+                .0,
             Decision::Shown
         );
     }
