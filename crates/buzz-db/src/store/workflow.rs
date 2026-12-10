@@ -427,6 +427,32 @@ pub async fn upsert_workflow(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    upsert_workflow_in_transaction(
+        &mut tx,
+        id,
+        channel_id,
+        owner_pubkey,
+        name,
+        definition_json,
+        definition_hash,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// [`upsert_workflow`] in the caller's transaction, in that transaction's
+/// community. The row is written only if the caller commits.
+pub(crate) async fn upsert_workflow_in_transaction(
+    tx: &mut crate::CommunityTx,
+    id: Uuid,
+    channel_id: Option<Uuid>,
+    owner_pubkey: &[u8],
+    name: &str,
+    definition_json: &str,
+    definition_hash: &[u8],
+) -> Result<()> {
+    let community_id = tx.community();
     require_workflow_parents(tx.conn(), community_id, owner_pubkey, channel_id).await?;
     let row = sqlx::query(
         r#"
@@ -452,7 +478,6 @@ pub async fn upsert_workflow(
     .bind(definition_hash)
     .fetch_optional(tx.conn())
     .await?;
-    tx.commit().await?;
 
     if row.is_none() {
         return Err(DbError::AccessDenied(format!(
@@ -1722,28 +1747,30 @@ impl Db {
         .await
     }
 
-    /// Insert or update a workflow using its NIP-33 `d`-tag UUID.
+    /// Insert or update a workflow at its NIP-33 `d`-tag UUID, in the caller's
+    /// transaction and that transaction's community.
     ///
-    /// Scope: [`Scope::Channel`] for a workflow bound to a channel, or
-    /// [`Scope::Home`] for a workflow with no channel.
-    /// A cross-scope read: it also locks the owner's user row
-    /// ([`Scope::Home`]), and it checks the workflow id across the whole
-    /// community. An id already stored in another channel, or for another
-    /// owner, returns `AccessDenied` and leaves that row unchanged.
+    /// Scope: the transaction's [`Scope::Channel`] for a workflow bound to a
+    /// channel, or [`Scope::Home`] for a workflow with no channel. This also
+    /// locks the owner's user row and checks the id across the community.
+    /// A definition save uses the transaction that stores its event, so the
+    /// executable workflow and definition commit or roll back together.
+    /// Updates require the same owner and channel; otherwise this returns
+    /// [`DbError::AccessDenied`] and leaves the existing row unchanged.
     #[datastore_span(name = "upsert_workflow", system = "postgresql")]
-    pub async fn upsert_workflow(
+    pub async fn upsert_workflow_in_transaction(
         &self,
-        scope: Scope,
+        tx: &mut crate::CommunityTx,
         id: Uuid,
         owner_pubkey: &[u8],
         name: &str,
         definition_json: &str,
         definition_hash: &[u8],
     ) -> Result<()> {
-        let (community_id, channel_id) = scope.channel_or_home_key()?;
-        crate::workflow::upsert_workflow(
-            &self.pool,
-            community_id,
+        let scope = Scope::from(tx.scope());
+        let (_, channel_id) = scope.channel_or_home_key()?;
+        crate::workflow::upsert_workflow_in_transaction(
+            tx,
             id,
             channel_id,
             owner_pubkey,
