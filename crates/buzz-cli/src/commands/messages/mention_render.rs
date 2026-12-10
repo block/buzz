@@ -292,6 +292,28 @@ fn binding(mut keys: Vec<String>) -> Read {
     }
 }
 
+/// `text` with each code span and block the renderer protects blanked to
+/// a space, so text found in what's left shows outside code.
+pub(super) fn without_code(text: &str) -> String {
+    let mut links = LinkEnds::default();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let end = protected_end(text, i, &mut links);
+        let span = &text[i..end];
+        let body = span.trim_start_matches(' ');
+        if end > i && (body.starts_with(['`', '~', '\t']) || span.len() - body.len() >= 4) {
+            out.push(' ');
+            i = end;
+            continue;
+        }
+        let len = text[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&text[i..i + len]);
+        i += len;
+    }
+    out
+}
+
 /// The offset of every `@` the renderer could read as a mention: outside
 /// code, links and URLs, and not after a word character, `@`, `/` or `\\`.
 pub(super) fn mention_starts(text: &str) -> Vec<usize> {

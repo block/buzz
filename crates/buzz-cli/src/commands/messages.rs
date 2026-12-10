@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use super::verified_profiles::{
     discover_authority, fetch_verified_profiles, VerifiedProfile, READS_IN_FLIGHT,
 };
-use buzz_sdk::mentions::{extract_nostr_uris, strip_code_regions, MENTION_CAP};
+use buzz_sdk::mentions::{extract_nostr_uris, MENTION_CAP};
 use futures_util::{StreamExt, TryStreamExt};
 use mention_render::Read;
 
@@ -1039,7 +1039,7 @@ pub async fn cmd_send_message(
     };
 
     let explicit_mentions = normalize_explicit_mentions(&p.mentions)?;
-    let stripped = strip_code_regions(&p.content);
+    let stripped = mention_render::without_code(&p.content);
     let uri_pubkeys = extract_nostr_uris(&stripped);
     // With an explicit identity, @words that name no one or several people
     // are allowed as long as every explicit recipient still renders as a tag
@@ -2721,6 +2721,10 @@ mod tests {
             ("@aquill see @types/node", &["A"], Ok(&["A"])),
             ("no at-names here", &["A"], Ok(&["A"])),
             ("hey @Bill nostr:{npub A}", &["A"], Ok(&["A"])),
+            ("    nostr:{npub C}", &[], Ok(&[])),
+            ("~~~\nnostr:{npub C}\n~~~", &[], Ok(&[])),
+            ("see ``nostr:{npub C}``", &[], Ok(&[])),
+            ("see [it](nostr:{npub C})", &[], Ok(&["C"])),
             (
                 "thanks @Ada",
                 &[],
