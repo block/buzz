@@ -593,7 +593,7 @@ A `schedule` is an object with these fields:
 | --- | --- | --- |
 | `time` | `"HH:MM"`, 24-hour, `00:00`–`23:59` | The local time of day. |
 | `days` | array of 1–7 unique values from `"sun"`, `"mon"`, `"tue"`, `"wed"`, `"thu"`, `"fri"`, `"sat"`, optional | The weekdays it runs on, as dates in `time_zone`. Absent: every day. |
-| `time_zone` | text | An IANA time zone name or link, such as `Australia/Hobart` or `Asia/Calcutta`, matched without regard to case, or a fixed UTC offset `±HH`, `±HHMM` or `±HH:MM` of less than 24 hours, such as `+05:30`. A name that the reader's time zone data does not know is invalid. Writers SHOULD store a canonical IANA zone name. |
+| `time_zone` | text | An IANA time zone name or link, spelled exactly as in the IANA database, such as `Australia/Hobart`, `Asia/Calcutta` or `Etc/GMT+8`. Any other value, including a UTC offset such as `+05:30`, is invalid, as is a name that the reader's time zone data does not know. Writers SHOULD store a canonical name rather than a link. |
 
 #### Source watch
 
