@@ -594,7 +594,8 @@ async fn search_profiles(
 struct Searched<'a> {
     /// The query sent to the relay.
     query: &'a str,
-    /// Whether the relay's page was full, so may hide a match.
+    /// Whether profile search's page was full of people, so may hide a
+    /// match. NIP-50 searches the whole query, so never sets it.
     full: bool,
     /// Whether `POST /profiles/search` matched verified names.
     verified_names: bool,
@@ -622,12 +623,13 @@ async fn find_profiles<'a>(
         };
         let body = serde_json::json!({"query": query, "limit": SEARCH_PAGE});
         let page = parse(client.post_json_authed("/profiles/search", &body).await?)?;
+        let profiles = search_page_profiles(&page, &authority.pubkey);
         let searched = Searched {
             query,
-            full: page.len() >= SEARCH_PAGE,
+            full: profiles.len() >= SEARCH_PAGE,
             verified_names: true,
         };
-        return Ok((search_page_profiles(&page, &authority.pubkey), searched));
+        return Ok((profiles, searched));
     }
     let filter = serde_json::json!({
         "kinds": [0],
@@ -637,7 +639,7 @@ async fn find_profiles<'a>(
     let events = parse(client.query(&filter).await?)?;
     let searched = Searched {
         query: query.trim(),
-        full: events.len() >= SEARCH_PAGE,
+        full: false,
         verified_names: false,
     };
     let profiles = name_search_profiles(&events, query);
@@ -2199,6 +2201,24 @@ mod tests {
         assert_eq!(searches, vec![json!({"query": "John", "limit": 100})]);
         // A full page for the whole name is still read as found.
         assert!(people_named(&client, "John").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_page_full_of_events_but_not_people_still_resolves() {
+        let (client, relay) = setup().await;
+        let authority = Keys::generate();
+        relay.lock().unwrap().info = advertising(&authority);
+        // 60 people, each with a kind:0 and a verified profile: 120 events.
+        for i in 0..60 {
+            let person = Keys::generate();
+            seed_profile(&relay, &person, &format!(r#"{{"name":"John {i:03}"}}"#));
+            seed_verified(&relay, &authority, &person, &format!("john{i:03}"), 100);
+        }
+        let events = relay.lock().unwrap().events.clone();
+        assert!(events.len() >= SEARCH_PAGE);
+        relay.lock().unwrap().profile_search = Some(json!(events));
+        let found = people_named(&client, "john007 Li").await;
+        assert!(found.is_ok(), "{found:?}");
     }
 
     #[tokio::test]
