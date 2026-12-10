@@ -313,9 +313,25 @@ register the complete set of required stable IDs before evaluating that gate.
 A restart MUST reconstruct the gate from PostgreSQL; late discovery MUST NOT
 create a ready interval.
 
-The authorized deployment-admin boundary MUST remain reachable while the
-ordinary serving readiness gate is closed so operators can inspect and recover
-incomplete backfills.
+Operators MUST be able to inspect and recover incomplete backfills while the
+ordinary serving readiness gate is closed. The relay does not route admin
+traffic around readiness; recovery relies on the rollout keeping a ready pod:
+
+- A pod of the previous build does not register a definition that is new in
+  this build, so that definition does not gate it, and it stays ready.
+- `pause`, `resume`, and `retry` change only the shared PostgreSQL row, so an
+  operator sends them through the normal URL to any ready pod, including one
+  without the definition. A worker of the new build then picks the row up.
+- A rolling update that keeps old pods until new ones are ready (the chart's
+  `maxSurge: 1`, `maxUnavailable: 0`) therefore leaves the admin API
+  reachable, and the stalled rollout is the signal that a required backfill
+  needs attention.
+
+A deployment that replaces every pod at once (`Recreate`, or a
+`maxUnavailable` that removes every old pod) has no ready pod while a required
+backfill is incomplete. A failed required backfill then leaves the relay down,
+with the admin API unreachable, until the row is fixed in PostgreSQL. Such a
+deployment SHOULD use manual mode.
 
 In manual mode, incomplete backfills MUST NOT make the relay unready. This is
 safe only when application reads and writes work correctly before, during, and
