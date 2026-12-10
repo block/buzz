@@ -120,9 +120,6 @@ jobs:
         run: |
           cross "$CARGO_CMD" --release --target "$TARGET" \
             -p buzz-relay \
-            -p buzz-acp \
-            -p buzz-agent \
-            -p buzz-dev-mcp \
             -p git-credential-nostr \
             -p git-sign-nostr
 
