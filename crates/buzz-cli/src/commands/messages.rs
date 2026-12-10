@@ -230,7 +230,12 @@ fn content_tags(
         let owners: Vec<&Member> = mention.outranked.iter().filter_map(|p| member(p)).collect();
         let meant = match &mention.read {
             Read::Tag(pk) => member(pk).is_some_and(Member::reads_over_verified),
-            Read::Shared(_) => has_explicit_mentions,
+            Read::Shared(pubkeys) => {
+                has_explicit_mentions
+                    && pubkeys
+                        .iter()
+                        .all(|pk| member(pk).is_some_and(Member::reads_over_verified))
+            }
             _ => false,
         };
         match mention.read {
@@ -2690,14 +2695,15 @@ mod tests {
     /// as "Asmith Jones" beside Rae's and Sol's kind:0
     /// "Asmith Jones please" and "Asmith Jones,"; Tam and Uma are both verified
     /// as "Alex Smith", as `alex` and `alexsmith`; Val's kind:0 says "Lu
-    /// Park" with a zero-width space. `{X}` stands for X's hex
+    /// Park" with a zero-width space, and Wu's and Xi's both say "Ada Quill
+    /// now". `{X}` stands for X's hex
     /// pubkey and `{10 X}` for its first 10 characters; Gil is not a member.
     #[tokio::test]
     async fn send_tags_what_the_desktop_shows_and_refuses_the_rest() {
         let authority = Keys::generate();
         let keys: Vec<(&str, Keys)> = [
             "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R",
-            "S", "T", "U", "V",
+            "S", "T", "U", "V", "W", "X",
         ]
         .into_iter()
         .map(|k| (k, Keys::generate()))
@@ -2724,7 +2730,7 @@ mod tests {
         };
         let members: Vec<String> = [
             "A", "B", "C", "D", "E", "F", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R", "S",
-            "T", "U", "V",
+            "T", "U", "V", "W", "X",
         ]
         .map(hex)
         .to_vec();
@@ -2746,6 +2752,8 @@ mod tests {
             kind0("R", "Asmith Jones please"),
             kind0("S", "Asmith Jones,"),
             kind0("V", "Lu Park\u{200b}"),
+            kind0("W", "Ada Quill now"),
+            kind0("X", "Ada Quill now"),
             verified_profile(&authority, &hex("A"), "aquill", "Ada Quill"),
             verified_profile(&authority, &hex("E"), "emile", "Émile Ñuñez"),
             verified_profile(&authority, &hex("L"), "lpark", "Lu Park"),
@@ -2821,6 +2829,8 @@ mod tests {
                 Err("write one of @aquill, @Ada Quill please ({J})"),
             ),
             ("@Alex Smith hi", &["U"], Ok(&["U"])),
+            ("@lu park hi", &[], Err("write one of @lpark, @mpark")),
+            ("@Ada Quill now", &["W"], Err("would not show as Ada Quill's tag")),
             ("hi @sam", &[], Err("write one of @Sam ({C}), @Sam ({D})")),
             (
                 "hi @ADA QUILL",
