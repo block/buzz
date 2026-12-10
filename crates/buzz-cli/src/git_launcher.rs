@@ -111,9 +111,31 @@ pub fn resolve(dir: &Path, args: &[String]) -> Result<Option<Target>, CliError> 
     let mut list = git(dir);
     list.arg("remote");
     let remotes = output(list)?.unwrap_or_default();
+    // `push --repo` names the destination in an option (`--rep` is a prefix).
+    let repo_option = |a: &String| {
+        ["--repo", "--rep"]
+            .iter()
+            .any(|o| a == o || a.starts_with(&format!("{o}=")))
+    };
+    if sub == "push" && rest.iter().any(repo_option) {
+        return Err(CliError::Usage(
+            "`buzz git` reaches one repository per command; name it as an argument, not with `--repo`"
+                .into(),
+        ));
+    }
+    // A submodule has its own remote; it gets its own `buzz git` run.
+    let recursing = sub == "submodule"
+        || ["clone", "fetch", "pull"].contains(&sub.as_str())
+            && rest.iter().any(|a| a.starts_with("--rec"));
+    if recursing {
+        return Err(CliError::Usage(
+            "`buzz git` reaches one repository per command; run it in each submodule instead of recursing"
+                .into(),
+        ));
+    }
     if several_remotes(dir, sub, rest, &remotes)? {
         return Err(CliError::Usage(
-            "`buzz git` reaches one repository per command; this one can fetch from several remotes"
+            "`buzz git` reaches one repository per command; this one names or can reach several remotes"
                 .into(),
         ));
     }
@@ -280,10 +302,18 @@ fn remote_target(
 }
 
 /// `GIT_CONFIG_*` entries routing `target` to `to`: `buzz::<url>` for
-/// `git-remote-buzz`, or the launcher's own proxy URL.
+/// `git-remote-buzz`, or the launcher's own proxy URL. Submodule recursion
+/// is off, since a submodule's remote is a different repository, and an
+/// empty `credential.helper` clears the user's helpers, so none answers for
+/// a remote this command did not route.
 pub fn routing(target: &Target, to: &str) -> Vec<(String, String)> {
     let key = format!("url.{to}");
-    let mut entries = vec![(format!("{key}.insteadOf"), target.raw.clone())];
+    let mut entries = vec![
+        (format!("{key}.insteadOf"), target.raw.clone()),
+        ("fetch.recurseSubmodules".into(), "false".into()),
+        ("submodule.recurse".into(), "false".into()),
+        ("credential.helper".into(), String::new()),
+    ];
     if target.service == RECEIVE {
         entries.push((format!("{key}.pushInsteadOf"), target.raw.clone()));
     }
@@ -559,11 +589,30 @@ mod tests {
         ] {
             refused(a);
         }
-        // A fetch that names one remote, or opts out, fetches only that one.
+        // `--repo` pushes somewhere the launcher did not resolve.
+        for a in [
+            &["push", "--repo=https://h.example/git/o/up", "main"][..],
+            &["push", "--repo", "https://h.example/git/o/up"],
+            &["push", "--rep=upstream"],
+        ] {
+            refused(a);
+        }
+        // A submodule is another repository.
+        for a in [
+            &["clone", "--recurse-submodules", "https://h.example/git/o/x"][..],
+            &["clone", "--recursive", "https://h.example/git/o/x"],
+            &["fetch", "--recurse-submodules=yes"],
+            &["pull", "--rec"],
+            &["submodule", "update", "--init"],
+        ] {
+            refused(a);
+        }
+        // Under `fetch.all`, a fetch that names no repository reaches them all.
         sh(d, &["config", "fetch.all", "true"]);
         for a in [&["fetch"][..], &["pull"], &["fetch", "-j", "4"]] {
             refused(a);
         }
+        // A fetch that names one remote, or opts out, fetches only that one.
         assert_eq!(
             url(d, &["fetch", "upstream"]).unwrap().0,
             "https://h.example/git/o/up"
@@ -576,6 +625,62 @@ mod tests {
             url(d, &["remote", "show", "origin"]).unwrap().0,
             "https://h.example/git/o/r"
         );
+    }
+
+    #[test]
+    fn a_routed_fetch_never_reaches_a_submodule_remote() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        let g = |dir: &Path, a: &[&str]| {
+            let mut all = vec!["-c", "protocol.file.allow=always"];
+            all.extend(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]);
+            all.extend(a);
+            sh(dir, &all);
+        };
+        let (s, p) = (r.join("s"), r.join("p"));
+        let sub = r.join("sub.git");
+        g(r, &["init", "-q", "--bare", "-b", "main", "sub.git"]);
+        g(r, &["init", "-q", "--bare", "-b", "main", "super.git"]);
+        g(r, &["init", "-q", "-b", "main", "s"]);
+        g(&s, &["commit", "-q", "--allow-empty", "-m", "1"]);
+        g(&s, &["push", "-q", "../sub.git", "main"]);
+        g(r, &["init", "-q", "-b", "main", "p"]);
+        g(&p, &["submodule", "-q", "add", sub.to_str().unwrap(), "m"]);
+        g(&p, &["commit", "-q", "-m", "1"]);
+        g(&p, &["push", "-q", "../super.git", "main"]);
+        for w in ["routed", "control"] {
+            g(r, &["clone", "-q", "--recurse-submodules", "super.git", w]);
+            g(&r.join(w), &["config", "protocol.file.allow", "always"]);
+        }
+        // Move the superproject's submodule pointer to a commit only the
+        // submodule's remote has.
+        g(&s, &["commit", "-q", "--allow-empty", "-m", "2"]);
+        g(&s, &["push", "-q", "../sub.git", "main"]);
+        g(&p.join("m"), &["pull", "-q", "origin", "main"]);
+        g(&p, &["commit", "-q", "-am", "2"]);
+        g(&p, &["push", "-q", "../super.git", "main"]);
+        let mut head = git(&s);
+        head.args(["rev-parse", "HEAD"]);
+        let new = output(head).unwrap().unwrap();
+        let fetched = |w: &str, routed: bool| {
+            let mut fetch = git(&r.join(w));
+            if routed {
+                let target = Target {
+                    raw: "https://h.example/git/o/r".into(),
+                    url: "https://h.example/git/o/r".into(),
+                    service: UPLOAD,
+                    remote: Some("origin".into()),
+                };
+                add_config(&mut fetch, &routing(&target, "buzz::x"));
+            }
+            assert!(fetch.args(["fetch", "-q"]).status().unwrap().success());
+            let mut has = git(&r.join(w).join("m"));
+            has.args(["cat-file", "-e", &new]);
+            has.status().unwrap().success()
+        };
+        // Git's on-demand default reaches the submodule's remote; routed, it doesn't.
+        assert!(fetched("control", false));
+        assert!(!fetched("routed", true));
     }
 
     #[test]
@@ -661,6 +766,42 @@ mod tests {
                 "https://relay.example/git/o/r"
             );
         }
+    }
+
+    #[test]
+    fn a_routed_command_never_calls_the_users_credential_helper() {
+        let dir = repo();
+        let log = dir.path().join("called");
+        let helper = format!("!echo x >> '{}'", log.display());
+        sh(dir.path(), &["config", "credential.helper", &helper]);
+        let fill = |routed: bool| {
+            let mut fill = git(dir.path());
+            if routed {
+                let target = Target {
+                    raw: "https://h.example/git/o/r".into(),
+                    url: "https://h.example/git/o/r".into(),
+                    service: UPLOAD,
+                    remote: Some("origin".into()),
+                };
+                add_config(&mut fill, &routing(&target, "buzz::x"));
+            }
+            let mut child = fill
+                .args(["credential", "fill"])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            std::io::Write::write_all(&mut stdin, b"protocol=https\nhost=h.example\n\n").unwrap();
+            drop(stdin);
+            child.wait().unwrap();
+            std::fs::remove_file(&log).is_ok()
+        };
+        // The user's helper answers a plain Git; routed, it is never called.
+        assert!(fill(false));
+        assert!(!fill(true));
     }
 
     #[test]
