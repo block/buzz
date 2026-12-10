@@ -595,9 +595,10 @@ async fn a_claim_reports_the_session_idle_limit() {
 
 /// The indexer's own pool opens nothing until used, allows its workers plus
 /// two, and installs the writer's idle-transaction limit, which sizes the
-/// indexer's bulk requests.
+/// indexer's bulk requests. Its connection setup and its claim's checkout are
+/// counted under `pool_role="search_indexer"`, not as the serving writer's.
 /// Mutation: connect the pool without the writer session hook → RED (no
-/// idle limit).
+/// idle limit). Mutation: count either under the writer's role → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn the_indexer_pool_claims_under_the_writer_idle_limit() {
@@ -622,6 +623,11 @@ async fn the_indexer_pool_claims_under_the_writer_idle_limit() {
     )
     .await
     .expect("insert");
+    // The test runtime has one thread, so the pool's connect hook records
+    // here too.
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let recording = metrics::set_default_local_recorder(&recorder);
     let batch = indexer_pool
         .search_outbox_store()
         .claim_batch_share(1000, &[], 1)
@@ -630,6 +636,37 @@ async fn the_indexer_pool_claims_under_the_writer_idle_limit() {
         .expect("a batch");
     assert_eq!(batch.idle_limit, Some(std::time::Duration::from_secs(90)));
     batch.complete().await.expect("complete");
+    drop(recording);
+
+    let roles_of = |metric: &str, label: (&str, &str)| -> std::collections::BTreeSet<String> {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == metric)
+            .filter(|(key, ..)| key.key().labels().any(|l| (l.key(), l.value()) == label))
+            .filter_map(|(key, ..)| {
+                key.key()
+                    .labels()
+                    .find(|l| l.key() == "pool_role")
+                    .map(|l| l.value().to_owned())
+            })
+            .collect()
+    };
+    let indexer = std::collections::BTreeSet::from(["search_indexer".to_owned()]);
+    assert_eq!(
+        roles_of(
+            "buzz_db_pool_acquire_started_total",
+            ("operation", "maintenance")
+        ),
+        indexer,
+        "the claim's checkout is the indexer pool's"
+    );
+    assert!(
+        roles_of("buzz_db_connection_step_attempts_total", ("step", "ready"))
+            .contains("search_indexer"),
+        "the pool's connection setup is its own"
+    );
 }
 
 async fn seed_generation(pool: &PgPool, generation: i64, state: &str) {

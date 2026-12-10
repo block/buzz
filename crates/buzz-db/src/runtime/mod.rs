@@ -849,7 +849,8 @@ pub struct DbConfig {
     /// builds from this config. Defaults to [`DbPoolRole::Writer`]; the
     /// relay's audit and search indexer pools set [`DbPoolRole::Audit`] and
     /// [`DbPoolRole::SearchIndexer`] so their connection retirements do not
-    /// count as the serving writer's.
+    /// count as the serving writer's. Connection setup is counted under
+    /// `connection_observability::setup_role` of it.
     pub writer_pool_role: DbPoolRole,
 }
 
@@ -1073,6 +1074,7 @@ impl Db {
         let default_transaction_read_only = config.default_transaction_read_only;
         let lifetime = config.connection_lifetime();
         let pool_role = config.writer_pool_role;
+        let setup_role = connection_observability::setup_role(pool_role);
         PgPoolOptions::new()
             .max_connections(config.max_connections)
             .min_connections(config.min_connections)
@@ -1088,7 +1090,7 @@ impl Db {
                     // SQLx 0.9 exposes no callback immediately before each raw
                     // physical dial. Entering `after_connect` is the truthful
                     // point at which DNS/network/TLS/authentication succeeded.
-                    record_milestone(DbPoolRole::Writer, DbConnectionStep::PhysicalConnect);
+                    record_milestone(setup_role, DbConnectionStep::PhysicalConnect);
 
                     // `lock_timeout` fails the waiting statement; it does not
                     // cancel the holder. `idle_in_transaction_session_timeout`
@@ -1100,7 +1102,7 @@ impl Db {
                     // reset lock and statement timeouts before their intentional
                     // long wait (see `with_exclusive_schema_destruction_lock`).
                     let timeouts = DbConnectionStepAttempt::start(
-                        DbPoolRole::Writer,
+                        setup_role,
                         DbConnectionStep::SessionTimeouts,
                     );
                     if let Err(error) = sqlx::query(
@@ -1129,7 +1131,7 @@ impl Db {
                     timeouts.succeed();
 
                     let isolation_step = DbConnectionStepAttempt::start(
-                        DbPoolRole::Writer,
+                        setup_role,
                         DbConnectionStep::Isolation,
                     );
                     let isolation: String = match sqlx::query_scalar("SHOW transaction_isolation")
@@ -1152,7 +1154,7 @@ impl Db {
                         ));
                     }
                     isolation_step.succeed();
-                    record_milestone(DbPoolRole::Writer, DbConnectionStep::Ready);
+                    record_milestone(setup_role, DbConnectionStep::Ready);
                     Ok(())
                 })
             })
