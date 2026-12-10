@@ -131,48 +131,12 @@ impl ChannelNarrowing {
     }
 }
 
-/// Add (or re-activate) a reaction.
-///
-/// Returns `Ok(true)` if the reaction was added or re-activated, `Ok(false)` if
-/// the reaction is already active (duplicate, no change made).
-///
-/// Uses `INSERT ... ON CONFLICT DO UPDATE` to eliminate the TOCTOU race where
-/// two concurrent adds both see no existing row and then race to INSERT.
-#[allow(clippy::too_many_arguments)]
-pub async fn add_reaction(
-    pool: &PgPool,
-    community: CommunityId,
-    channel_id: Option<Uuid>,
-    event_id: &[u8],
-    event_created_at: DateTime<Utc>,
-    pubkey: &[u8],
-    emoji: &str,
-    reaction_event_id: Option<&[u8]>,
-) -> Result<bool> {
-    let mut tx = crate::begin_community_event_write_transaction(
-        pool,
-        crate::WriteScope::channel_or_home(community, channel_id),
-        crate::observability::WriterOperation::EventWrite,
-    )
-    .await?;
-    let added = add_reaction_tx(
-        &mut tx,
-        channel_id,
-        event_id,
-        event_created_at,
-        pubkey,
-        emoji,
-        reaction_event_id,
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(added)
-}
-
 /// Add (or re-activate) a reaction inside an existing transaction.
 ///
-/// `channel_id` is the target event's channel, `None` when it has none; the
-/// row stores [`HOME_CHANNEL_ID`] for `None`.
+/// `channel_id` is the target event's channel as stored on the target row,
+/// `None` when it has none; the row stores [`HOME_CHANNEL_ID`] for `None`. The
+/// only caller reads it from the target inside the same transaction, so no
+/// caller-supplied scope can set it.
 ///
 /// Three cases:
 /// (a) New reaction (no existing row): INSERT succeeds, `rows_affected` = 1, `true`.
@@ -182,7 +146,7 @@ pub async fn add_reaction(
 /// (c) Active duplicate (row exists, `removed_at IS NULL`): the WHERE fails and nothing
 ///     changes, `rows_affected` = 0, `false`. The caller short-circuits and does not
 ///     store the event.
-pub(crate) async fn add_reaction_tx(
+async fn add_reaction_tx(
     tx: &mut CommunityTx,
     channel_id: Option<Uuid>,
     event_id: &[u8],
@@ -247,7 +211,7 @@ pub async fn insert_reaction_event_with_thread_metadata(
     // The reaction row lives in the channel of the event it reacts to.
     let target_channel: Option<Uuid> = target_row.try_get("channel_id")?;
 
-    // Preserve add_reaction's exact new / re-activate / active-duplicate semantics.
+    // New / re-activate / active-duplicate semantics: see `add_reaction_tx`.
     let reaction_inserted = add_reaction_tx(
         &mut tx,
         target_channel,
@@ -651,35 +615,6 @@ impl Db {
             target_event_id,
             actor_pubkey,
             emoji,
-        )
-        .await
-    }
-
-    /// Add (or re-activate) a reaction.
-    ///
-    /// Scope: [`Scope::Channel`] with the target event's channel, or
-    /// [`Scope::Home`] when it has none. The row stores that channel, or
-    /// [`HOME_CHANNEL_ID`] for a home scope.
-    #[datastore_span(name = "add_reaction", system = "postgresql")]
-    pub async fn add_reaction(
-        &self,
-        scope: Scope,
-        event_id: &[u8],
-        event_created_at: DateTime<Utc>,
-        pubkey: &[u8],
-        emoji: &str,
-        reaction_event_id: Option<&[u8]>,
-    ) -> Result<bool> {
-        let (community, channel_id) = scope.channel_or_home_key()?;
-        crate::reaction::add_reaction(
-            &self.pool,
-            community,
-            channel_id,
-            event_id,
-            event_created_at,
-            pubkey,
-            emoji,
-            reaction_event_id,
         )
         .await
     }
@@ -1454,13 +1389,14 @@ mod postgres_tests {
 
         // (1) Add succeeds under A (this INSERT 500'd before the fix).
         assert!(
-            db.add_reaction(
-                home_a.clone(),
+            add_row(
+                &pool,
+                community_a,
+                None,
                 &event_id,
                 event_created_at,
                 &pubkey,
-                emoji,
-                None
+                emoji
             )
             .await
             .expect("add reaction under A"),
@@ -1468,13 +1404,14 @@ mod postgres_tests {
         );
         // Idempotent: re-adding the same active reaction is a no-op.
         assert!(
-            !db.add_reaction(
-                home_a.clone(),
+            !add_row(
+                &pool,
+                community_a,
+                None,
                 &event_id,
                 event_created_at,
                 &pubkey,
-                emoji,
-                None
+                emoji
             )
             .await
             .expect("duplicate reaction under A"),
@@ -1529,13 +1466,14 @@ mod postgres_tests {
 
         // (4) B can add the identical shape independently (no PK collision).
         assert!(
-            db.add_reaction(
-                home_b.clone(),
+            add_row(
+                &pool,
+                community_b,
+                None,
                 &event_id,
                 event_created_at,
                 &pubkey,
-                emoji,
-                None
+                emoji
             )
             .await
             .expect("add reaction under B"),
@@ -1858,6 +1796,68 @@ mod postgres_tests {
         }
     }
 
+    /// Insert a reaction row without a target event, through the production
+    /// insert statement. For tests of tenant scoping, where the target is not
+    /// under test.
+    async fn add_row(
+        pool: &PgPool,
+        community: CommunityId,
+        channel: Option<Uuid>,
+        event_id: &[u8],
+        event_created_at: DateTime<Utc>,
+        pubkey: &[u8],
+        emoji: &str,
+    ) -> bool {
+        let mut tx = crate::begin_community_event_write_transaction(
+            pool,
+            crate::WriteScope::channel_or_home(community, channel),
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await
+        .expect("begin reaction transaction");
+        let added = add_reaction_tx(
+            &mut tx,
+            channel,
+            event_id,
+            event_created_at,
+            pubkey,
+            emoji,
+            None,
+        )
+        .await
+        .expect("add reaction row");
+        tx.commit().await.expect("commit reaction row");
+        added
+    }
+
+    /// React to `target` through the production kind:7 writer. `caller_channel`
+    /// is the channel the caller puts on the reaction event; it may be stale.
+    async fn react(
+        pool: &PgPool,
+        community: CommunityId,
+        caller_channel: Option<Uuid>,
+        target: &nostr::Event,
+        actor: &Keys,
+    ) -> ReactionEventInsertOutcome {
+        let reaction = make_reaction_event(actor, &target.id.to_hex(), "👍");
+        insert_reaction_event_with_thread_metadata(
+            pool,
+            community,
+            &reaction,
+            caller_channel,
+            None,
+            target.id.as_bytes(),
+            &actor.public_key().to_bytes(),
+            "👍",
+        )
+        .await
+        .expect("insert reaction")
+    }
+
+    fn target_created_at(target: &nostr::Event) -> DateTime<Utc> {
+        DateTime::from_timestamp(target.created_at.as_secs() as i64, 0).expect("target time")
+    }
+
     /// Re-activating a removed row writes the channel again, so an old row
     /// without one is repaired. An active duplicate changes nothing.
     #[tokio::test]
@@ -1869,14 +1869,18 @@ mod postgres_tests {
         let channel = make_test_channel(&pool, community_uuid).await;
         let db = Db::from_pool(pool.clone());
         let scope = Scope::Channel(community, channel);
-        let target_id = [0x51u8; 32];
-        let pubkey = [9u8; 32];
-        let created_at = Utc::now();
-
-        assert!(db
-            .add_reaction(scope.clone(), &target_id, created_at, &pubkey, "👍", None)
+        let target = make_text_event("reactivation target");
+        insert_event(&pool, community, &target, Some(channel))
             .await
-            .expect("add"));
+            .expect("insert target");
+        let target_id = target.id.as_bytes().to_vec();
+        let actor = Keys::generate();
+        let pubkey = actor.public_key().to_bytes();
+
+        assert!(matches!(
+            react(&pool, community, Some(channel), &target, &actor).await,
+            ReactionEventInsertOutcome::Inserted { .. }
+        ));
         assert_eq!(
             stored_reaction_channel(&pool, community, &target_id, &pubkey).await,
             Some(channel)
@@ -1884,69 +1888,118 @@ mod postgres_tests {
 
         // An old row has no channel. A duplicate of the active row leaves it.
         clear_reaction_channel(&pool, community, &target_id).await;
-        assert!(!db
-            .add_reaction(scope.clone(), &target_id, created_at, &pubkey, "👍", None)
-            .await
-            .expect("duplicate"));
+        assert!(matches!(
+            react(&pool, community, Some(channel), &target, &actor).await,
+            ReactionEventInsertOutcome::Duplicate
+        ));
         assert_eq!(
             stored_reaction_channel(&pool, community, &target_id, &pubkey).await,
             None
         );
 
-        // Removing and adding again repairs it.
+        // Removing and reacting again repairs it.
         assert!(db
-            .remove_reaction(scope.clone(), &target_id, created_at, &pubkey, "👍")
+            .remove_reaction(scope, &target_id, target_created_at(&target), &pubkey, "👍")
             .await
             .expect("remove"));
-        assert!(db
-            .add_reaction(scope, &target_id, created_at, &pubkey, "👍", None)
-            .await
-            .expect("reactivate"));
+        assert!(matches!(
+            react(&pool, community, Some(channel), &target, &actor).await,
+            ReactionEventInsertOutcome::Inserted { .. }
+        ));
         assert_eq!(
             stored_reaction_channel(&pool, community, &target_id, &pubkey).await,
             Some(channel)
         );
     }
 
-    /// `Db::add_reaction` stores the scope's channel, the home id for a home
-    /// scope, and refuses a scope that names no channel.
+    /// The row's channel comes from the target row, never from the caller's
+    /// channel. A stale or wrong caller channel cannot store a wrong channel on
+    /// a new row, overwrite the channel of an existing row when it is
+    /// reactivated, or change it on an active duplicate.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn add_reaction_stores_the_scope_channel() {
+    async fn reaction_channel_comes_from_the_target_not_the_caller() {
         let pool = setup_pool().await;
         let community_uuid = make_test_community(&pool).await;
         let community = CommunityId::from_uuid(community_uuid);
         let channel = make_test_channel(&pool, community_uuid).await;
+        let stale = make_test_channel(&pool, community_uuid).await;
         let db = Db::from_pool(pool.clone());
-        let pubkey = [9u8; 32];
-        let created_at = Utc::now();
 
-        for (target_id, scope, expected) in [
-            ([0x61u8; 32], Scope::Channel(community, channel), channel),
-            ([0x62u8; 32], Scope::Home(community), HOME_CHANNEL_ID),
-        ] {
-            assert!(db
-                .add_reaction(scope, &target_id, created_at, &pubkey, "👍", None)
-                .await
-                .expect("add"));
+        // A target in `channel`, reacted to with a caller channel that is
+        // another channel, then with none.
+        let target = make_text_event("channel target");
+        insert_event(&pool, community, &target, Some(channel))
+            .await
+            .expect("insert channel target");
+        let target_id = target.id.as_bytes().to_vec();
+        for (caller, name) in [(Some(stale), "stale channel"), (None, "no channel")] {
+            let actor = Keys::generate();
+            let pubkey = actor.public_key().to_bytes();
+            assert!(matches!(
+                react(&pool, community, caller, &target, &actor).await,
+                ReactionEventInsertOutcome::Inserted { .. }
+            ));
             assert_eq!(
                 stored_reaction_channel(&pool, community, &target_id, &pubkey).await,
-                Some(expected)
+                Some(channel),
+                "new row, caller {name}"
+            );
+
+            // An active duplicate keeps the channel.
+            assert!(matches!(
+                react(&pool, community, caller, &target, &actor).await,
+                ReactionEventInsertOutcome::Duplicate
+            ));
+            assert_eq!(
+                stored_reaction_channel(&pool, community, &target_id, &pubkey).await,
+                Some(channel),
+                "duplicate, caller {name}"
+            );
+
+            // Reactivation keeps the target's channel.
+            assert!(db
+                .remove_reaction(
+                    Scope::Channel(community, channel),
+                    &target_id,
+                    target_created_at(&target),
+                    &pubkey,
+                    "👍"
+                )
+                .await
+                .expect("remove"));
+            assert!(matches!(
+                react(&pool, community, caller, &target, &actor).await,
+                ReactionEventInsertOutcome::Inserted { .. }
+            ));
+            assert_eq!(
+                stored_reaction_channel(&pool, community, &target_id, &pubkey).await,
+                Some(channel),
+                "reactivation, caller {name}"
             );
         }
 
-        let err = db
-            .add_reaction(
-                Scope::Community(community),
-                &[0x63u8; 32],
-                created_at,
-                &pubkey,
-                "👍",
-                None,
-            )
+        // A channel-less target reacted to with a caller channel stores the
+        // home id.
+        let home_target = make_text_event("home target");
+        insert_event(&pool, community, &home_target, None)
             .await
-            .expect_err("a whole-community scope names no channel");
-        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+            .expect("insert channel-less target");
+        let actor = Keys::generate();
+        assert!(matches!(
+            react(&pool, community, Some(stale), &home_target, &actor).await,
+            ReactionEventInsertOutcome::Inserted { .. }
+        ));
+        assert_eq!(
+            stored_reaction_channel(
+                &pool,
+                community,
+                home_target.id.as_bytes(),
+                &actor.public_key().to_bytes()
+            )
+            .await,
+            Some(HOME_CHANNEL_ID)
+        );
     }
 
     /// Reads narrow by the scope's channel. A row with no stored channel (an
