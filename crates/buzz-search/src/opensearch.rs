@@ -858,36 +858,50 @@ impl SearchIndex {
     /// `_count`-sized `_search` (`size: 0`) filtering on the community and
     /// the document id, bounded by `timeout`. Unlike [`SearchIndex::holds`]
     /// it is not real time, so it sees the document only once the index has
-    /// refreshed since the write, as a user's search would. A search that
-    /// timed out or failed on any shard is an error, not an answer.
+    /// refreshed since the write, as a user's search would. `None` when the
+    /// index does not exist (HTTP 404). A search that timed out or failed on
+    /// any shard is an error, not an answer.
+    ///
+    /// Documents are routed by their id (bulk writes set no routing), so
+    /// outside Serverless, which has no shards to pick, the search is routed
+    /// by the id too and reaches only the one shard that can hold it.
     pub(crate) async fn searchable(
         &self,
         community: CommunityId,
         event: &[u8; 32],
         timeout: Duration,
-    ) -> Result<bool, SearchError> {
+    ) -> Result<Option<bool>, SearchError> {
+        let id = document_id(community, event);
         let body = json!({
             "size": 0,
             "track_total_hits": true,
             "query": { "bool": { "filter": [
                 { "term": { "community": community.as_uuid().to_string() } },
-                { "ids": { "values": [document_id(community, event)] } },
+                { "ids": { "values": [&id] } },
             ] } }
         });
+        let indexes = [self.index.as_str()];
+        let routing = [id.as_str()];
         let exchange = async {
-            let response = self
+            let mut search = self
                 .client
-                .search(SearchParts::Index(&[&self.index]))
-                .request_timeout(timeout)
-                .body(body)
-                .send()
-                .await
-                .map_err(transport_error)?;
-            checked(response).await
+                .search(SearchParts::Index(&indexes))
+                .request_timeout(timeout);
+            if !self.is_serverless {
+                search = search.routing(&routing);
+            }
+            let response = search.body(body).send().await.map_err(transport_error)?;
+            if response.status_code().as_u16() == 404 {
+                return Ok(None);
+            }
+            checked(response).await.map(Some)
         };
-        let body = tokio::time::timeout(timeout, exchange)
+        let Some(body) = tokio::time::timeout(timeout, exchange)
             .await
-            .map_err(|_| SearchError::Timeout("visibility search timed out"))??;
+            .map_err(|_| SearchError::Timeout("visibility search timed out"))??
+        else {
+            return Ok(None);
+        };
         // Serverless reports `_shards` as all zeros, so there only
         // `timed_out` can catch a partial answer.
         if body["timed_out"] == true {
@@ -900,7 +914,7 @@ impl SearchIndex {
         }
         body["hits"]["total"]["value"]
             .as_u64()
-            .map(|hits| hits > 0)
+            .map(|hits| Some(hits > 0))
             .ok_or_else(|| SearchError::Engine("missing hit total in visibility search".into()))
     }
 }

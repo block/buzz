@@ -2790,10 +2790,39 @@ async fn stop_refreshing(index: &SearchIndex) {
     assert_eq!(response.status_code().as_u16(), 200);
 }
 
-/// A new message counts as visible only once a search returns it: written
-/// and held (real time) is not enough while the index has not refreshed. A
-/// message written while that probe runs is not sampled, and a probe still
-/// running when the indexer stops records nothing.
+/// The searches `index` has run so far, counted per shard.
+async fn searches(index: &SearchIndex) -> u64 {
+    let response = raw_client()
+        .indices()
+        .stats(opensearch::indices::IndicesStatsParts::IndexMetric(
+            &[index.index_name()],
+            &["search"],
+        ))
+        .send()
+        .await
+        .expect("index stats");
+    let body: serde_json::Value = response.json().await.expect("index stats body");
+    body["_all"]["total"]["search"]["query_total"]
+        .as_u64()
+        .expect("query total")
+}
+
+/// Wait until `index` has run more than `before` searches: a probe started.
+async fn wait_until_searched(index: &SearchIndex, before: u64) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while searches(index).await <= before {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a probe searched the index");
+}
+
+/// A new message, stored the way the relay ingests one, counts as visible
+/// only once a search returns it: written and held (real time) is not
+/// enough while the index has not refreshed. A message written while that
+/// probe runs is not sampled, and a probe still running when the indexer
+/// stops records nothing.
 /// Mutations: probe with the real-time `holds` instead of `searchable` → RED
 /// (counted before the refresh); drop the running check in
 /// `ProbeSlot::offer` → RED (the second message is counted too); drop
@@ -2818,17 +2847,19 @@ async fn a_new_message_counts_as_visible_only_once_a_search_returns_it() {
     let task = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
             .with_new_index_settle(Duration::ZERO)
+            .with_visibility_probe_spacing(Duration::ZERO)
             .run(),
     );
 
     let first = message(&keys, "visibleword first");
-    db.insert_event(Scope::Home(community), &first)
+    db.insert_event_with_thread_metadata(Scope::Home(community), &first, None)
         .await
         .expect("insert");
     wait_until_held(&prefix, community, &first, true).await;
     let held = std::time::Instant::now();
+    wait_until_searched(&index, 0).await;
     let second = message(&keys, "visibleword second");
-    db.insert_event(Scope::Home(community), &second)
+    db.insert_event_with_thread_metadata(Scope::Home(community), &second, None)
         .await
         .expect("insert");
     wait_until_held(&prefix, community, &second, true).await;
@@ -2856,11 +2887,13 @@ async fn a_new_message_counts_as_visible_only_once_a_search_returns_it() {
         "the second message was sampled while the first one's probe ran"
     );
 
+    let before_third = searches(&index).await;
     let third = message(&keys, "visibleword third");
-    db.insert_event(Scope::Home(community), &third)
+    db.insert_event_with_thread_metadata(Scope::Home(community), &third, None)
         .await
         .expect("insert");
     wait_until_held(&prefix, community, &third, true).await;
+    wait_until_searched(&index, before_third).await;
     task.abort();
     let _ = task.await;
     index.refresh().await.expect("refresh");
@@ -2877,9 +2910,11 @@ async fn a_new_message_counts_as_visible_only_once_a_search_returns_it() {
 
 /// A message stored while `buzz.relay.search.indexer-enabled` pauses the
 /// indexer reports a visibility time that covers the pause: the time starts
-/// when Postgres stored it, not when the indexer claimed it.
-/// Mutation: start the age at the claim (`age_at_claim` zero in
-/// `search_outbox::new_messages`) → RED.
+/// when the relay began storing it, not when the indexer claimed it. A
+/// message offered within the probe spacing is not sampled.
+/// Mutations: start the age at the claim (`age_at_claim` zero in
+/// `search_outbox::new_messages`) → RED; drop the spacing check in
+/// `ProbeSlot::offer` → RED (the second message is counted too).
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn visibility_covers_a_paused_indexer() {
@@ -2895,6 +2930,7 @@ async fn visibility_covers_a_paused_indexer() {
     flags.indexing.store(false, Ordering::SeqCst);
     let indexer = Indexer::new(db.clone(), index.clone())
         .with_new_index_settle(Duration::ZERO)
+        .with_visibility_probe_spacing(Duration::from_secs(60 * 60))
         .with_flags(flags.clone());
     let leading = indexer.leading();
     let task = tokio::spawn(indexer.run());
@@ -2916,6 +2952,18 @@ async fn visibility_covers_a_paused_indexer() {
     );
     assert_eq!(series(&scrape, VISIBILITY_SAMPLES), 1);
 
+    db.insert_event(Scope::Home(community), &message(&keys, "spacedword"))
+        .await
+        .expect("insert");
+    wait_until_indexed(&db, &index).await;
+    // Longer than the refresh and a probe's longest wait between searches.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        series(&scrape, VISIBILITY_SAMPLES),
+        1,
+        "a message offered within the probe spacing was sampled"
+    );
+
     task.abort();
     index.delete().await.expect("delete index");
 }
@@ -2923,10 +2971,11 @@ async fn visibility_covers_a_paused_indexer() {
 /// Only a message's first write is sampled: neither a backfilled message nor
 /// an edit of an indexed one starts a probe. A new message that no search
 /// returns before the probe gives up is counted as timed out, and its age is
-/// still recorded.
+/// still recorded. A probe whose index is deleted ends unrecorded.
 /// Mutations: compare nothing in `search_outbox::new_messages` (every row
 /// counts as new) → RED (the backfilled and edited messages are sampled);
-/// record nothing for a probe that gave up → RED.
+/// record nothing for a probe that gave up → RED; treat a 404 in
+/// `SearchIndex::searchable` as an error → RED (the last probe times out).
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn only_new_messages_are_sampled_and_a_probe_that_gives_up_still_records() {
@@ -2944,11 +2993,13 @@ async fn only_new_messages_are_sampled_and_a_probe_that_gives_up_still_records()
         .await
         .expect("insert");
     db.enable_search_outbox().await.expect("enable outbox");
-    let deadline = Duration::from_secs(1);
+    // Long enough to delete the index while the last probe runs.
+    let deadline = Duration::from_secs(3);
     let task = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
             .with_new_index_settle(Duration::ZERO)
             .with_visibility_probe_deadline(deadline)
+            .with_visibility_probe_spacing(Duration::ZERO)
             .run(),
     );
     wait_until_backfill_complete(&db).await;
@@ -2984,6 +3035,21 @@ async fn only_new_messages_are_sampled_and_a_probe_that_gives_up_still_records()
     assert_eq!(series(&scrape, VISIBILITY_SAMPLES), 1);
     assert!(series_value(&scrape, VISIBILITY_SUM) >= deadline.as_secs_f64());
 
-    task.abort();
+    let before_last = searches(&index).await;
+    let last = channel_message(&keys, channel, 9, "sampleword last", &[], 0);
+    db.insert_event(Scope::Channel(community, channel), &last)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &last, true).await;
+    wait_until_searched(&index, before_last).await;
     index.delete().await.expect("delete index");
+    tokio::time::sleep(deadline + Duration::from_secs(2)).await;
+    assert_eq!(
+        series(&scrape, TIMED_OUT),
+        1,
+        "a probe whose index was deleted timed out"
+    );
+    assert_eq!(series(&scrape, VISIBILITY_SAMPLES), 1);
+
+    task.abort();
 }

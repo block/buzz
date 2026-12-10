@@ -74,7 +74,9 @@ pub use consistency::{
     CHECK_INTERVAL, CONSISTENCY_CHECKED_COUNTER, CONSISTENCY_MISMATCHES_COUNTER,
     CONSISTENCY_REPAIR_FAILURES_COUNTER, CONSISTENCY_RUNS_COUNTER,
 };
-pub use visibility::{PROBE_DEADLINE, VISIBILITY_HISTOGRAM, VISIBILITY_PROBES_COUNTER};
+pub use visibility::{
+    PROBE_DEADLINE, PROBE_SPACING, VISIBILITY_HISTOGRAM, VISIBILITY_PROBES_COUNTER,
+};
 
 /// Deployment-global advisory lock electing the indexing instance.
 const INDEXER_LOCK_KEY: i64 = 0x4255_5A5A_5345_4152;
@@ -308,13 +310,12 @@ struct LeaseGuard {
 }
 
 impl LeaseGuard {
-    /// The lease `leader` holds, whose visibility probes give up after
-    /// `probe_deadline`.
-    fn new(leader: buzz_db::SessionLeader, probe_deadline: Duration) -> Self {
+    /// The lease `leader` holds, which owns `probe`.
+    fn new(leader: buzz_db::SessionLeader, probe: visibility::ProbeSlot) -> Self {
         Self {
             leader: Arc::new(tokio::sync::Mutex::new(leader)),
             lost: Arc::new(AtomicBool::new(false)),
-            probe: Arc::new(visibility::ProbeSlot::new(probe_deadline)),
+            probe: Arc::new(probe),
         }
     }
 
@@ -394,6 +395,7 @@ pub struct Indexer {
     pass_drain_budget: Duration,
     check_interval: Duration,
     probe_deadline: Duration,
+    probe_spacing: Duration,
     published_parked: Arc<Mutex<HashSet<CommunityId>>>,
     leading: Arc<AtomicBool>,
     flags: Option<IndexerFlags>,
@@ -418,6 +420,7 @@ impl Indexer {
             pass_drain_budget: PASS_DRAIN_BUDGET,
             check_interval: CHECK_INTERVAL,
             probe_deadline: PROBE_DEADLINE,
+            probe_spacing: PROBE_SPACING,
             published_parked: Arc::new(Mutex::new(HashSet::new())),
             leading: Arc::new(AtomicBool::new(false)),
             flags: None,
@@ -552,6 +555,14 @@ impl Indexer {
     /// [`PROBE_DEADLINE`]. For tests.
     pub fn with_visibility_probe_deadline(mut self, deadline: Duration) -> Self {
         self.probe_deadline = deadline;
+        self
+    }
+
+    /// Start visibility probes at least `spacing`, plus jitter, apart,
+    /// instead of [`PROBE_SPACING`]; zero lets a probe start as soon as the
+    /// last one ends. For tests.
+    pub fn with_visibility_probe_spacing(mut self, spacing: Duration) -> Self {
+        self.probe_spacing = spacing;
         self
     }
 
@@ -1573,7 +1584,10 @@ impl Indexer {
                 match self.db.try_lock_session_leader(INDEXER_LOCK_KEY).await {
                     Ok(Some(acquired)) => {
                         info!("acquired the search indexer lease");
-                        leader = Some(LeaseGuard::new(acquired, self.probe_deadline));
+                        leader = Some(LeaseGuard::new(
+                            acquired,
+                            visibility::ProbeSlot::new(self.probe_deadline, self.probe_spacing),
+                        ));
                         self.leading.store(true, Ordering::Relaxed);
                         settled.clear();
                         building_backoff.clear();

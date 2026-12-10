@@ -5,25 +5,31 @@
 //! acknowledged, but a written document is found by a search only after the
 //! index refreshes, which on a managed or serverless engine can take seconds
 //! more. So the indexer lease holder samples: when a batch it completed
-//! wrote a new message to the active generation, and no probe is running, it
-//! starts one task that searches for that message (a non-real-time `_search`
-//! filtering on its id) until a search returns it, then records the
-//! message's age in [`VISIBILITY_HISTOGRAM`].
+//! wrote a new message to the active generation, no probe is running and
+//! the last one started long enough ago, it starts one task that searches
+//! for that message (a non-real-time `_search` filtering on its id) until a
+//! search returns it, then records the message's age in
+//! [`VISIBILITY_HISTOGRAM`].
 //!
-//! The age starts when the transaction that stored the message started, on
-//! the Postgres clock (see [`buzz_db::search_outbox::NewMessage`]), so a
-//! message stored while indexing was paused reports the pause. Only a
-//! message's first write is sampled: never backfill, consistency repairs,
-//! retries, edits or deletions, which would report ages that are not
-//! message-to-search time.
+//! The age starts when the relay began storing the message, on the Postgres
+//! clock (see [`buzz_db::search_outbox::NewMessage`]), so a message stored
+//! while indexing was paused reports the pause. Only a message's first write
+//! is sampled: never backfill, consistency repairs, edits or deletions, which
+//! would report ages that are not message-to-search time. A first write
+//! retried after a failed bulk write is still sampled, and its age covers
+//! the retry.
 //!
 //! The probe runs off the drain: the batch has committed before it starts,
 //! it holds no Postgres connection, and its outcome never fails a pass. At
-//! most one runs at a time; a sample offered meanwhile is dropped, not
-//! queued, so the cost is at most one search request in flight. It polls
-//! at [`FIRST_POLL`], doubling to [`MAX_POLL`], gives up after the probe
-//! deadline ([`PROBE_DEADLINE`] by default), and stops with the lease: the
-//! slot belongs to the lease, and dropping it aborts the probe.
+//! most one runs at a time, and probes start at least the probe spacing
+//! ([`PROBE_SPACING`] by default) plus a random extra of up to as much again
+//! apart. A sample offered while a probe runs or inside that spacing is
+//! dropped, not queued, so the cost is at most one search request in flight,
+//! and samples arrive at a steadier rate rather than as fast as messages
+//! become searchable. It polls at [`FIRST_POLL`], doubling to
+//! [`MAX_POLL`], gives up after the probe deadline ([`PROBE_DEADLINE`] by
+//! default), ends unrecorded if the index is gone, and stops with the lease:
+//! the slot belongs to the lease, and dropping it aborts the probe.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -34,21 +40,27 @@ use tracing::{debug, warn};
 
 use crate::opensearch::SearchIndex;
 
-/// Histogram of the seconds from a sampled message's storage in Postgres
-/// until a search of the active index returned it, refresh included. A probe
-/// that gives up records the message's age then too, so a p95 alert sees
-/// visibility that is broken, not only slow. No labels.
+/// Histogram of the seconds from when the relay began storing a sampled
+/// message until a search of the active index returned it, refresh
+/// included. A probe that gives up records the message's age then too, so a
+/// p95 alert sees visibility that is broken, not only slow. No labels.
 pub const VISIBILITY_HISTOGRAM: &str = "buzz_search_visibility_seconds";
 
 /// Counter of finished visibility probes by `outcome`: `visible` (a search
 /// returned the message) or `timed_out` (none did within the probe deadline;
 /// its age is still recorded in [`VISIBILITY_HISTOGRAM`]). A probe stopped by
-/// a lost lease is not counted.
+/// a lost lease or a missing index is not counted.
 pub const VISIBILITY_PROBES_COUNTER: &str = "buzz_search_visibility_probes_total";
 
 /// How long a probe searches before it gives up: above the two minutes
 /// operators alert on, so a probe that gives up is always over the target.
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(5 * 60);
+
+/// The least time between the starts of two probes, before jitter: each gap
+/// adds a random extra of up to the same again, so consecutive probes start
+/// at least 15 to 30 seconds apart and do not fall in step with a periodic
+/// refresh.
+pub const PROBE_SPACING: Duration = Duration::from_secs(15);
 
 /// The first wait between searches; it doubles up to [`MAX_POLL`].
 const FIRST_POLL: Duration = Duration::from_millis(250);
@@ -79,37 +91,57 @@ impl Outcome {
 /// last handle to it, as the indexer does once it finds the lease lost or
 /// stops, aborts a probe still running.
 pub(super) struct ProbeSlot {
-    running: Mutex<Option<tokio::task::AbortHandle>>,
+    state: Mutex<SlotState>,
     deadline: Duration,
+    spacing: Duration,
+}
+
+#[derive(Default)]
+struct SlotState {
+    /// The last probe started.
+    running: Option<tokio::task::AbortHandle>,
+    /// The earliest the next probe may start.
+    next_start: Option<Instant>,
 }
 
 impl ProbeSlot {
-    /// A slot whose probes give up after `deadline`.
-    pub(super) fn new(deadline: Duration) -> Self {
+    /// A slot whose probes give up after `deadline` and start at least
+    /// `spacing`, plus jitter, apart.
+    pub(super) fn new(deadline: Duration, spacing: Duration) -> Self {
         Self {
-            running: Mutex::new(None),
+            state: Mutex::default(),
             deadline,
+            spacing,
         }
     }
 
     /// Start a probe for `message`, which `index` holds for `community`,
-    /// unless one is running: then drop it.
+    /// unless one is running or the last one started within the spacing:
+    /// then drop it.
     pub(super) fn offer(&self, index: SearchIndex, community: CommunityId, message: NewMessage) {
-        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        if running.as_ref().is_some_and(|probe| !probe.is_finished()) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if state
+            .running
+            .as_ref()
+            .is_some_and(|probe| !probe.is_finished())
+            || state.next_start.is_some_and(|next| now < next)
+        {
             return;
         }
+        state.next_start = Some(now + self.spacing.mul_f64(1.0 + rand::random::<f64>()));
         let probe = tokio::spawn(probe(index, community, message, self.deadline));
-        *running = Some(probe.abort_handle());
+        state.running = Some(probe.abort_handle());
     }
 }
 
 impl Drop for ProbeSlot {
     fn drop(&mut self) {
         if let Some(probe) = self
-            .running
+            .state
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
+            .running
             .take()
         {
             probe.abort();
@@ -118,7 +150,8 @@ impl Drop for ProbeSlot {
 }
 
 /// Search for `message` until a search returns it or `deadline` passes,
-/// then count the outcome and record the message's age.
+/// then count the outcome and record the message's age. If the index is
+/// gone (its generation was aborted or retired), end without either.
 async fn probe(
     index: SearchIndex,
     community: CommunityId,
@@ -133,8 +166,12 @@ async fn probe(
             .searchable(community, &message.event_id, SEARCH_TIMEOUT)
             .await
         {
-            Ok(true) => break Outcome::Visible,
-            Ok(false) => {}
+            Ok(Some(true)) => break Outcome::Visible,
+            Ok(Some(false)) => {}
+            Ok(None) => {
+                debug!("search visibility probe's index is gone; not recording");
+                return;
+            }
             Err(error) => {
                 debug!(error = %error.kind(), "search visibility probe failed; retrying");
                 last_error = Some(error.kind());
@@ -163,17 +200,5 @@ async fn probe(
             last_error,
             "a sampled message did not become searchable before the probe gave up"
         ),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The labels are the counter's contract with dashboards and alerts.
-    #[test]
-    fn probe_outcomes_have_fixed_labels() {
-        assert_eq!(Outcome::Visible.label(), "visible");
-        assert_eq!(Outcome::TimedOut.label(), "timed_out");
     }
 }

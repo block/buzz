@@ -421,7 +421,7 @@ Alert on, for example:
 | Metric | Act when |
 | --- | --- |
 | `buzz_search_index_lag_seconds` | It keeps growing: the indexer is failing or too slow. Measures active (`parked_at IS NULL`) rows only. After an outage it stays up for up to a minute. |
-| `buzz_search_visibility_seconds` | Its p95 stays above 2 minutes: new messages take too long to show up in search. A sampled histogram of the time from a message's commit until a search returns it, refresh included ([below](#time-to-searchable)). |
+| `buzz_search_visibility_seconds` | Its p95 stays above 2 minutes: new messages take too long to show up in search. A sampled histogram of the time from when the relay began storing a message until a search returns it, refresh included ([below](#time-to-searchable)). It has no samples while the indexer is paused or stalled; watch `buzz_search_index_lag_seconds` then. |
 | `buzz_search_visibility_probes_total` | `outcome="timed_out"` rises: a sampled message was not searchable 5 minutes after it was written. `outcome="visible"` counts the probes that succeeded. |
 | `buzz_search_outbox_depth` | It keeps growing, as with the lag. Active (`parked_at IS NULL`) rows counted up to 100,000. |
 | `buzz_search_building_outbox_depth` | It keeps growing while a blue/green build is not progressing: unparked `search_outbox` rows tagged for the `building` generation accumulate while `building` is skipped (not created, settling, backing off, or broken). A steady non-zero value up to the 2,000-row backfill bound is normal during an active backfill because backfill rows carry the same tag. If it keeps growing while the build stalls, fix the `building` index or run `buzz-admin search-index abort --generation <B>`, which retires the generation so claims drop its rows. `0` when no build exists; only the indexer lease holder sets it. |
@@ -472,15 +472,23 @@ A community with no `search_backfill` row has not started.
 `buzz_search_index_lag_seconds` stops when the bulk write succeeds, but
 OpenSearch returns a written document in searches only after the index
 refreshes. `buzz_search_visibility_seconds` measures what a user waits for:
-the time from the message's commit in Postgres until a search returns it.
-It includes time spent queued, a paused or failing indexer, the bulk write
-and the refresh.
+the time from when the relay began storing the message until a search
+returns it. It includes time spent queued, a paused or failing indexer, the
+bulk write and the refresh.
+
+A message is sampled only after the indexer writes it, so the metric is
+silent while the indexer is paused or stalled. Samples arrive once it
+resumes, and their ages then cover the pause. During a pause or stall,
+`buzz_search_index_lag_seconds` is the signal.
 
 The relay that holds the indexer lease samples it:
 
 - After a drain pass writes a batch, the first new message the batch indexed
-  is offered to a probe. While a probe is running, further offers are
-  dropped, not queued, so at most one probe runs per relay.
+  is offered to a probe. While a probe is running, and until 15 to 30
+  seconds (random each time) after the last probe started, further offers
+  are dropped, not queued. So at most one probe runs per relay, and samples
+  arrive at a steadier rate, at most one every 15 to 30 seconds, rather than
+  as fast as messages become searchable.
 - The probe runs the same kind of search users run, a non-real-time
   `_search` for that message's id within its community, every 250 ms at
   first, then up to every 2 seconds. It holds no Postgres connection, and its
@@ -489,10 +497,14 @@ The relay that holds the indexer lease samples it:
   `outcome="timed_out"` and still records the message's age in the
   histogram, so an index that never refreshes raises the p95 instead of
   leaving it without samples.
-- The probe stops, unrecorded, when the relay loses the lease.
+- The probe stops, unrecorded, when the relay loses the lease or when its
+  index is deleted, as when its generation is aborted or retired.
 - Only new messages are sampled: the message and its outbox row were written
   by the same transaction and neither has changed since. Backfill, edits,
-  deletions, consistency repairs and retried or parked rows are not sampled.
+  deletions, consistency repairs and rows the indexer parked or re-queued
+  are not sampled. A row left untouched for a retry, as after a failed bulk
+  write, is still sampled once the retry succeeds, and its age covers the
+  wait for the retry.
 - The start time is the outbox row's `created_at`, taken from the Postgres
   clock when the writing transaction began, not the event's signed
   `created_at`. The age is measured against the Postgres clock, so clock skew

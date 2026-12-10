@@ -322,10 +322,13 @@ struct ClaimedRow {
 ///
 /// The row and the event share their `xmin`, the transaction that wrote
 /// both, which tells this row apart from every other kind: backfill,
-/// consistency repairs and retries are queued by later transactions, an edit
-/// or an author's new owner queues an event stored earlier, and a retried
-/// or parked row is updated, which changes its `xmin`. A deletion's event is
-/// in [`SearchOutboxBatch::removed`], never here.
+/// consistency repairs and rows the indexer re-queues are queued by later
+/// transactions, an edit or an author's new owner queues an event stored
+/// earlier, and a row the indexer parks or narrows to one generation is
+/// updated, which changes its `xmin`. A row left untouched for a retry, as
+/// after a failed bulk write, is still new: its sample then covers the wait
+/// for the retry, as a user's search would. A deletion's event is in
+/// [`SearchOutboxBatch::removed`], never here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewMessage {
     /// Event id.
