@@ -97,7 +97,11 @@ Delegation does not change the owner; the relay records a binding and signs a re
 There are two roles: `admin` and `use`.
 An agent has at most one live binding per role in a community.
 One group MAY hold both roles, and one group MAY hold roles on many agents.
-The relay only stores the role; what each role allows is for the agent's host to enforce.
+The agent's host enforces what each role allows within the agent.
+For a kind `9000` channel invite, a current roster member of either active
+role can invite the agent under its `owner_only` channel-add policy.
+The destination channel's normal access rules still apply, and the
+`nobody` policy still blocks third-party invites.
 
 ### Binding Request
 
@@ -192,6 +196,8 @@ Deleting the group, or the owner retiring a binding, retires it and frees the ro
 Each change increments `rev` and replaces the receipt.
 `binding` stays the same for the life of a binding; a new binding of the role gets a new id.
 A binding's state never changes the agent's owner or its sessions.
+Losing the grant removes the roster's ability to issue new delegated invites.
+Existing channel memberships follow the channel's normal rules.
 
 ## Security Properties
 

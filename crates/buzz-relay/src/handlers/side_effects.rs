@@ -17,7 +17,7 @@ use buzz_core::kind::{
 use buzz_core::StoredEvent;
 use buzz_db::channel::{group_members_tags, MemberRecord, MemberRole};
 
-use super::channel_authz::{self, ChannelAuthzError, PutUserDecision, RemoveOtherDecision};
+use super::channel_authz::{self, ChannelAuthzError, RemoveOtherDecision};
 use super::event::dispatch_persistent_event;
 use crate::protocol::RelayMessage;
 use crate::state::AppState;
@@ -2062,18 +2062,19 @@ pub(crate) async fn validate_put_user(
     let admin_adds = channel.admin_adds;
     let group = super::groups::is_group(&channel.channel_type);
 
-    // A third-party add also checks the target's channel_add_policy. Read
-    // every third party's policy in one query, before deciding anyone. A
-    // group also reads everyone's, since nobody in it may be an agent.
-    let policy_keys: Vec<Vec<u8>> = targets
-        .iter()
-        .filter(|target| group || target.pubkey != actor_bytes)
-        .map(|target| target.pubkey.clone())
-        .collect();
-    let policies = state
+    let keys: Vec<_> = targets.iter().map(|target| target.pubkey.clone()).collect();
+    let invite_refusals = state
         .db
-        .get_agent_channel_policies(Scope::Home(tenant.community()), &policy_keys)
+        .channel_invite_refusals(Scope::Home(tenant.community()), &keys, &actor_bytes)
         .await?;
+    let policies = if group {
+        state
+            .db
+            .get_agent_channel_policies(Scope::Home(tenant.community()), &keys)
+            .await?
+    } else {
+        Default::default()
+    };
 
     // Authorization policy — visibility gate, elevated-grant gate,
     // active-member role-change gate, and last-owner demotion — lives in
@@ -2107,21 +2108,10 @@ pub(crate) async fn validate_put_user(
             &target.pubkey,
             &actor_bytes,
         );
-        let outcome = match decision {
-            Err(denied) => Err(denied.to_string()),
-            // Self-add: always allowed regardless of policy.
-            Ok((PutUserDecision::Allow, role)) => Ok(role),
-            Ok((PutUserDecision::CheckAddPolicy, role)) => match policies.get(&target.pubkey) {
-                Some((policy, owner)) => {
-                    channel_authz::decide_channel_add_policy(policy, owner.as_deref(), &actor_bytes)
-                        .map(|()| role)
-                        .map_err(|denied| denied.to_string())
-                }
-                None => Ok(role),
-            },
-        };
-        let refusal = match outcome {
-            Ok(role) => {
+        let refusal = match (decision, invite_refusals.get(&target.pubkey)) {
+            (Err(denied), _) => Some(denied.to_string()),
+            (Ok(_), Some(reason)) => Some((*reason).to_owned()),
+            (Ok((_, role)), None) => {
                 match members.iter_mut().find(|m| m.pubkey == target.pubkey) {
                     Some(member) => member.role = role.as_str().to_owned(),
                     None => members.push(MemberRecord {
@@ -2135,7 +2125,6 @@ pub(crate) async fn validate_put_user(
                 }
                 None
             }
-            Err(reason) => Some(reason),
         };
         checked.push((target, refusal));
     }
