@@ -99,8 +99,8 @@ impl Scope {
         };
         let path = url.path().trim_end_matches('/');
         let repo_path = path.strip_suffix(".git").unwrap_or(path).to_owned();
-        if repo_path.is_empty() {
-            return Err("the repository URL has no path".into());
+        if repo_path.is_empty() || repo_path.ends_with(".git") {
+            return Err("the repository URL has no repository path".into());
         }
         Ok(Self {
             origin,
@@ -488,6 +488,15 @@ mod tests {
             req = req.header(SECRET_HEADER, secret);
         }
         req.send().await.unwrap().status().as_u16()
+    }
+
+    #[test]
+    fn a_scope_names_one_repository() {
+        for url in ["https://h/", "https://h/git/o/r.git.git"] {
+            assert!(Scope::parse(url, "git-upload-pack").is_err(), "{url}");
+        }
+        let scope = Scope::parse("https://h/git/o/r.git/", "git-upload-pack").unwrap();
+        assert_eq!(scope.repo_path, "/git/o/r");
     }
 
     #[tokio::test]

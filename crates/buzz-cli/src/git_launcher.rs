@@ -279,6 +279,16 @@ pub fn check_routed(dir: &Path, target: &Target, to: &str) -> Result<(), CliErro
     Ok(())
 }
 
+/// `url` as the provider matches it: lowercase host, no default port, no
+/// trailing slash.
+fn canonical(url: &str) -> Result<url::Url, CliError> {
+    let mut repo = url::Url::parse(url)
+        .map_err(|_| CliError::Usage(format!("invalid repository URL {url}")))?;
+    let path = repo.path().trim_end_matches('/').to_owned();
+    repo.set_path(&path);
+    Ok(repo)
+}
+
 /// A private directory holding `git-remote-buzz` → this executable, for PATH.
 struct HelperDir(PathBuf);
 
@@ -317,9 +327,8 @@ pub async fn run(args: Vec<String>) -> Result<i32, CliError> {
     // Held until Git exits: the CI proxy, or the helper's PATH entry.
     let mut _carrier: Option<(Option<buzz_git_carrier::Proxy>, Option<HelperDir>)> = None;
     if let Some(target) = resolve(&dir, &args)? {
-        let relay = url::Url::parse(&target.url)
-            .map_err(|_| CliError::Usage(format!("invalid repository URL {}", target.url)))?;
-        let relay = relay.origin().ascii_serialization();
+        let repo = canonical(&target.url)?;
+        let relay = repo.origin().ascii_serialization();
         // An enrolled CI agent signs in this process; Git talks to its proxy.
         if let Some(proxy) = crate::git_ci::start(&target.url, target.service).await? {
             let to = proxy.local_url();
@@ -338,7 +347,7 @@ pub async fn run(args: Vec<String>) -> Result<i32, CliError> {
                         "no Buzz desktop acts on {relay}; open Buzz, or run `buzz auth desktop pair`"
                     ))
                 })?;
-            let handle = provider.git_handle(&target.url, target.service).await?;
+            let handle = provider.git_handle(repo.as_str(), target.service).await?;
             let helper = HelperDir::create()?;
             let path = std::env::var_os("PATH").unwrap_or_default();
             let mut paths = vec![helper.0.clone()];
@@ -352,8 +361,10 @@ pub async fn run(args: Vec<String>) -> Result<i32, CliError> {
             _carrier = Some((None, Some(helper)));
         }
     }
-    let status = cmd
+    // Await Git rather than block: the CI proxy is served by this runtime.
+    let status = tokio::process::Command::from(cmd)
         .status()
+        .await
         .map_err(|e| CliError::Other(format!("cannot run git: {e}")))?;
     Ok(status.code().unwrap_or(128))
 }
@@ -547,6 +558,20 @@ mod tests {
         // An alias cannot shadow a builtin, so `push` stays `push`.
         sh(d, &["config", "alias.push", "fetch"]);
         assert_eq!(url(d, &["push"]).unwrap().1, RECEIVE);
+    }
+
+    #[test]
+    fn the_provider_gets_the_canonical_repository_url() {
+        for url in [
+            "https://Relay.Example/git/o/r",
+            "https://relay.example:443/git/o/r",
+            "https://relay.example/git/o/r/",
+        ] {
+            assert_eq!(
+                canonical(url).unwrap().as_str(),
+                "https://relay.example/git/o/r"
+            );
+        }
     }
 
     #[test]
