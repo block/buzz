@@ -1093,4 +1093,16 @@ lemma executable_git_raw_key_admitted:
       GitAdmitted(eid, pk, host, name, svc, via) @ j
     & ClientKeyCompromised(pk) @ k"
 
+// Trace `proofs_accepted:true` then an HTTP denial (CI ungranted-repo lap):
+// proofs verify, the key holds no authority on that repo and service, and the
+// door admits nothing. `proofs_accepted:false` is a request with no
+// GitProofsAccepted action at all.
+lemma executable_git_proofs_accepted_then_door_denies:
+  exists-trace
+  "Ex eid pk host name svc kind method a #j.
+      GitProofsAccepted(eid, pk, host, name, svc, kind, method, a) @ j
+    & not (Ex via #k. GitAdmitted(eid, pk, host, name, svc, via) @ k)
+    & not (Ex #m. GitMemberAdded(pk, host, name, svc) @ m)
+    & not (Ex #g. GitGrantAdded(pk, host, name, svc) @ g)"
+
 end
