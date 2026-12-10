@@ -63,11 +63,8 @@ pub struct Headers {
 
 /// Signs one Git HTTP request: the HTTP method and the exact upstream URL.
 pub trait Signer: Send + Sync + 'static {
-    fn sign(
-        &self,
-        method: &str,
-        url: &str,
-    ) -> impl Future<Output = Result<Headers, String>> + Send;
+    fn sign(&self, method: &str, url: &str)
+        -> impl Future<Output = Result<Headers, String>> + Send;
 }
 
 /// What the proxy carries: one repository on one origin, for one service.
@@ -225,10 +222,7 @@ async fn handle<S: Signer>(state: &State<S>, req: Request<Incoming>) -> Response
         return refuse(StatusCode::FORBIDDEN, "Buzz Git proxy: wrong secret");
     }
     let uri = req.uri();
-    let Some(url) = state
-        .scope
-        .upstream(req.method(), uri.path(), uri.query())
-    else {
+    let Some(url) = state.scope.upstream(req.method(), uri.path(), uri.query()) else {
         return refuse(
             StatusCode::FORBIDDEN,
             "Buzz Git proxy: request is outside this Git scope",
