@@ -77,6 +77,7 @@ Read once at startup.
 
 | Env var | Default | Description |
 | --- | --- | --- |
+| `BUZZ_MAX_COMMUNITIES_PER_OWNER` | `50` | Active communities one owner may hold. |
 | `BUZZ_REQUIRE_AUTH_TOKEN` | `false` | Require a token on REST requests. |
 | `BUZZ_PUBKEY_ALLOWLIST` | `false` | Only allowlisted pubkeys may connect. |
 | `BUZZ_REQUIRE_RELAY_MEMBERSHIP` | `false` | Only relay members may connect. |
