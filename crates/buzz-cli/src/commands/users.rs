@@ -191,7 +191,7 @@ async fn get_profiles(
     if let Some(warning) = warning {
         eprintln!("{warning}");
     }
-    Ok(profiles)
+    Ok(show_verified_names(profiles))
 }
 
 /// [`get_profiles`] with its warning returned instead of printed.
@@ -284,23 +284,26 @@ fn with_verified(
             pubkey.as_deref().and_then(|p| verified.get(p)),
             profile.as_object_mut(),
         ) {
-            attach_verified(obj, found);
+            obj.insert("verified".to_string(), found.to_json());
         }
     }
     profiles
 }
 
-/// Attach `verified` to a profile object, and show its verified display name.
-/// `name` keeps the person's self-signed kind:0 value.
-fn attach_verified(
-    profile: &mut serde_json::Map<String, serde_json::Value>,
-    verified: &VerifiedProfile,
-) {
-    profile.insert(
-        "display_name".to_string(),
-        serde_json::json!(verified.display_name),
-    );
-    profile.insert("verified".to_string(), verified.to_json());
+/// Show each verified person's verified display name as `display_name`;
+/// `name` keeps their self-signed kind:0 value. Applied to output only, so
+/// name matching still sees the raw kind:0 names.
+fn show_verified_names(mut profiles: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    for profile in &mut profiles {
+        let shown = profile
+            .pointer("/verified/display_name")
+            .cloned()
+            .filter(|v| v.is_string());
+        if let (Some(shown), Some(obj)) = (shown, profile.as_object_mut()) {
+            obj.insert("display_name".to_string(), shown);
+        }
+    }
+    profiles
 }
 
 /// A person with a verified profile but no kind:0.
@@ -350,7 +353,7 @@ fn search_page_profiles(events: &[serde_json::Value], authority: &str) -> Vec<se
                 Some(mut content) => {
                     content.insert("pubkey".to_string(), serde_json::json!(pubkey));
                     if let Some(found) = found {
-                        attach_verified(&mut content, found);
+                        content.insert("verified".to_string(), found.to_json());
                     }
                     Some(serde_json::Value::Object(content))
                 }
@@ -599,7 +602,7 @@ async fn search_profiles(
     if let Some(warning) = warning {
         eprintln!("{warning}");
     }
-    Ok(profiles)
+    Ok(show_verified_names(profiles))
 }
 
 /// [`search_profiles`] with its warning returned instead of printed.
@@ -649,10 +652,14 @@ pub(crate) async fn people_named(
     client: &BuzzClient,
     name: &str,
 ) -> Result<Vec<(String, String)>, CliError> {
-    Ok(exact_name_matches(
-        &search_profiles(client, name).await?,
-        name,
-    ))
+    if name.trim().is_empty() {
+        return Err(CliError::Usage("a name cannot be empty".into()));
+    }
+    let (profiles, warning) = find_profiles(client, name).await?;
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    Ok(exact_name_matches(&profiles, name))
 }
 
 fn exact_name_matches(profiles: &[serde_json::Value], name: &str) -> Vec<(String, String)> {
@@ -671,11 +678,11 @@ fn exact_name_matches(profiles: &[serde_json::Value], name: &str) -> Vec<(String
         let Some(pubkey) = profile.get("pubkey").and_then(|v| v.as_str()) else {
             continue;
         };
-        let shown = ["display_name", "name"]
+        let shown = ["/verified/display_name", "/display_name", "/name"]
             .iter()
             .find_map(|f| {
                 profile
-                    .get(*f)
+                    .pointer(f)
                     .and_then(|v| v.as_str())
                     .filter(|v| !v.is_empty())
             })
@@ -1194,6 +1201,7 @@ pub async fn dispatch(
 
 #[cfg(test)]
 mod tests {
+    use super::people_named;
     use super::{
         archived_pubkeys, archived_pubkeys_within, compact_profile, exact_name_matches,
         find_profiles, get_profiles, get_users_output, lookup_profiles,
@@ -1644,6 +1652,35 @@ mod tests {
         assert_eq!(exact_name_matches(&profiles, "al").len(), 1);
         let twin = json!({"pubkey": "dd", "display_name": "Alice"});
         assert_eq!(exact_name_matches(&[namesake, twin], "alice").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stale_kind0_display_name_still_resolves_on_every_relay_shape() {
+        for shape in ["searchable", "not searchable", "not advertised"] {
+            let (client, relay) = setup().await;
+            let authority = Keys::generate();
+            let mut info = advertising(&authority);
+            match shape {
+                "not searchable" => {
+                    info["federated_identity"]["public_profile"]["searchable"] = json!(false)
+                }
+                "not advertised" => info = json!({}),
+                _ => {}
+            }
+            relay.lock().unwrap().info = info;
+            let emma = Keys::generate();
+            seed_profile(&relay, &emma, r#"{"display_name":"Emma Why"}"#);
+            seed_verified(&relay, &authority, &emma, "emma", 100);
+            let events = relay.lock().unwrap().events.clone();
+            relay.lock().unwrap().profile_search = Some(json!(events));
+
+            let found = people_named(&client, "emma why").await.unwrap();
+            assert_eq!(found.len(), 1, "{shape}: {found:?}");
+            assert_eq!(found[0].0, emma.public_key().to_hex(), "{shape}");
+        }
+        let (client, _) = setup().await;
+        let err = people_named(&client, "  ").await.unwrap_err();
+        assert!(matches!(err, CliError::Usage(_)), "{err:?}");
     }
 
     #[tokio::test]

@@ -19,8 +19,8 @@ pub(super) struct Person<'a> {
     pub handle: Option<&'a str>,
 }
 
-/// The pubkeys `text` renders a tag for, among `people`.
-pub(super) fn tagged_pubkeys(text: &str, people: &[Person<'_>]) -> HashSet<String> {
+/// The tags `text` renders among `people`: each one's `@` offset and pubkey.
+pub(super) fn bound_mentions(text: &str, people: &[Person<'_>]) -> Vec<(usize, String)> {
     let mut names: Vec<(&str, HashSet<&str>)> = Vec::new();
     let mut handles: HashMap<String, HashSet<&str>> = HashMap::new();
     for person in people {
@@ -63,7 +63,7 @@ pub(super) fn tagged_pubkeys(text: &str, people: &[Person<'_>]) -> HashSet<Strin
         !next.is_some_and(word) && !(continues && usernames.contains(&name.to_lowercase()))
     };
 
-    let mut tagged = HashSet::new();
+    let mut bound = Vec::new();
     let mut i = 0;
     while i < text.len() {
         let protected = protected_end(text, i);
@@ -71,10 +71,7 @@ pub(super) fn tagged_pubkeys(text: &str, people: &[Person<'_>]) -> HashSet<Strin
             i = protected;
             continue;
         }
-        let before = text[..i].chars().next_back();
-        if !text[i..].starts_with('@')
-            || before.is_some_and(|c| word(c) || matches!(c, '@' | '/' | '\\'))
-        {
+        if !mention_start(text, i) {
             i += text[i..].chars().next().map_or(1, char::len_utf8);
             continue;
         }
@@ -86,7 +83,7 @@ pub(super) fn tagged_pubkeys(text: &str, people: &[Person<'_>]) -> HashSet<Strin
                 .then(|| (hex, name.len() + 2 + 64 + 1))
         });
         if let Some((hex, len)) = qualified {
-            tagged.insert(hex);
+            bound.push((i, hex));
             i = at + len;
             continue;
         }
@@ -125,11 +122,35 @@ pub(super) fn tagged_pubkeys(text: &str, people: &[Person<'_>]) -> HashSet<Strin
             continue;
         }
         if let [key] = keys.iter().collect::<Vec<_>>().as_slice() {
-            tagged.insert(key.to_string());
+            bound.push((i, key.to_string()));
         }
         i = end;
     }
-    tagged
+    bound
+}
+
+/// The offset of every `@` the renderer could read as a mention: outside
+/// code, links and URLs, and not after a word character, `@`, `/` or `\\`.
+pub(super) fn mention_starts(text: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let protected = protected_end(text, i);
+        if protected > i {
+            i = protected;
+            continue;
+        }
+        if mention_start(text, i) {
+            starts.push(i);
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    starts
+}
+
+fn mention_start(text: &str, i: usize) -> bool {
+    let before = text[..i].chars().next_back();
+    text[i..].starts_with('@') && !before.is_some_and(|c| word(c) || matches!(c, '@' | '/' | '\\'))
 }
 
 /// `\p{L}\p{N}_`.
@@ -212,10 +233,12 @@ fn protected_end(text: &str, start: usize) -> usize {
             return end;
         }
     }
-    let lower = rest.to_ascii_lowercase();
     let scheme = ["mailto:", "nostr:"]
         .iter()
-        .find(|s| lower.starts_with(**s))
+        .find(|s| {
+            rest.get(..s.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(s))
+        })
         .map(|s| s.len())
         .or_else(|| {
             let name = rest
@@ -265,7 +288,7 @@ fn link_end(text: &str, start: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{tagged_pubkeys, Person};
+    use super::{bound_mentions, mention_starts, Person};
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -279,8 +302,12 @@ mod tests {
     }
 
     fn tags(text: &str, people: &[Person<'_>]) -> Vec<String> {
-        let mut tagged: Vec<String> = tagged_pubkeys(text, people).into_iter().collect();
+        let mut tagged: Vec<String> = bound_mentions(text, people)
+            .into_iter()
+            .map(|(_, pubkey)| pubkey)
+            .collect();
         tagged.sort();
+        tagged.dedup();
         tagged
     }
 
@@ -308,6 +335,11 @@ mod tests {
             assert!(tags(text, &[will()]).is_empty(), "{text}");
         }
         assert_eq!(tags("```\ncode\n```\n@wpfleger", &[will()]), vec![A]);
+    }
+
+    #[test]
+    fn mention_starts_skip_code_links_and_words() {
+        assert_eq!(mention_starts("(@a) b@c `@d` @e NOSTR:@f"), vec![1, 14]);
     }
 
     #[test]
