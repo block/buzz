@@ -6,7 +6,7 @@ use launchdarkly_server_sdk::{
 use std::time::Duration;
 use thiserror::Error;
 
-use crate::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
+use crate::{EvaluationContext, FlagEvaluator};
 
 const COMMUNITY_CONTEXT_KIND: &str = "community";
 const PUBKEY_CONTEXT_KIND: &str = "pubkey";
@@ -158,34 +158,34 @@ impl LaunchDarklyEvaluator {
 }
 
 impl FlagEvaluator for LaunchDarklyEvaluator {
-    fn evaluate_bool(&self, flag: BooleanFlag, context: &EvaluationContext) -> bool {
-        let context = match launchdarkly_context(context) {
-            Ok(context) => context,
-            Err(_) => return flag.default(),
-        };
-        self.client
-            .bool_variation(&context, flag.key(), flag.default())
+    fn bool_value(&self, key: &str, context: &EvaluationContext, fallback: bool) -> Option<bool> {
+        let context = launchdarkly_context(context).ok()?;
+        let detail = self.client.bool_variation_detail(&context, key, fallback);
+        detail.variation_index?;
+        detail.value
     }
 
-    fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64 {
-        let context = match launchdarkly_context(context) {
-            Ok(context) => context,
-            Err(_) => return flag.default(),
-        };
+    fn int_value(&self, key: &str, context: &EvaluationContext, fallback: i64) -> Option<i64> {
+        let context = launchdarkly_context(context).ok()?;
+        let detail = self
+            .client
+            .float_variation_detail(&context, key, fallback as f64);
+        detail.variation_index?;
+        strict_f64_to_i64(detail.value?)
+    }
 
-        let detail =
-            self.client
-                .float_variation_detail(&context, flag.key(), flag.default() as f64);
-
-        if detail.variation_index.is_none() {
-            return flag.default();
-        }
-
-        let Some(value) = detail.value else {
-            return flag.default();
-        };
-
-        strict_f64_to_i64(value).unwrap_or_else(|| flag.default())
+    fn str_value(
+        &self,
+        key: &str,
+        context: &EvaluationContext,
+        fallback: &str,
+    ) -> Option<String> {
+        let context = launchdarkly_context(context).ok()?;
+        let detail = self
+            .client
+            .str_variation_detail(&context, key, fallback.to_string());
+        detail.variation_index?;
+        detail.value
     }
 
     /// Whether the SDK has received flag data. Until it has, every evaluation
@@ -304,6 +304,57 @@ mod tests {
     use launchdarkly_server_sdk::{
         Config, Flag, FlagBuilder, FlagValue, Kind, NullEventProcessorBuilder, TestData,
     };
+
+    /// A key with the value callers fall back to, as the old typed flags were.
+    #[derive(Clone, Copy)]
+    struct BooleanFlag(&'static str, bool);
+    impl BooleanFlag {
+        const fn new(key: &'static str, default: bool) -> Self {
+            Self(key, default)
+        }
+    }
+    #[derive(Clone, Copy)]
+    struct IntegerFlag(&'static str, i64);
+    impl IntegerFlag {
+        const fn new(key: &'static str, default: i64) -> Self {
+            Self(key, default)
+        }
+    }
+
+    /// Resolve like a caller: the provider's value, else the fallback.
+    trait Resolve {
+        fn evaluate_bool(&self, flag: BooleanFlag, context: &EvaluationContext) -> bool;
+        fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64;
+    }
+    impl Resolve for LaunchDarklyEvaluator {
+        fn evaluate_bool(&self, flag: BooleanFlag, context: &EvaluationContext) -> bool {
+            self.bool_value(flag.0, context, flag.1).unwrap_or(flag.1)
+        }
+        fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64 {
+            self.int_value(flag.0, context, flag.1).unwrap_or(flag.1)
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_or_mistyped_values_are_none() {
+        let test_data = TestData::new();
+        test_data.update(FlagBuilder::new("relay.feature.bool").variation_for_all(true));
+        test_data.update(
+            FlagBuilder::new("relay.feature.string")
+                .value_for_all(FlagValue::Str("shadow".to_owned())),
+        );
+        let evaluator = started_evaluator(&test_data).await;
+        let context = EvaluationContext::for_process();
+        assert_eq!(evaluator.bool_value("missing", &context, true), None);
+        assert_eq!(evaluator.int_value("relay.feature.bool", &context, 1), None);
+        assert_eq!(evaluator.str_value("relay.feature.bool", &context, "x"), None);
+        assert_eq!(
+            evaluator.str_value("relay.feature.string", &context, "postgres"),
+            Some("shadow".into())
+        );
+        assert_eq!(evaluator.bool_value("relay.feature.bool", &context, false), Some(true));
+        evaluator.close();
+    }
 
     fn community(id: &str) -> CommunityId {
         CommunityId::from_uuid(id.parse().expect("valid community UUID"))
