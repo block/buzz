@@ -414,7 +414,9 @@ Alert on, for example:
   OpenSearch is in use: runs complete but check no documents, for example
   because every sampled community is skipped as backfilling or busy.
 - `increase(buzz_search_consistency_repair_failures_total[6h]) > 0`: repairs
-  could not be queued. A later run finds the same mismatches again.
+  could not be queued, and their run counts as `failed`. Later runs sample
+  other events, so the logged events can stay wrong until a run samples
+  them again or the index is replaced.
 
 ## What to watch
 
@@ -437,10 +439,10 @@ Alert on, for example:
 | `buzz_search_indexer_workers` | The drain workers in effect: `BUZZ_SEARCH_INDEXER_WORKERS`, lowered by `buzz.relay.search.indexer-workers`. Plot it beside `buzz_search_indexed_documents_total`. It reports the setting even while indexing is paused. |
 | `buzz_search_indexer_enabled` | It is `0` for longer than intended: `buzz.relay.search.indexer-enabled` pauses all indexing, and the queue grows. |
 | `buzz_search_backfill_enabled` | It is `0` for longer than intended: `buzz.relay.search.backfill-enabled` pauses backfill. |
-| `buzz_search_consistency_runs_total` | No `outcome="completed"` run for a few hours while OpenSearch is in use. Counts each [consistency check](#consistency-check) by `outcome`: `completed`, `skipped` (indexing paused, the pass before it failed, the lease lost or the active generation changed) or `failed` (the error is logged). |
+| `buzz_search_consistency_runs_total` | No `outcome="completed"` run for a few hours while OpenSearch is in use. Counts each [consistency check](#consistency-check) by `outcome`: `completed`, `skipped` (indexing paused, the pass before it failed, the lease lost or the active generation changed) or `failed` (an error, the deadline, or a repair that could not be queued; the error is logged). |
 | `buzz_search_consistency_checked_documents_total` | It stops rising: nothing is checked. |
 | `buzz_search_consistency_mismatches_total` | It rises: the index lacked a message it should hold (`direction="missing"`) or held one it should not (`left_behind`). Each is logged with its event and community and queued for repair. |
-| `buzz_search_consistency_repair_failures_total` | It is not zero: confirmed mismatches whose repair could not be queued. |
+| `buzz_search_consistency_repair_failures_total` | It is not zero: confirmed mismatches whose repair could not be queued. Each is logged with its event and community, and its run counts as `failed`. |
 
 Only the indexer lease holder sets `buzz_search_indexer_workers`,
 `buzz_search_indexer_enabled` and `buzz_search_backfill_enabled`, every pass
