@@ -144,19 +144,15 @@ pub async fn communities(pool: &PgPool, start: Uuid, limit: i64) -> Result<Vec<C
 /// skipped, and only once the community's backfill of `generation` is
 /// complete (or a blue/green build's backfill has reached it, which needed
 /// that).
-pub async fn sample(
+pub(crate) async fn sample(
     pool: &PgPool,
     community: CommunityId,
     generation: i64,
     limits: &SampleLimits,
     point: SamplePoint,
+    operation: crate::observability::WriterOperation,
 ) -> Result<Sample> {
-    let Some(mut tx) = crate::begin_community_sweep_transaction(
-        pool,
-        community,
-        crate::observability::WriterOperation::Maintenance,
-    )
-    .await?
+    let Some(mut tx) = crate::begin_community_sweep_transaction(pool, community, operation).await?
     else {
         return Ok(Sample::Skipped(SampleSkip::Fenced));
     };
@@ -273,19 +269,15 @@ pub async fn sample(
 /// Refuses, queueing nothing, unless `generation` is still active (held
 /// `FOR SHARE`, in the order a backfill step takes it, so a promote or a
 /// replace waits for this transaction).
-pub async fn repair(
+pub(crate) async fn repair(
     pool: &PgPool,
     community: CommunityId,
     generation: i64,
     candidates: &[SampledEvent],
     outbox_cap: i64,
+    operation: crate::observability::WriterOperation,
 ) -> Result<Repair> {
-    let Some(mut tx) = crate::begin_community_sweep_transaction(
-        pool,
-        community,
-        crate::observability::WriterOperation::Maintenance,
-    )
-    .await?
+    let Some(mut tx) = crate::begin_community_sweep_transaction(pool, community, operation).await?
     else {
         return Ok(Repair::Fenced);
     };
@@ -412,7 +404,15 @@ impl SearchOutboxStore {
         limits: &SampleLimits,
         point: SamplePoint,
     ) -> Result<Sample> {
-        sample(&self.pool, community, generation, limits, point).await
+        sample(
+            &self.pool,
+            community,
+            generation,
+            limits,
+            point,
+            self.operation,
+        )
+        .await
     }
 
     /// See [`repair`].
@@ -423,7 +423,15 @@ impl SearchOutboxStore {
         candidates: &[SampledEvent],
         outbox_cap: i64,
     ) -> Result<Repair> {
-        repair(&self.pool, community, generation, candidates, outbox_cap).await
+        repair(
+            &self.pool,
+            community,
+            generation,
+            candidates,
+            outbox_cap,
+            self.operation,
+        )
+        .await
     }
 }
 
