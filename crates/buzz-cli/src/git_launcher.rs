@@ -125,7 +125,7 @@ pub fn resolve(dir: &Path, args: &[String]) -> Result<Option<Target>, CliError> 
     }
     // A submodule has its own remote; it gets its own `buzz git` run.
     let recursing = sub == "submodule"
-        || ["clone", "fetch", "pull"].contains(&sub.as_str())
+        || ["clone", "fetch", "pull", "push"].contains(&sub.as_str())
             && rest.iter().any(|a| a.starts_with("--rec"));
     if recursing {
         return Err(CliError::Usage(
@@ -311,6 +311,7 @@ pub fn routing(target: &Target, to: &str) -> Vec<(String, String)> {
     let mut entries = vec![
         (format!("{key}.insteadOf"), target.raw.clone()),
         ("fetch.recurseSubmodules".into(), "false".into()),
+        ("push.recurseSubmodules".into(), "no".into()),
         ("submodule.recurse".into(), "false".into()),
         ("credential.helper".into(), String::new()),
     ];
@@ -603,6 +604,7 @@ mod tests {
             &["clone", "--recursive", "https://h.example/git/o/x"],
             &["fetch", "--recurse-submodules=yes"],
             &["pull", "--rec"],
+            &["push", "--recurse-submodules=on-demand"],
             &["submodule", "update", "--init"],
         ] {
             refused(a);
@@ -616,6 +618,12 @@ mod tests {
         assert_eq!(
             url(d, &["fetch", "upstream"]).unwrap().0,
             "https://h.example/git/o/up"
+        );
+        assert_eq!(
+            url(d, &["fetch", "--no-recurse-submodules", "origin"])
+                .unwrap()
+                .0,
+            "https://h.example/git/o/r"
         );
         assert_eq!(
             url(d, &["fetch", "--no-all"]).unwrap().0,
@@ -792,6 +800,7 @@ mod tests {
             let mut child = fill
                 .args(["credential", "fill"])
                 .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "/usr/bin/false")
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

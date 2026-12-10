@@ -59,11 +59,12 @@ from the one Git contacts:
   `--multiple`, a `remotes.<group>`, `remote update`, a `remote` command
   naming several remotes, or a fetch naming no repository under `fetch.all`.
   Name one remote instead.
-- `push --repo`. Name the repository as an argument.
+- `push --repo` and `push --receive-pack`. Name the repository as an argument
+  and use the default remote program.
 - `git submodule`, and `--recurse-submodules` or `--recursive` on `clone`,
-  `fetch` or `pull`.
+  `fetch`, `pull` or `push`.
   A submodule is its own repository, so run `buzz git` inside it. The
-  launcher also sets `fetch.recurseSubmodules=false` and
+  launcher also sets `fetch.recurseSubmodules=false`, `push.recurseSubmodules=no` and
   `submodule.recurse=false` for Git, so on-demand recursion never reaches a
   submodule's remote.
 - A URL that a user `insteadOf`/`pushInsteadOf` rule rewrites in a way the
@@ -86,7 +87,7 @@ scope.
 - **Scope.** The credential bounds the Git process tree, which includes
   hooks Git runs. It does not bound a shell that already holds
   `BUZZ_CREDENTIAL_PROVIDER` (see `docs/local-credential-provider.md`).
-  The launcher clears `credential.helper` for Git, so a helper in the
+  The launcher clears `credential.helper` for Git and the hooks it runs, so a helper in the
   user's own config never answers for a remote the command did not route.
 - **Redirects.** These are never followed. A relay that answers with a 3xx
   fails the command, so signed headers never leave the relay's origin.
