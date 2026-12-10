@@ -1664,6 +1664,29 @@ async fn update_channel_on(
     if result.rows_affected() == 0 {
         return Err(DbError::ChannelNotFound(channel_id));
     }
+    if policy_changed {
+        stamp_community_policy_marker(tx.conn(), community_id).await?;
+    }
+    Ok(())
+}
+
+/// Stamps the community's artifact-sync recovery marker, last in the channel
+/// transaction. This is a cross-scope write that stays for one release: a
+/// relay from before the channel marker reads only this column, and it could
+/// issue a checkpoint later than a channel-only write and then never show its
+/// client the policy change. The contract release stops this write, and a
+/// later one drops the column.
+async fn stamp_community_policy_marker(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() \
+         WHERE id=$1 AND deletion_state = 'active'",
+    )
+    .bind(community_id.as_uuid())
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -2151,6 +2174,7 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
     .bind(channel_id)
     .execute(w.tx.conn())
     .await?;
+    stamp_community_policy_marker(w.tx.conn(), community_id).await?;
     Ok(())
 }
 

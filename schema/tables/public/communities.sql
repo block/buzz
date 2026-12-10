@@ -27,8 +27,8 @@ CREATE TABLE communities (
     deletion_state  TEXT NOT NULL DEFAULT 'active' CHECK (deletion_state IN ('active', 'quiescing', 'fenced', 'tombstone')),
     deletion_fence_generation BIGINT NOT NULL DEFAULT 0 CHECK (deletion_fence_generation >= 0),
     deleted_at      TIMESTAMPTZ,
-    -- Read-only since channels carry their own marker (channels.artifact_policy_modified_at);
-    -- older relays still write it during a rolling deploy.
+    -- Still stamped with each channel marker (channels.artifact_policy_modified_at) for one
+    -- release, for relays that read only this column; a later release stops the write.
     artifact_policy_modified_at TIMESTAMPTZ NOT NULL DEFAULT 'epoch',
     CONSTRAINT chk_communities_id_not_nil CHECK (id <> '00000000-0000-0000-0000-000000000000'::uuid)
 );

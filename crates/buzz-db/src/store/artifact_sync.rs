@@ -35,8 +35,8 @@ impl Db {
     /// Read server time and the community's access-policy recovery boundary.
     ///
     /// The boundary is the newest policy marker of the community's channels
-    /// (`channels.artifact_policy_modified_at`, one index probe), or the older
-    /// community marker that relays from before the channel marker still write.
+    /// (`channels.artifact_policy_modified_at`, one index probe), or the community
+    /// marker, which writers still stamp for relays from before the channel marker.
     ///
     /// Scope: any community scope. The read spans the community's channels, so
     /// a caller passes [`Scope::Community`].

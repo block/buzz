@@ -1,10 +1,9 @@
 //! The artifact-sync recovery marker lives on the channel row. A channel
 //! writer that changes access policy or deletes the channel stamps it in the
-//! same statement and never touches the `communities` row, and
+//! same statement. For one release it also stamps the `communities` column
+//! that relays from before the channel marker read, and
 //! `artifact_sync_boundary` reads the newest marker of the community's
-//! channels and of the community row older relays still write.
-
-use std::time::Duration;
+//! channels and of that column.
 
 use buzz_core::channel::{ChannelType, ChannelVisibility};
 use buzz_core::CommunityId;
@@ -107,7 +106,7 @@ fn epoch() -> DateTime<Utc> {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn each_policy_change_advances_the_channel_marker_and_not_the_community_row() {
+async fn each_policy_change_advances_the_channel_marker_and_the_community_column() {
     let f = Fixture::new().await;
     let channel = f.channel("policy-marker").await;
     assert_eq!(f.channel_marker(channel).await, None);
@@ -134,17 +133,20 @@ async fn each_policy_change_advances_the_channel_marker_and_not_the_community_ro
             .await
             .expect("a policy change stamps the channel");
         assert!(marker > previous, "{marker} is newer than {previous}");
-        assert_eq!(f.boundary().await, marker);
+        // The community column an older relay reads is stamped too: it is
+        // set after the channel marker in the same transaction.
+        let community = f.community_marker().await;
+        assert!(
+            community >= marker,
+            "the community column {community} is stamped with the channel marker {marker}"
+        );
+        assert_eq!(f.boundary().await, community);
         previous = marker;
     }
-    assert_eq!(
-        f.community_marker().await,
-        epoch(),
-        "channel code leaves the community row alone"
-    );
 
     // A change that is not an access-policy change, and a repeat of the
-    // current policy, keep the marker.
+    // current policy, keep both markers.
+    let community_before = f.community_marker().await;
     f.update(
         channel,
         ChannelUpdate {
@@ -156,11 +158,12 @@ async fn each_policy_change_advances_the_channel_marker_and_not_the_community_ro
     )
     .await;
     assert_eq!(f.channel_marker(channel).await, Some(previous));
+    assert_eq!(f.community_marker().await, community_before);
 }
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn deleting_a_channel_advances_its_marker_and_not_the_community_row() {
+async fn deleting_a_channel_advances_its_marker_and_the_community_column() {
     let f = Fixture::new().await;
     let plain = f.channel("delete-plain").await;
     let capturing = f.channel("delete-capturing").await;
@@ -172,7 +175,9 @@ async fn deleting_a_channel_advances_its_marker_and_not_the_community_row() {
         .await
         .expect("delete"));
     let first = f.channel_marker(plain).await.expect("delete stamps");
-    assert_eq!(f.boundary().await, first);
+    let community_first = f.community_marker().await;
+    assert!(community_first >= first, "the community column is stamped");
+    assert_eq!(f.boundary().await, community_first);
 
     assert!(f
         .db
@@ -182,10 +187,11 @@ async fn deleting_a_channel_advances_its_marker_and_not_the_community_row() {
         .is_some());
     let second = f.channel_marker(capturing).await.expect("delete stamps");
     assert!(second > first);
-    assert_eq!(f.boundary().await, second);
+    let community_second = f.community_marker().await;
+    assert!(community_second >= second && community_second > community_first);
+    assert_eq!(f.boundary().await, community_second);
 
     assert_eq!(f.channel_marker(untouched).await, None);
-    assert_eq!(f.community_marker().await, epoch());
 }
 
 #[tokio::test]
@@ -251,39 +257,4 @@ async fn the_boundary_ignores_another_communitys_channels_and_refuses_a_missing_
     f.db.artifact_sync_boundary(Scope::Fleet)
         .await
         .expect_err("a fleet scope names no community");
-}
-
-/// A policy change used to lock the community row and wait behind anything
-/// holding it. It now writes one channel row and does not wait.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn a_policy_change_does_not_wait_for_the_community_row() {
-    let f = Fixture::new().await;
-    let changed = f.channel("no-wait-update").await;
-    let deleted = f.channel("no-wait-delete").await;
-
-    let mut holder = f.db.pool().begin().await.expect("begin");
-    sqlx::query("SELECT id FROM communities WHERE id = $1 FOR NO KEY UPDATE")
-        .bind(f.community.as_uuid())
-        .fetch_one(&mut *holder)
-        .await
-        .expect("hold the community row");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        f.update(
-            changed,
-            ChannelUpdate {
-                visibility: Some("private".into()),
-                ..Default::default()
-            },
-        )
-        .await;
-        assert!(f
-            .db
-            .soft_delete_channel(Scope::Channel(f.community, deleted))
-            .await
-            .expect("delete"));
-    })
-    .await
-    .expect("channel writes do not wait for the community row");
-    holder.rollback().await.expect("release");
 }
