@@ -3,7 +3,7 @@
 With `BUZZ_OPENSEARCH_URL` set, the relay keeps an OpenSearch index of
 messages up to date through the `search_outbox` table, and backfills the
 messages stored before it was set. Searches run on Postgres unless the
-`buzz.relay.search.backend` flag says otherwise. Local development and CI are
+`buzz.relay.search.backend-mode` flag says otherwise. Local development and CI are
 tested against OpenSearch 3.7.
 
 From mapping version 5, which a new deployment starts at, the index stores
@@ -239,7 +239,7 @@ retiring generation 1 deletes the recreated index.
 
 Use the blue/green flow (`start` → `promote` → `retire`, or `abort` to cancel)
 to rebuild the message index from Postgres without dropping
-`buzz.relay.search.backend` to `0` or interrupting live searches. The new
+`buzz.relay.search.backend-mode` to `postgres` or interrupting live searches. The new
 generation is always built at the newest mapping version of the release
 running `start`, so the same flow also
 [changes the mapping](#changing-the-mapping).
@@ -326,7 +326,7 @@ It takes two `buzz-admin` commands run by hand, with the deployment's
 release that should write the new index: it names the new index with its own
 mapping version, and a relay of another version refuses to write it.
 
-1. Set `buzz.relay.search.backend` to `0` (or `1`). Searches read the new index as soon
+1. Set `buzz.relay.search.backend-mode` to `postgres` (or `shadow`). Searches read the new index as soon
    as it is recorded, and it is empty until its backfill completes.
 2. Find the active generation: `buzz-admin search-index list`.
 3. Record its replacement: `buzz-admin search-index replace --active <N>`.
@@ -341,7 +341,7 @@ mapping version, and a relay of another version refuses to write it.
    Then wait until active `search_outbox` rows have emptied and
    `buzz_search_outbox_parked` is `0`, or any parked rows are understood:
    a parked row's message is missing from the new index (see
-   [What to watch](#what-to-watch)). Then set `buzz.relay.search.backend` back.
+   [What to watch](#what-to-watch)). Then set `buzz.relay.search.backend-mode` back.
 5. Retire the old generation: `buzz-admin search-index retire --generation
    <N>`. It deletes that index and marks the generation `retired` only once
    the cluster answers that the index is gone; if it still answers, run the
@@ -423,15 +423,15 @@ whatever the flags' defaults say, and starts on the first read that allows
 indexing; `buzz_feature_flags_ready` reads `0` meanwhile. Once initialized,
 LaunchDarkly keeps serving its last-known values through an outage. A
 provider that panics leaves the settings from the last read in force, and a
-panic before any read leaves indexing paused. The `static` and `environment`
-providers are ready at startup, so with them the defaults apply at once. The
-`environment` provider is read only at startup.
+panic before any read leaves indexing paused. The `static` provider is
+ready at startup, so with it the env values and defaults apply at once; env
+values are read only at startup.
 
-| Flag | Default | Effect |
+| Setting (env) | Default | Effect |
 | --- | --- | --- |
-| `buzz.relay.search.indexer-workers` | `0` | A positive value sets the drain workers, clamped to `BUZZ_SEARCH_INDEXER_WORKERS`. `0`, a negative value or no value means `BUZZ_SEARCH_INDEXER_WORKERS`. It also scales the backfill bound (two batches queued per worker) and each batch's share of a community's queue. |
-| `buzz.relay.search.backfill-enabled` | `true` | `false` pauses backfill. |
-| `buzz.relay.search.indexer-enabled` | `true` | `false` pauses all indexing. Indexing is also paused while the `launchdarkly` provider has not initialized; it resumes on the first read of `true` (or of no value) once it has. |
+| `buzz.relay.search.indexer-workers` (`BUZZ_SEARCH_INDEXER_WORKER_LIMIT`) | `0` | A positive value sets the drain workers, clamped to `BUZZ_SEARCH_INDEXER_WORKERS`. `0`, a negative value or no value means `BUZZ_SEARCH_INDEXER_WORKERS`. It also scales the backfill bound (two batches queued per worker) and each batch's share of a community's queue. |
+| `buzz.relay.search.backfill-enabled` (`BUZZ_SEARCH_BACKFILL_ENABLED`) | `true` | `false` pauses backfill. |
+| `buzz.relay.search.indexer-enabled` (`BUZZ_SEARCH_INDEXER_ENABLED`) | `true` | `false` pauses all indexing. Indexing is also paused while the `launchdarkly` provider has not initialized; it resumes on the first read of `true` (or of no value) once it has. |
 
 `BUZZ_SEARCH_INDEXER_WORKERS` stays the ceiling because the indexer's pool is
 sized from it. To ramp throughput without restarts, deploy with a high
@@ -489,13 +489,13 @@ while OpenSearch is unhealthy. Alert on `buzz_search_indexer_enabled` being
 | `buzz_search_index_rejected_total` | It rises steadily: the cluster refuses those documents for good (including rate-limited retries of parked rows). |
 | `buzz_search_index_version_conflicts_total` | It is not zero: the version sequence handed out values again (below). |
 | `buzz_search_index_unavailable` | It is `1` for more than a few minutes: the active generation's index is gone, was created again without its write alias, or has a mapping version this relay does not support, so nothing is indexed and `buzz_search_outbox_depth` grows. The relay's error log names the index. [Replace the index](#replacing-the-index). Only the indexer lease holder sets it, and a relay that loses the lease sets it to `0`. |
-| `buzz_search_index_misrouted_total` | It is not zero: the cluster acknowledged writes in an index other than the active generation's. Their rows stay queued and are retried on every pass, so a steady rise stops indexing and grows `buzz_search_outbox_depth`. A short burst after an index is replaced is expected. If it keeps rising, check that the active generation's write alias points only at its index (`GET _alias/<index>-write`) and that the cluster's bulk responses name the physical index in `_index`. If they do not, set `buzz.relay.search.backend` to `0` and turn indexing off until that is fixed. |
+| `buzz_search_index_misrouted_total` | It is not zero: the cluster acknowledged writes in an index other than the active generation's. Their rows stay queued and are retried on every pass, so a steady rise stops indexing and grows `buzz_search_outbox_depth`. A short burst after an index is replaced is expected. If it keeps rising, check that the active generation's write alias points only at its index (`GET _alias/<index>-write`) and that the cluster's bulk responses name the physical index in `_index`. If they do not, set `buzz.relay.search.backend-mode` to `postgres` and turn indexing off until that is fixed. |
 | `buzz_search_backfill_remaining_communities` | It is the number of communities with stored messages not yet queued; `0` means every stored message is queued, not yet indexed. Move searches to OpenSearch once it is `0`, active `search_outbox` rows (`parked_at IS NULL`) have emptied, and `buzz_search_outbox_parked` is `0` (or any parked rows are understood). Right after a replacement it still describes the old generation, so check the new one with `buzz-admin search-index list` instead. Only the relay that holds the indexer lease sets it, once a pass; a relay that lost the lease stops reporting it after `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`, so until then two relays may report it: read the largest (`max`). A missing series is not `0`. |
 | `buzz_search_shadow_comparison_total` | In shadow mode: counts each comparison by `outcome` (`both_hits`, `both_empty`, `pg_only`, `os_only`, `pg_failed`, `os_failed`, `os_timeout`), `mode` (`fulltext`, `prefix`), and `sort` (`relevance`, `newest`). Watch `outcome="pg_only"` (Postgres found hits, OpenSearch returned none) and `os_failed` / `os_timeout`; triage anomalies via the `"search shadow comparison"` log line (`pg_only_ids` and `min_pg_only_age_secs`). |
 | `buzz_search_shadow_overlap_ratio` | In shadow mode: the share of the top 10 hits both backends returned, labeled by `mode` and `sort`. `sort="newest"` should stay near `1.0` outside refresh lag and edited messages. |
-| `buzz_search_requests_total{backend="opensearch", outcome="error"}` | It rises: at `2` each one is a failed search. `outcome="timeout"` counts the searches that ran out of time apart. |
+| `buzz_search_requests_total{backend="opensearch", outcome="error"}` | It rises: in `opensearch` mode each one is a failed search. `outcome="timeout"` counts the searches that ran out of time apart. |
 | `buzz_search_opensearch_skipped_total` | Searches at `1` or `2` that ran on Postgres anyway, by `reason`. `unindexed_kinds` is a search naming a kind the index does not hold (people search) or no kinds, and `unsupported_syntax` a full-text search with a `"phrase"`, a `-word` exclusion or `or`, which the index does not parse yet. `shadow_busy` rising means shadows are being dropped because 32 are already in flight. `shadow_sampled_out` counts first-page shadow-eligible searches at `1` left unshadowed by `buzz.relay.search.shadow-sample-percent`; searches skipped as `unindexed_kinds` or `unsupported_syntax` keep those reasons. |
-| `buzz_search_backend_flag_invalid_total` | It is not zero: `buzz.relay.search.backend` holds a value other than `0`, `1` or `2`, which means `0`. |
+| `buzz_setting_rejected_total{key="buzz.relay.search.backend-mode"}` | It is not zero: the provider holds a value other than `postgres`, `shadow` or `opensearch`; the relay uses the env value or the default instead. |
 | `buzz_search_indexer_workers` | The drain workers in effect: `BUZZ_SEARCH_INDEXER_WORKERS`, lowered by `buzz.relay.search.indexer-workers`. Plot it beside `buzz_search_indexed_documents_total`. It reports the setting even while indexing is paused. |
 | `buzz_search_indexer_enabled` | It is `0` for longer than intended: `buzz.relay.search.indexer-enabled` pauses all indexing, and the queue grows. |
 | `buzz_search_backfill_enabled` | It is `0` for longer than intended: `buzz.relay.search.backfill-enabled` pauses backfill. |
@@ -613,25 +613,25 @@ message is edited or deleted), the relay indexes the row on its own and
 
 ## Choosing the search backend
 
-The integer flag `buzz.relay.search.backend` holds one value for the whole relay, so a
+The setting `buzz.relay.search.backend-mode` (env `BUZZ_SEARCH_BACKEND`) holds one value for the whole relay, so a
 relay never serves some communities from one backend and some from the
 other:
 
 | Value | Results from | OpenSearch |
 | --- | --- | --- |
-| `0` (default, and any unknown value) | Postgres | not queried |
-| `1` (shadow) | Postgres | runs the same first-page query alongside, for the share set by `buzz.relay.search.shadow-sample-percent`; only compared and measured |
-| `2` | OpenSearch | a failed search fails the request; nothing falls back to Postgres |
+| `postgres` (default) | Postgres | not queried |
+| `shadow` | Postgres | runs the same first-page query alongside, for the share set by `buzz.relay.search.shadow-sample-percent`; only compared and measured |
+| `opensearch` | OpenSearch | a failed search fails the request; nothing falls back to Postgres |
 
-Move a relay `0` → `1` → `2`, and back to `0` to roll back. With LaunchDarkly
-(the `relay` context) a change applies within seconds. The `environment`
-provider is read at startup, so a change there takes a restart:
+Move a relay `postgres` → `shadow` → `opensearch`, and back to `postgres` to roll back. With LaunchDarkly
+(the `relay` context) a change applies within seconds. Without a provider the
+env var is read at startup, so a change there takes a restart:
 
 ```sh
-BUZZ_FEATURE_FLAGS_PROVIDER=environment BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=1 just relay
+BUZZ_SEARCH_BACKEND=shadow just relay
 ```
 
-At `1`, the integer flag `buzz.relay.search.shadow-sample-percent` (`0` to
+In `shadow` mode, the integer flag `buzz.relay.search.shadow-sample-percent` (`0` to
 `100`; values outside clamp) sets the share of first-page searches that run
 the shadow query. It defaults to `100`, so a relay without a flag provider
 shadows every one. The backend flag cannot split traffic itself: every relay
@@ -712,7 +712,7 @@ but aborting leaves nothing half built. There is no binary rollback past
 `promote`: the active generation is then version N, which an older release
 cannot read. Fix forward instead. If the new mapping itself is the problem,
 there is one way back, and only while searches can still be served from
-Postgres: set `buzz.relay.search.backend` to `0`, roll back the release, and
+Postgres: set `buzz.relay.search.backend-mode` to `postgres`, roll back the release, and
 run [`replace`](#replacing-the-index) with the older release's `buzz-admin`.
 It builds a version N-1 generation, and searches run on Postgres until its
 backfill finishes.
