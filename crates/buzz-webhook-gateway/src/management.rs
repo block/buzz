@@ -5,7 +5,6 @@ pub mod user;
 use cel_validator::{invalid_expression, refuse_expressions};
 
 use crate::http::{error, AppState};
-use crate::lookup_failure::LookupFailure;
 use crate::store::{
     ApplyOutcome, IntegrationExpressions, IntegrationView, Mutation, Operation, StoreError,
     VerifiedOwner,
@@ -25,7 +24,7 @@ enum Reject {
     Invalid,
     NotFound,
     ProofReused,
-    OwnershipUnavailable(LookupFailure),
+    OwnershipUnavailable,
     NotIntegrationOwner,
     InvalidSourceProfile,
     Store(StoreError),
@@ -38,16 +37,14 @@ impl IntoResponse for Reject {
             Reject::Invalid => invalid(),
             Reject::NotFound => error(StatusCode::NOT_FOUND, "not_found"),
             Reject::ProofReused => error(StatusCode::UNAUTHORIZED, "proof_reused"),
-            Reject::OwnershipUnavailable(_) => ownership_unavailable(),
+            Reject::OwnershipUnavailable => {
+                error(StatusCode::SERVICE_UNAVAILABLE, "ownership_unavailable")
+            }
             Reject::NotIntegrationOwner => error(StatusCode::FORBIDDEN, "not_integration_owner"),
             Reject::InvalidSourceProfile => error(StatusCode::CONFLICT, "invalid_source_profile"),
             Reject::Store(e) => store_error(e),
         }
     }
-}
-
-fn ownership_unavailable() -> Response {
-    error(StatusCode::SERVICE_UNAVAILABLE, "ownership_unavailable")
 }
 
 fn store_error(e: StoreError) -> Response {
@@ -131,11 +128,11 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
             }
         }
         Ok(ApplyOutcome::Conflict) => error(StatusCode::CONFLICT, "operation_conflict"),
-        Ok(ApplyOutcome::StaleRevision { current }) => (
+        Ok(ApplyOutcome::StaleRevision { current }) => crate::http::error_with_details(
             StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": "stale_revision", "current": current })),
-        )
-            .into_response(),
+            "stale_revision",
+            serde_json::json!({ "current": current }),
+        ),
         Ok(ApplyOutcome::NotFound) => error(StatusCode::NOT_FOUND, "not_found"),
         Ok(ApplyOutcome::BindingConflict) => error(StatusCode::CONFLICT, "registration_conflict"),
         Ok(ApplyOutcome::MissingChannelExpression) => invalid_expression(

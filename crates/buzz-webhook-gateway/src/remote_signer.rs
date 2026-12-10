@@ -1,11 +1,9 @@
 //! Client for operator-provided source-agent custody. Only typed message and relay-auth
 //! requests cross this boundary. The deployment authenticates the gateway to the custodian.
-mod response;
-
 use crate::{
     config::RelayScheme,
     forwarder::{message_tag, MESSAGE_DATA_TAG},
-    lookup_failure::{LookupFailure, Step},
+    relay_client::bounded_body,
     relay_ws::{shared::SharedSockets, RelaySession},
     signer::SignerError,
     store::{ClaimedMessage, GroupKeyAction},
@@ -16,11 +14,11 @@ use buzz_ws_client::{
     HeaderMap, HeaderValue, NostrWsConnection, RelayMessage, WsClientError,
 };
 use nostr::{Event, JsonUtil, Kind, PublicKey, Url};
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,23 +59,8 @@ fn invalid_response() -> SignerError {
     SignerError::Unavailable("custody service returned an invalid response".into())
 }
 
-#[derive(Deserialize)]
-struct Assertion {
-    #[serde(deserialize_with = "bearer_header")]
-    assertion: HeaderValue,
-}
-
-fn bearer_header<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<HeaderValue, D::Error> {
-    let token = String::deserialize(deserializer)?;
-    if token.is_empty() {
-        return Err(serde::de::Error::custom("empty assertion"));
-    }
-    let mut value =
-        HeaderValue::from_str(&format!("Bearer {token}")).map_err(serde::de::Error::custom)?;
-    value.set_sensitive(true);
-    Ok(value)
+fn ws_error(error: SignerError) -> WsClientError {
+    WsClientError::EventBuilder(error.to_string())
 }
 
 impl RemoteSigner {
@@ -103,6 +86,34 @@ impl RemoteSigner {
     pub fn with_relay_ws_connect_addr(mut self, addr: Option<Authority>) -> Self {
         self.relay_ws_connect_addr = addr;
         self
+    }
+
+    async fn call<T: DeserializeOwned>(&self, method: &str, body: Value) -> Result<T, SignerError> {
+        let url = self.base.join(method).map_err(|_| invalid_response())?;
+        let response = self
+            .client
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| SignerError::Unavailable("custody service request failed".into()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let msg = format!("custody service {method} returned {}", status.as_u16());
+            return Err(match (method, status.as_u16()) {
+                (_, 400 | 401 | 403 | 404 | 422) | ("sign-message", 413) => {
+                    SignerError::Unconfigured(msg)
+                }
+                _ => SignerError::Unavailable(msg),
+            });
+        }
+        let body = bounded_body(response, MAX_RESPONSE + 1)
+            .await
+            .map_err(|_| invalid_response())?;
+        if body.len() > MAX_RESPONSE {
+            return Err(invalid_response());
+        }
+        serde_json::from_str(&body).map_err(|_| invalid_response())
     }
 
     pub(crate) async fn sign_message(
@@ -149,10 +160,7 @@ impl RemoteSigner {
             "created_at": message.signed_at.timestamp(),
             (field): payload
         });
-        let response: Response = self
-            .call("sign-message", request)
-            .await
-            .map_err(response::CallError::sign_message)?;
+        let response: Response = self.call("sign-message", request).await?;
         let signed = match (field, response.post, response.edit) {
             ("post", Some(post), None) => post,
             ("edit", None, Some(edit)) => edit,
@@ -206,10 +214,7 @@ impl RemoteSigner {
         agent: PublicKey,
     ) -> Result<RelaySession, WsClientError> {
         Ok(RelaySession::shared(
-            self.sockets
-                .session(self, url, agent)
-                .await
-                .map_err(|_| WsClientError::ConnectionClosed)?,
+            self.sockets.session(self, url, agent).await?,
         ))
     }
 
@@ -217,7 +222,7 @@ impl RemoteSigner {
         &self,
         origin: &str,
         agent: PublicKey,
-    ) -> Result<NostrWsConnection, LookupFailure> {
+    ) -> Result<NostrWsConnection, WsClientError> {
         let auth_origin = match self.auth_scheme {
             Some(RelayScheme::Https) => origin
                 .strip_prefix("ws://")
@@ -227,78 +232,73 @@ impl RemoteSigner {
         };
         let mut headers = HeaderMap::new();
         if self.assertions {
+            #[derive(Deserialize)]
+            struct Assertion {
+                assertion: String,
+            }
             let token: Assertion = self
                 .call(
                     "relay-assertion",
                     json!({"agent_pubkey":agent,"community_url":auth_origin}),
                 )
                 .await
-                .map_err(|e| e.lookup(Step::RequestAssertion, Step::DecodeAssertion))?;
-            headers.insert("nostr-federated-identity", token.assertion);
+                .map_err(ws_error)?;
+            if token.assertion.is_empty() {
+                return Err(ws_error(invalid_response()));
+            }
+            let mut value = HeaderValue::from_str(&format!("Bearer {}", token.assertion))
+                .map_err(|_| ws_error(invalid_response()))?;
+            value.set_sensitive(true);
+            headers.insert("nostr-federated-identity", value);
         }
-        // Keep a single budget for both opening the socket and authenticating it.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut connection = timeout_at(deadline, async {
-            match &self.relay_ws_connect_addr {
+        timeout(Duration::from_secs(30), async {
+            let mut connection = match &self.relay_ws_connect_addr {
                 Some(addr) => {
-                    NostrWsConnection::connect_to_addr(origin, addr.as_str(), headers).await
+                    NostrWsConnection::connect_to_addr(origin, addr.as_str(), headers).await?
                 }
-                None => NostrWsConnection::connect_with_headers(origin, headers).await,
-            }
-        })
-        .await
-        .map_err(|_| Step::OpenWebSocket.failed("timeout"))?
-        .map_err(|e| Step::OpenWebSocket.websocket(e))?;
-        // No subscriptions or publishes are active on this fresh socket.
-        let challenge_wait = Duration::from_secs(AUTH_CHALLENGE_TIMEOUT_SECS);
-        let challenge = timeout_at(deadline.min(Instant::now() + challenge_wait), async {
-            loop {
-                if let RelayMessage::Auth { challenge } = connection
-                    .next_event(challenge_wait)
-                    .await
-                    .map_err(|e| Step::Authenticate.websocket(e))?
-                {
-                    if challenge.len() > 1024 {
-                        return Err(Step::Authenticate.failed("invalid_challenge"));
-                    }
-                    return Ok(challenge);
-                }
-            }
-        })
-        .await
-        .map_err(|_| Step::Authenticate.failed("timeout"))??;
-        let auth = timeout_at(
-            deadline,
-            self.sign_challenge(&auth_origin, agent, challenge),
-        )
-        .await
-        .map_err(|_| Step::SignRelayAuth.failed("timeout"))??;
-        let event_id = auth.id.to_hex();
-        let ack_wait = Duration::from_secs(AUTH_OK_TIMEOUT_SECS);
-        timeout_at(deadline.min(Instant::now() + ack_wait), async {
-            connection
-                .send_raw(&json!(["AUTH", auth]))
-                .await
-                .map_err(|e| Step::Authenticate.websocket(e))?;
-            loop {
-                match connection
-                    .next_event(ack_wait)
-                    .await
-                    .map_err(|e| Step::Authenticate.websocket(e))?
-                {
-                    RelayMessage::Ok(ok) if ok.event_id == event_id => {
-                        if !ok.accepted {
-                            return Err(Step::Authenticate.failed("rejected"));
+                None => NostrWsConnection::connect_with_headers(origin, headers).await?,
+            };
+            // No subscriptions or publishes are active on this fresh socket.
+            let challenge_wait = Duration::from_secs(AUTH_CHALLENGE_TIMEOUT_SECS);
+            let challenge = timeout(challenge_wait, async {
+                loop {
+                    if let RelayMessage::Auth { challenge } =
+                        connection.next_event(challenge_wait).await?
+                    {
+                        if challenge.len() > 1024 {
+                            return Err(WsClientError::AuthFailed(
+                                "challenge exceeds 1024 bytes".into(),
+                            ));
                         }
-                        return Ok(());
+                        return Ok(challenge);
                     }
-                    _ => continue,
                 }
-            }
+            })
+            .await
+            .map_err(|_| WsClientError::NoAuthChallenge)??;
+            let auth = self.sign_challenge(&auth_origin, agent, challenge).await?;
+            let event_id = auth.id.to_hex();
+            let ack_wait = Duration::from_secs(AUTH_OK_TIMEOUT_SECS);
+            timeout(ack_wait, async {
+                connection.send_raw(&json!(["AUTH", auth])).await?;
+                loop {
+                    match connection.next_event(ack_wait).await? {
+                        RelayMessage::Ok(ok) if ok.event_id == event_id => {
+                            if !ok.accepted {
+                                return Err(WsClientError::AuthFailed(ok.message));
+                            }
+                            return Ok(());
+                        }
+                        _ => continue,
+                    }
+                }
+            })
+            .await
+            .map_err(|_| WsClientError::Timeout)??;
+            Ok(connection)
         })
         .await
-        .map_err(|_| Step::Authenticate.failed("timeout"))??;
-        Ok(connection)
+        .map_err(|_| WsClientError::Timeout)?
     }
 
     async fn sign_challenge(
@@ -306,22 +306,20 @@ impl RemoteSigner {
         origin: &str,
         agent: PublicKey,
         challenge: String,
-    ) -> Result<Event, LookupFailure> {
+    ) -> Result<Event, WsClientError> {
         let request =
             json!({ "agent_pubkey": agent, "community_url": origin, "challenge": challenge });
         let signed: Signed = self
             .call("sign-relay-auth", request)
             .await
-            .map_err(|e| e.lookup(Step::SignRelayAuth, Step::SignRelayAuth))?;
-        let event = signed
-            .verify(agent)
-            .map_err(|_| Step::SignRelayAuth.failed("invalid_event"))?;
+            .map_err(ws_error)?;
+        let event = signed.verify(agent).map_err(ws_error)?;
         if event.kind != Kind::Authentication
             || !event.content.is_empty()
             || !one_tag(&event, "relay", origin)
             || !one_tag(&event, "challenge", &challenge)
         {
-            return Err(Step::SignRelayAuth.failed("invalid_event"));
+            return Err(ws_error(invalid_response()));
         }
         Ok(event)
     }
@@ -332,26 +330,19 @@ impl RemoteSigner {
         url: &str,
         agent: PublicKey,
         filter: Value,
-    ) -> Result<Option<Event>, LookupFailure> {
-        let mut session = RelaySession::shared(self.sockets.session(self, url, agent).await?);
+    ) -> Result<Option<Event>, WsClientError> {
+        let mut session = self.session(url, agent).await?;
         timeout(TIMEOUT, async {
             let id = Uuid::new_v4().to_string();
-            session
-                .request(&id, vec![filter])
-                .await
-                .map_err(|e| Step::QueryProfile.websocket(e))?;
+            session.request(&id, vec![filter]).await?;
             loop {
-                match session
-                    .next(TIMEOUT)
-                    .await
-                    .map_err(|e| Step::QueryProfile.websocket(e))?
-                {
+                match session.next(TIMEOUT).await? {
                     RelayMessage::Event {
                         subscription_id,
                         event,
                     } if subscription_id == id => {
                         if event.pubkey != agent || event.verify().is_err() {
-                            return Err(Step::QueryProfile.failed("invalid_event"));
+                            return Err(ws_error(invalid_response()));
                         }
                         return Ok(Some(*event));
                     }
@@ -360,16 +351,18 @@ impl RemoteSigner {
                     }
                     RelayMessage::Closed {
                         subscription_id, ..
-                    } if subscription_id == id => {
-                        return Err(Step::QueryProfile.failed("subscription_closed"))
+                    } if subscription_id == id => return Err(WsClientError::ConnectionClosed),
+                    RelayMessage::Notice { .. } => {
+                        return Err(WsClientError::UnexpectedMessage(
+                            "relay refused query".into(),
+                        ))
                     }
-                    RelayMessage::Notice { .. } => return Err(Step::QueryProfile.failed("notice")),
                     _ => {}
                 }
             }
         })
         .await
-        .map_err(|_| Step::QueryProfile.failed("timeout"))?
+        .map_err(|_| WsClientError::Timeout)?
     }
 }
 
