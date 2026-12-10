@@ -573,10 +573,14 @@ impl BackfillStore {
     ) -> Result<Audited<Checked>> {
         let id = definition.id();
         let action = OperatorAction::Validate;
-        // No request lock until the outcome is audited, so a retry of this
-        // request answers while the callback runs. Admission comes after the
-        // validation lock: an outcome that an earlier holder committed
-        // replays instead of running the callback again.
+        // The request lock is held only to reserve the ID and to audit the
+        // outcome, so a retry of this request answers while the callback
+        // runs. Admission comes again after the validation lock: an outcome
+        // that an earlier holder committed replays instead of running the
+        // callback again.
+        if let Some(done) = self.reserve(request, id).await? {
+            return Ok(done);
+        }
         let mut tx = self.pool.begin().await?;
         set_statement_timeout(&mut tx, limits.validation_timeout).await?;
         let locked = try_validation_lock(&mut tx, id).await?;
@@ -610,9 +614,6 @@ impl BackfillStore {
                 return self.record_check(tx, request, id, prior, checked).await;
             }
         };
-        if let Some(done) = self.reserve(request, id).await? {
-            return Ok(done);
-        }
         let mut tx = BackfillTx { tx };
         let verdict = tokio::time::timeout(
             limits.validation_timeout,
@@ -646,14 +647,15 @@ impl BackfillStore {
         self.record_check(tx, request, id, prior, checked).await
     }
 
-    /// Bind `request` to this validation before its callback runs: on the
-    /// ID's first use, commit a `current_state` row on a second connection,
-    /// under the request lock. A control that reuses the ID while the
-    /// callback runs is then refused. The request lock is released before
-    /// the callback, so a retry still answers at once. `Some` when the ID is
-    /// already settled or bound to another use. The second connection waits
-    /// at most the pool's acquire timeout; an exhausted pool fails the
-    /// request as unavailable.
+    /// Bind `request` to a validation of a started row before its callback
+    /// can run: on the ID's first use, commit a `current_state` row under
+    /// the request lock. A control that reuses the ID while the callback runs
+    /// is then refused. The lock is released before the validation begins,
+    /// so a retry still answers at once, and the two transactions never hold
+    /// two pool connections at once. A row that is missing or not started
+    /// here gets no reservation, since it normally runs no callback; its
+    /// outcome binds the ID when it is audited. `Some` when the ID is already
+    /// settled or bound to another use.
     async fn reserve(
         &self,
         request: &OperatorRequest,
@@ -665,17 +667,21 @@ impl BackfillStore {
             Admission::Proceed(tx) => tx,
             Admission::Done(done) => return Ok(Some(*done)),
         };
-        if !request_used(&mut tx, request).await? {
-            let current = read_row(&mut tx, id).await?;
-            let entry = Entry {
-                action,
-                id,
-                outcome: "current_state",
-                prior: current.as_ref().map(|record| record.state),
-                current: current.as_ref(),
-                detail: Some("validation started"),
-            };
-            append(&mut tx, request, entry).await?;
+        let started = read_row(&mut tx, id)
+            .await?
+            .filter(|record| record.started_at.is_some());
+        if let Some(current) = started {
+            if !request_used(&mut tx, request).await? {
+                let entry = Entry {
+                    action,
+                    id,
+                    outcome: "current_state",
+                    prior: Some(current.state),
+                    current: Some(&current),
+                    detail: Some("validation started"),
+                };
+                append(&mut tx, request, entry).await?;
+            }
         }
         tx.commit().await?;
         Ok(None)

@@ -1298,6 +1298,62 @@ async fn validation_on_a_one_connection_pool_outlives_the_lease() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn diagnostic_validation_settles_and_replays_on_a_one_connection_pool() {
+    let (_store, pool) = setup(5).await;
+    let database_url = std::env::var("BUZZ_TEST_DATABASE_URL").expect("database url");
+    let db = Db::new(&DbConfig {
+        database_url,
+        max_connections: 1,
+        min_connections: 0,
+        acquire_timeout_secs: 1,
+        ..DbConfig::default()
+    })
+    .await
+    .expect("connect");
+    let store = db.backfill_store();
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    store.register(&id, "test").await.expect("register");
+    store
+        .start(&definition, &limits(), &op())
+        .await
+        .map(fresh)
+        .expect("start");
+    let claim = store
+        .claim(std::slice::from_ref(&id), "w1", limits().lease)
+        .await
+        .expect("claim")
+        .expect("claimable");
+    store
+        .run_batch(&definition, &claim, &limits())
+        .await
+        .expect("batch");
+
+    // The reservation, the validation and its audit each use the one
+    // connection in turn; none waits for a second.
+    let request = op();
+    assert!(matches!(
+        store
+            .check(&definition, &limits(), &request)
+            .await
+            .expect("check"),
+        Audited::Fresh(Checked::Success(_))
+    ));
+    assert!(matches!(
+        store
+            .check(&definition, &limits(), &request)
+            .await
+            .expect("replay"),
+        Audited::Replayed(Checked::Success(_))
+    ));
+    assert_eq!(definition.validations(), 1);
+    let rows = audit(&pool, &request).await;
+    let outcomes: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
+    assert_eq!(outcomes, ["current_state", "success"]);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn a_pause_during_validation_wins() {
     let (store, _pool) = setup(5).await;
     let definition = Items::new("test.items", 10);
@@ -2243,6 +2299,18 @@ async fn validations_of_one_backfill_are_serialized_through_settlement() {
         .await
         .expect("batch");
 
+    // The contender's request ID is already bound to this backfill, so it
+    // needs no reservation while audit writes are held below.
+    let contender_request = op();
+    store
+        .check_unavailable(
+            Backfill::id(&*definition),
+            &contender_request,
+            "bound beforehand",
+        )
+        .await
+        .expect("bind contender request");
+
     // A diagnostic validation whose callback has returned still holds the
     // lock while its audit row waits to be written.
     let (entered, release) = definition.hold_next_validation();
@@ -2271,7 +2339,11 @@ async fn validations_of_one_backfill_are_serialized_through_settlement() {
     let contender = {
         let store = store.clone();
         let definition = Arc::clone(&definition);
-        tokio::spawn(async move { store.check(&*definition, &limits(), &op()).await })
+        tokio::spawn(async move {
+            store
+                .check(&*definition, &limits(), &contender_request)
+                .await
+        })
     };
     lock_waiters(&pool, 2).await;
     audit_writes.commit().await.expect("release audit writes");
@@ -2519,7 +2591,9 @@ async fn first_uses_of_one_request_id_on_two_backfills_bind_one_identity() {
     let controlled_id = Backfill::id(&controlled).clone();
 
     // A validation that will report current state takes the request ID
-    // first; a pause of another backfill reuses it while the validation runs.
+    // first; a pause of another backfill races its reservation. A reuse
+    // during the callback is covered by
+    // `a_running_validation_keeps_its_request_id_from_a_control_on_another_backfill`.
     let request = op();
     let mut held = pool.begin().await.expect("begin");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -2556,9 +2630,13 @@ async fn first_uses_of_one_request_id_on_two_backfills_bind_one_identity() {
         matches!(&paused, Audited::RequestReused(Some(current)) if current.state == BackfillState::Running),
         "{paused:?}"
     );
+    // The validation's reservation came first; its inconclusive result and
+    // the refused pause follow in either order.
     let rows = audit(&pool, &request).await;
-    let outcomes: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
-    assert_eq!(outcomes, ["current_state", "reused"]);
+    assert_eq!(rows[0].6.as_deref(), Some("validation started"));
+    let mut outcomes: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, ["current_state", "current_state", "reused"]);
     // The validation keeps the request ID and can settle it.
     assert!(matches!(
         store
