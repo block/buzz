@@ -4110,7 +4110,11 @@ async fn thread_window_statement_cancel_propagates_without_writer_rerun() {
     let aux = AuxQuery {
         community: fx.cid,
         targets: &targets,
-        kinds: &[7],
+        kinds: &[40003],
+        reader: crate::git_visibility::Reader {
+            pubkey: [42; 32],
+            channel_ids: None,
+        },
         accessible: &accessible,
         cursor: None,
         since: None,
@@ -4165,7 +4169,11 @@ async fn cancelled_thread_window_aux_names_the_replica_session() {
     let aux = AuxQuery {
         community: fx.cid,
         targets: &targets,
-        kinds: &[7],
+        kinds: &[40003],
+        reader: crate::git_visibility::Reader {
+            pubkey: [42; 32],
+            channel_ids: None,
+        },
         accessible: &accessible,
         cursor: None,
         since: None,

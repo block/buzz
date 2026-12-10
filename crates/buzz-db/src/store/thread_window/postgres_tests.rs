@@ -365,6 +365,10 @@ async fn thread_aux_tombstone_ids_and_raw_cursor_survive_damaged_payload() {
         community: cid,
         targets: &targets,
         kinds: &[40003],
+        reader: crate::git_visibility::Reader {
+            pubkey: [42; 32],
+            channel_ids: None,
+        },
         accessible: &accessible,
         cursor: None,
         since: None,
@@ -405,6 +409,10 @@ async fn thread_aux_query_budget_fails_on_65th_real_scan() {
         community,
         targets: &targets,
         kinds: &[7],
+        reader: crate::git_visibility::Reader {
+            pubkey: [42; 32],
+            channel_ids: None,
+        },
         accessible: &[channel],
         cursor: None,
         since: None,
@@ -454,6 +462,10 @@ async fn thread_aux_byte_budget_stops_consumption_and_survives_retry() {
         community,
         targets: &targets,
         kinds: &[40003],
+        reader: crate::git_visibility::Reader {
+            pubkey: [42; 32],
+            channel_ids: None,
+        },
         accessible: &[channel],
         cursor: None,
         since: None,
@@ -565,6 +577,10 @@ async fn thread_reply_byte_budget_stops_before_collecting_page() {
                 community,
                 targets: &targets,
                 kinds: &[7],
+                reader: crate::git_visibility::Reader {
+                    pubkey: [42; 32],
+                    channel_ids: None,
+                },
                 accessible: &[channel],
                 cursor: None,
                 since: None,

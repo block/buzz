@@ -298,6 +298,91 @@ async fn post(
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn auxiliary_windows_apply_current_repository_audience() {
+    let f = Fixture::new().await;
+    let repo_channel = Uuid::new_v4();
+    private_channel(&f.state.db, f.community, repo_channel, &f.keys).await;
+    let owner = f.keys.public_key().to_hex();
+    let outsider = Keys::generate();
+    sqlx::query(
+        "INSERT INTO git_repo_names (community_id, repo_id, owner_pubkey, channel_id)
+         VALUES ($1, 'example', $2, $3)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&owner)
+    .bind(repo_channel)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role)
+         VALUES ($1, $2, $3, 'member')",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .bind(outsider.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let issue = EventBuilder::new(Kind::Custom(1621), "repository issue")
+        .tag(Tag::parse(["a", &format!("30617:{owner}:example")]).unwrap())
+        .sign_with_keys(&f.keys)
+        .unwrap();
+    f.state
+        .db
+        .insert_event(Scope::Home(f.community), &issue)
+        .await
+        .unwrap();
+    let ordinary = f.aux(7, &f.root, Some(f.channel)).await;
+    let reaction = EventBuilder::new(Kind::Custom(7), "repository reaction")
+        .tags([
+            Tag::parse(["e", &f.root.id.to_hex()]).unwrap(),
+            Tag::parse(["e", &issue.id.to_hex()]).unwrap(),
+        ])
+        .sign_with_keys(&f.keys)
+        .unwrap();
+    f.state
+        .db
+        .insert_event(Scope::Channel(f.community, f.channel), &reaction)
+        .await
+        .unwrap();
+    let deletion = f.aux(5, &reaction, None).await;
+    let filters = [
+        f.filter(),
+        json!({"top_level":true,"#h":[f.channel],"kinds":[9],"include_aux":true}),
+        json!({"depth_limit":1,"#h":[f.channel],"#e":[f.root.id.to_hex()],"kinds":[9],
+            "include_aux":true}),
+    ];
+
+    for filter in &filters {
+        let response = f.query(filter).await;
+        assert_eq!(ids(&response, Some(7)).len(), 2, "{filter}");
+        assert_eq!(ids(&response, Some(5)), [deletion.id.to_hex()], "{filter}");
+        let (status, response) = f.post(&outsider, "/query", json!([filter])).await;
+        assert_eq!(status, StatusCode::OK, "{filter}: {response}");
+        assert_eq!(ids(&response, Some(7)), [ordinary.id.to_hex()], "{filter}");
+        assert!(ids(&response, Some(5)).is_empty(), "{filter}");
+    }
+
+    sqlx::query(
+        "UPDATE channel_members SET removed_at = now()
+         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(repo_channel)
+    .bind(f.keys.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    for filter in &filters {
+        let response = f.query(filter).await;
+        assert_eq!(ids(&response, Some(7)), [ordinary.id.to_hex()], "{filter}");
+        assert!(ids(&response, Some(5)).is_empty(), "{filter}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn thread_window_real_query_signed_bounds_and_sentinel_aux() {
     let f = Fixture::new().await;
     let filter = f.filter();
