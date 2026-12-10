@@ -2,7 +2,7 @@
 use super::group_state_postgres_tests::{community, create_channel, state};
 use super::ingest::{ingest_event, HttpAuthMethod, IngestAuth};
 use buzz_auth::Scope;
-use buzz_core::governance::{Evidence, EvidenceBody, RepoCoordinate};
+use buzz_core::governance::{CheckContext, CheckStatus, Evidence, EvidenceBody, RepoCoordinate};
 use nostr::{EventBuilder, Keys, Kind, Tag};
 
 fn auth(keys: &Keys) -> IngestAuth {
@@ -100,6 +100,8 @@ async fn fixture_with_channel_on(
         git_ref: "refs/heads/main".into(),
         head: "a".repeat(40),
         base: "b".repeat(40),
+        context: Default::default(),
+        merge: None,
         body: EvidenceBody::Approval { approved: true },
     };
     (state, tenant, keys, subject, channel)
@@ -120,7 +122,11 @@ async fn read_fixture_evidence(
             git_ref: "refs/heads/main",
             base: &base,
             reviews: true,
-            checks: std::collections::BTreeMap::from([("ci", &trusted)]),
+            checks: vec![buzz_db::git_evidence::WantedCheck {
+                name: "ci",
+                context: CheckContext::Commit,
+                producers: trusted.iter().map(String::as_str).collect(),
+            }],
         })
         .collect();
     buzz_db::git_evidence::read_in_transaction(tx, repo, channel, &subjects, false).await
@@ -150,9 +156,10 @@ async fn evidence_preserves_history_and_replays_without_another_row() {
     let other = Evidence {
         git_ref: "refs/heads/other".into(),
         head: "c".repeat(40),
-        body: EvidenceBody::Check {
+        body: EvidenceBody::CheckRun {
             name: "ci".into(),
-            passed: false,
+            run: 1,
+            status: CheckStatus::Failed,
         },
         ..subject.clone()
     }
@@ -188,9 +195,10 @@ async fn evidence_preserves_history_and_replays_without_another_row() {
     assert_eq!(rows[0].evidence.git_ref, "refs/heads/other");
     assert_eq!(
         rows[0].evidence.body,
-        EvidenceBody::Check {
+        EvidenceBody::CheckRun {
             name: "ci".into(),
-            passed: false
+            run: 1,
+            status: CheckStatus::Failed,
         }
     );
     assert!(rows.iter().all(|r| r.actor == keys.public_key().to_hex()));
@@ -391,7 +399,11 @@ async fn decision_evidence_ignores_untrusted_checks_and_superseded_issuer_facts(
         head: &subject.head,
         base: &subject.base,
         reviews: true,
-        checks: std::collections::BTreeMap::from([("ci", &trusted)]),
+        checks: vec![buzz_db::git_evidence::WantedCheck {
+            name: "ci",
+            context: CheckContext::Commit,
+            producers: trusted.iter().map(String::as_str).collect(),
+        }],
     };
     let rows = buzz_db::git_evidence::read_in_transaction(&mut tx, &repo, channel, &[wanted], true)
         .await
@@ -431,10 +443,223 @@ async fn evidence_subject_limit_allows_existing_subject_updates() {
     subject.git_ref = "refs/heads/r1".into();
     subject.body = EvidenceBody::Approval { approved: false };
     let withdrawal = subject.builder().unwrap().sign_with_keys(&keys).unwrap();
-    let (_, replay) = buzz_db::git_evidence::prepare(&mut tx, &withdrawal, true)
+    let (_, version) = buzz_db::git_evidence::prepare(&mut tx, &withdrawal, true)
         .await
         .unwrap();
-    assert!(!replay);
+    assert!(version.is_some());
+}
+
+async fn evidence_rows(state: &crate::state::AppState, tenant: &buzz_core::TenantContext) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE community_id=$1 AND action='git_evidence'",
+    )
+    .bind(tenant.community().as_uuid())
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap()
+}
+
+/// Within a run, a re-signed status and a late pending are accepted and
+/// append nothing; a contradicting terminal is refused; a lower run is
+/// history. A new version 1 check result is refused.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn check_runs_admit_each_status_once() {
+    let (state, tenant, keys, subject) = fixture().await;
+    let statement = |run, status| {
+        Evidence {
+            body: EvidenceBody::CheckRun {
+                name: "ci".into(),
+                run,
+                status,
+            },
+            ..subject.clone()
+        }
+        .builder()
+        .unwrap()
+        .sign_with_keys(&keys)
+        .unwrap()
+    };
+    let submit = |event| ingest_event(&state, &tenant, event, auth(&keys));
+    use CheckStatus::*;
+    submit(statement(2, Pending)).await.unwrap();
+    submit(statement(2, Passed)).await.unwrap();
+    assert_eq!(evidence_rows(&state, &tenant).await, 2);
+    // Re-signed with a fresh id: same run and status, nothing appended.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    submit(statement(2, Passed)).await.unwrap();
+    submit(statement(2, Pending)).await.unwrap();
+    assert_eq!(evidence_rows(&state, &tenant).await, 2);
+    assert!(
+        submit(statement(2, Failed)).await.is_err(),
+        "terminal-undone"
+    );
+    submit(statement(1, Failed)).await.unwrap();
+    assert_eq!(
+        evidence_rows(&state, &tenant).await,
+        3,
+        "a lower run is history"
+    );
+    // The same run on another binding is another run stream.
+    let target = Evidence {
+        context: CheckContext::Target,
+        body: EvidenceBody::CheckRun {
+            name: "ci".into(),
+            run: 2,
+            status: Failed,
+        },
+        ..subject.clone()
+    };
+    submit(target.builder().unwrap().sign_with_keys(&keys).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(evidence_rows(&state, &tenant).await, 4);
+    let legacy = EventBuilder::new(
+        Kind::Custom(buzz_core::kind::KIND_GIT_EVIDENCE as u16),
+        r#"{"version":1,"body":{"type":"check","name":"ci","passed":true}}"#,
+    )
+    .tags(
+        statement(3, Pending)
+            .tags
+            .iter()
+            .filter(|t| t.as_slice()[0] != "context")
+            .cloned(),
+    )
+    .sign_with_keys(&keys)
+    .unwrap();
+    assert!(
+        submit(legacy).await.is_err(),
+        "a new version 1 check result"
+    );
+    assert_eq!(evidence_rows(&state, &tenant).await, 4);
+}
+
+/// The land reads each producer's current run only, however many reruns
+/// the history holds, finds merge results by the merge they publish, and
+/// reads a stored version 1 row verbatim.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn decision_reads_current_runs_by_bound_subject() {
+    let (state, tenant, keys, subject) = fixture().await;
+    let merge = "d".repeat(40);
+    let at = |seq: i64, detail: serde_json::Value| {
+        let state = state.clone();
+        let community = *tenant.community().as_uuid();
+        let actor = keys.public_key().to_bytes().to_vec();
+        async move {
+            sqlx::query(
+                "INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,detail)
+                 VALUES ($1,200000+$2,decode(md5($2::text),'hex'),'git_evidence',$3,$4)",
+            )
+            .bind(community)
+            .bind(seq)
+            .bind(actor)
+            .bind(serde_json::json!({ "evidence": detail }))
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        }
+    };
+    let run = |context, run, status| {
+        let mut e = Evidence {
+            context,
+            body: EvidenceBody::CheckRun {
+                name: "ci".into(),
+                run,
+                status,
+            },
+            ..subject.clone()
+        };
+        if context == CheckContext::Merge {
+            e.head = "c".repeat(40);
+            e.merge = Some(merge.clone());
+        }
+        serde_json::to_value(e).unwrap()
+    };
+    // A version 1 row exactly as the base relay stored it.
+    let mut v1 = serde_json::to_value(&subject).unwrap();
+    v1["body"] = serde_json::json!({"type":"check","name":"ci","passed":true});
+    at(1, v1).await;
+    use CheckStatus::*;
+    for (seq, r, status) in [
+        (2, 1, Pending),
+        (3, 1, Passed),
+        (4, 3, Pending),
+        (5, 2, Passed),
+    ] {
+        at(seq, run(CheckContext::Commit, r, status)).await;
+    }
+    at(6, run(CheckContext::Merge, 1, Passed)).await;
+    at(7, run(CheckContext::Merge, 2, Failed)).await;
+    let mut tx = state
+        .db
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
+        .await
+        .unwrap();
+    let repo: RepoCoordinate = subject.repo.parse().unwrap();
+    let channel = buzz_db::governance::repo_channel(&mut tx, &repo)
+        .await
+        .unwrap();
+    let key = keys.public_key().to_hex();
+    let read = |head: &'static str, context| {
+        let key = key.clone();
+        (head, context, key)
+    };
+    let mut seqs = Vec::new();
+    for (head, context, key) in [
+        read("a", CheckContext::Commit),
+        read("d", CheckContext::Merge),
+        read("a", CheckContext::Target),
+    ] {
+        let head = head.repeat(40);
+        let wanted = buzz_db::git_evidence::DecisionSubject {
+            git_ref: &subject.git_ref,
+            head: &head,
+            base: &subject.base,
+            reviews: false,
+            checks: vec![buzz_db::git_evidence::WantedCheck {
+                name: "ci",
+                context,
+                producers: [key.as_str()].into(),
+            }],
+        };
+        let rows =
+            buzz_db::git_evidence::read_in_transaction(&mut tx, &repo, channel, &[wanted], false)
+                .await
+                .unwrap();
+        seqs.push(rows.iter().map(|r| r.seq - 200000).collect::<Vec<_>>());
+    }
+    assert_eq!(seqs, [vec![4], vec![7], vec![]]);
+    // Without signed runs the stored version 1 row is read verbatim.
+    sqlx::query("DELETE FROM audit_log WHERE community_id=$1 AND seq BETWEEN 200002 AND 200007")
+        .bind(tenant.community().as_uuid())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    let wanted = buzz_db::git_evidence::DecisionSubject {
+        git_ref: &subject.git_ref,
+        head: &subject.head,
+        base: &subject.base,
+        reviews: false,
+        checks: vec![buzz_db::git_evidence::WantedCheck {
+            name: "ci",
+            context: CheckContext::Commit,
+            producers: [key.as_str()].into(),
+        }],
+    };
+    let rows =
+        buzz_db::git_evidence::read_in_transaction(&mut tx, &repo, channel, &[wanted], false)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].evidence.body,
+        EvidenceBody::Check {
+            name: "ci".into(),
+            passed: true
+        }
+    );
+    tx.rollback().await.unwrap();
 }
 
 const FLOOR: &str =

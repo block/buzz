@@ -157,6 +157,7 @@ requirements cover the actions named by the scenario, and a missing
 uncaptured append outside those paths can be invisible.
 
 The receipt comparison depends on emitting the committed receipt's actual
-check IDs. It cannot establish persistence if the emitter reconstructs the
-receipt from the decision. Multi-process replay likewise needs admission and
-decision traces collected into the same input to compare them.
+check IDs. The relay projects them from the committed audit entry's
+`counted` field, not from the decision it remembered. Multi-process replay
+needs admission and decision traces collected into the same input to compare
+them.

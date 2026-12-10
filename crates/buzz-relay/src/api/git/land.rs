@@ -43,7 +43,7 @@ use tokio::process::Command;
 use tracing::{error, warn};
 
 use super::binding::{resolve_binding_tags, RepoBinding};
-use super::gate::{Counted, Decision};
+use super::gate::{CheckInputs, Counted, Decision};
 use super::hydrate::{get_verified_limited, load_pointer, HydrateError, MAX_MANIFEST_BYTES};
 use super::manifest::{pointer_key, Manifest};
 use super::manifest_event::{build_ref_state_event, RefStateInputs};
@@ -150,7 +150,7 @@ pub(super) async fn land(
         + Clone,
 ) -> Result<Verdict, Response> {
     let (_guard, tracer) = LandGuard::arm(state.land_tracer.clone(), "git_land");
-    let trace = Trace::new(&tracer, &change);
+    let trace = Trace::new(&tracer, &change, lease.community_id);
     let mut tx = state
         .db
         .begin_serving_write_transaction(buzz_db::WriteScope::Community(lease.community_id), lease)
@@ -162,7 +162,7 @@ pub(super) async fn land(
     let (verdict, role, version) = match judge(state, &mut tx, &change).await? {
         Judged::Refused(reason) => {
             let denials = refuse_all(&change, reason);
-            trace.decide(&denials, 0, None, &counted);
+            trace.decide(&denials, 0, None, &counted, None);
             (Verdict::Refused(denials), None, None)
         }
         Judged::Held(mut authority, version) => {
@@ -192,16 +192,22 @@ pub(super) async fn land(
                     decide(&mut tx, &authority).await?
                 }
             };
-            counted = decision.counted;
-            heads = decision.heads;
+            let Decision {
+                verdict,
+                counted: credited,
+                checks,
+                heads: read,
+            } = decision;
+            counted = credited;
+            heads = read;
             principal = Some(hex::encode(&authority.controller));
-            let denials = decision.verdict.err().unwrap_or_default();
+            let denials = verdict.err().unwrap_or_default();
             // The trace bounds the land by the earliest deadline present.
             let until = [authority.valid_until, change.issuer_until]
                 .into_iter()
                 .flatten()
                 .min();
-            trace.decide(&denials, version, until, &counted);
+            trace.decide(&denials, version, until, &counted, Some(&checks));
             if !denials.is_empty() {
                 (Verdict::Refused(denials), authority.role, Some(version))
             } else {
@@ -279,7 +285,7 @@ pub(super) async fn land(
     if let Some(brought) = change.brought {
         entry.detail["brought"] = json!(brought);
     }
-    buzz_audit::AuditService::log_in_transaction_before(&mut tx, entry, None)
+    let receipt = buzz_audit::AuditService::log_in_transaction_before(&mut tx, entry, None)
         .await
         .map_err(|e| {
             error!(repo = %change.repo, error = %e, "git land: receipt failed; nothing landed");
@@ -288,7 +294,7 @@ pub(super) async fn land(
     tx.commit()
         .await
         .map_err(|e| outcome_unknown(e, &verdict))?;
-    trace.receipts();
+    trace.receipts(&receipt.detail);
     if let (Some(notice), Some(stored)) = (&change.notice, stored) {
         crate::handlers::event::deliver_relay_event(state, notice.tenant, &stored).await;
     }
@@ -949,8 +955,10 @@ fn internal() -> Response {
 struct Trace<'a> {
     tracer: &'a std::sync::Arc<dyn LandTracer>,
     push: trace_id::Push,
-    /// Every ref the change publishes and the tip it publishes there.
-    refs: Vec<(String, String)>,
+    /// Every ref the change publishes, the tip it replaces and the tip it
+    /// publishes there.
+    refs: Vec<(String, String, String)>,
+    community: String,
     repo: String,
     actor: String,
     decided: std::cell::RefCell<Vec<(String, trace::LandVerdict, Counted)>>,
@@ -962,20 +970,26 @@ mod trace_id {
 }
 
 impl<'a> Trace<'a> {
-    fn new(tracer: &'a std::sync::Arc<dyn LandTracer>, change: &Change<'_>) -> Self {
+    fn new(
+        tracer: &'a std::sync::Arc<dyn LandTracer>,
+        change: &Change<'_>,
+        community: buzz_core::CommunityId,
+    ) -> Self {
         let refs = if change.updates.is_empty() {
-            vec![("HEAD".to_string(), change.new.to_string())]
+            let seen = change.seen.unwrap_or_default().to_string();
+            vec![("HEAD".to_string(), seen, change.new.to_string())]
         } else {
             change
                 .updates
                 .iter()
-                .map(|u| (u.ref_name.clone(), u.new_oid.clone()))
+                .map(|u| (u.ref_name.clone(), u.old_oid.clone(), u.new_oid.clone()))
                 .collect()
         };
         Self {
             tracer,
             push: buzz_conformance::OpaqueId(change.new.to_string()),
             refs,
+            community: community.as_uuid().to_string(),
             repo: change.repo.to_string(),
             actor: hex::encode(change.actor),
             decided: Default::default(),
@@ -992,8 +1006,9 @@ impl<'a> Trace<'a> {
         read_version: u64,
         valid_until: Option<chrono::DateTime<chrono::Utc>>,
         counted: &BTreeMap<String, Counted>,
+        checks: Option<&CheckInputs>,
     ) {
-        for (git_ref, tip) in &self.refs {
+        for (git_ref, base, tip) in &self.refs {
             let verdict = if denials.iter().any(|d| &d.ref_name == git_ref) {
                 trace::LandVerdict::Deny
             } else if denials.is_empty() {
@@ -1019,8 +1034,53 @@ impl<'a> Trace<'a> {
                 verdict,
                 valid_until: valid_until.and_then(|t| u64::try_from(t.timestamp_millis()).ok()),
                 evidence: opaque(&c.evidence),
-                checks: opaque(&c.checks),
+                counted_checks: opaque(&c.checks),
+                checks: match checks {
+                    None => trace::Checks::Unavailable,
+                    Some(inputs) => self.check_inputs(inputs, git_ref, base, tip),
+                },
             });
+        }
+    }
+
+    /// The check inputs `git_ref`'s decision read, as the trace states them.
+    fn check_inputs(
+        &self,
+        inputs: &CheckInputs,
+        git_ref: &str,
+        base: &str,
+        tip: &str,
+    ) -> trace::Checks {
+        let requirements = inputs
+            .requirements
+            .get(git_ref)
+            .into_iter()
+            .flatten()
+            .map(|(check, context, producers)| trace::CheckRequirement {
+                check: check.clone(),
+                context: check_context(*context),
+                producers: producers
+                    .iter()
+                    .cloned()
+                    .map(buzz_conformance::ActorLabel)
+                    .collect(),
+            })
+            .collect();
+        let statements = inputs
+            .statements
+            .iter()
+            .filter(|row| row.evidence.head == tip || row.evidence.merge.as_deref() == Some(tip))
+            .filter_map(|row| {
+                u64::try_from(row.seq)
+                    .ok()
+                    .and_then(|seq| check_statement(seq, row))
+            })
+            .collect();
+        trace::Checks::Read {
+            community: buzz_conformance::OpaqueId(self.community.clone()),
+            base: buzz_conformance::OpaqueId(base.to_string()),
+            requirements,
+            statements,
         }
     }
 
@@ -1031,7 +1091,7 @@ impl<'a> Trace<'a> {
         let refs = self
             .refs
             .iter()
-            .map(|(r, t)| (r.clone(), buzz_conformance::OpaqueId(t.clone())))
+            .map(|(r, _, t)| (r.clone(), buzz_conformance::OpaqueId(t.clone())))
             .collect();
         self.record(match swapped {
             Some(s) => LandAction::Land {
@@ -1051,21 +1111,86 @@ impl<'a> Trace<'a> {
         });
     }
 
-    /// Recorded after commit: a receipt exists only once it is durable.
-    fn receipts(&self) {
+    /// Recorded after commit, from the committed receipt's own `counted`,
+    /// never from what the decision held: a receipt exists only once it is
+    /// durable, and says only what it stores.
+    fn receipts(&self, detail: &serde_json::Value) {
         if !self.tracer.enabled() {
             return;
         }
-        for (git_ref, verdict, c) in self.decided.borrow().iter() {
+        let stored = |git_ref: &str, field: &str| {
+            detail["counted"][git_ref][field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .map(|v| buzz_conformance::OpaqueId(v.to_string()))
+                .collect()
+        };
+        for (git_ref, verdict, _) in self.decided.borrow().iter() {
             self.record(LandAction::Receipt {
                 push: self.push.clone(),
                 git_ref: git_ref.clone(),
                 verdict: *verdict,
-                evidence: opaque(&c.evidence),
-                checks: opaque(&c.checks),
+                evidence: stored(git_ref, "evidence"),
+                checks: stored(git_ref, "checks"),
             });
         }
     }
+}
+
+fn check_context(c: buzz_core::governance::CheckContext) -> trace::CheckContext {
+    use buzz_core::governance::CheckContext as C;
+    match c {
+        C::Commit => trace::CheckContext::Commit,
+        C::Target => trace::CheckContext::Target,
+        C::Merge => trace::CheckContext::Merge,
+    }
+}
+
+/// A stored check row as the trace states it; `None` for an approval.
+pub(crate) fn check_statement(
+    seq: u64,
+    row: &buzz_db::git_evidence::EvidenceRow,
+) -> Option<trace::CheckStatement> {
+    use buzz_core::governance::{CheckStatus, EvidenceBody};
+    let e = &row.evidence;
+    let (check, run, status) = match &e.body {
+        EvidenceBody::Approval { .. } => return None,
+        EvidenceBody::Check { name, passed } => (
+            name,
+            trace::CheckRun::Legacy,
+            if *passed {
+                CheckStatus::Passed
+            } else {
+                CheckStatus::Failed
+            },
+        ),
+        EvidenceBody::CheckRun { name, run, status } => {
+            (name, trace::CheckRun::Signed { run: *run }, *status)
+        }
+    };
+    let id = |s: &str| buzz_conformance::OpaqueId(s.to_string());
+    Some(trace::CheckStatement {
+        seq,
+        producer: buzz_conformance::ActorLabel(row.actor.clone()),
+        check: check.clone(),
+        subject: trace::CheckSubject {
+            community: id(&e.community.to_string()),
+            repo: id(&e.repo),
+            git_ref: e.git_ref.clone(),
+            head: id(&e.head),
+            base: id(&e.base),
+            context: check_context(e.context),
+            merge_oid: e.merge.as_deref().map(id),
+        },
+        run,
+        status: match status {
+            CheckStatus::Pending => trace::CheckStatus::Pending,
+            CheckStatus::Passed => trace::CheckStatus::Passed,
+            CheckStatus::Failed => trace::CheckStatus::Failed,
+        },
+    })
 }
 
 fn opaque(

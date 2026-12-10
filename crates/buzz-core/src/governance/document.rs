@@ -107,10 +107,17 @@ pub enum Requirement {
         /// Explicit true/false; absent configuration defaults to strict.
         required: bool,
     },
-    /// Require a latest trusted passing check for the exact candidate.
+    /// Require a passing current run of a trusted check for the candidate.
     Check {
         /// Name in the community trusted-check document.
         name: String,
+        /// What the result must bind; absent means the commit alone.
+        #[serde(default, skip_serializing_if = "super::CheckContext::is_commit")]
+        context: super::CheckContext,
+        /// The one trusted key whose result counts. Absent: every key the
+        /// trusted document names for the check, and none may disagree.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        producer: Option<String>,
     },
     /// Read owners from the old target tree.
     Codeowners,
@@ -237,7 +244,12 @@ fn validate_rules(rules: &[Rule], floor: bool) -> Result<(), String> {
                 Requirement::Review { count, .. } if *count == 0 || *count > 128 => {
                     return Err("invalid review count".into())
                 }
-                Requirement::Check { name } => name_ok(name)?,
+                Requirement::Check { name, producer, .. } => {
+                    name_ok(name)?;
+                    if producer.as_deref().is_some_and(|k| !hex_key(k)) {
+                        return Err("invalid check producer".into());
+                    }
+                }
                 Requirement::FreshTarget { .. } => {
                     if freshness {
                         return Err("duplicate freshness setting".into());
