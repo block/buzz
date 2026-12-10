@@ -79,9 +79,8 @@ const fn clear(
 // Only directly authored personal-state kinds. Shared emoji sets/entries,
 // profile events, DM commands and relay-signed membership snapshots are not
 // personal settings. Include soft-deleted revisions: they still hold payloads.
-macro_rules! personal_events {
-    () => { "pubkey=decode($2,'hex') AND kind IN (3,10000,10001,10002,10003,10030,30000,30003,30315,30078)" };
-}
+// The selector itself lives in `event_kinds` (`personal_events!`) so profile
+// cleanup can rerun exactly the same text.
 macro_rules! personal_event_copy {
     () => {
         concat!(

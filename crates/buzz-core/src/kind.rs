@@ -908,6 +908,12 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_GIT_STATUS_CLOSED,
     KIND_GIT_STATUS_DRAFT,
     KIND_PROJECT,
+    // Auth and ephemeral identity binding, push leases and relay-signed
+    // verified profiles: defined above and handled by the relay.
+    KIND_AUTH,
+    KIND_NOSTR_IDENTITY_BINDING,
+    KIND_PUSH_LEASE,
+    KIND_VERIFIED_PROFILE,
 ];
 
 /// Metric label for an event kind: the decimal kind when it is registered in

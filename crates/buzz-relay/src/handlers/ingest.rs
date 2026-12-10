@@ -5485,6 +5485,38 @@ mod postgres_tests {
     }
 
     #[test]
+    fn every_admitted_kind_is_registered_and_classified_for_deletion() {
+        use buzz_db::user_deletion::event_kinds;
+        let dummy = make_dummy_event();
+        let admitted =
+            |kind: i32| required_scope_for_kind(u32::try_from(kind).unwrap(), &dummy).is_ok();
+        for kind in 0..=u32::from(u16::MAX) {
+            if required_scope_for_kind(kind, &dummy).is_ok() {
+                assert!(
+                    buzz_core::kind::ALL_KINDS.contains(&kind),
+                    "admitted kind {kind} is missing from buzz_core::kind::ALL_KINDS"
+                );
+            }
+        }
+        // User deletion's classification must match what users can actually publish.
+        for &kind in event_kinds::NOT_DELETED
+            .iter()
+            .chain(event_kinds::STORED_ELSEWHERE)
+        {
+            assert!(
+                admitted(kind),
+                "kind {kind} is listed as user-published but is rejected"
+            );
+        }
+        for &kind in event_kinds::RELAY_SIGNED {
+            assert!(
+                !admitted(kind),
+                "kind {kind} is listed as relay-signed but users can publish it"
+            );
+        }
+    }
+
+    #[test]
     fn ephemeral_kinds_not_in_scope_allowlist() {
         assert!(required_scope_for_kind(KIND_PRESENCE_UPDATE, &make_dummy_event()).is_err());
     }

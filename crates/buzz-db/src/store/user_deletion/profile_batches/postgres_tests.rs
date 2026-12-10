@@ -478,6 +478,147 @@ async fn content_then_profile_cleanup_retains_canvases_and_repositories() {
     assert_eq!(after, export(&f.pool).await);
 }
 
+/// Profile checks exactly what content and account cleanup delete: channel
+/// commands are removed, account-only state blocks until account runs, a
+/// relay-signed message attributed to the target blocks until content removes
+/// it, and kinds no stage deletes neither block nor disappear.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn profile_checks_exactly_what_content_and_account_delete() {
+    use crate::user_deletion::{
+        account_batches::AccountBatchOptions, content_batches::ContentBatchOptions, ExecutionMode,
+    };
+
+    let f = Fixture::new().await;
+    f.profiles().await;
+    let channel = Uuid::new_v4().to_string();
+    let h = || vec![vec!["h".to_string(), channel.clone()]];
+    let human = f.human.public_key().to_hex();
+    let mut removed = Vec::new();
+    for kind in [9007, 9021, 9022, 9] {
+        removed.push(f.event(f.community, &f.human, kind, h(), "target").await.id);
+    }
+    // Personal state only account cleanup deletes.
+    removed.push(
+        f.event(f.community, &f.human, 10030, vec![], "emoji list")
+            .await
+            .id,
+    );
+    let mut kept = vec![
+        f.event(f.community, &f.other, 9007, h(), "other's channel")
+            .await
+            .id,
+        f.event(f.community, &f.other, 9, h(), "other's message")
+            .await
+            .id,
+    ];
+    // A kind no stage deletes (`event_kinds::NOT_DELETED`) never blocks.
+    kept.push(
+        f.event(f.community, &f.human, 1617, vec![], "patch")
+            .await
+            .id,
+    );
+
+    let opts = f.options(10);
+    let secret = f.relay.secret_key().to_secret_hex();
+    let prerequisites = || async {
+        f.store
+            .preview_profile_plan(&opts, &mut Vec::new())
+            .await
+            .unwrap()
+            .prerequisites
+    };
+    let events_blocker = vec![
+        "events: content/account cleanup or shared-reference disposition required".to_string(),
+    ];
+    assert_eq!(prerequisites().await, events_blocker);
+
+    let content = || async {
+        f.store
+            .run_message_batches(
+                &ContentBatchOptions {
+                    community: f.community,
+                    pubkey: human.clone(),
+                    relay_pubkey: Some(f.relay.public_key().to_hex()),
+                    batch_size: 10,
+                    max_items: 1000,
+                },
+                ExecutionMode::Delete,
+                None,
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
+    };
+    content().await;
+    // Content is done, but account's personal state remains.
+    assert_eq!(prerequisites().await, events_blocker);
+    assert!(f
+        .store
+        .run_profile_batches(&opts, true, Some(&secret), &mut Vec::new())
+        .await
+        .is_err());
+
+    f.store
+        .run_account_batches(
+            &AccountBatchOptions {
+                community: f.community,
+                pubkey: human.clone(),
+                batch_size: 10,
+                max_items: 1000,
+            },
+            ExecutionMode::Delete,
+            &mut Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(prerequisites().await.is_empty());
+    // A message the relay publishes for the target after content ran (a
+    // scheduled send, say) is signed by the relay, not the target. Content's
+    // own selector still attributes it to the target, so profile waits for it.
+    let mut relayed = h();
+    relayed.push(vec!["actor".into(), human.clone()]);
+    removed.push(
+        f.event(f.community, &f.relay, 9, relayed, "relayed")
+            .await
+            .id,
+    );
+    assert_eq!(prerequisites().await, events_blocker);
+    content().await;
+    assert!(prerequisites().await.is_empty());
+    f.store
+        .run_profile_batches(&opts, true, Some(&secret), &mut Vec::new())
+        .await
+        .unwrap();
+
+    let present = |ids: Vec<nostr::EventId>| {
+        let pool = f.pool.clone();
+        async move {
+            let ids: Vec<Vec<u8>> = ids.iter().map(|id| id.to_bytes().to_vec()).collect();
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM events WHERE community_id=$1 AND id=ANY($2)",
+            )
+            .bind(f.community)
+            .bind(&ids)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(present(removed).await, 0);
+    let kept_count = kept.len() as i64;
+    assert_eq!(present(kept).await, kept_count);
+    let human_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM users WHERE community_id=$1 AND pubkey=$2")
+            .bind(f.community)
+            .bind(f.human.public_key().to_bytes().as_slice())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(human_rows, 0);
+}
+
 struct FailAfterCommit;
 impl Write for FailAfterCommit {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
