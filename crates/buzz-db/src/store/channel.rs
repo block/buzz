@@ -1534,7 +1534,11 @@ async fn update_channel_on(
     mut updates: ChannelUpdate,
     sender: &[u8],
 ) -> Result<()> {
-    // scope-lint: manual: UPDATE channels WHERE community_id = $n; SET list is columns only
+    if updates.is_empty() {
+        return Err(DbError::InvalidData(
+            "at least one field must be provided for update".to_string(),
+        ));
+    }
     w.check_covers(&updates)?;
     if updates.visibility.as_deref() == Some(ChannelVisibility::Open.as_str())
         && w.previous_visibility() == ChannelVisibility::Private.as_str()
@@ -1552,90 +1556,39 @@ async fn update_channel_on(
         }
     }
 
-    // Build SET clause dynamically — only include fields that are provided.
-    // Track parameter index for positional placeholders.
-    let mut set_parts: Vec<String> = Vec::new();
-    let mut param_idx: usize = 1;
-    if updates.name.is_some() {
-        set_parts.push(format!("name = ${param_idx}"));
-        param_idx += 1;
-    }
-    if updates.description.is_some() {
-        set_parts.push(format!("description = ${param_idx}"));
-        param_idx += 1;
-    }
-    if updates.visibility.is_some() {
-        set_parts.push(format!("visibility = ${param_idx}::channel_visibility"));
-        param_idx += 1;
-    }
-    if updates.join_role.is_some() {
-        set_parts.push(format!("join_role = ${param_idx}"));
-        param_idx += 1;
-    }
-    if updates.unlisted.is_some() {
-        set_parts.push(format!("unlisted = ${param_idx}"));
-        param_idx += 1;
-    }
-    if updates.auto_join.is_some() {
-        set_parts.push(format!("auto_join = ${param_idx}"));
-        param_idx += 1;
-    }
-    if updates.admin_adds.is_some() {
-        set_parts.push(format!("admin_adds = ${param_idx}"));
-        param_idx += 1;
-    }
-    if let Some(ref ttl) = updates.ttl_seconds {
-        // Set ttl_seconds, then reset the deadline from now (or clear both).
-        set_parts.push(format!("ttl_seconds = ${param_idx}"));
-        param_idx += 1;
-        match ttl {
-            Some(_) => set_parts.push(format!(
-                "ttl_deadline = NOW() + (${} || ' seconds')::interval",
-                param_idx - 1
-            )),
-            None => set_parts.push("ttl_deadline = NULL".to_string()),
-        }
-    }
-    if updates.labels.is_some() {
-        set_parts.push(format!("labels = ${param_idx}"));
-        param_idx += 1;
-    }
-    let channel_param_idx = param_idx + 1;
-    let sql = format!(
-        "UPDATE channels SET {}, updated_at = NOW() WHERE community_id = ${param_idx} AND id = ${channel_param_idx} AND deleted_at IS NULL",
-        set_parts.join(", ")
-    );
-
-    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
-    if let Some(ref name) = updates.name {
-        q = q.bind(name);
-    }
-    if let Some(ref desc) = updates.description {
-        q = q.bind(desc);
-    }
-    if let Some(ref vis) = updates.visibility {
-        q = q.bind(vis);
-    }
-    if let Some(ref join_role) = updates.join_role {
-        q = q.bind(join_role);
-    }
-    if let Some(unlisted) = updates.unlisted {
-        q = q.bind(unlisted);
-    }
-    if let Some(auto_join) = updates.auto_join {
-        q = q.bind(auto_join);
-    }
-    if let Some(admin_adds) = updates.admin_adds {
-        q = q.bind(admin_adds);
-    }
-    if let Some(ref ttl) = updates.ttl_seconds {
-        q = q.bind(*ttl);
-    }
-    if let Some(ref labels) = updates.labels {
-        q = q.bind(labels);
-    }
-    q = q.bind(community_id.as_uuid());
-    q = q.bind(channel_id);
+    // One static statement. A `None` field binds NULL and keeps the column
+    // (`COALESCE`); no field can be set to NULL, except through the TTL flag,
+    // which sets or clears the TTL and resets its deadline from now.
+    let ttl_set = updates.ttl_seconds.is_some();
+    let ttl_seconds = updates.ttl_seconds.flatten();
+    let q = sqlx::query(
+        "UPDATE channels SET \
+         name = COALESCE($1, name), \
+         description = COALESCE($2, description), \
+         visibility = COALESCE($3::channel_visibility, visibility), \
+         join_role = COALESCE($4, join_role), \
+         unlisted = COALESCE($5, unlisted), \
+         auto_join = COALESCE($6, auto_join), \
+         admin_adds = COALESCE($7, admin_adds), \
+         ttl_seconds = CASE WHEN $8 THEN $9::int ELSE ttl_seconds END, \
+         ttl_deadline = CASE WHEN $8 THEN NOW() + $9::int * INTERVAL '1 second' \
+                             ELSE ttl_deadline END, \
+         labels = COALESCE($10::text[], labels), \
+         updated_at = NOW() \
+         WHERE community_id = $11 AND id = $12 AND deleted_at IS NULL",
+    )
+    .bind(updates.name.as_deref())
+    .bind(updates.description.as_deref())
+    .bind(updates.visibility.as_deref())
+    .bind(updates.join_role.as_deref())
+    .bind(updates.unlisted)
+    .bind(updates.auto_join)
+    .bind(updates.admin_adds)
+    .bind(ttl_set)
+    .bind(ttl_seconds)
+    .bind(updates.labels.as_ref())
+    .bind(community_id.as_uuid())
+    .bind(channel_id);
 
     // The current name is what a visibility or unlisted change that
     // [`LISTED_NAME_INDEX`] refuses would have listed.
@@ -3123,6 +3076,119 @@ mod postgres_tests {
         )
         .await
         .is_err());
+    }
+
+    /// `update_channel` writes only the fields it is given, in one static
+    /// statement: each field alone leaves the others as they were, the TTL
+    /// sets and clears together with its deadline, empty text and an empty
+    /// label set are values, and a channel with the same id in another
+    /// community is not touched.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn update_channel_writes_only_the_given_fields() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let other_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner = random_pubkey();
+        ensure_user(&pool, community, &owner)
+            .await
+            .expect("ensure owner");
+        let channel = create_test_channel(
+            &pool,
+            community_id,
+            "update-fields",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            Some("first description"),
+            &owner,
+            None,
+        )
+        .await
+        .expect("create channel");
+        insert_channel_with_id(&pool, other_id, channel.id, "same-id-elsewhere", &owner).await;
+        let update = |updates: ChannelUpdate| {
+            let pool = pool.clone();
+            let owner = owner.clone();
+            let id = channel.id;
+            async move {
+                update_channel(&pool, community, id, updates, &owner)
+                    .await
+                    .expect("update channel")
+            }
+        };
+
+        let renamed = update(ChannelUpdate {
+            name: Some("update-fields-renamed".into()),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(renamed.name, "update-fields-renamed");
+        assert_eq!(renamed.description.as_deref(), Some("first description"));
+        assert_eq!(renamed.visibility, "open");
+        assert_eq!(renamed.join_role, "member");
+        assert!(!renamed.unlisted && !renamed.auto_join && !renamed.admin_adds);
+        assert!(renamed.labels.is_empty() && renamed.ttl_seconds.is_none());
+        assert!(renamed.updated_at >= channel.updated_at);
+
+        // Every other field alone, then the TTL pair.
+        let described = update(ChannelUpdate {
+            description: Some(String::new()),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(described.description.as_deref(), Some(""));
+        assert_eq!(described.name, "update-fields-renamed");
+        let flags = update(ChannelUpdate {
+            join_role: Some("guest".into()),
+            unlisted: Some(true),
+            auto_join: Some(true),
+            admin_adds: Some(true),
+            labels: Some(vec!["alpha".into(), "beta".into()]),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(flags.join_role, "guest");
+        assert!(flags.unlisted && flags.auto_join && flags.admin_adds);
+        assert_eq!(flags.labels, ["alpha", "beta"]);
+        assert_eq!(flags.description.as_deref(), Some(""));
+        let timed = update(ChannelUpdate {
+            ttl_seconds: Some(Some(3600)),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(timed.ttl_seconds, Some(3600));
+        let deadline = timed.ttl_deadline.expect("a TTL sets its deadline");
+        let from_now = (deadline - Utc::now()).num_seconds();
+        assert!(
+            (3500..=3600).contains(&from_now),
+            "deadline {from_now}s away"
+        );
+        assert_eq!(timed.labels, ["alpha", "beta"]);
+        let hidden = update(ChannelUpdate {
+            visibility: Some("private".into()),
+            labels: Some(Vec::new()),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(hidden.visibility, "private");
+        assert!(hidden.labels.is_empty());
+        assert_eq!(hidden.ttl_seconds, Some(3600), "the TTL is kept");
+        let permanent = update(ChannelUpdate {
+            ttl_seconds: Some(None),
+            ..Default::default()
+        })
+        .await;
+        assert!(permanent.ttl_seconds.is_none() && permanent.ttl_deadline.is_none());
+        assert_eq!(permanent.visibility, "private");
+
+        let elsewhere = get_channel(&pool, CommunityId::from_uuid(other_id), channel.id)
+            .await
+            .expect("same id in the other community");
+        assert_eq!(elsewhere.name, "same-id-elsewhere");
+        assert_eq!(elsewhere.visibility, "open");
+        assert_eq!(elsewhere.description, None);
+        assert!(elsewhere.labels.is_empty());
     }
 
     /// `update_channel` applies the kind:9002 private-to-open rule to its
