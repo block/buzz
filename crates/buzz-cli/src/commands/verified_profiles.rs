@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use futures_util::{StreamExt, TryStreamExt};
 use nostr::Event;
 use serde_json::{json, Value};
 
@@ -19,6 +20,8 @@ const KIND: u16 = buzz_core::kind::KIND_VERIFIED_PROFILE as u16;
 
 /// Subjects per query, keeping each REQ inside relay filter limits.
 const SUBJECTS_PER_QUERY: usize = 128;
+/// Relay reads a lookup keeps in flight at once.
+pub(crate) const READS_IN_FLIGHT: usize = 4;
 
 /// A verified name as the relay last published it. Historical: it records the
 /// issuer's name-to-key assertion at `verified_at`, never current access.
@@ -88,27 +91,22 @@ pub(crate) fn parse_discovery(info: &Value) -> Result<Option<Authority>, CliErro
 
 /// The key that signs this community's verified profiles, if it advertises any.
 ///
-/// A relay that serves no NIP-11 document (404, 405, 406 or 410, or a body
-/// that is not JSON) advertises nothing, so its people have kind:0 names
-/// only. Any other failure, such as a redirect, 401, 403, 408, 429 or 5xx, is
-/// an error: it may hide an advertisement.
+/// A relay that answers 404 serves no NIP-11 document and advertises nothing,
+/// so its people have kind:0 names only. Any other failure, or a body that is
+/// not JSON, is an error: it may hide an advertisement.
 pub(crate) async fn discover_authority(client: &BuzzClient) -> Result<Option<Authority>, CliError> {
     let raw = match client.get_public("/").await {
         Ok(raw) => raw,
-        Err(CliError::Relay {
-            status: 404 | 405 | 406 | 410,
-            ..
-        }) => return Ok(None),
+        Err(CliError::Relay { status: 404, .. }) => return Ok(None),
         Err(e) => {
             return Err(CliError::Other(format!(
                 "failed to fetch relay info document: {e}"
             )))
         }
     };
-    match serde_json::from_str::<Value>(&raw) {
-        Ok(info) => parse_discovery(&info),
-        Err(_) => Ok(None),
-    }
+    let info: Value = serde_json::from_str(&raw)
+        .map_err(|e| CliError::Other(format!("relay info document is not JSON: {e}")))?;
+    parse_discovery(&info)
 }
 
 /// Verified profiles for `pubkeys`, keyed by lowercase pubkey. Pubkeys without
@@ -121,18 +119,25 @@ pub(crate) async fn fetch_verified_profiles(
     let mut subjects: Vec<String> = pubkeys.iter().map(|p| p.to_ascii_lowercase()).collect();
     subjects.sort();
     subjects.dedup();
+    let pages = futures_util::stream::iter(subjects.chunks(SUBJECTS_PER_QUERY))
+        .map(|chunk| async move {
+            let filter = json!({
+                "kinds": [KIND],
+                "authors": [authority],
+                "#d": chunk,
+                "limit": chunk.len(),
+            });
+            let raw = client.query(&filter).await?;
+            let events: Vec<Value> = serde_json::from_str(&raw).map_err(|e| {
+                CliError::Other(format!("failed to parse verified profile response: {e}"))
+            })?;
+            Ok::<_, CliError>((chunk, events))
+        })
+        .buffered(READS_IN_FLIGHT)
+        .try_collect::<Vec<_>>()
+        .await?;
     let mut verified = HashMap::new();
-    for chunk in subjects.chunks(SUBJECTS_PER_QUERY) {
-        let filter = json!({
-            "kinds": [KIND],
-            "authors": [authority],
-            "#d": chunk,
-            "limit": chunk.len(),
-        });
-        let raw = client.query(&filter).await?;
-        let events: Vec<Value> = serde_json::from_str(&raw).map_err(|e| {
-            CliError::Other(format!("failed to parse verified profile response: {e}"))
-        })?;
+    for (chunk, events) in pages {
         verified.extend(
             verified_profiles_from_events(&events, authority)
                 .into_iter()
@@ -519,7 +524,8 @@ mod tests {
         use axum::http::StatusCode;
         for (status, body, missing) in [
             (404, "not found", true),
-            (200, "<html>hi</html>", true),
+            (200, "<html>hi</html>", false),
+            (403, "forbidden", false),
             (200, "{}", true),
             (429, "slow down", false),
             (500, "oops", false),

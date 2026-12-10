@@ -13,6 +13,8 @@ use std::collections::{HashMap, HashSet};
 
 /// Longest query `POST /profiles/search` accepts, in characters.
 const PROFILE_SEARCH_MAX_CHARS: usize = 100;
+/// Profiles one name search reads.
+const SEARCH_PAGE: usize = 100;
 
 // TODO(phase-4): Replace raw nostr::EventBuilder usage in cmd_set_presence with buzz-sdk builder
 
@@ -598,14 +600,14 @@ async fn find_profiles(
     let authority = discover_authority(client).await?;
     let fits = query.trim().chars().count() <= PROFILE_SEARCH_MAX_CHARS;
     if let Some(authority) = authority.as_ref().filter(|a| a.searchable && fits) {
-        let body = serde_json::json!({"query": query.trim(), "limit": 100});
+        let body = serde_json::json!({"query": query.trim(), "limit": SEARCH_PAGE});
         let raw = client.post_json_authed("/profiles/search", &body).await?;
         return Ok(search_page_profiles(&parse(raw)?, &authority.pubkey));
     }
     let filter = serde_json::json!({
         "kinds": [0],
         "search": query,
-        "limit": 100
+        "limit": SEARCH_PAGE
     });
     let events = parse(client.query(&filter).await?)?;
     let profiles = name_search_profiles(&events, query);
@@ -631,7 +633,15 @@ pub(crate) async fn people_named(
     if name.trim().is_empty() {
         return Err(CliError::Usage("a name cannot be empty".into()));
     }
-    let profiles = find_profiles(client, search_words(name)).await?;
+    let query = search_words(name);
+    let profiles = find_profiles(client, query).await?;
+    // A full page searched for fewer words may hide the exact match.
+    if query != name.trim() && profiles.len() >= SEARCH_PAGE {
+        return Err(CliError::Usage(format!(
+            "too many people match '{query}' to find '{}'; pass their pubkey instead",
+            name.trim()
+        )));
+    }
     Ok(exact_name_matches(&profiles, name))
 }
 
@@ -1199,7 +1209,7 @@ mod tests {
         parse_expiration_tag, parse_expiry, presence_subject, publish_status, read_statuses,
         search_profiles, with_archived, ARCHIVE_READ_DEADLINE,
     };
-    use super::{people_named, search_words};
+    use super::{people_named, search_words, SEARCH_PAGE};
     use crate::client::BuzzClient;
     use crate::error::CliError;
     use axum::{
@@ -2116,6 +2126,25 @@ mod tests {
                 "{broken_lookup}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_full_page_for_dropped_words_asks_for_a_pubkey() {
+        let (client, relay) = setup().await;
+        for i in 0..SEARCH_PAGE {
+            seed_profile(
+                &relay,
+                &Keys::generate(),
+                &format!(r#"{{"name":"John {i:03}"}}"#),
+            );
+        }
+        let error = people_named(&client, "John Li")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pass their pubkey"), "{error}");
+        // A full page for the whole name is still read as found.
+        assert!(people_named(&client, "John").await.is_ok());
     }
 
     #[test]
