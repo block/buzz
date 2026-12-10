@@ -1,0 +1,1298 @@
+//! Postgres- and Redis-backed tests for live mention subscriptions: what an
+//! addressed REQ is delivered, checked against what history returns for the
+//! same filter, and the same on two relays that share Redis.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use buzz_core::TenantContext;
+use buzz_db::Scope;
+use buzz_pubsub::EventTopic;
+use nostr::Keys;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use super::group_state_postgres_tests::{create_channel, edit_channel, test_conn_with_buffer};
+use super::system_channel_postgres_tests::{publish, req, sorted, Fixture};
+use crate::connection::ConnectionState;
+
+/// A relay on the shared database and Redis that serves live mentions.
+async fn relay(host: Option<&str>) -> Fixture {
+    let state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .expect("local Postgres and Redis");
+    let mut state = (*state).clone();
+    Arc::make_mut(&mut state.config).live_mentions_enabled = true;
+    let state = Arc::new(state);
+    let host = host.map_or_else(
+        || format!("addressed-{}.local", Uuid::new_v4().simple()),
+        str::to_owned,
+    );
+    let community = state
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .expect("ensure community")
+        .id;
+    Fixture {
+        state,
+        tenant: TenantContext::resolved(community, &host),
+        host,
+    }
+}
+
+/// Run the relay's Redis link and multi-node delivery, as the binary does.
+async fn start_redis_delivery(f: &Fixture) {
+    tokio::spawn(Arc::clone(&f.state.pubsub).run_subscriber());
+    tokio::spawn(super::multinode_fanout::spawn(
+        Arc::clone(&f.state),
+        f.state.pubsub.subscribe_local(),
+    ));
+    tokio::spawn(super::artifact_sync::watch_link(Arc::clone(&f.state)));
+    f.state
+        .pubsub
+        .link_state()
+        .wait_for(|link| link.up)
+        .await
+        .expect("Redis link up");
+}
+
+/// One frame the relay sent a test connection.
+#[derive(Debug)]
+enum Frame {
+    Event { sub: String, id: String },
+    Eose,
+    Closed { reason: String },
+}
+
+/// A WebSocket connection of `reader` on a relay, with the REQs it sent.
+struct Reader {
+    conn: Arc<ConnectionState>,
+    rx: mpsc::Receiver<axum::extract::ws::Message>,
+}
+
+impl Reader {
+    /// A registered connection, scoped to `channels` like a token when given.
+    fn connect(f: &Fixture, reader: &Keys, channels: Option<Vec<Uuid>>) -> Self {
+        Self::connect_with_buffer(f, reader, channels, 256)
+    }
+
+    /// [`Self::connect`] with an outbound buffer of `buffer` frames.
+    fn connect_with_buffer(
+        f: &Fixture,
+        reader: &Keys,
+        channels: Option<Vec<Uuid>>,
+        buffer: usize,
+    ) -> Self {
+        let (conn, rx) = test_conn_with_buffer(&f.tenant, reader, buffer);
+        if channels.is_some() {
+            let mut auth = conn.auth_state.lock().expect("auth state");
+            let crate::connection::AuthState::Authenticated(ctx) = &mut *auth else {
+                panic!("test connection is authenticated");
+            };
+            ctx.channel_ids = channels;
+        }
+        f.state.conn_manager.register(
+            conn.conn_id,
+            conn.send_tx.clone(),
+            conn.ctrl_tx.clone(),
+            conn.terminal_ctrl_tx.clone(),
+            None,
+            conn.cancel.clone(),
+            f.tenant.community(),
+            conn.backpressure_count.clone(),
+            conn.subscriptions.clone(),
+            conn.grace_limit,
+            crate::state::CommunityConnectionControl::new(conn.cancel.clone()),
+        );
+        f.state
+            .conn_manager
+            .set_authenticated_pubkey(conn.conn_id, reader.public_key().to_bytes().to_vec());
+        Self { conn, rx }
+    }
+
+    /// Send a REQ and return the frames up to its EOSE or CLOSED.
+    async fn req(&mut self, f: &Fixture, sub: &str, filters: Vec<Value>) -> Vec<Frame> {
+        let filters: Vec<nostr::Filter> = filters
+            .into_iter()
+            .map(|filter| serde_json::from_value(filter).expect("filter"))
+            .collect();
+        let before = vec![None; filters.len()];
+        super::req::handle_req(
+            sub.to_owned(),
+            filters,
+            before,
+            Arc::clone(&self.conn),
+            Arc::clone(&f.state),
+        )
+        .await;
+        let mut frames = Vec::new();
+        loop {
+            let frame = self
+                .next_frame(Duration::from_secs(10))
+                .await
+                .unwrap_or_else(|| panic!("no EOSE or CLOSED for {sub}: {frames:?}"));
+            let done = !matches!(frame, Frame::Event { .. });
+            frames.push(frame);
+            if done {
+                return frames;
+            }
+        }
+    }
+
+    /// Send a REQ and return as soon as the handler finishes, without
+    /// reading its frames: a client that does not drain its buffer.
+    async fn req_without_reading(&self, f: &Fixture, sub: &str, filters: Vec<Value>) {
+        let filters: Vec<nostr::Filter> = filters
+            .into_iter()
+            .map(|filter| serde_json::from_value(filter).expect("filter"))
+            .collect();
+        let before = vec![None; filters.len()];
+        super::req::handle_req(
+            sub.to_owned(),
+            filters,
+            before,
+            Arc::clone(&self.conn),
+            Arc::clone(&f.state),
+        )
+        .await;
+    }
+
+    async fn close(&self, f: &Fixture, sub: &str) {
+        super::close::handle_close(sub.to_owned(), Arc::clone(&self.conn), Arc::clone(&f.state))
+            .await;
+    }
+
+    async fn next_frame(&mut self, wait: Duration) -> Option<Frame> {
+        loop {
+            let message = tokio::time::timeout(wait, self.rx.recv()).await.ok()??;
+            let axum::extract::ws::Message::Text(text) = message else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(&text).expect("relay frame");
+            let sub = frame[1].as_str().unwrap_or_default().to_owned();
+            return Some(match frame[0].as_str() {
+                Some("EVENT") => Frame::Event {
+                    sub,
+                    id: frame[2]["id"].as_str().expect("id").to_owned(),
+                },
+                Some("EOSE") => Frame::Eose,
+                Some("CLOSED") => Frame::Closed {
+                    reason: frame[2].as_str().unwrap_or_default().to_owned(),
+                },
+                _ => continue,
+            });
+        }
+    }
+
+    /// Every EVENT arriving within `wait`, as `(sub, id)`.
+    async fn events_within(&mut self, wait: Duration) -> Vec<(String, String)> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut events = Vec::new();
+        while let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+            match self.next_frame(remaining).await {
+                Some(Frame::Event { sub, id }) => events.push((sub, id)),
+                Some(other) => panic!("unexpected frame {other:?}"),
+                None => break,
+            }
+        }
+        events
+    }
+
+    /// The next live EVENT, as `(sub, id)`.
+    async fn next_event(&mut self) -> (String, String) {
+        match self.next_frame(Duration::from_secs(10)).await {
+            Some(Frame::Event { sub, id }) => (sub, id),
+            other => panic!("expected a live event, got {other:?}"),
+        }
+    }
+}
+
+fn ids(frames: &[Frame]) -> Vec<String> {
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Event { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn mentions(recipient: &Keys) -> Value {
+    json!({"kinds": [9], "#p": [recipient.public_key().to_hex()], "#t": [crate::addressed::MARKER]})
+}
+
+/// The same filter without the marker: what history reads for it.
+fn history_filter(recipient: &Keys) -> Value {
+    json!({"kinds": [9], "#p": [recipient.public_key().to_hex()]})
+}
+
+/// Post a kind:9 by `author` in `channel` that mentions `who`, through
+/// ingest (so the production dispatch runs), and return its id.
+async fn mention(f: &Fixture, author: &Keys, channel: Uuid, who: &Keys, text: &str) -> String {
+    publish(
+        f,
+        author,
+        9,
+        text,
+        &[
+            &["h", &channel.to_string()],
+            &["p", &who.public_key().to_hex()],
+        ],
+    )
+    .await
+}
+
+async fn open_channel(f: &Fixture, owner: &Keys, extra: &[&[&str]]) -> Uuid {
+    let channel = create_channel(&f.state, &f.tenant, owner, extra).await;
+    edit_channel(
+        &f.state,
+        &f.tenant,
+        owner,
+        channel,
+        &[&["visibility", "open"]],
+    )
+    .await
+    .expect("open the channel");
+    channel
+}
+
+async fn add_member(f: &Fixture, owner: &Keys, channel: Uuid, who: &Keys) {
+    publish(
+        f,
+        owner,
+        9000,
+        "",
+        &[
+            &["h", &channel.to_string()],
+            &["p", &who.public_key().to_hex()],
+        ],
+    )
+    .await;
+}
+
+/// Alice's channels, none of which Bob can read except the listed open one
+/// and the private one he is a member of.
+struct Channels {
+    open_listed: Uuid,
+    private_member: Uuid,
+    private_other: Uuid,
+    unlisted_open: Uuid,
+    system_open: Uuid,
+}
+
+/// A private channel: a stream channel is open unless it says otherwise.
+async fn private_channel(f: &Fixture, owner: &Keys) -> Uuid {
+    create_channel(&f.state, &f.tenant, owner, &[&["visibility", "private"]]).await
+}
+
+async fn alice_channels(f: &Fixture, alice: &Keys, bob: &Keys) -> Channels {
+    let private_member = private_channel(f, alice).await;
+    add_member(f, alice, private_member, bob).await;
+    Channels {
+        open_listed: open_channel(f, alice, &[]).await,
+        private_member,
+        private_other: private_channel(f, alice).await,
+        unlisted_open: open_channel(f, alice, &[&["unlisted", "true"]]).await,
+        system_open: open_channel(f, alice, &[&["channel_type", "system"]]).await,
+    }
+}
+
+/// An addressed REQ is delivered a mention from exactly the channels the
+/// same filter reads in history, and from no other: a private channel Bob
+/// is not in, an unlisted open channel, and a system channel are all left
+/// out of both. The ids delivered live equal the ids history returns.
+///
+/// Mutation: drop `gate_addressed_recipients` from `check_fanout_access` →
+/// the live set also holds the unlisted and system mentions and no longer
+/// equals history. The private-other mention is still dropped, by the
+/// private-channel membership check that runs after the gate.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn live_mentions_reach_exactly_the_channels_history_reads() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let c = alice_channels(&f, &alice, &bob).await;
+
+    let mut live = Reader::connect(&f, &bob, None);
+    let opened = live.req(&f, "m", vec![mentions(&bob)]).await;
+    assert!(
+        matches!(opened.as_slice(), [Frame::Eose]),
+        "no history yet: {opened:?}"
+    );
+
+    let mut posted = Vec::new();
+    for (label, channel) in [
+        ("open listed", c.open_listed),
+        ("private member", c.private_member),
+        ("private other", c.private_other),
+        ("unlisted open", c.unlisted_open),
+        ("system open", c.system_open),
+    ] {
+        posted.push((label, mention(&f, &alice, channel, &bob, label).await));
+    }
+    let delivered: Vec<String> = live
+        .events_within(Duration::from_secs(2))
+        .await
+        .into_iter()
+        .map(|(sub, id)| {
+            assert_eq!(sub, "m");
+            id
+        })
+        .collect();
+
+    let id_of = |label: &str| {
+        posted
+            .iter()
+            .find(|(l, _)| *l == label)
+            .map(|(_, id)| id.clone())
+            .expect("posted")
+    };
+    let labels: Vec<&str> = posted
+        .iter()
+        .filter(|(_, id)| delivered.contains(id))
+        .map(|(label, _)| *label)
+        .collect();
+    assert_eq!(
+        sorted(delivered.clone()),
+        sorted(vec![id_of("open listed"), id_of("private member")]),
+        "live delivery reached: {labels:?}"
+    );
+
+    let mut reader = Reader::connect(&f, &bob, None);
+    let history = ids(&reader.req(&f, "h", vec![history_filter(&bob)]).await);
+    assert_eq!(
+        sorted(history),
+        sorted(delivered),
+        "history for the same filter reads the same channels"
+    );
+    // History through the production helper agrees too.
+    assert_eq!(
+        req(&f, &bob, history_filter(&bob)).await.len(),
+        2,
+        "history reads the two readable channels"
+    );
+}
+
+/// A token scoped to some channels is delivered mentions only from them,
+/// as in history, even from another channel Bob is a member of.
+///
+/// Mutation: drop the token check from `AddressedAccess::permits` → the
+/// member-channel mention is delivered.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_scoped_token_limits_live_mentions_like_history() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let c = alice_channels(&f, &alice, &bob).await;
+
+    let scope = Some(vec![c.open_listed]);
+    let mut live = Reader::connect(&f, &bob, scope.clone());
+    live.req(&f, "m", vec![mentions(&bob)]).await;
+    let inside = mention(&f, &alice, c.open_listed, &bob, "inside").await;
+    mention(&f, &alice, c.private_member, &bob, "outside").await;
+    assert_eq!(
+        live.events_within(Duration::from_secs(2)).await,
+        vec![("m".to_owned(), inside.clone())]
+    );
+
+    let mut reader = Reader::connect(&f, &bob, scope);
+    assert_eq!(
+        ids(&reader.req(&f, "h", vec![history_filter(&bob)]).await),
+        vec![inside],
+        "history for the token reads the same channel"
+    );
+}
+
+/// A member removed from a private channel receives no mention posted
+/// immediately after the removal, on the same relay.
+///
+/// The removal drops the member's cached channel access and membership on
+/// this relay (`invalidate_membership`), and the delivery gate and the
+/// private-channel membership check both read them.
+///
+/// Mutation: drop the `invalidate_membership` call in `persist_remove_user`
+/// → the second mention is delivered from the stale caches.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_removed_member_gets_no_mention_posted_right_after() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = private_channel(&f, &alice).await;
+    add_member(&f, &alice, channel, &bob).await;
+
+    let mut live = Reader::connect(&f, &bob, None);
+    live.req(&f, "m", vec![mentions(&bob)]).await;
+    let before = mention(&f, &alice, channel, &bob, "while a member").await;
+    assert_eq!(live.next_event().await, ("m".to_owned(), before));
+
+    publish(
+        &f,
+        &alice,
+        9001,
+        "",
+        &[
+            &["h", &channel.to_string()],
+            &["p", &bob.public_key().to_hex()],
+        ],
+    )
+    .await;
+    let after = mention(&f, &alice, channel, &bob, "after removal").await;
+    assert_eq!(
+        live.events_within(Duration::from_secs(2)).await,
+        vec![],
+        "nothing after the removal, including {after}"
+    );
+}
+
+/// Two relays on one Redis, with the mention posts kept outside the replay
+/// overlap: one made before the REQ (history only) and the rest after its EOSE
+/// (live only). The overlap itself, an event committed while history is read,
+/// can arrive in both and is for the client to deduplicate (NIP-LM); this test
+/// does not exercise it. It covers delivery across the separate Redis topics.
+/// The reader's first interest in addressed
+/// mentions on the receiver is confirmed before history, so a mention posted
+/// on the origin as soon as the REQ returns is delivered. Each sub id gets
+/// one delivery on the origin and one on the receiver, even where a channel
+/// subscription also covers the event. A same-ID replacement moves the
+/// interest, and CLOSE releases it.
+///
+/// Mutation: drop the addressed topic echo mark in `publish_addressed_copy`
+/// → the origin delivers twice. Route every topic to every scope in
+/// `pubsub_route` → the receiver's channel sub delivers twice. Drop the
+/// addressed release in `release_scope_topics` → the CLOSE refcounts stay 1.
+/// (Readiness timing is pinned by the epoch test below; a post-EOSE race is
+/// too quick on a local Redis to fail reliably.)
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn two_relays_deliver_posts_before_the_req_and_after_eose_once_per_sub_id() {
+    let origin = relay(None).await;
+    let receiver = relay(Some(&origin.host)).await;
+    assert_eq!(origin.tenant.community(), receiver.tenant.community());
+    start_redis_delivery(&origin).await;
+    start_redis_delivery(&receiver).await;
+
+    let (alice, bob, carol) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let channel = open_channel(&origin, &alice, &[]).await;
+
+    // First-interest replay: a mention from before any subscription is in
+    // the receiver's history, and a mention posted right after EOSE is live.
+    let old = mention(&origin, &alice, channel, &bob, "before").await;
+    let mut remote = Reader::connect(&receiver, &bob, None);
+    let opened = remote.req(&receiver, "m", vec![mentions(&bob)]).await;
+    assert!(matches!(opened.last(), Some(Frame::Eose)), "{opened:?}");
+    assert_eq!(ids(&opened), vec![old], "history replays the older mention");
+    let first = mention(&origin, &alice, channel, &bob, "right after EOSE").await;
+    assert_eq!(remote.next_event().await, ("m".to_owned(), first));
+
+    // One delivery per sub id on the origin and on the receiver. The
+    // receiver's connection also holds a channel subscription that covers
+    // the same event through the channel topic.
+    let mut local = Reader::connect(&origin, &bob, None);
+    local.req(&origin, "m", vec![mentions(&bob)]).await;
+    remote
+        .req(
+            &receiver,
+            "c",
+            vec![json!({"kinds": [9], "#h": [channel.to_string()]})],
+        )
+        .await;
+    let both = mention(&origin, &alice, channel, &bob, "both topics").await;
+    assert_eq!(
+        local.events_within(Duration::from_secs(2)).await,
+        vec![("m".to_owned(), both.clone())],
+        "origin: once, the Redis echo of its own publish is suppressed"
+    );
+    assert_eq!(
+        sorted(remote.events_within(Duration::from_secs(2)).await),
+        sorted(vec![("c".to_owned(), both.clone()), ("m".to_owned(), both)]),
+        "receiver: once per sub id, never twice through the two topics"
+    );
+
+    // Same-ID replacement moves the interest; the old recipient is gone.
+    remote.req(&receiver, "m", vec![mentions(&carol)]).await;
+    assert_eq!(
+        receiver
+            .state
+            .pubsub
+            .topic_refcount(&receiver.tenant, EventTopic::Addressed)
+            .await,
+        1,
+        "a replacement is one holder"
+    );
+    let bobs = mention(&origin, &alice, channel, &bob, "bob after replacement").await;
+    let carols = mention(&origin, &alice, channel, &carol, "carol").await;
+    let delivered = remote.events_within(Duration::from_secs(2)).await;
+    assert!(
+        delivered.contains(&("m".to_owned(), carols)),
+        "the replacement receives carol's mention: {delivered:?}"
+    );
+    assert!(
+        !delivered.contains(&("m".to_owned(), bobs)),
+        "bob's mention no longer reaches sub m: {delivered:?}"
+    );
+
+    // CLOSE releases it.
+    remote.close(&receiver, "m").await;
+    assert_eq!(
+        receiver
+            .state
+            .pubsub
+            .topic_refcount(&receiver.tenant, EventTopic::Addressed)
+            .await,
+        0,
+        "CLOSE released the addressed topic"
+    );
+    assert!(receiver
+        .state
+        .sub_registry
+        .addressed_subscriptions()
+        .is_empty());
+}
+
+/// A channel-less event of an addressed kind (a workflow approval request) is
+/// what the same filter reads in history, so it is live too, through the
+/// community-global topic: once per sub id on the relay that ingested it and
+/// once on another relay, never twice (a global event is not published to an
+/// addressed topic), and only to the recipient it names.
+///
+/// Mutation: drop `self.global = true` from `SubscriptionScope::with_addressed`
+/// (or the Global topic from `confirm_addressed_live`) → the live copy never
+/// arrives while history still returns it.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_channel_less_mention_is_live_once_per_relay() {
+    let origin = relay(None).await;
+    let receiver = relay(Some(&origin.host)).await;
+    start_redis_delivery(&origin).await;
+    start_redis_delivery(&receiver).await;
+    let (alice, bob, carol) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let approvals = |who: &Keys| json!({"kinds": [46010], "#p": [who.public_key().to_hex()], "#t": [crate::addressed::MARKER]});
+
+    let mut local = Reader::connect(&origin, &bob, None);
+    local.req(&origin, "m", vec![approvals(&bob)]).await;
+    let mut remote = Reader::connect(&receiver, &bob, None);
+    remote.req(&receiver, "m", vec![approvals(&bob)]).await;
+    let mut other = Reader::connect(&origin, &carol, None);
+    other.req(&origin, "m", vec![approvals(&carol)]).await;
+
+    // Ingest does not accept kind 46010 from a client (the relay itself
+    // writes it), so store and dispatch it as the relay's own write path does.
+    let approval = nostr::EventBuilder::new(nostr::Kind::Custom(46010), "approve?")
+        .tags([nostr::Tag::parse(["p", &bob.public_key().to_hex()]).expect("p tag")])
+        .sign_with_keys(&alice)
+        .expect("sign");
+    let id = approval.id.to_hex();
+    let (stored, inserted) = origin
+        .state
+        .db
+        .insert_event(Scope::Home(origin.tenant.community()), &approval)
+        .await
+        .expect("store the approval request");
+    assert!(inserted && stored.channel_id.is_none());
+    super::event::dispatch_persistent_event(
+        &origin.tenant,
+        &origin.state,
+        &stored,
+        46010,
+        &alice.public_key().to_hex(),
+        None,
+    )
+    .await;
+    let once = vec![("m".to_owned(), id.clone())];
+    assert_eq!(
+        local.events_within(Duration::from_secs(2)).await,
+        once,
+        "origin: once"
+    );
+    assert_eq!(
+        remote.events_within(Duration::from_secs(2)).await,
+        once,
+        "receiver: once"
+    );
+    assert_eq!(
+        other.events_within(Duration::from_secs(1)).await,
+        vec![],
+        "another recipient's subscription is not delivered it"
+    );
+
+    let mut reader = Reader::connect(&origin, &bob, None);
+    let history = reader
+        .req(
+            &origin,
+            "h",
+            vec![json!({"kinds": [46010], "#p": [bob.public_key().to_hex()]})],
+        )
+        .await;
+    assert_eq!(ids(&history), vec![id], "history returns the same event");
+}
+
+/// The `reason` of each `req_historical` route decision recorded while
+/// `future` runs on this thread.
+async fn history_route_reasons<F: std::future::Future>(future: F) -> (F::Output, Vec<String>) {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let output = {
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        future.await
+    };
+    let reasons = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, _, _, value)| {
+            key.key().name() == "buzz_db_route_decision"
+                && matches!(value, DebugValue::Counter(n) if *n > 0)
+        })
+        .filter_map(|(key, ..)| {
+            let label = |name: &str| {
+                key.key()
+                    .labels()
+                    .find(|l| l.key() == name)
+                    .map(|l| l.value().to_owned())
+            };
+            (label("path").as_deref() == Some("req_historical")).then(|| label("reason"))?
+        })
+        .collect();
+    (output, reasons)
+}
+
+/// `relay` with the same database also serving as its read replica, the
+/// fence open on one beat "sent" now and a read budget, so routed reads can
+/// take the replica.
+async fn relay_with_reader() -> Fixture {
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .expect("connect");
+    relay_with_reader_pool(pool).await
+}
+
+/// [`relay_with_reader`] with `reader` serving as the read replica.
+async fn relay_with_reader_pool(reader: sqlx::PgPool) -> Fixture {
+    let f = relay(None).await;
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .expect("connect");
+    let mut db = buzz_db::Db::from_pools(pool, reader);
+    db.set_replica_read_max_age_for_tests(Some(Duration::from_secs(30)));
+    let mut state = (*f.state).clone();
+    state.db = db;
+    Fixture {
+        state: Arc::new(state),
+        ..f
+    }
+}
+
+/// An addressed REQ's initial history reads a replica only once it has
+/// replayed a heartbeat sent after the REQ's live interest was confirmed: a
+/// replica that lags could miss a mention committed before the confirm, and
+/// EOSE would then promise a complete history with no live copy to follow.
+/// Without such a beat the REQ ends with the retryable live-unavailable
+/// CLOSED and no EOSE, and nothing is read on the writer. An ordinary REQ
+/// keeps its routed read.
+///
+/// Mutation: take `live_since` before the confirm in `handle_req` (for
+/// example when the connection opens) → the first addressed read is served by
+/// the replica on the earlier beat.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn an_addressed_req_reads_a_replica_only_after_a_beat_sent_since_its_confirm() {
+    let f = relay_with_reader().await;
+    start_redis_delivery(&f).await;
+    let bob = Keys::generate();
+    let mut reader = Reader::connect(&f, &bob, None);
+    let fence = Arc::clone(f.state.db.fence());
+    fence.force_open_for_tests(chrono::Utc::now());
+
+    // The only beat predates the confirm, and no probe runs: retryable CLOSED.
+    let (frames, reasons) = history_route_reasons(reader.req(&f, "m", vec![mentions(&bob)])).await;
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [Frame::Closed { reason }] if reason == crate::addressed::LIVE_UNAVAILABLE
+        ),
+        "{frames:?}"
+    );
+    assert_eq!(reasons, vec!["heartbeat_behind_live".to_owned()]);
+
+    let (frames, reasons) =
+        history_route_reasons(reader.req(&f, "h", vec![history_filter(&bob)])).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    assert_eq!(
+        reasons,
+        vec!["fresh".to_owned()],
+        "control: an ordinary REQ takes the replica on the same beat"
+    );
+
+    // A beat sent while the addressed read waits: the replica.
+    let beat = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        fence.force_open_for_tests(chrono::Utc::now());
+    });
+    let (frames, reasons) = history_route_reasons(reader.req(&f, "m2", vec![mentions(&bob)])).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    assert_eq!(reasons, vec!["sent_since".to_owned()]);
+    beat.await.expect("beat task");
+}
+
+/// An addressed REQ whose replica history page is cancelled by its statement
+/// deadline ends with the retryable live-unavailable CLOSED NIP-LM names, not
+/// the query-timeout reason, and no EOSE; nothing is read on the writer.
+///
+/// Mutation: map an addressed statement cancel to `QUERY_TIMED_OUT_CLOSED` in
+/// `history_read_closed_reason` → the CLOSED reason differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn an_addressed_history_timeout_closes_as_live_unavailable() {
+    use sqlx::Connection as _;
+    use std::str::FromStr as _;
+    let options = sqlx::postgres::PgConnectOptions::from_str(&crate::test_support::database_url())
+        .expect("url")
+        .options([("statement_timeout", "300")]);
+    let reader = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options)
+        .await
+        .expect("reader");
+    let f = relay_with_reader_pool(reader).await;
+    start_redis_delivery(&f).await;
+    let bob = Keys::generate();
+    let mut reader = Reader::connect(&f, &bob, None);
+    f.state.db.fence().force_open_for_tests(chrono::Utc::now());
+
+    // Hold the events table so the replica page waits past its deadline. A
+    // beat sent during the wait lets the proof pass first.
+    let mut locker = sqlx::PgConnection::connect(&crate::test_support::database_url())
+        .await
+        .expect("locker");
+    sqlx::query("BEGIN").execute(&mut locker).await.unwrap();
+    sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut locker)
+        .await
+        .expect("lock events");
+    let fence = Arc::clone(f.state.db.fence());
+    let beat = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        fence.force_open_for_tests(chrono::Utc::now());
+    });
+
+    let (frames, reasons) = history_route_reasons(reader.req(&f, "m", vec![mentions(&bob)])).await;
+    sqlx::query("ROLLBACK").execute(&mut locker).await.unwrap();
+    beat.await.expect("beat task");
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [Frame::Closed { reason }] if reason == crate::addressed::LIVE_UNAVAILABLE
+        ),
+        "{frames:?}"
+    );
+    assert_eq!(reasons, vec!["statement_cancelled".to_owned()]);
+}
+
+/// A live mention frame that finds the send buffer full closes only that
+/// mention subscription: once the client drains, it gets `CLOSED` with the
+/// interrupted reason, nothing more arrives for it, its topic is released, and
+/// the connection and its other subscriptions stay up. The client then
+/// resubscribes and replays history.
+///
+/// Mutation: cancel the connection for an addressed holder in
+/// `send_fanout_frames` (the old behavior) → the connection ends (RED). Skip
+/// the silencing in `send_to_addressed_holder` → the second mention is queued (RED).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn a_full_buffer_on_a_live_mention_closes_only_that_subscription() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let mut reader = Reader::connect_with_buffer(&f, &bob, None, 2);
+    reader.req(&f, "plain", vec![history_filter(&bob)]).await;
+    reader.req(&f, "m", vec![mentions(&bob)]).await;
+    let refcount = || async {
+        f.state
+            .pubsub
+            .topic_refcount(&f.tenant, EventTopic::Addressed)
+            .await
+    };
+    assert_eq!(refcount().await, 1);
+
+    // Fill the two-slot buffer, then lose a live mention and post another.
+    assert!(reader.conn.send(r#"["NOTICE","filler 1"]"#.to_owned()));
+    assert!(reader.conn.send(r#"["NOTICE","filler 2"]"#.to_owned()));
+    let lost = mention(&f, &alice, channel, &bob, "lost").await;
+    let after = mention(&f, &alice, channel, &bob, "after the loss").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !reader.conn.cancel.is_cancelled(),
+        "the connection stays up"
+    );
+
+    // The client drains: the fillers, then the CLOSED, and no mention frames.
+    let mut frames = Vec::new();
+    while let Some(frame) = reader.next_frame(Duration::from_millis(500)).await {
+        frames.push(frame);
+    }
+    assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::Closed { reason } if reason == crate::addressed::LINK_LOST)),
+        "{frames:?}"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::Event { id, .. } if *id == lost || *id == after)),
+        "nothing for the closed subscription: {frames:?}"
+    );
+    assert!(!reader.conn.cancel.is_cancelled());
+    assert_eq!(refcount().await, 0, "its topic is released");
+    assert!(
+        reader.conn.subscriptions.lock().await.contains_key("plain"),
+        "the other subscription stays"
+    );
+
+    // Resubscribing replays both from history (on a roomier connection: this
+    // one's two slots cannot hold a two-event replay that is not read yet).
+    let mut again = Reader::connect(&f, &bob, None);
+    let frames = again.req(&f, "m", vec![mentions(&bob)]).await;
+    let ids: Vec<_> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Event { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(ids.contains(&lost) && ids.contains(&after), "{frames:?}");
+}
+
+/// A lost live mention frame does not count toward the connection's
+/// slow-client grace: one short of the limit, the connection still waits for
+/// room and closes only the mention subscription.
+///
+/// Mutation: send addressed frames through `send_to_text_bytes` (the grace
+/// path) in `send_fanout_frames` → the lost frame trips the limit and the
+/// connection ends (RED).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn a_lost_mention_frame_does_not_trip_the_slow_client_grace() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let mut reader = Reader::connect_with_buffer(&f, &bob, None, 1);
+    reader.req(&f, "plain", vec![history_filter(&bob)]).await;
+    reader.req(&f, "m", vec![mentions(&bob)]).await;
+    assert!(reader.conn.send(r#"["NOTICE","filler"]"#.to_owned()));
+    reader.conn.backpressure_count.store(
+        reader.conn.grace_limit - 1,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    mention(&f, &alice, channel, &bob, "lost").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!reader.conn.cancel.is_cancelled(), "grace not tripped");
+
+    let _filler = reader.rx.recv().await.expect("filler");
+    let mut frames = Vec::new();
+    while let Some(frame) = reader.next_frame(Duration::from_millis(500)).await {
+        frames.push(frame);
+    }
+    assert!(
+        frames.iter().any(
+            |frame| matches!(frame, Frame::Closed { reason } if reason == crate::addressed::LINK_LOST)
+        ),
+        "{frames:?}"
+    );
+    assert!(!reader.conn.cancel.is_cancelled());
+}
+
+/// A live mention frame lost while the subscription's history replay waits
+/// for room stops the replay: no `EOSE` follows (it would claim a history the
+/// live stream then has a hole behind), the replay does not end the
+/// connection, and the close's `CLOSED` arrives once there is room.
+///
+/// Mutation: drop the silenced check in `send_replay_frame` → the `EOSE` is
+/// queued after the loss (RED).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn a_mention_lost_during_replay_stops_the_replay() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let history = mention(&f, &alice, channel, &bob, "in history").await;
+    let mut reader = Reader::connect_with_buffer(&f, &bob, None, 1);
+
+    // The history EVENT fills the one-slot buffer, so the EOSE waits for room.
+    let replay = tokio::spawn(super::req::handle_req(
+        "m".to_owned(),
+        vec![serde_json::from_value(mentions(&bob)).expect("filter")],
+        vec![None],
+        Arc::clone(&reader.conn),
+        Arc::clone(&f.state),
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lost = mention(&f, &alice, channel, &bob, "lost during replay").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut frames = Vec::new();
+    while let Some(frame) = reader.next_frame(Duration::from_millis(700)).await {
+        frames.push(frame);
+    }
+    replay.await.expect("replay");
+    assert!(
+        matches!(frames.first(), Some(Frame::Event { id, .. }) if *id == history),
+        "{frames:?}"
+    );
+    assert!(
+        !frames.iter().any(|frame| matches!(frame, Frame::Eose)),
+        "{frames:?}"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::Event { id, .. } if *id == lost)),
+        "{frames:?}"
+    );
+    assert!(
+        matches!(frames.last(), Some(Frame::Closed { reason }) if reason == crate::addressed::LINK_LOST),
+        "{frames:?}"
+    );
+    assert!(!reader.conn.cancel.is_cancelled());
+}
+
+/// A client that never drains its buffer gets no `CLOSED`: after the bounded
+/// wait the connection ends, as for a replay frame.
+///
+/// Mutation: skip the cancel when the wait expires → the connection stays up
+/// with a silenced subscription the client still thinks is live (RED).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn a_full_buffer_that_never_drains_ends_the_connection() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let mut reader = Reader::connect_with_buffer(&f, &bob, None, 1);
+    reader.req(&f, "m", vec![mentions(&bob)]).await;
+    assert!(reader.conn.send(r#"["NOTICE","filler"]"#.to_owned()));
+    mention(&f, &alice, channel, &bob, "lost").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!reader.conn.cancel.is_cancelled(), "still waiting for room");
+    tokio::time::sleep(crate::handlers::close::ADDRESSED_REPLAY_ROOM_WAIT).await;
+    assert!(reader.conn.cancel.is_cancelled(), "no room in time");
+}
+
+/// A same-ID REQ that replaces the subscription while its close waits for
+/// room is left alone: no `CLOSED` reaches the replacement, and it keeps
+/// receiving mentions.
+///
+/// Mutation: retire by sub ID instead of the lost frame's generation → the
+/// replacement is closed (RED).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn a_replacement_during_the_close_wait_is_not_closed() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let mut reader = Reader::connect_with_buffer(&f, &bob, None, 1);
+    reader.req(&f, "m", vec![mentions(&bob)]).await;
+    assert!(reader.conn.send(r#"["NOTICE","filler"]"#.to_owned()));
+    mention(&f, &alice, channel, &bob, "lost").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Replace "m" while the buffer is still full, so the replacement claims
+    // the ID before the close finds room; then drain.
+    let replace = tokio::spawn(super::req::handle_req(
+        "m".to_owned(),
+        vec![serde_json::from_value(mentions(&bob)).expect("filter")],
+        vec![None],
+        Arc::clone(&reader.conn),
+        Arc::clone(&f.state),
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _filler = reader.rx.recv().await.expect("filler");
+    let frames = {
+        let mut frames = Vec::new();
+        while let Some(frame) = reader.next_frame(Duration::from_millis(700)).await {
+            frames.push(frame);
+        }
+        frames
+    };
+    replace.await.expect("replacement REQ");
+    assert!(
+        matches!(frames.last(), Some(Frame::Eose))
+            && !frames
+                .iter()
+                .any(|frame| matches!(frame, Frame::Closed { .. })),
+        "the replacement's replay and EOSE, no CLOSED: {frames:?}"
+    );
+    let later = mention(&f, &alice, channel, &bob, "to the replacement").await;
+    let mut seen = Vec::new();
+    while let Some(frame) = reader.next_frame(Duration::from_millis(700)).await {
+        seen.push(frame);
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|frame| matches!(frame, Frame::Closed { .. })),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|frame| matches!(frame, Frame::Event { id, .. } if *id == later)),
+        "{seen:?}"
+    );
+}
+
+/// An addressed REQ whose EOSE cannot be queued ends the connection: otherwise
+/// the replay stops with no EOSE and no CLOSED, the holder stays registered,
+/// and live mentions flow on top of a history the client never saw finish.
+///
+/// Mutation: use `send_if_owner` for the addressed EOSE in `handle_req` → the
+/// connection stays up (RED).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn an_addressed_replay_whose_eose_cannot_be_queued_ends_the_connection() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    mention(&f, &alice, channel, &bob, "one").await;
+
+    // The one mention fills the one-slot buffer, so the EOSE cannot be queued.
+    let reader = Reader::connect_with_buffer(&f, &bob, None, 1);
+    reader
+        .req_without_reading(&f, "m", vec![mentions(&bob)])
+        .await;
+    assert!(
+        reader.conn.cancel.is_cancelled(),
+        "an unqueued EOSE ends it"
+    );
+}
+
+/// The same for a history EVENT that does not fit, and an ordinary REQ with
+/// the same full buffer keeps its behavior.
+///
+/// Mutation: use `send_if_owner` for the addressed EVENT in `handle_req` →
+/// the connection stays up (RED).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn an_addressed_replay_whose_event_cannot_be_queued_ends_the_connection() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    mention(&f, &alice, channel, &bob, "one").await;
+    mention(&f, &alice, channel, &bob, "two").await;
+
+    // The second EVENT cannot be queued behind the first.
+    let reader = Reader::connect_with_buffer(&f, &bob, None, 1);
+    reader
+        .req_without_reading(&f, "m", vec![mentions(&bob)])
+        .await;
+    assert!(
+        reader.conn.cancel.is_cancelled(),
+        "an unqueued EVENT ends it"
+    );
+
+    // Control: an ordinary REQ with the same full buffer is not cancelled.
+    let plain = Reader::connect_with_buffer(&f, &bob, None, 1);
+    plain
+        .req_without_reading(&f, "h", vec![history_filter(&bob)])
+        .await;
+    assert!(
+        !plain.conn.cancel.is_cancelled(),
+        "ordinary replay is as before"
+    );
+}
+
+/// An addressed REQ replays at most `ADDRESSED_HISTORY_LIMIT` events, whatever
+/// limit it names, so the most a connection can replay at once (4
+/// subscriptions) fits the default 1000-frame buffer. Four such REQs replaying
+/// in parallel to a client that does not drain all reach EOSE without the
+/// connection being cancelled.
+///
+/// Mutation: drop `clamp_history_limit` from `handle_req` → each replay is the
+/// whole history, not 200 events.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn four_addressed_replays_at_the_cap_fit_the_default_buffer() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    assert_eq!(f.state.config.send_buffer_size, 1_000, "the default buffer");
+    let cap = crate::addressed::ADDRESSED_HISTORY_LIMIT;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    for n in 0..cap + 3 {
+        mention(&f, &alice, channel, &bob, &format!("mention {n}")).await;
+    }
+
+    let mut reader = Reader::connect_with_buffer(&f, &bob, None, 1_000);
+    let mut filter = mentions(&bob);
+    filter["limit"] = json!(100_000);
+    let subs = ["a", "b", "c", "d"];
+    tokio::join!(
+        reader.req_without_reading(&f, subs[0], vec![filter.clone()]),
+        reader.req_without_reading(&f, subs[1], vec![filter.clone()]),
+        reader.req_without_reading(&f, subs[2], vec![filter.clone()]),
+        reader.req_without_reading(&f, subs[3], vec![filter.clone()]),
+    );
+    assert!(!reader.conn.cancel.is_cancelled(), "no cancel");
+
+    let mut events = 0;
+    let mut eoses = 0;
+    while let Some(frame) = reader.next_frame(Duration::from_millis(200)).await {
+        match frame {
+            Frame::Event { .. } => events += 1,
+            Frame::Eose => eoses += 1,
+            Frame::Closed { reason } => panic!("CLOSED {reason}"),
+        }
+    }
+    assert_eq!((events, eoses), (subs.len() * cap, subs.len()));
+}
+
+/// Readiness is judged on the epoch the claim was read on. With the topics
+/// retained on a live link, a claim read on the current epoch is confirmed; one
+/// read on any other epoch, or while the link was down, is not, so the REQ
+/// would be refused rather than replay history over a possible gap.
+///
+/// Mutation: make `confirm_addressed_live` return true without comparing the
+/// confirmed epoch → the stale-epoch and link-down claims are accepted.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn readiness_is_confirmed_only_on_the_epoch_the_claim_was_read_on() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let bob = Keys::generate();
+    let mut reader = Reader::connect(&f, &bob, None);
+    let opened = reader.req(&f, "m", vec![mentions(&bob)]).await;
+    assert!(matches!(opened.as_slice(), [Frame::Eose]), "{opened:?}");
+
+    let link = *f.state.pubsub.link_state().borrow();
+    assert!(link.up);
+    let confirm = |at_claim| super::req::confirm_addressed_live(at_claim, &reader.conn, &f.state);
+    assert!(confirm(link).await, "the current epoch is confirmed");
+    assert!(
+        !confirm(buzz_pubsub::LinkState {
+            epoch: link.epoch + 1,
+            ..link
+        })
+        .await,
+        "a claim read on another epoch is not confirmed"
+    );
+    assert!(
+        !confirm(buzz_pubsub::LinkState { up: false, ..link }).await,
+        "a claim read while the link was down is not confirmed"
+    );
+}
+
+/// A confirmation that arrives after the last release of the topics is not
+/// live: its REQ's own retain is gone (CLOSE, or a replacement, ran in
+/// between), the release's debounced unsubscribe may already have run, and
+/// subscribing again would leave a topic nobody holds. The REQ fails closed
+/// rather than replaying history.
+///
+/// Mutation: drop the refcount check from the subscriber's `Confirm` arm →
+/// the late confirmation is reported live (the subscriber re-subscribes).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_confirmation_after_the_last_release_is_not_live() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let bob = Keys::generate();
+    let mut reader = Reader::connect(&f, &bob, None);
+    reader.req(&f, "m", vec![mentions(&bob)]).await;
+    let link = *f.state.pubsub.link_state().borrow();
+    assert!(
+        super::req::confirm_addressed_live(link, &reader.conn, &f.state).await,
+        "control: confirmed while the REQ holds its topics"
+    );
+
+    reader.close(&f, "m").await;
+    assert_eq!(
+        f.state
+            .pubsub
+            .topic_refcount(&f.tenant, EventTopic::Addressed)
+            .await,
+        0
+    );
+    assert!(
+        !super::req::confirm_addressed_live(link, &reader.conn, &f.state).await,
+        "a confirmation after the last release is not live"
+    );
+}
+
+/// The relay refuses a marked REQ it does not serve, a mixed REQ and an
+/// over-budget one with a CLOSED, and registers nothing, through the real
+/// handler on a connection that can be reached.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn refused_addressed_reqs_end_in_closed_and_register_nothing() {
+    let f = relay(None).await;
+    let bob = Keys::generate();
+    let mut reader = Reader::connect(&f, &bob, None);
+    let mixed = reader
+        .req(
+            &f,
+            "m",
+            vec![mentions(&bob), json!({"kinds": [1], "limit": 1})],
+        )
+        .await;
+    assert!(
+        matches!(mixed.as_slice(), [Frame::Closed { reason, .. }] if reason.contains("only filter")),
+        "{mixed:?}"
+    );
+    let over = json!({
+        "kinds": [9],
+        "#p": (0..crate::subscription::MAX_ADDRESSED_P_VALUES + 1)
+            .map(|_| Keys::generate().public_key().to_hex())
+            .collect::<Vec<_>>(),
+        "#t": [crate::addressed::MARKER],
+    });
+    let over = reader.req(&f, "m", vec![over]).await;
+    assert!(
+        matches!(over.as_slice(), [Frame::Closed { reason, .. }] if reason.starts_with("restricted:")),
+        "{over:?}"
+    );
+    assert!(f.state.sub_registry.addressed_subscriptions().is_empty());
+    assert_eq!(
+        f.state
+            .pubsub
+            .topic_refcount(&f.tenant, EventTopic::Addressed)
+            .await,
+        0
+    );
+}
+
+/// NIP-11 advertises the capability only while the relay serves it.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn nip11_advertises_live_mentions_only_when_enabled() {
+    let on = relay(None).await;
+    let mut off = (*on.state).clone();
+    Arc::make_mut(&mut off.config).live_mentions_enabled = false;
+    let off = Arc::new(off);
+    for (state, enabled) in [(&on.state, true), (&off, false)] {
+        let Ok(document) = crate::nip11::nip11_document(state, &on.host).await else {
+            panic!("nip11 document");
+        };
+        let json = serde_json::to_value(&document).expect("json");
+        let extensions: Vec<&str> = json["supported_extensions"]
+            .as_array()
+            .expect("extensions")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            extensions.contains(&crate::addressed::EXTENSION),
+            enabled,
+            "{extensions:?}"
+        );
+        assert_eq!(json.get("live_mentions").is_some(), enabled);
+    }
+}

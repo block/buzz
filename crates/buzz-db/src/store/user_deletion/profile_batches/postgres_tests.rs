@@ -308,7 +308,7 @@ async fn limits_dependencies_and_signer_fail_before_any_mutation() {
         .is_err());
     assert!(String::from_utf8(output)
         .unwrap()
-        .contains("content/account cleanup"));
+        .contains(plan::CONTENT_BLOCKER));
     assert_eq!(before, export(&f.pool).await);
 }
 
@@ -409,7 +409,7 @@ async fn content_then_profile_cleanup_retains_canvases_and_repositories() {
         .is_err());
     assert!(String::from_utf8(blocked)
         .unwrap()
-        .contains("events: content/account cleanup"));
+        .contains(plan::CONTENT_BLOCKER));
     assert_eq!(before, export(&f.pool).await);
     f.store
         .run_message_batches(
@@ -476,6 +476,280 @@ async fn content_then_profile_cleanup_retains_canvases_and_repositories() {
         0
     );
     assert_eq!(after, export(&f.pool).await);
+}
+
+/// Profile reruns content's and account's own completion checks: channel
+/// commands are removed while the channel and its other members stay; account
+/// rows of the human and of an owned agent (personal state, feedback) block
+/// until account runs; content rows attributed to the target (a relay-signed
+/// message, a schedule status, a reaction) block until content runs; and
+/// kinds no stage deletes neither block nor disappear.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn profile_checks_exactly_what_content_and_account_delete() {
+    use crate::user_deletion::{
+        account_batches::AccountBatchOptions, content_batches::ContentBatchOptions, ExecutionMode,
+    };
+    use buzz_core::channel::{ChannelType, ChannelVisibility};
+
+    let f = Fixture::new().await;
+    f.profiles().await;
+    let db = crate::Db::from_pool(f.pool.clone());
+    let human = f.human.public_key().to_hex();
+    let human_bytes = f.human.public_key().to_bytes();
+    let other_bytes = f.other.public_key().to_bytes().to_vec();
+
+    // The human creates a channel through the relay's kind:9007 path, adding
+    // the other member.
+    let channel_id = Uuid::new_v4();
+    let channel = channel_id.to_string();
+    let create = EventBuilder::new(Kind::Custom(9007), "")
+        .tags([
+            Tag::parse(["h", &channel]).unwrap(),
+            Tag::parse(["name", "kept"]).unwrap(),
+        ])
+        .sign_with_keys(&f.human)
+        .unwrap();
+    let created = db
+        .create_channel_with_event(
+            crate::Scope::Channel(buzz_core::CommunityId::from_uuid(f.community), channel_id),
+            crate::channel::NewChannel {
+                name: "kept",
+                channel_type: ChannelType::Stream,
+                visibility: ChannelVisibility::Open,
+                description: None,
+                created_by: &human_bytes,
+                ttl_seconds: None,
+                labels: &[],
+                unlisted: false,
+                admin_adds: false,
+                members: std::slice::from_ref(&other_bytes),
+            },
+            &create,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(created, crate::channel::ChannelCreate::Created(_)));
+    let h = || vec![vec!["h".to_string(), channel.clone()]];
+    let mut removed = vec![create.id];
+    for kind in [9021, 9022, 9] {
+        removed.push(f.event(f.community, &f.human, kind, h(), "target").await.id);
+    }
+    // Personal state only account cleanup deletes.
+    removed.push(
+        f.event(f.community, &f.human, 10030, vec![], "emoji list")
+            .await
+            .id,
+    );
+    let mut kept = vec![
+        f.event(f.community, &f.other, 9, h(), "other's message")
+            .await
+            .id,
+    ];
+    // A kind no stage deletes (`event_kinds::NOT_DELETED`) never blocks.
+    kept.push(
+        f.event(f.community, &f.human, 1617, vec![], "patch")
+            .await
+            .id,
+    );
+
+    let opts = f.options(10);
+    let secret = f.relay.secret_key().to_secret_hex();
+    let prerequisites = || async {
+        f.store
+            .preview_profile_plan(&opts, &mut Vec::new())
+            .await
+            .unwrap()
+            .prerequisites
+    };
+    let content_blocker = vec![plan::CONTENT_BLOCKER.to_string()];
+    let account_blocker = vec![plan::ACCOUNT_BLOCKER.to_string()];
+    assert!(prerequisites().await.contains(&content_blocker[0]));
+
+    let content = || async {
+        f.store
+            .run_message_batches(
+                &ContentBatchOptions {
+                    community: f.community,
+                    pubkey: human.clone(),
+                    relay_pubkey: Some(f.relay.public_key().to_hex()),
+                    batch_size: 10,
+                    max_items: 1000,
+                },
+                ExecutionMode::Delete,
+                None,
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
+    };
+    // Membership cleanup publishes relay-signed snapshots.
+    let account_store = crate::Db::from_pool(f.pool.clone())
+        .user_deletion_store()
+        .with_account_snapshot_signer(f.relay.clone());
+    let account = || async {
+        account_store
+            .run_account_batches(
+                &AccountBatchOptions {
+                    community: f.community,
+                    pubkey: human.clone(),
+                    batch_size: 10,
+                    max_items: 1000,
+                },
+                ExecutionMode::Delete,
+                &mut Vec::new(),
+                None,
+            )
+            .await
+            .unwrap();
+    };
+    content().await;
+    // Content is done, but account's personal state and membership remain.
+    assert!(prerequisites().await.contains(&account_blocker[0]));
+    assert!(f
+        .store
+        .run_profile_batches(&opts, true, Some(&secret), &mut Vec::new())
+        .await
+        .is_err());
+    account().await;
+    assert!(prerequisites().await.is_empty());
+
+    // Account cleanup also deletes each owned agent's personal state.
+    removed.push(
+        f.event(f.community, &f.agent, 10030, vec![], "agent emoji list")
+            .await
+            .id,
+    );
+    assert_eq!(prerequisites().await, account_blocker);
+    account().await;
+    assert!(prerequisites().await.is_empty());
+
+    // A message the relay publishes for the target after content ran (a
+    // scheduled send, say) is signed by the relay, not the target. Content's
+    // own selector still attributes it to the target, so profile waits for it.
+    let mut relayed = h();
+    relayed.push(vec!["actor".into(), human.clone()]);
+    removed.push(
+        f.event(f.community, &f.relay, 9, relayed, "relayed")
+            .await
+            .id,
+    );
+    assert_eq!(prerequisites().await, content_blocker);
+    content().await;
+    assert!(prerequisites().await.is_empty());
+
+    // A finished schedule whose instruction is gone: its row is the only
+    // pointer to the relay-signed status, which content deletes.
+    let status = f
+        .event(
+            f.community,
+            &f.relay,
+            30361,
+            vec![vec!["d".into(), "s".repeat(32)]],
+            "",
+        )
+        .await;
+    let at = status.created_at.as_secs() as i64;
+    sqlx::query(
+        "INSERT INTO scheduled_sends(community_id,author,schedule_id,generation,state,not_before,
+            instruction_id,instruction_created_at,instruction_stored,ended_at,status_id,status_created_at)
+         VALUES($1,$2,$3,1,'sent',$4,$5,$4,false,$4,$6,$4)",
+    )
+    .bind(f.community)
+    .bind(human_bytes.as_slice())
+    .bind("s".repeat(32))
+    .bind(at)
+    .bind([7u8; 32].as_slice())
+    .bind(status.id.to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    removed.push(status.id);
+    assert_eq!(prerequisites().await, content_blocker);
+    content().await;
+    assert!(prerequisites().await.is_empty());
+
+    // Content's reaction rows: a reaction to a surviving message.
+    sqlx::query(
+        "INSERT INTO reactions(community_id,event_created_at,event_id,pubkey,emoji)
+         SELECT community_id,created_at,id,$3,'+' FROM events WHERE community_id=$1 AND id=$2",
+    )
+    .bind(f.community)
+    .bind(kept[0].to_bytes().as_slice())
+    .bind(human_bytes.as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(prerequisites().await, content_blocker);
+    content().await;
+    assert!(prerequisites().await.is_empty());
+
+    // Account's product feedback rows.
+    sqlx::query(
+        "INSERT INTO product_feedback(community_id,event_id,submitter_pubkey,body,event_created_at)
+         VALUES($1,$2,$3,'feedback',now())",
+    )
+    .bind(f.community)
+    .bind([9u8; 32].as_slice())
+    .bind(human_bytes.as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(prerequisites().await, account_blocker);
+    account().await;
+    assert!(prerequisites().await.is_empty());
+
+    f.store
+        .run_profile_batches(&opts, true, Some(&secret), &mut Vec::new())
+        .await
+        .unwrap();
+
+    let present = |ids: Vec<nostr::EventId>| {
+        let pool = f.pool.clone();
+        async move {
+            let ids: Vec<Vec<u8>> = ids.iter().map(|id| id.to_bytes().to_vec()).collect();
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM events WHERE community_id=$1 AND id=ANY($2)",
+            )
+            .bind(f.community)
+            .bind(&ids)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(present(removed).await, 0);
+    let kept_count = kept.len() as i64;
+    assert_eq!(present(kept).await, kept_count);
+    // The channel the human created stays, with the other member in it.
+    let record = db
+        .get_channel(crate::Scope::Channel(
+            buzz_core::CommunityId::from_uuid(f.community),
+            channel_id,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(record.id, channel_id);
+    let members: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT pubkey FROM channel_members WHERE community_id=$1 AND channel_id=$2 AND removed_at IS NULL",
+    )
+    .bind(f.community)
+    .bind(channel_id)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(members, vec![other_bytes]);
+    let users: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM users WHERE community_id=$1 AND pubkey=ANY($2)")
+            .bind(f.community)
+            .bind(vec![
+                human_bytes.to_vec(),
+                f.agent.public_key().to_bytes().to_vec(),
+            ])
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(users, 0);
 }
 
 struct FailAfterCommit;

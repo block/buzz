@@ -674,7 +674,19 @@ pub(crate) fn test_conn(
     Arc<crate::connection::ConnectionState>,
     tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
 ) {
-    let (send_tx, send_rx) = tokio::sync::mpsc::channel(256);
+    test_conn_with_buffer(tenant, reader, 256)
+}
+
+/// [`test_conn`] with an outbound buffer of `buffer` frames.
+pub(crate) fn test_conn_with_buffer(
+    tenant: &TenantContext,
+    reader: &Keys,
+    buffer: usize,
+) -> (
+    Arc<crate::connection::ConnectionState>,
+    tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+) {
+    let (send_tx, send_rx) = tokio::sync::mpsc::channel(buffer);
     let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::channel(4);
     let cancel = tokio_util::sync::CancellationToken::new();
     let conn = Arc::new(crate::connection::ConnectionState {
