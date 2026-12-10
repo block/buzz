@@ -4,11 +4,12 @@ use crate::intake::RateLimiter;
 use crate::secrets::SecretKeyring;
 use crate::store::Store;
 use axum::{
-    extract::State,
+    extract::{MatchedPath, Request, State},
     http::StatusCode,
+    middleware::{self, Next},
     response::{IntoResponse, Json, Response},
     routing::get,
-    Router,
+    Extension, Router,
 };
 use chrono::{DateTime, Utc};
 use metrics_exporter_prometheus::PrometheusHandle;
@@ -34,6 +35,14 @@ pub struct AppState {
     pub draining: CancellationToken,
     /// Scheme used when reporting an integration's `delivery_url`.
     pub public_scheme: RelayScheme,
+    /// Configured public intake hostname.
+    pub public_host: Option<Arc<str>>,
+}
+
+impl AppState {
+    pub(crate) fn delivery_host<'a>(&'a self, community_host: &'a str) -> &'a str {
+        self.public_host.as_deref().unwrap_or(community_host)
+    }
 }
 
 /// Intake bounds that shape the public router.
@@ -45,8 +54,50 @@ pub struct IntakeLimits {
     pub timestamp_tolerance_seconds: i64,
 }
 
+#[derive(Clone, Copy)]
+struct ErrorCode(&'static str);
+
 pub(crate) fn error(status: StatusCode, code: &'static str) -> Response {
-    (status, Json(serde_json::json!({ "error": code }))).into_response()
+    error_with_details(status, code, serde_json::json!({}))
+}
+
+pub(crate) fn error_with_details(
+    status: StatusCode,
+    code: &'static str,
+    mut details: serde_json::Value,
+) -> Response {
+    details["error"] = code.into();
+    (status, Extension(ErrorCode(code)), Json(details)).into_response()
+}
+
+async fn log_http_error(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let route = request.extensions().get::<MatchedPath>().cloned();
+    let request_id = request.headers().get("x-request-id").cloned();
+    let response = next.run(request).await;
+    let status = response.status();
+    if status.is_client_error() || status.is_server_error() {
+        // Use the route template even when a path segment or query contains a secret.
+        let route = route.as_ref().map_or("unmatched", MatchedPath::as_str);
+        let request_id = request_id
+            .as_ref()
+            .and_then(|id| id.to_str().ok())
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            });
+        let error_code = response.extensions().get::<ErrorCode>().map(|code| code.0);
+        let status = status.as_u16();
+        if status >= 500 {
+            tracing::error!(%method, route, status, error_code, request_id, "webhook gateway HTTP request failed");
+        } else {
+            tracing::warn!(%method, route, status, error_code, request_id, "webhook gateway HTTP request failed");
+        }
+    }
+    response
 }
 
 async fn live() -> Json<serde_json::Value> {
@@ -76,7 +127,8 @@ pub fn router(state: AppState) -> Router {
     if state.user_management.is_some() {
         app = app.merge(crate::management::user::routes());
     }
-    app.with_state(state)
+    app.layer(middleware::from_fn(log_http_error))
+        .with_state(state)
 }
 
 /// Build the private router for health probes and Prometheus scrapes.
@@ -86,6 +138,7 @@ pub fn private_router(state: AppState, handle: PrometheusHandle) -> Router {
         .route("/_readiness", get(ready))
         .with_state(state)
         .route("/metrics", get(scrape_metrics).with_state(handle))
+        .layer(middleware::from_fn(log_http_error))
 }
 
 async fn scrape_metrics(State(handle): State<PrometheusHandle>) -> impl IntoResponse {
@@ -144,6 +197,7 @@ mod tests {
             now: Utc::now,
             draining: CancellationToken::new(),
             public_scheme: RelayScheme::Https,
+            public_host: None,
         };
         let public = router(state.clone());
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -175,11 +229,8 @@ mod tests {
             json!({"error":"not_ready"})
         );
     }
-    #[tokio::test]
-    async fn private_router_reports_draining_and_rejects_intake() {
-        let draining = CancellationToken::new();
-        draining.cancel();
-        let state = AppState {
+    fn memory_state() -> AppState {
+        AppState {
             store: Arc::new(crate::store::MemoryStore::default()),
             secrets: Arc::new(
                 SecretKeyring::new(vec![
@@ -194,9 +245,16 @@ mod tests {
             },
             rate_limiter: Arc::new(RateLimiter::new(100)),
             now: Utc::now,
-            draining,
+            draining: CancellationToken::new(),
             public_scheme: RelayScheme::Https,
-        };
+            public_host: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn private_router_reports_draining_and_rejects_intake() {
+        let state = memory_state();
+        state.draining.cancel();
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let private = private_router(state, recorder.handle());
         assert_eq!(
@@ -209,6 +267,95 @@ mod tests {
         assert_eq!(
             private.oneshot(request).await.unwrap().status(),
             StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn logs_http_errors_on_both_listeners() {
+        use std::sync::Mutex;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        let state = memory_state();
+        state.draining.cancel();
+        let public = router(state.clone());
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let private = private_router(state, recorder.handle());
+        let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+        // Keep the writer shared with the assertion after each request has completed.
+        struct LogWriter(Arc<Mutex<Vec<u8>>>);
+        impl<'a> MakeWriter<'a> for LogWriter {
+            type Writer = <Mutex<Vec<u8>> as MakeWriter<'a>>::Writer;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.0.make_writer()
+            }
+        }
+
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_env_filter("buzz_webhook_gateway::http=warn")
+            .with_writer(LogWriter(logs.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let path = "/v1/webhooks/00000000-0000-0000-0000-000000000001?token=private";
+        let request = Request::post(path)
+            .header("x-request-id", "request-42")
+            .header("authorization", "private")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            public.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let oversized = Request::post(path)
+            .header("content-length", "1025")
+            .body(Body::from(vec![0; 1025]))
+            .unwrap();
+        assert_eq!(
+            public.clone().oneshot(oversized).await.unwrap().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            get_response(public, "/private").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get_response(private.clone(), "/_liveness").await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            get_response(private, "/_readiness").await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let bytes = logs.lock().unwrap();
+        let events: Vec<_> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<Value>()
+            .map(Result::unwrap)
+            .map(|event| (event["level"].clone(), event["fields"].clone()))
+            .collect();
+        let message = "webhook gateway HTTP request failed";
+        assert_eq!(
+            events,
+            vec![
+                (
+                    json!("WARN"),
+                    json!({"message":message,"status":404,"method":"POST","route":"/v1/webhooks/{integration_id}","request_id":"request-42","error_code":"not_found"})
+                ),
+                (
+                    json!("WARN"),
+                    json!({"message":message,"status":413,"method":"POST","route":"/v1/webhooks/{integration_id}"})
+                ),
+                (
+                    json!("WARN"),
+                    json!({"message":message,"status":404,"method":"GET","route":"unmatched"})
+                ),
+                (
+                    json!("ERROR"),
+                    json!({"message":message,"status":503,"method":"GET","route":"/_readiness","error_code":"not_ready"})
+                ),
+            ]
         );
     }
 }

@@ -229,7 +229,7 @@ async fn load_verifying_secrets(
 }
 
 async fn lock_integration(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), StoreError> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::text))")
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
         .bind(id)
         .execute(&mut **tx)
         .await?;
@@ -299,7 +299,8 @@ impl Store for PostgresStore {
         limit: usize,
     ) -> Result<Vec<OwnedIntegration>, StoreError> {
         sqlx::query(
-            "SELECT i.id, i.provider, b.agent_pubkey
+            "SELECT i.id, i.provider, i.revision, i.delivery_mode, i.channel_expr, i.message_expr,
+                    i.message_data_expr, i.group_key_expr, i.group_key_action, b.agent_pubkey
              FROM webhook_gateway_integrations i
              JOIN webhook_gateway_agent_bindings b ON b.integration_id = i.id
              WHERE i.community_host = $1 AND b.owner_pubkey = $2
@@ -321,6 +322,8 @@ impl Store for PostgresStore {
                     .ok_or(StoreError::Invalid("missing integration source agent"))?,
                 provider: Provider::parse(&provider)
                     .ok_or(StoreError::Invalid("unknown provider stored"))?,
+                revision: row.try_get("revision")?,
+                config: config_from_row(&row)?,
             })
         })
         .collect()
@@ -612,7 +615,7 @@ impl Store for PostgresStore {
     async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
         let mut tx = self.pool.begin().await?;
         // Rotation and deletion take the exclusive lock on this same key.
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext($1::text))")
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1::text, 0))")
             .bind(delivery.integration_id)
             .execute(&mut *tx)
             .await?;

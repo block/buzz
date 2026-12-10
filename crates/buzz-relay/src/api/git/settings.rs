@@ -1,14 +1,13 @@
 //! Default-branch management of the authoritative Git manifest.
 //!
-//! This is a Git control-plane operation, not a replaceable announcement:
-//! the pointer CAS is the commit point, shared with receive-pack. A separate
+//! This is a Git control-plane operation, not a replaceable announcement: it
+//! commits through the governed land, shared with receive-pack. A separate
 //! strict NIP-98 request prevents reusable Smart HTTP credentials authorizing
 //! metadata changes (URL, method, payload and replay are all checked).
 
 // Response is the natural error type for axum handlers.
 #![allow(clippy::result_large_err)]
 
-use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -19,16 +18,16 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use buzz_core::TenantContext;
+use buzz_core::{
+    governance::{DocumentId, RepoCoordinate},
+    TenantContext,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    binding::{resolve_repo_binding, RepoBinding},
-    hydrate::load_pointer,
-    manifest::{is_safe_refname, next_published_at, pointer_key, Manifest},
-    manifest_event::{build_ref_state_event, RefStateInputs},
-    store::{CasOutcome, ETag, GitStore, Precond},
+    manifest::{is_safe_refname, next_published_at, Manifest},
+    store::{ETag, GitStore},
     transport::{authorize_git_read, deny_banned_git_principal, validate_repo_id},
 };
 use crate::{
@@ -49,11 +48,17 @@ fn backend(error: impl std::fmt::Display) -> Response {
     )
 }
 
-fn conflict() -> Response {
+const STALE: &str = "repository changed concurrently; read the latest manifest and retry";
+
+fn unpublished() -> Response {
     error(
-        StatusCode::CONFLICT,
-        "repository changed concurrently; read the latest manifest and retry",
+        StatusCode::NOT_FOUND,
+        "repository has no published Git state; push a branch first",
     )
+}
+
+fn conflict() -> Response {
+    error(StatusCode::CONFLICT, STALE)
 }
 
 #[derive(Deserialize)]
@@ -63,50 +68,72 @@ struct SetDefaultBranch {
     expected_manifest: String,
 }
 
-/// A loaded snapshot cannot be rebound to another pointer or refreshed at CAS.
+/// The committed state a request read. It cannot be rebound to another
+/// repository or refreshed before the land, which commits only if the
+/// repository is still at `digest`.
 struct DefaultBranchSnapshot {
-    pointer: String,
-    etag: ETag,
+    tenant: TenantContext,
+    repo: RepoCoordinate,
+    /// The cache's ETag, which the land's cache write is conditioned on.
+    etag: Option<ETag>,
     digest: String,
     manifest: Manifest,
 }
 
 impl DefaultBranchSnapshot {
     async fn load(
-        store: &GitStore,
+        state: &AppState,
         tenant: &TenantContext,
-        owner: &str,
-        repo: &str,
+        repo: RepoCoordinate,
     ) -> Result<Self, Response> {
-        let (etag, digest, manifest) = load_pointer(store, tenant, owner, repo)
-            .await
-            .map_err(backend)?
-            .ok_or_else(|| {
-                error(
-                    StatusCode::NOT_FOUND,
-                    "repository has no published Git state; push a branch first",
-                )
-            })?;
+        let (etag, digest, manifest) = super::land::committed_for_write(state, tenant, &repo)
+            .await?
+            .ok_or_else(unpublished)?;
         Ok(Self {
-            pointer: pointer_key(tenant.community(), owner, repo),
+            tenant: tenant.clone(),
+            repo,
             etag,
             digest,
             manifest,
         })
     }
 
-    fn response(&self) -> Value {
-        json!({"branch": self.manifest.head.strip_prefix("refs/heads/"), "head": self.manifest.head, "manifest": self.digest})
+    /// Load the snapshot `reader` is shown, and decide that they are
+    /// ([`super::transport::read_picked`]).
+    async fn read(
+        state: &AppState,
+        tenant: &TenantContext,
+        repo: RepoCoordinate,
+        reader: &nostr::PublicKey,
+    ) -> Result<Self, Response> {
+        let picked = super::transport::read_picked(
+            &state.db,
+            tenant.community(),
+            &repo,
+            reader,
+            super::transport::community_open(state, tenant).await?,
+            super::reads::Door::State,
+            || async {
+                let snapshot = Self::load(state, tenant, repo.clone()).await?;
+                Ok(Some((snapshot.digest.clone(), snapshot)))
+            },
+        )
+        .await?;
+        picked.map(|(_, snapshot)| snapshot).ok_or_else(unpublished)
     }
 
-    async fn set(
-        mut self,
+    fn response(&self) -> Value {
+        shown(&self.digest, &self.manifest)
+    }
+
+    /// The manifest naming `request.branch` as the default, stored but not
+    /// committed; unchanged when it already is the default, or when the
+    /// request is stale, which the land refuses.
+    async fn compose(
+        &self,
         store: &GitStore,
-        request: SetDefaultBranch,
-    ) -> Result<(Self, bool), Response> {
-        if self.digest != request.expected_manifest {
-            return Err(conflict());
-        }
+        request: &SetDefaultBranch,
+    ) -> Result<(String, Manifest), Response> {
         let head = format!("refs/heads/{}", request.branch);
         if request.branch.is_empty()
             || request.branch.len() > 1024
@@ -129,44 +156,130 @@ impl DefaultBranchSnapshot {
                 "default branch must name an existing published branch",
             ));
         }
-        let changed = self.manifest.head != head;
-        if changed {
-            self.manifest.published_at = Some(next_published_at(
-                &self.manifest,
-                nostr::Timestamp::now().as_secs(),
-            ));
-            self.manifest.head = head;
-            self.manifest.parent = Some(self.digest.clone());
-            self.manifest.validate().map_err(backend)?;
-            let bytes = self.manifest.canonical_bytes().map_err(backend)?;
-            let key = store.put_manifest(&bytes).await.map_err(backend)?;
-            self.digest = key
-                .strip_prefix("manifests/")
-                .ok_or_else(|| backend("invalid manifest key"))?
-                .to_string();
+        if self.manifest.head == head || self.digest != request.expected_manifest {
+            return Ok((self.digest.clone(), self.manifest.clone()));
         }
-        // Even a no-op checks the observed ETag: concurrent deletion/push must
-        // not be reported as a successful setting of a now-missing branch.
-        match store
-            .put_pointer(
-                &self.pointer,
-                self.digest.as_bytes(),
-                Precond::IfMatch(self.etag.clone()),
-            )
+        let mut manifest = self.manifest.clone();
+        manifest.published_at = Some(next_published_at(
+            &self.manifest,
+            nostr::Timestamp::now().as_secs(),
+        ));
+        manifest.head = head;
+        manifest.parent = Some(self.digest.clone());
+        manifest.validate().map_err(backend)?;
+        let bytes = manifest.canonical_bytes().map_err(backend)?;
+        let key = store.put_manifest(&bytes).await.map_err(backend)?;
+        let digest = key
+            .strip_prefix("manifests/")
+            .ok_or_else(|| backend("invalid manifest key"))?
+            .to_string();
+        Ok((digest, manifest))
+    }
+
+    /// Make `request.branch` the default through the land, as `caller`.
+    /// Even a no-op lands: a concurrent push or deletion, or a lost admin
+    /// role, must not be reported as a successful setting.
+    async fn set(
+        self,
+        state: &AppState,
+        serving_write: &buzz_deletion::ServingWriteGuard,
+        caller: &[u8],
+        issuer_until: Option<chrono::DateTime<chrono::Utc>>,
+        request: SetDefaultBranch,
+    ) -> Result<(Self, bool), Response> {
+        let (digest, manifest) = serving_write
+            .protect(self.compose(&state.git_store, &request))
             .await
-            .map_err(backend)?
-        {
-            CasOutcome::Won(etag) => self.etag = etag,
-            CasOutcome::LostRace => return Err(conflict()),
+            .map_err(backend)??;
+        // A stale request is refused in the land, after the role, so the
+        // refusal is receipted and a non-admin learns only that it may not.
+        let stale = self.digest != request.expected_manifest;
+        let changed = digest != self.digest;
+        let verdict = super::land::land(
+            state,
+            serving_write.lease(),
+            super::land::Change {
+                kind: "default_branch",
+                repo: &self.repo,
+                actor: caller,
+                seen: Some(&self.digest),
+                new: &digest,
+                updates: &[],
+                brought: Some(&[]),
+                issuer_until,
+                // A no-op leaves HEAD as it is, so it has nothing to announce.
+                notice: changed.then_some(super::land::Notice {
+                    tenant: &self.tenant,
+                    manifest: &manifest,
+                }),
+            },
+            async |tx, authority| {
+                // The floor's grant cap can decide whether a grant counts.
+                let floor = buzz_db::governance::head(tx, &DocumentId::Floor)
+                    .await
+                    .map_err(backend)?;
+                Ok(super::gate::Decision {
+                    verdict: match authority.role {
+                        Some(role) if role.has_at_least(buzz_core::channel::MemberRole::Admin) => {
+                            match stale {
+                                false => Ok(()),
+                                true => Err(refusal(STALE)),
+                            }
+                        }
+                        _ => Err(refusal(MANAGE_DENIED)),
+                    },
+                    counted: Default::default(),
+                    heads: Some(super::gate::Heads {
+                        floor: floor.map(|e| e.id),
+                        trusted: None,
+                        labels: None,
+                        rules: None,
+                    }),
+                })
+            },
+        )
+        .await?;
+        match verdict {
+            super::land::Verdict::Landed => {}
+            super::land::Verdict::Superseded => return Err(conflict()),
+            super::land::Verdict::Expired => return Err(super::land::expired()),
+            super::land::Verdict::Refused(denials)
+                if denials.first().is_some_and(|d| d.reason == STALE) =>
+            {
+                return Err(conflict())
+            }
+            super::land::Verdict::Refused(denials) => {
+                let reason = denials.first().map_or(MANAGE_DENIED, |d| d.reason.as_str());
+                return Err(error(StatusCode::FORBIDDEN, reason));
+            }
         }
-        Ok((self, changed))
+        if changed {
+            super::land::write_cache(
+                serving_write,
+                &state.git_store,
+                &self.tenant,
+                &self.repo,
+                self.etag.as_ref(),
+                &digest,
+            )
+            .await;
+        }
+        Ok((
+            Self {
+                digest,
+                manifest,
+                ..self
+            },
+            changed,
+        ))
     }
 }
 
 struct SettingsAuth {
     tenant: TenantContext,
     caller: nostr::PublicKey,
-    delegated_owner: Option<nostr::PublicKey>,
+    /// When the verified NIP-FI assertion lapses; `Some` only in Enforce.
+    issuer_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 async fn authenticate(
@@ -206,6 +319,9 @@ async fn authenticate(
         ),
     )
     .await?;
+    let issuer_until = admission
+        .assertion()
+        .map(buzz_auth::VerifiedAssertion::upstream_authority_deadline);
     let mut caller = bridge::ProvenCaller::new(admission, slot, &tenant);
     let (pubkey, signed_created_at, token_owner) =
         (caller.pubkey, caller.signed_at, caller.token_owner);
@@ -224,20 +340,15 @@ async fn authenticate(
         token_owner,
     )
     .await;
-    caller
+    let owner = caller
         .check(membership, relay_members::MembershipRefusal::auth_result)
         .map_err(IntoResponse::into_response)?;
+    let owner = owner
+        .or_else(|| relay_members::extract_nip_oa_owner(pubkey.as_bytes(), tag, signed_created_at));
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_http_ban_recheck(tenant.community()).await;
-    let ban = deny_banned_git_principal(
-        &state.db,
-        tenant.community(),
-        &pubkey,
-        tag,
-        signed_created_at,
-        token_owner,
-    )
-    .await;
+    let ban =
+        deny_banned_git_principal(&state.db, tenant.community(), &pubkey, owner, token_owner).await;
     caller
         .admit(ban, |refused| {
             crate::access::AuthResult::Denied(match refused.status() {
@@ -255,102 +366,27 @@ async fn authenticate(
             }),
             None => legacy,
         })?;
-    // Admission ignores kind= restrictions by design (NIP-AA). Repository
-    // management must not turn a message-only credential into write authority.
-    // This HTTP operation has no event kind: only kind-unrestricted credentials
-    // may inherit management authority. Temporal clauses are still enforced.
-    let delegated_owner = tag
-        .filter(|tag| {
-            serde_json::from_str::<Vec<String>>(tag)
-                .ok()
-                .and_then(|parts| parts.get(2).cloned())
-                .is_some_and(|conditions| {
-                    !conditions
-                        .split('&')
-                        .any(|clause| clause.starts_with("kind="))
-                })
-        })
-        .and_then(|tag| {
-            relay_members::extract_nip_oa_owner(pubkey.as_bytes(), Some(tag), signed_created_at)
-        });
     Ok(SettingsAuth {
         tenant,
         caller: pubkey,
-        delegated_owner,
+        issuer_until,
     })
 }
 
-async fn authorize_management(
-    state: &AppState,
-    auth: &SettingsAuth,
-    repo: &nostr::Event,
-) -> Result<(), Response> {
-    let RepoBinding::Bound(channel) = resolve_repo_binding(repo) else {
-        return Err(error(StatusCode::NOT_FOUND, "repository not found"));
-    };
-    let community = auth.tenant.community();
-    let bound = state
-        .db
-        .get_channel(Scope::Channel(community, channel))
-        .await
-        .map_err(backend)?;
-    if bound.archived_at.is_some() {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "channel is archived (read-only)",
-        ));
-    }
-    let named_manager = |key: &nostr::PublicKey| {
-        *key == repo.pubkey
-            || repo.tags.iter().any(|tag| {
-                let values = tag.as_slice();
-                values.first().is_some_and(|name| name == "maintainers")
-                    && values
-                        .iter()
-                        .skip(1)
-                        .any(|value| nostr::PublicKey::parse(value).ok().as_ref() == Some(key))
-            })
-    };
-    // Direct authority is independent of an optional owner credential.
-    if named_manager(&auth.caller)
-        || state
-            .db
-            .is_agent_owner(
-                Scope::Home(community),
-                repo.pubkey.as_bytes(),
-                auth.caller.as_bytes(),
-            )
-            .await
-            .map_err(backend)?
-    {
-        return Ok(());
-    }
-    if let Some(principal) = &auth.delegated_owner {
-        let role = state
-            .db
-            .get_member_role(Scope::Channel(community, channel), principal.as_bytes())
-            .await
-            .map_err(backend)?;
-        if role.is_some_and(|r| r.parse::<buzz_core::channel::MemberRole>().is_ok())
-            && (named_manager(principal)
-                || state
-                    .db
-                    .is_agent_owner(
-                        Scope::Home(community),
-                        repo.pubkey.as_bytes(),
-                        principal.as_bytes(),
-                    )
-                    .await
-                    .map_err(backend)?)
-        {
-            return Ok(());
-        }
-    }
-    Err(error(
-        StatusCode::FORBIDDEN,
-        "only the repository owner or a named maintainer may change its default branch",
-    ))
+/// The default branch of the committed `manifest` at `digest`.
+fn shown(digest: &str, manifest: &Manifest) -> Value {
+    json!({"branch": manifest.head.strip_prefix("refs/heads/"), "head": manifest.head, "manifest": digest})
 }
+
+fn refusal(reason: &str) -> Vec<buzz_core::git_perms::Denial> {
+    vec![buzz_core::git_perms::Denial {
+        ref_name: "HEAD".into(),
+        reason: reason.into(),
+    }]
+}
+
+const MANAGE_DENIED: &str =
+    "only an admin of the repository's channel may change its default branch";
 
 async fn get_default_branch(
     State(state): State<Arc<AppState>>,
@@ -361,17 +397,31 @@ async fn get_default_branch(
     let path = format!("/git/{owner}/{repo}/default-branch");
     let repo_name = validate_repo_id(&owner, &repo)?;
     let auth = authenticate(&state, &slot, &headers, &path, None).await?;
+    let open = super::transport::community_open(&state, &auth.tenant).await?;
     authorize_git_read(
         &state.db,
         auth.tenant.community(),
         &auth.caller,
         &owner,
         repo_name,
+        open,
     )
     .await?;
-    let snapshot =
-        DefaultBranchSnapshot::load(&state.git_store, &auth.tenant, &owner, repo_name).await?;
-    Ok(Json(snapshot.response()))
+    // A read serves the committed row, as fetch does, even where writes
+    // refuse until an operator reconciles the cache.
+    let repo = super::land::coordinate(&owner, repo_name);
+    let (digest, manifest) = super::transport::read_picked(
+        &state.db,
+        auth.tenant.community(),
+        &repo,
+        &auth.caller,
+        open,
+        super::reads::Door::State,
+        || super::land::committed_for_read(&state, &auth.tenant, &repo),
+    )
+    .await?
+    .ok_or_else(unpublished)?;
+    Ok(Json(shown(&digest, &manifest)))
 }
 
 async fn set_default_branch(
@@ -384,23 +434,25 @@ async fn set_default_branch(
     let path = format!("/git/{owner}/{repo}/default-branch");
     let repo_name = validate_repo_id(&owner, &repo)?;
     let auth = authenticate(&state, &slot, &headers, &path, Some(&body)).await?;
-    let announcement = authorize_git_read(
+    // Readers may ask; only the land decides, so every refusal is receipted.
+    let open = super::transport::community_open(&state, &auth.tenant).await?;
+    authorize_git_read(
         &state.db,
         auth.tenant.community(),
         &auth.caller,
         &owner,
         repo_name,
+        open,
     )
     .await?;
-    authorize_management(&state, &auth, &announcement).await?;
     let request: SetDefaultBranch = serde_json::from_slice(&body).map_err(|_| {
         error(
             StatusCode::BAD_REQUEST,
             "expected branch and expected_manifest strings",
         )
     })?;
-    let snapshot =
-        DefaultBranchSnapshot::load(&state.git_store, &auth.tenant, &owner, repo_name).await?;
+    let repo = super::land::coordinate(&owner, repo_name);
+    let snapshot = DefaultBranchSnapshot::read(&state, &auth.tenant, repo, &auth.caller).await?;
     let serving_write = buzz_deletion::acquire_serving_write(
         &state.db,
         auth.tenant.community(),
@@ -413,59 +465,18 @@ async fn set_default_branch(
             "community writes are fenced",
         )
     })?;
-    serving_write.verify().await.map_err(backend)?;
-    // As in `finalize_push`, a pointer CAS that landed stands even if the lease
-    // check after it fails; the lease-guarded kind:30618 insert decides
-    // whether publication may continue.
-    let (set, lease_after_cas) = serving_write
-        .protect_landed(snapshot.set(&state.git_store, request))
-        .await
-        .map_err(backend)?;
-    let (snapshot, changed) = set?;
-    if let Err(error) = lease_after_cas {
-        tracing::warn!(%error, "serving lease check failed after the default-branch CAS landed; continuing publication");
-    }
-    let publication = async {
-        if changed {
-            let actor = auth.caller.to_hex();
-            let event = build_ref_state_event(
-                &RefStateInputs {
-                    repo_id: repo_name,
-                    head: &snapshot.manifest.head,
-                    refs: &snapshot.manifest.refs,
-                    actor_pubkey_hex: &actor,
-                    published_at: snapshot.manifest.published_at,
-                },
-                &state.relay_keypair,
-            )
-            .map_err(backend)?;
-            let (stored, inserted) = state
-                .db
-                .insert_event_with_serving_write_guard(
-                    buzz_db::Scope::Home(serving_write.lease().community_id),
-                    serving_write.lease(),
-                    &event,
-                )
-                .await
-                .map_err(backend)?;
-            if inserted {
-                crate::handlers::event::fan_out_event_to_local_subscribers(
-                    &state,
-                    auth.tenant.community(),
-                    &stored,
-                )
-                .await;
-            }
-        }
-        Ok::<(), Response>(())
-    }
-    .await;
+    let (snapshot, changed) = snapshot
+        .set(
+            &state,
+            &serving_write,
+            &auth.caller.to_bytes(),
+            auth.issuer_until,
+            request,
+        )
+        .await?;
+    // The land committed the change with its kind:30618.
     if let Err(error) = serving_write.finish().await {
-        tracing::warn!(%error, "failed to release community serving lease after default-branch publication");
-    }
-    // Publication failure is not mistaken for a rolled-back manifest.
-    if publication.is_err() {
-        return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "default branch committed but notification failed; read the current default branch before retrying"));
+        tracing::warn!(%error, "failed to release community serving lease after default-branch change");
     }
     let mut response = snapshot.response();
     response["changed"] = json!(changed);

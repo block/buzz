@@ -12,6 +12,7 @@ use axum::{
     http::Request,
 };
 use axum::{routing::post, Json};
+use hmac::{Hmac, KeyInit, Mac};
 use nostr::{EventBuilder, Keys, Tag};
 use sha2::{Digest, Sha256};
 use std::sync::RwLock;
@@ -150,6 +151,7 @@ async fn exercise(store: Arc<dyn Store>) {
         now: chrono::Utc::now,
         draining: tokio_util::sync::CancellationToken::new(),
         public_scheme: RelayScheme::Https,
+        public_host: Some(Arc::from("hooks.example.org")),
     };
     let first = crate::router(state.clone());
     let second = crate::router(state);
@@ -277,6 +279,29 @@ async fn exercise(store: Arc<dyn Store>) {
     let path = format!("{create}/{id}");
     assert_eq!(status, StatusCode::OK, "{created}");
     assert_eq!(created["has_secret"], true);
+    let delivery_url = Url::parse(created["delivery_url"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        delivery_url.as_str(),
+        format!("https://hooks.example.org/v1/webhooks/{id}")
+    );
+    let delivery_body = br#"{"action":"opened","message":"hello"}"#;
+    let mut mac = Hmac::<Sha256>::new_from_slice(b"example-test-secret").unwrap();
+    mac.update(delivery_body);
+    let signature = hex::encode(mac.finalize().into_bytes());
+    for (host, expected) in [
+        (address.as_str(), StatusCode::NOT_FOUND),
+        (delivery_url.host_str().unwrap(), StatusCode::ACCEPTED),
+    ] {
+        let request = Request::post(delivery_url.path())
+            .header("host", host)
+            .header("x-github-delivery", "test-delivery")
+            .header("x-github-event", "pull_request")
+            .header("x-hub-signature-256", format!("sha256={signature}"))
+            .body(Body::from(delivery_body.as_slice()))
+            .unwrap();
+        let response = first.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected);
+    }
     assert!(!created.to_string().contains("example-test-secret"));
     assert_eq!(
         send(second.clone(), create.to_owned(), proof, body.clone())
@@ -552,6 +577,10 @@ async fn exercise(store: Arc<dyn Store>) {
                 "source_agent": agent.public_key(),
                 "provider": "github",
                 "delivery_url": created["delivery_url"],
+                "settings": {
+                    "revision": 3,
+                    "config": store.integration(id).await.unwrap().unwrap().config,
+                },
             }],
             "next": null,
         })
@@ -627,6 +656,43 @@ async fn exercise(store: Arc<dyn Store>) {
 }
 
 #[tokio::test]
+async fn owner_list_pages_by_encoded_size() {
+    let source_agent = Keys::generate().public_key();
+    let expression = Some("\t".repeat(crate::filter::MAX_EXPRESSION_BYTES));
+    let entry = |id| OwnedIntegration {
+        id: Uuid::from_u128(id),
+        source_agent,
+        provider: Provider::Internal,
+        revision: 1,
+        config: IntegrationConfig {
+            expressions: IntegrationExpressions {
+                channel_expr: expression.clone(),
+                message_expr: expression.clone(),
+                message_data_expr: expression.clone(),
+                group_key_expr: expression.clone(),
+            },
+            ..Default::default()
+        },
+    };
+    let url = |id| format!("https://example.org/v1/webhooks/{id}");
+    let page = owned_page(stream::iter([Ok(entry(1)), Ok(entry(2))]), false, url)
+        .await
+        .ok()
+        .flatten()
+        .unwrap();
+    assert!(serde_json::to_vec(&page).unwrap().len() <= 64 * 1024);
+    assert_eq!(page["integrations"].as_array().unwrap().len(), 1);
+    assert_eq!(page["next"], Uuid::from_u128(1).to_string());
+    let page = owned_page(stream::iter([Ok(entry(2))]), false, url)
+        .await
+        .ok()
+        .flatten()
+        .unwrap();
+    assert_eq!(page["integrations"][0]["settings"]["revision"], 1);
+    assert!(page["next"].is_null());
+}
+
+#[tokio::test]
 async fn public_management_checks_ownership_and_replay() {
     exercise(Arc::new(MemoryStore::default())).await;
 }
@@ -696,6 +762,7 @@ impl Harness {
             now: chrono::Utc::now,
             draining: tokio_util::sync::CancellationToken::new(),
             public_scheme: RelayScheme::Https,
+            public_host: None,
         };
         let app = crate::router(state);
         Self {
@@ -742,13 +809,20 @@ impl Harness {
 
 #[tokio::test]
 async fn secret_can_be_added_after_creation_with_the_next_revision() {
+    for provider in ["pagerduty", "internal"] {
+        check_deferred_secret(provider).await;
+    }
+}
+
+async fn check_deferred_secret(provider: &str) {
     let h = Harness::new().await;
     let (status, created) = h
-        .save("POST", "/v1/integrations", &h.configure("pagerduty", 1))
+        .save("POST", "/v1/integrations", &h.configure(provider, 1))
         .await;
-    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
     assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["provider"], provider);
     assert_eq!(created["has_secret"], false);
+    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
     assert_eq!(
         created["delivery_url"],
         format!(

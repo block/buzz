@@ -85,7 +85,7 @@ pub async fn handle_admitted_req(
     state: Arc<AppState>,
 ) {
     let mut access = crate::access::ReadLog::req(&conn, &sub_id, &filters);
-    let (conn_id, pubkey_bytes, token_channel_ids) = {
+    let (conn_id, pubkey, token_channel_ids) = {
         match conn.auth_state_snapshot() {
             AuthState::Authenticated(ctx) => {
                 if !ctx.scopes.is_empty() && !ctx.scopes.contains(&Scope::MessagesRead) {
@@ -102,9 +102,7 @@ pub async fn handle_admitted_req(
                     return;
                 }
 
-                let pk_bytes = ctx.pubkey.to_bytes().to_vec();
-
-                (conn.conn_id, pk_bytes, ctx.channel_ids.clone())
+                (conn.conn_id, ctx.pubkey.to_bytes(), ctx.channel_ids.clone())
             }
             _ => {
                 super::close::refuse_if_owner_with_notice(
@@ -121,6 +119,7 @@ pub async fn handle_admitted_req(
             }
         }
     };
+    let pubkey_bytes = pubkey.to_vec();
 
     let channel_id = extract_channel_id_from_filters(&filters);
     let requested_channel_ids = match extract_channel_ids_from_filters_limited(&filters) {
@@ -490,9 +489,9 @@ pub async fn handle_admitted_req(
                 &filters,
                 &accessible_channels,
                 &named_only,
-                token_channel_ids.is_none(),
+                token_channel_ids.as_deref(),
                 &conn.tenant,
-                &pubkey_bytes,
+                &pubkey,
                 &conn,
                 &state,
                 trace_state.as_ref(),
@@ -602,6 +601,11 @@ pub async fn handle_admitted_req(
                     per_filter_channel,
                     conn.tenant.community(),
                     &state.relay_keypair.public_key(),
+                );
+                params.git_reader = git_metadata_reader(
+                    params.kinds.as_deref(),
+                    &pubkey,
+                    token_channel_ids.as_deref(),
                 );
                 params.before_id = before_ids.get(idx).cloned().flatten();
                 apply_channel_scope_to_query(
@@ -948,14 +952,15 @@ async fn handle_search_req(
     filters: &[Filter],
     implicit_channels: &[uuid::Uuid],
     named_only: &super::system_channels::NamedOnlyChannels,
-    include_global: bool,
+    token_channel_ids: Option<&[uuid::Uuid]>,
     tenant: &TenantContext,
-    reader_pubkey_bytes: &[u8],
+    reader_pubkey_bytes: &[u8; 32],
     conn: &ConnectionState,
     state: &AppState,
     trace_state: Option<&crate::conformance::AbstractState>,
     access: &mut crate::access::ReadLog,
 ) {
+    let include_global = token_channel_ids.is_none();
     // `None` means "no accessible channels and no global access" → EOSE,
     // exactly as the legacy string-filter helper short-circuited. A filter
     // that names a readable named-only channel can still match it.
@@ -1031,6 +1036,9 @@ async fn handle_search_req(
         let since = filter.since.map(|s| s.as_secs() as i64);
         let until = filter.until.map(|u| u.as_secs() as i64);
 
+        let git_reader =
+            git_metadata_reader(kinds.as_deref(), reader_pubkey_bytes, token_channel_ids);
+
         // Paginate: keep fetching pages until we've emitted `limit` results or
         // exhausted the search result set. Post-filtering discards an unpredictable
         // share of each page, so continuing past short yields gives the scan a
@@ -1057,7 +1065,11 @@ async fn handle_search_req(
                 from: None,
             };
 
-            let search_result = match state.search.search(&search_query).await {
+            let search_result = match state
+                .search
+                .search_with_git_reader(&search_query, git_reader.clone())
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     // CLOSED, not EOSE: an empty EOSE would read as "no
@@ -1095,11 +1107,14 @@ async fn handle_search_req(
 
             if !hit_keys.is_empty() {
                 let events = match state
-                    .db
-                    .get_events_by_ids_at_routed(
+                    .search
+                    .hydrate_hits(
+                        &state.db,
                         buzz_db::Scope::Community(tenant.community()),
                         "req_search_hydrate",
                         &hit_keys,
+                        git_reader.clone(),
+                        &search_result,
                     )
                     .await
                 {
@@ -1237,17 +1252,35 @@ async fn handle_search_req(
 /// Resolves accessible channels for the given pubkey and builds the query.
 pub async fn build_event_query_from_filter(
     filter: &Filter,
-    _pubkey_bytes: &[u8],
+    pubkey_bytes: &[u8; 32],
+    channel_ids: Option<&[uuid::Uuid]>,
     state: &AppState,
     community: buzz_core::CommunityId,
 ) -> EventQuery {
     let channel_id = extract_channel_id_from_filter(filter);
-    filter_to_query_params(
+    let mut query = filter_to_query_params(
         filter,
         channel_id,
         community,
         &state.relay_keypair.public_key(),
-    )
+    );
+    query.git_reader = git_metadata_reader(query.kinds.as_deref(), pubkey_bytes, channel_ids);
+    query
+}
+
+/// Supply the reader only when a filter can return NIP-34 rows.
+pub(crate) fn git_metadata_reader(
+    kinds: Option<&[i32]>,
+    pubkey: &[u8; 32],
+    channel_ids: Option<&[uuid::Uuid]>,
+) -> Option<buzz_db::git_visibility::Reader> {
+    if !buzz_db::git_visibility::can_match(kinds) {
+        return None;
+    }
+    Some(buzz_db::git_visibility::Reader {
+        pubkey: *pubkey,
+        channel_ids: channel_ids.map(<[_]>::to_vec),
+    })
 }
 
 /// Maximum SQL candidate rows a non-pushable COUNT filter may inspect before
@@ -1853,6 +1886,11 @@ pub(crate) async fn claim_admitted_live(
     // A sync that held the ID stops; the registry entry and topics below are
     // replaced in place.
     state.artifact_syncs.remove(conn.conn_id, sub_id);
+    if let AuthState::Authenticated(auth) = conn.auth_state_snapshot() {
+        state
+            .conn_manager
+            .set_subscription_channel_scope(conn.conn_id, auth.channel_ids);
+    }
     let topics = SubscriptionScope::union(filters.iter().map(|(_, scope)| scope));
     let replaced = state.sub_registry.register_filters_scoped(
         conn.tenant.community(),
@@ -2703,7 +2741,7 @@ mod tests {
             &filters,
             &[],
             &super::super::system_channels::NamedOnlyChannels::default(),
-            true,
+            None,
             &conn.tenant,
             &[0; 32],
             &conn,
@@ -2770,7 +2808,7 @@ mod tests {
                         &filters,
                         &[],
                         &named_only,
-                        false,
+                        Some(&[]),
                         &conn.tenant,
                         &[0; 32],
                         &conn,

@@ -1,6 +1,6 @@
 # Relay Concurrency Caps
 
-Two per-pod caps can be tightened while the relay runs, through integer
+Three per-pod caps can be tightened while the relay runs, through integer
 feature flags evaluated in the process context (see
 `crates/buzz-relay/src/concurrency_limits.rs`):
 
@@ -8,23 +8,29 @@ feature flags evaluated in the process context (see
 |------|------|---------|
 | `buzz.relay.concurrency.history-reads` | subscription-history reads holding a reader-pool connection | the reader-pool share reserved for history |
 | `buzz.relay.concurrency.auth` | verified NIP-42 AUTH frames in their database checks | none |
+| `buzz.relay.concurrency.strong-reads` | `POST /query` filters with `"consistency": "strong"`, which read the writer | a quarter of the writer pool, at most 4 |
 
 A positive value sets the cap, clamped to the ceiling. Zero, a negative value
 or no value leaves the cap at its ceiling. A flag can only tighten a cap.
 Each pod re-reads the flags every 5 s.
 
 Past the history-read cap, a read waits up to 1 s and is then refused as
-retryable. Past the AUTH cap, a login waits up to 2 s and then gets a bare
-close, and the client reconnects on its own backoff.
+retryable. Past the strong-read cap, a strong filter waits up to 1 s and the
+request then gets a retryable 503 `database unavailable`; the cap counts
+filters, so a request with several strong filters takes several permits. Past
+the AUTH cap, a login waits up to 2 s and then gets a bare close, and the
+client reconnects on its own backoff.
 
 ## Tightening a cap
 
 1. Set the flag to a positive value for the deployment's environment.
 2. Within about 5 s, check `buzz_concurrency_limit{gate}` on every pod
-   (`history_reads` or `auth`). It shows the applied limit, with `0` meaning
-   no limit.
+   (`history_reads`, `auth` or `strong_reads`). It shows the applied limit,
+   with `0` meaning no limit.
 3. Watch the sheds: `buzz_auth_outcomes_total{outcome="concurrency_limit"}`
-   for AUTH.
+   for AUTH, and
+   `buzz_db_route_decision{decision="rejected",reason="strong_read_cap"}` for
+   strong reads.
 
 To release, set the flag back to `0`.
 

@@ -136,13 +136,15 @@ byte, and offers an **Open in Buzz** button and a download link if the app
 doesn't open. Desktop browsers open the app on load; phones and tablets wait
 for a tap on the button, since their browsers show an error for a scheme no
 app handles. It forwards only the navigation forms `message`, `channel`,
-`repo`, `pr` and `issue`; invite, authorization and install links get "This
-link doesn't work", and so do links missing a required field, such as a
-`message` link without its `id`. On a phone the button appears only for
+`repo`, `pr` and `issue`, and `dm/new?to=<pubkey>` with a lowercase
+64-character hex `to`, which opens a New message draft addressed to that
+person and sends nothing until they press send. Invite, authorization and
+install links get "This link doesn't work", and so do links missing a
+required field, such as a `message` link without its `id`. On a phone the button appears only for
 links Buzz mobile opens: `buzz://channel/<uuid>` with no query, and `message`
 links with no path, only the keys `channel`, `id` and `thread` (each once),
-a UUID `channel` and 64-character hex `id` and `thread`. Other links ask the
-visitor to open the link on a computer. For example,
+a UUID `channel` and 64-character hex `id` and `thread`. Other links,
+`dm/new` included, ask the visitor to open the link on a computer. For example,
 `https://relay.example/open/message?channel=<uuid>&id=<event>` opens
 `buzz://message?channel=<uuid>&id=<event>`. Like any `buzz://` navigation
 link, it opens in the community selected in the app. The page doesn't pass on

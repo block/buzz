@@ -161,6 +161,8 @@ pub struct Config {
     /// independently so reader capacity can be tuned against the replica's
     /// headroom without touching the writer pool.
     pub db_read_pool_size: Option<u32>,
+    /// Dedicated primary search pool ceiling (BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE).
+    pub db_primary_search_pool_size: Option<u32>,
     /// Warm floor of the read-replica pool (`BUZZ_DB_READ_POOL_MIN`). `None`
     /// keeps one fifth of the reader ceiling. See
     /// [`buzz_db::DbConfig::read_min_connections`].
@@ -367,6 +369,12 @@ pub struct Config {
     /// This does not control the separate `moderation_actions` audit trail.
     /// Set `BUZZ_AUDIT_ENABLED=false` for deployments that do not require it.
     pub audit_enabled: bool,
+
+    /// Whether a kind:9007 may create a group (`channel_type = group`), and
+    /// NIP-11 advertises `buzz-groups`. Defaults to true. With
+    /// `BUZZ_GROUPS_ENABLED=false` the relay refuses group creates but keeps
+    /// enforcing every group rule on groups that already exist.
+    pub groups_enabled: bool,
 
     /// Which workflow runs may direct agents. With `owner` (owner-only agent
     /// mentions), a workflow message carries `buzz:workflow-mention` tags only
@@ -886,6 +894,10 @@ impl Config {
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| v > 0);
+
+        let db_primary_search_pool_size = std::env::var("BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok());
 
         let db_read_pool_min = std::env::var("BUZZ_DB_READ_POOL_MIN")
             .ok()
@@ -1447,6 +1459,7 @@ impl Config {
         let privacy_markdown = read_policy_markdown("BUZZ_PRIVACY_POLICY_MARKDOWN")?;
         let age_attestation_required = parse_optional_bool("BUZZ_AGE_ATTESTATION_REQUIRED")?;
         let audit_enabled = parse_bool("BUZZ_AUDIT_ENABLED", true)?;
+        let groups_enabled = parse_bool("BUZZ_GROUPS_ENABLED", true)?;
         let workflow_agent_mentions = parse_workflow_agent_mentions()?;
         let join_policy = if terms_markdown.is_none()
             && privacy_markdown.is_none()
@@ -1667,6 +1680,7 @@ impl Config {
             redis_url,
             db_pool_size,
             db_read_pool_size,
+            db_primary_search_pool_size,
             db_read_pool_min,
             db_max_lifetime_secs,
             db_max_lifetime_jitter_secs,
@@ -1716,6 +1730,7 @@ impl Config {
             media_max_concurrent_uploads_per_pubkey,
             media_uploads_per_minute,
             audit_enabled,
+            groups_enabled,
             workflow_agent_mentions,
             workflow_allow_http_webhooks: parse_optional_bool("BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS")?,
             ephemeral_ttl_override,
@@ -3042,6 +3057,30 @@ mod tests {
         } else {
             std::env::remove_var("BUZZ_AUDIT_ENABLED");
         }
+    }
+
+    #[test]
+    fn group_creation_defaults_on_and_accepts_explicit_off() {
+        const NAME: &str = "BUZZ_GROUPS_ENABLED";
+        let _guards = env_guards();
+        let previous = std::env::var_os(NAME);
+        for (value, expected) in [(None, true), (Some("true"), true), (Some("false"), false)] {
+            match value {
+                Some(value) => std::env::set_var(NAME, value),
+                None => std::env::remove_var(NAME),
+            }
+            assert_eq!(Config::from_env().unwrap().groups_enabled, expected);
+        }
+        std::env::set_var(NAME, "sometimes");
+        let invalid = Config::from_env();
+        match previous {
+            Some(value) => std::env::set_var(NAME, value),
+            None => std::env::remove_var(NAME),
+        }
+        assert!(matches!(
+            invalid,
+            Err(ConfigError::InvalidValue(ref message)) if message.contains(NAME)
+        ));
     }
 
     #[test]

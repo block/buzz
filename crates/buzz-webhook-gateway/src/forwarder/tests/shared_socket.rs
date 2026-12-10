@@ -159,7 +159,7 @@ async fn subscription_and_publishes_share_one_authenticated_socket() {
 }
 
 /// Admit a source agent on a loopback peer, including its NIP-42 challenge.
-async fn admit(relay: &TcpListener) -> Socket {
+pub(super) async fn admit(relay: &TcpListener) -> Socket {
     let (tcp, _) = relay.accept().await.unwrap();
     let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
     ws.send(Message::text(json!(["AUTH", "challenge"]).to_string()))

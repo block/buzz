@@ -184,10 +184,12 @@ impl Store for MemoryStore {
                 (integration.community_host == community
                     && s.owners.get(&id) == Some(&owner)
                     && after.is_none_or(|cursor| id > cursor))
-                .then_some(OwnedIntegration {
+                .then(|| OwnedIntegration {
                     id,
                     source_agent,
                     provider: integration.provider,
+                    revision: integration.revision,
+                    config: integration.config.clone(),
                 })
             })
             .collect();
@@ -514,8 +516,9 @@ impl OutboxStore for MemoryStore {
                 content: content.to_owned(),
                 data: message
                     .data
-                    .clone()
-                    .filter(|_| state == DeliveryState::Queued),
+                    .as_deref()
+                    .filter(|_| state == DeliveryState::Queued)
+                    .map(str::to_owned),
                 state,
                 event_id: None,
                 attempts: 0,

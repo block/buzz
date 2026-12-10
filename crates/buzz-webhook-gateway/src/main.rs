@@ -79,18 +79,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let retry_max_age = chrono::Duration::seconds(c.retry_max_age_seconds);
-    let remote = c
-        .signer_url
-        .map(|url| buzz_webhook_gateway::remote_signer::RemoteSigner::new(url, c.signer_assertions))
-        .transpose()?;
+    let remote =
+        c.signer_url
+            .map(|url| {
+                buzz_webhook_gateway::remote_signer::RemoteSigner::new(url, c.signer_assertions)
+                    .map(|signer| {
+                        signer
+                            .with_auth_scheme(c.relay_auth_scheme)
+                            .with_relay_ws_connect_addr(c.relay_ws_connect_addr)
+                    })
+            })
+            .transpose()?;
     let signer: Arc<dyn MessageSigner> = Arc::new(GatewayKeySigner::configured(
         c.signing_keys.clone(),
         remote.clone(),
     ));
-    let subscriptions = Arc::new(ChannelSubscriptions::new(
-        c.relay_scheme,
-        Arc::clone(&signer),
-    ));
+    let subscriptions = Arc::new(
+        ChannelSubscriptions::new(c.relay_scheme, Arc::clone(&signer))
+            .with_auth_scheme(c.relay_auth_scheme),
+    );
     let fanout = Fanout::new(
         Arc::clone(&store) as Arc<dyn Store>,
         subscriptions,
@@ -101,7 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let forwarder = tokio::spawn(
         Forwarder {
             store: Arc::clone(&store) as Arc<dyn Store>,
-            client: Arc::new(NetworkRelayClient::new()?),
+            client: Arc::new(NetworkRelayClient::new()?.with_auth_scheme(c.relay_auth_scheme)),
             signer: Arc::clone(&signer),
             scheme: c.relay_scheme,
             concurrency: c.forward_concurrency,
@@ -115,11 +122,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     } else {
         use buzz_webhook_gateway::management::user::UserManagement;
-        Some(Arc::new(UserManagement::new(
-            c.management_origins,
-            c.relay_scheme,
-            signer,
-        )?))
+        Some(Arc::new(
+            UserManagement::new(c.management_origins, c.relay_scheme, signer)?
+                .with_auth_scheme(c.relay_auth_scheme),
+        ))
     };
     let state = AppState {
         store,
@@ -133,6 +139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         now: chrono::Utc::now,
         draining: draining.clone(),
         public_scheme: c.public_scheme,
+        public_host: c.public_host.map(Arc::from),
     };
     let public = router(state.clone());
     let private = private_router(state, metrics_handle);

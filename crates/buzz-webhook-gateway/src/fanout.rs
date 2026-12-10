@@ -35,12 +35,12 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
-/// The limits on each subscription expression. A message is capped at the
-/// outbox column's 16 KiB.
+/// The limits on each expression. Rendered text is capped at the 256 KiB of
+/// content the relay accepts in one event, and message data at the same size.
 pub const BUDGET: Budget = Budget {
     max_iterations: 10_000,
     timeout: std::time::Duration::from_millis(100),
-    max_output_bytes: 16 * 1024,
+    max_output_bytes: 256 * 1024,
 };
 
 /// What evaluating one delivery against its subscriptions produced.
@@ -57,11 +57,10 @@ pub fn default_message(delivery: &ClaimedDelivery) -> String {
 }
 
 /// The message an integration renders for one delivery.
-#[derive(Clone)]
 struct Rendered {
-    content: String,
+    content: Arc<str>,
     group_key: Option<String>,
-    data: Option<String>,
+    data: Option<Arc<str>>,
 }
 
 /// Evaluate one delivery against the channels' `rules`, or resolve the
@@ -99,13 +98,18 @@ fn fanned(
             Ok(false) => continue,
             Ok(true) => rendered
                 .get_or_insert_with(|| message_for(delivery, input))
-                .clone(),
+                .as_ref()
+                .map_err(Clone::clone),
             Err(error) => Err(error),
         };
         let (content, group, data) = match result {
             Ok(message) => {
                 let group = message_group(delivery, rule.channel, message.group_key.as_deref());
-                (Ok(message.content), group, message.data)
+                (
+                    Ok(Arc::clone(&message.content)),
+                    group,
+                    message.data.clone(),
+                )
             }
             Err(error @ EvalError::Unavailable(_)) => return Err(error),
             Err(error) => (Err(storable(&error.to_string())), None, None),
@@ -214,9 +218,9 @@ fn message_for(delivery: &ClaimedDelivery, input: &Delivery) -> Result<Rendered,
         })
         .transpose()?;
     Ok(Rendered {
-        content,
+        content: content.into(),
         group_key,
-        data,
+        data: data.map(Arc::from),
     })
 }
 
@@ -370,7 +374,7 @@ mod tests {
     use crate::channel_subscriptions::fixtures::TestSubscriptions;
     use crate::store::{
         seed_test_secret, DeliveryState, IntegrationConfig, IntegrationExpressions, MemoryStore,
-        MessageKey, Mutation, NewDelivery, Operation, Provider,
+        MessageKey, Mutation, NewDelivery, Operation, OutboxStore, Provider,
     };
     use chrono::TimeZone;
     use uuid::Uuid;
@@ -438,6 +442,95 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn rendered_text_and_data_are_capped_at_the_relay_content_limit() {
+        const LIMIT: usize = 256 * 1024;
+        let input = |bytes: usize| {
+            Delivery::new(
+                "github",
+                "push",
+                &serde_json::json!({"text": "x".repeat(bytes)}),
+            )
+        };
+        assert_eq!(
+            render("payload.text", &input(LIMIT)).map(|text| text.len()),
+            Ok(LIMIT)
+        );
+        assert_eq!(
+            render("payload.text", &input(LIMIT + 1)),
+            Err(EvalError::TooLarge(LIMIT))
+        );
+        // Serialized as a JSON string, the data is two quotes longer than the text.
+        let data = |bytes: usize| {
+            compile_message_data_expr("payload.text")
+                .unwrap()
+                .render(&input(bytes), &BUDGET)
+        };
+        assert_eq!(data(LIMIT - 2).map(|json| json.len()), Ok(LIMIT));
+        assert_eq!(data(LIMIT - 1), Err(EvalError::TooLarge(LIMIT)));
+    }
+
+    #[tokio::test]
+    async fn matching_channels_share_rendered_allocations_and_keep_their_destinations() {
+        let store = MemoryStore::default();
+        let id = integration(&store, Some("payload.title"), Some("payload")).await;
+        deliver(&store, id, "d-1", br#"{"title":"Example"}"#).await;
+        let mut delivery = store
+            .claim_due(t0(), CLAIM_LEASE, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        delivery.config.expressions.group_key_expr = Some("payload.title".into());
+        let attempts = delivery.attempts;
+        let agent = nostr::Keys::generate().public_key();
+        let mut subscriptions = TestSubscriptions::default();
+        let channels = [Uuid::new_v4(), Uuid::new_v4()];
+        let mut destinations = Vec::new();
+        for channel in channels {
+            let subscription = subscriptions.add(id, agent, channel, "true").await;
+            destinations.push((subscription, channel));
+        }
+
+        let Evaluation::Settled(FanoutOutcome::Fanned { messages }) =
+            evaluate_delivery(delivery, &subscriptions).await
+        else {
+            panic!("expected a fanned delivery");
+        };
+        let [first, second] = messages.as_slice() else {
+            panic!("expected two matching subscriptions");
+        };
+        assert!(Arc::ptr_eq(
+            first.content.as_ref().unwrap(),
+            second.content.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            first.data.as_ref().unwrap(),
+            second.data.as_ref().unwrap()
+        ));
+        assert_ne!(
+            first.group.as_ref().unwrap().id,
+            second.group.as_ref().unwrap().id
+        );
+        store
+            .complete_fanout(
+                id,
+                "d-1",
+                attempts,
+                FanoutOutcome::Fanned { messages },
+                t0(),
+            )
+            .await
+            .unwrap();
+        for (subscription_id, channel_id) in destinations {
+            let key = MessageKey {
+                integration_id: id,
+                delivery_id: "d-1".into(),
+                subscription_id,
+            };
+            assert_eq!(store.message(&key).unwrap().channel_id, channel_id);
+        }
+    }
+
     #[tokio::test]
     async fn deliveries_fan_out_to_matching_subscriptions_with_the_integration_message() {
         let store = Arc::new(MemoryStore::default());
@@ -477,16 +570,12 @@ mod tests {
         let nul = subscriptions
             .add(unstorable, agent, Uuid::new_v4(), opened)
             .await;
-        let oversized = integration(&store, None, Some(r#""x".repeat(20000)"#)).await;
-        let too_big = subscriptions
-            .add(oversized, agent, Uuid::new_v4(), opened)
-            .await;
         let unrenderable = integration(&store, None, Some("payload.missing")).await;
         let no_data = subscriptions
             .add(unrenderable, agent, Uuid::new_v4(), opened)
             .await;
         let body = br#"{"action":"opened","number":7,"title":"Fix it","nul":"\u0000"}"#;
-        for integration_id in [plain, templated, unstorable, oversized, unrenderable] {
+        for integration_id in [plain, templated, unstorable, unrenderable] {
             deliver(&store, integration_id, "d-1", body).await;
         }
         deliver(&store, plain, "d-2", b"not json").await;
@@ -498,7 +587,7 @@ mod tests {
             retry_max_age: Duration::hours(24),
             now: one_second_later,
         };
-        assert_eq!(fanout.run_once().await.unwrap(), 6);
+        assert_eq!(fanout.run_once().await.unwrap(), 5);
         assert_eq!(fanout.run_once().await.unwrap(), 0, "settled exactly once");
 
         let delivery = store.delivery(plain, "d-1").unwrap();
@@ -536,11 +625,9 @@ mod tests {
             Some("message contains a NUL character")
         );
 
-        for (integration_id, subscription_id) in [(oversized, too_big), (unrenderable, no_data)] {
-            let failed = message(integration_id, subscription_id).unwrap();
-            assert_eq!(failed.state, DeliveryState::Failed);
-            assert_eq!(failed.data, None);
-        }
+        let failed = message(unrenderable, no_data).unwrap();
+        assert_eq!(failed.state, DeliveryState::Failed);
+        assert_eq!(failed.data, None);
 
         let bad = store.delivery(plain, "d-2").unwrap();
         assert_eq!(bad.state, DeliveryState::Failed);

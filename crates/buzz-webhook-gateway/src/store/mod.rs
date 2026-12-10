@@ -32,6 +32,7 @@ use uuid::Uuid;
 pub enum Provider {
     Github,
     Pagerduty,
+    Internal,
 }
 
 impl Provider {
@@ -40,6 +41,7 @@ impl Provider {
         match self {
             Provider::Github => "github",
             Provider::Pagerduty => "pagerduty",
+            Provider::Internal => "internal",
         }
     }
 
@@ -48,6 +50,7 @@ impl Provider {
         match value {
             "github" => Some(Provider::Github),
             "pagerduty" => Some(Provider::Pagerduty),
+            "internal" => Some(Provider::Internal),
             _ => None,
         }
     }
@@ -442,6 +445,8 @@ pub struct OwnedIntegration {
     pub id: Uuid,
     pub source_agent: nostr::PublicKey,
     pub provider: Provider,
+    pub revision: i64,
+    pub config: IntegrationConfig,
 }
 
 /// Integrations, secrets, idempotent operations and stored deliveries. The

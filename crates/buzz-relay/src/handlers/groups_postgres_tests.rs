@@ -99,9 +99,8 @@ fn refused_with(result: Result<(), String>, reason: &str) {
 
 /// A group is open and listed with `admin_adds` on, whatever the create
 /// leaves out, and neither a create nor an edit can make it private or
-/// unlisted, give it a `ttl`, or turn `admin_adds` off. The create checks
-/// run before the creation-off refusal, so each create keeps its own reason.
-/// Other edits still work, and so does asking for `admin_adds` by edit.
+/// unlisted, give it a `ttl`, or turn `admin_adds` off. Other edits still
+/// work, and so does asking for `admin_adds` by tag, at create or by edit.
 /// Mutation: drop `create_admin_adds` from ingest, or `tag_error` from the
 /// kind:9002 validation, or drop `Group` from the store's
 /// `ADMIN_ADDS_CHANNEL_TYPES` → RED.
@@ -126,8 +125,13 @@ async fn a_group_is_always_open_and_admin_adds() {
     assert_eq!(first_t, Some("group"), "{tags:?}");
 
     // Groups are among the types the store lets keep `admin_adds` on, so
-    // asking for it by edit is accepted.
-    edit_channel(&state, &tenant, &creator, group, &[&["admin_adds", "true"]])
+    // asking for it, at create or by edit, is accepted.
+    let (asked, created) =
+        try_create_group(&state, &tenant, &creator, &[&["admin_adds", "true"]]).await;
+    created.expect("create a group that asks for admin_adds");
+    let tags = group_state_tags(&state, &tenant, asked, 39000).await;
+    assert!(has_marker(&tags, "admin_adds"), "{tags:?}");
+    edit_channel(&state, &tenant, &creator, asked, &[&["admin_adds", "true"]])
         .await
         .expect("re-assert admin_adds on a group");
 
@@ -147,8 +151,7 @@ async fn a_group_is_always_open_and_admin_adds() {
             reason,
         );
     }
-    // A label cannot pose as the group type. Its refusal comes before the
-    // creation-off one, so it is the label's own.
+    // A label cannot pose as the group type.
     refused_with(
         try_create_group(&state, &tenant, &creator, &[&["t", "group"]])
             .await
@@ -200,8 +203,7 @@ async fn a_group_is_always_open_and_admin_adds() {
 /// Only people are members: an agent cannot create a group, start one with
 /// an agent in it, or be added with kind:9000, and nobody can be added with
 /// the `bot` role. Only owners and admins add people, and nobody joins on
-/// their own. The create checks (people only, one `channel_type` tag) run
-/// before the creation-off refusal, so each keeps its own reason.
+/// their own.
 /// Mutation: drop `require_people` from the kind:9007 validation, or
 /// `put_error` from `validate_put_user`, or let `create_channel_type` take
 /// the first `channel_type` tag → RED.
@@ -471,10 +473,9 @@ async fn a_group_takes_no_posts() {
 }
 
 /// Two groups never share a name, ignoring case, at create or by rename.
-/// The store refuses a second group's create (a kind:9007 for a group is
-/// refused before it gets there), and kind:9002 refuses the rename through
-/// ingest. A group may share a stream's name, whichever came first, since a
-/// group is mentioned with `@` and a channel with `#`.
+/// Both are client refusals from ingest, not internal errors. A group may
+/// share a stream's name, whichever came first, since a group is mentioned
+/// with `@` and a channel with `#`.
 /// Mutation: drop migration 0122's index, or the `GROUP_NAME_INDEX` arm of
 /// `listed_name_taken`, or the `GroupNameTaken` arms in ingest → RED.
 #[tokio::test]
@@ -489,10 +490,15 @@ async fn group_names_are_unique_among_groups() {
         .await
         .expect("create the first group");
     for taken in [name.to_lowercase(), name.to_uppercase()] {
-        match try_make_group(&state, &tenant, &owner, &taken, &[]).await {
-            Err(buzz_db::DbError::GroupNameTaken(refused)) => assert_eq!(refused, taken),
-            other => panic!("a second group named {taken}: {other:?}"),
-        }
+        let refused = try_make_group(&state, &tenant, &owner, &taken, &[])
+            .await
+            .expect_err("a second group with the name");
+        assert!(
+            refused.contains(&format!(
+                "Rejected(\"invalid: a group named \\\"{taken}\\\""
+            )),
+            "{refused}"
+        );
     }
 
     let other = make_group(&state, &tenant, &owner, &[]).await;
@@ -538,24 +544,92 @@ async fn group_names_are_unique_among_groups() {
         .expect("a group may share a stream's name");
 }
 
-/// While this relay creates no groups, a valid kind:9007 for a group is
-/// refused with the creation-off reason and writes nothing: no channel row,
-/// no stored create event, even when it asks for `admin_adds` or names a
-/// person. A stream create beside it still works.
-/// Mutation: drop the creation-off refusal from ingest → RED.
+/// Anyone can create a group with a kind:9007 and becomes its owner. The
+/// create is stored, the channel row is a group, the creator is its only
+/// owner (kind:39001), and a person the create names starts as a member
+/// (kind:39002).
+/// Mutation: refuse `channel_type=group` on kind:9007, or seat the creator
+/// with another role → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_group_create_is_refused_while_creation_is_off() {
+async fn anyone_creates_a_group_and_owns_it() {
     let state = state().await;
-    let tenant = community(&state, "groups-creation-off").await;
-    let (owner, person) = (Keys::generate(), Keys::generate());
-    let person_hex = person.public_key().to_hex();
+    let tenant = community(&state, "groups-create").await;
+    let (creator, person) = (Keys::generate(), Keys::generate());
+    let (creator_hex, person_hex) = (creator.public_key().to_hex(), person.public_key().to_hex());
+
+    let (group, created) =
+        try_create_group(&state, &tenant, &creator, &[&["p", person_hex.as_str()]]).await;
+    created.expect("anyone can create a group");
+
+    let channel = state
+        .db
+        .get_channel(buzz_db::Scope::Channel(tenant.community(), group))
+        .await
+        .expect("the group's channel row");
+    assert_eq!(channel.channel_type, "group");
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE community_id = $1 AND kind = 9007")
+            .bind(tenant.community().as_uuid())
+            .fetch_one(state.db.pool())
+            .await
+            .expect("count creates");
+    assert_eq!(stored, 1, "the create is stored");
+
+    let tagged = |tags: Vec<Vec<String>>| -> Vec<Vec<String>> {
+        tags.into_iter().filter(|tag| tag[0] == "p").collect()
+    };
+    assert_eq!(
+        tagged(group_state_tags(&state, &tenant, group, 39001).await),
+        [vec![
+            "p".to_string(),
+            creator_hex.clone(),
+            "owner".to_string()
+        ]],
+    );
+    let mut members: Vec<String> = tagged(group_state_tags(&state, &tenant, group, 39002).await)
+        .into_iter()
+        .map(|tag| tag[1].clone())
+        .collect();
+    members.sort();
+    let mut expected = vec![creator_hex, person_hex];
+    expected.sort();
+    assert_eq!(members, expected);
+}
+
+/// With `BUZZ_GROUPS_ENABLED=false`, a valid kind:9007 for a group is refused
+/// with the creation-off reason and writes nothing: no channel row and no
+/// stored create, even when it asks for `admin_adds` or names a person. A
+/// create the shape checks refuse keeps its own reason. A group created
+/// before keeps every rule: it takes no posts, stays open, holds only people,
+/// and its admins still add people and edit it. A stream create still works,
+/// and NIP-11 leaves out `buzz-groups`.
+/// Mutation: drop the `groups_enabled` check from ingest, or from
+/// `nip11_document` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn group_creation_off_refuses_creates_and_keeps_existing_groups_rules() {
+    let on = state().await;
+    let tenant = community(&on, "groups-creation-off").await;
+    let (owner, agent) = person_and_agent(&on, &tenant).await;
+    let person = Keys::generate();
+    let (agent_hex, person_hex) = (agent.public_key().to_hex(), person.public_key().to_hex());
+    let group = make_group(&on, &tenant, &owner, &[]).await;
+    let h = group.to_string();
+
+    let off = {
+        let mut state = (*on).clone();
+        let mut config = (*state.config).clone();
+        config.groups_enabled = false;
+        state.config = Arc::new(config);
+        Arc::new(state)
+    };
     let stored_creates = || async {
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM events WHERE community_id = $1 AND kind = 9007",
         )
         .bind(tenant.community().as_uuid())
-        .fetch_one(state.db.pool())
+        .fetch_one(on.db.pool())
         .await
         .expect("count creates")
     };
@@ -565,12 +639,11 @@ async fn a_group_create_is_refused_while_creation_is_off() {
         &[&["admin_adds", "true"][..]][..],
         &[&["p", person_hex.as_str()][..]][..],
     ] {
-        let (id, created) = try_create_group(&state, &tenant, &owner, extra).await;
+        let (id, created) = try_create_group(&off, &tenant, &owner, extra).await;
         refused_with(created, GROUP_CREATION_OFF);
         assert!(
             matches!(
-                state
-                    .db
+                off.db
                     .get_channel(buzz_db::Scope::Channel(tenant.community(), id))
                     .await,
                 Err(buzz_db::DbError::ChannelNotFound(_))
@@ -578,10 +651,65 @@ async fn a_group_create_is_refused_while_creation_is_off() {
             "{extra:?} left a channel row"
         );
     }
-    assert_eq!(stored_creates().await, 0, "a refused create was stored");
+    assert_eq!(stored_creates().await, 1, "a refused create was stored");
+    refused_with(
+        try_create_group(&off, &tenant, &owner, &[&["visibility", "private"]])
+            .await
+            .1,
+        GROUP_MUST_BE_OPEN,
+    );
 
-    create_channel(&state, &tenant, &owner, &[]).await;
-    assert_eq!(stored_creates().await, 1, "a stream create is stored");
+    refused_with(
+        try_publish(&off, &tenant, &owner, 9, &[&["h", &h]]).await,
+        GROUP_TAKES_NO_POSTS,
+    );
+    refused_with(
+        edit_channel(&off, &tenant, &owner, group, &[&["visibility", "private"]]).await,
+        GROUP_MUST_BE_OPEN,
+    );
+    refused_with(
+        try_publish(
+            &off,
+            &tenant,
+            &owner,
+            9000,
+            &[&["h", &h], &["p", &agent_hex]],
+        )
+        .await,
+        GROUP_PEOPLE_ONLY,
+    );
+    try_publish(
+        &off,
+        &tenant,
+        &owner,
+        9000,
+        &[&["h", &h], &["p", &person_hex]],
+    )
+    .await
+    .expect("an existing group still takes adds");
+    edit_channel(&off, &tenant, &owner, group, &[&["about", "Reviewers"]])
+        .await
+        .expect("an existing group can still be edited");
+
+    create_channel(&off, &tenant, &owner, &[]).await;
+    assert_eq!(stored_creates().await, 2, "a stream create is stored");
+
+    for (state, advertised) in [(&on, true), (&off, false)] {
+        let document = serde_json::to_value(
+            crate::nip11::nip11_document(state, tenant.host())
+                .await
+                .expect("NIP-11 document"),
+        )
+        .expect("serialize NIP-11");
+        let extensions = document["supported_extensions"]
+            .as_array()
+            .expect("supported_extensions");
+        assert_eq!(
+            extensions.contains(&json!("buzz-groups")),
+            advertised,
+            "{extensions:?}"
+        );
+    }
 }
 
 /// A group takes no workflow: a kind:30620 definition naming a group as its
@@ -710,9 +838,8 @@ async fn a_workflow_send_message_is_refused_in_a_group() {
 /// A group is open and its current members are already public in its
 /// kind:39002, so it keeps no kind:40099 join, removal or leave notices:
 /// adding, removing and leaving, by kind:9000, 9001 and 9022, store none, and
-/// neither do a create's initial members (its kind:9007 side effects run
-/// directly, since ingest refuses the create), while the same steps in a
-/// stream store them. The group's `channel_created` notice is unchanged.
+/// neither do a create's initial members, while the same steps in a stream
+/// store them. The group's `channel_created` notice is unchanged.
 /// Mutation: drop the `group` skip from `emit_member_notice`, or make
 /// `persist_put_user`, `persist_remove_user`, `handle_leave_request` or
 /// `handle_create_group` pass `false` for it → RED.
@@ -779,7 +906,7 @@ async fn a_group_stores_no_member_notices() {
             .expect("leave");
     }
 
-    assert_eq!(notices(group).await, Vec::<String>::new());
+    assert_eq!(notices(group).await, ["channel_created"]);
     assert_eq!(
         notices(stream).await,
         [
@@ -794,18 +921,6 @@ async fn a_group_stores_no_member_notices() {
     // the create's side effects announce them.
     let founder = Keys::generate();
     let founded = make_group(&state, &tenant, &owner, &[&founder]).await;
-    let create = EventBuilder::new(Kind::Custom(9007), "")
-        .tags([
-            Tag::parse(["h", founded.to_string().as_str()]).expect("tag"),
-            Tag::parse(["name", "founded"]).expect("tag"),
-            Tag::parse(["channel_type", "group"]).expect("tag"),
-            Tag::parse(["p", founder.public_key().to_hex().as_str()]).expect("tag"),
-        ])
-        .sign_with_keys(&owner)
-        .expect("sign");
-    super::side_effects::handle_side_effects(&tenant, 9007, &create, &state)
-        .await
-        .expect("a group create's side effects");
     assert_eq!(notices(founded).await, ["channel_created"]);
     let founder_hex = founder.public_key().to_hex();
     let founded_stream =

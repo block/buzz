@@ -4,7 +4,6 @@ pub mod user;
 
 use cel_validator::{invalid_expression, refuse_expressions};
 
-use crate::config::RelayScheme;
 use crate::http::{error, AppState};
 use crate::store::{
     ApplyOutcome, IntegrationExpressions, IntegrationView, Mutation, Operation, StoreError,
@@ -78,15 +77,16 @@ struct PutSecretBody {
     secret: String,
 }
 
-fn delivery_url(scheme: RelayScheme, community_host: &str, id: Uuid) -> String {
-    format!("{}://{community_host}/v1/webhooks/{id}", scheme.as_str())
+fn delivery_url(state: &AppState, community_host: &str, id: Uuid) -> String {
+    let host = state.delivery_host(community_host);
+    format!("{}://{host}/v1/webhooks/{id}", state.public_scheme.as_str())
 }
 
 fn integration_json(
     state: &AppState,
     view: IntegrationView,
 ) -> Result<serde_json::Value, StoreError> {
-    let delivery_url = delivery_url(state.public_scheme, &view.community_host, view.id);
+    let delivery_url = delivery_url(state, &view.community_host, view.id);
     let mut body = match serde_json::to_value(view) {
         Ok(serde_json::Value::Object(map)) => map,
         _ => return Err(StoreError::Invalid("integration view is not serializable")),
@@ -128,11 +128,11 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
             }
         }
         Ok(ApplyOutcome::Conflict) => error(StatusCode::CONFLICT, "operation_conflict"),
-        Ok(ApplyOutcome::StaleRevision { current }) => (
+        Ok(ApplyOutcome::StaleRevision { current }) => crate::http::error_with_details(
             StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": "stale_revision", "current": current })),
-        )
-            .into_response(),
+            "stale_revision",
+            serde_json::json!({ "current": current }),
+        ),
         Ok(ApplyOutcome::NotFound) => error(StatusCode::NOT_FOUND, "not_found"),
         Ok(ApplyOutcome::BindingConflict) => error(StatusCode::CONFLICT, "registration_conflict"),
         Ok(ApplyOutcome::MissingChannelExpression) => invalid_expression(

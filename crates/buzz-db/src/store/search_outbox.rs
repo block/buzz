@@ -87,15 +87,20 @@ pub(crate) async fn enable(pool: &PgPool) -> Result<()> {
                       AND column_name = 'generation' \
                 ) \
                 AND to_regclass('public.search_index_version') IS NOT NULL \
-                AND to_regclass('public.search_index_generations') IS NOT NULL",
+                AND EXISTS ( \
+                    SELECT 1 FROM information_schema.columns \
+                    WHERE table_schema = 'public' \
+                      AND table_name = 'search_index_generations' \
+                      AND column_name = 'promoted_at' \
+                )",
     )
     .fetch_one(pool)
     .await?;
     if !exists {
         return Err(crate::DbError::InvalidData(
             "the search_outbox table (with parked_at and generation), search_index_version \
-             sequence or search_index_generations table is missing; run migrations before \
-             enabling search indexing"
+             sequence or search_index_generations table (with promoted_at) is missing; run \
+             migrations before enabling search indexing"
                 .into(),
         ));
     }
@@ -1296,6 +1301,22 @@ pub struct OutboxStats {
     pub lag: std::time::Duration,
 }
 
+/// Outbox readiness snapshot for promoting a `building` generation, from
+/// [`SearchOutboxStore::promote_readiness`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromoteOutboxStatus {
+    /// Unparked outbox rows tagged with the `building` generation, across
+    /// active communities.
+    pub building_queued: i64,
+    /// Parked outbox rows tagged with the `building` generation, across
+    /// active communities. Parked `NULL` rows from before `start` are excluded
+    /// (the parked retry narrows them per generation).
+    pub building_parked: i64,
+    /// Age of the oldest unparked `NULL`-generation row across active
+    /// communities, on the Postgres clock, or `None` if there are none.
+    pub oldest_null_lag: Option<std::time::Duration>,
+}
+
 /// The search indexer's handle to the queue and its backfill, over the
 /// writer pool. Clone is cheap.
 #[derive(Debug, Clone)]
@@ -1377,6 +1398,57 @@ impl SearchOutboxStore {
             depth,
             lag: std::time::Duration::from_secs_f64(lag_seconds.unwrap_or(0.0).max(0.0)),
         })
+    }
+
+    /// Read the outbox state needed by the blue/green `promote` guards for
+    /// `building_generation`: unparked and parked rows tagged with that
+    /// generation (via the partial `search_outbox_generation` index), plus the
+    /// age of the oldest unparked `NULL`-generation row, across active
+    /// communities.
+    pub async fn promote_readiness(&self, building_generation: i64) -> Result<PromoteOutboxStatus> {
+        // scope-lint: fleet: promote checks outbox readiness across all active communities
+        let (building_queued, building_parked, oldest_null_lag_ms): (i64, i64, Option<i64>) =
+            sqlx::query_as(
+                "SELECT \
+                     (SELECT count(*) FROM search_outbox o \
+                      JOIN communities c ON c.id = o.community_id \
+                      WHERE o.generation = $1 AND o.parked_at IS NULL \
+                        AND c.deletion_state = 'active' AND c.deleted_at IS NULL), \
+                     (SELECT count(*) FROM search_outbox o \
+                      JOIN communities c ON c.id = o.community_id \
+                      WHERE o.generation = $1 AND o.parked_at IS NOT NULL \
+                        AND c.deletion_state = 'active' AND c.deleted_at IS NULL), \
+                     (SELECT (EXTRACT(EPOCH FROM now() - min(o.created_at)) * 1000)::bigint \
+                      FROM search_outbox o \
+                      JOIN communities c ON c.id = o.community_id \
+                      WHERE o.generation IS NULL AND o.parked_at IS NULL \
+                        AND c.deletion_state = 'active' AND c.deleted_at IS NULL)",
+            )
+            .bind(building_generation)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(PromoteOutboxStatus {
+            building_queued,
+            building_parked,
+            oldest_null_lag: oldest_null_lag_ms
+                .map(|ms| std::time::Duration::from_millis(u64::try_from(ms).unwrap_or_default())),
+        })
+    }
+
+    /// Count unparked outbox rows tagged for `generation` across active
+    /// communities, using the partial `search_outbox_generation` index.
+    pub async fn generation_queued_count(&self, generation: i64) -> Result<i64> {
+        // scope-lint: fleet: indexer gauge reports stalled-build backlog across all active communities
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM search_outbox o \
+             JOIN communities c ON c.id = o.community_id \
+             WHERE o.generation = $1 AND o.parked_at IS NULL \
+               AND c.deletion_state = 'active' AND c.deleted_at IS NULL",
+        )
+        .bind(generation)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
     }
 
     /// See [`crate::search_backfill::outbox_below`].

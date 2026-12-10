@@ -10,7 +10,7 @@ use crate::signer::MessageSigner;
 use crate::store::Registration;
 use crate::store::{
     DeliveryMode, GroupKeyAction, IntegrationConfig, IntegrationExpressions, Mutation, Operation,
-    Provider, VerifiedOwner,
+    OwnedIntegration, Provider, StoreError, VerifiedOwner,
 };
 use axum::http::{header, Uri};
 use axum::{
@@ -23,7 +23,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 use nostr::{
     nips::nip98::{verify_auth_header, HttpMethod},
     Event, JsonUtil, PublicKey, Timestamp,
@@ -62,6 +62,12 @@ impl UserManagement {
             relay: NetworkRelayClient::new()?,
             lookups: Semaphore::new(32),
         })
+    }
+
+    /// Override the scheme used for signed relay addresses.
+    pub fn with_auth_scheme(mut self, scheme: Option<RelayScheme>) -> Self {
+        self.relay = self.relay.with_auth_scheme(scheme);
+        self
     }
 
     async fn current_profile(&self, url: &Url, agent: PublicKey) -> Result<Option<Event>, ()> {
@@ -274,27 +280,65 @@ async fn list_current(
                 }
             })
             .buffered(4)
-            .try_filter_map(|entry| async move { Ok(entry) })
-            .try_collect::<Vec<_>>()
-            .await?;
+            .try_filter_map(|entry| async move { Ok(entry) });
         // A revoked entry's UUID would disclose its delivery URL even as a cursor.
-        if verified.is_empty() && more {
-            continue;
+        if let Some(page) = owned_page(verified, more, |id| {
+            delivery_url(state, request.community, id)
+        })
+        .await?
+        {
+            return Ok(page);
         }
-        let next = verified.last().filter(|_| more).map(|entry| entry.id);
-        let integrations: Vec<_> = verified
-            .into_iter()
-            .map(|entry| {
-                serde_json::json!({
-                    "id": entry.id,
-                    "source_agent": entry.source_agent,
-                    "provider": entry.provider,
-                    "delivery_url": delivery_url(state.public_scheme, request.community, entry.id),
-                })
-            })
-            .collect();
-        return Ok(serde_json::json!({ "integrations": integrations, "next": next }));
     }
+}
+
+async fn owned_page(
+    entries: impl Stream<Item = Result<OwnedIntegration, Reject>>,
+    mut more: bool,
+    url: impl Fn(Uuid) -> String,
+) -> Result<Option<serde_json::Value>, Reject> {
+    // Buzz's native client caps responses at 64 KiB. Reserve room for the page envelope.
+    const PAGE_BYTES: usize = 64 * 1024 - 128;
+    let mut bytes = 0;
+    let mut last = None;
+    let mut integrations = Vec::new();
+    let mut entries = std::pin::pin!(entries);
+    while let Some(entry) = entries.try_next().await? {
+        let mut summary = serde_json::json!({
+            "id": entry.id,
+            "source_agent": entry.source_agent,
+            "provider": entry.provider,
+            "delivery_url": url(entry.id),
+        });
+        summary["settings"] =
+            serde_json::json!({ "revision": entry.revision, "config": entry.config });
+        let size = serde_json::to_vec(&summary)
+            .map_err(|_| {
+                Reject::Store(StoreError::Invalid(
+                    "integration summary is not serializable",
+                ))
+            })?
+            .len()
+            + 1;
+        if bytes + size > PAGE_BYTES {
+            if last.is_some() {
+                more = true;
+                break;
+            }
+            // Keep a single unusually large configuration listable by older clients.
+            summary["settings"] = serde_json::Value::Null;
+        }
+        bytes += size;
+        last = Some(entry.id);
+        integrations.push(summary);
+    }
+    if integrations.is_empty() && more {
+        return Ok(None);
+    }
+    let next = last.filter(|_| more);
+    Ok(Some(
+        serde_json::json!({ "integrations": integrations, "next": next }),
+    ))
 }
 
 async fn delete(

@@ -16,6 +16,8 @@
 //!                                found   → state accepted
 //!                                missing → Restamp: due now, re-signed fresh
 //!        ▼
+//!   event over MAX_FRAME_BYTES ── state failed, never sent
+//!        ▼
 //!   RelayClient::submit ──▶ Accepted  → state accepted
 //!                       ──▶ Rejected  → state failed
 //!                       ──▶ Retry     → next_attempt_at = backoff(attempts),
@@ -37,7 +39,7 @@ use crate::signer::{Identity, MessageSigner, SignerError};
 use crate::store::{ClaimedMessage, ForwardOutcome, Store, StoreError};
 use crate::worker::{budget_spent, poll_forever, CLAIM_LEASE};
 use chrono::{DateTime, Duration, Utc};
-use nostr::Url;
+use nostr::{JsonUtil, Url};
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
@@ -54,6 +56,16 @@ const BACKOFF: [Duration; 6] = [
 /// `created_at` is more than 15 minutes from its clock, duplicates included;
 /// the margin covers clock skew and the time from claim to send.
 pub const RESTAMP_AFTER: Duration = Duration::minutes(10);
+
+/// The largest signed event sent, measured as the WebSocket message that
+/// carries it: the relay's default limit on one message. A relay closes the
+/// connection on a larger one, which would be retried as a transport failure.
+pub const MAX_FRAME_BYTES: usize = 512 * 1024;
+
+/// The size of the WebSocket message `["EVENT",<event>]`.
+fn frame_bytes(event: &nostr::Event) -> usize {
+    r#"["EVENT",]"#.len() + event.as_json().len()
+}
 
 /// Delay before the next attempt after `attempts` tries so far.
 pub fn next_attempt(attempts: i32, now: DateTime<Utc>) -> DateTime<Utc> {
@@ -191,44 +203,50 @@ impl Sender {
                 Err(outcome) => return outcome,
             },
         };
+        if frame_bytes(&event) > MAX_FRAME_BYTES {
+            let error = format!("signed message exceeds {MAX_FRAME_BYTES} bytes");
+            return failed(None, error);
+        }
+        // A new claimant can take over while the custodian is responding.
+        if message.signed_event.is_none()
+            && matches!(author, Identity::Remote { .. })
+            && !matches!(
+                self.store.save_signed_event(message, &event).await,
+                Ok(true)
+            )
+        {
+            let error = "signed event could not be journaled under this claim".into();
+            return self.retry_or_fail(message, None, error, None);
+        }
         let event_id = event.id.to_hex();
         let started = std::time::Instant::now();
         let result = self.client.submit(&events, &event, &author).await;
         self.submitted(message, event_id, result, started.elapsed().as_secs_f64())
     }
 
-    /// Sign the message as `author`. A custodian's event is journaled before
-    /// its first send, so every retry sends that event instead of signing anew.
+    /// Sign the message as `author`.
     async fn sign(
         &self,
         author: &Identity,
         message: &ClaimedMessage,
     ) -> Result<nostr::Event, ForwardOutcome> {
-        let (custodian, agent) = match author {
+        match author {
             Identity::Local(signer) => {
-                return build_message_event(signer, message).await.map_err(|error| {
+                build_message_event(signer, message).await.map_err(|error| {
                     let error = format!("event signing failed: {error}");
                     self.retry_or_fail(message, None, error, None)
                 })
             }
-            Identity::Remote { custodian, agent } => (custodian, *agent),
-        };
-        let event = match custodian.sign_message(agent, message).await {
-            Ok(event) => event,
-            Err(error @ SignerError::Unconfigured(_)) => {
-                return Err(failed(None, error.to_string()))
-            }
-            Err(error) => return Err(self.retry_or_fail(message, None, error.to_string(), None)),
-        };
-        // A new claimant can take over while the custodian is responding.
-        if !matches!(
-            self.store.save_signed_event(message, &event).await,
-            Ok(true)
-        ) {
-            let error = "signed event could not be journaled under this claim".into();
-            return Err(self.retry_or_fail(message, None, error, None));
+            Identity::Remote { custodian, agent } => custodian
+                .sign_message(*agent, message)
+                .await
+                .map_err(|error| match error {
+                    SignerError::Unconfigured(_) => failed(None, error.to_string()),
+                    SignerError::Unavailable(_) => {
+                        self.retry_or_fail(message, None, error.to_string(), None)
+                    }
+                }),
         }
-        Ok(event)
     }
 
     fn submitted(
