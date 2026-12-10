@@ -847,7 +847,15 @@ pub async fn claim_batch_share(
     skip: &[CommunityId],
     workers: usize,
 ) -> Result<Option<SearchOutboxBatch>> {
-    claim_batch_inner(pool, limit, skip, ClaimMode::Active { workers }, None).await
+    claim_batch_inner(
+        pool,
+        limit,
+        skip,
+        ClaimMode::Active { workers },
+        None,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await
 }
 
 /// [`claim_batch_share`] scoped to the leader's known writable `generations`.
@@ -867,6 +875,7 @@ pub async fn claim_batch_share_for(
         skip,
         ClaimMode::Active { workers },
         Some(generations),
+        crate::observability::WriterOperation::Maintenance,
     )
     .await
 }
@@ -883,7 +892,15 @@ pub async fn claim_parked_batch(
     cooldown: std::time::Duration,
     skip: &[CommunityId],
 ) -> Result<Option<SearchOutboxBatch>> {
-    claim_batch_inner(pool, limit, skip, ClaimMode::Parked { cooldown }, None).await
+    claim_batch_inner(
+        pool,
+        limit,
+        skip,
+        ClaimMode::Parked { cooldown },
+        None,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await
 }
 
 /// [`claim_parked_batch`] scoped to the leader's known writable `generations`.
@@ -900,6 +917,7 @@ pub async fn claim_parked_batch_for(
         skip,
         ClaimMode::Parked { cooldown },
         Some(generations),
+        crate::observability::WriterOperation::Maintenance,
     )
     .await
 }
@@ -931,6 +949,7 @@ async fn claim_batch_inner(
     skip: &[CommunityId],
     mode: ClaimMode,
     known_writable: Option<&[i64]>,
+    operation: crate::observability::WriterOperation,
 ) -> Result<Option<SearchOutboxBatch>> {
     let workers = match mode {
         ClaimMode::Active { workers } => i32::try_from(workers.max(1)).unwrap_or(CLAIM_PARTITIONS),
@@ -999,12 +1018,8 @@ async fn claim_batch_inner(
             return Ok(None);
         };
         let community = CommunityId::from_uuid(id);
-        let Some(mut tx) = crate::begin_community_sweep_transaction(
-            pool,
-            community,
-            crate::observability::WriterOperation::Maintenance,
-        )
-        .await?
+        let Some(mut tx) =
+            crate::begin_community_sweep_transaction(pool, community, operation).await?
         else {
             refused.push(id);
             candidate_attempts += 1;
@@ -1420,6 +1435,9 @@ pub struct PromoteOutboxStatus {
 #[derive(Debug, Clone)]
 pub struct SearchOutboxStore {
     pub(crate) pool: PgPool,
+    /// The pool and operation its checkouts are counted under: the serving
+    /// writer's maintenance, or the search indexer pool's.
+    pub(crate) operation: crate::observability::WriterOperation,
 }
 
 impl crate::Db {
@@ -1427,6 +1445,7 @@ impl crate::Db {
     pub fn search_outbox_store(&self) -> SearchOutboxStore {
         SearchOutboxStore {
             pool: self.pool.clone(),
+            operation: crate::observability::WriterOperation::Maintenance,
         }
     }
 }
@@ -1480,6 +1499,7 @@ impl SearchIndexerPool {
     pub fn search_outbox_store(&self) -> SearchOutboxStore {
         SearchOutboxStore {
             pool: self.pool.clone(),
+            operation: crate::observability::WriterOperation::SearchIndexerMaintenance,
         }
     }
 
@@ -1497,7 +1517,15 @@ impl SearchOutboxStore {
         skip: &[CommunityId],
         workers: usize,
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_batch_share(&self.pool, limit, skip, workers).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Active { workers },
+            None,
+            self.operation,
+        )
+        .await
     }
 
     /// See [`claim_batch_share_for`].
@@ -1508,7 +1536,15 @@ impl SearchOutboxStore {
         workers: usize,
         generations: &[i64],
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_batch_share_for(&self.pool, limit, skip, workers, generations).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Active { workers },
+            Some(generations),
+            self.operation,
+        )
+        .await
     }
 
     /// See [`claim_parked_batch`].
@@ -1518,7 +1554,15 @@ impl SearchOutboxStore {
         cooldown: std::time::Duration,
         skip: &[CommunityId],
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_parked_batch(&self.pool, limit, cooldown, skip).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Parked { cooldown },
+            None,
+            self.operation,
+        )
+        .await
     }
 
     /// See [`claim_parked_batch_for`].
@@ -1529,7 +1573,15 @@ impl SearchOutboxStore {
         skip: &[CommunityId],
         generations: &[i64],
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_parked_batch_for(&self.pool, limit, cooldown, skip, generations).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Parked { cooldown },
+            Some(generations),
+            self.operation,
+        )
+        .await
     }
 
     /// See [`parked_counts`].
@@ -1619,7 +1671,8 @@ impl SearchOutboxStore {
         skip: &[CommunityId],
         generation: i64,
     ) -> Result<Option<crate::search_backfill::BackfillStep>> {
-        crate::search_backfill::step(&self.pool, limit, skip, generation).await
+        crate::search_backfill::step_counted_as(&self.pool, limit, skip, generation, self.operation)
+            .await
     }
 
     /// See [`crate::search_backfill::remaining`].
