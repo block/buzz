@@ -258,6 +258,7 @@ fn content_tags(
             }, match &mention.read {
                 Read::Tag(pk) => member(pk).into_iter().collect(),
                 Read::Shared(pubkeys) => pubkeys.iter().filter_map(|p| member(p)).collect(),
+                Read::Literal { qualifier: Some(hex) } => member(hex).into_iter().collect(),
                 Read::Literal { .. } | Read::Unknown => suggestions(content, at, members).0,
             }
             .into_iter()
@@ -284,6 +285,12 @@ fn content_tags(
             } if member(&hex).is_none() => fixes.push(format!(
                 "'{written} ({hex})' names a pubkey that is not a channel member"
             )),
+            // A qualifier names its member outright.
+            Read::Literal {
+                qualifier: Some(hex),
+            } => fixes.extend(member(&hex).map(|m| {
+                format!("'{written}' would not show as a tag; write {}", m.tagging_name(&index))
+            })),
             Read::Literal { .. } | Read::Unknown => match suggestions(content, at, members) {
                 // Hidden characters after the `@` still make an attempted mention.
                 (named, _) if named.is_empty() && !attempt(&content[at..]).starts_with(mention_render::word) => {}
@@ -2866,7 +2873,7 @@ mod tests {
             (
                 "hi @Ada Quill ({B})",
                 &[],
-                Err("would not show as a tag; write one of @aquill, @Ada Quill ({10 B})"),
+                Err("would not show as a tag; write @Ada Quill ({10 B})"),
             ),
             (
                 "@Sam hi",
