@@ -530,6 +530,13 @@ pub(crate) async fn nip11_document(
             .get_or_insert_default()
             .push("buzz-groups".to_string());
     }
+    // NIP-OA "Group Ownership": the relay serves `POST /agent-bindings`, so a
+    // client can offer delegating an agent to groups.
+    if state.config.agent_bindings {
+        info.supported_extensions
+            .get_or_insert_default()
+            .push("buzz-agent-delegation".to_string());
+    }
     info.webhook_gateway_api = state.config.webhook_gateway_api.clone();
     info.requires_nip_fi = policy.required;
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;
@@ -803,6 +810,40 @@ mod tests {
             assert_eq!(
                 extensions.contains(&serde_json::json!("buzz-groups")),
                 groups_enabled
+            );
+        }
+    }
+
+    // A client offers a shared agent only where NIP-11 advertises
+    // `buzz-agent-delegation`, so it tracks `BUZZ_AGENT_BINDINGS`.
+    #[tokio::test]
+    async fn agent_delegation_is_advertised_only_while_bindings_are_on() {
+        let base = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        base.tenant_host_cache.insert(
+            "relay.example".into(),
+            (
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+                std::time::Instant::now(),
+            ),
+        );
+        for agent_bindings in [true, false] {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.agent_bindings = agent_bindings;
+            state.config = std::sync::Arc::new(config);
+            let document = serde_json::to_value(
+                super::nip11_document(&state, "relay.example")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let extensions = document["supported_extensions"].as_array().unwrap();
+            assert_eq!(
+                extensions.contains(&serde_json::json!("buzz-agent-delegation")),
+                agent_bindings
             );
         }
     }

@@ -144,6 +144,8 @@ A bind is proven by the agent key: its `p` MUST equal the NIP-98 signer.
 The agent MAY send its `auth` tag in the `x-auth-tag` header, which records its owner during admission, before the bind runs.
 A retire is proven by the owner key: the request's signer MUST equal the NIP-98 signer.
 
+A relay that serves the route lists `buzz-agent-delegation` in its NIP-11 `supported_extensions`, so clients offer delegation only where it works.
+
 ### Relay Checks
 
 The relay checks, in one transaction:

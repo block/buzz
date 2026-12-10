@@ -14,6 +14,10 @@ Keep the flag off in production until the relay can limit which owner keys
 may delegate. Today any recorded owner can bind its agent to any live group in
 its community.
 
+While bindings are on, the relay's NIP-11 document lists
+`buzz-agent-delegation` in `supported_extensions`. Clients offer shared agents
+only where it does.
+
 ## Why the order matters
 
 A group archive, restore or delete moves the group's bindings in the same
