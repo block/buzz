@@ -382,7 +382,7 @@ fn continued_username<'m>(rest: &str, members: &'m [Member]) -> Option<(&'m str,
     let len = rest
         .find(|c: char| !(mention_render::word(c) || matches!(c, '-' | '.')))
         .unwrap_or(rest.len());
-    Some((username, rest[..len].trim_end_matches(['-', '.']).len()))
+    Some((username, rest[..len].trim_end_matches('.').len()))
 }
 
 /// `rest` without leading default-ignorable characters.
@@ -2869,6 +2869,11 @@ mod tests {
                 "hi @aquill.dev.",
                 &[],
                 Err("'@aquill.dev' continues the username @aquill"),
+            ),
+            (
+                "hi @aquill-",
+                &[],
+                Err("'@aquill-' continues the username @aquill"),
             ),
             (
                 "hi @Ada Quill ({B})",
