@@ -141,6 +141,14 @@ fn check(seq: i64, by: &str, name: &str, passed: bool) -> EvidenceRow {
     )
 }
 
+/// A complete walk that brings nothing: no signer, and signed-commits holds.
+fn walked() -> RefSignatures {
+    RefSignatures {
+        walk_complete: true,
+        commits: Vec::new(),
+    }
+}
+
 fn review(n: u32) -> Requirement {
     Requirement::Review {
         count: n,
@@ -158,6 +166,8 @@ struct Case {
     rows: Vec<EvidenceRow>,
     approvers: HashMap<String, git_land::KeyFacts>,
     attested: bool,
+    signed: Vec<RefSignatures>,
+    owners: BTreeMap<String, Option<String>>,
 }
 
 impl Case {
@@ -175,9 +185,14 @@ impl Case {
                 .map(|k| (k.to_string(), person("member")))
                 .collect(),
             attested: false,
+            signed: vec![walked()],
+            owners: BTreeMap::new(),
         }
     }
     fn decide(&self) -> Decision {
+        let n = self.updates.len();
+        let mut signed = self.signed.clone();
+        signed.resize(n, walked());
         let pusher = Principal {
             controller: &self.controller,
             key: PUSHER.into(),
@@ -190,6 +205,8 @@ impl Case {
             &pusher,
             &self.updates,
             &vec![Vec::new(); self.updates.len()],
+            &signed,
+            &self.owners,
             self.scan,
             &self.rows,
             &self.approvers,
@@ -656,4 +673,169 @@ fn git_controller_is_independent_of_the_grant_issuer() {
     assert!(!c.lands());
     c.rows = vec![approve(2, BOB)];
     assert!(c.lands());
+}
+
+const AGENT: &str = "66666666666666666666666666666666666666666666666666666666666666ff";
+const C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+const C2: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+
+fn signed_by(outcomes: &[signers::Outcome]) -> RefSignatures {
+    RefSignatures {
+        walk_complete: true,
+        commits: [C1, C2]
+            .iter()
+            .zip(outcomes)
+            .map(|(c, o)| (c.to_string(), o.clone()))
+            .collect(),
+    }
+}
+
+fn verified(key: &str) -> signers::Outcome {
+    signers::Outcome::Verified(key.into())
+}
+
+/// Seeds signer-not-author: a verified signer, and every owner recorded
+/// above it, is the change's author, so neither approves it when someone
+/// else pushes it.
+#[test]
+fn a_signer_and_its_recorded_owners_do_not_approve_what_it_signed() {
+    let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], vec![review(1)])]));
+    c.signed = vec![signed_by(&[verified(ALICE), signers::Outcome::Unverified])];
+    c.rows = vec![approve(1, ALICE)];
+    assert!(!c.lands(), "the signer's approval does not count");
+    c.rows = vec![approve(2, BOB)];
+    assert!(c.lands(), "an independent approval still counts");
+
+    c.signed = vec![signed_by(&[verified(AGENT)])];
+    c.owners = BTreeMap::from([(AGENT.to_string(), Some(BOB.to_string()))]);
+    assert!(
+        !c.lands(),
+        "the signing agent's recorded owner does not approve"
+    );
+    let d = c.decide();
+    let facts = d.counted[MAIN].signatures.as_ref().unwrap();
+    assert_eq!(
+        facts.principals,
+        BTreeSet::from([AGENT.to_string(), BOB.to_string()])
+    );
+    assert_eq!(
+        facts.approval_actors,
+        BTreeMap::from([("2".to_string(), BOB.to_string())])
+    );
+    c.rows = vec![approve(3, ALICE)];
+    assert!(c.lands(), "someone outside the signer's chain approves");
+}
+
+/// A cycle of recorded owners ends; every key on it is excluded.
+#[test]
+fn an_owner_cycle_excludes_each_key_once() {
+    let owners = BTreeMap::from([
+        (AGENT.to_string(), Some(BOB.to_string())),
+        (BOB.to_string(), Some(AGENT.to_string())),
+    ]);
+    assert_eq!(
+        signers::principals(&BTreeSet::from([AGENT.to_string()]), &owners),
+        BTreeSet::from([AGENT.to_string(), BOB.to_string()])
+    );
+}
+
+/// Seeds incomplete-walk-counts: a ref whose walk stopped short, or whose
+/// commit could not be read, may hide a signer, so no approval counts and
+/// signed commits are not shown, while a sibling ref keeps its credit.
+#[test]
+fn an_incomplete_signature_read_counts_no_approval_on_that_ref() {
+    let other = RefUpdate {
+        ref_name: "refs/heads/other".into(),
+        ..ff()
+    };
+    let mut c = Case::new(policy(
+        vec![],
+        vec![rule(&[MAIN, "refs/heads/other"], vec![review(1)])],
+    ));
+    c.updates = vec![ff(), other];
+    c.rows = vec![
+        approve(1, BOB),
+        row(
+            2,
+            BOB,
+            "refs/heads/other",
+            NEW,
+            EvidenceBody::Approval { approved: true },
+        ),
+    ];
+    assert!(c.lands());
+    for stopped in [
+        RefSignatures {
+            walk_complete: false,
+            commits: Vec::new(),
+        },
+        signed_by(&[verified(ALICE), signers::Outcome::Unreadable]),
+    ] {
+        c.signed = vec![stopped, walked()];
+        assert!(!c.lands(), "{:?}", c.signed[0]);
+        let d = c.decide();
+        assert!(d.counted[MAIN].evidence.is_empty());
+        assert_eq!(
+            d.counted[MAIN].signatures.as_ref().unwrap().status,
+            gate::Signatures::Incomplete
+        );
+        assert_eq!(
+            d.counted["refs/heads/other"].evidence,
+            BTreeSet::from(["2".to_string()]),
+            "the sibling ref's walk was its own"
+        );
+    }
+}
+
+/// Seeds unsigned-lands-under-signed-rule. With no such rule an unsigned
+/// commit lands as before.
+#[test]
+fn signed_commits_needs_every_gained_commit_verified() {
+    let p = || {
+        policy(
+            vec![],
+            vec![rule(&[MAIN], vec![Requirement::SignedCommits])],
+        )
+    };
+    let mut c = Case::new(p());
+    c.signed = vec![signed_by(&[verified(ALICE), verified(BOB)])];
+    assert!(c.lands(), "every commit signed, by anyone");
+    assert!(
+        c.decide().counted[MAIN]
+            .signatures
+            .as_ref()
+            .unwrap()
+            .requires_signed
+    );
+    c.signed = vec![walked()];
+    assert!(c.lands(), "a complete walk that brings nothing");
+    for (outcomes, why) in [
+        (
+            vec![verified(ALICE), signers::Outcome::Unverified],
+            "one commit unsigned or badly signed",
+        ),
+        (
+            vec![verified(ALICE), signers::Outcome::Unreadable],
+            "one commit unreadable",
+        ),
+    ] {
+        c.signed = vec![signed_by(&outcomes)];
+        assert!(!c.lands(), "{why}");
+    }
+    c.signed = vec![RefSignatures {
+        walk_complete: false,
+        commits: Vec::new(),
+    }];
+    assert!(!c.lands(), "a walk over budget");
+
+    let mut c = Case::new(policy(vec![], vec![]));
+    c.signed = vec![signed_by(&[signers::Outcome::Unverified])];
+    assert!(c.lands(), "without the rule an unsigned commit lands");
+    assert!(
+        !c.decide().counted[MAIN]
+            .signatures
+            .as_ref()
+            .unwrap()
+            .requires_signed
+    );
 }

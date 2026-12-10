@@ -271,14 +271,28 @@ pub(super) async fn land(
             })),
             "authority_version": version,
             "reasons": reasons,
-            "counted": counted.iter().map(|(r, c): (&String, &Counted)| (r.clone(), json!({
-                "evidence": c.evidence, "checks": c.checks,
-            }))).collect::<serde_json::Map<_, _>>(),
+            "counted": counted.iter().map(|(r, c): (&String, &Counted)| {
+                let mut entry = json!({"evidence": c.evidence, "checks": c.checks});
+                // Present only when there is something to say, so a complete
+                // push of unsigned commits keeps the receipt it always had.
+                if let Some(s) = &c.signatures {
+                    let signers = s.read.keys();
+                    if !signers.is_empty() {
+                        entry["signers"] = json!(signers);
+                    }
+                    if s.status == buzz_git_gate::Signatures::Incomplete {
+                        entry["signatures_complete"] = json!(false);
+                    }
+                }
+                (r.clone(), entry)
+            }).collect::<serde_json::Map<_, _>>(),
         }),
     };
     if let Some(brought) = change.brought {
         entry.detail["brought"] = json!(brought);
     }
+    // The trace's receipt is the detail written, not what was decided.
+    let receipt = trace.observed().then(|| entry.detail.clone());
     buzz_audit::AuditService::log_in_transaction_before(&mut tx, entry, None)
         .await
         .map_err(|e| {
@@ -288,7 +302,7 @@ pub(super) async fn land(
     tx.commit()
         .await
         .map_err(|e| outcome_unknown(e, &verdict))?;
-    trace.receipts();
+    trace.receipts(receipt.as_ref());
     if let (Some(notice), Some(stored)) = (&change.notice, stored) {
         crate::handlers::event::deliver_relay_event(state, notice.tenant, &stored).await;
     }
@@ -953,7 +967,11 @@ struct Trace<'a> {
     refs: Vec<(String, String)>,
     repo: String,
     actor: String,
-    decided: std::cell::RefCell<Vec<(String, trace::LandVerdict, Counted)>>,
+    /// The change moves only `HEAD`, so `refs` is that pseudo-ref.
+    refs_are_head: bool,
+    /// Each ref decided, its verdict and whether its signature facts
+    /// were read.
+    decided: std::cell::RefCell<Vec<(String, trace::LandVerdict, bool)>>,
 }
 
 mod trace_id {
@@ -978,12 +996,17 @@ impl<'a> Trace<'a> {
             refs,
             repo: change.repo.to_string(),
             actor: hex::encode(change.actor),
+            refs_are_head: change.updates.is_empty(),
             decided: Default::default(),
         }
     }
 
     fn record(&self, action: LandAction) {
         self.tracer.record(LandStep::new(action));
+    }
+
+    fn observed(&self) -> bool {
+        self.tracer.enabled()
     }
 
     fn decide(
@@ -1003,12 +1026,29 @@ impl<'a> Trace<'a> {
                 trace::LandVerdict::Deny
             };
             let c = counted.get(git_ref).cloned().unwrap_or_default();
+            let signatures = match (&c.signatures, self.refs_are_head) {
+                (Some(facts), _) => Some(signature_decision(facts)),
+                // A default-branch change brings no commits and has no rules.
+                (None, true) => Some((BTreeMap::new(), head_read())),
+                (None, false) => None,
+            };
             self.decided
                 .borrow_mut()
-                .push((git_ref.clone(), verdict, c.clone()));
+                .push((git_ref.clone(), verdict, signatures.is_some()));
             if !self.tracer.enabled() {
                 continue;
             }
+            let signatures = match signatures {
+                Some((commits, decision)) => {
+                    self.record(LandAction::CommitsVerified {
+                        push: self.push.clone(),
+                        git_ref: git_ref.clone(),
+                        commits,
+                    });
+                    decision
+                }
+                None => trace::SignatureDecision::Unavailable,
+            };
             self.record(LandAction::Decide {
                 push: self.push.clone(),
                 repo: buzz_conformance::OpaqueId(self.repo.clone()),
@@ -1020,6 +1060,7 @@ impl<'a> Trace<'a> {
                 valid_until: valid_until.and_then(|t| u64::try_from(t.timestamp_millis()).ok()),
                 evidence: opaque(&c.evidence),
                 checks: opaque(&c.checks),
+                signatures,
             });
         }
     }
@@ -1051,20 +1092,110 @@ impl<'a> Trace<'a> {
         });
     }
 
-    /// Recorded after commit: a receipt exists only once it is durable.
-    fn receipts(&self) {
-        if !self.tracer.enabled() {
+    /// Recorded after commit, from the detail written: a receipt exists
+    /// only once it is durable, and says only what was stored.
+    fn receipts(&self, detail: Option<&serde_json::Value>) {
+        let Some(detail) = detail else {
             return;
-        }
-        for (git_ref, verdict, c) in self.decided.borrow().iter() {
+        };
+        for (git_ref, verdict, read) in self.decided.borrow().iter() {
+            let counted = &detail["counted"][git_ref];
+            let ids = |field: &str| -> std::collections::BTreeSet<String> {
+                counted[field]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            };
             self.record(LandAction::Receipt {
                 push: self.push.clone(),
                 git_ref: git_ref.clone(),
                 verdict: *verdict,
-                evidence: opaque(&c.evidence),
-                checks: opaque(&c.checks),
+                evidence: opaque(&ids("evidence")),
+                checks: opaque(&ids("checks")),
+                signers: ids("signers")
+                    .into_iter()
+                    .map(buzz_conformance::ActorLabel)
+                    .collect(),
+                // Written only when false; facts never read prove nothing.
+                signatures_complete: *read
+                    && counted["signatures_complete"].as_bool() != Some(false),
             });
         }
+    }
+}
+
+/// One ref's signature facts as the trace's verification map and decision.
+fn signature_decision(
+    facts: &super::gate::SignatureFacts,
+) -> (
+    BTreeMap<buzz_conformance::OpaqueId, trace::CommitVerification>,
+    trace::SignatureDecision,
+) {
+    use buzz_conformance::{ActorLabel, OpaqueId};
+    let commits = facts
+        .read
+        .commits
+        .iter()
+        .map(|(oid, outcome)| {
+            let verification = match outcome {
+                super::signers::Outcome::Unreadable => trace::CommitVerification::Unreadable,
+                super::signers::Outcome::Unverified => trace::CommitVerification::Unverified,
+                super::signers::Outcome::Verified(key) => trace::CommitVerification::Verified {
+                    signer: ActorLabel(key.clone()),
+                },
+            };
+            (OpaqueId(oid.clone()), verification)
+        })
+        .collect();
+    let decision = trace::SignatureDecision::Read {
+        introduced: facts
+            .read
+            .commits
+            .iter()
+            .map(|(oid, _)| OpaqueId(oid.clone()))
+            .collect(),
+        walk_complete: facts.read.walk_complete,
+        requires_signed: facts.requires_signed,
+        status: match facts.status {
+            buzz_git_gate::Signatures::AllSigned => trace::SignatureStatus::AllSigned,
+            buzz_git_gate::Signatures::SomeUnsigned => trace::SignatureStatus::Unsigned,
+            buzz_git_gate::Signatures::Incomplete => trace::SignatureStatus::Incomplete,
+        },
+        signers: facts.principals.iter().cloned().map(ActorLabel).collect(),
+        approval_actors: facts
+            .approval_actors
+            .iter()
+            .map(|(seq, actor)| (OpaqueId(seq.clone()), ActorLabel(actor.clone())))
+            .collect(),
+        owners: facts
+            .owners
+            .iter()
+            .map(|(key, owner)| {
+                let owner = match owner {
+                    Some(owner) => trace::RecordedOwner::Owned {
+                        owner: ActorLabel(owner.clone()),
+                    },
+                    None => trace::RecordedOwner::Unowned,
+                };
+                (ActorLabel(key.clone()), owner)
+            })
+            .collect(),
+    };
+    (commits, decision)
+}
+
+/// The metadata pseudo-ref `HEAD`: an empty, complete read with no rules.
+fn head_read() -> trace::SignatureDecision {
+    trace::SignatureDecision::Read {
+        introduced: Default::default(),
+        walk_complete: true,
+        requires_signed: false,
+        status: trace::SignatureStatus::AllSigned,
+        signers: Default::default(),
+        approval_actors: Default::default(),
+        owners: Default::default(),
     }
 }
 

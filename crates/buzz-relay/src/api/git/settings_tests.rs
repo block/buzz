@@ -1893,6 +1893,12 @@ mod external_infra {
             )
             .await
             .unwrap();
+            let signatures = super::super::super::signers::read(
+                &self.state.git_signers,
+                push.path(),
+                &brought.per_ref,
+            )
+            .await;
             let pusher = pusher.public_key().to_bytes();
             let verdict = super::super::super::land::land(
                 &self.state,
@@ -1918,7 +1924,8 @@ mod external_infra {
                         &repo,
                         &pusher,
                         &updates,
-                        brought.per_ref.as_deref(),
+                        &brought.per_ref,
+                        &signatures,
                         scan.verdict,
                         issuer_until.is_some(),
                     )
@@ -5774,8 +5781,9 @@ mod external_infra {
         .await
         .unwrap();
         assert_eq!(attribution.brought, Some(vec![]));
-        assert!(
-            attribution.per_ref.is_none(),
+        assert_eq!(
+            attribution.per_ref,
+            vec![None],
             "a new ref also uses the conservative reviewer fallback"
         );
         assert_eq!(
@@ -5803,6 +5811,332 @@ mod external_infra {
         assert_eq!(
             f.land_push_as(&f.owner, &push, &parent).await,
             Verdict::Landed
+        );
+    }
+
+    /// Sign the commit `oid` in `path` as NIP-GS does, from the spec rather
+    /// than the signer under test, and store it; `tamper` changes the
+    /// message after signing. Returns the signed commit's ID.
+    async fn nip_gs_sign(
+        path: &std::path::Path,
+        signer: &Keys,
+        oid: &str,
+        oa: Option<[String; 3]>,
+        tamper: bool,
+    ) -> String {
+        let object = git(path, &["cat-file", "commit", oid]).await;
+        let t = 1_800_000_000u64;
+        let mut hash = Sha256::new();
+        hash.update(format!("nostr:git:v1:{t}:"));
+        for part in oa.iter().flatten() {
+            hash.update(format!("{part}:"));
+        }
+        hash.update(object.as_bytes());
+        let digest: [u8; 32] = hash.finalize().into();
+        let sig = signer.sign_schnorr(&nostr::secp256k1::Message::from_digest(digest));
+        let pk = signer.public_key().to_hex();
+        let envelope = match &oa {
+            Some([o, c, s]) => {
+                format!(r#"{{"v":1,"pk":"{pk}","sig":"{sig}","t":{t},"oa":["{o}","{c}","{s}"]}}"#)
+            }
+            None => format!(r#"{{"v":1,"pk":"{pk}","sig":"{sig}","t":{t}}}"#),
+        };
+        let armor = base64::engine::general_purpose::STANDARD.encode(envelope);
+        let (headers, message) = object.split_once("\n\n").unwrap();
+        let message = if tamper {
+            format!("{message}tampered\n")
+        } else {
+            message.to_string()
+        };
+        let signed = format!(
+            "{headers}\ngpgsig -----BEGIN SIGNED MESSAGE-----\n {armor}\n -----END SIGNED MESSAGE-----\n\n{message}"
+        );
+        let mut command = tokio::process::Command::new("git");
+        command
+            .current_dir(path)
+            .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        super::super::super::transport::harden_git_env(&mut command);
+        let mut child = command.spawn().unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut child.stdin.take().unwrap(), signed.as_bytes())
+            .await
+            .unwrap();
+        let out = child.wait_with_output().await.unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// The signed-commits lap at the land, two clients and real objects,
+    /// each trace replayed by the land model: A signs and B pushes, so A's
+    /// approval does not count, nor that of the recorded owner of an agent
+    /// that signed; an unsigned or badly signed commit is refused under
+    /// `signed_commits`; a valid signature whose owner attestation is
+    /// invalid names only its signer; and without the rule an unsigned
+    /// commit lands as before, with the receipt it always had.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn signed_commits_at_the_land() {
+        use super::super::super::land::{coordinate, Verdict};
+        use buzz_conformance::git_land::{check_land_trace, LandAction};
+        use buzz_core::governance::{Evidence, EvidenceBody};
+        let mut f = Fixture::new().await;
+        let tracer = Arc::new(VecLandTracer::default());
+        let mut state = (*f.state).clone();
+        state.land_tracer = tracer.clone();
+        f.state = Arc::new(state);
+        let owner = f.owner.public_key().to_hex();
+        let repo = coordinate(&owner, &f.repo);
+        let community = f.tenant.community();
+        let rules = r#"{"version":1,"body":{"type":"rules","rules":[
+            {"id":"signed","refs":["refs/heads/main"],"labels":{},"require":[{"type":"review","count":1,"group":null},{"type":"signed_commits"}]},
+            {"id":"review","refs":["refs/heads/plain"],"labels":{},"require":[{"type":"review","count":1,"group":null}]}]}}"#;
+        f.govern(
+            &f.owner,
+            &format!("rules:{repo}"),
+            &buzz_core::governance::ExpectedHead::Absent,
+            rules,
+        )
+        .await;
+        let _ = f.snapshot().await;
+        // A signs, B pushes, C reviews independently.
+        let (a, b, c) = (&f.member, &f.owner, &f.maintainer);
+        let (f, owner, repo) = (&f, &owner, &repo);
+
+        let hydrate = || async {
+            super::super::super::hydrate::hydrate_for_write(
+                &f.state.git_store,
+                &f.tenant,
+                owner,
+                &f.repo,
+                super::super::super::hydrate::HydrationOptions {
+                    pack_cache: &f.state.git_pack_cache,
+                    scratch_dir: f.scratch.path(),
+                    max_pack_bytes: 4 * 1024 * 1024,
+                    max_repo_bytes: 8 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap()
+        };
+        let commit = |path: std::path::PathBuf, parent: String, msg: &'static str| async move {
+            let oid = git(
+                &path,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit-tree",
+                    &format!("{parent}^{{tree}}"),
+                    "-p",
+                    &parent,
+                    "-m",
+                    msg,
+                ],
+            )
+            .await;
+            oid.trim().to_string()
+        };
+        let approve = |keys: &Keys, git_ref: &str, head: &str, base: &str| {
+            let event = Evidence {
+                community: *community.as_uuid(),
+                repo: repo.to_string(),
+                git_ref: git_ref.into(),
+                head: head.into(),
+                base: base.into(),
+                body: EvidenceBody::Approval { approved: true },
+            }
+            .builder()
+            .unwrap()
+            .sign_with_keys(keys)
+            .unwrap();
+            let auth = crate::handlers::ingest::IngestAuth::Http {
+                pubkey: keys.public_key(),
+                scopes: vec![buzz_auth::Scope::ReposWrite],
+                auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+                issuer: None,
+            };
+            let (state, tenant) = (f.state.clone(), f.tenant.clone());
+            async move {
+                crate::handlers::ingest::ingest_event(&state, &tenant, event, auth)
+                    .await
+                    .unwrap();
+            }
+        };
+        let receipt = || async {
+            let detail: serde_json::Value = sqlx::query_scalar(
+                "SELECT detail FROM audit_log WHERE community_id=$1 AND object_id=$2 \
+                 AND action IN ('git_landed','git_refused') ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(community.as_uuid())
+            .bind(repo.to_string())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            detail
+        };
+        // Each land's trace replays, and carries the signature facts.
+        let replayed = || {
+            let trace = tracer.take();
+            check_land_trace(&trace, &["commits_verified", "decide", "receipt"]).unwrap();
+            trace
+        };
+        let (push, parent) = hydrate().await;
+        let base = git(push.path(), &["rev-parse", "refs/heads/main"]).await;
+        let base = base.trim().to_string();
+
+        // Compatibility: no rule, and review without signed_commits.
+        let u = commit(push.path().into(), base.clone(), "unsigned").await;
+        git(push.path(), &["update-ref", "refs/heads/open", &u]).await;
+        assert_eq!(f.land_push_as(b, &push, &parent).await, Verdict::Landed);
+        replayed();
+        let (push, parent) = hydrate().await;
+        git(push.path(), &["update-ref", "refs/heads/plain", &u]).await;
+        approve(
+            c,
+            "refs/heads/plain",
+            &u,
+            "0000000000000000000000000000000000000000",
+        )
+        .await;
+        assert_eq!(f.land_push_as(b, &push, &parent).await, Verdict::Landed);
+        replayed();
+        let plain = receipt().await["counted"]["refs/heads/plain"].clone();
+        assert_eq!(
+            plain.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["checks", "evidence"],
+            "a complete unsigned push keeps the receipt it always had"
+        );
+        // A signed commit with independent review and no signed_commits.
+        let (push, parent) = hydrate().await;
+        let s = commit(push.path().into(), u.clone(), "signed on plain").await;
+        let s = nip_gs_sign(push.path(), a, &s, None, false).await;
+        git(push.path(), &["update-ref", "refs/heads/plain", &s]).await;
+        approve(a, "refs/heads/plain", &s, &u).await;
+        assert!(
+            matches!(f.land_push_as(b, &push, &parent).await, Verdict::Refused(_)),
+            "the signer does not approve its own commit, signed rule or not"
+        );
+        replayed();
+        approve(c, "refs/heads/plain", &s, &u).await;
+        assert_eq!(f.land_push_as(b, &push, &parent).await, Verdict::Landed);
+        replayed();
+        assert_eq!(
+            receipt().await["counted"]["refs/heads/plain"]["signers"],
+            json!([a.public_key().to_hex()])
+        );
+
+        // Under signed_commits: unsigned, then badly signed, are refused.
+        let (push, parent) = hydrate().await;
+        let x = commit(push.path().into(), base.clone(), "unsigned main").await;
+        git(push.path(), &["update-ref", "refs/heads/main", &x]).await;
+        approve(c, "refs/heads/main", &x, &base).await;
+        assert!(matches!(
+            f.land_push_as(b, &push, &parent).await,
+            Verdict::Refused(_)
+        ));
+        replayed();
+        let bad = nip_gs_sign(push.path(), a, &x, None, true).await;
+        git(push.path(), &["update-ref", "refs/heads/main", &bad]).await;
+        approve(c, "refs/heads/main", &bad, &base).await;
+        assert!(
+            matches!(f.land_push_as(b, &push, &parent).await, Verdict::Refused(_)),
+            "a signature that does not verify over the commit proves nothing"
+        );
+        replayed();
+        assert!(receipt().await["counted"]["refs/heads/main"]
+            .get("signers")
+            .is_none());
+
+        // A signs, B pushes: A's approval does not count, C's does.
+        let good = nip_gs_sign(push.path(), a, &x, None, false).await;
+        git(push.path(), &["update-ref", "refs/heads/main", &good]).await;
+        approve(a, "refs/heads/main", &good, &base).await;
+        assert!(matches!(
+            f.land_push_as(b, &push, &parent).await,
+            Verdict::Refused(_)
+        ));
+        let refused = replayed();
+        approve(c, "refs/heads/main", &good, &base).await;
+        assert_eq!(f.land_push_as(b, &push, &parent).await, Verdict::Landed);
+        replayed();
+        assert_eq!(
+            receipt().await["counted"]["refs/heads/main"]["signers"],
+            json!([a.public_key().to_hex()])
+        );
+        // Seed signer-not-author on the live trace: a gate that excluded no
+        // signer fails replay, and so does a decision with no verification.
+        let mut unexcluded = refused.clone();
+        for step in &mut unexcluded {
+            if let LandAction::Decide {
+                signatures: buzz_conformance::git_land::SignatureDecision::Read { signers, .. },
+                ..
+            } = &mut step.action
+            {
+                assert!(!signers.is_empty());
+                signers.clear();
+            }
+        }
+        assert!(check_land_trace(&unexcluded, &["decide", "receipt"]).is_err());
+        let dropped: Vec<_> = refused
+            .into_iter()
+            .filter(|s| !matches!(s.action, LandAction::CommitsVerified { .. }))
+            .collect();
+        assert!(check_land_trace(&dropped, &["decide", "receipt"]).is_err());
+
+        // An agent A owns signs: A is its recorded owner and does not count.
+        let agent = Keys::generate();
+        f.add(&agent).await;
+        assert!(f
+            .state
+            .db
+            .set_agent_owner(
+                Scope::Home(community),
+                agent.public_key().as_bytes(),
+                a.public_key().as_bytes()
+            )
+            .await
+            .unwrap());
+        let (push, parent) = hydrate().await;
+        let y = commit(push.path().into(), good.clone(), "agent").await;
+        let y = nip_gs_sign(push.path(), &agent, &y, None, false).await;
+        git(push.path(), &["update-ref", "refs/heads/main", &y]).await;
+        approve(a, "refs/heads/main", &y, &good).await;
+        assert!(
+            matches!(f.land_push_as(b, &push, &parent).await, Verdict::Refused(_)),
+            "the signing agent's recorded owner does not approve"
+        );
+        replayed();
+
+        // A valid signature with an invalid owner attestation naming A: the
+        // signer is the stranger alone, so A is independent and counts.
+        let stranger = Keys::generate();
+        let forged = a
+            .sign_schnorr(&nostr::secp256k1::Message::from_digest([7; 32]))
+            .to_string();
+        let z = commit(push.path().into(), good.clone(), "attested").await;
+        let z = nip_gs_sign(
+            push.path(),
+            &stranger,
+            &z,
+            Some([a.public_key().to_hex(), String::new(), forged]),
+            false,
+        )
+        .await;
+        let object = git(push.path(), &["cat-file", "commit", &z]).await;
+        let verified = git_sign_nostr::verify::verify_commit(object.as_bytes()).unwrap();
+        assert!(matches!(
+            verified.owner.unwrap().status,
+            git_sign_nostr::verify::OwnerStatus::InvalidSignature(_)
+        ));
+        git(push.path(), &["update-ref", "refs/heads/main", &z]).await;
+        approve(a, "refs/heads/main", &z, &good).await;
+        assert_eq!(f.land_push_as(b, &push, &parent).await, Verdict::Landed);
+        replayed();
+        assert_eq!(
+            receipt().await["counted"]["refs/heads/main"]["signers"],
+            json!([stranger.public_key().to_hex()])
         );
     }
 

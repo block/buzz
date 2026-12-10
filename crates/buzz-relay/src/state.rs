@@ -1745,6 +1745,9 @@ pub struct AppState {
     /// Object storage remains authoritative; this only avoids repeated reads
     /// and index generation for content-addressed packs.
     pub git_pack_cache: Arc<crate::api::git::pack_cache::GitPackCache>,
+    /// Who signed each commit object, by id: object facts only, never who
+    /// may act on them.
+    pub(crate) git_signers: Arc<crate::api::git::signers::Cache>,
     /// Audio relay room manager — tracks active huddle audio rooms.
     pub audio_rooms: Arc<AudioRoomManager>,
     /// Set to `true` on SIGTERM — readiness probe returns 503.
@@ -2112,6 +2115,7 @@ impl AppState {
             )),
             git_store,
             git_pack_cache,
+            git_signers: Arc::new(crate::api::git::signers::Cache::new()),
             audio_rooms: Arc::new(AudioRoomManager::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
             dependency_diagnostics: Arc::new(crate::readiness::DependencyDiagnostics::default()),

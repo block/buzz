@@ -45,6 +45,8 @@ tokio-util = { workspace = true, features = ["io"] }
 tower = { workspace = true }
 tower-http = { workspace = true }
 nostr = { workspace = true }
+# NIP-GS commit signature verification at the land.
+git-sign-nostr = { path = "../git-sign-nostr" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_urlencoded = "0.7"

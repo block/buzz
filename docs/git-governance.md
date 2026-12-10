@@ -237,6 +237,14 @@ when restoring or migrating it. An alias at an existing tip brings no
 commits. If the last ref reaching a commit was deleted, a later push that
 makes it reachable again records its pusher. Older receipts can attribute
 an alias creator and still exclude that reviewer. They are kept as written.
+A signer is the author of what it signed. Each ref's entry in `counted`
+names the keys whose NIP-GS signature verified on a commit the ref gained,
+as `signers`, and an approval by one of them, or by an owner the relay has
+recorded above one, does not count for that ref. An owner attestation in a
+signature names nobody here. When the relay could not list or read every
+gained commit, the entry says `signatures_complete: false` and no approval
+counts for that ref. A push of unsigned commits whose read was complete has
+the receipt it had before signatures were read.
 When a push makes more than 10,000 commits newly reachable, its receipt
 omits `brought`. Later reviews in that repository exclude the pusher and
 its owners for every commit, including commits on other refs.
@@ -295,7 +303,9 @@ the same function bodies that Verus checks. The relay builds the `Input` in
 SQL authorization and admission, owner resolution, live grants, evidence
 selection and the newest approval per signer, ref, head and base, NIP-FI
 classification, rule expansion, Git ancestry and fast-forward detection, the
-secret scan, and commit attribution (`introducers`). A fact the `Input` has
+secret scan, commit attribution (`introducers`), commit signature
+verification and its object cache (`signers`), and signer ownership
+(`owner_edges`). A fact the `Input` has
 no field for cannot change the verdict. A fact it carries wrongly is not
 caught by the proof. `KeyFacts::who` holds one `Owner`, so the input
 describes at most one level of ownership. The TLA+ model's `TypeOK` makes

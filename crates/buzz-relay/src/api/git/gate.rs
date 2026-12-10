@@ -5,7 +5,7 @@
 //! ```text
 //!   floor, trusted, labels:<repo>, rules:<repo>  ─┐
 //!   evidence (approvals, checks) for the new tips ─┼─► intern ─► Input ─► decide
-//!   pusher's and approvers' facts, read now       ─┘
+//!   pusher's, approvers' and signers' facts, now  ─┘
 //! ```
 //!
 //! The announcement's `buzz-protect` rules are not translated: the caller
@@ -26,6 +26,7 @@ use buzz_db::{CommunityTx, DbError};
 use buzz_git_gate as gate;
 
 use super::land::Authority;
+use super::signers::{self, RefSignatures};
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
@@ -133,6 +134,28 @@ pub(super) struct Counted {
     pub evidence: BTreeSet<String>,
     /// The newest trusted passing result for each check its rules require.
     pub checks: BTreeSet<String>,
+    /// The signature facts the gate was given for this ref; `None` when
+    /// it was refused before they were read.
+    pub signatures: Option<SignatureFacts>,
+}
+
+/// What the gate was told of one ref's gained commits' signatures, and the
+/// snapshot it came from, for the receipt and the conformance trace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SignatureFacts {
+    /// The walk and each commit's outcome (`super::signers`).
+    pub read: RefSignatures,
+    /// A rule in force for the ref requires signed commits.
+    pub requires_signed: bool,
+    /// The status the gate was given.
+    pub status: gate::Signatures,
+    /// The signer exclusions the gate was given: each verified signer and
+    /// every owner recorded above it.
+    pub principals: BTreeSet<String>,
+    /// Each candidate approval's audit sequence and its producer.
+    pub approval_actors: BTreeMap<String, String>,
+    /// The recorded owner of every key above, as read for this decision.
+    pub owners: BTreeMap<String, Option<String>>,
 }
 
 /// The governed verdict for a push, with what each ref relied on.
@@ -163,7 +186,8 @@ pub(super) async fn push(
     repo: &RepoCoordinate,
     actor: &[u8],
     updates: &[RefUpdate],
-    brought: Option<&[Vec<String>]>,
+    brought: &[Option<Vec<String>>],
+    signed: &[RefSignatures],
     scan: gate::Scan,
     attested: bool,
 ) -> Result<Decision, axum::response::Response> {
@@ -184,6 +208,7 @@ pub(super) async fn push(
         actor,
         updates,
         brought,
+        signed,
         scan,
         authority.open,
         attested,
@@ -211,14 +236,9 @@ pub(super) async fn push(
     })
 }
 
-fn evidence_subject<'a>(
-    policy: &'a Policy,
-    update: &'a RefUpdate,
-) -> Option<buzz_db::git_evidence::DecisionSubject<'a>> {
-    if update.new_oid == ZERO_OID {
-        return None;
-    }
-    let rules = policy
+/// The floor and repo rules in force for `update`'s ref.
+fn applicable<'a>(policy: &'a Policy, update: &'a RefUpdate) -> impl Iterator<Item = &'a DocRule> {
+    policy
         .floor
         .value
         .0
@@ -234,10 +254,19 @@ fn evidence_subject<'a>(
                 .iter()
                 .filter_map(|p| RefPattern::parse(p).ok())
                 .any(|p| p.matches(&update.ref_name))
-        });
+        })
+}
+
+fn evidence_subject<'a>(
+    policy: &'a Policy,
+    update: &'a RefUpdate,
+) -> Option<buzz_db::git_evidence::DecisionSubject<'a>> {
+    if update.new_oid == ZERO_OID {
+        return None;
+    }
     let mut reviews = false;
     let mut checks = BTreeMap::new();
-    for requirement in rules.flat_map(|r| &r.require) {
+    for requirement in applicable(policy, update).flat_map(|r| &r.require) {
         match requirement {
             Requirement::Review { .. } => reviews = true,
             Requirement::Check { name } => {
@@ -258,7 +287,8 @@ fn evidence_subject<'a>(
 }
 
 /// Decide `updates` by `actor` under the governance read in `tx`.
-/// `scan` is the secret scan of what the push brings (`super::scan`);
+/// `scan` is the secret scan of what the push brings (`super::scan`) and
+/// `signed` who signed each ref's gained commits (`super::signers`);
 /// `open` is whether the community admits non-members; `attested` is whether
 /// the community enforces NIP-FI, so a human slot needs a verified person.
 #[allow(clippy::too_many_arguments)]
@@ -268,7 +298,8 @@ pub(super) async fn decide(
     repo: &RepoCoordinate,
     actor: &[u8],
     updates: &[RefUpdate],
-    brought: Option<&[Vec<String>]>,
+    brought: &[Option<Vec<String>>],
+    signed: &[RefSignatures],
     scan: gate::Scan,
     open: bool,
     attested: bool,
@@ -302,29 +333,31 @@ pub(super) async fn decide(
         facts: &authority.facts,
         grant: authority.grant,
     };
-    let authors = if let Some(brought) = brought {
-        if brought.len() != updates.len() {
-            return Err(DbError::InvalidData("missing ref attribution".into()));
-        }
-        let mut authors = Vec::with_capacity(updates.len());
-        for commits in brought {
-            authors.push(if approvers.is_empty() || commits.is_empty() {
-                Vec::new()
-            } else {
-                git_land::introducers(tx, repo, Some(commits)).await?
-            });
-        }
-        authors
-    } else {
-        let prior = if approvers.is_empty() {
-            Vec::new()
-        } else {
-            git_land::introducers(tx, repo, None).await?
-        };
-        vec![prior; updates.len()]
-    };
+    if brought.len() != updates.len() {
+        return Err(DbError::InvalidData("missing ref attribution".into()));
+    }
+    // A ref whose walk stopped short counts every prior introducer.
+    let mut authors = Vec::with_capacity(updates.len());
+    for commits in brought {
+        authors.push(match commits {
+            _ if approvers.is_empty() => Vec::new(),
+            Some(commits) if commits.is_empty() => Vec::new(),
+            Some(commits) => git_land::introducers(tx, repo, Some(commits)).await?,
+            None => git_land::introducers(tx, repo, None).await?,
+        });
+    }
+    // A signer's work is its owners' too, by the ownership recorded now.
+    // The approvers' edges are read with them, so the trace carries one
+    // snapshot of every key the exclusion compares.
+    let keys: BTreeSet<String> = signed
+        .iter()
+        .flat_map(RefSignatures::keys)
+        .chain(approvers.keys().cloned())
+        .collect();
+    let owners = git_land::owner_edges(tx, &keys.into_iter().collect::<Vec<_>>()).await?;
     assemble(
-        &policy, repo, &pusher, updates, &authors, scan, &rows, &approvers, open, attested,
+        &policy, repo, &pusher, updates, &authors, signed, &owners, scan, &rows, &approvers, open,
+        attested,
     )
 }
 
@@ -363,12 +396,18 @@ fn assemble(
     pusher: &Principal<'_>,
     updates: &[RefUpdate],
     authors: &[Vec<String>],
+    signed: &[RefSignatures],
+    owners: &BTreeMap<String, Option<String>>,
     scan: gate::Scan,
     rows: &[EvidenceRow],
     approvers: &HashMap<String, git_land::KeyFacts>,
     open: bool,
     attested: bool,
 ) -> Result<Decision, DbError> {
+    // The commands are zipped from these; a short one would drop a ref.
+    if [authors.len(), signed.len()] != [updates.len(); 2] {
+        return Err(DbError::InvalidData("missing ref attribution".into()));
+    }
     let mut ids = Interner::default();
     let mut trusted = Vec::new();
     for (name, keys) in &policy.trusted.value {
@@ -390,10 +429,15 @@ fn assemble(
         &trusted_keys,
     );
 
+    let principals: Vec<BTreeSet<String>> = signed
+        .iter()
+        .map(|s| signers::principals(&s.keys(), owners))
+        .collect();
     let cmds: Vec<gate::Cmd> = updates
         .iter()
         .zip(authors)
-        .map(|(u, principals)| gate::Cmd {
+        .zip(signed.iter().zip(&principals))
+        .map(|((u, authors), (s, signers))| gate::Cmd {
             git_ref: ids.git_ref(&u.ref_name),
             is_branch: u.ref_name.starts_with("refs/heads/"),
             old: ids.oid(&u.old_oid),
@@ -407,11 +451,9 @@ fn assemble(
             // Stricter than the truth: any new tip may bring commits, so
             // the pusher never approves its own push.
             brings: u.new_oid != ZERO_OID,
-            authors: principals.iter().map(|p| ids.key(p)).collect(),
-            // Not resolved yet: no signer is credited, and a
-            // signed-commits requirement would deny.
-            signatures: gate::Signatures::SomeUnsigned,
-            signers: Vec::new(),
+            authors: authors.iter().map(|p| ids.key(p)).collect(),
+            signatures: s.status(),
+            signers: signers.iter().map(|p| ids.key(p)).collect(),
             // Not resolved yet: a codeowners requirement denies instead.
             owners: Vec::new(),
         })
@@ -453,7 +495,7 @@ fn assemble(
             });
         }
     }
-    let (mut approvals, mut approval_seqs) = (Vec::new(), Vec::new());
+    let (mut approvals, mut approval_rows) = (Vec::new(), Vec::new());
     for row in latest_approvals(rows) {
         // Under NIP-FI every approval is a human slot (`reviews`, and the
         // code owners who must be among them), so one whose signer no
@@ -475,7 +517,7 @@ fn assemble(
             head: ids.oid(&e.head),
             base: ids.oid(&e.base),
         });
-        approval_seqs.push(row.seq);
+        approval_rows.push(row);
     }
 
     let input = gate::Input {
@@ -490,7 +532,27 @@ fn assemble(
         approvals,
         posts,
     };
-    let counted = counted(&input, updates, &approval_seqs);
+    let facts = updates
+        .iter()
+        .zip(signed)
+        .zip(principals)
+        .zip(&input.cmds)
+        .map(|(((u, read), principals), c)| SignatureFacts {
+            read: read.clone(),
+            requires_signed: applicable(policy, u)
+                .flat_map(|r| &r.require)
+                .any(|r| matches!(r, Requirement::SignedCommits)),
+            status: c.signatures,
+            principals,
+            approval_actors: approval_rows
+                .iter()
+                .filter(|r| r.evidence.git_ref == u.ref_name && r.evidence.head == u.new_oid)
+                .map(|r| (r.seq.to_string(), r.actor.clone()))
+                .collect(),
+            owners: owners.clone(),
+        });
+    let approval_seqs: Vec<i64> = approval_rows.iter().map(|r| r.seq).collect();
+    let counted = counted(&input, updates, facts, &approval_seqs);
     let verdict = if gate::decide(&input) {
         Ok(())
     } else {
@@ -642,6 +704,7 @@ fn expand(
                     // Owners from the old tree are not resolved yet; an
                     // empty owner list would pass vacuously.
                     Requirement::Codeowners => mk(gate::Req::Unknown, 0, 0),
+                    Requirement::SignedCommits => mk(gate::Req::SignedCommits, 0, 0),
                 });
             }
         }
@@ -655,10 +718,11 @@ fn expand(
 fn counted(
     input: &gate::Input,
     updates: &[RefUpdate],
+    facts: impl Iterator<Item = SignatureFacts>,
     approval_seqs: &[i64],
 ) -> BTreeMap<String, Counted> {
     let mut out = BTreeMap::new();
-    for (u, c) in updates.iter().zip(&input.cmds) {
+    for ((u, c), facts) in updates.iter().zip(&input.cmds).zip(facts) {
         let needs_review = gate::has_rule(input, c, gate::Req::Review);
         let needs_owner = gate::has_rule(input, c, gate::Req::CodeOwners);
         let mut reviewers = BTreeSet::new();
@@ -676,7 +740,14 @@ fn counted(
             .filter(|&j| gate::credits_post(input, c, j))
             .map(|j| input.posts[j].seq.to_string())
             .collect();
-        out.insert(u.ref_name.clone(), Counted { evidence, checks });
+        out.insert(
+            u.ref_name.clone(),
+            Counted {
+                evidence,
+                checks,
+                signatures: Some(facts),
+            },
+        );
     }
     out
 }
