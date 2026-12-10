@@ -511,6 +511,41 @@ After `promote`, such a relay fails its searches through OpenSearch and, if
 it holds the indexer lease, stops indexing and reports the index
 unavailable; rows stay queued, so no write is lost once it is upgraded.
 
+### What needs a new mapping version
+
+| Change | How |
+| --- | --- |
+| `refresh_interval`, `number_of_replicas` | In place, on the live index, with `PUT /<index>/_settings`. No relay change or release. See [Index settings](#index-settings). |
+| Analyzers, field types, field renames, `_source`, anything else that changes how a stored document looks | A new mapping version and the [blue/green rebuild](#bluegreen-rebuild-zero-downtime), as above. |
+| Shard count, fixed when an index is created | A new generation through the blue/green rebuild, at the same mapping version unless the release also brings a new one. |
+| A new field | A new mapping version, for now. |
+
+Why a new field is not added to a live index:
+
+- The mapping is `dynamic: strict` and the index name carries its mapping
+  version, so every document in a version N index has shape N.
+- Nothing in the relay stops it, which is why this rule exists. The relay
+  never reads a live index's mapping, only the version recorded for its
+  generation, so a field added with `PUT /<index>/_mapping` neither makes it
+  report the index unavailable nor builds a new generation.
+- Order matters. With `dynamic: strict`, a relay that writes the field before
+  every writable index (`active` and `building`) has it gets those writes
+  rejected, and their rows parked.
+- A rolling deploy leaves gaps. While a relay on the previous release holds
+  the indexer lease, it writes documents without the field, and nothing fills
+  them in later.
+- Existing documents still need a full pass. A field that search filters or
+  ranks on must be filled for every stored message, which is the same
+  Postgres read a rebuild into a new generation already does.
+- Updating documents in place (`_update_by_query`) rebuilds each one from
+  `_source`. On a version 4 index, which leaves message text out of
+  `_source`, that would drop the text from the index. Only from version 5 is
+  it possible at all.
+
+Revisit this for a field whose feature tolerates older messages lacking it,
+once there is a way to add the field to every writable index and deploy
+every relay before any relay writes it.
+
 ## Known gaps
 
 - **Postgres crash or failover.** The version sequence can hand out values
