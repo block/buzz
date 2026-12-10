@@ -50,6 +50,18 @@ const FORWARDED_RESPONSE: [HeaderName; 4] = [
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// An HTTP client that never follows a redirect, so signed headers stay with
+/// the origin they were signed for. Callers set their own request timeouts.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "leaf crate: must not depend on buzz-core; same policy as buzz_core::http::client_builder"
+)]
+fn client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 /// The two smart-HTTP services.
 pub const SERVICES: [&str; 2] = ["git-upload-pack", "git-receive-pack"];
 
@@ -199,7 +211,7 @@ pub async fn start_trusting<S: Signer>(
         .map_err(|e| format!("cannot read the Git proxy port: {e}"))?
         .port();
     let secret = hex::encode(rand::random::<[u8; 32]>());
-    let client = buzz_core::http::client_builder()
+    let client = client()
         .timeout(REQUEST_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .tls_certs_merge(extra_root)
@@ -481,7 +493,7 @@ mod tests {
     }
 
     async fn raw(proxy: &Proxy, method: &str, path: &str, secret: Option<&str>) -> u16 {
-        let client = buzz_core::http::client_builder().build().unwrap();
+        let client = client().build().unwrap();
         let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
         let mut req = client.request(method, format!("http://127.0.0.1:{}{path}", proxy.port));
         if let Some(secret) = secret {
@@ -610,6 +622,17 @@ mod tests {
         );
     }
 
+    /// The proxy's streaming body already keeps reqwest from replaying a
+    /// request on a redirect; the client must refuse even a replayable one.
+    #[tokio::test]
+    async fn the_client_never_follows_a_redirect() {
+        let (foreign, foreign_seen) = upstream(None, None).await;
+        let (origin, _) = upstream(None, Some(foreign)).await;
+        let response = client().build().unwrap().get(origin).send().await.unwrap();
+        assert_eq!(response.status(), 302);
+        assert!(foreign_seen.lock().unwrap().is_empty());
+    }
+
     /// An HTTPS upstream on a fresh self-signed `localhost` certificate that
     /// answers every request `200`; returns its origin and certificate.
     async fn tls_upstream() -> (String, reqwest::Certificate) {
@@ -735,7 +758,7 @@ mod tests {
         .unwrap();
         let (port, url) = (proxy.port, proxy.local_url());
         let request = tokio::spawn(
-            buzz_core::http::client_builder()
+            client()
                 .build()
                 .unwrap()
                 .get(format!("{url}/info/refs?service=git-upload-pack"))

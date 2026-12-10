@@ -330,7 +330,7 @@ pub async fn run(args: Vec<String>) -> Result<i32, CliError> {
         let repo = canonical(&target.url)?;
         let relay = repo.origin().ascii_serialization();
         // An enrolled CI agent signs in this process; Git talks to its proxy.
-        if let Some(proxy) = crate::git_ci::start(&target.url, target.service).await? {
+        if let Some(proxy) = crate::git_ci::start(repo.as_str(), target.service).await? {
             let to = proxy.local_url();
             check_routed(&dir, &target, &to)?;
             let mut entries = routing(&target, &to);
@@ -566,6 +566,7 @@ mod tests {
             "https://Relay.Example/git/o/r",
             "https://relay.example:443/git/o/r",
             "https://relay.example/git/o/r/",
+            "https://Relay.Example:443/git/o/r/",
         ] {
             assert_eq!(
                 canonical(url).unwrap().as_str(),

@@ -58,6 +58,11 @@ from the one Git contacts:
 - A URL that a user `insteadOf`/`pushInsteadOf` rule rewrites in a way the
   per-invocation route cannot take over.
 
+Known gap: a push to an explicit URL (`buzz git push https://…`) combined with
+a user `pushInsteadOf` rule is not route-checked. The helper's or CI proxy's
+scope check still refuses an out-of-scope repository, so no credential crosses
+scope.
+
 ## Limits
 
 - **Lifetime.** The credential lasts 10 minutes from when `buzz git`

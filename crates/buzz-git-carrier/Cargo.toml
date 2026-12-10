@@ -8,7 +8,6 @@ repository.workspace = true
 description = "Stock-Git carrier: a loopback proxy that signs every Git smart-HTTP request"
 
 [dependencies]
-buzz-core = { workspace = true, features = ["http-client"] }
 hex = { workspace = true }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }

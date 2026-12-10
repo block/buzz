@@ -1731,7 +1731,6 @@ name = "buzz-git-carrier"
 version = "0.1.0"
 dependencies = [
  "axum",
- "buzz-core",
  "hex",
  "http-body-util",
  "hyper",
