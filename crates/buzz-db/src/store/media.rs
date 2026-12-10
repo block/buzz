@@ -329,62 +329,22 @@ pub(super) fn media_reference_query(
     probe: usize,
     readable_only: bool,
 ) -> QueryBuilder<Postgres> {
-    // scope-lint: manual: outer events WHERE e.community_id = bound; subqueries join on community_id
-    let mut query = QueryBuilder::<Postgres>::new("");
-    query.push("SELECT id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id,");
-    query.push(if readable_only { "true" } else { "false" });
-    query.push(" AS readable FROM (");
-    query.push("SELECT e.id,e.pubkey,e.created_at,e.kind,");
-    query.push(if probe == 3 {
-        "jsonb_path_query_array(e.tags, 'strict $[*] ? (@[0] == \"link-preview\")') AS tags,"
-    } else {
-        "e.tags,"
-    });
-    query.push(
-                "e.content,e.sig,e.received_at,e.channel_id, \
-                 (e.deleted_at IS NULL AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid OR EXISTS ( \
-                     SELECT 1 FROM channels c WHERE c.community_id=e.community_id AND c.id=e.channel_id \
-                     AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS ( \
-                         SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id AND m.channel_id=c.id \
-                         AND m.removed_at IS NULL AND m.pubkey="
-            );
+    // Keep candidate discovery behind a MATERIALIZED fence so PostgreSQL cannot
+    // fold expensive readability SubPlans into the partition scan. A single tag
+    // containment predicate (rather than OR branches with a SubPlan) preserves
+    // GIN bitmap scans instead of scanning the community/deleted_at B-tree.
+    // scope-lint: manual: matched filters events by bound community_id; subqueries join on community_id
+    let mut query = QueryBuilder::<Postgres>::new(
+        "WITH matched AS MATERIALIZED (SELECT e.community_id,e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id,e.deleted_at FROM events e WHERE e.community_id=",
+    );
     query
-        .push_bind(pubkey)
-        .push(format!(
-            ")))) AND (e.kind <> 40003 OR EXISTS (SELECT 1 FROM events original \
-                WHERE original.community_id=e.community_id AND original.channel_id=e.channel_id \
-                AND original.deleted_at IS NULL AND original.kind IN ({}) \
-                AND ",
-            edit_governed_kinds_sql(),
-        ))
-        .push(edit_target("e"))
-        .push(
-            "=original.id AND NOT EXISTS (SELECT 1 FROM events newer \
-                    WHERE newer.community_id=e.community_id AND newer.channel_id=e.channel_id \
-                    AND newer.kind=40003 AND newer.deleted_at IS NULL \
-                    AND (newer.created_at,newer.id) > (e.created_at,e.id) AND ",
-        )
-        .push(edit_target("newer"))
-        .push("=original.id))) ");
-    if probe == 3 {
-        // The renderer retains snapshots unless the original or any live
-        // edit suppresses them; later body edits never undo suppression.
-        query.push(format!("AND e.kind IN ({}) AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) marker(value) WHERE marker.value='[\"link-preview\",\"none\"]'::jsonb) AND EXISTS (SELECT 1 FROM events edit WHERE edit.community_id=e.community_id AND edit.channel_id=e.channel_id AND edit.kind=40003 AND edit.deleted_at IS NULL AND ", edit_governed_kinds_sql()))
-            .push(edit_target("edit")).push("=e.id) AND NOT EXISTS (SELECT 1 FROM events suppressed WHERE suppressed.community_id=e.community_id AND suppressed.channel_id=e.channel_id AND suppressed.kind=40003 AND suppressed.deleted_at IS NULL AND ")
-            .push(edit_target("suppressed")).push("=e.id AND EXISTS (SELECT 1 FROM jsonb_array_elements(suppressed.tags) marker(value) WHERE marker.value='[\"link-preview\",\"none\"]'::jsonb))");
-    } else {
-        query.push(format!("AND (e.kind NOT IN ({}) OR NOT EXISTS (SELECT 1 FROM events edit WHERE edit.community_id=e.community_id AND edit.channel_id=e.channel_id AND edit.kind=40003 AND edit.deleted_at IS NULL AND ", edit_governed_kinds_sql()))
-            .push(edit_target("edit")).push("=e.id))");
-    }
-    query
-        .push(") AS readable FROM events e WHERE e.community_id=")
         .push_bind(*community.as_uuid())
         .push(" AND e.deleted_at IS NULL");
     if probe == 2 {
         // Never scan message bodies. Only profiles and personas have content references;
         // current profiles are indexed by community/kind/deleted_at.
         query
-            .push(" AND e.kind IN (0,30175) AND e.deleted_at IS NULL AND (strpos(e.content, ")
+            .push(" AND e.kind IN (0,30175) AND (strpos(e.content, ")
             .push_bind(sha256)
             .push(") > 0) AND CASE WHEN e.content IS JSON OBJECT THEN ((e.kind=0 AND ((jsonb_typeof(COALESCE(e.content::jsonb->'picture', e.content::jsonb->'image'))='string' AND strpos(COALESCE(e.content::jsonb->'picture',e.content::jsonb->'image') #>> '{}', ")
             .push_bind(sha256)
@@ -394,6 +354,69 @@ pub(super) fn media_reference_query(
             .push_bind(sha256)
             .push(") > 0)) ELSE false END");
     } else {
+        let selected: Vec<serde_json::Value> = if probe == 0 {
+            needles[..1].to_vec()
+        } else {
+            needles[1..]
+                .iter()
+                .filter(|needle| probe != 3 || needle[0][0].as_str() == Some("link-preview"))
+                .cloned()
+                .collect()
+        };
+        query
+            .push(" AND e.tags @> ANY(")
+            .push_bind(selected)
+            .push("::jsonb[])");
+    }
+    query.push(") ");
+    query.push("SELECT e.id,e.pubkey,e.created_at,e.kind,");
+    query.push(if probe == 3 {
+        "jsonb_path_query_array(e.tags, 'strict $[*] ? (@[0] == \"link-preview\")') AS tags,"
+    } else {
+        "e.tags,"
+    });
+    query.push("e.content,e.sig,e.received_at,e.channel_id,");
+    query.push(if readable_only { "true" } else { "false" });
+    query.push(" AS readable FROM matched e WHERE true");
+    if readable_only {
+        query.push(
+                " AND (e.deleted_at IS NULL AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid OR EXISTS ( \
+                     SELECT 1 FROM channels c WHERE c.community_id=e.community_id AND c.id=e.channel_id \
+                     AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS ( \
+                         SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id AND m.channel_id=c.id \
+                         AND m.removed_at IS NULL AND m.pubkey="
+            );
+        query
+            .push_bind(pubkey)
+            .push(format!(
+                ")))) AND (e.kind <> 40003 OR EXISTS (SELECT 1 FROM events original \
+                WHERE original.community_id=e.community_id AND original.channel_id=e.channel_id \
+                AND original.deleted_at IS NULL AND original.kind IN ({}) \
+                AND ",
+                edit_governed_kinds_sql(),
+            ))
+            .push(edit_target("e"))
+            .push(
+                "=original.id AND NOT EXISTS (SELECT 1 FROM events newer \
+                    WHERE newer.community_id=e.community_id AND newer.channel_id=e.channel_id \
+                    AND newer.kind=40003 AND newer.deleted_at IS NULL \
+                    AND (newer.created_at,newer.id) > (e.created_at,e.id) AND ",
+            )
+            .push(edit_target("newer"))
+            .push("=original.id))) ");
+        if probe == 3 {
+            // The renderer retains snapshots unless the original or any live
+            // edit suppresses them; later body edits never undo suppression.
+            query.push(format!("AND e.kind IN ({}) AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) marker(value) WHERE marker.value='[\"link-preview\",\"none\"]'::jsonb) AND EXISTS (SELECT 1 FROM events edit WHERE edit.community_id=e.community_id AND edit.channel_id=e.channel_id AND edit.kind=40003 AND edit.deleted_at IS NULL AND ", edit_governed_kinds_sql()))
+            .push(edit_target("edit")).push("=e.id) AND NOT EXISTS (SELECT 1 FROM events suppressed WHERE suppressed.community_id=e.community_id AND suppressed.channel_id=e.channel_id AND suppressed.kind=40003 AND suppressed.deleted_at IS NULL AND ")
+            .push(edit_target("suppressed")).push("=e.id AND EXISTS (SELECT 1 FROM jsonb_array_elements(suppressed.tags) marker(value) WHERE marker.value='[\"link-preview\",\"none\"]'::jsonb))");
+        } else {
+            query.push(format!("AND (e.kind NOT IN ({}) OR NOT EXISTS (SELECT 1 FROM events edit WHERE edit.community_id=e.community_id AND edit.channel_id=e.channel_id AND edit.kind=40003 AND edit.deleted_at IS NULL AND ", edit_governed_kinds_sql()))
+            .push(edit_target("edit")).push("=e.id))");
+        }
+        query.push(")");
+    }
+    if probe != 2 {
         query.push(" AND (");
         let selected = if probe == 0 {
             &needles[..1]
@@ -459,9 +482,7 @@ pub(super) fn media_reference_query(
         }
         query.push(")");
     }
-    query.push(") candidate");
     if readable_only {
-        query.push(" WHERE readable");
         // Match the ordinary visibility classes before budgeting candidates.
         // The relay predicate still performs its authoritative final check.
         let gated: Vec<i32> = kind::P_GATED_KINDS
