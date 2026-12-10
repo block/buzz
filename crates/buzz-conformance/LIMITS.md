@@ -164,6 +164,7 @@ What it still does not see:
   short pass (`discussion_bad_over_budget_page.jsonl`). The failure is
   deliberate: replay doesn't vouch for candidates it never saw, so a run
   with that much withheld data proves nothing about that page.
+- **Reaction writes.** This checker covers the audience for reads. Authorization to submit a reaction to a repository event is a separate write-path follow-up.
 - **Ancestry budget.** The checker restates the relay's budget of 128
   distinct events, including the candidate, for a single-root chain. A trace
   carries one `root` per event, so multi-parent traversal (several `e`
