@@ -319,7 +319,8 @@ async fn finalize_report_action(
         action,
         None,
         None,
-        action,
+        // The audit action the production report path writes: `resolve:<action>`.
+        &format!("resolve:{action}"),
         "relay_operator",
         Some(target),
         target_event_id,
