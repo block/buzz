@@ -898,6 +898,13 @@ struct LivePrincipal {
     token_owner: Option<[u8; 32]>,
 }
 
+/// A serialized fan-out frame as a WebSocket text message.
+fn fan_out_text(msg: &Arc<Bytes>) -> WsMessage {
+    let text = WsUtf8Bytes::try_from(Bytes::clone(msg.as_ref()))
+        .expect("relay fan-out frames are serialized UTF-8 JSON");
+    WsMessage::Text(text)
+}
+
 /// Tracks active Nostr WebSocket connections and provides message routing by connection ID.
 pub struct ConnectionManager {
     connections: DashMap<Uuid, ConnEntry>,
@@ -1145,6 +1152,17 @@ impl ConnectionManager {
         if let Some(entry) = self.connections.get(&conn_id) {
             entry.cancel.cancel();
         }
+    }
+
+    /// The outbound data sender and cancellation token of a live connection,
+    /// for a frame that must wait for room off the fan-out path.
+    pub(crate) fn data_sender(
+        &self,
+        conn_id: Uuid,
+    ) -> Option<(mpsc::Sender<WsMessage>, CancellationToken)> {
+        self.connections
+            .get(&conn_id)
+            .map(|entry| (entry.tx.clone(), entry.cancel.clone()))
     }
 
     /// Authenticated principals of root sockets in `community`, each with its
@@ -1487,9 +1505,21 @@ impl ConnectionManager {
     /// The shared `Bytes` payload is cloned into the outbound WS message without
     /// copying the frame body. Callers must only pass valid UTF-8 bytes.
     pub fn send_to_text_bytes(&self, conn_id: Uuid, msg: Arc<Bytes>) -> bool {
-        let text = WsUtf8Bytes::try_from(Bytes::clone(msg.as_ref()))
-            .expect("relay fan-out frames are serialized UTF-8 JSON");
-        self.try_send_ws_message(conn_id, WsMessage::Text(text))
+        self.try_send_ws_message(conn_id, fan_out_text(&msg))
+    }
+
+    /// [`Self::send_to_text_bytes`] for a frame whose loss is handled by its
+    /// own subscription close rather than the connection's slow-client grace:
+    /// a full buffer neither counts toward nor trips the grace limit.
+    pub fn try_send_text_bytes_outside_grace(&self, conn_id: Uuid, msg: Arc<Bytes>) -> bool {
+        let Some(entry) = self.connections.get(&conn_id) else {
+            return false;
+        };
+        let sent = entry.tx.try_send(fan_out_text(&msg)).is_ok();
+        if sent {
+            entry.backpressure_count.store(0, Ordering::Relaxed);
+        }
+        sent
     }
 
     fn try_send_ws_message(&self, conn_id: Uuid, msg: WsMessage) -> bool {

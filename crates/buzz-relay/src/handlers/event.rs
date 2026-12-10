@@ -96,12 +96,13 @@ where
 /// connections could not take a frame.
 ///
 /// A live mention subscription that could not take its frame lost a mention
-/// the client cannot see, and was promised every one: its connection is
-/// cancelled at once (counted in `buzz_addressed_buffer_disconnects_total`),
-/// and the client reconnects and replays history. Nothing
-/// is queued behind the lost frame, so nothing can arrive out of order against
-/// a same-ID replacement. The matches here are past the access gates, so
-/// nothing more is checked.
+/// the client cannot see, and was promised every one: delivery to it stops in
+/// the same critical section as the failed send, and it is closed with a
+/// `CLOSED`, so the client resubscribes and replays history (see
+/// [`super::close::close_overflowed_mention_subscription`]). Its failed send
+/// does not count toward the connection's slow-client grace, which its other
+/// subscriptions keep.
+/// The matches here are past the access gates, so nothing more is checked.
 fn send_fanout_frames(
     state: &AppState,
     recipients: &[FanoutMatch],
@@ -112,6 +113,18 @@ fn send_fanout_frames(
         let frame = frames
             .get(found.sub_id())
             .expect("fan-out frame cache covers every recipient subscription id");
+        if found.holder_addressed {
+            let sent = state.sub_registry.send_to_addressed_holder(found, || {
+                state
+                    .conn_manager
+                    .try_send_text_bytes_outside_grace(found.conn_id(), Arc::clone(frame))
+            });
+            if let Some(crate::subscription::AddressedSend::Lost(retired)) = sent {
+                drop_count += 1;
+                super::close::close_overflowed_mention_subscription(state, found, retired);
+            }
+            continue;
+        }
         let sent = state.sub_registry.send_to_holder(found, || {
             state
                 .conn_manager
@@ -119,11 +132,6 @@ fn send_fanout_frames(
         });
         if sent == Some(false) {
             drop_count += 1;
-            if found.holder_addressed {
-                metrics::counter!("buzz_addressed_buffer_disconnects_total", "stage" => "live")
-                    .increment(1);
-                state.conn_manager.cancel_conn(found.conn_id());
-            }
         }
     }
     drop_count
@@ -200,6 +208,9 @@ async fn check_fanout_access(
     access
 }
 
+/// Access lookups [`gate_addressed_recipients`] runs at once.
+const ADDRESSED_ACCESS_LOOKUPS: usize = 16;
+
 /// The read-scope gate for live mention subscriptions (see
 /// [`crate::addressed`]). An addressed subscription matches a channel event
 /// without naming the channel, so its delivery must itself prove the channel
@@ -220,48 +231,62 @@ async fn gate_addressed_recipients(
     let Some(channel_id) = stored_event.channel_id else {
         return (matches, Vec::new());
     };
+    use futures_util::StreamExt as _;
+    // Each addressed match's connection, when it belongs to this community.
+    let readers: Vec<Option<Vec<u8>>> = matches
+        .iter()
+        .map(|found| {
+            // The flag the match was made with, never the registry's current
+            // answer for the ID: the lookups below await, and a same-ID REQ
+            // may have replaced the holder (delivery is fenced on its
+            // generation).
+            if !found.addressed {
+                return None;
+            }
+            let conn_id = found.conn_id();
+            if state.conn_manager.community_for_conn(conn_id) != Some(community_id) {
+                return None;
+            }
+            state.conn_manager.pubkey_for_conn(conn_id)
+        })
+        .collect();
+    // One access read per reader, however many of its subscriptions match,
+    // and several readers at once, so a cold cache after a rollout does not
+    // hold the worker for one read per reader in turn.
+    let distinct: std::collections::HashSet<Vec<u8>> = readers.iter().flatten().cloned().collect();
+    let lookups = distinct.into_iter().map(|pubkey| async move {
+        let verdict = match state
+            .can_read_channel_cached(community_id, &pubkey, channel_id)
+            .await
+        {
+            Ok(readable) => Some(readable),
+            Err(e) => {
+                warn!(
+                    %channel_id,
+                    error_kind = %e.kind(),
+                    "addressed fan-out: channel access lookup failed"
+                );
+                None
+            }
+        };
+        (pubkey, verdict)
+    });
+    let readable: std::collections::HashMap<Vec<u8>, Option<bool>> =
+        futures_util::stream::iter(lookups)
+            .buffer_unordered(ADDRESSED_ACCESS_LOOKUPS)
+            .collect()
+            .await;
     let mut passed = Vec::with_capacity(matches.len());
     let mut unverified = Vec::new();
-    // One access read per reader, however many of its subscriptions match.
-    let mut readable: std::collections::HashMap<Vec<u8>, Option<bool>> =
-        std::collections::HashMap::new();
-    for found in matches {
-        // The flag the match was made with, never the registry's current
-        // answer for the ID: this loop awaits, and a same-ID REQ may have
-        // replaced the holder (delivery is fenced on its generation).
+    for (found, reader) in matches.into_iter().zip(&readers) {
         if !found.addressed {
             passed.push(found);
             continue;
         }
-        let conn_id = found.conn_id();
-        if state.conn_manager.community_for_conn(conn_id) != Some(community_id) {
-            continue;
-        }
-        let Some(pubkey) = state.conn_manager.pubkey_for_conn(conn_id) else {
+        let Some(pubkey) = reader else {
             continue;
         };
-        let verdict = match readable.get(&pubkey) {
-            Some(verdict) => *verdict,
-            None => {
-                let verdict = match state
-                    .can_read_channel_cached(community_id, &pubkey, channel_id)
-                    .await
-                {
-                    Ok(readable) => Some(readable),
-                    Err(e) => {
-                        warn!(
-                            %channel_id,
-                            error_kind = %e.kind(),
-                            "addressed fan-out: channel access lookup failed"
-                        );
-                        None
-                    }
-                };
-                readable.insert(pubkey, verdict);
-                verdict
-            }
-        };
-        match verdict {
+        match readable.get(pubkey).copied().flatten() {
             Some(true) => passed.push(found),
             Some(false) => {}
             None => unverified.push(found),
@@ -3884,9 +3909,10 @@ mod tests {
 
         /// A client whose one-frame outbound buffer is full and whose live
         /// mention subscription is matched by a mention: the frame is lost, so
-        /// the connection is cancelled at once (the grace limit is far off).
-        /// The client reconnects and replays its history.
-        async fn full_buffer_cancels_the_connection(channel: Option<Uuid>) {
+        /// delivery to that subscription stops at once and its close starts
+        /// (counted once), while the connection stays up. A second mention is
+        /// not even attempted, so nothing can follow the lost one.
+        async fn full_buffer_closes_the_subscription(channel: Option<Uuid>) {
             let readable = Uuid::new_v4();
             let state = state_with_open(readable).await;
             let reader = reader_with_buffer(&state, vec![readable], 1, 100);
@@ -3898,45 +3924,45 @@ mod tests {
             let channel = channel.map(|_| readable);
             let (event, passed) = mention_matches(&state, &reader, channel).await;
             assert!(passed[0].holder_addressed);
-            assert!(!reader.cancel.is_cancelled());
 
             let recorder = metrics_util::debugging::DebuggingRecorder::new();
             let snapshotter = recorder.snapshotter();
             let lost = metrics::with_local_recorder(&recorder, || deliver(&state, &passed, &event));
             assert_eq!(lost, 1, "the frame is lost");
+            let next = metrics::with_local_recorder(&recorder, || deliver(&state, &passed, &event));
+            assert_eq!(next, 0, "a silenced subscription is not sent to");
 
-            assert!(reader.cancel.is_cancelled(), "the connection is cancelled");
-            let disconnects: u64 = snapshotter
+            assert!(!reader.cancel.is_cancelled(), "the connection stays up");
+            let closes: u64 = snapshotter
                 .snapshot()
                 .into_vec()
                 .into_iter()
-                .filter(|(key, ..)| key.key().name() == "buzz_addressed_buffer_disconnects_total")
+                .filter(|(key, ..)| key.key().name() == "buzz_addressed_buffer_closes_total")
                 .map(|(.., value)| match value {
                     metrics_util::debugging::DebugValue::Counter(n) => n,
                     other => panic!("expected a counter, got {other:?}"),
                 })
                 .sum();
-            assert_eq!(disconnects, 1, "the disconnect is counted");
+            assert_eq!(closes, 1, "one close, counted once");
         }
 
-        /// Mutation: drop the `cancel_conn` for an addressed holder in
-        /// `send_fanout_frames` → the connection stays up and the mention is
-        /// silently lost (RED). Drop the counter increment → the disconnect is
-        /// not counted (RED).
+        /// Mutation: cancel the connection for an addressed holder in
+        /// `send_fanout_frames` → it is cancelled (RED). Skip the silencing
+        /// check in `send_to_holder` → the second mention is attempted (RED).
         #[tokio::test]
-        async fn a_full_buffer_on_an_addressed_holder_cancels_the_connection() {
-            full_buffer_cancels_the_connection(Some(Uuid::new_v4())).await;
+        async fn a_full_buffer_on_an_addressed_holder_closes_the_subscription() {
+            full_buffer_closes_the_subscription(Some(Uuid::new_v4())).await;
         }
 
         /// A channel-less mention reaches the subscription through its global
-        /// scope, not the addressed one; losing it ends the connection too.
+        /// scope, not the addressed one; losing it closes the subscription too.
         ///
-        /// Mutation: key the cancel on the match's channel-scope flag
+        /// Mutation: key the close on the match's channel-scope flag
         /// (`addressed`) instead of the subscription (`holder_addressed`) →
-        /// the connection stays up (RED).
+        /// nothing is closed (RED).
         #[tokio::test]
-        async fn a_full_buffer_on_a_channel_less_mention_cancels_the_connection() {
-            full_buffer_cancels_the_connection(None).await;
+        async fn a_full_buffer_on_a_channel_less_mention_closes_the_subscription() {
+            full_buffer_closes_the_subscription(None).await;
         }
 
         /// A plain subscription on a full buffer keeps the existing slow-client

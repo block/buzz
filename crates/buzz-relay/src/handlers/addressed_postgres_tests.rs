@@ -793,6 +793,262 @@ async fn an_addressed_history_timeout_closes_as_live_unavailable() {
     assert_eq!(reasons, vec!["statement_cancelled".to_owned()]);
 }
 
+/// A live mention frame that finds the send buffer full closes only that
+/// mention subscription: once the client drains, it gets `CLOSED` with the
+/// interrupted reason, nothing more arrives for it, its topic is released, and
+/// the connection and its other subscriptions stay up. The client then
+/// resubscribes and replays history.
+///
+/// Mutation: cancel the connection for an addressed holder in
+/// `send_fanout_frames` (the old behavior) → the connection ends (RED). Skip
+/// the silencing in `send_to_addressed_holder` → the second mention is queued (RED).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn a_full_buffer_on_a_live_mention_closes_only_that_subscription() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let mut reader = Reader::connect_with_buffer(&f, &bob, None, 2);
+    reader.req(&f, "plain", vec![history_filter(&bob)]).await;
+    reader.req(&f, "m", vec![mentions(&bob)]).await;
+    let refcount = || async {
+        f.state
+            .pubsub
+            .topic_refcount(&f.tenant, EventTopic::Addressed)
+            .await
+    };
+    assert_eq!(refcount().await, 1);
+
+    // Fill the two-slot buffer, then lose a live mention and post another.
+    assert!(reader.conn.send(r#"["NOTICE","filler 1"]"#.to_owned()));
+    assert!(reader.conn.send(r#"["NOTICE","filler 2"]"#.to_owned()));
+    let lost = mention(&f, &alice, channel, &bob, "lost").await;
+    let after = mention(&f, &alice, channel, &bob, "after the loss").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !reader.conn.cancel.is_cancelled(),
+        "the connection stays up"
+    );
+
+    // The client drains: the fillers, then the CLOSED, and no mention frames.
+    let mut frames = Vec::new();
+    while let Some(frame) = reader.next_frame(Duration::from_millis(500)).await {
+        frames.push(frame);
+    }
+    assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::Closed { reason } if reason == crate::addressed::LINK_LOST)),
+        "{frames:?}"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::Event { id, .. } if *id == lost || *id == after)),
+        "nothing for the closed subscription: {frames:?}"
+    );
+    assert!(!reader.conn.cancel.is_cancelled());
+    assert_eq!(refcount().await, 0, "its topic is released");
+    assert!(
+        reader.conn.subscriptions.lock().await.contains_key("plain"),
+        "the other subscription stays"
+    );
+
+    // Resubscribing replays both from history (on a roomier connection: this
+    // one's two slots cannot hold a two-event replay that is not read yet).
+    let mut again = Reader::connect(&f, &bob, None);
+    let frames = again.req(&f, "m", vec![mentions(&bob)]).await;
+    let ids: Vec<_> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Event { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(ids.contains(&lost) && ids.contains(&after), "{frames:?}");
+}
+
+/// A lost live mention frame does not count toward the connection's
+/// slow-client grace: one short of the limit, the connection still waits for
+/// room and closes only the mention subscription.
+///
+/// Mutation: send addressed frames through `send_to_text_bytes` (the grace
+/// path) in `send_fanout_frames` → the lost frame trips the limit and the
+/// connection ends (RED).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn a_lost_mention_frame_does_not_trip_the_slow_client_grace() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let mut reader = Reader::connect_with_buffer(&f, &bob, None, 1);
+    reader.req(&f, "plain", vec![history_filter(&bob)]).await;
+    reader.req(&f, "m", vec![mentions(&bob)]).await;
+    assert!(reader.conn.send(r#"["NOTICE","filler"]"#.to_owned()));
+    reader.conn.backpressure_count.store(
+        reader.conn.grace_limit - 1,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    mention(&f, &alice, channel, &bob, "lost").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!reader.conn.cancel.is_cancelled(), "grace not tripped");
+
+    let _filler = reader.rx.recv().await.expect("filler");
+    let mut frames = Vec::new();
+    while let Some(frame) = reader.next_frame(Duration::from_millis(500)).await {
+        frames.push(frame);
+    }
+    assert!(
+        frames.iter().any(
+            |frame| matches!(frame, Frame::Closed { reason } if reason == crate::addressed::LINK_LOST)
+        ),
+        "{frames:?}"
+    );
+    assert!(!reader.conn.cancel.is_cancelled());
+}
+
+/// A live mention frame lost while the subscription's history replay waits
+/// for room stops the replay: no `EOSE` follows (it would claim a history the
+/// live stream then has a hole behind), the replay does not end the
+/// connection, and the close's `CLOSED` arrives once there is room.
+///
+/// Mutation: drop the silenced check in `send_replay_frame` → the `EOSE` is
+/// queued after the loss (RED).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn a_mention_lost_during_replay_stops_the_replay() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let history = mention(&f, &alice, channel, &bob, "in history").await;
+    let mut reader = Reader::connect_with_buffer(&f, &bob, None, 1);
+
+    // The history EVENT fills the one-slot buffer, so the EOSE waits for room.
+    let replay = tokio::spawn(super::req::handle_req(
+        "m".to_owned(),
+        vec![serde_json::from_value(mentions(&bob)).expect("filter")],
+        vec![None],
+        Arc::clone(&reader.conn),
+        Arc::clone(&f.state),
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lost = mention(&f, &alice, channel, &bob, "lost during replay").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut frames = Vec::new();
+    while let Some(frame) = reader.next_frame(Duration::from_millis(700)).await {
+        frames.push(frame);
+    }
+    replay.await.expect("replay");
+    assert!(
+        matches!(frames.first(), Some(Frame::Event { id, .. }) if *id == history),
+        "{frames:?}"
+    );
+    assert!(
+        !frames.iter().any(|frame| matches!(frame, Frame::Eose)),
+        "{frames:?}"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::Event { id, .. } if *id == lost)),
+        "{frames:?}"
+    );
+    assert!(
+        matches!(frames.last(), Some(Frame::Closed { reason }) if reason == crate::addressed::LINK_LOST),
+        "{frames:?}"
+    );
+    assert!(!reader.conn.cancel.is_cancelled());
+}
+
+/// A client that never drains its buffer gets no `CLOSED`: after the bounded
+/// wait the connection ends, as for a replay frame.
+///
+/// Mutation: skip the cancel when the wait expires → the connection stays up
+/// with a silenced subscription the client still thinks is live (RED).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn a_full_buffer_that_never_drains_ends_the_connection() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let mut reader = Reader::connect_with_buffer(&f, &bob, None, 1);
+    reader.req(&f, "m", vec![mentions(&bob)]).await;
+    assert!(reader.conn.send(r#"["NOTICE","filler"]"#.to_owned()));
+    mention(&f, &alice, channel, &bob, "lost").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!reader.conn.cancel.is_cancelled(), "still waiting for room");
+    tokio::time::sleep(crate::handlers::close::ADDRESSED_REPLAY_ROOM_WAIT).await;
+    assert!(reader.conn.cancel.is_cancelled(), "no room in time");
+}
+
+/// A same-ID REQ that replaces the subscription while its close waits for
+/// room is left alone: no `CLOSED` reaches the replacement, and it keeps
+/// receiving mentions.
+///
+/// Mutation: retire by sub ID instead of the lost frame's generation → the
+/// replacement is closed (RED).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn a_replacement_during_the_close_wait_is_not_closed() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let mut reader = Reader::connect_with_buffer(&f, &bob, None, 1);
+    reader.req(&f, "m", vec![mentions(&bob)]).await;
+    assert!(reader.conn.send(r#"["NOTICE","filler"]"#.to_owned()));
+    mention(&f, &alice, channel, &bob, "lost").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Replace "m" while the buffer is still full, so the replacement claims
+    // the ID before the close finds room; then drain.
+    let replace = tokio::spawn(super::req::handle_req(
+        "m".to_owned(),
+        vec![serde_json::from_value(mentions(&bob)).expect("filter")],
+        vec![None],
+        Arc::clone(&reader.conn),
+        Arc::clone(&f.state),
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _filler = reader.rx.recv().await.expect("filler");
+    let frames = {
+        let mut frames = Vec::new();
+        while let Some(frame) = reader.next_frame(Duration::from_millis(700)).await {
+            frames.push(frame);
+        }
+        frames
+    };
+    replace.await.expect("replacement REQ");
+    assert!(
+        matches!(frames.last(), Some(Frame::Eose))
+            && !frames
+                .iter()
+                .any(|frame| matches!(frame, Frame::Closed { .. })),
+        "the replacement's replay and EOSE, no CLOSED: {frames:?}"
+    );
+    let later = mention(&f, &alice, channel, &bob, "to the replacement").await;
+    let mut seen = Vec::new();
+    while let Some(frame) = reader.next_frame(Duration::from_millis(700)).await {
+        seen.push(frame);
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|frame| matches!(frame, Frame::Closed { .. })),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|frame| matches!(frame, Frame::Event { id, .. } if *id == later)),
+        "{seen:?}"
+    );
+}
+
 /// An addressed REQ whose EOSE cannot be queued ends the connection: otherwise
 /// the replay stops with no EOSE and no CLOSED, the holder stays registered,
 /// and live mentions flow on top of a history the client never saw finish.

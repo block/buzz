@@ -112,10 +112,13 @@ connection for, so the client replays history from a `since` before the loss:
   relay ended it, never to a later one with the same ID. If the relay cannot
   queue the CLOSED it ends the connection instead.
 - A live mention frame that the relay cannot queue to the client because its
-  send buffer is full ends the connection. So does a history EVENT or the
-  EOSE of the replay for which the buffer still has no room after the relay
-  has waited 2 seconds for it. No CLOSED is sent: the client reconnects and
-  replays history.
+  send buffer is full ends that subscription: the relay sends nothing more
+  for it and, once the buffer has room, `["CLOSED", <sub id>, "error: live
+  delivery interrupted; resubscribe"]`. The connection's other subscriptions
+  are not affected. If no room comes within 2 seconds the relay ends the
+  connection instead, as it does for a history EVENT or the EOSE of the
+  replay that still finds no room after waiting 2 seconds. Either way the
+  client replays history when it resubscribes.
 
 Other losses are not signalled. When the relay's own delivery falls behind (it
 lags the message bus, a delivery queue is full, or a delivery runs past its
@@ -132,7 +135,10 @@ After a `["CLOSED", <sub id>, "error: live mention delivery unavailable"]`
 or an `error: live delivery interrupted; resubscribe`, or after its
 connection ends, a client MUST resubscribe with jittered, capped exponential
 backoff, so that a fleet-wide reconnect does not arrive at once, and rely on
-its periodic history read until the new subscription is live.
+its periodic history read until the new subscription is live. Live mentions
+can stay unavailable for as long as the relay's read replicas lag (see the
+costs below), so a client MUST NOT stretch that read while it has no live
+subscription.
 
 ## Limits and costs
 

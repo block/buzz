@@ -267,6 +267,27 @@ enum IndexSlot {
     GlobalWildcard,
 }
 
+/// Cancels its token when the registration holding it is dropped, so a close
+/// waiting for a silenced holder's room stops the moment that holder is gone.
+#[derive(Debug)]
+struct RetireOnDrop(tokio_util::sync::CancellationToken);
+
+impl Drop for RetireOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// What [`SubscriptionRegistry::send_to_addressed_holder`] did with a frame.
+#[derive(Debug)]
+pub enum AddressedSend {
+    /// The frame was queued.
+    Queued,
+    /// The frame was lost and the holder silenced. The token is cancelled
+    /// when the holder leaves the registry.
+    Lost(tokio_util::sync::CancellationToken),
+}
+
 /// A registered live subscription: each filter with its server-resolved scope.
 #[derive(Debug, Clone)]
 struct LiveSubscription {
@@ -275,6 +296,12 @@ struct LiveSubscription {
     /// replacement is told apart from the holder a match was found on.
     generation: u64,
     filters: Vec<(Filter, SubscriptionScope)>,
+    /// Delivery has stopped: a live mention frame could not be queued, and
+    /// the subscription is being closed (see
+    /// [`SubscriptionRegistry::send_to_addressed_holder`]). Nothing more is
+    /// sent to it. Dropping the registration, by whatever path removes it,
+    /// cancels the close's wait for room.
+    silenced: Option<Arc<RetireOnDrop>>,
 }
 
 /// One subscription an event matched, as fan-out found it: who, which
@@ -529,6 +556,7 @@ impl SubscriptionRegistry {
             community_id,
             generation: self.next_generation.fetch_add(1, Ordering::SeqCst),
             filters,
+            silenced: None,
         };
         let slots = subscription.index_slots();
         self.subs
@@ -970,7 +998,59 @@ impl SubscriptionRegistry {
     /// `send` must not touch the registry.
     pub fn send_to_holder<R>(&self, found: &FanoutMatch, send: impl FnOnce() -> R) -> Option<R> {
         let conn_subs = self.subs.get(&found.key.0)?;
-        (conn_subs.get(&found.key.1)?.generation == found.generation).then(send)
+        let holder = conn_subs.get(&found.key.1)?;
+        (holder.generation == found.generation && holder.silenced.is_none()).then(send)
+    }
+
+    /// [`Self::send_to_holder`] for a live mention subscription, whose lost
+    /// frame is a mention the client cannot see. `send` reports whether the
+    /// frame was queued. One that was not silences the holder in the same
+    /// critical section, so no other fan-out worker can queue a frame for it
+    /// after the lost one; it stays registered until its close retires it
+    /// under the lifecycle lock (see
+    /// `handlers::close::close_overflowed_mention_subscription`).
+    ///
+    /// `None` when the match's registration is gone, replaced or already
+    /// silenced.
+    pub fn send_to_addressed_holder(
+        &self,
+        found: &FanoutMatch,
+        send: impl FnOnce() -> bool,
+    ) -> Option<AddressedSend> {
+        let mut conn_subs = self.subs.get_mut(&found.key.0)?;
+        let holder = conn_subs.get_mut(&found.key.1)?;
+        if holder.generation != found.generation || holder.silenced.is_some() {
+            return None;
+        }
+        if send() {
+            return Some(AddressedSend::Queued);
+        }
+        let retired = tokio_util::sync::CancellationToken::new();
+        holder.silenced = Some(Arc::new(RetireOnDrop(retired.clone())));
+        Some(AddressedSend::Lost(retired))
+    }
+
+    /// Run `enqueue` for the registration of `sub_id` on `conn_id` only while
+    /// it is not silenced, holding the same guard a live send takes, so a
+    /// history replay frame and a live loss cannot interleave: either the
+    /// replay frame is queued first, or the replay sees the silence and stops
+    /// (the close sends the terminal frame). `None` when it is silenced. A
+    /// registration that is not there cannot be sent to live, so nothing
+    /// races `enqueue`.
+    pub fn unless_silenced<R>(
+        &self,
+        conn_id: ConnId,
+        sub_id: &str,
+        enqueue: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let conn_subs = self.subs.get_mut(&conn_id);
+        let silenced = conn_subs
+            .as_ref()
+            .and_then(|conn_subs| conn_subs.get(sub_id))
+            .is_some_and(|holder| holder.silenced.is_some());
+        let result = (!silenced).then(enqueue);
+        drop(conn_subs);
+        result
     }
 
     /// Return the total number of active subscriptions across all connections.
@@ -3233,6 +3313,63 @@ mod tests {
             sub.to_string(),
             vec![(filter, SubscriptionScope::default().with_addressed(access))],
         );
+    }
+
+    /// The one match of an addressed subscription `sub` on `conn` for a
+    /// mention of `me`.
+    fn addressed_match(registry: &SubscriptionRegistry, me: &str) -> FanoutMatch {
+        let matches = registry.fan_out_scoped(
+            test_community(),
+            &make_stored_event_with_p(CHAT, me, Some(Uuid::new_v4())),
+        );
+        assert_eq!(matches.len(), 1);
+        matches.into_iter().next().expect("one match")
+    }
+
+    /// A lost frame silences the holder and hands back a token that is
+    /// cancelled exactly when that registration leaves the registry, by a
+    /// removal or by a same-ID replacement, so a close waiting for room ends
+    /// then. A silenced holder is not sent to, and history replay stops.
+    ///
+    /// Mutation: drop `RetireOnDrop`'s `Drop` impl → the token is never
+    /// cancelled (RED). Skip the silenced check in `unless_silenced` → the
+    /// replay frame is enqueued (RED).
+    #[test]
+    fn a_lost_addressed_frame_silences_until_the_holder_is_dropped() {
+        let me = pubkey_hex();
+        for replace in [false, true] {
+            let registry = SubscriptionRegistry::new();
+            let conn = Uuid::new_v4();
+            let register = |registry: &SubscriptionRegistry| {
+                register_addressed(
+                    registry,
+                    conn,
+                    "m",
+                    addressed_filter(&ADDRESSED_KINDS, std::slice::from_ref(&me)),
+                    AddressedAccess::default(),
+                )
+            };
+            register(&registry);
+            let found = addressed_match(&registry, &me);
+            let Some(AddressedSend::Lost(retired)) =
+                registry.send_to_addressed_holder(&found, || false)
+            else {
+                panic!("the lost frame silences the holder");
+            };
+            assert!(
+                registry.send_to_addressed_holder(&found, || true).is_none(),
+                "a silenced holder is not sent to"
+            );
+            assert_eq!(registry.unless_silenced(conn, "m", || ()), None);
+            assert!(!retired.is_cancelled(), "still registered");
+            if replace {
+                register(&registry);
+                assert_eq!(registry.unless_silenced(conn, "m", || ()), Some(()));
+            } else {
+                registry.remove_subscription(conn, "m");
+            }
+            assert!(retired.is_cancelled(), "dropped with its registration");
+        }
     }
 
     #[test]

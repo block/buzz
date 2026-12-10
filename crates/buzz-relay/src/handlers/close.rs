@@ -10,7 +10,7 @@ use tracing::debug;
 use crate::connection::ConnectionState;
 use crate::protocol::RelayMessage;
 use crate::state::AppState;
-use crate::subscription::SubscriptionScope;
+use crate::subscription::{FanoutMatch, SubscriptionScope};
 
 /// Handle a CLOSE command — remove the subscription and send CLOSED acknowledgement.
 pub async fn handle_close(sub_id: String, conn: Arc<ConnectionState>, state: Arc<AppState>) {
@@ -77,13 +77,27 @@ pub(crate) const ADDRESSED_REPLAY_ROOM_WAIT: std::time::Duration =
 /// client reconnects and replays. A request that was superseded while it
 /// waited only returns `false`: the connection now belongs to its replacement.
 /// Returns whether the frame was queued.
+///
+/// A replay whose subscription lost a live frame meanwhile (it is silenced;
+/// see [`close_overflowed_mention_subscription`]) stops: it queues nothing
+/// more and does not end the connection, since that close sends the terminal
+/// frame.
 pub(crate) async fn send_if_owner_or_end_connection(
     sub_id: &str,
     owner: u64,
     frame: String,
     conn: &ConnectionState,
+    registry: &crate::subscription::SubscriptionRegistry,
 ) -> bool {
-    send_replay_frame(sub_id, owner, frame, conn, ADDRESSED_REPLAY_ROOM_WAIT).await
+    send_replay_frame(
+        sub_id,
+        owner,
+        frame,
+        conn,
+        registry,
+        ADDRESSED_REPLAY_ROOM_WAIT,
+    )
+    .await
 }
 
 async fn send_replay_frame(
@@ -91,6 +105,7 @@ async fn send_replay_frame(
     owner: u64,
     frame: String,
     conn: &ConnectionState,
+    registry: &crate::subscription::SubscriptionRegistry,
     wait: std::time::Duration,
 ) -> bool {
     let permit = tokio::time::timeout(wait, conn.send_tx.reserve())
@@ -103,15 +118,23 @@ async fn send_replay_frame(
     if !owns(&subs, sub_id, owner) {
         return false;
     }
-    let Some(permit) = permit else {
-        metrics::counter!("buzz_addressed_buffer_disconnects_total", "stage" => "history")
-            .increment(1);
-        conn.cancel.cancel();
-        return false;
-    };
-    permit.send(axum::extract::ws::Message::Text(frame.into()));
-    conn.backpressure_count.store(0, Ordering::Relaxed);
-    true
+    // Decided under the registry guard a live send takes, so a live loss
+    // cannot land between the check and the enqueue or cancel.
+    let sent = registry.unless_silenced(conn.conn_id, sub_id, || {
+        let Some(permit) = permit else {
+            metrics::counter!("buzz_addressed_buffer_disconnects_total", "stage" => "history")
+                .increment(1);
+            conn.cancel.cancel();
+            return false;
+        };
+        permit.send(axum::extract::ws::Message::Text(frame.into()));
+        true
+    });
+    drop(subs);
+    if sent == Some(true) {
+        conn.backpressure_count.store(0, Ordering::Relaxed);
+    }
+    sent == Some(true)
 }
 
 /// Monotonic source of subscription owner tokens. Each REQ takes its sub ID
@@ -326,8 +349,16 @@ async fn release_scope_topic_keys(
     community_id: buzz_core::CommunityId,
     scope: &SubscriptionScope,
 ) {
+    release_scope_topic_keys_on(&state.pubsub, community_id, scope).await;
+}
+
+async fn release_scope_topic_keys_on(
+    pubsub: &buzz_pubsub::PubSubManager,
+    community_id: buzz_core::CommunityId,
+    scope: &SubscriptionScope,
+) {
     let release = |topic| {
-        state.pubsub.release_topic_key(buzz_pubsub::EventTopicKey {
+        pubsub.release_topic_key(buzz_pubsub::EventTopicKey {
             community_id,
             topic,
         })
@@ -339,8 +370,79 @@ async fn release_scope_topic_keys(
         release(EventTopic::Channel(channel_id)).await;
     }
     if scope.is_addressed() {
-        release_addressed_topics(state, community_id).await;
+        release(EventTopic::Addressed).await;
     }
+}
+
+/// Close the live mention subscription `found` was made on, after one of its
+/// live frames could not be queued because the connection's send buffer is
+/// full: the client lost a mention it cannot see, and was promised every one.
+///
+/// The caller has already silenced it, in the same critical section as the
+/// failed send ([`crate::subscription::SubscriptionRegistry::send_to_addressed_holder`]),
+/// so nothing is queued for it after the lost frame. The rest runs off the fan-out
+/// path: wait up to [`ADDRESSED_REPLAY_ROOM_WAIT`] for room, outside the
+/// lifecycle lock, then under it retire the holder, if it is still the
+/// registration that lost the frame, and queue `CLOSED` with
+/// [`crate::addressed::LINK_LOST`]. The client resubscribes and replays from
+/// before the loss; the connection's other subscriptions are untouched.
+/// Only when no room comes in time does the connection end (counted in
+/// `buzz_addressed_buffer_disconnects_total{stage="live"}`). A holder that a
+/// same-ID REQ replaced in the meantime was already retired by it, and one
+/// that a pending same-ID REQ is replacing is retired without a `CLOSED`, as
+/// the link-loss sweep does.
+/// The wait ends the moment the holder that lost the frame leaves the
+/// registry, by whatever path (a same-ID REQ, `CLOSE`, a revoked channel,
+/// the connection ending): `retired` is cancelled when that registration is
+/// dropped. So a client that churns the ID while its buffer stays full leaves
+/// no queued reservations behind.
+pub(crate) fn close_overflowed_mention_subscription(
+    state: &AppState,
+    found: &FanoutMatch,
+    retired: tokio_util::sync::CancellationToken,
+) {
+    metrics::counter!("buzz_addressed_buffer_closes_total", "stage" => "live").increment(1);
+    let conn_id = found.conn_id();
+    let (Some(subscriptions), Some((tx, cancel))) = (
+        state.conn_manager.subscriptions_for(conn_id),
+        state.conn_manager.data_sender(conn_id),
+    ) else {
+        return;
+    };
+    let registry = Arc::clone(&state.sub_registry);
+    let pubsub = Arc::clone(&state.pubsub);
+    let sub_id = found.sub_id().to_owned();
+    let generation = found.generation;
+    tokio::spawn(async move {
+        let permit = tokio::select! {
+            reserved = tokio::time::timeout(ADDRESSED_REPLAY_ROOM_WAIT, tx.reserve()) => {
+                reserved.ok().and_then(Result::ok)
+            }
+            () = retired.cancelled() => return,
+            () = cancel.cancelled() => return,
+        };
+        let mut subs = subscriptions.lock().await;
+        let Some(removed) = registry.remove_holder(conn_id, &sub_id, generation) else {
+            return;
+        };
+        release_scope_topic_keys_on(&pubsub, removed.community_id, &removed.scope).await;
+        if subs.get(&sub_id).is_some_and(|held| !held.claimed) {
+            return;
+        }
+        subs.remove(&sub_id);
+        match permit {
+            Some(permit) => permit.send(axum::extract::ws::Message::Text(
+                RelayMessage::closed(&sub_id, crate::addressed::LINK_LOST).into(),
+            )),
+            // A connection already closing is not this close's disconnect.
+            None if tx.is_closed() => {}
+            None => {
+                metrics::counter!("buzz_addressed_buffer_disconnects_total", "stage" => "live")
+                    .increment(1);
+                cancel.cancel();
+            }
+        }
+    });
 }
 
 /// Close the live mention subscriptions on this node that were promised
@@ -399,20 +501,6 @@ pub(crate) async fn retain_addressed_topics(
     state
         .pubsub
         .retain_topic_key(buzz_pubsub::EventTopicKey {
-            community_id,
-            topic: EventTopic::Addressed,
-        })
-        .await;
-}
-
-/// Release what [`retain_addressed_topics`] retained.
-pub(crate) async fn release_addressed_topics(
-    state: &AppState,
-    community_id: buzz_core::CommunityId,
-) {
-    state
-        .pubsub
-        .release_topic_key(buzz_pubsub::EventTopicKey {
             community_id,
             topic: EventTopic::Addressed,
         })

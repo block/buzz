@@ -820,7 +820,14 @@ pub async fn handle_admitted_req(
 
                 let msg = RelayMessage::event(&sub_id, &stored.event);
                 let queued = if addressed {
-                    super::close::send_if_owner_or_end_connection(&sub_id, owner, msg, &conn).await
+                    super::close::send_if_owner_or_end_connection(
+                        &sub_id,
+                        owner,
+                        msg,
+                        &conn,
+                        &state.sub_registry,
+                    )
+                    .await
                 } else {
                     super::close::send_if_owner(&sub_id, owner, msg, &conn).await
                 };
@@ -837,7 +844,14 @@ pub async fn handle_admitted_req(
 
         let eose = RelayMessage::eose(&sub_id);
         let queued = if addressed {
-            super::close::send_if_owner_or_end_connection(&sub_id, owner, eose, &conn).await
+            super::close::send_if_owner_or_end_connection(
+                &sub_id,
+                owner,
+                eose,
+                &conn,
+                &state.sub_registry,
+            )
+            .await
         } else {
             super::close::send_if_owner(&sub_id, owner, eose, &conn).await
         };
@@ -5675,6 +5689,10 @@ mod tests {
 
     const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+    /// A registry with no silenced holders, for replay sends exercised without one.
+    static REGISTRY: std::sync::LazyLock<crate::subscription::SubscriptionRegistry> =
+        std::sync::LazyLock::new(crate::subscription::SubscriptionRegistry::new);
+
     /// An addressed replay frame that finds no room within the bound ends the
     /// connection while the request still owns the ID, and is counted. The
     /// same failure on an ordinary REQ's replay leaves the connection up.
@@ -5690,7 +5708,14 @@ mod tests {
         claim_owner(&conn, 7).await;
 
         assert!(
-            super::super::close::send_if_owner_or_end_connection("m", 7, "one".into(), &conn).await,
+            super::super::close::send_if_owner_or_end_connection(
+                "m",
+                7,
+                "one".into(),
+                &conn,
+                &REGISTRY
+            )
+            .await,
             "the first frame fits the one-slot buffer"
         );
         assert!(!conn.cancel.is_cancelled());
@@ -5705,8 +5730,14 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         assert!(
-            !super::super::close::send_if_owner_or_end_connection("m", 7, "three".into(), &conn)
-                .await
+            !super::super::close::send_if_owner_or_end_connection(
+                "m",
+                7,
+                "three".into(),
+                &conn,
+                &REGISTRY
+            )
+            .await
         );
         assert!(started.elapsed() >= WAIT, "it waited the whole bound");
         assert!(conn.cancel.is_cancelled(), "the connection ends");
@@ -5729,7 +5760,13 @@ mod tests {
         assert!(conn.send("another backfill's frame".to_string()));
 
         let (sent, ()) = tokio::join!(
-            super::super::close::send_if_owner_or_end_connection("m", 7, "replay".into(), &conn),
+            super::super::close::send_if_owner_or_end_connection(
+                "m",
+                7,
+                "replay".into(),
+                &conn,
+                &REGISTRY
+            ),
             async {
                 tokio::time::sleep(WAIT / 2).await;
                 assert!(rx.recv().await.is_some(), "the client drains a frame");
@@ -5762,7 +5799,13 @@ mod tests {
             assert!(conn.send("fills the buffer".to_string()));
 
             let (sent, ()) = tokio::join!(
-                super::super::close::send_if_owner_or_end_connection("m", 7, "late".into(), &conn),
+                super::super::close::send_if_owner_or_end_connection(
+                    "m",
+                    7,
+                    "late".into(),
+                    &conn,
+                    &REGISTRY
+                ),
                 async {
                     tokio::time::sleep(WAIT / 4).await;
                     claim_owner(&conn, 8).await;
