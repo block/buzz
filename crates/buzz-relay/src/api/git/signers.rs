@@ -148,7 +148,7 @@ pub(super) async fn read(
         git.current_dir(repo).args(["cat-file", "--batch"]);
         super::transport::harden_git_env(&mut git);
         let mut read = HashMap::new();
-        if let Err(e) = batch(git, &wanted, TIMEOUT, &mut read).await {
+        if let Err(e) = batch(git, &wanted, TIMEOUT, signer, &mut read).await {
             tracing::warn!(error = %e, "git push: some commit signatures unreadable");
         }
         for (oid, signer) in read {
@@ -180,11 +180,12 @@ pub(super) async fn read(
 /// `cat-file --batch`) produced; a commit it reports missing, or one too
 /// large to read, is left out. Every commit read in full is recorded even
 /// when the batch then fails, so one bad object costs only the commits not
-/// yet read, never another ref's.
+/// yet read, never another ref's. `signer` reads one commit's signature.
 async fn batch(
     mut git: Command,
     oids: &BTreeSet<&str>,
     timeout: Duration,
+    signer: fn(&[u8]) -> Option<String>,
     found: &mut HashMap<String, Option<String>>,
 ) -> io::Result<()> {
     git.stdin(Stdio::piped())
@@ -205,7 +206,10 @@ async fn batch(
         stdin.write_all(input.as_bytes()).await
         // Dropping stdin ends the batch.
     };
+    // Objects read but not yet handed off, and the one batch being verified.
+    // Both outlive the reader, so a timeout cannot drop either.
     let mut pending = Vec::new();
+    let mut verifying: Option<tokio::task::JoinHandle<_>> = None;
     let parse = async {
         let mut out = BufReader::new(stdout);
         let mut bytes = 0usize;
@@ -231,7 +235,15 @@ async fn batch(
             bytes += object.len();
             pending.push((oid.to_owned(), object));
             if bytes >= VERIFY_BATCH_BYTES {
-                found.extend(verify(std::mem::take(&mut pending)).await?);
+                if let Some(task) = verifying.as_mut() {
+                    // Awaited by reference: a timeout here leaves the task
+                    // in `verifying`, collected below. Once done, it is
+                    // taken, so nothing collects it twice.
+                    let done = task.await;
+                    verifying = None;
+                    found.extend(done.map_err(io::Error::other)?);
+                }
+                verifying = Some(verify(std::mem::take(&mut pending), signer));
                 bytes = 0;
             }
         }
@@ -271,28 +283,34 @@ async fn batch(
         // Kill and reap now, not whenever the handle drops.
         let _ = child.kill().await;
     }
-    found.extend(verify(pending).await?);
+    if let Some(task) = verifying {
+        found.extend(task.await.map_err(io::Error::other)?);
+    }
+    found.extend(verify(pending, signer).await.map_err(io::Error::other)?);
     ran
 }
 
+/// The key whose NIP-GS signature on `object` verifies.
+fn signer(object: &[u8]) -> Option<String> {
+    git_sign_nostr::verify::verify_commit(object)
+        .ok()
+        .map(|v| v.signer.to_hex())
+}
+
 /// Verify off the async workers: a push may bring thousands of commits.
-async fn verify(objects: Vec<(String, Vec<u8>)>) -> io::Result<Vec<(String, Option<String>)>> {
-    if objects.is_empty() {
-        return Ok(Vec::new());
-    }
+fn verify(
+    objects: Vec<(String, Vec<u8>)>,
+    signer: fn(&[u8]) -> Option<String>,
+) -> tokio::task::JoinHandle<Vec<(String, Option<String>)>> {
     tokio::task::spawn_blocking(move || {
         objects
             .into_iter()
             .map(|(oid, object)| {
-                let signer = git_sign_nostr::verify::verify_commit(&object)
-                    .ok()
-                    .map(|v| v.signer.to_hex());
-                (oid, signer)
+                let key = signer(&object);
+                (oid, key)
             })
             .collect()
     })
-    .await
-    .map_err(io::Error::other)
 }
 
 #[cfg(test)]
