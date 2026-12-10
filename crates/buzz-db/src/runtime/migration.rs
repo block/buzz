@@ -1582,6 +1582,7 @@ mod postgres_tests {
             "nip_fi_command_replays",
             "nip_fi_disconnects",
             "scheduled_sends",
+            "reactions",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
