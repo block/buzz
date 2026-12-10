@@ -304,9 +304,14 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
     assert!(rows
         .iter()
         .all(|r| r["request_id"] == preview.id.to_string() && r["mode"] == "read-only"));
+    assert!(rows.iter().any(|r| r["stage"] == "purge_media"
+        && r["file_hash"] == "a".repeat(64)
+        && r["action"] == "delete"));
     assert!(rows
         .iter()
-        .any(|r| r["stage"] == "purge_media" && r["version"]["version_id"] == "v1"));
+        .filter(|r| r["stage"] == "purge_media")
+        .all(|r| r.get("version").is_none()));
+    assert_eq!(f.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(rows.iter().any(|r| r["stage"] == "purge_account"
         && r["table"] == "relay_members"
         && r["key"]["pubkey"] == ordinary.target));

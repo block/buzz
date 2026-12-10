@@ -116,9 +116,6 @@ crates/
   buzz-audit          # Hash-chain audit log
   buzz-media          # Blossom/S3 media storage
   # Agent surface
-  buzz-acp            # ACP harness bridging Buzz events to AI agents
-  buzz-agent          # Minimal ACP-compliant agent (non-streaming, tool-calls-as-output)
-  buzz-dev-mcp        # Developer MCP server — shell + file-edit tools
   buzz-persona        # Agent persona packs
   buzz-workflow       # YAML-as-code workflow engine (evalexpr conditions)
   # Clients + interop
@@ -132,7 +129,6 @@ crates/
   buzz-admin          # Operator CLI for relay administration
   buzz-ws-client      # Shared NIP-42 WebSocket client (connect, auth, publish)
   buzz-test-client    # Integration test client and E2E test suite
-  sprig               # All-in-one harness bundling ACP, agent, and dev MCP
 
 web/                  # Browser web client (repo browser, served by the relay)
 migrations/           # SQL migrations (run at relay startup when BUZZ_AUTO_MIGRATE is on: binary default off, Helm default on; deployments at scale apply them out of band — see docs/database.md)
@@ -357,7 +353,7 @@ from the `d` tag of their kind:39002 events, not from `h`. The relay leaves
 system channels out of these reads unless the filter asks for them (see
 `docs/nips/NIP-CL.md`).
 
-**Agent-facing operations go in `buzz-cli`**: New agent-facing features belong in `buzz-cli` — add a subcommand there first, then wire the REST/WebSocket call in `client.rs`. `buzz-dev-mcp` (shell + file tools for `buzz-agent`) is separate.
+**Agent-facing operations go in `buzz-cli`**: New agent-facing features belong in `buzz-cli` — add a subcommand there first, then wire the REST/WebSocket call in `client.rs`.
 
 **Workflow conditions**: `buzz-workflow` uses
 [evalexpr](https://docs.rs/evalexpr) for condition evaluation. Keep expressions
@@ -408,7 +404,7 @@ canonical signed Nostr event fields (`id`, `pubkey`, `kind`, `content`,
 `--format` is a **global** flag — it goes before the subcommand:
 `buzz --format compact channels list`, NOT `buzz channels list --format compact`.
 Without the flag it falls back to `BUZZ_OUTPUT_FORMAT` (unknown values mean
-`json`); buzz-acp sets that to `agent` for agent
+`json`); agent harnesses set that to `agent` for agent
 processes, so their event reads drop `sig`, trim the NIP-OA `auth` tag to
 `["auth", <owner>]`, and fold the NIP-10 `root`/`reply` tags into `reply_to`
 (plus `thread_root` on nested replies); other tags remain.

@@ -32,15 +32,33 @@ fn opensearch_url() -> String {
     std::env::var("BUZZ_TEST_OPENSEARCH_URL").unwrap_or_else(|_| "http://localhost:9200".into())
 }
 
-/// The relay's `buzz.relay.search.backend` value, changeable while the relay runs, like
-/// a LaunchDarkly flag. It answers only the process context: the switch must
-/// not be evaluated for the searched community.
-#[derive(Default)]
-struct BackendFlags(AtomicI64);
+/// The relay's `buzz.relay.search.backend` and
+/// `buzz.relay.search.shadow-sample-percent` values, changeable while the
+/// relay runs, like a LaunchDarkly flag. They answer only the process
+/// context: neither may be evaluated for the searched community.
+struct BackendFlags {
+    backend: AtomicI64,
+    shadow_sample_percent: AtomicI64,
+}
+
+impl Default for BackendFlags {
+    fn default() -> Self {
+        Self {
+            backend: AtomicI64::new(buzz_search::SEARCH_BACKEND_FLAG.default()),
+            shadow_sample_percent: AtomicI64::new(
+                buzz_search::SHADOW_SAMPLE_PERCENT_FLAG.default(),
+            ),
+        }
+    }
+}
 
 impl BackendFlags {
     fn set(&self, value: i64) {
-        self.0.store(value, Ordering::SeqCst);
+        self.backend.store(value, Ordering::SeqCst);
+    }
+
+    fn set_shadow_sample_percent(&self, value: i64) {
+        self.shadow_sample_percent.store(value, Ordering::SeqCst);
     }
 }
 
@@ -50,13 +68,19 @@ impl FlagEvaluator for BackendFlags {
     }
 
     fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64 {
-        assert_eq!(flag, buzz_search::SEARCH_BACKEND_FLAG);
         assert_eq!(
             *context,
             EvaluationContext::for_process(),
-            "buzz.relay.search.backend is one value for the whole relay"
+            "{} is one value for the whole relay",
+            flag.key()
         );
-        self.0.load(Ordering::SeqCst)
+        if flag == buzz_search::SEARCH_BACKEND_FLAG {
+            self.backend.load(Ordering::SeqCst)
+        } else if flag == buzz_search::SHADOW_SAMPLE_PERCENT_FLAG {
+            self.shadow_sample_percent.load(Ordering::SeqCst)
+        } else {
+            panic!("unexpected flag {}", flag.key())
+        }
     }
 }
 
@@ -695,6 +719,83 @@ async fn a_slow_or_failing_shadow_does_not_touch_the_response() {
     }
 }
 
+/// At 1, `buzz.relay.search.shadow-sample-percent` 0 serves every search
+/// from Postgres alone and counts each shadow-eligible one as
+/// `shadow_sampled_out`, not `shadow_busy`; a search that could never be
+/// shadowed keeps its own reason (or none, past page 1). Back at 100, the
+/// next search is shadowed again, with no restart.
+/// Mutation: drop the sampling check → RED (the cluster is contacted at 0%).
+/// Count a sampled-out search as `shadow_busy` → RED. Sampling after taking
+/// a slot passes here, where slots are free; the buzz-search unit test
+/// `a_sampled_out_search_is_never_counted_busy` catches it.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn the_shadow_sample_percent_ramps_shadow_searches() {
+    let recorder = DebuggingRecorder::new();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let mut recorded = Recorded::new(&recorder);
+    let cluster = FakeCluster::start(Answer::Error).await;
+    let f = Fixture::new(cluster.index.clone(), Duration::from_secs(1)).await;
+    let c = f.community().await;
+    let needle = word("sampled");
+    let message = f.post(&c, c.private, &needle).await;
+    f.set_backend(1);
+    f.flags.set_shadow_sample_percent(0);
+
+    assert_eq!(
+        f.search(&c, &c.owner, &needle).await,
+        Ok(vec![message.id.to_hex()])
+    );
+    let query = |kinds: Vec<i32>, page: u32| buzz_search::SearchQuery {
+        community: c.tenant.community(),
+        q: needle.clone(),
+        channel_scope: buzz_search::ChannelScope::ChannelsOrChannelLess(vec![c.private]),
+        kinds: Some(kinds),
+        authors: None,
+        since: None,
+        until: None,
+        page,
+        per_page: 10,
+        mode: buzz_search::SearchMode::FullText,
+        sort: buzz_search::SearchSort::Relevance,
+        from: None,
+    };
+    for ineligible in [query(vec![0], 1), query(vec![9], 2)] {
+        f.state
+            .search
+            .search(&ineligible)
+            .await
+            .expect("Postgres serves");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(cluster.connections(), 0, "OpenSearch was contacted at 0%");
+    recorded.collect();
+    let skipped = |recorded: &Recorded, reason: &str| {
+        recorded.counter(
+            "buzz_search_opensearch_skipped_total",
+            &[("setting", "shadow"), ("reason", reason)],
+        )
+    };
+    assert_eq!(
+        (
+            skipped(&recorded, "shadow_sampled_out"),
+            skipped(&recorded, "shadow_busy"),
+            skipped(&recorded, "unindexed_kinds")
+        ),
+        (1, 0, 1)
+    );
+
+    f.flags.set_shadow_sample_percent(100);
+    assert_eq!(
+        f.search(&c, &c.owner, &needle).await,
+        Ok(vec![message.id.to_hex()])
+    );
+    recorded.wait_for_shadows(1).await;
+    assert_eq!(recorded.requests("opensearch", "shadow", "error"), 1);
+    assert_eq!(cluster.connections(), 1);
+    assert_eq!(skipped(&recorded, "shadow_sampled_out"), 1);
+}
+
 /// At 2, an OpenSearch failure or timeout fails the search: no silent
 /// fallback to Postgres. A timeout closes with the stable timeout reason, as
 /// a Postgres timeout does, and counts apart from other errors.
@@ -892,9 +993,11 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
             recorded.gauge("buzz_search_index_lag_seconds"),
         )
     };
-    buzz_search::outbox_metrics::record(&buzz_db::Db::from_pool(pool.clone()))
-        .await
-        .expect("sample");
+    buzz_search::outbox_metrics::record(
+        &buzz_db::Db::from_pool(pool.clone()).search_outbox_store(),
+    )
+    .await
+    .expect("sample");
     assert_eq!(read(&mut recorded), (Some(0.0), Some(0.0)));
 
     // Paused indexer: two queued changes, the older from 90 s ago.
@@ -917,9 +1020,11 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
         .await
         .expect("queue a change");
     }
-    buzz_search::outbox_metrics::record(&buzz_db::Db::from_pool(pool.clone()))
-        .await
-        .expect("sample");
+    buzz_search::outbox_metrics::record(
+        &buzz_db::Db::from_pool(pool.clone()).search_outbox_store(),
+    )
+    .await
+    .expect("sample");
     let (depth, lag) = read(&mut recorded);
     assert_eq!(depth, Some(2.0));
     let lag = lag.expect("lag");
@@ -939,9 +1044,11 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
         .drain()
         .await
         .expect("drain");
-    buzz_search::outbox_metrics::record(&buzz_db::Db::from_pool(pool.clone()))
-        .await
-        .expect("sample");
+    buzz_search::outbox_metrics::record(
+        &buzz_db::Db::from_pool(pool.clone()).search_outbox_store(),
+    )
+    .await
+    .expect("sample");
     assert_eq!(read(&mut recorded), (Some(0.0), Some(0.0)));
 
     let _ = index.delete().await;

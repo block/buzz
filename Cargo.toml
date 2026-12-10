@@ -13,9 +13,6 @@ members = [
     "crates/buzz-auth",
     "crates/buzz-search",
     "crates/buzz-audit",
-    "crates/buzz-acp",
-    "crates/buzz-agent",
-    "crates/sprig",
     "crates/buzz-test-client",
     "crates/buzz-ws-client",
     "crates/buzz-admin",
@@ -32,10 +29,8 @@ members = [
     "crates/buzz-pair-relay",
     "crates/buzz-relay-mesh",
     "crates/buzz-mesh-smoke",
-    "crates/buzz-dev-mcp",
     "crates/buzz-voice",
     "crates/buzz-audio-client",
-    "crates/buzz-backend-kubernetes",
     "crates/buzz-datastore-tracing",
     "crates/buzz-scope-lint",
     "examples/countdown-bot",
@@ -67,13 +62,6 @@ sqlx = { version = "=0.9.0", features = [
 # Redis
 redis        = { version = "1.0", features = ["tokio-comp", "tokio-rustls-comp"] }
 
-# Kubernetes (buzz-backend-kubernetes provider). No `ring` feature here: the
-# process-level CryptoProvider is installed explicitly at startup, matching
-# buzz-cli/buzz-acp/buzz-admin/buzz-relay/buzz-dev-mcp — see the comment on the
-# crate's own rustls dependency.
-kube = { version = "2.0", default-features = false, features = ["client", "rustls-tls"] }
-k8s-openapi = { version = "0.26", features = ["v1_31"] }
-
 # Nostr
 nostr = { version = "0.44", features = ["nip44", "nip98"] }
 
@@ -85,7 +73,6 @@ postcard    = { version = "1", default-features = false, features = ["use-std"] 
 iroh = { version = "1.0.0-rc.0", default-features = false, features = ["tls-ring"] }
 serde_json  = { version = "1", features = ["raw_value"] }
 serde_yaml  = "0.9"
-evalexpr    = "11"
 cron        = "0.16"
 # Observability
 tracing                     = "0.1"
@@ -138,15 +125,11 @@ lru     = "0.16"
 futures-util = "0.3"
 
 # WebSocket client (test client)
-tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 url = "2"
 
 # Property-based testing (dev-only)
 proptest = "1"
-
-# MCP SDK (used by buzz-dev-mcp and buzz-agent)
-rmcp = { version = "1.1.0", features = ["server", "transport-io", "macros"] }
-schemars = { version = "1", default-features = false }
 
 # Internal crates
 buzz-core = { path = "crates/buzz-core" }
@@ -184,19 +167,6 @@ opt-level = 1
 
 [profile.ci.package."*"]
 opt-level = 3
-
-# Sprig profile — optimized for deploy-anywhere Sprig release artifacts.
-# Sprig is distributed over the network and installed on fresh hosts, so binary
-# size matters more than compile speed here. Keep this separate from the normal
-# `release` profile so other release builds do not inherit the slower
-# size-focused settings unless they opt in explicitly.
-[profile.sprig]
-inherits = "release"
-opt-level = "z"
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = true
 
 # Temporary fork pin: aws-creds 0.39.1 (via rust-s3) cannot read EKS Pod Identity
 # credentials (AWS_CONTAINER_CREDENTIALS_FULL_URI + AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE),

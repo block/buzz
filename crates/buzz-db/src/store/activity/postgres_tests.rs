@@ -369,9 +369,10 @@ impl Fixture {
         )
         .bind(self.community.as_uuid())
         .bind(self.channel)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .expect("head text")
+        .flatten()
     }
 
     /// Erase messages as a user deletion does: forget the previews that show
@@ -1570,16 +1571,14 @@ async fn activity_read_finds_a_lost_message_signed_in_the_heads_second() {
 
     // The rebuild clears the check: the next read finds nothing to repair.
     let mut conn = f.pool.acquire().await.expect("connection");
-    let wanting = super::fill::wanting(
-        &mut conn,
-        f.community,
-        &f.me.public_key().to_bytes(),
-        None,
-        None,
-    )
-    .await
-    .expect("wanting");
-    assert!(wanting.is_empty());
+    let me = f.me.public_key().to_bytes();
+    let channels = super::fill::wanting_channels(&mut conn, f.community, &me, None)
+        .await
+        .expect("wanting channels");
+    let threads = super::fill::wanting_threads(&mut conn, f.community, &me, None)
+        .await
+        .expect("wanting threads");
+    assert!(channels.is_empty() && threads.is_empty());
 }
 
 /// Every writer of the activity tables goes through community admission: once
@@ -2023,6 +2022,91 @@ async fn activity_late_write_applies_no_deleted_edit() {
     };
     super::writer::write_late_for_test(&f.pool, f.community, f.channel, late).await;
     assert_eq!(f.head_text().await.as_deref(), Some("kept"));
+}
+
+/// A read whose check for rows behind the log passes its statement timeout
+/// serves the rows as stored instead of failing, and still shows no deleted
+/// edit; one whose check fails as a bug would fails; either way, what the
+/// check found before it stopped is rebuilt.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_read_serves_stored_rows_when_the_freshness_check_times_out() {
+    let f = fixture().await;
+    f.list().await;
+    let kept = f.post(&f.other, "kept", 50).await;
+    let fix = f.event(
+        &f.other,
+        40003,
+        "deleted fix",
+        60,
+        vec![Tag::parse(["e", &kept.id.to_hex()]).expect("tag")],
+    );
+    f.store(&fix, f.channel, None).await;
+    assert_eq!(preview_text(&f.conversation().await), Some("deleted fix"));
+    // The edit is deleted behind the row's back: the row still holds its
+    // text, as when the deletion's upkeep has not reached it yet.
+    sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(fix.id.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .expect("delete the edit");
+    assert_eq!(f.head_text().await.as_deref(), Some("deleted fix"));
+
+    use super::test_hooks::{set_freshness, Freshness, Query};
+    set_freshness(f.community, Some(Freshness::Stalls(Query::Channels)));
+    let row = f.conversation().await;
+    assert_eq!(row.preview, None, "a deleted edit's text was shown");
+    assert!(
+        row.unread,
+        "the message under the deleted edit still counts"
+    );
+    assert_eq!(f.head_text().await.as_deref(), Some("deleted fix"));
+    // A missing row is served as stored too: the conversation, no preview.
+    f.forget().await;
+    assert_eq!(f.conversation().await.preview, None);
+
+    // A check that stops at its second query still rebuilds the channels its
+    // first one found.
+    set_freshness(f.community, Some(Freshness::Stalls(Query::Threads)));
+    assert_eq!(preview_text(&f.conversation().await), Some("kept"));
+
+    // A check that fails as a bug would fails the read: it is not hidden
+    // behind stale rows.
+    set_freshness(f.community, Some(Freshness::Breaks(Query::Channels)));
+    let broken =
+        f.db.activity(
+            f.community,
+            &f.me.public_key(),
+            DEFAULT_RETENTION_SECONDS,
+            &all(),
+        )
+        .await;
+    assert!(
+        matches!(broken, Err(crate::DbError::InvalidData(_))),
+        "{broken:?}"
+    );
+
+    // One that fails at its second query still rebuilds what the first
+    // found before failing.
+    f.forget().await;
+    set_freshness(f.community, Some(Freshness::Breaks(Query::Threads)));
+    let broken =
+        f.db.activity(
+            f.community,
+            &f.me.public_key(),
+            DEFAULT_RETENTION_SECONDS,
+            &all(),
+        )
+        .await;
+    assert!(
+        matches!(broken, Err(crate::DbError::InvalidData(_))),
+        "{broken:?}"
+    );
+    assert_eq!(f.head_text().await.as_deref(), Some("kept"));
+
+    set_freshness(f.community, None);
+    assert_eq!(preview_text(&f.conversation().await), Some("kept"));
 }
 
 /// Reading one message on one device holds on every device: a mention read

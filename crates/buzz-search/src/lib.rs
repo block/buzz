@@ -50,7 +50,7 @@ pub mod outbox_metrics;
 /// Which physical index searches read.
 pub mod target;
 
-pub use backend::{BackendSetting, SEARCH_BACKEND_FLAG};
+pub use backend::{BackendSetting, SEARCH_BACKEND_FLAG, SHADOW_SAMPLE_PERCENT_FLAG};
 pub use buzz_core::CommunityId;
 /// Cancelling abandoned Postgres searches; see [`buzz_db::search::cancel`].
 #[doc(hidden)]
@@ -60,6 +60,7 @@ pub use buzz_db::search::{
     SearchMode, SearchQuery, SearchResult, SearchSort, PROFILE_NAMES_PER_PAGE_MAX,
 };
 pub use error::SearchError;
+pub use indexer::{BACKFILL_ENABLED_FLAG, INDEXER_ENABLED_FLAG, INDEXER_WORKERS_FLAG};
 
 use std::sync::Arc;
 
@@ -101,7 +102,8 @@ impl SearchService {
 
     /// Build a search service that chooses Postgres, shadow or OpenSearch
     /// for the whole relay from [`SEARCH_BACKEND_FLAG`] in `flags`, read on every
-    /// search; see [`backend`].
+    /// search, sampling shadow searches by [`SHADOW_SAMPLE_PERCENT_FLAG`]; see
+    /// [`backend`].
     pub fn with_opensearch_switch(
         store: SearchStore,
         index: opensearch::SearchIndex,

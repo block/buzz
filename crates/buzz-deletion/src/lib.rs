@@ -4409,9 +4409,13 @@ mod postgres_tests {
         drop_scratch_test_db(db, &scratch_name).await;
     }
 
+    /// Community purge reaches the `active`, the `building` and a `retiring`
+    /// generation, including one of a mapping version this build does not
+    /// support, as a release that dropped it leaves: purge needs no document
+    /// shape, so it still clears it.
     #[tokio::test]
     #[ignore = "requires Postgres and OpenSearch"]
-    async fn bluegreen_community_purge_targets_and_deletes_both_active_and_building() {
+    async fn bluegreen_community_purge_deletes_from_every_live_generation() {
         let opensearch_url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string());
         let (scratch, scratch_name) = scratch_test_db("deletion_bluegreen_purge").await;
@@ -4452,6 +4456,26 @@ mod postgres_tests {
         let idx2 = configured.at(&gen2);
         idx1.ensure().await.expect("create gen 1 index");
         idx2.ensure().await.expect("create gen 2 index");
+        // Gen 3 is created and written in this build's shape, then recorded
+        // at an unsupported version.
+        let names3 = configured.generation_names(3);
+        sqlx::query(
+            "INSERT INTO search_index_generations \
+                 (generation, index_name, write_alias, mapping_version, state, index_created_at) \
+             VALUES (3, $1, $2, $3, 'retiring', now())",
+        )
+        .bind(&names3.index_name)
+        .bind(&names3.write_alias)
+        .bind(buzz_search::opensearch::MAPPING_VERSION as i32)
+        .execute(db.pool())
+        .await
+        .expect("record gen 3");
+        let gen3 = buzz_db::search_index::get(db.pool(), 3)
+            .await
+            .expect("read gen 3")
+            .expect("gen 3");
+        let idx3 = configured.at(&gen3);
+        idx3.ensure().await.expect("create gen 3 index");
 
         let target = claim.request.community_id;
         let bystander = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
@@ -4472,7 +4496,7 @@ mod postgres_tests {
             .next_search_index_version()
             .await
             .expect("version");
-        for idx in [&idx1, &idx2] {
+        for idx in [&idx1, &idx2, &idx3] {
             assert!(idx
                 .write(target, &[make_doc(1, "target doc")], &[], v)
                 .await
@@ -4518,6 +4542,18 @@ mod postgres_tests {
             .await
             .expect("purge postgres");
 
+        let unsupported = buzz_search::opensearch::MAPPING_VERSION as i32 + 1;
+        assert!(!buzz_search::opensearch::supports_mapping_version(
+            unsupported
+        ));
+        sqlx::query(
+            "UPDATE search_index_generations SET mapping_version = $1 WHERE generation = 3",
+        )
+        .bind(unsupported)
+        .execute(db.pool())
+        .await
+        .expect("record gen 3 at an unsupported version");
+
         services.search = Some(configured.clone());
         let targets = search_index_targets(&services, &configured)
             .await
@@ -4530,6 +4566,10 @@ mod postgres_tests {
         assert!(
             target_names.contains(&gen2.index_name.as_str()),
             "targets must include building gen 2: {target_names:?}"
+        );
+        assert!(
+            target_names.contains(&gen3.index_name.as_str()),
+            "targets must include unsupported retiring gen 3: {target_names:?}"
         );
 
         let mut total_deleted = 0;
@@ -4545,11 +4585,15 @@ mod postgres_tests {
             .expect("purge search index");
         }
         assert_eq!(
-            total_deleted, 2,
-            "must delete target doc from both gen 1 and gen 2"
+            total_deleted, 3,
+            "must delete target doc from gen 1, gen 2 and gen 3"
         );
 
-        for (label, idx) in [("gen 1 (active)", &idx1), ("gen 2 (building)", &idx2)] {
+        for (label, idx) in [
+            ("gen 1 (active)", &idx1),
+            ("gen 2 (building)", &idx2),
+            ("gen 3 (unsupported, retiring)", &idx3),
+        ] {
             assert_eq!(
                 idx.count_community_documents(target)
                     .await
@@ -4568,6 +4612,7 @@ mod postgres_tests {
 
         idx1.delete().await.expect("cleanup gen 1");
         idx2.delete().await.expect("cleanup gen 2");
+        idx3.delete().await.expect("cleanup gen 3");
         drop_scratch_test_db(db, &scratch_name).await;
     }
 }

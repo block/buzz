@@ -294,7 +294,7 @@ test("Rust files build only the targets they can be part of, merged per package 
     ["crates/buzz-relay/src/api/mod.rs", [["--lib"], ["--bins"]]],
     ["crates/buzz-admin/src/main.rs", [["--bins"]]],
     ["crates/buzz-test-client/tests/e2e_relay.rs", [["--test", "e2e_relay"]]],
-    ["crates/buzz-agent/tests/common/mod.rs", []],
+    ["crates/buzz-test-client/tests/e2e_git/owner_boundaries.rs", []],
   ])
     assert.deepEqual(rustTarget(file), flags, file);
   // Two integration tests keep two `--test` flags: `--test codec connection`
@@ -319,12 +319,12 @@ test("Rust files build only the targets they can be part of, merged per package 
   // A custom-path file builds every target of its package; packages stay apart.
   assert.deepEqual(
     args(
-      "crates/buzz-agent/tests/regressions.rs::replay",
-      "crates/buzz-agent/tests/common/mod.rs::helper",
+      "crates/buzz-test-client/tests/e2e_relay.rs::connects",
+      "crates/buzz-test-client/tests/e2e_git/owner_boundaries.rs::denies",
       "crates/buzz-admin/src/main.rs::tests::parses",
     ),
     [
-      ["-p", "buzz-agent"],
+      ["-p", "buzz-test-client"],
       ["-p", "buzz-admin", "--bins"],
     ],
   );
@@ -416,24 +416,13 @@ test("a helper under tests/ selects the integration binaries that include it", (
       helper,
     ),
   );
-  // The real importers of buzz-agent's shared harness: the files declaring
-  // `mod common;`, not the suites that do not.
-  assert.deepEqual(rustImporters("crates/buzz-agent/tests/common/mod.rs"), {
-    importers: [
-      "crates/buzz-agent/tests/anthropic_continuation.rs",
-      "crates/buzz-agent/tests/fake_llm.rs",
-      "crates/buzz-agent/tests/permission_boundary.rs",
-      "crates/buzz-agent/tests/regressions.rs",
-    ],
+  // The real importer of e2e_git's submodule: the root declaring it by
+  // `#[path]`, not the other suites of its package.
+  const submodule = "crates/buzz-test-client/tests/e2e_git/owner_boundaries.rs";
+  assert.deepEqual(rustImporters(submodule), {
+    importers: ["crates/buzz-test-client/tests/e2e_git.rs"],
     scanned: true,
   });
-  for (const importer of rustImporters("crates/buzz-agent/tests/common/mod.rs")
-    .importers)
-    assert.match(read(`../${importer}`), /^mod common;$/m, importer);
-  assert.doesNotMatch(
-    read("../crates/buzz-agent/tests/golden_transcripts.rs"),
-    /^mod common;$/m,
-  );
   // A binary's root is tests/<stem>.rs or tests/<dir>/main.rs; anything else
   // under tests/ is a module of one.
   for (const file of ["crates/x/tests/a.rs", "crates/x/tests/suite/main.rs"])
@@ -451,28 +440,48 @@ test("a helper under tests/ selects the integration binaries that include it", (
   // comment or one no file backs is left out.
   assert.deepEqual(
     rustModules(
-      "crates/buzz-agent/tests/fake_llm.rs",
-      "mod common;\n// mod missing;\nmod nowhere;\n",
+      "crates/buzz-admin/tests/postgres_user_inventory.rs",
+      "mod user_inventory_support;\n// mod missing;\nmod nowhere;\n",
     ),
-    [{ name: "common", file: "crates/buzz-agent/tests/common/mod.rs" }],
+    [
+      {
+        name: "user_inventory_support",
+        file: "crates/buzz-admin/tests/user_inventory_support/mod.rs",
+      },
+    ],
   );
-  assert.deepEqual(rustModules("crates/buzz-acp/src/acp.rs", "mod launch;\n"), [
-    { name: "launch", file: "crates/buzz-acp/src/acp/launch.rs" },
-  ]);
-  const wrapper = "crates/buzz-acp/tests/pool_lifecycle_state.rs";
+
+  assert.deepEqual(
+    rustModules("crates/buzz-admin/src/media_backfill.rs", "mod report;\n"),
+    [
+      {
+        name: "report",
+        file: "crates/buzz-admin/src/media_backfill/report.rs",
+      },
+    ],
+  );
+  const wrapper = "crates/buzz-admin/tests/postgres_media_backfill.rs";
   assert.deepEqual(rustModules(wrapper, read(`../${wrapper}`)), [
-    { name: "pool_lifecycle", file: "crates/buzz-acp/src/pool_lifecycle.rs" },
+    {
+      name: "continuation_postgres_tests",
+      file: "crates/buzz-admin/tests/media_backfill/continuation.rs",
+    },
   ]);
-  // The wrapper's tests are the included module's, under its module name:
-  // the names nextest lists for the pool_lifecycle_state binary.
-  const included = rustTests(read("../crates/buzz-acp/src/pool_lifecycle.rs"));
+  // The root's included tests are the module's, under its module name: the
+  // names nextest lists for the postgres_media_backfill binary.
+  const included = rustTests(
+    read("../crates/buzz-admin/tests/media_backfill/continuation.rs"),
+  );
   assert.ok(included.length > 0);
   assert.deepEqual(
     rustIncludedTests(wrapper, read(`../${wrapper}`)).map((test) => test.name),
-    included.map((test) => `pool_lifecycle::${test.name}`),
+    included.map((test) => `continuation_postgres_tests::${test.name}`),
   );
   assert.deepEqual(
-    rustIncludedTests("crates/buzz-agent/tests/fake_llm.rs", "mod common;\n"),
+    rustIncludedTests(
+      "crates/buzz-test-client/tests/e2e_relay.rs",
+      "mod common;\n",
+    ),
     [],
   );
 });
@@ -480,72 +489,35 @@ test("a helper under tests/ selects the integration binaries that include it", (
 test("select, through its entry point, repeats the binaries including a changed helper", () => {
   // Reviewer probe on #8613: before, this produced an empty selection and
   // every repeat lane skipped.
-  const helper = selectAppending(["crates/buzz-agent/tests/common/mod.rs"]);
-  assert.match(
-    helper.summary,
-    /\| crates\/buzz-agent\/tests\/common\/mod\.rs \| rust \| helper for: anthropic_continuation, fake_llm, permission_boundary, regressions: \d+ test\(s\) \|/,
-  );
+  const support = "crates/buzz-admin/tests/user_inventory_support/mod.rs";
+  const summaryRow =
+    /\| crates\/buzz-admin\/tests\/user_inventory_support\/mod\.rs \| rust \| helper for: postgres_user_inventory: \d+ test\(s\) \|/;
+  const helper = selectAppending([support]);
+  assert.match(helper.summary, summaryRow);
   // One output per runner, as the workflow reads them.
   assert.deepEqual(Object.keys(helper.outputs), ["rust"]);
   const binaries = new Set(
     helper.outputs.rust.map((entry) => entry.split("::")[0]),
   );
-  assert.deepEqual([...binaries].sort(), [
-    "crates/buzz-agent/tests/anthropic_continuation.rs",
-    "crates/buzz-agent/tests/fake_llm.rs",
-    "crates/buzz-agent/tests/permission_boundary.rs",
-    "crates/buzz-agent/tests/regressions.rs",
-  ]);
+  assert.deepEqual(
+    [...binaries],
+    ["crates/buzz-admin/tests/postgres_user_inventory.rs"],
+  );
   assert.ok(helper.outputs.rust.length > 0);
   // Under Actions, the selector routes the summary and outputs to
   // $GITHUB_STEP_SUMMARY and $GITHUB_OUTPUT: the same selection arrives
   // there, and nothing on stdout.
-  const routed = selectAppending(["crates/buzz-agent/tests/common/mod.rs"], {
-    github: true,
-  });
+  const routed = selectAppending([support], { github: true });
   assert.equal(routed.stdout, "");
-  assert.match(
-    routed.summary,
-    /\| crates\/buzz-agent\/tests\/common\/mod\.rs \| rust \| helper for: anthropic_continuation, fake_llm, permission_boundary, regressions: \d+ test\(s\) \|/,
-  );
+  assert.match(routed.summary, summaryRow);
   assert.deepEqual(routed.outputs, helper.outputs);
   // Changed together, the helper and an importer select each test once.
   const both = selectAppending([
-    "crates/buzz-agent/tests/common/mod.rs",
-    "crates/buzz-agent/tests/fake_llm.rs",
+    support,
+    "crates/buzz-admin/tests/postgres_user_inventory.rs",
   ]);
   assert.deepEqual(both.outputs.rust, [...new Set(both.outputs.rust)]);
   assert.deepEqual(both.outputs.rust.length, helper.outputs.rust.length);
-  // A tests/<stem>.rs root with no test of its own is a binary, not a
-  // helper: buzz-acp's pool_lifecycle_state compiles src/pool_lifecycle.rs
-  // in by `#[path]`, and a change to it repeats that binary's tests, not its
-  // siblings' (before, the selection was git_bootstrap, run_task and
-  // stdio_contract, and pool_lifecycle_state was not repeated at all).
-  const wrapper = "crates/buzz-acp/tests/pool_lifecycle_state.rs";
-  assert.deepEqual(rustTests(read(`../${wrapper}`)), []);
-  const included = rustTests(read("../crates/buzz-acp/src/pool_lifecycle.rs"));
-  const wrapped = selectAppending([wrapper]);
-  assert.match(
-    wrapped.summary,
-    new RegExp(
-      `\\| crates/buzz-acp/tests/pool_lifecycle_state\\.rs \\| rust \\| whole file \\(shared code changed\\): ${included.length} test\\(s\\) \\|`,
-    ),
-  );
-  assert.deepEqual(
-    wrapped.outputs.rust,
-    included.map((test) => `${wrapper}::pool_lifecycle::${test.name}`),
-  );
-  const groups = rustGroups(wrapped.outputs.rust);
-  assert.deepEqual(groups.get("buzz-acp").args, [
-    "-p",
-    "buzz-acp",
-    "--test",
-    "pool_lifecycle_state",
-  ]);
-  assert.deepEqual(
-    groups.get("buzz-acp").tests.map(({ exact }) => exact),
-    included.map((test) => `pool_lifecycle::${test.name}`),
-  );
   // A src/** file without test functions still selects nothing: the regular
   // lanes run what depends on it.
   const source = selectAppending(["crates/buzz-core/src/lib.rs"]);
@@ -773,9 +745,8 @@ test("repeat invocations mirror the lanes they stand in for", () => {
   // package test-unit runs under a feature, in each graph it runs there.
   const justfile = read("../Justfile");
   const nextestToml = read("../.config/nextest.toml");
-  const runsWorkspaceUnit = /^ +cargo nextest run --workspace --profile unit-ci$/m.test(
-    justfile,
-  );
+  const runsWorkspaceUnit =
+    /^ +cargo nextest run --workspace --profile unit-ci$/m.test(justfile);
   const graphs = {};
   for (const [, crate, features] of justfile.matchAll(
     /^ +cargo nextest run -p ([\w-]+)(?: --features ([\w,-]+))?$/gm,
