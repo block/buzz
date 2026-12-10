@@ -93,6 +93,8 @@ impl RemoteSigner {
         let response = self
             .client
             .post(url)
+            // A custodian that also offers other encodings must answer in JSON.
+            .header(reqwest::header::ACCEPT, "application/json")
             .json(&body)
             .send()
             .await
