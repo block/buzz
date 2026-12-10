@@ -184,7 +184,7 @@ impl FlagEvaluator for LaunchDarklyEvaluator {
     }
 
     /// Whether the SDK has received flag data. Until it has, every evaluation
-    /// returns the flag's declared default.
+    /// returns `None`, so callers fall back to their own value.
     fn initialized(&self) -> bool {
         self.client.initialized()
     }
