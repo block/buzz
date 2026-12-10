@@ -52,17 +52,7 @@ pub async fn remote_helper(args: Vec<String>) -> Result<i32, String> {
     child
         .args(["remote-http", remote, &proxy.local_url()])
         .env_remove(HANDLE_ENV);
-    let base = std::env::var("GIT_CONFIG_COUNT")
-        .ok()
-        .and_then(|n| n.parse::<usize>().ok())
-        .unwrap_or(0);
-    let config = proxy.git_config();
-    for (i, (key, value)) in config.iter().enumerate() {
-        child
-            .env(format!("GIT_CONFIG_KEY_{}", base + i), key)
-            .env(format!("GIT_CONFIG_VALUE_{}", base + i), value);
-    }
-    child.env("GIT_CONFIG_COUNT", (base + config.len()).to_string());
+    crate::git_launcher::add_config(child.as_std_mut(), &proxy.git_config());
     let status = child
         .status()
         .await
