@@ -2212,25 +2212,6 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
         .await?;
 
-    // The relay resolves ancestry before opening this transaction. A bulk
-    // deletion may commit while that write waits for community admission.
-    // Recheck the resolved parent under the shared deletion lock so a stale
-    // resolution cannot insert a reply after its parent was physically erased.
-    if let Some(meta) = &thread_meta {
-        if let (Some(parent), Some(created)) = (meta.parent_event_id, meta.parent_event_created_at)
-        {
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2 AND created_at=$3)")
-                .bind(community_id.as_uuid()).bind(parent).bind(created)
-                .fetch_one(tx.conn()).await?;
-            if !exists {
-                return Err(DbError::InvalidData(
-                    "reply parent disappeared before persistence".into(),
-                ));
-            }
-        }
-    }
-
     let result = sqlx::query(
         r#"
         INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
@@ -2252,6 +2233,34 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     .bind(not_before)
     .execute(tx.conn())
     .await?;
+
+    // The relay resolves ancestry before opening this transaction. A bulk
+    // deletion may commit while that write waits for community admission, so
+    // the resolved parent is checked again here, and locked `FOR KEY SHARE`
+    // until commit. The lock is what a foreign key would take, and it
+    // conflicts with the `FOR UPDATE` that user-deletion content batches take
+    // on the rows they erase: a batch either waits for this reply and then
+    // sees it, or runs first and this check fails. It runs after the child
+    // write, like a foreign key's check, and before the thread metadata
+    // writes: batches lock events before thread metadata too.
+    if let Some(meta) = &thread_meta {
+        if let (Some(parent), Some(created)) = (meta.parent_event_id, meta.parent_event_created_at)
+        {
+            let exists = crate::store::reference_check::lock_event(
+                tx.conn(),
+                community_id,
+                parent,
+                created,
+                false,
+            )
+            .await?;
+            if !exists {
+                return Err(DbError::InvalidData(
+                    "reply parent disappeared before persistence".into(),
+                ));
+            }
+        }
+    }
 
     let was_inserted = result.rows_affected() > 0;
 
