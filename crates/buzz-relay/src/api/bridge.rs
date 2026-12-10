@@ -11559,9 +11559,12 @@ pub(crate) mod postgres_tests {
     /// holds both permits of a cap of two at once, so filter fan-out cannot
     /// slip past the cap. With every permit taken, a strong filter answers
     /// 503 `database unavailable` within the permit wait, even beside a
-    /// routed filter, while routed reads and other writer reads still serve.
-    /// Mutations: count the cap once per request, or call `query_events` in
-    /// the `Writer` arm → RED.
+    /// routed filter, while routed reads and other writer reads still serve
+    /// and an empty strong filter (`limit: 0`) is answered without a permit.
+    /// A strong read whose caller goes away holds its permit until its
+    /// statement ends. Mutations: count the cap once per request, call
+    /// `query_events` in the `Writer` arm, release the permit with the
+    /// caller's future, or admit before the empty-query check → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn strong_reads_are_capped_per_filter_and_shed_as_retryable() {
@@ -11571,6 +11574,12 @@ pub(crate) mod postgres_tests {
         let strong =
             serde_json::json!({"kinds": [9], "#h": [&fx.channel], "consistency": "strong"});
         let routed = serde_json::json!({"kinds": [9], "#h": [&fx.channel]});
+        let empty_strong = serde_json::json!(
+            {"kinds": [9], "#h": [&fx.channel], "limit": 0, "consistency": "strong"}
+        );
+        let mut writer_query = buzz_db::EventQuery::for_community(fx.community);
+        writer_query.channel_id = Some(fx.channel.parse().expect("channel uuid"));
+        writer_query.kinds = Some(vec![9]);
         let query = |filters: &[&Value]| {
             fx.post(
                 "/query",
@@ -11616,6 +11625,33 @@ pub(crate) mod postgres_tests {
             StatusCode::OK,
             "strong reads finish once unlocked: {body}"
         );
+
+        // A strong read whose caller goes away keeps its permit until its
+        // statement ends: sqlx leaves a dropped read running on the writer.
+        assert_eq!(gate.set_limit(1), 1);
+        let mut locker = fx.writer.begin().await.expect("begin locker");
+        sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *locker)
+            .await
+            .expect("lock writer events");
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(300),
+            fx.state
+                .db
+                .query_events_strong("test", writer_query.scope(), &writer_query),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the strong read blocks on the lock");
+        assert!(
+            gate.admit(Duration::ZERO).await.is_none(),
+            "an abandoned strong read holds its permit while its statement runs"
+        );
+        locker.rollback().await.expect("unlock");
+        drop(
+            gate.admit(Duration::from_secs(5))
+                .await
+                .expect("the permit returns once the statement ends"),
+        );
         assert_eq!(gate.set_limit(gate.ceiling()), gate.ceiling());
 
         // Every permit taken: strong filters shed fast as retryable; routed
@@ -11647,9 +11683,16 @@ pub(crate) mod postgres_tests {
             StatusCode::OK,
             "routed read under a full strong cap: {body}"
         );
-        let mut writer_query = buzz_db::EventQuery::for_community(fx.community);
-        writer_query.channel_id = Some(fx.channel.parse().expect("channel uuid"));
-        writer_query.kinds = Some(vec![9]);
+        let (status, body) = query(&[&routed, &empty_strong]).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "an empty strong filter needs no permit: {body}"
+        );
+        assert!(
+            body.to_string().contains("root needle"),
+            "routed rows kept: {body}"
+        );
         let rows = fx
             .state
             .db
