@@ -707,13 +707,16 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     );
     // The indexer's claim transactions stay open across each bulk request,
     // so they get a writer pool of their own; it connects only on the relay
-    // that holds the indexer lease.
+    // that holds the indexer lease. It is sized from the startup worker
+    // count, which the indexer's flags can lower but never raise.
     let search_indexer = match search_index {
         Some(index) => {
             let pool =
                 buzz_db::SearchIndexerPool::connect(&db_config, config.search_indexer_workers)
                     .map_err(|e| anyhow::anyhow!("Search indexer DB URL is invalid: {e}"))?;
-            let indexer = buzz_search::indexer::Indexer::new(db.clone(), index).with_pool(&pool);
+            let indexer = buzz_search::indexer::Indexer::new(db.clone(), index)
+                .with_pool(&pool)
+                .with_flags(feature_flags.shared_evaluator());
             Some((indexer, pool))
         }
         None => None,
