@@ -12,9 +12,9 @@ use super::verified_profiles::{
 use std::collections::{HashMap, HashSet};
 
 /// Longest query `POST /profiles/search` accepts, in characters.
-const PROFILE_SEARCH_MAX_CHARS: usize = 100;
+pub(super) const PROFILE_SEARCH_MAX_CHARS: usize = 100;
 /// Profiles one name search reads.
-const SEARCH_PAGE: usize = 100;
+pub(super) const SEARCH_PAGE: usize = 100;
 
 // TODO(phase-4): Replace raw nostr::EventBuilder usage in cmd_set_presence with buzz-sdk builder
 

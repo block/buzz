@@ -13,10 +13,11 @@ use crate::validate::{
     infer_language, parse_event_id, parse_uuid, read_or_stdin, truncate_diff,
     validate_content_size, validate_hex64, validate_uuid, MAX_DIFF_BYTES,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::verified_profiles::{
-    discover_authority, fetch_verified_profiles, VerifiedProfile, READS_IN_FLIGHT,
+    discover_authority, fetch_verified_profiles, verified_profiles_from_events, VerifiedProfile,
+    READS_IN_FLIGHT,
 };
 use buzz_sdk::mentions::{extract_nostr_uris, MENTION_CAP};
 use futures_util::{StreamExt, TryStreamExt};
@@ -480,6 +481,8 @@ fn refuse(mut fixes: Vec<String>) -> Result<(), CliError> {
 struct ContentMentions {
     member_pubkeys: Vec<String>,
     members: Vec<Member>,
+    /// Only the members profile search found, so a refusal reloads them all.
+    searched: bool,
 }
 
 /// kind:0 authors per query.
@@ -495,6 +498,7 @@ async fn resolve_content_mentions(
     channel_id: &str,
     content: &str,
     has_explicit_mentions: bool,
+    search_for: Option<&[String]>,
 ) -> Result<ContentMentions, CliError> {
     let has_mention_text = !mention_render::mention_starts(content).is_empty();
     if !has_mention_text && !has_explicit_mentions {
@@ -518,6 +522,15 @@ async fn resolve_content_mentions(
         });
     }
 
+    if let Some(keys) = search_for {
+        if let Some(members) = searched_members(client, content, keys, &member_pubkeys).await? {
+            return Ok(ContentMentions {
+                member_pubkeys,
+                members,
+                searched: true,
+            });
+        }
+    }
     let profiles = async {
         let pages: Vec<Vec<serde_json::Value>> =
             futures_util::stream::iter(member_pubkeys.chunks(PROFILES_PER_QUERY))
@@ -547,7 +560,157 @@ async fn resolve_content_mentions(
     Ok(ContentMentions {
         member_pubkeys,
         members,
+        searched: false,
     })
+}
+
+/// The members an `@` in `content` could name, found by profile search for
+/// each `@`'s leading letters and digits, plus the members among `keys` and
+/// the ` (<pubkey>)` qualifiers. `None` when a search can't find them all:
+/// no searchable verified profiles, an `@` before a hidden character or
+/// fewer than 3 letters and digits, or a full page.
+async fn searched_members(
+    client: &BuzzClient,
+    content: &str,
+    keys: &[String],
+    member_pubkeys: &[String],
+) -> Result<Option<Vec<Member>>, CliError> {
+    let Some(queries) = mention_queries(content) else {
+        return Ok(None);
+    };
+    let Some(authority) = discover_authority(client).await?.filter(|a| a.searchable) else {
+        return Ok(None);
+    };
+    let mut events = Vec::new();
+    for query in queries {
+        let body = serde_json::json!({ "query": query, "limit": super::users::SEARCH_PAGE });
+        let raw = client.post_json_authed("/profiles/search", &body).await?;
+        let page: Vec<serde_json::Value> = serde_json::from_str(&raw)
+            .map_err(|e| CliError::Other(format!("failed to parse response: {e}")))?;
+        let people: HashSet<String> = page
+            .iter()
+            .filter_map(|e| match e.get("kind").and_then(|v| v.as_u64()) {
+                Some(0) => e.get("pubkey")?.as_str().map(str::to_ascii_lowercase),
+                Some(k) if k == u64::from(buzz_core::kind::KIND_VERIFIED_PROFILE) => {
+                    Some(crate::client::extract_d_tag(e))
+                }
+                _ => None,
+            })
+            .collect();
+        if people.len() >= super::users::SEARCH_PAGE {
+            return Ok(None);
+        }
+        events.extend(page);
+    }
+    let mut verified = verified_profiles_from_events(&events, &authority.pubkey);
+    let mut profile_events: Vec<serde_json::Value> = events
+        .into_iter()
+        .filter(|e| e.get("kind").and_then(|v| v.as_u64()) == Some(0))
+        .collect();
+    let found: HashSet<String> = profile_events
+        .iter()
+        .filter_map(|e| e.get("pubkey")?.as_str().map(str::to_ascii_lowercase))
+        .chain(verified.keys().cloned())
+        .collect();
+    let wanted: Vec<String> = keys
+        .iter()
+        .cloned()
+        .chain(qualifiers(content))
+        .filter(|pk| !found.contains(pk) && member_pubkeys.contains(pk))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if !wanted.is_empty() {
+        let filter = serde_json::json!({ "kinds": [0], "authors": wanted });
+        let (profiles, more) = tokio::try_join!(
+            async {
+                fetch_events(client, &filter).await.ok_or_else(|| {
+                    CliError::Other("could not load member profiles for mention resolution".into())
+                })
+            },
+            fetch_verified_profiles(client, &authority.pubkey, &wanted),
+        )?;
+        profile_events.extend(profiles);
+        verified.extend(more);
+    }
+    let candidates: Vec<String> = member_pubkeys
+        .iter()
+        .filter(|pk| found.contains(*pk) || wanted.contains(pk))
+        .cloned()
+        .collect();
+    Ok(Some(members_from(
+        &candidates,
+        &profile_events,
+        &mut verified,
+    )))
+}
+
+/// The lowercased leading letters and digits after each `@` the renderer
+/// could read, once each, or `None` when one can't be searched completely:
+/// profile search skips verified names under 3 characters, and a hidden
+/// character after the `@` has none. An `@` before a space names no one.
+fn mention_queries(content: &str) -> Option<Vec<String>> {
+    let mut queries = Vec::new();
+    for start in mention_render::mention_starts(content) {
+        let rest = &content[start + 1..];
+        if rest.chars().next().is_none_or(char::is_whitespace) {
+            continue;
+        }
+        let run: String = rest.chars().take_while(|c| c.is_alphanumeric()).collect();
+        let len = run.chars().count();
+        if !(3..=super::users::PROFILE_SEARCH_MAX_CHARS).contains(&len) {
+            return None;
+        }
+        let query = run.to_lowercase();
+        if !queries.contains(&query) {
+            queries.push(query);
+        }
+    }
+    Some(queries)
+}
+
+/// Every lowercased pubkey written as ` (<64 hex>)` in `content`.
+fn qualifiers(content: &str) -> impl Iterator<Item = String> + '_ {
+    content.match_indices(" (").filter_map(move |(i, _)| {
+        let hex = content.get(i + 2..i + 66)?;
+        (hex.bytes().all(|b| b.is_ascii_hexdigit()) && content[i + 66..].starts_with(')'))
+            .then(|| hex.to_ascii_lowercase())
+    })
+}
+
+/// The p-tags a message's mentions publish, or why they would not show as
+/// written.
+fn mention_tags(
+    p: &SendMessageParams,
+    content_mentions: &ContentMentions,
+    explicit_mentions: &[String],
+    uri_pubkeys: &[String],
+) -> Result<Vec<String>, CliError> {
+    let content = &p.content;
+    let has_explicit_mentions = !explicit_mentions.is_empty() || !uri_pubkeys.is_empty();
+    let found = content_tags(content, &content_mentions.members, has_explicit_mentions)?;
+    let auto_resolved: Vec<String> = found.tags.iter().map(|(_, pk)| pk.clone()).collect();
+    let mention_pubkeys = merge_message_mentions(explicit_mentions, uri_pubkeys, &auto_resolved)?;
+    let missing = missing_members(&mention_pubkeys, &content_mentions.member_pubkeys);
+    if !missing.is_empty() {
+        return Err(CliError::Usage(
+            serde_json::json!({
+                "message": "mentioned pubkeys are not channel members; add them explicitly before retrying",
+                "missing_member_pubkeys": missing,
+                "add_member_command": format!("buzz channels add-member --channel {} --pubkey <pubkey> --role <member|bot>", p.channel_id),
+            })
+            .to_string(),
+        ));
+    }
+    check_rendered_tags(
+        content,
+        &content_mentions.members,
+        &mention_pubkeys,
+        &found,
+        explicit_mentions,
+        uri_pubkeys,
+    )?;
+    Ok(mention_pubkeys)
 }
 
 /// Each member with their newest kind:0's name (highest `created_at`, the
@@ -1114,31 +1277,28 @@ pub async fn cmd_send_message(
     // are allowed as long as every explicit recipient still renders as a tag
     // (`check_rendered_tags`). Member names that show as one tag add its p-tag.
     let has_explicit_mentions = !explicit_mentions.is_empty() || !uri_pubkeys.is_empty();
-    let content_mentions =
-        resolve_content_mentions(client, &p.channel_id, &p.content, has_explicit_mentions).await?;
-    let found = content_tags(&p.content, &content_mentions.members, has_explicit_mentions)?;
-    let auto_resolved: Vec<String> = found.tags.iter().map(|(_, pk)| pk.clone()).collect();
-    let mention_pubkeys = merge_message_mentions(&explicit_mentions, &uri_pubkeys, &auto_resolved)?;
-
-    let missing = missing_members(&mention_pubkeys, &content_mentions.member_pubkeys);
-    if !missing.is_empty() {
-        return Err(CliError::Usage(
-            serde_json::json!({
-                "message": "mentioned pubkeys are not channel members; add them explicitly before retrying",
-                "missing_member_pubkeys": missing,
-                "add_member_command": format!("buzz channels add-member --channel {} --pubkey <pubkey> --role <member|bot>", p.channel_id),
-            })
-            .to_string(),
-        ));
+    let keys: Vec<String> = explicit_mentions
+        .iter()
+        .chain(&uri_pubkeys)
+        .cloned()
+        .collect();
+    let resolve = |search_for| {
+        resolve_content_mentions(
+            client,
+            &p.channel_id,
+            &p.content,
+            has_explicit_mentions,
+            search_for,
+        )
+    };
+    let mut content_mentions = resolve(Some(&keys)).await?;
+    let mut tagged = mention_tags(&p, &content_mentions, &explicit_mentions, &uri_pubkeys);
+    // A refusal names namesakes and other holders the search may not have found.
+    if tagged.is_err() && content_mentions.searched {
+        content_mentions = resolve(None).await?;
+        tagged = mention_tags(&p, &content_mentions, &explicit_mentions, &uri_pubkeys);
     }
-    check_rendered_tags(
-        &p.content,
-        &content_mentions.members,
-        &mention_pubkeys,
-        &found,
-        &explicit_mentions,
-        &uri_pubkeys,
-    )?;
+    let mention_pubkeys = tagged?;
 
     // Upload files and build imeta tags
     let mut media_tags: Vec<Vec<String>> = Vec::new();
@@ -2649,6 +2809,52 @@ mod tests {
                 }),
             )
             .route(
+                "/profiles/search",
+                axum_post(|AxumState(s): AxumState<S>, body: AxumBytes| async move {
+                    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let query = body["query"].as_str().unwrap().to_lowercase();
+                    let matches = |text: &str| {
+                        text.to_lowercase()
+                            .split(|c: char| !c.is_alphanumeric())
+                            .any(|word| word.starts_with(&query))
+                    };
+                    let person = |e: &serde_json::Value| match e["kind"].as_u64() {
+                        Some(0) => e["pubkey"].as_str().map(str::to_owned),
+                        _ => e["tags"][0][1].as_str().map(str::to_owned),
+                    };
+                    let people: Vec<String> =
+                        s.1.iter()
+                            .filter(|e| match e["kind"].as_u64() {
+                                Some(0) => {
+                                    let content: serde_json::Value =
+                                        serde_json::from_str(e["content"].as_str().unwrap())
+                                            .unwrap_or_default();
+                                    ["name", "display_name"]
+                                        .iter()
+                                        .any(|f| content[f].as_str().is_some_and(matches))
+                                }
+                                Some(30382) => e["tags"].as_array().unwrap().iter().any(|t| {
+                                    matches!(
+                                        t[0].as_str(),
+                                        Some("display_name" | "username" | "full_name")
+                                    ) && t[1].as_str().is_some_and(matches)
+                                }),
+                                _ => false,
+                            })
+                            .filter_map(person)
+                            .collect();
+                    // Each person found returns their kind:0 and kind:30382.
+                    let found: Vec<&serde_json::Value> =
+                        s.1.iter()
+                            .filter(|e| {
+                                matches!(e["kind"].as_u64(), Some(0 | 30382))
+                                    && person(e).is_some_and(|p| people.contains(&p))
+                            })
+                            .collect();
+                    axum::Json(json!(found))
+                }),
+            )
+            .route(
                 "/events",
                 axum_post(|AxumState(s): AxumState<S>, body: AxumBytes| async move {
                     s.2.lock()
@@ -2949,6 +3155,62 @@ mod tests {
     /// advertises them but fails the check is an error, and the newest kind:0
     /// names a member.
     #[tokio::test]
+    async fn content_mentions_search_only_the_written_names_when_search_can_find_them_all() {
+        let authority = Keys::generate();
+        let [ada, bea, cal] = [(); 3].map(|()| Keys::generate());
+        let [a, b, c] = [&ada, &bea, &cal].map(|k| k.public_key().to_hex());
+        let events = vec![
+            signed(
+                &authority,
+                39002,
+                "",
+                vec![
+                    vec!["d", SEND_TEST_CHANNEL],
+                    vec!["p", &a],
+                    vec!["p", &b],
+                    vec!["p", &c],
+                ],
+            ),
+            verified_profile(&authority, &a, "aquill", "Ada Quill"),
+            signed(&bea, 0, r#"{"name":"Bea Ray"}"#, vec![]),
+            signed(&cal, 0, r#"{"name":"Cal"}"#, vec![]),
+        ];
+        let (url, _) = members_relay(advertising(&authority), events).await;
+        let client = BuzzClient::new(
+            url,
+            crate::credentials::Credentials::from_keys(Keys::generate()),
+        )
+        .unwrap();
+        let qualified = format!("hi @aquill ({b})");
+        // (text, --mention, searched, the members loaded)
+        let cases: [(&str, &[String], bool, Vec<&str>); 4] = [
+            ("hi @aquill", &[], true, vec![&a]),
+            (&qualified, &[], true, vec![&a, &b]),
+            ("hi @aquill", std::slice::from_ref(&c), true, vec![&a, &c]),
+            ("hi @Al", &[], false, vec![&a, &b, &c]),
+        ];
+        for (text, keys, searched, expected) in cases {
+            let found =
+                super::resolve_content_mentions(&client, SEND_TEST_CHANNEL, text, true, Some(keys))
+                    .await
+                    .unwrap();
+            let loaded: Vec<&str> = found.members.iter().map(|m| m.pubkey.as_str()).collect();
+            assert_eq!((found.searched, loaded), (searched, expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn mention_queries_need_three_letters_or_digits_after_each_at() {
+        assert_eq!(
+            super::mention_queries("@Ada Quill, @aquill-bot @ADA meet @ 3pm"),
+            Some(vec!["ada".to_owned(), "aquill".to_owned()])
+        );
+        for text in ["hi @Al", "hi @_ops", "hi @\u{200b}aquill", "@aquill @[bot]"] {
+            assert_eq!(super::mention_queries(text), None, "{text}");
+        }
+    }
+
+    #[tokio::test]
     async fn content_mentions_follow_one_nip11_policy_and_the_newest_kind0() {
         let ada = Keys::generate();
         let authority = Keys::generate();
@@ -2982,9 +3244,14 @@ mod tests {
                 crate::credentials::Credentials::from_keys(Keys::generate()),
             )
             .unwrap();
-            let found =
-                super::resolve_content_mentions(&client, SEND_TEST_CHANNEL, "hi @aquill", true)
-                    .await;
+            let found = super::resolve_content_mentions(
+                &client,
+                SEND_TEST_CHANNEL,
+                "hi @aquill",
+                true,
+                None,
+            )
+            .await;
             let Some(verified) = verified else {
                 assert!(found.is_err(), "{info}");
                 continue;
