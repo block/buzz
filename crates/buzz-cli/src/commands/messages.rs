@@ -130,22 +130,25 @@ struct Member {
     pubkey: String,
     /// Their newest kind:0's clean `display_name`, else `name`.
     kind0_name: Option<String>,
-    /// The name the desktop shows an unverified member by: their kind:0
-    /// name, with a 10-hex pubkey suffix when a verified member shows by it.
+    /// The name the desktop shows a member by when it differs from their
+    /// verified display name: an unverified member's kind:0 name, and either
+    /// one with a 10-hex pubkey suffix when another verified member shows by
+    /// it or, for a verified member, shares their username.
     shown_name: Option<String>,
     verified: Option<VerifiedProfile>,
 }
 
 impl Member {
     /// The names the desktop renders this member's tag by: a verified
-    /// person's verified names, else their kind:0 name. A verified member's
-    /// kind:0 name is self-asserted, so it names no one.
+    /// person's verified names and suffixed name, else their kind:0 name. A
+    /// verified member's kind:0 name is self-asserted, so it names no one.
     fn rendered_names(&self) -> Vec<&str> {
         match &self.verified {
             Some(v) => [
                 Some(&v.display_name),
                 v.full_name.as_ref(),
                 Some(&v.username),
+                self.shown_name.as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -570,18 +573,40 @@ fn members_from(
             }
         })
         .collect();
-    let verified_names: std::collections::HashSet<String> = members
+    let mut verified_names: HashMap<String, usize> = HashMap::new();
+    let mut usernames: HashMap<&str, usize> = HashMap::new();
+    for v in members.iter().filter_map(|m| m.verified.as_ref()) {
+        *verified_names
+            .entry(collision_name(&v.display_name))
+            .or_default() += 1;
+        *usernames.entry(v.username.as_str()).or_default() += 1;
+    }
+    let shown: Vec<Option<String>> = members
         .iter()
-        .filter_map(|m| Some(collision_name(&m.verified.as_ref()?.display_name)))
-        .collect();
-    for member in members.iter_mut().filter(|m| m.verified.is_none()) {
-        member.shown_name = member.kind0_name.as_ref().map(|name| {
-            if verified_names.contains(&collision_name(name)) {
-                format!("{name} ({})", &member.pubkey[..10])
-            } else {
-                name.clone()
+        .map(|member| {
+            let suffixed = |name: &str| format!("{name} ({})", &member.pubkey[..10]);
+            let taken = |name: &str, own: usize| {
+                verified_names
+                    .get(&collision_name(name))
+                    .copied()
+                    .unwrap_or(0)
+                    > own
+            };
+            match &member.verified {
+                Some(v) => (taken(&v.display_name, 1) || usernames[v.username.as_str()] > 1)
+                    .then(|| suffixed(&v.display_name)),
+                None => member.kind0_name.as_deref().map(|name| {
+                    if taken(name, 0) {
+                        suffixed(name)
+                    } else {
+                        name.to_owned()
+                    }
+                }),
             }
-        });
+        })
+        .collect();
+    for (member, shown_name) in members.iter_mut().zip(shown) {
+        member.shown_name = shown_name;
     }
     members
 }
@@ -2655,14 +2680,15 @@ mod tests {
     /// Park" beside Ned's kind:0 "Lu Park,"; Pia is verified as `asmith` and Quin
     /// as "Asmith Jones" beside Rae's and Sol's kind:0
     /// "Asmith Jones please" and "Asmith Jones,"; Tam and Uma are both verified
-    /// as "Alex Smith", as `alex` and `alexsmith`. `{X}` stands for X's hex
+    /// as "Alex Smith", as `alex` and `alexsmith`; Val's kind:0 says "Lu
+    /// Park" with a zero-width space. `{X}` stands for X's hex
     /// pubkey and `{10 X}` for its first 10 characters; Gil is not a member.
     #[tokio::test]
     async fn send_tags_what_the_desktop_shows_and_refuses_the_rest() {
         let authority = Keys::generate();
         let keys: Vec<(&str, Keys)> = [
             "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R",
-            "S", "T", "U",
+            "S", "T", "U", "V",
         ]
         .into_iter()
         .map(|k| (k, Keys::generate()))
@@ -2689,7 +2715,7 @@ mod tests {
         };
         let members: Vec<String> = [
             "A", "B", "C", "D", "E", "F", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R", "S",
-            "T", "U",
+            "T", "U", "V",
         ]
         .map(hex)
         .to_vec();
@@ -2710,6 +2736,7 @@ mod tests {
             kind0("N", "Lu Park,"),
             kind0("R", "Asmith Jones please"),
             kind0("S", "Asmith Jones,"),
+            kind0("V", "Lu Park\u{200b}"),
             verified_profile(&authority, &hex("A"), "aquill", "Ada Quill"),
             verified_profile(&authority, &hex("E"), "emile", "Émile Ñuñez"),
             verified_profile(&authority, &hex("L"), "lpark", "Lu Park"),
@@ -2762,6 +2789,8 @@ mod tests {
             ("@Asmith Jones please review", &[], Ok(&["Q"])),
             ("@Asmith Jones, hi", &[], Ok(&["Q"])),
             ("@lpark and @mpark", &[], Ok(&["L", "M"])),
+            ("@Lu Park ({10 M}) hi", &[], Ok(&["M"])),
+            ("@Lu Park\u{200b} ({10 V}) hi", &[], Ok(&["V"])),
             (
                 "hi @Lu Park, there",
                 &[],
