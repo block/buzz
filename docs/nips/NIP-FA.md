@@ -411,7 +411,7 @@ an identity provider can skip both operations and complete local cleanup.
 
 ## Privacy
 
-NIP-FI's only public identity projection is the relay's verified profile, limited to fields the issuer marked publishable. Adapter responses are private login state by default. Clients MUST NOT publish `profile_projection` fields to a public Nostr profile unless the operator has explicitly opted into managed public profiles. Operators that want managed public profiles MUST make that an explicit policy choice and provide explicitly publishable `profile_projection` fields. Raw upstream claims, legal names, emails, issuer identifiers, subjects, and assertion contents MUST NOT be written to public Nostr events implicitly.
+NIP-FI's only public identity projection is the relay's verified profile, limited to fields the issuer marked publishable. Adapter responses are private login state by default. Clients MUST NOT publish `profile_projection` fields from an adapter response to a public Nostr profile unless the operator has explicitly opted into managed public profiles. This does not limit copying one's own names from the relay's verified profile, which NIP-FI allows. Operators that want managed public profiles MUST make that an explicit policy choice and provide explicitly publishable `profile_projection` fields. Raw upstream claims, legal names, emails, issuer identifiers, subjects, and assertion contents MUST NOT be written to public Nostr events implicitly.
 
 ## Out of scope
 
