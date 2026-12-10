@@ -503,21 +503,14 @@ pub(crate) fn capabilities() -> Vec<String> {
 /// `POD_IP` + actual bound port (k8s Downward API, zero RBAC) →
 /// every IP transport addr the endpoint reports (dev/local).
 fn advertise_addrs(endpoint: &MeshEndpoint) -> Vec<String> {
-    if let Ok(addr) = std::env::var("BUZZ_MESH_ADVERTISE_ADDR") {
-        let addr = addr.trim().to_string();
-        if !addr.is_empty() {
-            return vec![addr];
-        }
-    }
-
     let ip_addrs = endpoint.ip_addrs();
     let bound_port = ip_addrs.first().map(|sock| sock.port()).unwrap_or(0);
-
-    if let Ok(pod_ip) = std::env::var("POD_IP") {
-        let pod_ip = pod_ip.trim();
-        if !pod_ip.is_empty() && bound_port != 0 {
-            return vec![format!("{pod_ip}:{bound_port}")];
-        }
+    if let Some(addr) = crate::process_env::mesh_advertise_addr(
+        std::env::var("BUZZ_MESH_ADVERTISE_ADDR").ok().as_deref(),
+        std::env::var("POD_IP").ok().as_deref(),
+        bound_port,
+    ) {
+        return vec![addr];
     }
 
     ip_addrs.iter().map(|sock| sock.to_string()).collect()
