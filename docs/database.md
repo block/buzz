@@ -315,6 +315,15 @@ pass. Community
 deletion relies on this rule: it skips a tenant table its release does not
 list, because only application code can fill a new table.
 
+Repair scripts in `scripts/maintenance/` under this rule:
+
+- `backfill_reaction_target_mentions.sql` indexes every stored kind:7
+  reaction under its target's effective author in `event_mentions`, so `#p`
+  reads find reactions that do not tag that author. Run it after every
+  serving relay writes that row at ingest and old relays are drained, with
+  `-v relay_pubkey_hex=<relay public key>`. Its last query MUST print 0; a
+  rerun inserts nothing.
+
 ### 4. Change every schema location
 
 Until the declarative schema is the only source, one logical change spans

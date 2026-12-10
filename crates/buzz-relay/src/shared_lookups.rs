@@ -70,6 +70,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         limit,
         offset,
         p_tag_hex,
+        p_tag_values,
         d_tag,
         d_tags,
         before_id,
@@ -98,6 +99,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         || until.is_some()
         || offset.is_some()
         || p_tag_hex.is_some()
+        || p_tag_values.is_some()
         || before_id.is_some()
         || ids.is_some()
         || e_tags.is_some()

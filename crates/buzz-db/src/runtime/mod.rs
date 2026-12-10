@@ -67,8 +67,6 @@ pub(crate) async fn insert_mentions_in_transaction(
     event: &nostr::Event,
     channel_id: Option<Uuid>,
 ) -> Result<()> {
-    // scope-lint: manual: INSERT writes community_id (bound from tx) on every event_mentions row
-    let community_id = tx.community();
     let p_tags: Vec<&str> = event
         .tags
         .iter()
@@ -88,7 +86,21 @@ pub(crate) async fn insert_mentions_in_transaction(
     if p_tags.is_empty() {
         return Ok(());
     }
+    insert_mention_rows_in_transaction(tx, event, channel_id, p_tags).await?;
+    Ok(())
+}
 
+/// Index `event` under each of `pubkeys` in `event_mentions` on the caller's
+/// transaction, skipping malformed pubkeys and existing rows. Returns the
+/// number of rows added.
+pub(crate) async fn insert_mention_rows_in_transaction(
+    tx: &mut CommunityTx,
+    event: &nostr::Event,
+    channel_id: Option<Uuid>,
+    pubkeys: Vec<&str>,
+) -> Result<u64> {
+    // scope-lint: manual: INSERT writes community_id (bound from tx) on every event_mentions row
+    let community_id = tx.community();
     let event_id_bytes = event.id.as_bytes();
     let created_at_secs = event.created_at.as_secs() as i64;
     let created_at = DateTime::from_timestamp(created_at_secs, 0)
@@ -96,7 +108,7 @@ pub(crate) async fn insert_mentions_in_transaction(
     let kind = event.kind.as_u16() as u32;
 
     // Validate and normalize pubkeys, logging any malformed ones.
-    let valid_pubkeys: Vec<String> = p_tags
+    let valid_pubkeys: Vec<String> = pubkeys
         .into_iter()
         .filter(|pk| {
             if pk.len() != 64 || !pk.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -114,7 +126,7 @@ pub(crate) async fn insert_mentions_in_transaction(
         .collect();
 
     if valid_pubkeys.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
 
     // Multi-row INSERT ... ON CONFLICT DO NOTHING, chunked to stay under
@@ -147,6 +159,7 @@ pub(crate) async fn insert_mentions_in_transaction(
                 (Some(at), root)
             }),
         };
+    let mut inserted = 0;
     for chunk in valid_pubkeys.chunks(MENTION_INSERT_CHUNK_ROWS) {
         let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
             "INSERT INTO event_mentions \
@@ -167,9 +180,9 @@ pub(crate) async fn insert_mentions_in_transaction(
 
         qb.push(" ON CONFLICT DO NOTHING");
 
-        qb.build().execute(tx.conn()).await?;
+        inserted += qb.build().execute(tx.conn()).await?.rows_affected();
     }
-    Ok(())
+    Ok(inserted)
 }
 
 /// Start a tenant-local write transaction and take the shared community
