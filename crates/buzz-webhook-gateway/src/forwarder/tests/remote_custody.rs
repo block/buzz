@@ -1,8 +1,15 @@
 //! Exercise the configured forwarder across both network boundaries and a lost publish acknowledgement.
 use super::*;
+use crate::relay_client::NetworkRelayClient;
 use crate::remote_signer::RemoteSigner;
 use crate::store::Registration;
-use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::post,
+    Json, Router,
+};
 use futures_util::{SinkExt, StreamExt};
 use nostr::{EventBuilder, JsonUtil, Kind, Tag, Timestamp};
 use serde_json::{json, Value};
@@ -311,12 +318,13 @@ async fn custody_refusals_fail_or_retry_without_falling_back_to_the_local_key() 
 mod shared_socket;
 
 #[tokio::test]
-async fn default_custody_receives_original_origin() {
+async fn ownership_lookup_requests_json_and_preserves_original_origin() {
     let keys = Keys::generate();
+    let agent = keys.public_key();
     let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = relay.local_addr().unwrap().port();
-    let origin = format!("ws://localhost:{port}");
-    let expected_assertion = format!("{origin}/");
+    let url = Url::parse(&format!("http://localhost:{port}/query")).unwrap();
+    let expected_assertion = format!("ws://localhost:{port}/");
     let expected_auth = expected_assertion.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -326,13 +334,26 @@ async fn default_custody_receives_original_origin() {
     let api = Router::new()
         .route(
             "/relay-assertion",
-            post(move |Json(request): Json<Value>| {
+            post(move |headers: HeaderMap, Json(request): Json<Value>| {
                 let expected = expected_assertion.clone();
                 let calls = assertion_calls.clone();
                 async move {
                     assert_eq!(request["community_url"], expected);
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Json(json!({"assertion": "token"}))
+                    if headers
+                        .get(header::ACCEPT)
+                        .and_then(|value| value.to_str().ok())
+                        == Some("application/json")
+                    {
+                        Json(json!({"assertion": "token"})).into_response()
+                    } else {
+                        // Protobuf field 1, a five-byte string containing "token".
+                        (
+                            [(header::CONTENT_TYPE, "application/x-protobuf")],
+                            &b"\x0a\x05token"[..],
+                        )
+                            .into_response()
+                    }
                 }
             }),
         )
@@ -353,9 +374,35 @@ async fn default_custody_receives_original_origin() {
             signs: Arc::default(),
         });
     let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
-    let peer = tokio::spawn(async move { shared_socket::admit(&relay).await });
-    let remote = RemoteSigner::new(base, true).unwrap();
-    let _session = remote.session(&origin, keys.public_key()).await.unwrap();
+    let profile = EventBuilder::new(Kind::Metadata, "{}")
+        .sign_with_keys(&keys)
+        .unwrap();
+    let expected_profile = profile.clone();
+    let filter = json!({"kinds": [0], "authors": [agent], "limit": 1});
+    let expected_filter = filter.clone();
+    let peer = tokio::spawn(async move {
+        let mut socket = shared_socket::admit(&relay).await;
+        let frame: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(frame[0], "REQ");
+        assert_eq!(frame[2], expected_filter);
+        socket
+            .send(Message::text(
+                json!(["EVENT", frame[1], profile]).to_string(),
+            ))
+            .await
+            .unwrap();
+        // Keep the connection open until the client has read the profile.
+        socket
+    });
+    let signer = GatewayKeySigner::configured(None, Some(RemoteSigner::new(base, true).unwrap()));
+    let reader = signer.identity(Some(agent)).await.unwrap();
+    let received = NetworkRelayClient::new()
+        .unwrap()
+        .query_one(&url, filter, &reader)
+        .await
+        .unwrap();
+    assert_eq!(received, Some(expected_profile));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     peer.await.unwrap();
     server.abort();

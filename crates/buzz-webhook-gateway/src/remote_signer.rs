@@ -93,6 +93,7 @@ impl RemoteSigner {
         let response = self
             .client
             .post(url)
+            .header(reqwest::header::ACCEPT, "application/json")
             .json(&body)
             .send()
             .await
