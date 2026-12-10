@@ -2979,7 +2979,18 @@ mod external_infra {
         .unwrap();
         git(
             push.path(),
-            &["tag", "-a", "-m", "v0", "v0", "refs/heads/main"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "tag",
+                "-a",
+                "-m",
+                "v0",
+                "v0",
+                "refs/heads/main",
+            ],
         )
         .await;
         assert_eq!(
