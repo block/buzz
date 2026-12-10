@@ -136,6 +136,56 @@ fn push_effective_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
 
 const MAX_ANCESTRY_NODES: i32 = 128;
 
+// The signed links the ancestry walk follows: a tag name, the kinds that
+// link through it, and whether only thread markers count. The SQL walk and
+// the conformance trace both read this one table.
+const PARENT_LINKS: [(&str, &[i32], bool); 4] = [
+    (
+        "e",
+        &[1, 1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633],
+        true,
+    ),
+    ("e", &[5, 7, 1111], false),
+    ("E", &[1111, 1619], false),
+    ("q", &[1631], false),
+];
+const THREAD_MARKERS: [&str; 3] = ["", "root", "reply"];
+
+fn parent_link_sql(source: &str) -> String {
+    let markers = THREAD_MARKERS.map(|m| format!("'{m}'")).join(", ");
+    PARENT_LINKS
+        .iter()
+        .map(|(tag, kinds, marked)| {
+            let kinds = kinds
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let marker = if *marked {
+                format!(" AND COALESCE(link.tag->>3, '') IN ({markers})")
+            } else {
+                String::new()
+            };
+            format!("({source}.kind IN ({kinds}) AND link.tag->>0 = '{tag}'{marker})")
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// Whether the ancestry walk follows this signed tag of an event of `kind`.
+fn is_parent_link(kind: i32, tag: &serde_json::Value) -> bool {
+    PARENT_LINKS.iter().any(|(name, kinds, marked)| {
+        tag[0] == *name
+            && kinds.contains(&kind)
+            && (!marked
+                || match &tag[3] {
+                    serde_json::Value::Null => true,
+                    serde_json::Value::String(m) => THREAD_MARKERS.contains(&m.as_str()),
+                    _ => false,
+                })
+    })
+}
+
 // Resolve from signed tags and keep soft-deleted ancestors as evidence.
 // UNION deduplicates shared ancestors across paths before applying the budget.
 // scope-lint: manual: every ancestry lookup joins on {event}.community_id
@@ -146,12 +196,9 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
             "SELECT DISTINCT CASE WHEN link.tag->>1 ~ '^[0-9a-fA-F]{{64}}$'
                         THEN decode(link.tag->>1, 'hex') END AS id
              FROM jsonb_array_elements({source}.tags) AS link(tag)
-             WHERE ({source}.kind IN (1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633, 1)
-                    AND link.tag->>0 = 'e' AND COALESCE(link.tag->>3, '') IN ('', 'root', 'reply'))
-                OR ({source}.kind IN (5, 7, 1111) AND link.tag->>0 = 'e')
-                OR ({source}.kind IN (1111, 1619) AND link.tag->>0 = 'E')
-                OR ({source}.kind = 1631 AND link.tag->>0 = 'q')
-             LIMIT {probe_limit}"
+             WHERE {}
+             LIMIT {probe_limit}",
+            parent_link_sql(source)
         )
     };
     let ancestry_parents = parent_ids("ancestor");

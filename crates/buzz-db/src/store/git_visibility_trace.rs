@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use sqlx::{postgres::PgRow, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
-use super::{push_bindings, push_effective_coordinate, scope_kinds, Reader};
+use super::{is_parent_link, push_bindings, push_effective_coordinate, scope_kinds, Reader};
 use crate::{CommunityId, CommunityTx, Result};
 
 const TRACE_TARGET: &str = "buzz_discussion_audience";
@@ -45,18 +45,20 @@ fn coordinate(value: Option<&str>) -> Value {
     }
 }
 
+// The one link the checker follows, among those the SQL walk follows: an
+// uppercase root first, then a marked root, then the first link. Events
+// with several distinct parents are outside replay coverage.
 fn parent(tags: &Value, kind: i32) -> Option<String> {
-    if !matches!(kind, 1 | 1111) {
-        return None;
-    }
-    let tags = tags.as_array()?;
-    let tag = tags
+    let links: Vec<&Value> = tags
+        .as_array()?
         .iter()
-        .find(|tag| tag[0] == "E" && kind == 1111 || tag[0] == "e" && tag[3] == "root")
-        .or_else(|| {
-            tags.iter()
-                .find(|tag| tag[0] == "e" && matches!(tag[3].as_str(), None | Some("" | "reply")))
-        })?;
+        .filter(|tag| is_parent_link(kind, tag))
+        .collect();
+    let tag = links
+        .iter()
+        .find(|tag| tag[0] == "E")
+        .or_else(|| links.iter().find(|tag| tag[3] == "root"))
+        .or_else(|| links.first())?;
     let id = hex::decode(tag[1].as_str()?).ok()?;
     (id.len() == 32).then(|| opaque(&id))
 }
@@ -359,6 +361,40 @@ pub(crate) fn finish_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A deletion, reaction or comment stored before its parent records that
+    // parent, so replay follows it once the parent resolves. These kinds
+    // follow any `e` tag: position 3 of a NIP-25 tag is a pubkey, not a marker.
+    #[test]
+    fn a_late_parent_resolves_on_replay() {
+        use buzz_conformance::discussion::{check_discussion_trace, Coverage};
+
+        let (parent_id, child_id) = ([1; 32], [2; 32]);
+        let repo = format!("30617:{}:example", "01".repeat(32));
+        for kind in [5, 7, 1111] {
+            let tags = json!([["e", hex::encode(parent_id), "", "02".repeat(32)]]);
+            let steps: Vec<DiscussionStep> = [
+                json!({"type": "stamp", "event": opaque(&child_id),
+                       "root": parent(&tags, kind), "coord": coordinate(None), "phase": "ingest"}),
+                json!({"type": "stamp", "event": opaque(&parent_id), "root": null,
+                       "coord": coordinate(Some(&repo)), "phase": "ingest"}),
+                json!({"type": "deliver", "pass": "p", "event": opaque(&child_id),
+                       "reader": actor(&[3; 32]), "conn": "c", "coord": coordinate(Some(&repo)),
+                       "required": [], "verdict": "delivered"}),
+                json!({"type": "pass", "pass": "p", "path": "history",
+                       "seam": "req_history", "candidates": 1}),
+            ]
+            .into_iter()
+            .map(|action| {
+                serde_json::from_value(json!({"schema_version": DISCUSSION_SCHEMA_VERSION,
+                                              "origin": "relay", "action": action}))
+                .unwrap()
+            })
+            .collect();
+            let replay = check_discussion_trace(&steps, Coverage::default());
+            assert!(replay.is_ok(), "kind {kind}: {replay:?}");
+        }
+    }
 
     #[test]
     fn every_pass_emitter_round_trips_through_the_checker_schema() {
