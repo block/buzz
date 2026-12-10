@@ -280,10 +280,12 @@ fn content_tags(
                 "'{written} ({hex})' names a pubkey that is not a channel member"
             )),
             Read::Literal { .. } | Read::Unknown => match suggestions(content, at, members) {
-                (named, _) if named.is_empty() && !content[at..].starts_with(mention_render::word) => {}
+                // Hidden characters after the `@` still make an attempted mention.
+                (named, _) if named.is_empty() && !attempt(&content[at..]).starts_with(mention_render::word) => {}
                 // A self-asserted name never outweighs the recipients given.
                 (_, false) if has_explicit_mentions => {
-                    found.guessed.push(written[1..].to_owned())
+                    let word = attempt(&content[at..]);
+                    found.guessed.push(word[..written_len(word)].to_owned())
                 }
                 (named, _) if named.is_empty() => fixes.push(match continued_username(&content[at..], members) {
                     Some((username, len)) => format!(
@@ -369,6 +371,11 @@ fn continued_username<'m>(rest: &str, members: &'m [Member]) -> Option<(&'m str,
         .find(|c: char| !(mention_render::word(c) || matches!(c, '-' | '.')))
         .unwrap_or(rest.len());
     Some((username, rest[..len].trim_end_matches(['-', '.']).len()))
+}
+
+/// `rest` without leading default-ignorable characters.
+fn attempt(rest: &str) -> &str {
+    rest.trim_start_matches(ignorable)
 }
 
 /// The first word's length, for quoting what was written.
@@ -631,34 +638,36 @@ fn profile_name(value: &str) -> Option<String> {
 /// A name as the desktop compares namesakes: without default-ignorable code
 /// points, trimmed.
 fn collision_name(name: &str) -> String {
-    let ignorable = |c: char| {
-        matches!(
-            c,
-            '\u{ad}'
-                | '\u{34f}'
-                | '\u{61c}'
-                | '\u{115f}'
-                | '\u{1160}'
-                | '\u{17b4}'
-                | '\u{17b5}'
-                | '\u{3164}'
-                | '\u{feff}'
-                | '\u{ffa0}'
-        ) || ('\u{180b}'..='\u{180f}').contains(&c)
-            || ('\u{200b}'..='\u{200f}').contains(&c)
-            || ('\u{202a}'..='\u{202e}').contains(&c)
-            || ('\u{2060}'..='\u{206f}').contains(&c)
-            || ('\u{fe00}'..='\u{fe0f}').contains(&c)
-            || ('\u{fff0}'..='\u{fff8}').contains(&c)
-            || ('\u{1bca0}'..='\u{1bca3}').contains(&c)
-            || ('\u{1d173}'..='\u{1d17a}').contains(&c)
-            || ('\u{e0000}'..='\u{e0fff}').contains(&c)
-    };
     name.chars()
         .filter(|&c| !ignorable(c))
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+/// Whether a character is a Unicode default-ignorable code point.
+fn ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+    ) || ('\u{180b}'..='\u{180f}').contains(&c)
+        || ('\u{200b}'..='\u{200f}').contains(&c)
+        || ('\u{202a}'..='\u{202e}').contains(&c)
+        || ('\u{2060}'..='\u{206f}').contains(&c)
+        || ('\u{fe00}'..='\u{fe0f}').contains(&c)
+        || ('\u{fff0}'..='\u{fff8}').contains(&c)
+        || ('\u{1bca0}'..='\u{1bca3}').contains(&c)
+        || ('\u{1d173}'..='\u{1d17a}').contains(&c)
+        || ('\u{e0000}'..='\u{e0fff}').contains(&c)
 }
 
 fn normalize_explicit_mentions(values: &[String]) -> Result<Vec<String>, CliError> {
@@ -2819,6 +2828,7 @@ mod tests {
                 Err("write one of @aquill, @Ada Quill ({10 B})"),
             ),
             ("@aquill check @types/node", &["A"], Ok(&["A"])),
+            ("hi @\u{200b}aquill", &["A"], Err("--mention {A} has no tag")),
             (
                 "@Alex Smith hi",
                 &[],
