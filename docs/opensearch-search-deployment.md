@@ -297,7 +297,7 @@ psql -c "SELECT setval('search_index_version', GREATEST((SELECT last_value FROM 
 | `buzz_search_shadow_comparison_total` | In shadow mode: counts each comparison by `outcome` (`both_hits`, `both_empty`, `pg_only`, `os_only`, `pg_failed`, `os_failed`, `os_timeout`), `mode` (`fulltext`, `prefix`), and `sort` (`relevance`, `newest`). Watch `outcome="pg_only"` (Postgres found hits, OpenSearch returned none) and `os_failed` / `os_timeout`; triage anomalies via the `"search shadow comparison"` log line (`pg_only_ids` and `min_pg_only_age_secs`). |
 | `buzz_search_shadow_overlap_ratio` | In shadow mode: the share of the top 10 hits both backends returned, labeled by `mode` and `sort`. `sort="newest"` should stay near `1.0` outside refresh lag and edited messages. |
 | `buzz_search_requests_total{backend="opensearch", outcome="error"}` | It rises: at `2` each one is a failed search. `outcome="timeout"` counts the searches that ran out of time apart. |
-| `buzz_search_opensearch_skipped_total` | Searches at `1` or `2` that ran on Postgres anyway, by `reason`. `unindexed_kinds` is a search naming a kind the index does not hold (people search) or no kinds, and `unsupported_syntax` a full-text search with a `"phrase"`, a `-word` exclusion or `or`, which the index does not parse yet. `shadow_busy` rising means shadows are being dropped because 32 are already in flight. `shadow_sampled_out` counts first-page searches at `1` left unshadowed by `buzz.relay.search.shadow-sample-percent`. |
+| `buzz_search_opensearch_skipped_total` | Searches at `1` or `2` that ran on Postgres anyway, by `reason`. `unindexed_kinds` is a search naming a kind the index does not hold (people search) or no kinds, and `unsupported_syntax` a full-text search with a `"phrase"`, a `-word` exclusion or `or`, which the index does not parse yet. `shadow_busy` rising means shadows are being dropped because 32 are already in flight. `shadow_sampled_out` counts first-page shadow-eligible searches at `1` left unshadowed by `buzz.relay.search.shadow-sample-percent`; searches skipped as `unindexed_kinds` or `unsupported_syntax` keep those reasons. |
 | `buzz_search_backend_flag_invalid_total` | It is not zero: `buzz.relay.search.backend` holds a value other than `0`, `1` or `2`, which means `0`. |
 
 None of these metrics has a community label except `buzz_search_outbox_parked`,
@@ -343,7 +343,7 @@ other:
 | Value | Results from | OpenSearch |
 | --- | --- | --- |
 | `0` (default, and any unknown value) | Postgres | not queried |
-| `1` (shadow) | Postgres | runs the same first-page query alongside; only compared and measured |
+| `1` (shadow) | Postgres | runs the same first-page query alongside, for the share set by `buzz.relay.search.shadow-sample-percent`; only compared and measured |
 | `2` | OpenSearch | a failed search fails the request; nothing falls back to Postgres |
 
 Move a relay `0` → `1` → `2`, and back to `0` to roll back. With LaunchDarkly
@@ -362,7 +362,9 @@ evaluates it for the same `relay` context, so a percentage rollout on it
 gives every relay the same value. To ramp shadow load, set the sample percent
 low before moving the backend to `1`, then raise it (`1` → `10` → `50` →
 `100`) while watching `buzz_search_shadow_comparison_total` and the cluster.
-Each search draws on its own, so the percentage holds on every relay.
+Each search draws on its own, so the percentage holds on every relay. Keep
+the sample flag defined while the backend flag is at `1`: a missing or
+mistyped sample flag falls back to `100`.
 
 Searches that name a kind other than a message kind (people search) or no
 kinds stay on Postgres at every value (`unindexed_kinds`), as do full-text

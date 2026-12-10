@@ -725,7 +725,9 @@ async fn a_slow_or_failing_shadow_does_not_touch_the_response() {
 /// shadowed keeps its own reason (or none, past page 1). Back at 100, the
 /// next search is shadowed again, with no restart.
 /// Mutation: drop the sampling check → RED (the cluster is contacted at 0%).
-/// Sample after taking a slot and count a refusal as busy → RED.
+/// Count a sampled-out search as `shadow_busy` → RED. Sampling after taking
+/// a slot passes here, where slots are free; the buzz-search unit test
+/// `a_sampled_out_search_is_never_counted_busy` catches it.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Postgres and Redis"]
 async fn the_shadow_sample_percent_ramps_shadow_searches() {

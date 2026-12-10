@@ -49,6 +49,9 @@ pub const SEARCH_BACKEND_FLAG: IntegerFlag = IntegerFlag::new("buzz.relay.search
 /// of shadow-eligible searches that run the shadow OpenSearch query at
 /// setting 1. The default, 100, shadows every eligible search, so a relay
 /// without a flag provider shadows as it did before this flag existed.
+/// The flag only changes off-path shadow work and never a response, so it
+/// is not an operational limit under the feature-flag guardrails: 0 is a
+/// valid value, not a stand-in for the ceiling.
 /// Environment form: `BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_SHADOW_SAMPLE_PERCENT`.
 pub const SHADOW_SAMPLE_PERCENT_FLAG: IntegerFlag =
     IntegerFlag::new("buzz.relay.search.shadow-sample-percent", 100);
@@ -880,10 +883,27 @@ mod tests {
         server.abort();
     }
 
-    /// At 0% an eligible search runs on Postgres alone without taking a
-    /// shadow slot; at 100% it is shadowed.
-    #[tokio::test]
-    async fn the_sample_percent_gates_the_shadow_search() {
+    /// With every shadow slot taken, a search sampled out at 0% is counted
+    /// as `shadow_sampled_out`, never `shadow_busy`; at 100% the same search
+    /// is `shadow_busy`.
+    /// Mutation: sample after taking a slot → RED (the 0% search is busy).
+    #[test]
+    fn a_sampled_out_search_is_never_counted_busy() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let scrape = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let skipped = |reason: &str| -> u64 {
+            let label = format!("reason=\"{reason}\"");
+            scrape
+                .render()
+                .lines()
+                .filter(|line| {
+                    line.starts_with("buzz_search_opensearch_skipped_total{")
+                        && line.contains(&label)
+                })
+                .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                .sum()
+        };
         let config = crate::opensearch::OpenSearchConfig {
             url: "http://127.0.0.1:1".into(),
             basic_auth: None,
@@ -906,20 +926,29 @@ mod tests {
             from: None,
         };
 
-        let backend =
-            OpenSearchBackend::new(index.clone(), Selection::Flag(Arc::new(SamplePercent(0))));
-        assert!(matches!(backend.route(&query), Route::Postgres));
+        let all_slots = u32::try_from(SHADOW_MAX_IN_FLIGHT).expect("slot count fits u32");
+        let route_with_full_slots = |percent| {
+            let backend = OpenSearchBackend::new(
+                index.clone(),
+                Selection::Flag(Arc::new(SamplePercent(percent))),
+            );
+            let _held = backend
+                .shadow_slots
+                .try_acquire_many(all_slots)
+                .expect("every slot is free");
+            matches!(backend.route(&query), Route::Postgres)
+        };
+
+        assert!(route_with_full_slots(0));
         assert_eq!(
-            backend.shadow_slots.available_permits(),
-            SHADOW_MAX_IN_FLIGHT
+            (skipped("shadow_sampled_out"), skipped("shadow_busy")),
+            (1, 0)
         );
 
-        let backend = OpenSearchBackend::new(index, Selection::Flag(Arc::new(SamplePercent(100))));
-        let route = backend.route(&query);
-        assert!(matches!(route, Route::Shadow(_)));
+        assert!(route_with_full_slots(100));
         assert_eq!(
-            backend.shadow_slots.available_permits(),
-            SHADOW_MAX_IN_FLIGHT - 1
+            (skipped("shadow_sampled_out"), skipped("shadow_busy")),
+            (1, 1)
         );
     }
 }
