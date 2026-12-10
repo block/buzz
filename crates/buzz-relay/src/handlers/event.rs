@@ -394,6 +394,10 @@ async fn check_channel_fanout_access(
         matches
     };
 
+    if matches.is_empty() {
+        return verified(matches);
+    }
+
     let matches = if buzz_db::git_visibility::KINDS.contains(&(kind as i32)) {
         let ids: std::collections::HashSet<_> =
             matches.iter().map(|found| found.conn_id()).collect();
@@ -422,6 +426,10 @@ async fn check_channel_fanout_access(
     } else {
         matches
     };
+
+    if matches.is_empty() {
+        return verified(matches);
+    }
 
     let Some(channel_id) = stored_event.channel_id else {
         return verified(matches);
@@ -3479,6 +3487,37 @@ mod tests {
             );
         }
 
+        /// Empty or gated-to-empty recipient lists must return before checking
+        /// out a writer connection for `get_channel` visibility lookup.
+        #[tokio::test]
+        async fn empty_or_filtered_empty_matches_skip_visibility_db_lookup() {
+            use futures_util::FutureExt;
+
+            let state = test_state().await;
+            let community_a = buzz_core::tenant::CommunityId::from_uuid(Uuid::from_u128(0xa));
+            // `register_conn` binds to `Uuid::nil()`, so `community_a` drops it
+            // at the tenant chokepoint before visibility lookup.
+            let foreign_conn = register_conn(&state, Some(vec![1u8; 32]));
+            let uncached_channel = Uuid::new_v4();
+            let ev = channel_event(Some(uncached_channel));
+
+            let empty_out = filter_fanout_by_access(&state, community_a, &ev, Vec::new(), None)
+                .now_or_never()
+                .expect("empty matches must return before awaiting a DB visibility read");
+            assert!(empty_out.is_empty());
+
+            let gated_empty_out = filter_fanout_by_access(
+                &state,
+                community_a,
+                &ev,
+                vec![(foreign_conn, "s".to_string())],
+                None,
+            )
+            .now_or_never()
+            .expect("gated-to-empty matches must return before awaiting a DB visibility read");
+            assert!(gated_empty_out.is_empty());
+        }
+
         /// Matching threaded `private` gates recipients without a DB read,
         /// identically to the fresh-lookup private path.
         #[tokio::test]
@@ -5213,6 +5252,192 @@ mod tests {
                     .expect("verify B"),
                 "B's chain must verify independently"
             );
+        }
+
+        /// Binds `load_channel_for_write` -> `publish_channel_ephemeral_read`
+        /// -> `fan_out_event_to_local_subscribers`: if another pod commits an
+        /// `open -> private` flip after this pod prefetched the `"open"` row
+        /// and before local fan-out runs, local fan-out must re-check visibility
+        /// rather than reusing the stale prefetched `"open"` row, blocking the
+        /// existing non-member subscription while still delivering to members.
+        #[tokio::test]
+        #[ignore = "requires Postgres and Redis — runs in postgres-ci nextest lane"]
+        async fn open_to_private_flip_after_ephemeral_prefetch_blocks_local_non_member() {
+            use buzz_core::kind::KIND_TYPING_INDICATOR;
+            use buzz_core::tenant::{CommunityId, TenantContext};
+            use nostr::{Alphabet, EventBuilder, Filter, Keys, Kind, SingleLetterTag, Tag};
+            use std::collections::HashMap;
+            use std::sync::atomic::AtomicU8;
+            use std::sync::Arc;
+            use tokio::sync::{mpsc, Mutex};
+            use tokio_util::sync::CancellationToken;
+            use uuid::Uuid;
+
+            let Some((state, audit_shutdown, pool)) = super::fanout_access::audit_state().await
+            else {
+                eprintln!("skipping ephemeral open->private race test: Postgres/Redis unavailable");
+                return;
+            };
+
+            let comm_uuid = Uuid::new_v4();
+            let host = format!("ephemeral-flip-{}.example", comm_uuid.simple());
+            sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+                .bind(comm_uuid)
+                .bind(&host)
+                .execute(&pool)
+                .await
+                .expect("seed community");
+            let community = CommunityId::from_uuid(comm_uuid);
+            let tenant = TenantContext::resolved(community, host);
+
+            let member = Keys::generate();
+            let non_member = Keys::generate();
+            let member_bytes = member.public_key().to_bytes().to_vec();
+            let non_member_bytes = non_member.public_key().to_bytes().to_vec();
+            for pk in [&member_bytes, &non_member_bytes] {
+                sqlx::query(
+                    "INSERT INTO users (community_id, pubkey) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                )
+                .bind(comm_uuid)
+                .bind(pk.as_slice())
+                .execute(&pool)
+                .await
+                .expect("seed user");
+            }
+
+            let channel_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO channels (community_id, id, name, channel_type, visibility, created_by) \
+                 VALUES ($1, $2, $3, 'stream', 'open', $4)",
+            )
+            .bind(comm_uuid)
+            .bind(channel_id)
+            .bind(format!("open-flip-{}", channel_id.simple()))
+            .bind(member_bytes.as_slice())
+            .execute(&pool)
+            .await
+            .expect("seed open channel");
+            sqlx::query(
+                "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+                 VALUES ($1, $2, $3, 'member')",
+            )
+            .bind(comm_uuid)
+            .bind(channel_id)
+            .bind(member_bytes.as_slice())
+            .execute(&pool)
+            .await
+            .expect("seed channel member");
+
+            let register = |pk: Vec<u8>| {
+                let conn_id = Uuid::new_v4();
+                let (tx, rx) = mpsc::channel(8);
+                let (ctrl_tx, _ctrl_rx) = mpsc::channel(8);
+                state.conn_manager.register(
+                    conn_id,
+                    tx,
+                    ctrl_tx,
+                    mpsc::channel(1).0,
+                    None,
+                    CancellationToken::new(),
+                    community,
+                    Arc::new(AtomicU8::new(0)),
+                    Arc::new(Mutex::new(HashMap::new())),
+                    3,
+                    crate::state::CommunityConnectionControl::new(CancellationToken::new()),
+                );
+                state.conn_manager.set_authenticated_pubkey(conn_id, pk);
+                let filter = Filter::new()
+                    .kind(Kind::Custom(KIND_TYPING_INDICATOR as u16))
+                    .custom_tags(
+                        SingleLetterTag::lowercase(Alphabet::H),
+                        [channel_id.to_string()],
+                    );
+                state.sub_registry.register_filters_scoped(
+                    community,
+                    conn_id,
+                    "typing-sub".to_string(),
+                    vec![(
+                        filter,
+                        crate::subscription::SubscriptionScope::channels([channel_id]),
+                    )],
+                );
+                rx
+            };
+
+            let mut member_rx = register(member_bytes.clone());
+            // Existing non-member subscription established while the channel was open.
+            let mut non_member_rx = register(non_member_bytes);
+            assert!(
+                state
+                    .channel_visibility_cache
+                    .get(&(community, channel_id))
+                    .is_none(),
+                "cache starts cold"
+            );
+
+            // Step 1: prefetch the channel row while it is still open.
+            let prefetched =
+                crate::handlers::ingest::load_channel_for_write(&tenant, &state, channel_id)
+                    .await
+                    .expect("prefetch channel row");
+            assert_eq!(
+                prefetched.as_ref().map(|c| c.visibility.as_str()),
+                Some("open"),
+                "prefetched row must reflect pre-flip open visibility"
+            );
+
+            // Step 2: simulate another pod committing open -> private in Postgres
+            // without touching this pod's local channel_visibility_cache.
+            sqlx::query(
+                "UPDATE channels SET visibility = 'private' WHERE community_id = $1 AND id = $2",
+            )
+            .bind(comm_uuid)
+            .bind(channel_id)
+            .execute(&pool)
+            .await
+            .expect("flip channel to private on peer pod");
+            assert!(
+                state
+                    .channel_visibility_cache
+                    .get(&(community, channel_id))
+                    .is_none(),
+                "peer-pod flip leaves this pod's local cache cold"
+            );
+
+            let typing = EventBuilder::new(Kind::Custom(KIND_TYPING_INDICATOR as u16), "")
+                .tags([Tag::parse(["h", &channel_id.to_string()]).unwrap()])
+                .sign_with_keys(&member)
+                .expect("sign typing");
+
+            // Step 3: resume ephemeral publish with the stale prefetched open row.
+            super::super::publish_channel_ephemeral_read(
+                &state,
+                &tenant,
+                typing,
+                channel_id,
+                &member_bytes,
+                prefetched,
+            )
+            .await
+            .expect("member typing accepted");
+
+            assert!(
+                member_rx.try_recv().is_ok(),
+                "member subscriber must still receive typing event after open->private flip"
+            );
+            assert!(
+                non_member_rx.try_recv().is_err(),
+                "existing non-member subscriber must NOT receive typing event after cross-pod open->private flip"
+            );
+            assert_eq!(
+                state.channel_visibility_cache.get(&(community, channel_id)),
+                Some("private".to_string()),
+                "post-publish visibility lookup must populate private visibility cache"
+            );
+
+            audit_shutdown
+                .drain(std::time::Duration::from_secs(2))
+                .await;
         }
     }
 }
