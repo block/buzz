@@ -1029,9 +1029,12 @@ A denial decided after a WebSocket connection is established is the Nostr text.
 Responses contain no free text, reason code, issuer, subject, key, claim, or
 timing hint.  [FI-TRACE-DENIAL-ORACLE]
 
-NIP-FI defines no public identity projection.  Raw assertions, `iss`, `sub`,
-email, display name, and private claims MUST NOT appear in public events, tags,
-filters, discovery, logs, metrics, or traces.  [FI-TRACE-PRIVACY-NONPUBLIC]
+A relay's verified profile is a public projection of only the fields the
+issuer marked publishable.  A client MAY copy its own verified name
+(`display_name` or `full_name`) into its own kind:0 on the same relay.  Raw
+assertions, `iss`, `sub`, email, and private claims MUST NOT appear in public
+events, tags, filters, discovery, logs, metrics, or traces.
+[FI-TRACE-PRIVACY-NONPUBLIC]
 
 ## Out of scope
 
