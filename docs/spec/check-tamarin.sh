@@ -27,17 +27,21 @@ prove() {
     | sed -nE 's/^  ([a-z0-9_]+) \((all-traces|exists-trace)\): ([a-z]+).*/\1 \3/p'
 }
 
-# whole NAME DEFINES...: every lemma verifies.
+# whole NAME FALSIFIED DEFINES...: every lemma verifies, except the one named
+# FALSIFIED ("-" for none), which must be falsified in that setting.
 whole() {
-  local name=$1; shift
+  local name=$1 falsified=$2; shift 2
   local res total bad
   res=$(prove "$name" "$@")
   total=$(printf '%s\n' "$res" | grep -c . || true)
-  bad=$(printf '%s\n' "$res" | grep -vc ' verified$' || true)
+  bad=$(printf '%s\n' "$res" | grep -v "^$falsified falsified\$" | grep -vc ' verified$' || true)
+  if [ "$falsified" != - ] && ! printf '%s\n' "$res" | grep -qx "$falsified falsified"; then
+    bad=$((bad + 1))
+  fi
   if [ "$total" -gt 0 ] && [ "$bad" -eq 0 ]; then
-    printf '  ok    %-28s %s lemmas verified\n' "$name" "$total"
+    printf '  ok    %-28s %s lemmas as expected\n' "$name" "$total"
   else
-    printf '  FAIL  %-28s %s lemmas, %s not verified\n' "$name" "$total" "$bad"
+    printf '  FAIL  %-28s %s lemmas, %s not as expected\n' "$name" "$total" "$bad"
     failures=$((failures + 1))
   fi
 }
@@ -59,8 +63,10 @@ seeded() {
 }
 
 echo "The model verifies"
-whole model
-whole model-legacy-root -DGIT_LEGACY_ROOT
+whole model -
+# With legacy repo-root proofs on, relay-side endpoint binding must fail and
+# every other lemma (including Desktop handle scope) must still verify.
+whole model-legacy-root git_relay_endpoint_binding_assumes_legacy_off -DGIT_LEGACY_ROOT
 
 echo
 echo "Each seeded error in S9 is caught"
@@ -73,8 +79,12 @@ seeded fi-cached        falsified git_proofs_require_live_tenant_assertion -DMUT
 seeded fi-any-audience  falsified git_proofs_require_live_tenant_assertion -DMUT_GIT_AUDIENCE
 seeded deny-skipped     falsified git_proofs_not_after_deny -DMUT_GIT_DENY
 seeded door-skipped     falsified git_admission_requires_door -DMUT_GIT_DOOR
+seeded relay-svc-unbound falsified git_relay_endpoint_binding_assumes_legacy_off -DMUT_GIT_SVC
+seeded relay-config-host falsified git_relay_endpoint_binding_assumes_legacy_off -DMUT_GIT_TENANT_HOST
+seeded relay-method-unbound falsified git_relay_endpoint_binding_assumes_legacy_off -DMUT_GIT_METHOD
 # The signed method checked against itself while `u` stays exact: the route
-# fixes the method for each endpoint, so this cannot widen scope.
+# fixes the method for each endpoint, so this cannot widen a Desktop handle's
+# scope (relay-method-unbound above shows the relay check itself is live).
 seeded method-unbound   equivalent git_proofs_within_desktop_handle_scope -DMUT_GIT_METHOD
 
 echo

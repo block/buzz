@@ -576,9 +576,11 @@ Each Tamarin lemma is paired with an exists-trace sanity lemma (the honest
 protocol can run), the Tamarin analog of the mutation test.
 
 **Verification status.** S1–S9 are **machine-verified green** on
-Tamarin 1.12.0 / Maude 3.5.1. The full run verifies all 44 lemmas (32 in S1–S8,
-12 in S9) in ~60s with zero `analyzed` failures, both by default and with
-`-DGIT_LEGACY_ROOT`; `docs/spec/check-tamarin.sh` also checks the S9 seeded
+Tamarin 1.12.0 / Maude 3.5.1. The full run verifies all 45 lemmas (32 in S1–S8,
+13 in S9) in ~60s with zero `analyzed` failures by default (legacy repository-root
+proofs off). With `-DGIT_LEGACY_ROOT`, 44 verify and
+`git_relay_endpoint_binding_assumes_legacy_off` is falsified, as the setting
+requires. `docs/spec/check-tamarin.sh` checks both settings and the S9 seeded
 errors. S1/S2: `token_confinement`,
 `cross_community_use_attempts_are_not_authorized`, the two
 `minted_*_channels_match_stamp` lemmas, `token_stamp_matches_mint`,
@@ -835,8 +837,8 @@ as label-flow non-interference is, to our knowledge, new for a Nostr relay.
 - **`docs/spec/MultiTenantAuth.spthy`** — the Tamarin authorization model. Run:
   `tamarin-prover --derivcheck-timeout=0 --prove docs/spec/MultiTenantAuth.spthy`
   (without `--derivcheck-timeout=0`, Tamarin 1.12.0 reports a timed-out
-  wellformedness derivation check and marks every lemma incomplete). All 44 lemmas
-  (S1–S9) verify green (Tamarin 1.12.0 / Maude 3.5.1, ~60 s); S1–S8 are 32 of them — each safety lemma paired with
+  wellformedness derivation check and marks every lemma incomplete). All 45 lemmas
+  (S1–S9) verify green by default (Tamarin 1.12.0 / Maude 3.5.1, ~60 s); S1–S8 are 32 of them — each safety lemma paired with
   a verified exists-trace sanity lemma, and the documented mutations
   (`MUTATION_Use_Token_Claimed_Community` for S1, the S3 bad-accept and S4
   splice-as-append mutations, `MUTATION_Use_Token_ChannelLess_Ignore_Host`
@@ -884,7 +886,7 @@ as label-flow non-interference is, to our knowledge, new for a Nostr relay.
   the whole model twice, by default (legacy repository-root proofs off) and with
   `-DGIT_LEGACY_ROOT`. It then compiles each seeded S9 error and requires the
   named lemma to be falsified. It is an action-fact model of the protocol, not a
-  proof about the Rust code. The model has five S9 safety lemmas:
+  proof about the Rust code. The model has six S9 safety lemmas:
   - `git_proofs_within_desktop_handle_scope`: a relay proof accept for a
     provider-held key matches a provider issuance for the same exact endpoint,
     repository, service, method and tenant host.
@@ -895,8 +897,14 @@ as label-flow non-interference is, to our knowledge, new for a Nostr relay.
     is the request's tenant host.
   - `git_proofs_not_after_deny`: a denied key gets no later accept.
   - `git_admission_requires_door`: admission needs direct membership or a grant.
+  - `git_relay_endpoint_binding_assumes_legacy_off`: every relay proof accept,
+    for any key including CI and broad keys, is over the exact endpoint `u`
+    (tenant host, repository, service) and the request method. It assumes
+    legacy proofs are off, and the script requires it to be falsified with
+    `-DGIT_LEGACY_ROOT`.
 
-  The S9 seeded errors are:
+  The S9 seeded errors are (the three `relay-*` rows reuse the `svc-unbound`,
+  `config-host` and `method-unbound` defines against the relay lemma):
   - `svc-unbound` (repository-root `u`)
   - `provider-any-repo`
   - `config-host` (`u` against the configured relay URL instead of the tenant host)
@@ -906,16 +914,25 @@ as label-flow non-interference is, to our knowledge, new for a Nostr relay.
   - `fi-any-audience`
   - `deny-skipped`
   - `door-skipped`
+  - `relay-svc-unbound`, `relay-config-host`, `relay-method-unbound`
 
-  `method-unbound` stays verified: routing fixes `GET` for discovery and `POST`
-  for RPC, so with the exact endpoint bound, dropping the method check is
-  equivalent. The script records that result instead of omitting it.
+  `method-unbound` stays verified against handle scope: routing fixes `GET` for
+  discovery and `POST` for RPC, so with the exact endpoint bound, dropping the
+  method check can't widen a handle. The script records that result instead of
+  omitting it. Against the relay lemma, the same define falsifies it, because the
+  accepted event then needn't carry the request's method. With `u` still exact,
+  that loses literal NIP-98 conformance, not repository or service scope.
 
-  Setting assumptions: handle scope assumes nothing, because the provider never
-  signs a repository-root `u`, and it verifies in both builds. Exact endpoint
-  binding for an arbitrary enforce request, such as a CI agent key or a raw key
-  (modelled as the `ClientKeyCompromised` disjunct and bounded only by the
-  door), holds only with legacy proofs off.
+  Setting assumptions: handle scope, handle expiry, FI freshness, deny and the
+  door assume nothing, because the provider never signs a repository-root `u`.
+  They verify in both builds. Relay-side endpoint binding for an arbitrary
+  enforce request, such as a CI agent key or a raw key, assumes legacy proofs
+  are off. That is `git_relay_endpoint_binding_assumes_legacy_off`, which is
+  verified with legacy off and falsified with it on. Exact-endpoint mutations
+  (`relay-svc-unbound`, `relay-config-host`, `relay-method-unbound`) also
+  falsify it. Outside the provider, a CI or raw key is the
+  `ClientKeyCompromised` disjunct of handle scope and is bounded only by the
+  door.
 
   Trace correspondence, keyed by the public NIP-98 event id:
   - the provider `issued` record maps to `GitProofIssued`
