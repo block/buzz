@@ -144,15 +144,16 @@ pub(super) async fn read(
         }
     }
     if !wanted.is_empty() {
-        match tokio::time::timeout(TIMEOUT, batch(repo, &wanted)).await {
-            Ok(Ok(read)) => {
-                for (oid, signer) in read {
-                    cache.0.insert(oid.clone(), signer.clone());
-                    known.insert(oid, signer);
-                }
-            }
-            Ok(Err(e)) => tracing::warn!(error = %e, "git push: commit signatures unreadable"),
-            Err(_) => tracing::warn!("git push: reading commit signatures timed out"),
+        let mut git = Command::new("git");
+        git.current_dir(repo).args(["cat-file", "--batch"]);
+        super::transport::harden_git_env(&mut git);
+        let mut read = HashMap::new();
+        if let Err(e) = batch(git, &wanted, TIMEOUT, &mut read).await {
+            tracing::warn!(error = %e, "git push: some commit signatures unreadable");
+        }
+        for (oid, signer) in read {
+            cache.0.insert(oid.clone(), signer.clone());
+            known.insert(oid, signer);
         }
     }
     per_ref
@@ -175,17 +176,21 @@ pub(super) async fn read(
         .collect()
 }
 
-/// The verified signer of each commit `cat-file` produced; a commit it
-/// reports missing, or one too large to read, is left out.
-async fn batch(repo: &Path, oids: &BTreeSet<&str>) -> io::Result<HashMap<String, Option<String>>> {
-    let mut git = Command::new("git");
-    git.current_dir(repo)
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
+/// Record in `found` the verified signer of each commit `git` (a
+/// `cat-file --batch`) produced; a commit it reports missing, or one too
+/// large to read, is left out. Every commit read in full is recorded even
+/// when the batch then fails, so one bad object costs only the commits not
+/// yet read, never another ref's.
+async fn batch(
+    mut git: Command,
+    oids: &BTreeSet<&str>,
+    timeout: Duration,
+    found: &mut HashMap<String, Option<String>>,
+) -> io::Result<()> {
+    git.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    super::transport::harden_git_env(&mut git);
     let mut child = git.spawn()?;
     let mut stdin = child
         .stdin
@@ -200,9 +205,10 @@ async fn batch(repo: &Path, oids: &BTreeSet<&str>) -> io::Result<HashMap<String,
         stdin.write_all(input.as_bytes()).await
         // Dropping stdin ends the batch.
     };
+    let mut pending = Vec::new();
     let parse = async {
         let mut out = BufReader::new(stdout);
-        let (mut found, mut pending, mut bytes) = (HashMap::new(), Vec::new(), 0usize);
+        let mut bytes = 0usize;
         let mut header = String::new();
         for _ in 0..oids.len() {
             header.clear();
@@ -229,16 +235,44 @@ async fn batch(repo: &Path, oids: &BTreeSet<&str>) -> io::Result<HashMap<String,
                 bytes = 0;
             }
         }
-        found.extend(verify(pending).await?);
-        Ok::<_, io::Error>(found)
+        Ok::<_, io::Error>(())
     };
-    let (fed, found) = tokio::join!(feed, parse);
-    fed?;
-    let found = found?;
-    if !child.wait().await?.success() {
-        return Err(io::Error::other("git cat-file failed"));
+    // A parse that fails drops the feed at once, closing git's stdin, so a
+    // feed blocked on a full pipe cannot hold the batch until the timeout.
+    // A failed feed only means git stopped reading: what it already wrote
+    // is still parsed.
+    let run = async {
+        tokio::pin!(feed, parse);
+        let mut fed = None;
+        let parsed = loop {
+            tokio::select! {
+                r = &mut feed, if fed.is_none() => fed = Some(r),
+                r = &mut parse => break r,
+            }
+        };
+        parsed?;
+        if let Some(fed) = fed {
+            fed?;
+        }
+        if !child.wait().await?.success() {
+            return Err(io::Error::other("git cat-file failed"));
+        }
+        Ok(())
+    };
+    let ran = tokio::time::timeout(timeout, run)
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "cat-file timed out",
+            ))
+        });
+    if ran.is_err() {
+        // Kill and reap now, not whenever the handle drops.
+        let _ = child.kill().await;
     }
-    Ok(found)
+    found.extend(verify(pending).await?);
+    ran
 }
 
 /// Verify off the async workers: a push may bring thousands of commits.
@@ -260,3 +294,7 @@ async fn verify(objects: Vec<(String, Vec<u8>)>) -> io::Result<Vec<(String, Opti
     .await
     .map_err(io::Error::other)
 }
+
+#[cfg(test)]
+#[path = "signers_tests.rs"]
+mod tests;
