@@ -593,6 +593,45 @@ async fn a_claim_reports_the_session_idle_limit() {
     }
 }
 
+/// The indexer's own pool opens nothing until used, allows its workers plus
+/// two, and installs the writer's idle-transaction limit, which sizes the
+/// indexer's bulk requests.
+/// Mutation: connect the pool without the writer session hook → RED (no
+/// idle limit).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_indexer_pool_claims_under_the_writer_idle_limit() {
+    let db = connect().await;
+    let config = DbConfig {
+        database_url: std::env::var("BUZZ_TEST_DATABASE_URL")
+            .expect("Postgres wrapper must provide an isolated database URL"),
+        idle_txn_timeout_ms: 90_000,
+        ..DbConfig::default()
+    };
+    let indexer_pool = crate::SearchIndexerPool::connect(&config, 4).expect("indexer pool");
+    let stats = indexer_pool.pool_stats();
+    assert_eq!((stats.size, stats.max), (0, 6));
+
+    search_outbox::enable(db.pool())
+        .await
+        .expect("enable outbox");
+    let community = create_community(db.pool()).await;
+    db.insert_event(
+        Scope::Home(community),
+        &signed(&Keys::generate(), 9, "hello", vec![]),
+    )
+    .await
+    .expect("insert");
+    let batch = indexer_pool
+        .search_outbox_store()
+        .claim_batch_share(1000, &[], 1)
+        .await
+        .expect("claim")
+        .expect("a batch");
+    assert_eq!(batch.idle_limit, Some(std::time::Duration::from_secs(90)));
+    batch.complete().await.expect("complete");
+}
+
 async fn seed_generation(pool: &PgPool, generation: i64, state: &str) {
     sqlx::query(
         "INSERT INTO search_index_generations \

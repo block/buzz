@@ -1333,6 +1333,55 @@ impl crate::Db {
     }
 }
 
+/// The search indexer's own writer pool, so its claim transactions, which
+/// stay open for a whole OpenSearch bulk request, never take connections
+/// that serving writes need. Clone is cheap.
+///
+/// It opens no connection until the indexer first uses it, keeps none open
+/// once idle (`min_connections` 0), and allows `workers + 2`: one per drain
+/// worker, one for the lease holder's queries between drains (generation
+/// reads, backfill, parked retries and gauges), and one for the outbox
+/// depth sampler. Only the lease holder uses it, so on every other relay it
+/// stays empty.
+#[derive(Debug, Clone)]
+pub struct SearchIndexerPool {
+    pub(crate) pool: PgPool,
+}
+
+impl SearchIndexerPool {
+    /// Create the pool for `workers` drain workers, without connecting. It
+    /// gets the same session timeouts and isolation checks as every writer
+    /// pool (see `Db::connect_writer_pool`), which the indexer relies on to
+    /// size each bulk request. `config`'s reader URL and pool sizes are not
+    /// used. Fails only if the database URL is invalid.
+    pub fn connect(config: &crate::DbConfig, workers: usize) -> Result<Self> {
+        let workers = u32::try_from(workers.max(1)).unwrap_or(u32::MAX);
+        let config = crate::DbConfig {
+            push_enabled: false,
+            read_database_url: None,
+            max_connections: workers.saturating_add(2),
+            min_connections: 0,
+            writer_pool_role: crate::DbPoolRole::SearchIndexer,
+            ..config.clone()
+        };
+        Ok(Self {
+            pool: crate::Db::connect_lazy_writer_pool(&config)?,
+        })
+    }
+
+    /// The search outbox and backfill over this pool.
+    pub fn search_outbox_store(&self) -> SearchOutboxStore {
+        SearchOutboxStore {
+            pool: self.pool.clone(),
+        }
+    }
+
+    /// Pool utilisation, for the relay's pool metrics.
+    pub fn pool_stats(&self) -> crate::DbPoolStats {
+        crate::DbPoolStats::from_pool(&self.pool)
+    }
+}
+
 impl SearchOutboxStore {
     /// See [`claim_batch_share`].
     pub async fn claim_batch_share(

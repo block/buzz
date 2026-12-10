@@ -136,6 +136,7 @@ pub use nip_fi_disconnect::{
 pub use reaction::ReactionEventInsertOutcome;
 pub use reminder::DueReminder;
 pub use search::SearchStore;
+pub use search_outbox::SearchIndexerPool;
 pub use store::{ArtifactSnapshot, SnapshotDenied};
 
 /// A value read from the database, with when its reading connection was

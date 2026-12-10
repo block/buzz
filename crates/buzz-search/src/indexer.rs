@@ -33,9 +33,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use buzz_db::search_index::{IndexGeneration, IndexState};
-use buzz_db::search_outbox::{self, GenerationOutcome};
-use buzz_db::{Db, DbError};
+use buzz_db::search_index::{IndexGeneration, IndexState, SearchIndexStore};
+use buzz_db::search_outbox::{self, GenerationOutcome, SearchOutboxStore};
+use buzz_db::{Db, DbError, SearchIndexerPool};
 use tracing::{debug, error, info, warn};
 
 use crate::opensearch::{SearchIndex, BULK_TIMEOUT};
@@ -265,6 +265,8 @@ impl LeaseGuard {
 #[derive(Debug, Clone)]
 pub struct Indexer {
     db: Db,
+    outbox: SearchOutboxStore,
+    generations: SearchIndexStore,
     index: SearchIndex,
     batch_size: i64,
     parked_batch_size: i64,
@@ -278,9 +280,13 @@ pub struct Indexer {
 }
 
 impl Indexer {
-    /// An indexer reading the outbox from `db` and writing `index`.
+    /// An indexer reading the outbox from `db` and writing `index`. It takes
+    /// the indexer lease on `db`'s writer pool, and runs every other query
+    /// there too unless [`Indexer::with_pool`] gives it a pool of its own.
     pub fn new(db: Db, index: SearchIndex) -> Self {
         Self {
+            outbox: db.search_outbox_store(),
+            generations: db.search_index_store(),
             db,
             index,
             batch_size: BATCH_SIZE,
@@ -306,6 +312,16 @@ impl Indexer {
     /// [`NEW_INDEX_SETTLE`]. For tests on a cluster that needs no wait.
     pub fn with_new_index_settle(mut self, settle: Duration) -> Self {
         self.new_index_settle = settle;
+        self
+    }
+
+    /// Run every query but the lease attempt on `pool`: claims, backfill,
+    /// parked retries, generation reads and gauges. The lease attempt stays
+    /// on the serving pool, since every relay retries it, and the connection
+    /// that wins it leaves its pool, so only the lease holder connects here.
+    pub fn with_pool(mut self, pool: &SearchIndexerPool) -> Self {
+        self.outbox = pool.search_outbox_store();
+        self.generations = pool.search_index_store();
         self
     }
 
@@ -370,7 +386,7 @@ impl Indexer {
     }
 
     async fn backfill_into(&self, generation: i64) -> Result<u64, IndexerError> {
-        let outbox = self.db.search_outbox_store();
+        let outbox = &self.outbox;
         let mut queued = 0u64;
         // With several workers, queue two batches per worker, so each has
         // full batches and the serial backfill runs less often.
@@ -559,8 +575,7 @@ impl Indexer {
             .map(|t| t.generation.generation)
             .collect();
         let Some(batch) = self
-            .db
-            .search_outbox_store()
+            .outbox
             .claim_parked_batch_for(limit, self.parked_retry_interval, &[], &writable_gens)
             .await?
         else {
@@ -609,8 +624,7 @@ impl Indexer {
                 .map(|t| t.generation.generation)
                 .collect();
             let Some(batch) = self
-                .db
-                .search_outbox_store()
+                .outbox
                 .claim_batch_share_for(self.batch_size, &skipped, self.workers, &writable_gens)
                 .await?
             else {
@@ -1074,7 +1088,7 @@ impl Indexer {
     /// reset to 0 any community whose parked rows have cleared (including
     /// deleted communities).
     async fn publish_parked_counts(&self) {
-        match self.db.search_outbox_store().parked_counts().await {
+        match self.outbox.parked_counts().await {
             Ok(counts) => {
                 let mut current = HashSet::with_capacity(counts.len());
                 for (community, count) in counts {
@@ -1123,7 +1137,7 @@ impl Indexer {
     /// `active` generation (every community when none is recorded): on taking
     /// the lease, after clearing progress, and after every backfill.
     async fn publish_backfill_progress(&self) {
-        let remaining = match self.db.search_index_store().writable().await {
+        let remaining = match self.generations.writable().await {
             // Generation numbers start at 1, so no progress counts for 0.
             Ok(writable) => {
                 let target_generation = writable
@@ -1131,10 +1145,7 @@ impl Indexer {
                     .find(|g| g.state == IndexState::Building)
                     .or_else(|| writable.iter().find(|g| g.state == IndexState::Active))
                     .map_or(0, |g| g.generation);
-                self.db
-                    .search_outbox_store()
-                    .backfill_remaining(target_generation)
-                    .await
+                self.outbox.backfill_remaining(target_generation).await
             }
             Err(error) => Err(error),
         };
@@ -1149,11 +1160,10 @@ impl Indexer {
     /// Set [`BUILDING_OUTBOX_DEPTH_GAUGE`] from the count of unparked outbox
     /// rows tagged for the `building` generation, or `0` when no build exists.
     async fn publish_building_outbox_depth(&self) {
-        let depth = match self.db.search_index_store().writable().await {
+        let depth = match self.generations.writable().await {
             Ok(writable) => {
                 if let Some(building) = writable.iter().find(|g| g.state == IndexState::Building) {
-                    self.db
-                        .search_outbox_store()
+                    self.outbox
                         .generation_queued_count(building.generation)
                         .await
                 } else {
@@ -1293,6 +1303,7 @@ impl Indexer {
                 }
             }
             if leader.is_none() {
+                // On the serving pool, not the indexer's: see `with_pool`.
                 match self.db.try_lock_session_leader(INDEXER_LOCK_KEY).await {
                     Ok(Some(acquired)) => {
                         info!("acquired the search indexer lease");
