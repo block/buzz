@@ -1573,6 +1573,7 @@ dependencies = [
  "chrono",
  "clap",
  "fs2",
+ "futures-util",
  "hex",
  "libc",
  "nostr 0.44.7",
