@@ -95,7 +95,10 @@ fn credential(keys: &Keys, method: &str, path: &str, body: Option<&[u8]>) -> Str
         .tags(tags)
         .sign_with_keys(keys)
         .expect("sign");
-    format!("Nostr {}", BASE64.encode(event.as_json()))
+    format!(
+        "Nostr {}",
+        BASE64.encode(serde_json::to_string(&event).expect("serialize"))
+    )
 }
 
 /// A signed admin request on the production router, whose access layer
