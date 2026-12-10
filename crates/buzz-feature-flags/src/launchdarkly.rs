@@ -357,6 +357,37 @@ mod tests {
         evaluator.close();
     }
 
+    #[tokio::test]
+    async fn a_flag_missing_from_launchdarkly_falls_back_to_env_then_default() {
+        use crate::settings::{EnvSnapshot, Live, Registry, Scope, Settings};
+        use std::sync::Arc;
+        static ENABLED: Live<bool> = Live {
+            env: "TEST_ENABLED",
+            alias: None,
+            key: "relay.feature.enabled",
+            default: true,
+            scope: Scope::Process,
+            check: |_| true,
+            group: "Test",
+            doc: "A switch.",
+        };
+        static REGISTRY: Registry = Registry {
+            startup: &[],
+            live: &[&ENABLED],
+            retired: &[],
+        };
+        let evaluator: Arc<LaunchDarklyEvaluator> =
+            Arc::new(started_evaluator(&TestData::new()).await);
+        let enabled = |pairs: &[(&str, &str)]| {
+            let snapshot = EnvSnapshot::from_pairs(&REGISTRY, pairs.iter().copied()).unwrap();
+            Settings::new(Arc::new(snapshot), evaluator.clone())
+                .get(&ENABLED, &EvaluationContext::for_process())
+        };
+        assert!(enabled(&[]));
+        assert!(!enabled(&[("TEST_ENABLED", "false")]));
+        evaluator.close();
+    }
+
     fn community(id: &str) -> CommunityId {
         CommunityId::from_uuid(id.parse().expect("valid community UUID"))
     }
