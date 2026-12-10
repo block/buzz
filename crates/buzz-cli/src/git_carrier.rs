@@ -612,11 +612,9 @@ mod tests {
                 format!("{origin}/git/o/r/info/refs?service=git-upload-pack")
             )
         );
-        assert!(calls[1..].iter().all(|c| *c
-            == (
-                "POST".into(),
-                format!("{origin}/git/o/r/git-upload-pack")
-            )));
+        assert!(calls[1..]
+            .iter()
+            .all(|c| *c == ("POST".into(), format!("{origin}/git/o/r/git-upload-pack"))));
     }
 
     #[tokio::test]
