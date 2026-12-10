@@ -30,9 +30,9 @@ pub(super) async fn execute(
         if page.is_empty() {
             break;
         }
-        let batched = delete && !discovery.full_s3_scan;
+        let batched = delete && discovery.mode == super::DiscoveryMode::Indexed;
         let mut outcomes = std::collections::BTreeMap::new();
-        if batched {
+        if delete {
             let exclusive: Vec<_> = page
                 .iter()
                 .filter(|(_, shared)| !shared)
@@ -44,6 +44,8 @@ pub(super) async fn execute(
                     *keep |= shared.contains(hash);
                 }
             }
+        }
+        if batched {
             outcomes = super::indexed::purge_page(media, inventory, &page, ids).await?;
         }
         for (hash, shared) in page {

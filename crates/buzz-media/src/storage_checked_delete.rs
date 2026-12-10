@@ -44,22 +44,33 @@ fn checked_version_results(
     result: s3::serde_types::DeleteObjectsResult,
 ) -> Result<Vec<Option<String>>, MediaError> {
     let mut failures = vec![None; pending.len()];
-    let deleted = result
-        .deleted
-        .into_iter()
-        .map(|v| (v.key, v.version_id.or(v.delete_marker_version_id), None));
-    let errors = result.errors.into_iter().map(|e| {
-        let failure = (!matches!(e.code.as_str(), "NoSuchKey" | "NoSuchVersion"))
-            .then(|| format!("{}: {}", e.code, e.message));
-        (e.key, e.version_id, failure)
-    });
-    for (key, version, failure) in deleted.chain(errors) {
-        let index = version
+    for deleted in result.deleted {
+        let version = deleted
+            .version_id
+            .filter(|id| !id.is_empty())
+            .or(deleted.delete_marker_version_id);
+        let key = deleted.key;
+        if version
+            .and_then(|id| pending.remove(&(key.clone(), id)))
+            .is_none()
+        {
+            return Err(MediaError::StorageError(format!(
+                "unexpected delete acknowledgement for {key}"
+            )));
+        }
+    }
+    for error in result.errors {
+        let detail = format!("{}: {}", error.code, error.message);
+        let key = error.key;
+        let index = error
+            .version_id
             .and_then(|id| pending.remove(&(key.clone(), id)))
             .ok_or_else(|| {
-                MediaError::StorageError(format!("unexpected delete acknowledgement for {key}"))
+                MediaError::StorageError(format!("unmatched delete error for {key}: {detail}"))
             })?;
-        failures[index] = failure;
+        if !matches!(error.code.as_str(), "NoSuchKey" | "NoSuchVersion") {
+            failures[index] = Some(detail);
+        }
     }
     for index in pending.into_values() {
         failures[index] = Some("missing delete acknowledgement".to_owned());
@@ -71,6 +82,28 @@ fn checked_version_results(
 mod tests {
     use super::*;
     use s3::serde_types::{DeleteError, DeleteObjectsResult, DeletedObject};
+
+    #[test]
+    fn xml_empty_version_uses_marker_id_and_unmatched_error_keeps_s3_reason() {
+        let versions = [ObjectVersionRef {
+            key: "photo".into(),
+            version_id: "v2".into(),
+        }];
+        let parse = |xml| quick_xml::de::from_str::<DeleteObjectsResult>(xml).unwrap();
+        let marker = parse("<DeleteResult><Deleted><Key>photo</Key><VersionId/><DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>v2</DeleteMarkerVersionId></Deleted></DeleteResult>");
+        assert_eq!(
+            checked_version_results(version_indices(&versions), marker).unwrap(),
+            [None]
+        );
+        let denied = parse("<DeleteResult><Error><Key>photo</Key><Code>AccessDenied</Code><Message>Retained version</Message></Error></DeleteResult>");
+        let error = checked_version_results(version_indices(&versions), denied).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("photo: AccessDenied: Retained version"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn acknowledgements_match_exact_versions_even_for_partial_success() {

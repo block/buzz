@@ -8,7 +8,10 @@ async fn execute(db: &FakeDb, storage: &FakeStorage) -> Result<Value> {
         true,
         &mut Vec::new(),
         Inventory::new().await?,
-        DiscoveryOptions::default(),
+        DiscoveryOptions {
+            mode: DiscoveryMode::Indexed,
+            ids: None,
+        },
     )
     .await
 }
@@ -74,7 +77,10 @@ async fn partial_failure_retains_only_unfinished_files_and_retries_receipts_last
         true,
         &mut output,
         Inventory::new().await.unwrap(),
-        DiscoveryOptions::default(),
+        DiscoveryOptions {
+            mode: DiscoveryMode::Indexed,
+            ids: None,
+        },
     )
     .await
     .unwrap_err();
@@ -129,7 +135,10 @@ async fn delete_errors_are_reported_after_all_pages_finish() {
         true,
         &mut output,
         Inventory::new().await.unwrap(),
-        DiscoveryOptions::default(),
+        DiscoveryOptions {
+            mode: DiscoveryMode::Indexed,
+            ids: None,
+        },
     )
     .await
     .unwrap_err();

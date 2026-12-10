@@ -114,7 +114,10 @@ async fn indexed_delete_removes_only_target_claims_when_every_file_is_shared() {
         true,
         &mut Vec::new(),
         Inventory::new().await.unwrap(),
-        DiscoveryOptions::default(),
+        DiscoveryOptions {
+            mode: DiscoveryMode::Indexed,
+            ids: None,
+        },
     )
     .await
     .unwrap();
@@ -123,4 +126,72 @@ async fn indexed_delete_removes_only_target_claims_when_every_file_is_shared() {
     assert_eq!(*db.removed.borrow(), vec![hash]);
     assert!(storage.passes.borrow().is_empty());
     assert!(storage.deleted.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn default_delete_keeps_shared_blob_when_outside_community_has_only_a_receipt() {
+    let hash = "a".repeat(64);
+    let db = FakeDb {
+        candidates: vec![hash.clone()],
+        communities: vec![(hash.clone(), uuid::Uuid::from_u128(1))],
+        ..Default::default()
+    };
+    let mut storage = FakeStorage::default();
+    storage.upload(&hash, ALICE, 1);
+    storage.upload(&hash, BOB, 2);
+    storage.object(format!("{hash}.png"), ObjectVersionKind::Object);
+    let before = storage.entries.borrow().clone();
+    let summary = run_handler_with_inventory(
+        &db,
+        &storage,
+        ALICE,
+        true,
+        &mut Vec::new(),
+        Inventory::new().await.unwrap(),
+        DiscoveryOptions {
+            mode: discovery_mode(|_| Ok(false)).unwrap(),
+            ids: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary["kept_files"], 1);
+    assert_eq!(summary["deleted_versions"], 0);
+    assert_eq!(*storage.entries.borrow(), before);
+    assert_eq!(*db.removed.borrow(), [hash]);
+}
+
+#[tokio::test]
+async fn full_scan_rechecks_database_sharing_before_deleting() {
+    let hash = "a".repeat(64);
+    let db = FakeDb {
+        candidates: vec![hash.clone()],
+        late_shared: vec![hash.clone()],
+        ..Default::default()
+    };
+    let mut storage = FakeStorage::default();
+    storage.upload(&hash, ALICE, 1);
+    storage.object(format!("{hash}.png"), ObjectVersionKind::Object);
+    let summary = run_handler(&db, &storage, ALICE, true, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(summary["kept_files"], 1);
+    assert!(storage.deleted.borrow().is_empty());
+    assert_eq!(*db.removed.borrow(), [hash]);
+}
+
+#[test]
+fn indexed_deletion_requires_explicit_opt_in_and_full_scan_takes_precedence() {
+    for (settings, expected) in [
+        (vec![], DiscoveryMode::CrossCommunity),
+        (vec!["BUZZ_MEDIA_INDEXED_DELETE"], DiscoveryMode::Indexed),
+        (vec!["BUZZ_MEDIA_FULL_S3_SCAN"], DiscoveryMode::Full),
+        (
+            vec!["BUZZ_MEDIA_FULL_S3_SCAN", "BUZZ_MEDIA_INDEXED_DELETE"],
+            DiscoveryMode::Full,
+        ),
+    ] {
+        let actual = discovery_mode(|name| Ok(settings.contains(&name))).unwrap();
+        assert_eq!(actual, expected);
+    }
 }

@@ -23,6 +23,15 @@ fn decode_key(key: &str) -> Result<Vec<u8>> {
         .map_err(|error| DbError::InvalidData(error.to_string()))
 }
 
+// scope-lint: fleet: recorded communities for deletion candidates across all uploads
+const COMMUNITIES_SQL: &str = r#"SELECT sha256 COLLATE "C" AS hash, community_id FROM media_uploaders
+               WHERE sha256 = ANY($1) AND (sha256 COLLATE "C", community_id) > ($2, $3)
+               UNION
+               SELECT object_id COLLATE "C", community_id FROM audit_log
+               WHERE action = 'media_uploaded' AND object_id = ANY($1)
+                 AND (object_id COLLATE "C", community_id) > ($2, $3)
+               ORDER BY 1, 2 LIMIT 500"#;
+
 // scope-lint: fleet: user media cleanup reads the user's uploads in every community
 const CANDIDATES_SQL: &str = r#"WITH candidates AS MATERIALIZED (SELECT sha256 FROM (
                 SELECT sha256 COLLATE "C" AS sha256 FROM media_uploaders
@@ -180,20 +189,12 @@ impl Db {
         sqlx::query("SET LOCAL statement_timeout = '120s'")
             .execute(&mut *tx)
             .await?;
-        let pairs = sqlx::query_as(
-            r#"SELECT sha256 COLLATE "C" AS hash, community_id FROM media_uploaders
-               WHERE sha256 = ANY($1) AND (sha256 COLLATE "C", community_id) > ($2, $3)
-               UNION
-               SELECT object_id COLLATE "C", community_id FROM audit_log
-               WHERE action = 'media_uploaded' AND object_id = ANY($1)
-                 AND (object_id COLLATE "C", community_id) > ($2, $3)
-               ORDER BY 1, 2 LIMIT 500"#,
-        )
-        .bind(hashes)
-        .bind(after.0)
-        .bind(after.1)
-        .fetch_all(&mut *tx)
-        .await?;
+        let pairs = sqlx::query_as(COMMUNITIES_SQL)
+            .bind(hashes)
+            .bind(after.0)
+            .bind(after.1)
+            .fetch_all(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(pairs)
     }

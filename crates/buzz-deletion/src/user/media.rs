@@ -16,6 +16,8 @@ mod indexed;
 mod inventory;
 #[path = "media_report.rs"]
 mod report;
+#[path = "media_storage_scan.rs"]
+mod storage_scan;
 use inventory::{Inventory, PAGE_SIZE};
 use tokio::sync::Mutex;
 
@@ -70,13 +72,6 @@ pub(super) async fn handle_with_storage(
     ids: Option<&RowIds<'_>>,
 ) -> Result<Value> {
     let pubkey = buzz_db::user_deletion::normalize_user_deletion_pubkey(pubkey)?;
-    let full_s3_scan = match std::env::var("BUZZ_MEDIA_FULL_S3_SCAN") {
-        Ok(value) => value
-            .parse::<bool>()
-            .context("BUZZ_MEDIA_FULL_S3_SCAN must be true or false")?,
-        Err(std::env::VarError::NotPresent) => false,
-        Err(error) => return Err(error.into()),
-    };
     run_handler_with_inventory(
         db,
         &HandlerStorage::new(media),
@@ -84,9 +79,32 @@ pub(super) async fn handle_with_storage(
         delete,
         output,
         Inventory::new().await?,
-        DiscoveryOptions { full_s3_scan, ids },
+        DiscoveryOptions {
+            mode: discovery_mode(enabled)?,
+            ids,
+        },
     )
     .await
+}
+
+fn discovery_mode(enabled: impl Fn(&str) -> Result<bool>) -> Result<DiscoveryMode> {
+    Ok(if enabled("BUZZ_MEDIA_FULL_S3_SCAN")? {
+        DiscoveryMode::Full
+    } else if enabled("BUZZ_MEDIA_INDEXED_DELETE")? {
+        DiscoveryMode::Indexed
+    } else {
+        DiscoveryMode::CrossCommunity
+    })
+}
+
+fn enabled(name: &str) -> Result<bool> {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse::<bool>()
+            .with_context(|| format!("{name} must be true or false")),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 // Fakes replace only external DB/storage boundaries; the tests run the same
@@ -145,6 +163,11 @@ impl Database for Db {
     }
 }
 trait Storage {
+    async fn first_version_key(
+        &self,
+        prefix: &str,
+        after: Option<String>,
+    ) -> Result<Option<String>>;
     async fn list(
         &self,
         prefix: &str,
@@ -183,6 +206,21 @@ impl<'a> HandlerStorage<'a> {
 }
 
 impl Storage for HandlerStorage<'_> {
+    async fn first_version_key(
+        &self,
+        prefix: &str,
+        after: Option<String>,
+    ) -> Result<Option<String>> {
+        let page = self
+            .client()
+            .await?
+            .list_prefix_versions_page(prefix, after, None, 1)
+            .await?;
+        if page.entries.len() > 1 || (page.is_truncated && page.entries.is_empty()) {
+            bail!("invalid community prefix listing");
+        }
+        Ok(page.entries.into_iter().next().map(|entry| entry.key))
+    }
     async fn list(
         &self,
         prefix: &str,
@@ -241,16 +279,24 @@ async fn run_handler(
         output,
         Inventory::new().await?,
         DiscoveryOptions {
-            full_s3_scan: true,
+            mode: DiscoveryMode::Full,
             ids: None,
         },
     )
     .await
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DiscoveryMode {
+    #[default]
+    CrossCommunity,
+    Indexed,
+    Full,
+}
+
 #[derive(Default)]
 struct DiscoveryOptions<'a> {
-    full_s3_scan: bool,
+    mode: DiscoveryMode,
     ids: Option<&'a RowIds<'a>>,
 }
 
@@ -276,81 +322,17 @@ async fn run_handler_with_inventory(
         after = last.clone();
         inventory.add_classified_candidates(&page).await?;
     }
-    if options.full_s3_scan {
-        collect_storage_inventory(db, media, &keys, &mut inventory).await?;
-    } else if delete {
-        indexed::discover(db, media, &keys, &mut inventory).await?;
+    let full_scan = options.mode == DiscoveryMode::Full;
+    if full_scan || delete {
+        if options.mode == DiscoveryMode::Indexed {
+            indexed::discover(db, media, &keys, &mut inventory).await?;
+        } else {
+            storage_scan::collect(db, media, &keys, &mut inventory, full_scan).await?;
+        }
     }
     let result = report::execute(db, media, &keys, delete, &mut inventory, output, options).await?;
     inventory.close().await?;
     Ok(result)
-}
-
-async fn collect_storage_inventory(
-    db: &impl Database,
-    media: &impl Storage,
-    keys: &UserDeletionTargets,
-    inventory: &mut Inventory,
-) -> Result<()> {
-    let keys_set: HashSet<_> = keys.agents.iter().cloned().collect();
-    // Finish discovery before classifying storage-only candidates. Historical
-    // upload claims may precede the target's claim in the listing.
-    scan_storage(
-        media,
-        &keys.human,
-        &keys_set,
-        &Mutex::new(&mut *inventory),
-        "_uploads/",
-        true,
-    )
-    .await?;
-    let mut after = String::new();
-    loop {
-        let hashes = inventory.unchecked_candidates(&after).await?;
-        let Some(last) = hashes.last() else {
-            break;
-        };
-        after = last.clone();
-        inventory
-            .mark_shared(&db.shared(keys, &hashes).await?)
-            .await?;
-    }
-    if !inventory.candidates("").await?.is_empty() {
-        for namespace in ["_uploads/", "_meta/"] {
-            scan_storage(
-                media,
-                &keys.human,
-                &keys_set,
-                &Mutex::new(&mut *inventory),
-                namespace,
-                false,
-            )
-            .await?;
-        }
-    }
-    after.clear();
-    loop {
-        let page = inventory.candidates(&after).await?;
-        let Some((last, _)) = page.last() else {
-            break;
-        };
-        after = last.clone();
-        for (hash, _) in page {
-            // The dot excludes other hash families while covering all blob
-            // extensions, thumbnails, historical versions and delete markers.
-            scan_storage(
-                media,
-                &keys.human,
-                &keys_set,
-                &Mutex::new(&mut *inventory),
-                &format!("{hash}."),
-                false,
-            )
-            .await?;
-        }
-    }
-    inventory.validate_versions(false)?;
-    Ok(())
 }
 
 async fn scan_storage(
@@ -650,6 +632,23 @@ mod tests {
         }
     }
     impl Storage for FakeStorage {
+        async fn first_version_key(
+            &self,
+            prefix: &str,
+            after: Option<String>,
+        ) -> Result<Option<String>> {
+            self.passes.borrow_mut().push(prefix.to_owned());
+            Ok(self
+                .entries
+                .borrow()
+                .iter()
+                .map(|entry| &entry.key)
+                .filter(|key| {
+                    key.starts_with(prefix) && after.as_ref().is_none_or(|marker| *key > marker)
+                })
+                .min()
+                .cloned())
+        }
         async fn list(
             &self,
             prefix: &str,
