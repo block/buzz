@@ -386,12 +386,23 @@ another community does not authorize cleanup there. Ownership rows must remain
 until media and other dependent handlers finish.
 
 Preview and deletion discover candidates from the relay's `media_uploaders`
-and `media_uploaded` audit records. For each candidate the worker checks
-historical storage claims to protect shared files. An empty result means
-the relay has no known uploads for the target. If tracking or backfill is
-incomplete, an empty result cannot establish that the user never uploaded.
-Set `BUZZ_MEDIA_FULL_S3_SCAN=true` to also discover candidates from historical
-S3 upload records. This bucket-wide scan defaults to false.
+and `media_uploaded` audit records. By default, preview uses only PostgreSQL.
+It reports file hashes and sharing decisions without inspecting S3 versions.
+During deletion, a known outside uploader protects the file with zero S3 requests.
+For each remaining hash, the worker lists its blobs and looks up receipts and metadata
+only in communities recorded for that hash in either database source. A validated
+receipt from an outside uploader also protects the file. Communities absent from
+both sources can have unobserved receipts or metadata. If the only evidence of an
+outside uploader is a receipt in such a community, indexed deletion can erase
+the shared blob. Enable full S3 discovery when historical uploads lack database coverage.
+
+The worker rechecks database sharing before deleting each page of files. Uploads
+that arrive after this check can still race with deletion. It sends exact object
+versions in batches of up to 1,000 across files, checks each acknowledgement, and
+removes a file's uploader rows after its storage work succeeds. A retry lists the
+versions again. Successful empty listings allow a pending database cleanup to finish.
+
+Set `BUZZ_MEDIA_FULL_S3_SCAN=true` to discover historical claims across the bucket.
 
 With historical S3 discovery, candidate hashes come from `media_uploaders`, `media_uploaded` audit entries,
 and storage upload claims. A bounded database query combines candidate discovery

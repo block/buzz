@@ -157,6 +157,48 @@ impl Db {
         Ok(shared)
     }
 
+    /// Page through communities with recorded uploads for a batch of exclusive candidates.
+    /// Both sources preserve historical community IDs after a user leaves.
+    ///
+    /// Scope: [`Scope::Fleet`].
+    pub async fn user_media_communities(
+        &self,
+        scope: Scope,
+        hashes: &[String],
+        after: (&str, Uuid),
+    ) -> Result<Vec<(String, Uuid)>> {
+        scope.fleet_key()?;
+        if hashes.len() > 500 {
+            return Err(DbError::InvalidData(
+                "media evidence batch exceeds 500 hashes".into(),
+            ));
+        }
+        for hash in hashes {
+            validate_hash(hash)?;
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout = '120s'")
+            .execute(&mut *tx)
+            .await?;
+        // scope-lint: fleet: collect every recorded community for these exact file hashes
+        let pairs = sqlx::query_as(
+            r#"SELECT sha256 COLLATE "C" AS hash, community_id FROM media_uploaders
+               WHERE sha256 = ANY($1) AND (sha256 COLLATE "C", community_id) > ($2, $3)
+               UNION
+               SELECT object_id COLLATE "C", community_id FROM audit_log
+               WHERE action = 'media_uploaded' AND object_id = ANY($1)
+                 AND (object_id COLLATE "C", community_id) > ($2, $3)
+               ORDER BY 1, 2 LIMIT 500"#,
+        )
+        .bind(hashes)
+        .bind(after.0)
+        .bind(after.1)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(pairs)
+    }
+
     /// Remove the target set's ownership rows only after storage cleanup succeeds.
     /// Audit history and publication moderation records are retained.
     ///
@@ -451,6 +493,20 @@ mod postgres_tests {
                 .await
                 .unwrap(),
             0
+        );
+        let pairs = db
+            .user_media_communities(Scope::Fleet, &candidates, ("", Uuid::nil()))
+            .await
+            .unwrap();
+        // Hash 1 now has audit evidence only; hash 3 is shared across both communities.
+        assert!(pairs.contains(&(hashes[0].clone(), communities[0])));
+        assert!(pairs.contains(&(hashes[2].clone(), communities[1])));
+        let (hash, community) = &pairs[1];
+        assert_eq!(
+            db.user_media_communities(Scope::Fleet, &candidates, (hash, *community))
+                .await
+                .unwrap(),
+            pairs[2..]
         );
         // Retained upload history continues to support retries.
         assert!(db

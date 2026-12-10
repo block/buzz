@@ -42,38 +42,6 @@ async fn agent_claims_in_other_communities_protect_blobs_and_are_not_selected() 
 }
 
 #[tokio::test]
-async fn relay_lookup_checks_shared_versions_without_listing_unrelated_uploads() {
-    let hash = "a".repeat(64);
-    let db = FakeDb {
-        candidates: vec![hash.clone()],
-        ..Default::default()
-    };
-    let mut storage = FakeStorage::default();
-    storage.upload(&hash, ALICE, 1);
-    storage.upload(&hash, BOB, 2);
-    storage.upload(&"b".repeat(64), BOB, 1);
-    let summary = run_handler_with_inventory(
-        &db,
-        &storage,
-        ALICE,
-        true,
-        &mut Vec::new(),
-        Inventory::new().await.unwrap(),
-        DiscoveryOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(summary["selected_files"], 1);
-    assert_eq!(summary["kept_files"], 1);
-    assert!(storage.deleted.borrow().is_empty());
-    assert!(storage
-        .passes
-        .borrow()
-        .iter()
-        .all(|prefix| prefix.contains(&hash)));
-}
-
-#[tokio::test]
 async fn empty_relay_candidates_skip_storage_by_default() {
     let db = FakeDb::default();
     let storage = FakeStorage::default();
@@ -90,4 +58,69 @@ async fn empty_relay_candidates_skip_storage_by_default() {
     .unwrap();
     assert_eq!(summary["selected_files"], 0);
     assert!(storage.passes.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn indexed_preview_classifies_shared_and_exclusive_files_without_storage() {
+    let exclusive = "a".repeat(64);
+    let shared = "b".repeat(64);
+    let db = FakeDb {
+        candidates: vec![exclusive.clone(), shared.clone()],
+        shared: vec![shared.clone()],
+        ..Default::default()
+    };
+    let mut storage = FakeStorage::default();
+    storage.upload(&shared, BOB, 2);
+    storage.upload(&"c".repeat(64), BOB, 3);
+    let mut output = Vec::new();
+    let summary = run_handler_with_inventory(
+        &db,
+        &storage,
+        ALICE,
+        false,
+        &mut output,
+        Inventory::new().await.unwrap(),
+        DiscoveryOptions::default(),
+    )
+    .await
+    .unwrap();
+    let report: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(summary["selected_files"], 2);
+    assert_eq!(summary["kept_files"], 1);
+    assert_eq!(report["files"][0]["file_hash"], exclusive);
+    assert_eq!(summary["storage_versions_inspected"], false);
+    assert_eq!(report["files"][0]["decision"], "delete");
+    assert_eq!(report["files"][1]["file_hash"], shared);
+    assert_eq!(report["files"][1]["decision"], "keep");
+    assert!(storage.passes.borrow().is_empty());
+    assert!(storage.deleted.borrow().is_empty());
+    assert!(db.removed.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn indexed_delete_removes_only_target_claims_when_every_file_is_shared() {
+    let hash = "b".repeat(64);
+    let db = FakeDb {
+        candidates: vec![hash.clone()],
+        shared: vec![hash.clone()],
+        ..Default::default()
+    };
+    let mut storage = FakeStorage::default();
+    storage.upload(&hash, BOB, 2);
+    let summary = run_handler_with_inventory(
+        &db,
+        &storage,
+        ALICE,
+        true,
+        &mut Vec::new(),
+        Inventory::new().await.unwrap(),
+        DiscoveryOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary["kept_files"], 1);
+    assert_eq!(summary["deleted_versions"], 0);
+    assert_eq!(*db.removed.borrow(), vec![hash]);
+    assert!(storage.passes.borrow().is_empty());
+    assert!(storage.deleted.borrow().is_empty());
 }
