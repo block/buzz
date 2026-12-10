@@ -40,7 +40,7 @@ where
     // and aws-lc-rs (from reqwest's rustls feature via hyper-rustls). With both on,
     // rustls cannot auto-select a provider, and any code that reaches
     // ClientConfig::builder() — specifically the WSS path in publish_ephemeral_event
-    // used by `agents draft-create`, `agents draft-update`, and `users set-presence`
+    // used by `users set-presence`
     // — panics at rustls crypto/mod.rs. The `let _ =` swallow is intentional: an
     // embedding caller may have installed ring already; the double-install
     // returns Err and is harmless.
@@ -283,7 +283,7 @@ pub enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Draft owner-reviewed agent creation and updates
+    /// Archive, unarchive, and list archived agent identities
     #[command(subcommand)]
     Agents(AgentsCmd),
     /// Send, read, search, and manage messages
@@ -552,59 +552,19 @@ async fn run_auth(_: AuthCmd, _: Option<&str>) -> Result<(), CliError> {
     ))
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub enum RespondToArg {
-    #[value(name = "owner-only")]
-    OwnerOnly,
-    #[value(name = "anyone")]
-    Anyone,
-}
-
-impl RespondToArg {
-    fn to_wire(self) -> String {
-        match self {
-            Self::OwnerOnly => "owner-only",
-            Self::Anyone => "anyone",
-        }
-        .to_string()
-    }
-}
-
 #[derive(Subcommand)]
 pub enum AgentsCmd {
-    /// Open a prefilled create-agent form in the owner's Buzz Desktop
+    /// Removed: Buzz Desktop no longer accepts agent drafts from the CLI
+    #[command(hide = true, disable_help_flag = true)]
     DraftCreate {
-        /// Current channel UUID; the new agent is added here after save
-        #[arg(long)]
-        channel: String,
-        /// Proposed agent name
-        #[arg(long)]
-        display_name: String,
-        /// Proposed instructions; use '-' to read from stdin
-        #[arg(long)]
-        system_prompt: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _args: Vec<String>,
     },
-    /// Open a prefilled edit-agent form in the owner's Buzz Desktop
+    /// Removed: Buzz Desktop no longer accepts agent drafts from the CLI
+    #[command(hide = true, disable_help_flag = true)]
     DraftUpdate {
-        /// Current channel UUID
-        #[arg(long)]
-        channel: String,
-        /// Current name of the personal agent to update
-        #[arg(long)]
-        agent_name: String,
-        #[arg(long)]
-        display_name: Option<String>,
-        /// Replacement instructions; use '-' to read from stdin
-        #[arg(long)]
-        system_prompt: Option<String>,
-        #[arg(long)]
-        runtime: Option<String>,
-        #[arg(long)]
-        provider: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long, value_enum)]
-        respond_to: Option<RespondToArg>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _args: Vec<String>,
     },
     /// Submit a NIP-IA archive request for an identity (kind 9035)
     #[command(
