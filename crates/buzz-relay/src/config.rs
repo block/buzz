@@ -1828,6 +1828,10 @@ fn parse_search_indexer_workers(value: Option<String>) -> Result<usize, String> 
 }
 
 #[cfg(test)]
+#[path = "config_pin_tests.rs"]
+mod pin_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1972,7 +1976,7 @@ mod tests {
     /// acquiring them separately to guarantee the order is never inverted.
     ///
     /// [FI-TRACE-ENV-RACE]
-    fn env_guards() -> (
+    pub(super) fn env_guards() -> (
         std::sync::MutexGuard<'static, ()>,
         std::sync::MutexGuard<'static, ()>,
     ) {
