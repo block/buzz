@@ -130,7 +130,7 @@ jobs:
     name: Windows Rust (x86_64-pc-windows-msvc)
     runs-on: windows-latest
     # Covers the crates buzz-app ships in its Windows build. buzz-cli has
-    # Unix-only code branches that no Linux job type-checks.
+    # non-Unix code branches that no Linux job type-checks.
     timeout-minutes: 60
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
     permissions:
