@@ -577,14 +577,18 @@ mod tests {
             verified,
         };
         let c = "c".repeat(64);
-        let people = [
-            person(A, vec!["Ada Smith", "asmith"], Some("asmith"), true),
-            person(B, vec!["Asmith Jones"], Some("ajones"), true),
-            person(&c, vec!["Asmith Jones please"], None, false),
-        ];
-        let read = read_mentions("@Asmith Jones please review", &people);
-        assert_eq!(read[0].read, Read::Tag(B.into()));
-        assert_eq!(read[0].outranked, [A]);
+        for captor in ["Asmith Jones please", "Asmith Jones,"] {
+            let people = [
+                person(A, vec!["Ada Smith", "asmith"], Some("asmith"), true),
+                person(B, vec!["Asmith Jones"], Some("ajones"), true),
+                person(&c, vec![captor], None, false),
+            ];
+            for text in ["@Asmith Jones please review", "@Asmith Jones, hi"] {
+                let read = read_mentions(text, &people);
+                assert_eq!(read[0].read, Read::Tag(B.into()), "{captor}: {text}");
+                assert_eq!(read[0].outranked, [A], "{captor}: {text}");
+            }
+        }
     }
 
     #[test]

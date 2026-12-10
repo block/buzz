@@ -67,6 +67,9 @@ pub(crate) struct Authority {
 /// authoritative absence.
 pub(crate) fn parse_discovery(info: &Value) -> Result<Option<Authority>, CliError> {
     let malformed = |what: &str| CliError::Other(format!("relay info document: {what}"));
+    let info = info
+        .as_object()
+        .ok_or_else(|| malformed("not a JSON object"))?;
     let Some(federated) = info.get("federated_identity") else {
         return Ok(None);
     };
@@ -104,9 +107,9 @@ pub(crate) async fn discover_authority(client: &BuzzClient) -> Result<Option<Aut
             )))
         }
     };
-    let info: serde_json::Map<String, Value> = serde_json::from_str(&raw)
-        .map_err(|e| CliError::Other(format!("relay info document is not a JSON object: {e}")))?;
-    parse_discovery(&Value::Object(info))
+    let info: Value = serde_json::from_str(&raw)
+        .map_err(|e| CliError::Other(format!("relay info document is not JSON: {e}")))?;
+    parse_discovery(&info)
 }
 
 /// Verified profiles for `pubkeys`, keyed by lowercase pubkey. Pubkeys without
@@ -343,6 +346,10 @@ mod tests {
             json!({"federated_identity": {"public_profile": {"kind": 30382}}}),
             json!({"self": "nothex", "federated_identity": {"public_profile": {"kind": 30382}}}),
             json!({"self": key, "federated_identity": "on"}),
+            json!(null),
+            json!([]),
+            json!("ok"),
+            json!(123),
         ] {
             assert!(parse_discovery(&bad).is_err(), "{bad}");
         }

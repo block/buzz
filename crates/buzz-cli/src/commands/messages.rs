@@ -2586,13 +2586,15 @@ mod tests {
     /// "aquill jr", Hal's says " " then "Hal", and Ida's and Jo's say
     /// "Ada Quill," and "Ada Quill please", and Kit's says "aquill please". Lu and Max are both verified as "Lu
     /// Park" beside Ned's kind:0 "Lu Park,"; Pia is verified as `asmith` and Quin
-    /// as "Asmith Jones" beside Rae's kind:0 "Asmith Jones please". `{X}` stands for X's hex
+    /// as "Asmith Jones" beside Rae's and Sol's kind:0
+    /// "Asmith Jones please" and "Asmith Jones,". `{X}` stands for X's hex
     /// pubkey and `{10 X}` for its first 10 characters; Gil is not a member.
     #[tokio::test]
     async fn send_tags_what_the_desktop_shows_and_refuses_the_rest() {
         let authority = Keys::generate();
         let keys: Vec<(&str, Keys)> = [
             "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R",
+            "S",
         ]
         .into_iter()
         .map(|k| (k, Keys::generate()))
@@ -2618,7 +2620,7 @@ mod tests {
             signed(keys, 0, &content, vec![])
         };
         let members: Vec<String> = [
-            "A", "B", "C", "D", "E", "F", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R",
+            "A", "B", "C", "D", "E", "F", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R", "S",
         ]
         .map(hex)
         .to_vec();
@@ -2637,6 +2639,7 @@ mod tests {
             kind0("K", "aquill please"),
             kind0("N", "Lu Park,"),
             kind0("R", "Asmith Jones please"),
+            kind0("S", "Asmith Jones,"),
             verified_profile(&authority, &hex("A"), "aquill", "Ada Quill"),
             verified_profile(&authority, &hex("E"), "emile", "Émile Ñuñez"),
             verified_profile(&authority, &hex("L"), "lpark", "Lu Park"),
@@ -2681,6 +2684,7 @@ mod tests {
             ("@AQUILL please review", &[], Ok(&["A"])),
             ("bump @types/node", &["A"], Ok(&["A"])),
             ("@Asmith Jones please review", &[], Ok(&["Q"])),
+            ("@Asmith Jones, hi", &[], Ok(&["Q"])),
             ("@lpark and @mpark", &[], Ok(&["L", "M"])),
             (
                 "hi @Lu Park, there",
