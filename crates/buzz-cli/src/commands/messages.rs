@@ -721,16 +721,13 @@ async fn searched_members(
 /// could read, once each, or `None` when there are more than `limit` or one
 /// can't be searched completely: profile search skips verified names under
 /// 3 characters, a hidden character after the `@` has none, and the relay
-/// may split or fold a non-ASCII word differently. An `@` before a space
-/// names no one.
+/// may split or fold a non-ASCII word differently. A bare `@` reads as
+/// plain text, which a search can't vouch for.
 fn mention_queries(content: &str, limit: usize) -> Option<Vec<String>> {
     let mut queries = Vec::new();
     let mut seen = HashSet::new();
     for start in mention_render::mention_starts(content) {
         let rest = &content[start + 1..];
-        if rest.chars().next().is_none_or(char::is_whitespace) {
-            continue;
-        }
         let run: String = rest.chars().take_while(|c| c.is_alphanumeric()).collect();
         // The relay limits the lowercased query, which can be longer.
         let query = run.to_lowercase();
@@ -3467,13 +3464,14 @@ mod tests {
     #[test]
     fn mention_queries_need_three_ascii_letters_or_digits_after_each_at() {
         assert_eq!(
-            super::mention_queries("@Ada Quill, @aquill-bot @ADA meet @ 3pm", 2),
+            super::mention_queries("@Ada Quill, @aquill-bot @ADA meet", 2),
             Some(vec!["ada".to_owned(), "aquill".to_owned()])
         );
         assert_eq!(super::mention_queries("@ada @bob @cat", 2), None);
         let long_when_lowercased = format!("hi @{}", "\u{130}".repeat(60));
         for text in [
             "hi @Al",
+            "hi @aquill meet @ 3pm",
             "hi @_ops",
             "hi @\u{200b}aquill",
             "@aquill @[bot]",
