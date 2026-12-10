@@ -330,7 +330,7 @@ maximum gauges when diagnosing total capacity pressure.
 Outcomes are `success`, `timeout`, `error`, and `cancelled`. Operations are
 `bootstrap`, `readiness`, `tenant_resolution`, `authentication`,
 `authorization`, `subscription_history`, `event_write`, and `maintenance`.
-Only the following eleven pairs are valid:
+Only the following twelve pairs are valid:
 
 ```text
 writer/bootstrap                 reader/bootstrap
@@ -340,12 +340,12 @@ writer/authentication
 writer/authorization             reader/authorization
 writer/subscription_history      reader/subscription_history
 writer/event_write
-writer/maintenance
+writer/maintenance               search_indexer/maintenance
 ```
 
 Nine finite checkout buckets plus `+Inf`, sum, and count yield 12 histogram
-series per valid pair. The new contract therefore has a hard ceiling of 198
-raw Prometheus series per pod: `11 × (1 + 12 + 4 + 1)`. The two legacy acquisition
+series per valid pair. The new contract therefore has a hard ceiling of 216
+raw Prometheus series per pod: `12 × (1 + 12 + 4 + 1)`. The two legacy acquisition
 families remain temporarily for dashboard compatibility and are not part of
 that new-family budget. No `other` operation or request-controlled/sensitive
 label is valid.
@@ -379,14 +379,16 @@ start counter to derive the number of attempts currently in progress. The
 session phases run in order, so a later phase start also proves the earlier
 phases succeeded for that attempt.
 
-Three start counters, three 13-series histograms, and twelve terminal counters
-create a hard ceiling of 54 raw Prometheus series per pod. Connection ordinals,
+Five start counters, five 13-series histograms, and twenty terminal counters
+create a hard ceiling of 90 raw Prometheus series per pod. Connection ordinals,
 database URLs, hosts, usernames, SQL, and raw errors are forbidden as metric
 labels.
 
 When audit logging is enabled, the `buzz_db_connection_*` metric totals combine
-the main writer pool and the separate audit writer pool. With OpenSearch
-indexing on, they also count the search indexer's writer pool.
+the main writer pool and the separate audit writer pool under
+`pool_role="writer"`. The search indexer's writer pool reports its own
+connection setup under `pool_role="search_indexer"`. It connects on first use,
+so it has no `writer_pool` step.
 
 ### Physical database pool utilization and configuration contract
 
@@ -412,9 +414,8 @@ utilization plus `6` maximum capacity plus `6` configured). The `search_indexer`
 pool is configured whenever OpenSearch indexing is on, but holds connections
 only on the relay that holds the indexer lease; elsewhere it reports `0`. The
 `audit`, `search`, and `search_primary` roles emit no acquisition telemetry.
-The search indexer's outbox claims still record theirs under
-`pool_role="writer"`, `operation="maintenance"`, although they wait on the
-`search_indexer` pool.
+The search indexer's outbox claims and backfill steps record theirs under
+`pool_role="search_indexer"`, `operation="maintenance"`.
 
 The pre-existing unlabelled `buzz_db_pool_*` (writer) and `buzz_db_read_pool_*`
 (reader) gauges are still exported unchanged for dashboard compatibility. The
