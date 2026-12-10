@@ -703,14 +703,12 @@ pub async fn validate_admin_event(
             people.push(actor_bytes.clone());
             super::groups::require_people(state, tenant.community(), &people).await?;
         }
-        for member in members {
-            if let Some((policy, owner)) = state
-                .db
-                .get_agent_channel_policy(Scope::Home(tenant.community()), &member)
-                .await?
-            {
-                channel_authz::decide_channel_add_policy(&policy, owner.as_deref(), &actor_bytes)?;
-            }
+        let refusals = state
+            .db
+            .channel_invite_refusals(Scope::Home(tenant.community()), &members, &actor_bytes)
+            .await?;
+        if let Some(reason) = members.iter().find_map(|member| refusals.get(member)) {
+            anyhow::bail!(reason.to_string());
         }
         return Ok(());
     }
@@ -781,23 +779,21 @@ pub async fn validate_admin_event(
                     RemoveOtherDecision::CheckAgentOwner => {
                         // A DM removal was authorized above.
                         if channel.channel_type == "dm"
-                            || state
-                                .db
-                                .is_agent_owner(
-                                    Scope::Home(tenant.community()),
-                                    &target_pubkey,
-                                    &actor_bytes,
-                                )
-                                .await?
+                            || has_agent_removal_authority(
+                                state,
+                                tenant.community(),
+                                &target_pubkey,
+                                &actor_bytes,
+                            )
+                            .await?
                         {
                             Ok(())
                         } else {
                             Err(ChannelAuthzError::ActorNotAuthorized.into())
                         }
                     }
-                    // Non-members fall here. We intentionally do NOT check
-                    // is_agent_owner for non-members — you must be in the channel
-                    // to remove anyone, even your own bot.
+                    // Agent ownership and delegation both require active
+                    // membership in the destination.
                     RemoveOtherDecision::Deny => Err(ChannelAuthzError::ActorNotAuthorized.into()),
                 }
             }
@@ -2373,6 +2369,20 @@ fn put_refusal_reason(error: buzz_db::DbError) -> String {
         buzz_db::DbError::AccessDenied(reason) => reason,
         other => other.to_string(),
     }
+}
+
+async fn has_agent_removal_authority(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    agent: &[u8],
+    actor: &[u8],
+) -> anyhow::Result<bool> {
+    let scope = Scope::Home(community);
+    Ok(state.db.is_agent_owner(scope.clone(), agent, actor).await?
+        || state
+            .db
+            .is_agent_admin_delegate(scope, agent, actor)
+            .await?)
 }
 
 /// Commit a kind:9001 and its removal before running live effects. A locked

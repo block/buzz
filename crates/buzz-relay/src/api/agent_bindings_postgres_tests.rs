@@ -152,13 +152,18 @@ impl Bindings {
     /// NIP-OA tag, so the relay recorded the owner.
     async fn enrolled_agent(&self) -> Keys {
         let agent = Keys::generate();
-        let body = json!({ "request": self.bind_request(&agent, "admin") }).to_string();
-        let auth = nip98(&agent, &self.endpoint(), Some(body.as_bytes()));
-        let tag = self.auth_tag(&agent);
+        self.enroll_agent(&agent).await;
+        agent
+    }
+
+    async fn enroll_agent(&self, agent: &Keys) -> Value {
+        let body = json!({ "request": self.bind_request(agent, "admin") }).to_string();
+        let auth = nip98(agent, &self.endpoint(), Some(body.as_bytes()));
+        let tag = self.auth_tag(agent);
         let headers = [(AUTH, auth.as_str()), (AUTH_TAG, tag.as_str())];
         let (status, json) = self.post(self.tenant.host(), &headers, &body).await;
         assert_eq!(status, StatusCode::CREATED, "{json}");
-        agent
+        json
     }
 }
 
@@ -324,10 +329,8 @@ async fn the_owner_binds_both_roles_over_http() {
 #[ignore = "requires Postgres"]
 async fn the_owner_retires_a_binding_by_its_id() {
     let bindings = Bindings::new(true).await;
-    let agent = bindings.enrolled_agent().await;
-    let (_, bound) = bindings
-        .submit(&agent, &bindings.bind_request(&agent, "admin"))
-        .await;
+    let agent = Keys::generate();
+    let bound = bindings.enroll_agent(&agent).await;
     let retire = bindings.retire_request(&agent, &bound["binding"]);
     assert_eq!(
         bindings.submit(&agent, &retire).await.0,
@@ -424,24 +427,42 @@ async fn invite(
     agent: &Keys,
     channel: Uuid,
 ) -> Result<crate::handlers::ingest::IngestResult, IngestError> {
-    let event = EventBuilder::new(Kind::Custom(9000), "")
-        .tags([
-            Tag::parse(["h", &channel.to_string()]).expect("h"),
-            Tag::parse(["p", &agent.public_key().to_hex()]).expect("p"),
-        ])
-        .sign_with_keys(signer)
-        .expect("sign invite");
+    let event = channel_membership_event(9000, signer, agent, channel);
     ingest_event(&bindings.state, &bindings.tenant, event, http_auth(signer)).await
 }
 
+async fn remove_channel_member(
+    bindings: &Bindings,
+    signer: &Keys,
+    target: &Keys,
+    channel: Uuid,
+) -> Result<crate::handlers::ingest::IngestResult, IngestError> {
+    let event = channel_membership_event(9001, signer, target, channel);
+    ingest_event(&bindings.state, &bindings.tenant, event, http_auth(signer)).await
+}
+
+fn channel_membership_event(kind: u16, signer: &Keys, target: &Keys, channel: Uuid) -> Event {
+    EventBuilder::new(Kind::Custom(kind), "")
+        .tags([
+            Tag::parse(["h", &channel.to_string()]).expect("h"),
+            Tag::parse(["p", &target.public_key().to_hex()]).expect("p"),
+        ])
+        .sign_with_keys(signer)
+        .expect("sign membership event")
+}
+
 async fn restrict_invites(bindings: &Bindings, agent: &Keys) {
+    set_add_policy(bindings, agent, "owner_only").await;
+}
+
+async fn set_add_policy(bindings: &Bindings, agent: &Keys, policy: &str) {
     bindings
         .state
         .db
         .set_channel_add_policy(
             buzz_db::Scope::Home(bindings.tenant.community()),
             agent.public_key().as_bytes(),
-            "owner_only",
+            policy,
         )
         .await
         .expect("set invite policy");
@@ -452,6 +473,14 @@ async fn assert_invited(bindings: &Bindings, signer: &Keys, agent: &Keys, channe
         .await
         .expect("invite");
     assert!(result.accepted, "{}", result.message);
+}
+
+async fn assert_invite_refused(bindings: &Bindings, signer: &Keys, agent: &Keys, channel: Uuid) {
+    let result = invite(bindings, signer, agent, channel).await;
+    assert!(
+        matches!(&result, Err(IngestError::Rejected(reason)) if reason.contains("policy:owner_only")),
+        "expected an owner-only policy refusal"
+    );
 }
 
 async fn connect_agent(
@@ -500,30 +529,19 @@ fn assert_ok(frames: &mut tokio::sync::mpsc::Receiver<axum::extract::ws::Message
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn both_roles_can_invite_and_only_the_archived_role_loses_authority() {
+async fn only_admin_delegates_can_invite_and_archive_keeps_the_agent_connected() {
     let bindings = Bindings::new(true).await;
     let (state, tenant) = (&bindings.state, &bindings.tenant);
     let agent = bindings.enrolled_agent().await;
     restrict_invites(&bindings, &agent).await;
     let admin = &bindings.group_owner;
     let user = Keys::generate();
-    let use_binding = Bindings {
-        state: state.clone(),
-        tenant: tenant.clone(),
-        group_owner: user.clone(),
-        owner: bindings.owner.clone(),
-        group: make_group(state, tenant, &user, &[]).await,
-    };
-    let request = use_binding.bind_request(&agent, "use");
-    assert_eq!(
-        bindings.submit(&agent, &request).await.0,
-        StatusCode::CREATED
-    );
+    bind_use_group(&bindings, &agent, &user).await;
 
     let admin_channel = create_channel(state, tenant, admin, &[]).await;
     assert_invited(&bindings, admin, &agent, admin_channel).await;
     let use_channel = create_channel(state, tenant, &user, &[]).await;
-    assert_invited(&bindings, &user, &agent, use_channel).await;
+    assert_invite_refused(&bindings, &user, &agent, use_channel).await;
 
     let (conn, mut frames) = connect_agent(&bindings, &agent).await;
     let _guard = state.community_connections.register(
@@ -540,12 +558,8 @@ async fn both_roles_can_invite_and_only_the_archived_role_loses_authority() {
     )
     .await
     .expect("archive admin group");
-    let next_channel = create_channel(state, tenant, &user, &[]).await;
-    assert!(matches!(
-        invite(&bindings, admin, &agent, next_channel).await,
-        Err(IngestError::Rejected(reason)) if reason.contains("policy:owner_only")
-    ));
-    assert_invited(&bindings, &user, &agent, next_channel).await;
+    let next_channel = create_channel(state, tenant, admin, &[]).await;
+    assert_invite_refused(&bindings, admin, &agent, next_channel).await;
 
     let post = EventBuilder::new(Kind::Custom(9), "still connected")
         .tags([Tag::parse(["h", &admin_channel.to_string()]).expect("h")])
@@ -557,6 +571,233 @@ async fn both_roles_can_invite_and_only_the_archived_role_loses_authority() {
 
     let owner_channel = create_channel(state, tenant, &bindings.owner, &[]).await;
     assert_invited(&bindings, &bindings.owner, &agent, owner_channel).await;
+
+    edit_channel(
+        state,
+        tenant,
+        admin,
+        bindings.group,
+        &[&["archived", "false"]],
+    )
+    .await
+    .expect("restore admin group");
+    assert_invited(&bindings, admin, &agent, next_channel).await;
+}
+
+async fn bind_use_group(bindings: &Bindings, agent: &Keys, user: &Keys) {
+    let use_binding = Bindings {
+        state: bindings.state.clone(),
+        tenant: bindings.tenant.clone(),
+        group_owner: user.clone(),
+        owner: bindings.owner.clone(),
+        group: make_group(&bindings.state, &bindings.tenant, user, &[]).await,
+    };
+    let request = use_binding.bind_request(agent, "use");
+    assert_eq!(
+        bindings.submit(agent, &request).await.0,
+        StatusCode::CREATED
+    );
+}
+
+fn solo_create(signer: &Keys, agent: &Keys, channel: Uuid) -> Event {
+    EventBuilder::new(Kind::Custom(9007), "")
+        .tags([
+            Tag::parse(["h", &channel.to_string()]).expect("h"),
+            Tag::parse(["name", "Agent chat"]).expect("name"),
+            Tag::parse(["channel_type", "stream"]).expect("type"),
+            Tag::parse(["visibility", "private"]).expect("visibility"),
+            Tag::parse(["t", "buzz.solo"]).expect("solo label"),
+            Tag::parse(["p", &agent.public_key().to_hex()]).expect("initial member"),
+        ])
+        .sign_with_keys(signer)
+        .expect("sign channel create")
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn only_owner_and_admin_delegate_can_create_solo_with_restricted_agent() {
+    let bindings = Bindings::new(true).await;
+    let (state, tenant) = (&bindings.state, &bindings.tenant);
+    let agent = bindings.enrolled_agent().await;
+    restrict_invites(&bindings, &agent).await;
+    let user = Keys::generate();
+    bind_use_group(&bindings, &agent, &user).await;
+
+    let refused = Uuid::new_v4();
+    let event = solo_create(&user, &agent, refused);
+    let result = ingest_event(state, tenant, event, http_auth(&user)).await;
+    assert!(matches!(
+        result,
+        Err(IngestError::Rejected(reason)) if reason.contains("policy:owner_only")
+    ));
+    assert!(matches!(
+        state
+            .db
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), refused))
+            .await,
+        Err(buzz_db::DbError::ChannelNotFound(_))
+    ));
+
+    for signer in [&bindings.group_owner, &bindings.owner] {
+        let channel = Uuid::new_v4();
+        let event = solo_create(signer, &agent, channel);
+        let result = ingest_event(state, tenant, event, http_auth(signer))
+            .await
+            .expect("authorized solo create");
+        assert!(result.accepted, "{}", result.message);
+        assert!(state
+            .db
+            .is_member(
+                buzz_db::Scope::Channel(tenant.community(), channel),
+                agent.public_key().as_bytes(),
+            )
+            .await
+            .expect("read initial membership"));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn create_write_rechecks_admin_grant_after_validation() {
+    use buzz_db::channel::{ChannelType, ChannelVisibility, NewChannel};
+
+    let bindings = Bindings::new(true).await;
+    let (state, tenant) = (&bindings.state, &bindings.tenant);
+    let agent = bindings.enrolled_agent().await;
+    restrict_invites(&bindings, &agent).await;
+    let admin = &bindings.group_owner;
+    let channel = Uuid::new_v4();
+    let event = solo_create(admin, &agent, channel);
+    crate::handlers::side_effects::validate_admin_event(tenant, 9007, &event, state)
+        .await
+        .expect("create authorized before archive");
+    edit_channel(
+        state,
+        tenant,
+        admin,
+        bindings.group,
+        &[&["archived", "true"]],
+    )
+    .await
+    .expect("archive admin group");
+
+    let scope = buzz_db::Scope::Channel(tenant.community(), channel);
+    let result = state
+        .db
+        .create_channel_with_event(
+            scope.clone(),
+            NewChannel {
+                name: "Agent chat",
+                channel_type: ChannelType::Stream,
+                visibility: ChannelVisibility::Private,
+                description: None,
+                created_by: admin.public_key().as_bytes(),
+                ttl_seconds: None,
+                labels: &["buzz.solo".into()],
+                unlisted: false,
+                admin_adds: false,
+                members: &[agent.public_key().to_bytes().to_vec()],
+            },
+            &event,
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(buzz_db::DbError::AccessDenied(reason)) if reason.contains("policy:owner_only")
+    ));
+    assert!(matches!(
+        state.db.get_channel(scope).await,
+        Err(buzz_db::DbError::ChannelNotFound(_))
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn nobody_blocks_owner_and_admin_invites() {
+    let bindings = Bindings::new(true).await;
+    let (state, tenant) = (&bindings.state, &bindings.tenant);
+    let agent = bindings.enrolled_agent().await;
+    set_add_policy(&bindings, &agent, "nobody").await;
+
+    for signer in [&bindings.group_owner, &bindings.owner] {
+        let channel = create_channel(state, tenant, signer, &[]).await;
+        let result = invite(&bindings, signer, &agent, channel).await;
+        assert!(matches!(
+            result,
+            Err(IngestError::Rejected(reason)) if reason.contains("policy:nobody")
+        ));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn admin_delegate_can_remove_an_agent_from_a_channel_they_belong_to() {
+    let bindings = Bindings::new(true).await;
+    let (state, tenant) = (&bindings.state, &bindings.tenant);
+    let agent = bindings.enrolled_agent().await;
+    restrict_invites(&bindings, &agent).await;
+    let admin = &bindings.group_owner;
+    let user = Keys::generate();
+    bind_use_group(&bindings, &agent, &user).await;
+    let channel = create_channel(state, tenant, &bindings.owner, &[]).await;
+    assert_invited(&bindings, &bindings.owner, &agent, channel).await;
+    assert_invited(&bindings, &bindings.owner, &user, channel).await;
+
+    let outsider = remove_channel_member(&bindings, admin, &agent, channel).await;
+    assert!(matches!(outsider, Err(IngestError::Rejected(_))));
+    let use_only = remove_channel_member(&bindings, &user, &agent, channel).await;
+    assert!(matches!(use_only, Err(IngestError::Rejected(_))));
+
+    assert_invited(&bindings, &bindings.owner, admin, channel).await;
+    let removed = remove_channel_member(&bindings, admin, &agent, channel)
+        .await
+        .expect("remove agent as a non-elevated channel member");
+    assert!(removed.accepted, "{}", removed.message);
+    let member = state
+        .db
+        .is_member(
+            buzz_db::Scope::Channel(tenant.community(), channel),
+            agent.public_key().as_bytes(),
+        )
+        .await
+        .expect("read agent membership");
+    assert!(!member);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn removal_write_rechecks_the_admin_grant_after_validation() {
+    let bindings = Bindings::new(true).await;
+    let (state, tenant) = (&bindings.state, &bindings.tenant);
+    let agent = bindings.enrolled_agent().await;
+    let admin = &bindings.group_owner;
+    let channel = create_channel(state, tenant, &bindings.owner, &[]).await;
+    assert_invited(&bindings, &bindings.owner, &agent, channel).await;
+    assert_invited(&bindings, &bindings.owner, admin, channel).await;
+    let event = channel_membership_event(9001, admin, &agent, channel);
+    crate::handlers::side_effects::validate_admin_event(tenant, 9001, &event, state)
+        .await
+        .expect("removal authorized before archive");
+
+    edit_channel(
+        state,
+        tenant,
+        admin,
+        bindings.group,
+        &[&["archived", "true"]],
+    )
+    .await
+    .expect("archive admin group");
+    let result = state
+        .db
+        .remove_member_with_event(
+            buzz_db::Scope::Channel(tenant.community(), channel),
+            agent.public_key().as_bytes(),
+            &event,
+            None,
+        )
+        .await;
+    assert!(matches!(result, Err(buzz_db::DbError::AccessDenied(_))));
 }
 
 #[tokio::test]
@@ -592,6 +833,45 @@ async fn delegated_invites_still_require_the_destination_acl() {
         matches!(&refusal, IngestError::Rejected(reason) if reason.contains("only owners and admins")),
         "{refusal:?}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn removing_a_delegate_from_the_roster_revokes_invite_authority() {
+    let bindings = Bindings::new(true).await;
+    let (state, tenant) = (&bindings.state, &bindings.tenant);
+    let agent = bindings.enrolled_agent().await;
+    restrict_invites(&bindings, &agent).await;
+    let delegate = Keys::generate();
+    assert_invited(&bindings, &bindings.group_owner, &delegate, bindings.group).await;
+    let before_removal = create_channel(state, tenant, &delegate, &[]).await;
+    assert_invited(&bindings, &delegate, &agent, before_removal).await;
+
+    let result = remove_channel_member(&bindings, &bindings.group_owner, &delegate, bindings.group)
+        .await
+        .expect("remove delegate");
+    assert!(result.accepted, "{}", result.message);
+    let after_removal = create_channel(state, tenant, &delegate, &[]).await;
+    assert_invite_refused(&bindings, &delegate, &agent, after_removal).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn retiring_an_active_binding_revokes_invite_authority() {
+    let bindings = Bindings::new(true).await;
+    let (state, tenant) = (&bindings.state, &bindings.tenant);
+    let agent = Keys::generate();
+    let bound = bindings.enroll_agent(&agent).await;
+    restrict_invites(&bindings, &agent).await;
+    let delegate = &bindings.group_owner;
+    let before_retirement = create_channel(state, tenant, delegate, &[]).await;
+    assert_invited(&bindings, delegate, &agent, before_retirement).await;
+
+    let retire = bindings.retire_request(&agent, &bound["binding"]);
+    let (status, body) = bindings.submit(&bindings.owner, &retire).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let after_retirement = create_channel(state, tenant, delegate, &[]).await;
+    assert_invite_refused(&bindings, delegate, &agent, after_retirement).await;
 }
 
 /// A kind:24246 is taken only as the `/agent-bindings` body: publishing it

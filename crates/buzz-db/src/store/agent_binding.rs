@@ -216,9 +216,9 @@ pub struct BindingChange {
     pub receipt: StoredEvent,
 }
 
-/// Hold the grants and roster memberships that authorize these invites
+/// Hold the admin grants and roster memberships that authorize membership changes
 /// until the destination membership write commits.
-pub(super) async fn lock_delegated_channel_invites(
+pub(super) async fn lock_agent_admin_grants(
     tx: &mut CommunityTx,
     actor: &[u8],
     agents: &[Vec<u8>],
@@ -233,7 +233,8 @@ pub(super) async fn lock_delegated_channel_invites(
          JOIN channel_members roster ON roster.community_id = binding.community_id \
            AND roster.channel_id = binding.group_channel_id \
          WHERE binding.community_id = $1 AND binding.agent_pubkey = ANY($2) \
-           AND binding.state = 'active' AND roster.pubkey = $3 AND roster.removed_at IS NULL \
+           AND binding.role = 'admin' AND binding.state = 'active' \
+           AND roster.pubkey = $3 AND roster.removed_at IS NULL \
          ORDER BY binding.binding_id FOR SHARE OF binding, roster",
     )
     .bind(community.as_uuid())
@@ -654,6 +655,29 @@ fn receipt_tags(
 }
 
 impl crate::Db {
+    /// Preview whether the actor is on the agent's active admin roster.
+    /// Scope: [`crate::Scope::Home`].
+    #[buzz_datastore_tracing::datastore_span(
+        name = "is_agent_admin_delegate",
+        system = "postgresql"
+    )]
+    pub async fn is_agent_admin_delegate(
+        &self,
+        scope: crate::Scope,
+        agent: &[u8],
+        actor: &[u8],
+    ) -> Result<bool> {
+        let mut tx = crate::begin_community_write_transaction(
+            &self.pool,
+            scope.home_key()?,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let grants = lock_agent_admin_grants(&mut tx, actor, &[agent.to_vec()]).await?;
+        tx.commit().await?;
+        Ok(grants.contains(agent))
+    }
+
     /// Bind one of an agent's roles to a group and return the binding with
     /// its relay-signed kind:39011.
     ///

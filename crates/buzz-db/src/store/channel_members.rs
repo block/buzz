@@ -967,7 +967,13 @@ fn check_distinct_targets(targets: &[MemberPut<'_>]) -> Result<()> {
     }
 }
 
-async fn channel_invite_refusals(
+// Under `owner_only`, only the recorded NIP-OA owner or a current member of
+// the agent's active `admin` delegation may place the agent in a channel:
+// kind:9000 invites and kind:9007 initial members alike. The `use` role grants
+// no placement, because a channel its holder creates could then carry the agent
+// anywhere. One-to-one DMs need no permission (see `dm.rs`); the agent's host
+// decides whether to answer them. This is the v1 policy.
+pub(super) async fn channel_invite_refusals(
     tx: &mut CommunityTx,
     targets: &[Vec<u8>],
     actor: &[u8],
@@ -1005,7 +1011,7 @@ async fn channel_invite_refusals(
         }
     }
     let delegated =
-        crate::agent_binding::lock_delegated_channel_invites(tx, actor, &needs_delegation).await?;
+        crate::agent_binding::lock_agent_admin_grants(tx, actor, &needs_delegation).await?;
     refusals.extend(
         needs_delegation
             .into_iter()
@@ -1301,6 +1307,25 @@ async fn actor_may_remove_member(
             )
             .await?,
     )
+}
+
+async fn delegated_channel_removal(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+    agent: &[u8],
+    actor: &[u8],
+) -> Result<bool> {
+    let community = tx.community();
+    if get_channel_tx(tx.conn(), community, channel_id)
+        .await?
+        .channel_type
+        == "dm"
+    {
+        return Ok(false);
+    }
+    let grants =
+        crate::agent_binding::lock_agent_admin_grants(tx, actor, &[agent.to_vec()]).await?;
+    Ok(grants.contains(agent))
 }
 
 /// Apply a removal on an admitted transaction holding the membership lock.
@@ -2710,7 +2735,7 @@ impl Db {
         put_first_member(&self.pool, community_id, channel_id, pubkey).await
     }
 
-    /// Preview the agent policies and delegated grants for a kind:9000.
+    /// Preview agent policies and delegated grants for kind:9000 and kind:9007.
     /// The write checks them again before committing any membership changes.
     /// Scope: [`Scope::Home`].
     #[datastore_span(name = "channel_invite_refusals", system = "postgresql")]
@@ -2973,6 +2998,9 @@ impl Db {
             return Ok((stored, false));
         }
         crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
+        let actor_may_remove_target = actor_may_remove_target
+            || (pubkey != actor.as_slice()
+                && delegated_channel_removal(&mut tx, channel_id, pubkey, &actor).await?);
         remove_member_on(&mut tx, channel_id, pubkey, &actor, actor_may_remove_target).await?;
         tx.commit().await?;
         Ok((stored, true))

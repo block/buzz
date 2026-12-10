@@ -98,10 +98,14 @@ There are two roles: `admin` and `use`.
 An agent has at most one live binding per role in a community.
 One group MAY hold both roles, and one group MAY hold roles on many agents.
 The agent's host enforces what each role allows within the agent.
-For a kind `9000` channel invite, a current roster member of either active
-role can invite the agent under its `owner_only` channel-add policy.
+Under an agent's `owner_only` channel-add policy, its recorded owner or a
+current roster member of its active `admin` binding MAY add it through a kind
+`9000` invite or as an initial member in kind `9007`.
+A current roster member of its active `admin` binding MAY also remove the agent
+with kind `9001` if they are an active member of the destination channel.
+The `use` role grants no placement authority on the relay.
 The destination channel's normal access rules still apply, and the
-`nobody` policy still blocks third-party invites.
+`nobody` policy still blocks third-party additions.
 
 ### Binding Request
 
@@ -196,7 +200,7 @@ Deleting the group, or the owner retiring a binding, retires it and frees the ro
 Each change increments `rev` and replaces the receipt.
 `binding` stays the same for the life of a binding; a new binding of the role gets a new id.
 A binding's state never changes the agent's owner or its sessions.
-Losing the grant removes the roster's ability to issue new delegated invites.
+Losing the grant removes the roster's authority to place or remove the agent.
 Existing channel memberships follow the channel's normal rules.
 
 ## Security Properties
