@@ -667,15 +667,19 @@ async fn migration_schema_desired_pgschema_reconcile_matches_populated_upgrade()
     .execute(&pool)
     .await
     .unwrap();
-    // Nor can it add a column to one. A rerun, as on a reused launcher
-    // database, leaves the check as the first run added it.
+    // Nor can it add a column to one, or hold its check NOT VALID. A rerun,
+    // as on a reused launcher database, leaves the check as the first run
+    // left it.
     let add_columns = include_str!("../../../../../scripts/add-partitioned-columns.sql");
     let shape = "SELECT oid::bigint, convalidated FROM pg_constraint \
                  WHERE conrelid = 'events'::regclass \
                    AND conname = 'events_repo_coordinate_shape'";
     sqlx::raw_sql(add_columns).execute(&pool).await.unwrap();
     let added: (i64, bool) = sqlx::query_as(shape).fetch_one(&pool).await.unwrap();
-    assert!(!added.1, "the check is added NOT VALID");
+    assert!(
+        added.1,
+        "the check is validated before pgschema compares it"
+    );
     sqlx::raw_sql(add_columns).execute(&pool).await.unwrap();
     assert_eq!(
         sqlx::query_as::<_, (i64, bool)>(shape)

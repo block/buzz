@@ -549,6 +549,17 @@ mod postgres_tests {
             "scripts/add-partitioned-columns.sql must carry migration 20261209224433's \
              ADD CONSTRAINT verbatim"
         );
+        // The desired state declares the same check validated, as the script
+        // leaves it, so pgschema plans nothing for it.
+        let words = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = &migration[migration.find("CHECK (").expect("CHECK")..];
+        let body = words(&body[..body.find(") NOT VALID;").expect("NOT VALID check") + 1]);
+        assert!(
+            words(include_str!("../../../../schema/tables/public/events.sql"))
+                .contains(&format!("CONSTRAINT events_repo_coordinate_shape {body},")),
+            "schema/tables/public/events.sql must declare migration 20261209224433's CHECK, \
+             without NOT VALID"
+        );
     }
 
     /// The reconcile script repairs `events_pkey` after every apply, and
