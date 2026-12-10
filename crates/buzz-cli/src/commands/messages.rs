@@ -250,7 +250,7 @@ fn content_tags(
             }, match &mention.read {
                 Read::Tag(pk) => member(pk).into_iter().collect(),
                 Read::Shared(pubkeys) => pubkeys.iter().filter_map(|p| member(p)).collect(),
-                Read::Literal { .. } | Read::Unknown => suggestions(content, at, members),
+                Read::Literal { .. } | Read::Unknown => suggestions(content, at, members).0,
             }
             .into_iter()
             .filter(|m| !owners.contains(m))
@@ -276,30 +276,36 @@ fn content_tags(
             } if member(&hex).is_none() => fixes.push(format!(
                 "'{written} ({hex})' names a pubkey that is not a channel member"
             )),
-            Read::Literal { .. } | Read::Unknown => match suggestions(content, at, members).as_slice() {
-                [] if !content[at..].starts_with(mention_render::word) => {}
-                [] if has_explicit_mentions => found.guessed.push(written[1..].to_owned()),
-                [] => fixes.push(format!(
+            Read::Literal { .. } | Read::Unknown => match suggestions(content, at, members) {
+                (named, _) if named.is_empty() && !content[at..].starts_with(mention_render::word) => {}
+                // A self-asserted name never outweighs the recipients given.
+                (_, false) if has_explicit_mentions => {
+                    found.guessed.push(written[1..].to_owned())
+                }
+                (named, _) if named.is_empty() => fixes.push(format!(
                     "mention '{written}' does not match a current channel member; write the person's @username, or nostr:npub… for anyone else"
                 )),
-                found_members => fixes.push(format!(
-                    "'{written}' would not show as a tag; write {}",
-                    found_members
+                (named, _) => fixes.push(format!(
+                    "'{written}' would not show as a tag; write {}{}",
+                    if named.len() > 1 { "one of " } else { "" },
+                    named
                         .iter()
                         .map(|m| m.tagging_name(&index))
                         .collect::<Vec<_>>()
-                        .join(" or ")
+                        .join(", ")
                 )),
             },
         }
     }
     refuse(fixes).map(|()| found)
 }
-/// The members whose names read in any case at `at` up to a word boundary:
-/// whoever holds the longest verified name there, then whoever holds the
-/// longest name of any kind, kind:0 or verified.
-fn suggestions<'m>(content: &str, at: usize, members: &'m [Member]) -> Vec<&'m Member> {
-    let reads: Vec<(&Member, usize, bool)> = members
+/// The members whose names read in any case at `at` up to a word boundary,
+/// and whether a verified name reads there: every holder of the longest
+/// verified name, then every holder of the longest name of any kind. A
+/// verified member's kind:0 name is self-asserted, so it counts only where
+/// no verified name reads.
+fn suggestions<'m>(content: &str, at: usize, members: &'m [Member]) -> (Vec<&'m Member>, bool) {
+    let mut reads: Vec<(&Member, usize, bool)> = members
         .iter()
         .flat_map(|m| {
             let verified = m.verified.is_some();
@@ -319,16 +325,25 @@ fn suggestions<'m>(content: &str, at: usize, members: &'m [Member]) -> Vec<&'m M
                 .then(|| (m, name.chars().count(), verified))
         })
         .collect();
+    let any_verified = reads.iter().any(|(_, _, verified)| *verified);
+    if any_verified {
+        reads.retain(|(m, _, verified)| *verified || m.verified.is_none());
+    }
     let longest = |verified_only: bool| {
-        reads
+        let tier = reads
             .iter()
-            .filter(|(_, _, verified)| *verified || !verified_only)
-            .max_by_key(|(_, chars, _)| *chars)
+            .filter(move |(_, _, verified)| *verified || !verified_only);
+        let most = tier.clone().map(|(_, chars, _)| *chars).max();
+        tier.filter(move |(_, chars, _)| Some(*chars) == most)
             .map(|(m, _, _)| *m)
     };
-    let mut found: Vec<&Member> = longest(true).into_iter().chain(longest(false)).collect();
-    found.dedup_by_key(|m| m.pubkey.clone());
-    found
+    let mut found: Vec<&Member> = Vec::new();
+    for m in longest(true).chain(longest(false)) {
+        if !found.iter().any(|f| f.pubkey == m.pubkey) {
+            found.push(m);
+        }
+    }
+    (found, any_verified)
 }
 
 /// The first word's length, for quoting what was written.
@@ -2612,7 +2627,7 @@ mod tests {
     /// What `messages send` publishes for each text, or why it refuses, in
     /// a channel where Ada is verified as "Ada Quill" / `aquill` (kind:0
     /// "Ada"), Bea's kind:0 also says "Ada Quill", two people say "Sam",
-    /// Émile is verified as "Émile Ñuñez" / `emile`, Finn's kind:0 says
+    /// Émile is verified as "Émile Ñuñez" / `emile` (kind:0 "types"), Finn's kind:0 says
     /// "aquill jr", Hal's says " " then "Hal", and Ida's and Jo's say
     /// "Ada Quill," and "Ada Quill please", and Kit's says "aquill please". Lu and Max are both verified as "Lu
     /// Park" beside Ned's kind:0 "Lu Park,"; Pia is verified as `asmith` and Quin
@@ -2664,6 +2679,7 @@ mod tests {
             kind0("B", "Ada Quill"),
             kind0("C", "Sam"),
             kind0("D", "Sam"),
+            kind0("E", "types"),
             kind0("F", "aquill jr"),
             kind0("H", "Hal"),
             kind0("I", "Ada Quill,"),
@@ -2738,9 +2754,16 @@ mod tests {
             (
                 "@ada quill please review",
                 &[],
-                Err("write @aquill or @Ada Quill please ({J})"),
+                Err("write one of @aquill, @Ada Quill please ({J})"),
             ),
             ("@Alex Smith hi", &["U"], Ok(&["U"])),
+            ("hi @sam", &[], Err("write one of @Sam ({C}), @Sam ({D})")),
+            (
+                "hi @ADA QUILL",
+                &[],
+                Err("write one of @aquill, @Ada Quill ({10 B})"),
+            ),
+            ("@aquill check @types/node", &["A"], Ok(&["A"])),
             (
                 "@Alex Smith hi",
                 &[],
@@ -2763,7 +2786,7 @@ mod tests {
             (
                 "hi @Ada Quill ({B})",
                 &[],
-                Err("would not show as a tag; write @aquill or @Ada Quill ({10 B})"),
+                Err("would not show as a tag; write one of @aquill, @Ada Quill ({10 B})"),
             ),
             (
                 "@Sam hi",
