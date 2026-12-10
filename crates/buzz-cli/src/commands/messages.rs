@@ -2803,6 +2803,9 @@ mod tests {
             ("Hey team,\n    [Ada](nostr:{npub C}) please look", &[], Ok(&["C"])),
             ("1. Review\n\t- cc [Ada](nostr:{npub C})", &[], Ok(&["C"])),
             ("it's 5` long, cc [Ada](nostr:{npub C})", &[], Ok(&["C"])),
+            ("it's 5` long\n\ncc [Ada](nostr:{npub C}) and `y`", &[], Ok(&["C"])),
+            ("see ~~~ [Ada](nostr:{npub C}) ~~~", &[], Ok(&["C"])),
+            ("a ` b [Ada](nostr:{npub C}) ``c``", &[], Ok(&["C"])),
             (
                 "thanks @Ada",
                 &[],

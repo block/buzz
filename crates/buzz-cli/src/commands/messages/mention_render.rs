@@ -295,7 +295,7 @@ fn binding(mut keys: Vec<String>) -> Read {
 /// `text` with its markdown code blanked, so a `nostr:` link found in what's
 /// left renders as a link. Unlike the mask for name mentions, this follows
 /// markdown: an indented line is code only after a blank line and outside a
-/// list, and a backtick or tilde span only once it closes.
+/// list, and a backtick span only once it closes in its paragraph.
 pub(super) fn without_code(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let (mut fence, mut blank_before, mut in_list, mut indented) = (None, true, false, false);
@@ -344,28 +344,36 @@ pub(super) fn without_code(text: &str) -> String {
     blank_closed_spans(&out)
 }
 
-/// `text` with each backtick span, and each span of three or more tildes,
-/// blanked to a space once a matching run closes it.
+/// `text` with each backtick code span blanked to a space once a run of the
+/// same length closes it within its paragraph.
 fn blank_closed_spans(text: &str) -> String {
+    let ticks = |s: &str| s.len() - s.trim_start_matches('`').len();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while let Some(n) = text[i..].find(['`', '~']) {
+    while let Some(n) = text[i..].find('`') {
         let start = i + n;
-        let c = text[start..].chars().next().unwrap_or('`');
-        let run = text[start..].len() - text[start..].trim_start_matches(c).len();
-        let delimiter = &text[start..start + run];
-        let close = (c == '`' || run >= 3)
-            .then(|| text[start + run..].find(delimiter))
-            .flatten();
+        let run = ticks(&text[start..]);
+        let after = start + run;
+        let paragraph = text[after..].find("\n\n").map_or(text.len(), |n| after + n);
+        let mut close = None;
+        let mut j = after;
+        while let Some(m) = text[j..paragraph].find('`') {
+            let len = ticks(&text[j + m..paragraph]);
+            if len == run {
+                close = Some(j + m + len);
+                break;
+            }
+            j += m + len;
+        }
         out.push_str(&text[i..start]);
         match close {
-            Some(close) => {
+            Some(end) => {
                 out.push(' ');
-                i = start + run + close + run;
+                i = end;
             }
             None => {
-                out.push_str(delimiter);
-                i = start + run;
+                out.push_str(&text[start..after]);
+                i = after;
             }
         }
     }
