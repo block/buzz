@@ -42,3 +42,5 @@ pub(crate) use writer::{seen, stage, submit, Staged};
 
 #[cfg(test)]
 mod postgres_tests;
+#[cfg(test)]
+mod test_hooks;

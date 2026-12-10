@@ -8,6 +8,7 @@ use crate::{
     signer::SignerError,
     store::{ClaimedMessage, GroupKeyAction},
 };
+use axum::http::uri::Authority;
 use buzz_ws_client::{
     connection::{AUTH_CHALLENGE_TIMEOUT_SECS, AUTH_OK_TIMEOUT_SECS},
     HeaderMap, HeaderValue, NostrWsConnection, RelayMessage, WsClientError,
@@ -32,6 +33,7 @@ pub struct RemoteSigner {
     base: Url,
     assertions: bool,
     auth_scheme: Option<RelayScheme>,
+    relay_ws_connect_addr: Option<Authority>,
     sockets: SharedSockets,
 }
 
@@ -69,6 +71,7 @@ impl RemoteSigner {
             base,
             assertions,
             auth_scheme: None,
+            relay_ws_connect_addr: None,
             sockets: SharedSockets::default(),
         })
     }
@@ -76,6 +79,12 @@ impl RemoteSigner {
     /// Override the scheme used in signer requests and relay authentication.
     pub fn with_auth_scheme(mut self, scheme: Option<RelayScheme>) -> Self {
         self.auth_scheme = scheme;
+        self
+    }
+
+    /// Dial a trusted private relay address while keeping the public WebSocket URL for auth.
+    pub fn with_relay_ws_connect_addr(mut self, addr: Option<Authority>) -> Self {
+        self.relay_ws_connect_addr = addr;
         self
     }
 
@@ -243,7 +252,12 @@ impl RemoteSigner {
             headers.insert("nostr-federated-identity", value);
         }
         timeout(Duration::from_secs(30), async {
-            let mut connection = NostrWsConnection::connect_with_headers(origin, headers).await?;
+            let mut connection = match &self.relay_ws_connect_addr {
+                Some(addr) => {
+                    NostrWsConnection::connect_to_addr(origin, addr.as_str(), headers).await?
+                }
+                None => NostrWsConnection::connect_with_headers(origin, headers).await?,
+            };
             // No subscriptions or publishes are active on this fresh socket.
             let challenge_wait = Duration::from_secs(AUTH_CHALLENGE_TIMEOUT_SECS);
             let challenge = timeout(challenge_wait, async {

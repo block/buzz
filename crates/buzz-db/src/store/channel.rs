@@ -805,7 +805,9 @@ pub async fn list_auto_join_channels(
 /// A kind:9022 leave or a kind:9001 removal keeps the row with `removed_at`
 /// set, so a channel the person left is not listed. Read without the
 /// membership lock: [`crate::channel_members::put_first_member`] decides
-/// again under it.
+/// again under it. Runs on every admitted AUTH to a community that does not
+/// require relay membership; `idx_channels_auto_join` (migration 20261209192103) serves
+/// the outer scan, so keep its predicate and this `WHERE` in step.
 pub async fn list_never_joined_auto_join_channels(
     pool: &PgPool,
     community_id: CommunityId,
