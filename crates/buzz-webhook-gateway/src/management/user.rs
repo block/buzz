@@ -5,8 +5,9 @@ use super::{
 };
 use crate::config::RelayScheme;
 use crate::http::{error, AppState};
+use crate::lookup_failure::{LookupFailure, Step};
 use crate::relay_client::NetworkRelayClient;
-use crate::signer::MessageSigner;
+use crate::signer::{MessageSigner, SignerError};
 use crate::store::Registration;
 use crate::store::{
     DeliveryMode, GroupKeyAction, IntegrationConfig, IntegrationExpressions, Mutation, Operation,
@@ -70,14 +71,23 @@ impl UserManagement {
         self
     }
 
-    async fn current_profile(&self, url: &Url, agent: PublicKey) -> Result<Option<Event>, ()> {
-        let _permit = self.lookups.try_acquire().map_err(|_| ())?;
-        let reader = self.signer.identity(Some(agent)).await.map_err(|_| ())?;
+    async fn current_profile(
+        &self,
+        url: &Url,
+        agent: PublicKey,
+    ) -> Result<Option<Event>, LookupFailure> {
+        let _permit = self
+            .lookups
+            .try_acquire()
+            .map_err(|_| Step::AcquireLookup.failed("capacity"))?;
+        let reader = self.signer.identity(Some(agent)).await.map_err(|e| {
+            Step::ResolveIdentity.failed(match e {
+                SignerError::Unconfigured(_) => "unconfigured",
+                SignerError::Unavailable(_) => "unavailable",
+            })
+        })?;
         let filter = serde_json::json!({"kinds":[0],"authors":[agent],"limit":1});
-        self.relay
-            .query_one(url, filter, &reader)
-            .await
-            .map_err(|_| ())
+        self.relay.query_one(url, filter, &reader).await
     }
 }
 
@@ -252,7 +262,7 @@ async fn list(
     {
         Ok(Ok(page)) => Json(page).into_response(),
         Ok(Err(err)) => err.into_response(),
-        Err(_) => Reject::OwnershipUnavailable.into_response(),
+        Err(_) => super::ownership_unavailable(),
     }
 }
 
@@ -356,6 +366,20 @@ async fn create(
     }
     let binding = match verify_source(&user, request.source_agent).await {
         Ok(binding) => binding,
+        Err(Reject::OwnershipUnavailable(failure)) => {
+            let request_id = headers.get("x-request-id").and_then(|v| v.to_str().ok());
+            let (dependency, stage) = failure.step.labels();
+            tracing::warn!(
+                request_id,
+                dependency,
+                stage,
+                error_category = failure.category,
+                http_status = failure.http_status,
+                content_type = failure.content_type.as_deref(),
+                "webhook registration ownership lookup failed"
+            );
+            return super::ownership_unavailable();
+        }
         Err(err) => return err.into_response(),
     };
     let config = IntegrationConfig {
@@ -406,7 +430,7 @@ async fn verify_source(user: &UserRequest<'_>, agent: PublicKey) -> Result<Verif
         .management
         .current_profile(&query, agent)
         .await
-        .map_err(|_| Reject::OwnershipUnavailable)?;
+        .map_err(Reject::OwnershipUnavailable)?;
     let Some(profile) =
         profile.filter(|p| individual_owner(p, agent, user.timestamp) == Some(user.owner))
     else {

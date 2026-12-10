@@ -9,6 +9,7 @@ pub mod filter;
 pub mod forwarder;
 pub mod http;
 pub mod intake;
+mod lookup_failure;
 pub mod management;
 pub mod metrics;
 pub mod postgres;

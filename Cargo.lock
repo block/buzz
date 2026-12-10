@@ -2123,6 +2123,7 @@ dependencies = [
  "hmac 0.13.0",
  "metrics",
  "metrics-exporter-prometheus",
+ "mime",
  "nostr 0.44.7",
  "reqwest 0.13.4",
  "rustls",

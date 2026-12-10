@@ -17,6 +17,7 @@
 //!
 //! Every answer the relay can give maps onto one of three outcomes the
 //! forwarder acts on: accept the message, fail it for good, or retry later.
+use crate::lookup_failure::{LookupFailure, Step};
 use crate::{config::RelayScheme, signer::Identity};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -149,31 +150,35 @@ impl NetworkRelayClient {
         url: &Url,
         filter: serde_json::Value,
         reader: &Identity,
-    ) -> Result<Option<Event>, String> {
+    ) -> Result<Option<Event>, LookupFailure> {
         let signer = match reader {
             Identity::Local(signer) => signer,
             Identity::Remote { custodian, agent } => {
                 return custodian
                     .query(&websocket_origin(url), *agent, filter)
                     .await
-                    .map_err(|_| "relay session or query unavailable".to_owned())
             }
         };
         let body = serde_json::json!([filter]).to_string().into_bytes();
         let (status, text) = self
             .post(url, body, signer, LOOKUP_RESPONSE_LIMIT_BYTES + 1)
             .await
-            .map_err(|(PostError::Signing(e) | PostError::Transport(e))| e)?;
+            .map_err(|e| match e {
+                PostError::Signing(_) => Step::SignProfileQuery.failed("signing"),
+                PostError::Transport(_) => Step::QueryProfile.failed("transport"),
+            })?;
         if status != StatusCode::OK {
-            return Err(format!("relay answered the query with {}", status.as_u16()));
+            return Err(Step::QueryProfile
+                .failed("http_status")
+                .with_status(status.as_u16()));
         }
         if text.len() > LOOKUP_RESPONSE_LIMIT_BYTES {
-            return Err("relay returned an oversized query result".to_owned());
+            return Err(Step::QueryProfile.failed("body_too_large"));
         }
         let mut events: Vec<Event> = serde_json::from_str(&text)
-            .map_err(|_| "relay returned an unreadable query result".to_owned())?;
+            .map_err(|_| Step::QueryProfile.failed("invalid_response"))?;
         if events.len() > 1 {
-            return Err("relay returned more than one event".to_owned());
+            return Err(Step::QueryProfile.failed("unexpected_event_count"));
         }
         Ok(events.pop())
     }
@@ -267,7 +272,7 @@ impl RelayClient for NetworkRelayClient {
                     }
                     Ok(Some(_)) => LookupResult::Retry("relay returned another event".into()),
                     Ok(None) => LookupResult::Missing,
-                    Err(error) => LookupResult::Retry(error),
+                    Err(_) => LookupResult::Retry("relay session or query unavailable".into()),
                 }
             }
         }

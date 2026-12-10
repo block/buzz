@@ -2,6 +2,7 @@
 //! A single task reads frames. Publish receipts use event IDs, while every
 //! reader gets its own wire subscription IDs and bounded inbox. A publish
 //! beyond the receipt limit waits for an earlier one to be acknowledged.
+use crate::lookup_failure::{LookupFailure, Step};
 use crate::{channel_subscriptions::REFRESH_INTERVAL, remote_signer::RemoteSigner};
 use buzz_ws_client::{
     connection::PUBLISH_OK_TIMEOUT_SECS, NostrWsConnection, OkResponse, RelayMessage, WsClientError,
@@ -34,9 +35,15 @@ pub(crate) struct SharedSockets(Arc<Mutex<HashMap<Key, Endpoint>>>);
 #[derive(Clone)]
 struct Endpoint {
     commands: mpsc::Sender<Command>,
-    ready: watch::Receiver<bool>,
+    ready: watch::Receiver<Admission>,
     /// One permit for each publish queued or awaiting its acknowledgement.
     slots: Arc<Semaphore>,
+}
+
+enum Admission {
+    Connecting,
+    Ready,
+    Failed(LookupFailure),
 }
 
 impl SharedSockets {
@@ -45,15 +52,15 @@ impl SharedSockets {
         custodian: &RemoteSigner,
         url: &str,
         agent: PublicKey,
-    ) -> Result<SharedSession, WsClientError> {
-        let origin = Url::parse(url).map_err(|e| WsClientError::Url(e.to_string()))?;
+    ) -> Result<SharedSession, LookupFailure> {
+        let origin = Url::parse(url).map_err(|_| Step::OpenWebSocket.failed("invalid_url"))?;
         let key = (origin, agent);
         let mut endpoints = self.0.lock().await;
         if endpoints.get(&key).is_some_and(|e| e.commands.is_closed()) {
             endpoints.remove(&key);
         }
         if endpoints.len() >= MAX_SOCKETS && !endpoints.contains_key(&key) {
-            return Err(busy());
+            return Err(Step::OpenWebSocket.failed("capacity"));
         }
         let endpoint = endpoints
             .entry(key.clone())
@@ -61,10 +68,13 @@ impl SharedSockets {
             .clone();
         drop(endpoints);
         let mut ready = endpoint.ready;
-        ready
-            .wait_for(|connected| *connected)
+        if let Admission::Failed(failure) = &*ready
+            .wait_for(|state| !matches!(state, Admission::Connecting))
             .await
-            .map_err(|_| WsClientError::ConnectionClosed)?;
+            .map_err(|_| Step::OpenWebSocket.failed("task_closed"))?
+        {
+            return Err(failure.clone());
+        }
         let (inbox, messages) = mpsc::channel(INBOX);
         Ok(SharedSession {
             commands: endpoint.commands,
@@ -77,16 +87,21 @@ impl SharedSockets {
 
     fn start(&self, key: Key, custodian: RemoteSigner) -> Endpoint {
         let (commands, mut pending) = mpsc::channel(CAPACITY);
-        let (ready, state) = watch::channel(false);
+        let (ready, state) = watch::channel(Admission::Connecting);
         let entries = Arc::downgrade(&self.0);
         let generation = commands.downgrade();
         tokio::spawn(async move {
             let connection = custodian.connect(key.0.as_str(), key.1).await;
             drop(custodian);
-            if let Ok(connection) = connection {
-                ready.send_replace(true);
-                // Dropping the receiver signals every reader and outstanding publisher.
-                let _ = serve(connection, &mut pending).await;
+            match connection {
+                Ok(connection) => {
+                    ready.send_replace(Admission::Ready);
+                    // Dropping the receiver signals every reader and outstanding publisher.
+                    let _ = serve(connection, &mut pending).await;
+                }
+                Err(failure) => {
+                    ready.send_replace(Admission::Failed(failure));
+                }
             }
             drop(pending);
             drop(ready);

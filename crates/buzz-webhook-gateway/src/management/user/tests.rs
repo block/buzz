@@ -687,18 +687,29 @@ impl Harness {
         let agent = Keys::generate();
         let owner = Keys::generate();
         let profile = profile(&owner, &agent, "");
-        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = relay.local_addr().unwrap().to_string();
-        let relay = tokio::spawn(async move {
-            let router = Router::new().route(
-                "/query",
-                post(move || {
-                    let profile = profile.clone();
-                    async move { Json(vec![profile]) }
-                }),
-            );
-            axum::serve(relay, router).await.unwrap();
-        });
+        let router = Router::new().route(
+            "/query",
+            post(move || {
+                let profile = profile.clone();
+                async move { Json(vec![profile]) }
+            }),
+        );
+        Self::with_relay(owner, agent, router, |_| {
+            GatewayKeySigner::new(Keys::generate())
+        })
+        .await
+    }
+
+    async fn with_relay(
+        owner: Keys,
+        agent: Keys,
+        router: Router,
+        signer: impl FnOnce(&str) -> GatewayKeySigner,
+    ) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let signer = signer(&address);
+        let relay = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let store = Arc::new(MemoryStore::default());
         let state = AppState {
             store: store.clone(),
@@ -709,7 +720,7 @@ impl Harness {
                 UserManagement::new(
                     HashMap::from([(ORIGIN.into(), address)]),
                     RelayScheme::Http,
-                    Arc::new(GatewayKeySigner::new(Keys::generate())),
+                    Arc::new(signer),
                 )
                 .unwrap(),
             )),
@@ -739,19 +750,23 @@ impl Harness {
         path: &str,
         body: &serde_json::Value,
     ) -> (StatusCode, serde_json::Value) {
+        let request = self.request(method, path, body);
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn request(&self, method: &str, path: &str, body: &serde_json::Value) -> Request<Body> {
         let body = serde_json::to_vec(body).unwrap();
         let header = signed_header(&self.owner, method, &format!("{ORIGIN}{path}"), Some(&body));
-        let request = Request::builder()
+        Request::builder()
             .method(method)
             .uri(path)
             .header("host", "gateway.example.org")
             .header(AUTHORIZATION, header)
             .body(Body::from(body))
-            .unwrap();
-        let response = self.app.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap())
+            .unwrap()
     }
 
     fn configure(&self, provider: &str, revision: i64) -> serde_json::Value {
@@ -884,3 +899,5 @@ async fn owner_edits_validate_expressions_and_keep_the_delivery_mode() {
     assert_eq!(updated["channel_expr"], "payload.destination");
     assert_eq!(updated["delivery_mode"], "caller_selects_channel");
 }
+
+mod diagnostics;

@@ -5,6 +5,7 @@ pub mod user;
 use cel_validator::{invalid_expression, refuse_expressions};
 
 use crate::http::{error, AppState};
+use crate::lookup_failure::LookupFailure;
 use crate::store::{
     ApplyOutcome, IntegrationExpressions, IntegrationView, Mutation, Operation, StoreError,
     VerifiedOwner,
@@ -24,7 +25,7 @@ enum Reject {
     Invalid,
     NotFound,
     ProofReused,
-    OwnershipUnavailable,
+    OwnershipUnavailable(LookupFailure),
     NotIntegrationOwner,
     InvalidSourceProfile,
     Store(StoreError),
@@ -37,14 +38,16 @@ impl IntoResponse for Reject {
             Reject::Invalid => invalid(),
             Reject::NotFound => error(StatusCode::NOT_FOUND, "not_found"),
             Reject::ProofReused => error(StatusCode::UNAUTHORIZED, "proof_reused"),
-            Reject::OwnershipUnavailable => {
-                error(StatusCode::SERVICE_UNAVAILABLE, "ownership_unavailable")
-            }
+            Reject::OwnershipUnavailable(_) => ownership_unavailable(),
             Reject::NotIntegrationOwner => error(StatusCode::FORBIDDEN, "not_integration_owner"),
             Reject::InvalidSourceProfile => error(StatusCode::CONFLICT, "invalid_source_profile"),
             Reject::Store(e) => store_error(e),
         }
     }
+}
+
+fn ownership_unavailable() -> Response {
+    error(StatusCode::SERVICE_UNAVAILABLE, "ownership_unavailable")
 }
 
 fn store_error(e: StoreError) -> Response {
