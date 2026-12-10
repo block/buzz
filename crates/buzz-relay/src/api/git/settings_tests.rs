@@ -6138,6 +6138,86 @@ mod external_infra {
             receipt().await["counted"]["refs/heads/main"]["signers"],
             json!([stranger.public_key().to_hex()])
         );
+
+        // Promotion across branches: what a ref gains is judged per ref, so a
+        // commit already in the repo still counts as new to `main`.
+        // An unsigned commit lands on an unruled branch, then is refused on
+        // `main`.
+        let (push, parent) = hydrate().await;
+        let w = commit(push.path().into(), z.clone(), "unsigned on feat").await;
+        git(push.path(), &["update-ref", "refs/heads/feat-u", &w]).await;
+        assert_eq!(f.land_push_as(b, &push, &parent).await, Verdict::Landed);
+        replayed();
+        let (push, parent) = hydrate().await;
+        git(push.path(), &["update-ref", "refs/heads/main", &w]).await;
+        approve(c, "refs/heads/main", &w, &z).await;
+        assert!(
+            matches!(f.land_push_as(b, &push, &parent).await, Verdict::Refused(_)),
+            "an unsigned commit promoted from another branch is refused"
+        );
+        replayed();
+        // A signs on an unruled branch and B promotes it: A still signed what
+        // `main` gains, so A's approval does not count and C's does.
+        let (push, parent) = hydrate().await;
+        let p = commit(push.path().into(), z.clone(), "signed on feat").await;
+        let p = nip_gs_sign(push.path(), a, &p, None, false).await;
+        git(push.path(), &["update-ref", "refs/heads/feat-s", &p]).await;
+        assert_eq!(f.land_push_as(b, &push, &parent).await, Verdict::Landed);
+        replayed();
+        let (push, parent) = hydrate().await;
+        git(push.path(), &["update-ref", "refs/heads/main", &p]).await;
+        approve(a, "refs/heads/main", &p, &z).await;
+        assert!(
+            matches!(f.land_push_as(b, &push, &parent).await, Verdict::Refused(_)),
+            "the signer does not approve its commit promoted by someone else"
+        );
+        replayed();
+        approve(c, "refs/heads/main", &p, &z).await;
+        assert_eq!(f.land_push_as(b, &push, &parent).await, Verdict::Landed);
+        replayed();
+        assert_eq!(
+            receipt().await["counted"]["refs/heads/main"]["signers"],
+            json!([a.public_key().to_hex()])
+        );
+
+        // Two refs in one push, signed by different keys: the receipt names
+        // each ref's signers, and swapping them fails replay.
+        let (push, parent) = hydrate().await;
+        let q = commit(push.path().into(), s.clone(), "plain by A").await;
+        let q = nip_gs_sign(push.path(), a, &q, None, false).await;
+        let r = commit(push.path().into(), p.clone(), "main by stranger").await;
+        let r = nip_gs_sign(push.path(), &stranger, &r, None, false).await;
+        git(push.path(), &["update-ref", "refs/heads/plain", &q]).await;
+        git(push.path(), &["update-ref", "refs/heads/main", &r]).await;
+        approve(c, "refs/heads/plain", &q, &s).await;
+        approve(c, "refs/heads/main", &r, &p).await;
+        assert_eq!(f.land_push_as(b, &push, &parent).await, Verdict::Landed);
+        let both = replayed();
+        let detail = receipt().await;
+        assert_eq!(
+            detail["counted"]["refs/heads/plain"]["signers"],
+            json!([a.public_key().to_hex()])
+        );
+        assert_eq!(
+            detail["counted"]["refs/heads/main"]["signers"],
+            json!([stranger.public_key().to_hex()])
+        );
+        let mut swapped = both.clone();
+        let mut sets: Vec<_> = swapped
+            .iter_mut()
+            .filter_map(|step| match &mut step.action {
+                LandAction::Receipt {
+                    git_ref, signers, ..
+                } if git_ref.starts_with("refs/heads/") => Some(signers),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets.len(), 2);
+        assert_ne!(sets[0], sets[1]);
+        let (first, rest) = sets.split_at_mut(1);
+        std::mem::swap(&mut *first[0], &mut *rest[0]);
+        assert!(check_land_trace(&swapped, &["decide", "receipt"]).is_err());
+        assert!(check_land_trace(&both, &["decide", "receipt"]).is_ok());
     }
 
     #[derive(Default)]
