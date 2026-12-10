@@ -67,6 +67,10 @@ struct Faults {
     validate_gate: Option<Gate>,
     /// Try to write the source table inside validation.
     validate_write: bool,
+    /// Validation callbacks entered so far.
+    validations: u32,
+    /// Signalled when the next validation callback returns.
+    validated: Option<oneshot::Sender<()>>,
 }
 
 struct Items {
@@ -107,6 +111,17 @@ impl Items {
         let (gate, entered, release) = gate();
         self.faults().validate_gate = Some(gate);
         (entered, release)
+    }
+
+    /// Signalled when the next validation callback returns.
+    fn when_validated(&self) -> oneshot::Receiver<()> {
+        let (sender, receiver) = oneshot::channel();
+        self.faults().validated = Some(sender);
+        receiver
+    }
+
+    fn validations(&self) -> u32 {
+        self.faults().validations
     }
 }
 
@@ -233,8 +248,25 @@ impl Backfill for Items {
         bound: Option<&'a i64>,
     ) -> BoxFuture<'a, StepResult<Validation>> {
         Box::pin(async move {
+            let verdict = self.validate_inner(tx, bound).await;
+            if let Some(validated) = self.faults().validated.take() {
+                let _ = validated.send(());
+            }
+            verdict
+        })
+    }
+}
+
+impl Items {
+    async fn validate_inner(
+        &self,
+        tx: &mut BackfillTx,
+        bound: Option<&i64>,
+    ) -> StepResult<Validation> {
+        {
             let (fail, stall, gate, write) = {
                 let mut faults = self.faults();
+                faults.validations += 1;
                 (
                     faults.validate_fail.clone(),
                     faults.validate_stall,
@@ -271,7 +303,7 @@ impl Backfill for Items {
             } else {
                 Validation::Violated(format!("{unfixed} rows unfixed"))
             })
-        })
+        }
     }
 }
 
@@ -2158,33 +2190,66 @@ async fn started_after_register(store: &BackfillStore, definition: &Items) -> Cl
         .expect("claimable")
 }
 
+/// Hold `table` in EXCLUSIVE mode until the returned transaction ends: reads
+/// pass, writes wait.
+async fn hold_writes(pool: &PgPool, table: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query(&format!("LOCK TABLE {table} IN EXCLUSIVE MODE"))
+        .execute(&mut *tx)
+        .await
+        .expect("lock table");
+    tx
+}
+
+/// Wait until `count` lock requests in this database are waiting.
+async fn lock_waiters(pool: &PgPool, count: i64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND database = \
+                 (SELECT oid FROM pg_database WHERE datname = current_database())",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("pg_locks");
+            if waiting >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("lock waiters");
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn validations_of_one_backfill_are_serialized() {
-    let (store, _pool) = setup(5).await;
+async fn validations_of_one_backfill_are_serialized_through_settlement() {
+    let (store, pool) = setup(5).await;
     let definition = Arc::new(Items::new("test.items", 10));
     let claim = started(&store, &definition, "w1").await;
     store
         .run_batch(&*definition, &claim, &limits())
         .await
         .expect("batch");
+
+    // A diagnostic validation whose callback has returned still holds the
+    // lock while its audit row waits to be written.
     let (entered, release) = definition.hold_next_validation();
+    let validated = definition.when_validated();
     let running = {
         let store = store.clone();
         let definition = Arc::clone(&definition);
         tokio::spawn(async move { store.check(&*definition, &limits(), &op()).await })
     };
     entered.await.expect("validation entered");
+    let audit_writes = hold_writes(&pool, "backfill_audit").await;
+    release.send(()).expect("release");
+    validated.await.expect("callback returned");
+    lock_waiters(&pool, 1).await;
+    assert_eq!(definition.validations(), 1);
 
-    let checked = store
-        .check(&*definition, &limits(), &op())
-        .await
-        .expect("check");
-    assert!(
-        matches!(&checked, Audited::Fresh(Checked::CurrentState { reason, .. }) if reason.contains("another validation")),
-        "{checked:?}"
-    );
-    // The worker's own validation is deferred and changes nothing.
+    // The worker's validation is deferred and changes nothing.
     assert_eq!(
         store
             .validate_and_complete(&*definition, &claim, &limits())
@@ -2192,20 +2257,32 @@ async fn validations_of_one_backfill_are_serialized() {
             .expect("validate"),
         ValidationOutcome::Busy
     );
+    // Another diagnostic validation reports current state.
+    let contender = {
+        let store = store.clone();
+        let definition = Arc::clone(&definition);
+        tokio::spawn(async move { store.check(&*definition, &limits(), &op()).await })
+    };
+    lock_waiters(&pool, 2).await;
+    audit_writes.commit().await.expect("release audit writes");
+    assert!(matches!(
+        running.await.expect("join").expect("check"),
+        Audited::Fresh(Checked::Success(_))
+    ));
+    let checked = contender.await.expect("join").expect("check");
+    assert!(
+        matches!(&checked, Audited::Fresh(Checked::CurrentState { reason, .. }) if reason.contains("another validation")),
+        "{checked:?}"
+    );
+    assert_eq!(definition.validations(), 1, "no contender ran its callback");
     assert_eq!(
         row(&store, &definition).await.state,
         BackfillState::Validating
     );
 
-    release.send(()).expect("release");
-    assert!(matches!(
-        running.await.expect("join").expect("check"),
-        Audited::Fresh(Checked::Success(_))
-    ));
-
-    // The worker holds the lock through its completing write: a diagnostic
-    // validation meanwhile reports current state.
+    // The worker holds the lock through its completing write.
     let (entered, release) = definition.hold_next_validation();
+    let validated = definition.when_validated();
     let completing = {
         let store = store.clone();
         let definition = Arc::clone(&definition);
@@ -2217,6 +2294,10 @@ async fn validations_of_one_backfill_are_serialized() {
         })
     };
     entered.await.expect("validation entered");
+    let row_writes = hold_writes(&pool, "backfills").await;
+    release.send(()).expect("release");
+    validated.await.expect("callback returned");
+    lock_waiters(&pool, 1).await;
     let checked = store
         .check(&*definition, &limits(), &op())
         .await
@@ -2225,11 +2306,149 @@ async fn validations_of_one_backfill_are_serialized() {
         matches!(&checked, Audited::Fresh(Checked::CurrentState { reason, .. }) if reason.contains("another validation")),
         "{checked:?}"
     );
-    release.send(()).expect("release");
+    assert_eq!(
+        definition.validations(),
+        2,
+        "the diagnostic one did not run"
+    );
+    row_writes.commit().await.expect("release row writes");
     assert_eq!(
         completing.await.expect("join").expect("validate"),
         ValidationOutcome::Completed
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_diagnostic_validation_answers_with_the_row_as_it_is_now() {
+    let (store, pool) = setup(5).await;
+    let definition = Arc::new(Items::new("test.items", 10));
+    let id = Backfill::id(&*definition).clone();
+    let claim = started(&store, &definition, "w1").await;
+    store
+        .run_batch(&*definition, &claim, &limits())
+        .await
+        .expect("batch");
+
+    let (entered, release) = definition.hold_next_validation();
+    let request = op();
+    let running = {
+        let store = store.clone();
+        let definition = Arc::clone(&definition);
+        tokio::spawn(async move { store.check(&*definition, &limits(), &request).await })
+    };
+    entered.await.expect("validation entered");
+    let paused = store.pause(&id, &op()).await.expect("pause");
+    assert!(
+        matches!(paused, Audited::Fresh(Control::Applied(_))),
+        "{paused:?}"
+    );
+    release.send(()).expect("release");
+
+    let checked = running.await.expect("join").expect("check");
+    assert!(
+        matches!(&checked, Audited::Fresh(Checked::Success(current)) if current.state == BackfillState::Paused),
+        "{checked:?}"
+    );
+    // The audit keeps the state the callback evaluated.
+    let rows = audit(&pool, &request).await;
+    assert_eq!(
+        (rows[0].2.as_deref(), rows[0].3.as_deref()),
+        (Some("validating"), Some("paused"))
+    );
+
+    // An inconclusive check is the latest one shown.
+    let mut held = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("buzz.backfill.validation:{}", id.as_str()))
+        .execute(&mut *held)
+        .await
+        .expect("hold validation lock");
+    let inconclusive = op();
+    store
+        .check(&*definition, &limits(), &inconclusive)
+        .await
+        .expect("check");
+    held.rollback().await.expect("release");
+    let latest = store
+        .latest_checks(std::slice::from_ref(&id))
+        .await
+        .expect("latest");
+    assert_eq!(
+        latest
+            .get(&id)
+            .map(|c| (c.outcome.as_str(), c.request_id, c.detail.as_deref())),
+        Some((
+            "current_state",
+            inconclusive.request_id,
+            Some("another validation of this backfill is running")
+        ))
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn first_uses_of_one_request_id_on_two_backfills_bind_one_identity() {
+    let (store, pool) = setup(5).await;
+    let checked = Arc::new(Items::new("test.checked", 10));
+    let controlled = Items::new("test.controlled", 10);
+    let claim = started(&store, &checked, "w1").await;
+    store
+        .run_batch(&*checked, &claim, &limits())
+        .await
+        .expect("batch");
+    started(&store, &controlled, "w2").await;
+    let controlled_id = Backfill::id(&controlled).clone();
+
+    // A validation that will report current state takes the request ID
+    // first; a pause of another backfill reuses it while the validation runs.
+    let request = op();
+    let mut held = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "buzz.backfill.validation:{}",
+            Backfill::id(&*checked).as_str()
+        ))
+        .execute(&mut *held)
+        .await
+        .expect("hold validation lock");
+    let audit_writes = hold_writes(&pool, "backfill_audit").await;
+    let validating = {
+        let store = store.clone();
+        let checked = Arc::clone(&checked);
+        tokio::spawn(async move { store.check(&*checked, &limits(), &request).await })
+    };
+    lock_waiters(&pool, 1).await;
+    let pausing = {
+        let store = store.clone();
+        let id = controlled_id.clone();
+        tokio::spawn(async move { store.pause(&id, &request).await })
+    };
+    // The validation waits to write its audit row; the pause waits too.
+    lock_waiters(&pool, 2).await;
+    audit_writes.commit().await.expect("release audit writes");
+    held.rollback().await.expect("release validation lock");
+
+    assert!(matches!(
+        validating.await.expect("join").expect("check"),
+        Audited::Fresh(Checked::CurrentState { .. })
+    ));
+    let paused = pausing.await.expect("join").expect("pause");
+    assert!(
+        matches!(&paused, Audited::RequestReused(Some(current)) if current.state == BackfillState::Running),
+        "{paused:?}"
+    );
+    let rows = audit(&pool, &request).await;
+    let outcomes: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
+    assert_eq!(outcomes, ["current_state", "reused"]);
+    // The validation keeps the request ID and can settle it.
+    assert!(matches!(
+        store
+            .check(&*checked, &limits(), &request)
+            .await
+            .expect("check"),
+        Audited::Fresh(Checked::Success(_))
+    ));
 }
 
 #[tokio::test]

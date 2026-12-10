@@ -119,8 +119,25 @@ mod postgres_tests {
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
         }
         for action in ["start", "pause", "validate"] {
-            let (status, _) = control(&state, &stranger, &id, action, Uuid::new_v4()).await;
+            let request_id = Uuid::new_v4();
+            let (guard, out) = crate::access::tests::capture_access_only(tracing::Level::INFO);
+            let (status, _) = control(&state, &stranger, &id, action, request_id).await;
+            drop(guard);
             assert_eq!(status, StatusCode::FORBIDDEN, "{action}");
+            // The refusal's access line names the backfill and request.
+            let lines = out.lines();
+            let line = lines
+                .iter()
+                .find(|line| line["route"] == PATH && line["status"] == 403)
+                .unwrap_or_else(|| panic!("refusal line: {lines:?}"));
+            assert_eq!(
+                (&line["backfill_id"], &line["backfill_request_id"]),
+                (
+                    &Value::from(id.as_str()),
+                    &Value::from(request_id.to_string())
+                ),
+                "{line}"
+            );
         }
         assert_eq!(audit_rows(&state, &id).await, 0);
 

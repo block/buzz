@@ -372,7 +372,7 @@ impl BackfillStore {
     ) -> Result<Audited<Control>> {
         let id = definition.id();
         let action = OperatorAction::Start;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin(request).await?;
         set_batch_timeouts(&mut tx, limits).await?;
         let tx = match request {
             Some(request) => {
@@ -450,12 +450,17 @@ impl BackfillStore {
                 // transaction, fenced to the row and generation as read.
                 drop(tx);
                 let error = StepError::retryable("bound capture exceeded its time bound");
-                let mut fresh = self.pool.begin().await?;
+                let mut fresh = self.begin(request).await?;
                 set_batch_timeouts(&mut fresh, limits).await?;
                 lock_row(&mut fresh, id).await?;
-                // A duplicate of this request that ran meanwhile moved the
-                // fenced fields, so this records nothing more, and `settle`
-                // answers with that duplicate's outcome.
+                // A use of this request ID that committed meanwhile answers
+                // instead.
+                if let Some(request) = request {
+                    fresh = match self.admit(fresh, request, action, id).await? {
+                        Admission::Proceed(tx) => tx,
+                        Admission::Done(done) => return Ok(*done),
+                    };
+                }
                 let failed =
                     record_start_failure(&mut fresh, &current, &error, &limits.retry).await?;
                 let prior = Some(current.state);
@@ -592,7 +597,7 @@ impl BackfillStore {
         transition: sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments>,
         converged: &[BackfillState],
     ) -> Result<Audited<Control>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin(Some(request)).await?;
         lock_row(&mut tx, id).await?;
         let mut tx = match self.admit(tx, request, action, id).await? {
             Admission::Proceed(tx) => tx,

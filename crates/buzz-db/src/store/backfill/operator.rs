@@ -343,6 +343,25 @@ pub(super) async fn validate_read_only<B: Backfill>(
 }
 
 impl BackfillStore {
+    /// Begin a transaction for `request`, or a plain one without. An operator
+    /// request first takes the advisory lock for its request ID until the
+    /// transaction ends. Uses of one ID are then serial: the first commits its
+    /// audit row before any other reads the ID's owner. Every operator
+    /// transaction takes this lock before any row or validation lock.
+    pub(super) async fn begin(
+        &self,
+        request: Option<&OperatorRequest>,
+    ) -> Result<Transaction<'static, Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(request) = request {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("buzz.backfill.request:{}", request.request_id))
+                .execute(&mut *tx)
+                .await?;
+        }
+        Ok(tx)
+    }
+
     /// Admit `request` for `action` on `id` in `tx`. A settled request
     /// replays its outcome over the current row. A request ID that another
     /// actor, action or backfill settled, or else first used, is refused:
@@ -432,7 +451,7 @@ impl BackfillStore {
         action: OperatorAction,
         id: &BackfillId,
     ) -> Result<Audited<T>> {
-        let tx = self.pool.begin().await?;
+        let tx = self.begin(Some(request)).await?;
         match self.admit(tx, request, action, id).await? {
             Admission::Done(done) => Ok(*done),
             Admission::Proceed(_) => Err(DbError::InvalidData(
@@ -451,7 +470,7 @@ impl BackfillStore {
         reason: &str,
     ) -> Result<Audited<Control>> {
         let action = OperatorAction::Start;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin(Some(request)).await?;
         lock_row(&mut tx, id).await?;
         let mut tx = match self.admit(tx, request, action, id).await? {
             Admission::Proceed(tx) => tx,
@@ -479,7 +498,7 @@ impl BackfillStore {
         reason: &str,
     ) -> Result<Audited<Checked>> {
         let action = OperatorAction::Validate;
-        let tx = self.pool.begin().await?;
+        let tx = self.begin(Some(request)).await?;
         let mut tx = match self.admit(tx, request, action, id).await? {
             Admission::Proceed(tx) => tx,
             Admission::Done(done) => return Ok(*done),
@@ -514,7 +533,7 @@ impl BackfillStore {
     ) -> Result<Audited<Checked>> {
         let id = definition.id();
         let action = OperatorAction::Validate;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin(Some(request)).await?;
         set_statement_timeout(&mut tx, limits.validation_timeout).await?;
         let locked = try_validation_lock(&mut tx, id).await?;
         let mut tx = match self.admit(tx, request, action, id).await? {
@@ -559,36 +578,47 @@ impl BackfillStore {
             validate_read_only(&mut tx, definition, bound.as_ref()),
         )
         .await;
-        let checked = match verdict {
-            Ok(verdict) => match verdict? {
-                Ok(Validation::Holds) => Checked::Success(current),
-                Ok(Validation::Violated(why)) => Checked::Failure {
-                    current,
-                    diagnostic: bounded(why),
-                },
-                Err(error) => no_result(
-                    current,
-                    &format!("validation did not finish: {}", error.diagnostic),
-                ),
-            },
+        let verdict = match verdict {
+            Ok(verdict) => verdict?,
             Err(_) => {
                 // The interrupted transaction cannot continue. Record the
                 // timeout on a new one: it settles nothing, so it needs no
-                // validation lock.
+                // validation lock. A use of this request ID that committed
+                // meanwhile answers instead.
                 drop(tx);
-                let checked = no_result(current, "validation exceeded its time bound");
-                let tx = self.pool.begin().await?;
+                let tx = self.begin(Some(request)).await?;
+                let mut tx = match self.admit(tx, request, action, id).await? {
+                    Admission::Proceed(tx) => tx,
+                    Admission::Done(done) => return Ok(*done),
+                };
+                let latest = read_row(&mut tx, id).await?.unwrap_or(current);
+                let checked = no_result(latest, "validation exceeded its time bound");
                 return self
                     .settle(tx, Some(request), action, id, prior, checked)
                     .await;
             }
         };
+        // The audit keeps the state the callback evaluated; the answer shows
+        // the row as it is now, after any control that ran meanwhile.
+        let latest = read_row(&mut tx.tx, id).await?.unwrap_or(current);
+        let checked = match verdict {
+            Ok(Validation::Holds) => Checked::Success(latest),
+            Ok(Validation::Violated(why)) => Checked::Failure {
+                current: latest,
+                diagnostic: bounded(why),
+            },
+            Err(error) => no_result(
+                latest,
+                &format!("validation did not finish: {}", error.diagnostic),
+            ),
+        };
         self.settle(tx.tx, Some(request), action, id, prior, checked)
             .await
     }
 
-    /// The latest diagnostic validation with a result for each of `ids` that
-    /// has one.
+    /// The latest diagnostic validation for each of `ids` that has one:
+    /// `success`, `failure`, or an inconclusive `current_state` with its
+    /// reason.
     pub async fn latest_checks(
         &self,
         ids: &[BackfillId],
@@ -598,7 +628,7 @@ impl BackfillStore {
             "SELECT DISTINCT ON (backfill_id) backfill_id, outcome, detail, created_at, request_id \
              FROM backfill_audit \
              WHERE backfill_id = ANY($1) AND action = 'validate' \
-               AND outcome IN ('success', 'failure') \
+               AND outcome IN ('success', 'failure', 'current_state') \
              ORDER BY backfill_id, seq DESC",
         )
         .bind(&ids)

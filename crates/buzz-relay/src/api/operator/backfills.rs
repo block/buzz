@@ -193,6 +193,18 @@ pub async fn control_backfill(
     headers: HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> Result<axum::response::Response, Error> {
+    // Name the backfill and request on the access line before authorizing,
+    // so a refused attempt is correlated too. Only a valid ID and UUID are
+    // kept, which bounds what a caller can put in the log.
+    let claimed = serde_json::from_slice::<ControlRequest>(&body_bytes).ok();
+    slot.detail(crate::access::Detail {
+        backfill_id: claimed
+            .as_ref()
+            .and_then(|request| BackfillId::new(request.id.clone()).ok())
+            .map(|id| id.as_str().to_owned()),
+        backfill_request_id: claimed.as_ref().map(|request| request.request_id),
+        ..Default::default()
+    });
     let operator = authorize_operator_request(
         &state,
         &slot,
@@ -203,7 +215,7 @@ pub async fn control_backfill(
         Some(&body_bytes),
     )
     .await?;
-    let request: ControlRequest = serde_json::from_slice(&body_bytes).map_err(|_| invalid())?;
+    let request = claimed.ok_or_else(invalid)?;
     let id = BackfillId::new(request.id.clone()).map_err(|_| invalid())?;
     let action = OperatorAction::parse(&request.action).ok_or_else(invalid)?;
     if request.request_id.is_nil() {

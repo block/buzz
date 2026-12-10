@@ -534,8 +534,9 @@ roster (see `docs/admin/README.md`). Moderators and community roles never do.
 - `GET /operator/backfills` lists every row. `?id=<stable ID>` reads one, or
   answers `404 backfill_not_found`. Each row carries its PostgreSQL state,
   `retry_eligible`, `validation` (the worker's completing validation, from
-  the row), `diagnostic_validation` (the latest diagnostic `success` or
-  `failure`, from the audit), and two fields from the serving
+  the row), `diagnostic_validation` (the latest diagnostic validation from
+  the audit: `success`, `failure`, or an inconclusive `current_state` with
+  its reason), and two fields from the serving
   relay's own build and configuration: `in_build` (the build has the
   definition) and `gates_readiness` (the definition is automatic and
   automatic mode is on). Pods in a mixed rollout can disagree on these two.
@@ -559,7 +560,9 @@ ID that settled it, or else that first used it. Repeating it replays the
 recorded outcome with `replayed: true` and writes nothing. Any other use
 answers `reused`, with the requested row, and is audited as a `reused` row. A
 `current_state` validation does not settle its request, so a retry runs
-validation again.
+validation again. Uses of one request ID are serial: each takes a per-request
+advisory lock before any other lock and holds it until it commits, so the
+first use records its identity before a concurrent one can read it.
 
 Validation, diagnostic or the worker's, holds a per-ID advisory lock from
 before the definition's callback until its result commits, and runs the
@@ -568,10 +571,15 @@ busy, a row that never started, an error, or the step timeout answers
 `current_state`. A worker whose validation finds the lock busy leaves that
 backfill for one idle interval and keeps working on the others. A diagnostic
 result writes only its audit row; the row's `validation_*` columns belong to
-the worker's completing validation.
+the worker's completing validation. Its audit row keeps the state the callback
+evaluated, and its answer carries the row as it is when the result commits.
 
 Requests that fail operator authorization are recorded by the access log, not
 in `backfill_audit`: an unauthenticated caller must not be able to write rows.
+The access line carries the backfill ID and request ID the body names, when
+they are valid, as `backfill_id` and `backfill_request_id`. On a refused line
+they are the caller's unverified claims; `pubkey_verified` says whether the
+signer was verified.
 
 `buzz-admin backfills` signs these calls: `list`, `show <id>`, and
 `start|pause|resume|retry|validate <id> [--request-id <uuid>]`. It prints the
