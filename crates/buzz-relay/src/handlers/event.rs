@@ -24,6 +24,7 @@ use nostr::{Event, PublicKey};
 
 use crate::connection::{AuthState, ConnectionState};
 use crate::state::AppState;
+use crate::subscription::FanoutMatch;
 
 use super::ingest::{reject_with_transport, IngestAuth, IngestError};
 
@@ -89,23 +90,47 @@ where
     frames
 }
 
-fn send_fanout_frames<'a, I>(
+/// Queue each match's EVENT frame, to the subscription it was made on only:
+/// a match whose registration a same-ID REQ replaced while the gate ran is
+/// dropped (see [`SubscriptionRegistry::send_to_holder`]). Returns how many
+/// connections could not take a frame.
+///
+/// A live mention subscription that could not take its frame lost a mention
+/// the client cannot see, and was promised every one: delivery to it stops in
+/// the same critical section as the failed send, and it is closed with a
+/// `CLOSED`, so the client resubscribes and replays history (see
+/// [`super::close::close_overflowed_mention_subscription`]). Its failed send
+/// does not count toward the connection's slow-client grace, which its other
+/// subscriptions keep.
+/// The matches here are past the access gates, so nothing more is checked.
+fn send_fanout_frames(
     state: &AppState,
-    recipients: I,
-    frames: &HashMap<&'a str, Arc<Bytes>>,
-) -> u32
-where
-    I: IntoIterator<Item = (crate::subscription::ConnId, &'a str)>,
-{
+    recipients: &[FanoutMatch],
+    frames: &HashMap<&str, Arc<Bytes>>,
+) -> u32 {
     let mut drop_count = 0u32;
-    for (conn_id, sub_id) in recipients {
+    for found in recipients {
         let frame = frames
-            .get(sub_id)
+            .get(found.sub_id())
             .expect("fan-out frame cache covers every recipient subscription id");
-        if !state
-            .conn_manager
-            .send_to_text_bytes(conn_id, Arc::clone(frame))
-        {
+        if found.holder_addressed {
+            let sent = state.sub_registry.send_to_addressed_holder(found, || {
+                state
+                    .conn_manager
+                    .try_send_text_bytes_outside_grace(found.conn_id(), Arc::clone(frame))
+            });
+            if let Some(crate::subscription::AddressedSend::Lost(retired)) = sent {
+                drop_count += 1;
+                super::close::close_overflowed_mention_subscription(state, found, retired);
+            }
+            continue;
+        }
+        let sent = state.sub_registry.send_to_holder(found, || {
+            state
+                .conn_manager
+                .send_to_text_bytes(found.conn_id(), Arc::clone(frame))
+        });
+        if sent == Some(false) {
             drop_count += 1;
         }
     }
@@ -128,6 +153,10 @@ where
 /// absent bundle falls back to the fresh fail-closed lookup below, never to
 /// "assume open". Membership checks stay fresh either way; the threaded value
 /// only replaces the visibility SELECT.
+///
+/// A test entry point for plain matches made by hand: production code gates
+/// [`FanoutMatch`]es through [`check_fanout_access`].
+#[cfg(test)]
 pub async fn filter_fanout_by_access(
     state: &AppState,
     community_id: CommunityId,
@@ -135,27 +164,144 @@ pub async fn filter_fanout_by_access(
     matches: Vec<(crate::subscription::ConnId, crate::subscription::SubId)>,
     threaded: Option<&crate::state::ThreadedChannelVisibility>,
 ) -> Vec<(crate::subscription::ConnId, crate::subscription::SubId)> {
+    // Plain matches made by hand: nothing here went through an addressed scope.
+    let matches = matches
+        .into_iter()
+        .map(|key| FanoutMatch {
+            key,
+            generation: 0,
+            addressed: false,
+            holder_addressed: false,
+        })
+        .collect();
     check_fanout_access(state, community_id, stored_event, matches, threaded)
         .await
         .allowed
+        .into_iter()
+        .map(|found| found.key)
+        .collect()
 }
 
 /// The result of the fan-out access gate.
 struct FanoutAccess {
     /// Recipients that may receive the event.
-    allowed: Vec<(crate::subscription::ConnId, crate::subscription::SubId)>,
+    allowed: Vec<FanoutMatch>,
     /// Recipients dropped because a visibility or membership lookup failed,
     /// not because they lack access.
-    unverified: Vec<(crate::subscription::ConnId, crate::subscription::SubId)>,
+    unverified: Vec<FanoutMatch>,
 }
 
-/// `filter_fanout_by_access`, also reporting the recipients it dropped
-/// only because a lookup failed.
+/// The fan-out access gate, also reporting the recipients it dropped only
+/// because a lookup failed.
 async fn check_fanout_access(
     state: &AppState,
     community_id: CommunityId,
     stored_event: &StoredEvent,
-    matches: Vec<(crate::subscription::ConnId, crate::subscription::SubId)>,
+    matches: Vec<FanoutMatch>,
+    threaded: Option<&crate::state::ThreadedChannelVisibility>,
+) -> FanoutAccess {
+    let (matches, unverified_addressed) =
+        gate_addressed_recipients(state, community_id, stored_event, matches).await;
+    let mut access =
+        check_channel_fanout_access(state, community_id, stored_event, matches, threaded).await;
+    access.unverified.extend(unverified_addressed);
+    access
+}
+
+/// Access lookups [`gate_addressed_recipients`] runs at once.
+const ADDRESSED_ACCESS_LOOKUPS: usize = 16;
+
+/// The read-scope gate for live mention subscriptions (see
+/// [`crate::addressed`]). An addressed subscription matches a channel event
+/// without naming the channel, so its delivery must itself prove the channel
+/// is one the recipient reads. The proof is the set history uses for the same
+/// filter: the recipient's cached channel access, which leaves out system and
+/// other named-only channels and unlisted open channels. A scoped token's
+/// narrowing is already part of the match. The private-channel membership
+/// check in [`check_channel_fanout_access`] still applies after this.
+///
+/// Returns the matches that may continue, and the addressed recipients dropped
+/// because the access lookup failed (fail closed, as for visibility).
+async fn gate_addressed_recipients(
+    state: &AppState,
+    community_id: CommunityId,
+    stored_event: &StoredEvent,
+    matches: Vec<FanoutMatch>,
+) -> (Vec<FanoutMatch>, Vec<FanoutMatch>) {
+    let Some(channel_id) = stored_event.channel_id else {
+        return (matches, Vec::new());
+    };
+    use futures_util::StreamExt as _;
+    // Each addressed match's connection, when it belongs to this community.
+    let readers: Vec<Option<Vec<u8>>> = matches
+        .iter()
+        .map(|found| {
+            // The flag the match was made with, never the registry's current
+            // answer for the ID: the lookups below await, and a same-ID REQ
+            // may have replaced the holder (delivery is fenced on its
+            // generation).
+            if !found.addressed {
+                return None;
+            }
+            let conn_id = found.conn_id();
+            if state.conn_manager.community_for_conn(conn_id) != Some(community_id) {
+                return None;
+            }
+            state.conn_manager.pubkey_for_conn(conn_id)
+        })
+        .collect();
+    // One access read per reader, however many of its subscriptions match,
+    // and several readers at once, so a cold cache after a rollout does not
+    // hold the worker for one read per reader in turn.
+    let distinct: std::collections::HashSet<Vec<u8>> = readers.iter().flatten().cloned().collect();
+    let lookups = distinct.into_iter().map(|pubkey| async move {
+        let verdict = match state
+            .can_read_channel_cached(community_id, &pubkey, channel_id)
+            .await
+        {
+            Ok(readable) => Some(readable),
+            Err(e) => {
+                warn!(
+                    %channel_id,
+                    error_kind = %e.kind(),
+                    "addressed fan-out: channel access lookup failed"
+                );
+                None
+            }
+        };
+        (pubkey, verdict)
+    });
+    let readable: std::collections::HashMap<Vec<u8>, Option<bool>> =
+        futures_util::stream::iter(lookups)
+            .buffer_unordered(ADDRESSED_ACCESS_LOOKUPS)
+            .collect()
+            .await;
+    let mut passed = Vec::with_capacity(matches.len());
+    let mut unverified = Vec::new();
+    for (found, reader) in matches.into_iter().zip(&readers) {
+        if !found.addressed {
+            passed.push(found);
+            continue;
+        }
+        let Some(pubkey) = reader else {
+            continue;
+        };
+        match readable.get(pubkey).copied().flatten() {
+            Some(true) => passed.push(found),
+            Some(false) => {}
+            None => unverified.push(found),
+        }
+    }
+    (passed, unverified)
+}
+
+/// The access gate behind [`check_fanout_access`] for channel and global
+/// subscriptions.
+async fn check_channel_fanout_access(
+    state: &AppState,
+    community_id: CommunityId,
+    stored_event: &StoredEvent,
+    matches: Vec<FanoutMatch>,
     threaded: Option<&crate::state::ThreadedChannelVisibility>,
 ) -> FanoutAccess {
     let verified = |allowed| FanoutAccess {
@@ -168,8 +314,8 @@ async fn check_fanout_access(
     // community A may never receive an event labelled community B.
     let matches: Vec<_> = matches
         .into_iter()
-        .filter(|(conn_id, _)| {
-            state.conn_manager.community_for_conn(*conn_id) == Some(community_id)
+        .filter(|found| {
+            state.conn_manager.community_for_conn(found.conn_id()) == Some(community_id)
         })
         .collect();
 
@@ -183,10 +329,10 @@ async fn check_fanout_access(
         let author = stored_event.event.pubkey.to_bytes();
         matches
             .into_iter()
-            .filter(|(conn_id, _)| {
+            .filter(|found| {
                 state
                     .conn_manager
-                    .pubkey_for_conn(*conn_id)
+                    .pubkey_for_conn(found.conn_id())
                     .is_some_and(|pk| pk == author)
             })
             .collect()
@@ -201,8 +347,8 @@ async fn check_fanout_access(
         let author = stored_event.event.pubkey.to_bytes();
         matches
             .into_iter()
-            .filter(|(conn_id, _)| {
-                let Some(pk) = state.conn_manager.pubkey_for_conn(*conn_id) else {
+            .filter(|found| {
+                let Some(pk) = state.conn_manager.pubkey_for_conn(found.conn_id()) else {
                     return false;
                 };
                 // Author always receives their own events.
@@ -226,10 +372,10 @@ async fn check_fanout_access(
     let matches = if buzz_core::kind::RESULT_GATED_KINDS.contains(&kind) {
         matches
             .into_iter()
-            .filter(|(conn_id, _)| {
+            .filter(|found| {
                 state
                     .conn_manager
-                    .pubkey_for_conn(*conn_id)
+                    .pubkey_for_conn(found.conn_id())
                     .is_some_and(|pk| {
                         buzz_core::filter::reader_authorized_for_event(
                             &stored_event.event,
@@ -243,7 +389,8 @@ async fn check_fanout_access(
     };
 
     let matches = if buzz_db::git_visibility::KINDS.contains(&(kind as i32)) {
-        let ids: std::collections::HashSet<_> = matches.iter().map(|(id, _)| *id).collect();
+        let ids: std::collections::HashSet<_> =
+            matches.iter().map(|found| found.conn_id()).collect();
         let recipients: Vec<_> = ids
             .into_iter()
             .filter_map(|id| state.conn_manager.git_subscription_reader(id))
@@ -264,7 +411,7 @@ async fn check_fanout_access(
         };
         matches
             .into_iter()
-            .filter(|(id, _)| allowed.contains(id))
+            .filter(|found| allowed.contains(&found.conn_id()))
             .collect()
     } else {
         matches
@@ -308,28 +455,25 @@ async fn check_fanout_access(
     // recipient: each read would wait on the pool in turn.
     let recipients: Vec<_> = matches
         .into_iter()
-        .filter_map(|(conn_id, sub_id)| {
-            Some((
-                conn_id,
-                sub_id,
-                state.conn_manager.pubkey_for_conn(conn_id)?,
-            ))
+        .filter_map(|found| {
+            let pubkey = state.conn_manager.pubkey_for_conn(found.conn_id())?;
+            Some((found, pubkey))
         })
         .collect();
     let members = state
         .members_cached(
             community_id,
             channel_id,
-            recipients.iter().map(|(.., pubkey)| pubkey.clone()),
+            recipients.iter().map(|(_, pubkey)| pubkey.clone()),
         )
         .await;
     let mut allowed = Vec::with_capacity(recipients.len());
     let mut unverified = Vec::new();
-    for (conn_id, sub_id, pubkey) in recipients {
+    for (found, pubkey) in recipients {
         if members.members.contains(&pubkey) {
-            allowed.push((conn_id, sub_id));
+            allowed.push(found);
         } else if members.unverified.contains(&pubkey) {
-            unverified.push((conn_id, sub_id));
+            unverified.push(found);
         }
     }
     FanoutAccess {
@@ -346,9 +490,9 @@ pub(crate) async fn route_fanout_matches(
     state: &AppState,
     community_id: CommunityId,
     stored: &StoredEvent,
-    matches: Vec<(crate::subscription::ConnId, crate::subscription::SubId)>,
+    matches: Vec<FanoutMatch>,
     threaded: Option<&crate::state::ThreadedChannelVisibility>,
-) -> Vec<(crate::subscription::ConnId, crate::subscription::SubId)> {
+) -> Vec<FanoutMatch> {
     state.artifact_syncs.signal_access_change(stored, &matches);
     let access = check_fanout_access(state, community_id, stored, matches, threaded).await;
     // A sync that the gate could not check loses this change, so its copy is
@@ -393,17 +537,8 @@ pub(crate) async fn fan_out_event_to_local_subscribers(
             return;
         }
     };
-    let frames = fanout_frame_cache(
-        matches.iter().map(|(_, sub_id)| sub_id.as_str()),
-        &event_json,
-    );
-    let drop_count = send_fanout_frames(
-        state,
-        matches
-            .iter()
-            .map(|(conn_id, sub_id)| (*conn_id, sub_id.as_str())),
-        &frames,
-    );
+    let frames = fanout_frame_cache(matches.iter().map(FanoutMatch::sub_id), &event_json);
+    let drop_count = send_fanout_frames(state, &matches, &frames);
     if drop_count > 0 {
         tracing::warn!(
             event_id = %stored.event.id.to_hex(),
@@ -453,7 +588,14 @@ pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pub
         return;
     }
     let community_id = channel_event.community_id;
-    deliver_pubsub_event(state, community_id, &pubsub_stored_event(channel_event)).await;
+    let route = pubsub_route(&channel_event);
+    deliver_pubsub_event(
+        state,
+        community_id,
+        &pubsub_stored_event(channel_event),
+        route,
+    )
+    .await;
 }
 
 /// Report whether `channel_event` is the Redis echo of an event this relay
@@ -463,13 +605,24 @@ pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pub
 /// *different* community is a distinct delivery and must not be suppressed.
 /// The cache has TTL-based eviction (60s) so entries are bounded regardless of
 /// subscriber health.
+///
+/// An event can be published to two topics: its channel's, and an addressed
+/// partition. Each topic's echo is recorded and consumed separately (the
+/// addressed one in `local_addressed_event_ids`), so the first echo back does
+/// not consume the record the second needs.
 pub(crate) fn take_local_echo(state: &AppState, channel_event: &buzz_pubsub::ChannelEvent) -> bool {
     let echo_key = (
         channel_event.community_id,
         channel_event.event.id.to_bytes(),
     );
-    if state.local_event_ids.get(&echo_key).is_some() {
-        state.local_event_ids.invalidate(&echo_key);
+    let record = match channel_event.topic {
+        buzz_pubsub::EventTopic::Addressed => &state.local_addressed_event_ids,
+        buzz_pubsub::EventTopic::Channel(_) | buzz_pubsub::EventTopic::Global => {
+            &state.local_event_ids
+        }
+    };
+    if record.get(&echo_key).is_some() {
+        record.invalidate(&echo_key);
         return true;
     }
     false
@@ -477,16 +630,23 @@ pub(crate) fn take_local_echo(state: &AppState, channel_event: &buzz_pubsub::Cha
 
 /// The `StoredEvent` a Redis event fans out as.
 ///
-/// The Redis topic carries the tenant-local routing scope explicitly:
-/// `Channel(id)` for a per-channel event, `Global` for a channel-less one.
-/// Convert back to the `Option<Uuid>` channel id `fan_out()` indexes on —
-/// `Global` selects the global subscriber index.
+/// The publishing relay resolved the channel id: the `Channel(id)` topic's own
+/// id, the addressed envelope's id, or none for a channel-less event, which
+/// selects the global subscriber index. It never comes from the event's tags.
 pub(crate) fn pubsub_stored_event(channel_event: buzz_pubsub::ChannelEvent) -> StoredEvent {
-    let channel_id = match channel_event.topic {
-        buzz_pubsub::EventTopic::Channel(id) => Some(id),
-        buzz_pubsub::EventTopic::Global => None,
-    };
-    StoredEvent::new(channel_event.event, channel_id)
+    StoredEvent::new(channel_event.event, channel_event.channel_id)
+}
+
+/// Which subscription scopes the topic `channel_event` arrived on delivers to.
+pub(crate) fn pubsub_route(
+    channel_event: &buzz_pubsub::ChannelEvent,
+) -> crate::subscription::FanoutRoute {
+    match channel_event.topic {
+        buzz_pubsub::EventTopic::Addressed => crate::subscription::FanoutRoute::Addressed,
+        buzz_pubsub::EventTopic::Channel(_) | buzz_pubsub::EventTopic::Global => {
+            crate::subscription::FanoutRoute::Channel
+        }
+    }
 }
 
 /// Deliver one Redis event that is not a local echo to this relay's local
@@ -495,8 +655,11 @@ pub(crate) async fn deliver_pubsub_event(
     state: &Arc<AppState>,
     community_id: CommunityId,
     stored: &StoredEvent,
+    route: crate::subscription::FanoutRoute,
 ) {
-    let matches = state.sub_registry.fan_out_scoped(community_id, stored);
+    let matches = state
+        .sub_registry
+        .fan_out_routed(community_id, stored, route);
     let matches = route_fanout_matches(state, community_id, stored, matches, None).await;
     metrics::counter!("buzz_multinode_fanout_total").increment(1);
     if matches.is_empty() {
@@ -509,17 +672,8 @@ pub(crate) async fn deliver_pubsub_event(
             return;
         }
     };
-    let frames = fanout_frame_cache(
-        matches.iter().map(|(_, sub_id)| sub_id.as_str()),
-        &event_json,
-    );
-    let drop_count = send_fanout_frames(
-        state,
-        matches
-            .iter()
-            .map(|(conn_id, sub_id)| (*conn_id, sub_id.as_str())),
-        &frames,
-    );
+    let frames = fanout_frame_cache(matches.iter().map(FanoutMatch::sub_id), &event_json);
+    let drop_count = send_fanout_frames(state, &matches, &frames);
     if drop_count > 0 {
         tracing::warn!(
             event_id = %stored.event.id.to_hex(),
@@ -636,12 +790,8 @@ async fn dispatch_persistent_event_inner(
             return 0;
         }
     };
-    let recipients: Vec<_> = matches
-        .iter()
-        .map(|(target_conn_id, sub_id)| (*target_conn_id, sub_id.as_str()))
-        .collect();
-    let frames = fanout_frame_cache(recipients.iter().map(|(_, sub_id)| *sub_id), &event_json);
-    let drop_count = send_fanout_frames(state, recipients, &frames);
+    let frames = fanout_frame_cache(matches.iter().map(FanoutMatch::sub_id), &event_json);
+    let drop_count = send_fanout_frames(state, &matches, &frames);
     if drop_count > 0 {
         tracing::warn!(
             event_id = %event_id_hex,
@@ -2676,6 +2826,7 @@ mod tests {
                         ChannelEvent {
                             community_id: buzz_core::tenant::CommunityId::from_uuid(Uuid::nil()),
                             topic: EventTopic::Global,
+                            channel_id: None,
                             event,
                         },
                     )
@@ -2771,6 +2922,7 @@ mod tests {
                 ChannelEvent {
                     community_id: buzz_core::tenant::CommunityId::from_uuid(Uuid::nil()),
                     topic: EventTopic::Global,
+                    channel_id: None,
                     event,
                 },
             )
@@ -2794,6 +2946,7 @@ mod tests {
                 ChannelEvent {
                     community_id: community,
                     topic: EventTopic::Global,
+                    channel_id: None,
                     event,
                 },
             )
@@ -2836,6 +2989,7 @@ mod tests {
                 ChannelEvent {
                     community_id: community_b,
                     topic: EventTopic::Global,
+                    channel_id: None,
                     event,
                 },
             )
@@ -2865,6 +3019,7 @@ mod tests {
                 ChannelEvent {
                     community_id: buzz_core::tenant::CommunityId::from_uuid(Uuid::nil()),
                     topic: EventTopic::Global,
+                    channel_id: None,
                     event,
                 },
             )
@@ -3458,6 +3613,7 @@ mod tests {
                 buzz_pubsub::ChannelEvent {
                     community_id,
                     topic: buzz_pubsub::EventTopic::Channel(channel_id),
+                    channel_id: Some(channel_id),
                     event: artifact(channel_id).event,
                 },
             )
@@ -3499,6 +3655,359 @@ mod tests {
             assert_eq!(line["kind"], 9, "{line}");
             assert_eq!(line["event_id"], event.id.to_hex(), "{line}");
             assert!(line.get("pubkey").is_none(), "{line}");
+        }
+    }
+
+    /// A live mention subscription replaced by a same-ID REQ while its match
+    /// is in flight (gate, then send). The match carries the flag and the
+    /// registration generation it was made with; the gate trusts the flag and
+    /// the send is fenced on the generation.
+    mod addressed_replacement {
+        use buzz_core::tenant::CommunityId;
+        use buzz_core::StoredEvent;
+        use nostr::{EventBuilder, Filter, Keys, Kind, Tag};
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicU8;
+        use std::sync::Arc;
+        use tokio::sync::{mpsc, Mutex};
+        use tokio_util::sync::CancellationToken;
+        use uuid::Uuid;
+
+        use crate::handlers::event::{
+            fanout_frame_cache, route_fanout_matches, send_fanout_frames,
+        };
+        use crate::state::AppState;
+        use crate::subscription::{AddressedAccess, FanoutMatch, SubscriptionScope};
+
+        const SUB: &str = "m";
+
+        struct Reader {
+            conn: Uuid,
+            pubkey: String,
+            rx: mpsc::Receiver<axum::extract::ws::Message>,
+            cancel: CancellationToken,
+        }
+
+        fn community() -> CommunityId {
+            CommunityId::from_uuid(Uuid::nil())
+        }
+
+        /// A connection that keeps its outbound queue, and whose reader can
+        /// read exactly `readable` (both access halves cached, no database).
+        fn reader(state: &AppState, readable: Vec<Uuid>) -> Reader {
+            reader_with_buffer(state, readable, 8, 3)
+        }
+
+        /// [`reader`] with an outbound buffer of `buffer` frames and a grace
+        /// limit of `grace` consecutive full buffers before the connection is
+        /// cancelled as a slow client.
+        fn reader_with_buffer(
+            state: &AppState,
+            readable: Vec<Uuid>,
+            buffer: usize,
+            grace: u8,
+        ) -> Reader {
+            let keys = Keys::generate();
+            let pubkey = keys.public_key();
+            let conn = Uuid::new_v4();
+            let (tx, rx) = mpsc::channel(buffer);
+            let (ctrl_tx, _ctrl_rx) = mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            state.conn_manager.register(
+                conn,
+                tx,
+                ctrl_tx,
+                tokio::sync::mpsc::channel(1).0,
+                None,
+                cancel.clone(),
+                community(),
+                Arc::new(AtomicU8::new(0)),
+                Arc::new(Mutex::new(HashMap::new())),
+                grace,
+                crate::state::CommunityConnectionControl::new(CancellationToken::new()),
+            );
+            state
+                .conn_manager
+                .set_authenticated_pubkey(conn, pubkey.to_bytes().to_vec());
+            state.seed_accessible_channels(community(), pubkey.to_bytes().to_vec(), readable);
+            Reader {
+                conn,
+                pubkey: pubkey.to_hex(),
+                rx,
+                cancel,
+            }
+        }
+
+        fn mention_of(pubkey: &str, channel: Uuid) -> StoredEvent {
+            let event = EventBuilder::new(Kind::Custom(9), "hi")
+                .tags([Tag::parse(["p", pubkey]).expect("p tag")])
+                .sign_with_keys(&Keys::generate())
+                .expect("sign");
+            StoredEvent::new(event, Some(channel))
+        }
+
+        fn register_plain(state: &AppState, reader: &Reader, channel: Uuid) {
+            state.sub_registry.register_filters_scoped(
+                community(),
+                reader.conn,
+                SUB.to_string(),
+                vec![(
+                    Filter::new().kind(Kind::Custom(9)),
+                    SubscriptionScope::channels([channel]),
+                )],
+            );
+        }
+
+        fn register_addressed(state: &AppState, reader: &Reader) {
+            state.sub_registry.register_filters_scoped(
+                community(),
+                reader.conn,
+                SUB.to_string(),
+                vec![(
+                    Filter::new().kind(Kind::Custom(9)).custom_tags(
+                        nostr::SingleLetterTag::lowercase(nostr::Alphabet::P),
+                        [reader.pubkey.clone()],
+                    ),
+                    SubscriptionScope::default().with_addressed(AddressedAccess::default()),
+                )],
+            );
+        }
+
+        fn deliver(state: &AppState, matches: &[FanoutMatch], event: &StoredEvent) -> u32 {
+            let json = serde_json::to_string(&event.event).expect("event json");
+            let frames = fanout_frame_cache(matches.iter().map(FanoutMatch::sub_id), &json);
+            send_fanout_frames(state, matches, &frames)
+        }
+
+        async fn state_with_open(channel: Uuid) -> Arc<AppState> {
+            let state = super::fanout_access::test_state().await;
+            state
+                .channel_visibility_cache
+                .insert((community(), channel), "open".to_string());
+            state
+        }
+
+        /// The gate applies to a match because of how the match was made, not
+        /// because of what holds the ID by the time the gate runs. An addressed
+        /// match whose holder became a plain subscription still has to pass the
+        /// gate, and a reader of an unlisted channel does not.
+        ///
+        /// Mutation: gate on the registry's current answer for the ID instead
+        /// of `FanoutMatch::addressed` → the unreadable mention passes (RED).
+        #[tokio::test]
+        async fn the_gate_uses_the_flag_the_match_was_made_with() {
+            let channel = Uuid::new_v4();
+            let state = state_with_open(channel).await;
+            let reader = reader(&state, Vec::new());
+            let event = mention_of(&reader.pubkey, channel);
+
+            register_addressed(&state, &reader);
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            assert_eq!(matches.len(), 1);
+            assert!(matches[0].addressed);
+            // The holder becomes a plain subscription before the gate runs.
+            register_plain(&state, &reader, channel);
+            let passed = route_fanout_matches(&state, community(), &event, matches, None).await;
+            assert!(
+                passed.is_empty(),
+                "an unreadable channel is gated: {passed:?}"
+            );
+
+            // Control: the same reader of a readable channel passes the gate.
+            let readable = Uuid::new_v4();
+            state
+                .channel_visibility_cache
+                .insert((community(), readable), "open".to_string());
+            state.seed_accessible_channels(
+                community(),
+                hex::decode(&reader.pubkey).expect("hex pubkey"),
+                vec![readable],
+            );
+            register_addressed(&state, &reader);
+            let event = mention_of(&reader.pubkey, readable);
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            let passed = route_fanout_matches(&state, community(), &event, matches, None).await;
+            assert_eq!(passed.len(), 1, "a readable channel is delivered");
+        }
+
+        /// A match is queued only on the registration it was made on, in both
+        /// directions, and a plain match never skips the gate by way of a
+        /// replacement.
+        ///
+        /// Mutation: send without `send_to_holder`'s generation check → the
+        /// unreadable mention is queued to the addressed replacement, and the
+        /// addressed match is queued to the plain replacement (RED).
+        #[tokio::test]
+        async fn a_match_is_not_sent_to_the_registration_that_replaced_its_holder() {
+            let channel = Uuid::new_v4();
+            let state = state_with_open(channel).await;
+            let mut reader = reader(&state, Vec::new());
+            let event = mention_of(&reader.pubkey, channel);
+
+            // Plain match, which skips the addressed gate; replaced by an
+            // addressed holder before the send. The reader cannot read the
+            // channel, so delivering it would be a leak.
+            register_plain(&state, &reader, channel);
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            assert_eq!(matches.len(), 1);
+            assert!(!matches[0].addressed);
+            let passed = route_fanout_matches(&state, community(), &event, matches, None).await;
+            assert_eq!(passed.len(), 1, "a plain match passes the gate");
+            register_addressed(&state, &reader);
+            assert_eq!(deliver(&state, &passed, &event), 0);
+            assert!(
+                reader.rx.try_recv().is_err(),
+                "nothing queued: plain to addressed"
+            );
+
+            // Addressed match that passed the gate; replaced by a plain holder
+            // before the send.
+            let readable = Uuid::new_v4();
+            state
+                .channel_visibility_cache
+                .insert((community(), readable), "open".to_string());
+            state.seed_accessible_channels(
+                community(),
+                hex::decode(&reader.pubkey).expect("hex pubkey"),
+                vec![readable],
+            );
+            let event = mention_of(&reader.pubkey, readable);
+            register_addressed(&state, &reader);
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            let passed = route_fanout_matches(&state, community(), &event, matches, None).await;
+            assert_eq!(passed.len(), 1);
+            assert!(passed[0].addressed);
+            register_plain(&state, &reader, readable);
+            assert_eq!(deliver(&state, &passed, &event), 0);
+            assert!(
+                reader.rx.try_recv().is_err(),
+                "nothing queued: addressed to plain"
+            );
+
+            // Control: with no replacement the same match is queued.
+            register_addressed(&state, &reader);
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            let passed = route_fanout_matches(&state, community(), &event, matches, None).await;
+            assert_eq!(deliver(&state, &passed, &event), 0);
+            assert!(reader.rx.try_recv().is_ok(), "the current holder gets it");
+        }
+
+        /// A mention for `reader`, matched and gated as the fan-out does:
+        /// through the channel (`Some`) or, for a channel-less event, through
+        /// the subscription's global scope (`None`).
+        async fn mention_matches(
+            state: &AppState,
+            reader: &Reader,
+            channel: Option<Uuid>,
+        ) -> (StoredEvent, Vec<FanoutMatch>) {
+            let event = match channel {
+                Some(channel) => mention_of(&reader.pubkey, channel),
+                None => {
+                    let event = EventBuilder::new(Kind::Custom(9), "hi")
+                        .tags([Tag::parse(["p", &reader.pubkey]).expect("p tag")])
+                        .sign_with_keys(&Keys::generate())
+                        .expect("sign");
+                    StoredEvent::new(event, None)
+                }
+            };
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            let passed = route_fanout_matches(state, community(), &event, matches, None).await;
+            assert_eq!(passed.len(), 1);
+            (event, passed)
+        }
+
+        /// A client whose one-frame outbound buffer is full and whose live
+        /// mention subscription is matched by a mention: the frame is lost, so
+        /// delivery to that subscription stops at once and its close starts
+        /// (counted once), while the connection stays up. A second mention is
+        /// not even attempted, so nothing can follow the lost one.
+        async fn full_buffer_closes_the_subscription(channel: Option<Uuid>) {
+            let readable = Uuid::new_v4();
+            let state = state_with_open(readable).await;
+            let reader = reader_with_buffer(&state, vec![readable], 1, 100);
+            register_addressed(&state, &reader);
+            assert!(state
+                .conn_manager
+                .send_to(reader.conn, "earlier frame".to_string()));
+            // The buffer (one frame) is now full.
+            let channel = channel.map(|_| readable);
+            let (event, passed) = mention_matches(&state, &reader, channel).await;
+            assert!(passed[0].holder_addressed);
+
+            let recorder = metrics_util::debugging::DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let lost = metrics::with_local_recorder(&recorder, || deliver(&state, &passed, &event));
+            assert_eq!(lost, 1, "the frame is lost");
+            let next = metrics::with_local_recorder(&recorder, || deliver(&state, &passed, &event));
+            assert_eq!(next, 0, "a silenced subscription is not sent to");
+
+            assert!(!reader.cancel.is_cancelled(), "the connection stays up");
+            let closes: u64 = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| key.key().name() == "buzz_addressed_buffer_closes_total")
+                .map(|(.., value)| match value {
+                    metrics_util::debugging::DebugValue::Counter(n) => n,
+                    other => panic!("expected a counter, got {other:?}"),
+                })
+                .sum();
+            assert_eq!(closes, 1, "one close, counted once");
+        }
+
+        /// Mutation: cancel the connection for an addressed holder in
+        /// `send_fanout_frames` → it is cancelled (RED). Skip the silencing
+        /// check in `send_to_holder` → the second mention is attempted (RED).
+        #[tokio::test]
+        async fn a_full_buffer_on_an_addressed_holder_closes_the_subscription() {
+            full_buffer_closes_the_subscription(Some(Uuid::new_v4())).await;
+        }
+
+        /// A channel-less mention reaches the subscription through its global
+        /// scope, not the addressed one; losing it closes the subscription too.
+        ///
+        /// Mutation: key the close on the match's channel-scope flag
+        /// (`addressed`) instead of the subscription (`holder_addressed`) →
+        /// nothing is closed (RED).
+        #[tokio::test]
+        async fn a_full_buffer_on_a_channel_less_mention_closes_the_subscription() {
+            full_buffer_closes_the_subscription(None).await;
+        }
+
+        /// A plain subscription on a full buffer keeps the existing slow-client
+        /// grace: the connection is cancelled only after `grace` consecutive
+        /// failed deliveries.
+        ///
+        /// Mutation: cancel for any holder, not only an addressed one → the
+        /// connection is cancelled on the first lost frame (RED).
+        #[tokio::test]
+        async fn a_full_buffer_on_a_plain_subscription_does_not_cancel_early() {
+            let readable = Uuid::new_v4();
+            let state = state_with_open(readable).await;
+            let reader = reader_with_buffer(&state, vec![readable], 1, 3);
+            register_plain(&state, &reader, readable);
+            assert!(state
+                .conn_manager
+                .send_to(reader.conn, "earlier frame".to_string()));
+            // The buffer (one frame) is now full.
+            let event = mention_of(&reader.pubkey, readable);
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            assert_eq!(matches.len(), 1);
+            assert!(!matches[0].holder_addressed);
+            let passed = route_fanout_matches(&state, community(), &event, matches, None).await;
+
+            let mut cancelled_after = None;
+            for failed in 1..=3 {
+                assert_eq!(deliver(&state, &passed, &event), 1, "the frame is lost");
+                if reader.cancel.is_cancelled() && cancelled_after.is_none() {
+                    cancelled_after = Some(failed);
+                }
+            }
+            assert_eq!(
+                cancelled_after,
+                Some(3),
+                "cancelled by the grace, not early"
+            );
         }
     }
 

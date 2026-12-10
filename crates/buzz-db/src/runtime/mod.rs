@@ -24,7 +24,7 @@ use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, QueryBuilder};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use buzz_core::{CommunityId, StoredEvent};
@@ -529,6 +529,29 @@ pub(crate) mod route_proof {
     }
 }
 use route_proof::ChannelScoped;
+
+/// Pauses between proofs of a live-history reader session that has not yet
+/// replayed the heartbeat it needs (see [`Db::route_live_history`]); the
+/// length is the attempt cap.
+const LIVE_HISTORY_RETRY_BACKOFF: [Duration; 4] = [
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(160),
+];
+
+/// Slack past two probe intervals for a live-history read: the beat's commit
+/// round trip and its replay on the reader.
+const LIVE_HISTORY_GRACE: Duration = Duration::from_millis(250);
+
+/// Where [`Db::route_live_history`] sends a read.
+pub(crate) enum LiveHistoryRoute {
+    /// No replica routing is configured: the writer, as for every read.
+    Writer,
+    /// A reader transaction proved to have replayed a heartbeat sent after
+    /// the live confirm, carrying its history permit.
+    Replica(history_reads::ReaderTx),
+}
 
 /// The predicate one routed read must satisfy (see [`Db::route_read`]).
 ///
@@ -2339,6 +2362,85 @@ impl Db {
                 Ok(RouteDecision::Writer)
             }
         }
+    }
+
+    /// Route a subscription history read that overlaps a live interest
+    /// confirmed at `since` (see [`Db::query_events_live_history`]).
+    ///
+    /// The read is served only by a reader session that has replayed a
+    /// heartbeat sent at or after `since`. That heartbeat commits after every
+    /// write that finished before `since`, so the session holds every event
+    /// live delivery cannot carry. Waiting for the beat, admission, and every
+    /// proof share one absolute deadline ([`Db::live_history_deadline`]); a
+    /// session that has not replayed the beat yet is released with its permit
+    /// and retried with backoff.
+    ///
+    /// With replica routing configured, a read that cannot be proved in time
+    /// is rejected with [`DbError::LiveHistoryUnavailable`] rather than sent
+    /// to the writer: a reconnect wave against a cold or lagging replica
+    /// must not land on the primary, and the client retries with backoff.
+    /// Without replica routing (no reader, or no read budget) it is a writer
+    /// read like every other history read.
+    pub(crate) async fn route_live_history(
+        &self,
+        path: &'static str,
+        since: Instant,
+    ) -> Result<LiveHistoryRoute> {
+        let (Some(read_pool), Some(_)) = (&self.read_pool, self.replica_read_max_age) else {
+            Self::record_route(path, "writer", "disabled");
+            return Ok(LiveHistoryRoute::Writer);
+        };
+        let deadline = self.live_history_deadline(since);
+        let reject = |reason: &'static str| {
+            Self::record_route(path, "rejected", reason);
+            DbError::LiveHistoryUnavailable(reason)
+        };
+        if !self.fence.wait_for_beat_sent_since(since, deadline).await {
+            return Err(reject("heartbeat_behind_live"));
+        }
+        crate::datastore_span::set_pending_pool(DbPoolRole::Reader);
+        let operation = observability::ReaderOperation::SubscriptionHistory;
+        for (attempt, backoff) in LIVE_HISTORY_RETRY_BACKOFF.iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = remaining.min(history_reads::PERMIT_WAIT);
+            let Some(permit) = self.history_reads.admit(wait).await else {
+                crate::datastore_span::mark_admission_expired();
+                return Err(reject("history_read_cap"));
+            };
+            let proof =
+                tokio::time::timeout_at(deadline.into(), self.proved_reader(read_pool, operation))
+                    .await;
+            match proof {
+                Ok(Ok((tx, entry))) if entry.committed_at >= since => {
+                    crate::datastore_span::set_route(DbPoolRole::Reader, "replica", "sent_since");
+                    return Ok(LiveHistoryRoute::Replica(history_reads::ReaderTx::new(
+                        tx,
+                        Some(permit),
+                    )));
+                }
+                // The session proves only an older beat, or none it retains:
+                // it has not replayed the beat yet.
+                Ok(Ok(_)) | Ok(Err("reader_token_behind")) => {}
+                Ok(Err(reason)) => return Err(reject(reason)),
+                Err(_) => return Err(reject("replica_lag")),
+            }
+            // Release the reader and the shared permit before waiting, so a
+            // lagging replica does not starve ordinary history reads.
+            drop(permit);
+            let last = attempt + 1 == LIVE_HISTORY_RETRY_BACKOFF.len();
+            if last || Instant::now() + *backoff >= deadline {
+                break;
+            }
+            tokio::time::sleep(*backoff).await;
+        }
+        Err(reject("replica_lag"))
+    }
+
+    /// The single deadline for a live-history read confirmed at `since`: two
+    /// probe intervals, so one slow or missed beat still routes, plus slack
+    /// for the beat's commit and its replay on the reader.
+    fn live_history_deadline(&self, since: Instant) -> Instant {
+        since + self.fence_probe_interval * 2 + LIVE_HISTORY_GRACE
     }
 
     /// Whether a reader acquire timeout means the reader is busy rather than
