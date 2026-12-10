@@ -28,9 +28,10 @@ pub(super) struct Mention {
     /// The `@` offset.
     pub start: usize,
     pub read: Read,
-    /// The pubkey of a verified person whose username reads at `start` but
-    /// whose tag loses to a longer name.
-    pub lost_handle: Option<String>,
+    /// The pubkey of a verified person whose name reads at `start` but whose
+    /// tag loses to a longer name: their username to a longer verified name,
+    /// or any verified name to a longer unverified one.
+    pub outranked: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -124,11 +125,11 @@ pub(super) fn read_mentions(text: &str, people: &[Person<'_>]) -> Vec<Mention> {
             continue;
         }
         let at = i + 1;
-        let mut mention = |read, lost_handle| {
+        let mut mention = |read, outranked| {
             found.push(Mention {
                 start: i,
                 read,
-                lost_handle,
+                outranked,
             })
         };
         // A qualified span names its signed key, so its name may differ in case.
@@ -160,7 +161,7 @@ pub(super) fn read_mentions(text: &str, people: &[Person<'_>]) -> Vec<Mention> {
             [key] => Some(key.to_string()),
             _ => None,
         };
-        let (end, read, lost_handle) = match (longer, handle) {
+        let (end, read, outranked) = match (longer, handle) {
             (Some((_, longer_end)), Some((h, _))) => match named {
                 Some(name) if outranks(name, h) => {
                     (at + name.text.len(), binding(keys(name)), lost(h))
@@ -169,7 +170,21 @@ pub(super) fn read_mentions(text: &str, people: &[Person<'_>]) -> Vec<Mention> {
             },
             (None, Some((h, end))) => (end, binding(keys(h)), None),
             _ => match named {
-                Some(name) => (at + name.text.len(), binding(keys(name)), None),
+                Some(name) => {
+                    // A longer self-asserted name can still swallow a verified one.
+                    let unverified = !name.keys.iter().any(|k| verified.contains(k));
+                    let shorter = names.iter().find(|short| {
+                        unverified
+                            && short.chars < name.chars
+                            && short.keys.iter().any(|k| verified.contains(k))
+                            && reads(at, short.text).is_some()
+                    });
+                    (
+                        at + name.text.len(),
+                        binding(keys(name)),
+                        shorter.and_then(lost),
+                    )
+                }
                 None => {
                     mention(Read::Unknown, None);
                     i += 1;
@@ -183,12 +198,12 @@ pub(super) fn read_mentions(text: &str, people: &[Person<'_>]) -> Vec<Mention> {
                 Read::Literal {
                     qualifier: Some(hex),
                 },
-                lost_handle,
+                outranked,
             );
             i = end + QUALIFIER_LEN;
             continue;
         }
-        mention(read, lost_handle);
+        mention(read, outranked);
         i = end;
     }
     found
@@ -541,10 +556,10 @@ mod tests {
         let people = [ada(), namesake(true)];
         let longer = read_mentions("@aquill jr", &people);
         assert_eq!(longer[0].read, Read::Tag(B.into()));
-        assert_eq!(longer[0].lost_handle.as_deref(), Some(A));
+        assert_eq!(longer[0].outranked.as_deref(), Some(A));
         let literal = read_mentions("@AQUILL JR", &people);
         assert_eq!(literal[0].read, Read::Literal { qualifier: None });
-        assert_eq!(literal[0].lost_handle.as_deref(), Some(A));
+        assert_eq!(literal[0].outranked.as_deref(), Some(A));
     }
 
     #[test]

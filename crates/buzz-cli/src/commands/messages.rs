@@ -15,8 +15,11 @@ use crate::validate::{
 };
 use std::collections::HashMap;
 
-use super::verified_profiles::{discover_authority, fetch_verified_profiles, VerifiedProfile};
+use super::verified_profiles::{
+    discover_authority, fetch_verified_profiles, VerifiedProfile, READS_IN_FLIGHT,
+};
 use buzz_sdk::mentions::{extract_nostr_uris, strip_code_regions, MENTION_CAP};
+use futures_util::{StreamExt, TryStreamExt};
 use mention_render::Read;
 
 /// Extract the thread root event ID from a Nostr tag array.
@@ -214,20 +217,26 @@ fn content_tags(
     for mention in mention_render::read_mentions(content, &people) {
         let at = mention.start + 1;
         let written = &content[mention.start..at + written_len(&content[at..])];
-        let owner = mention.lost_handle.as_deref().and_then(member);
+        let owner = mention.outranked.as_deref().and_then(member);
+        // A verified member's tag, or a namesake's desktop-qualified name,
+        // is meant to read over a shorter verified name.
+        let meant = |read: &Read| {
+            matches!(read, Read::Tag(pk) if member(pk)
+                .is_some_and(|m| m.verified.is_some() || m.shown_name != m.kind0_name))
+        };
         match mention.read {
-            Read::Tag(pubkey) => found.tags.push((mention.start, pubkey)),
-            _ if owner.is_some() => {
+            _ if owner.is_some() && !meant(&mention.read) => {
                 let owner = owner.expect("checked");
-                let handle = owner.verified.as_ref().map_or("", |v| v.username.as_str());
+                let name = owner.verified.as_ref().map_or("", |v| v.display_name.as_str());
                 fixes.push(format!(
-                    "'{written}' would not show as @{handle}'s tag; write @{handle} ({})",
+                    "'{written}' would not show as {name}'s tag; write @{name} ({})",
                     owner.pubkey
                 ));
             }
+            Read::Tag(pubkey) => found.tags.push((mention.start, pubkey)),
             Read::Shared(_) if has_explicit_mentions => found.guessed = true,
             Read::Shared(pubkeys) => fixes.push(format!(
-                "'{written}' names several members; write one of {}, or pass --mention <pubkey>",
+                "'{written}' names several members; write one of {}",
                 pubkeys
                     .iter()
                     .filter_map(|p| member(p))
@@ -248,7 +257,7 @@ fn content_tags(
                 None if !content[at..].starts_with(mention_render::word) => {}
                 None if has_explicit_mentions => found.guessed = true,
                 None => fixes.push(format!(
-                    "mention '{written}' does not match a current channel member; retry with --mention <pubkey>"
+                    "mention '{written}' does not match a current channel member; write the person's @username, or nostr:npub… for anyone else"
                 )),
             },
         }
@@ -393,19 +402,31 @@ async fn resolve_content_mentions(
         });
     }
 
-    let mut profile_events = Vec::new();
-    for chunk in member_pubkeys.chunks(PROFILES_PER_QUERY) {
-        let filter = serde_json::json!({ "kinds": [0], "authors": chunk });
-        profile_events.extend(fetch_events(client, &filter).await.ok_or_else(|| {
-            CliError::Other("could not load member profiles for mention resolution".into())
-        })?);
-    }
-    let mut verified = match discover_authority(client).await? {
-        Some(authority) => {
-            fetch_verified_profiles(client, &authority.pubkey, &member_pubkeys).await?
-        }
-        None => HashMap::new(),
+    let profiles = async {
+        let pages: Vec<Vec<serde_json::Value>> =
+            futures_util::stream::iter(member_pubkeys.chunks(PROFILES_PER_QUERY))
+                .map(|chunk| async move {
+                    let filter = serde_json::json!({ "kinds": [0], "authors": chunk });
+                    fetch_events(client, &filter).await.ok_or_else(|| {
+                        CliError::Other(
+                            "could not load member profiles for mention resolution".into(),
+                        )
+                    })
+                })
+                .buffered(READS_IN_FLIGHT)
+                .try_collect()
+                .await?;
+        Ok::<_, CliError>(pages.concat())
     };
+    let verified = async {
+        match discover_authority(client).await? {
+            Some(authority) => {
+                fetch_verified_profiles(client, &authority.pubkey, &member_pubkeys).await
+            }
+            None => Ok(HashMap::new()),
+        }
+    };
+    let (profile_events, mut verified) = tokio::try_join!(profiles, verified)?;
     let members = members_from(&member_pubkeys, &profile_events, &mut verified);
     Ok(ContentMentions {
         member_pubkeys,
@@ -2536,12 +2557,13 @@ mod tests {
     /// a channel where Ada is verified as "Ada Quill" / `aquill` (kind:0
     /// "Ada"), Bea's kind:0 also says "Ada Quill", two people say "Sam",
     /// Émile is verified as "Émile Ñuñez" / `emile`, Finn's kind:0 says
-    /// "aquill jr" and Hal's says " " then "Hal". `{X}` stands for X's hex
+    /// "aquill jr", Hal's says " " then "Hal", and Ida's and Jo's say
+    /// "Ada Quill," and "Ada Quill please". `{X}` stands for X's hex
     /// pubkey and `{10 X}` for its first 10 characters; Gil is not a member.
     #[tokio::test]
     async fn send_tags_what_the_desktop_shows_and_refuses_the_rest() {
         let authority = Keys::generate();
-        let keys: Vec<(&str, Keys)> = ["A", "B", "C", "D", "E", "F", "G", "H"]
+        let keys: Vec<(&str, Keys)> = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
             .into_iter()
             .map(|k| (k, Keys::generate()))
             .collect();
@@ -2565,7 +2587,9 @@ mod tests {
             let content = json!({ "display_name": " ", "name": name }).to_string();
             signed(keys, 0, &content, vec![])
         };
-        let members: Vec<String> = ["A", "B", "C", "D", "E", "F", "H"].map(hex).to_vec();
+        let members: Vec<String> = ["A", "B", "C", "D", "E", "F", "H", "I", "J"]
+            .map(hex)
+            .to_vec();
         let mut member_tags = vec![vec!["d", SEND_TEST_CHANNEL]];
         member_tags.extend(members.iter().map(|pk| vec!["p", pk.as_str()]));
         let events = vec![
@@ -2576,6 +2600,8 @@ mod tests {
             kind0("D", "Sam"),
             kind0("F", "aquill jr"),
             kind0("H", "Hal"),
+            kind0("I", "Ada Quill,"),
+            kind0("J", "Ada Quill please"),
             verified_profile(&authority, &hex("A"), "aquill", "Ada Quill"),
             verified_profile(&authority, &hex("E"), "emile", "Émile Ñuñez"),
         ];
@@ -2612,6 +2638,16 @@ mod tests {
             ("hi @Ada Quill", &[], Ok(&["A"])),
             ("hi @Ada Quill ({10 B})", &[], Ok(&["B"])),
             ("@aquill jr", &[], Ok(&["A"])),
+            (
+                "@Ada Quill, please review",
+                &[],
+                Err("'@Ada' would not show as Ada Quill's tag; write @Ada Quill ({A})"),
+            ),
+            (
+                "@Ada Quill please review",
+                &[],
+                Err("write @Ada Quill ({A})"),
+            ),
             ("@AQUILL JR", &[], Ok(&["A"])),
             ("@Hal hi", &[], Ok(&["H"])),
             ("see @aquill.dev nostr:{npub C}", &["C"], Ok(&["C"])),
