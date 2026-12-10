@@ -694,8 +694,13 @@ pub(super) fn validate_repo_id<'a>(owner: &str, repo: &'a str) -> Result<&'a str
 /// - `GIT_NO_REPLACE_OBJECTS=1` — read the objects the repository serves; a
 ///   pushed `refs/replace/*` must not change what a scan or ancestry check sees
 pub(crate) fn harden_git_env(cmd: &mut Command) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "passes the process PATH through to git, not a relay setting"
+    )]
+    let path = std::env::var("PATH").unwrap_or_default();
     cmd.env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("PATH", path)
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -3310,7 +3315,7 @@ mod track_c_tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -6031,7 +6036,7 @@ mod off_mode_precedence_tests {
                     .ok()?,
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -6694,7 +6699,7 @@ mod off_mode_precedence_tests {
                     .expect("pubsub"),
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -6832,7 +6837,7 @@ mod off_mode_precedence_tests {
                     .expect("pubsub"),
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(

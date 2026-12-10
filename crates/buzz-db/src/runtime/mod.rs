@@ -953,12 +953,14 @@ impl DbConfig {
     /// This belongs in `buzz-db` so relay, admin, deletion, and audit writers
     /// share one policy. The separately deployed push gateway owns its own
     /// database and session policy.
-    pub fn with_session_timeouts_from_env(mut self) -> Self {
-        fn parse(key: &str) -> Option<u64> {
-            std::env::var(key)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-        }
+    pub fn with_session_timeouts_from_env(self) -> Self {
+        self.with_session_timeouts(|key| std::env::var(key).ok())
+    }
+
+    /// [`Self::with_session_timeouts_from_env`] over `var`, which returns a
+    /// variable's value when set.
+    pub fn with_session_timeouts(mut self, var: impl Fn(&str) -> Option<String>) -> Self {
+        let parse = |key: &str| var(key).and_then(|value| value.parse::<u64>().ok());
 
         if let Some(value) = parse("BUZZ_DB_LOCK_TIMEOUT_MS") {
             self.lock_timeout_ms = value;

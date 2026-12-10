@@ -25,21 +25,88 @@ pub enum Scope {
     Community,
 }
 
-/// A startup-only env var: read once, parsed by its owner.
-#[derive(Clone, Copy, Debug)]
-pub struct Var {
+/// How a startup setting turns its raw value into `T`.
+pub enum Parse<T: 'static> {
+    /// The default when unset; an unparseable value also falls back to it.
+    Lenient(T, fn(&str) -> Option<T>),
+    /// The default when unset; an unparseable value is a startup error with
+    /// the parser's message.
+    Strict(T, fn(&str) -> Result<T, String>),
+    /// A format the generic parsers can't express: today's own function,
+    /// given exactly what `std::env::var` would return.
+    Custom(fn(Result<String, std::env::VarError>) -> Result<T, String>),
+}
+
+/// A setting read once at startup.
+pub struct Startup<T: 'static> {
     /// Environment variable name.
     pub name: &'static str,
     /// Reference-doc group.
     pub group: &'static str,
-    /// Accepted values, for the doc.
-    pub kind: &'static str,
-    /// Default, for the doc; empty when unset means "not set".
-    pub default: &'static str,
+    /// Parser.
+    pub parse: Parse<T>,
     /// Whether the value is secret; the doc then shows no default.
     pub secret: bool,
     /// One-line description.
     pub doc: &'static str,
+}
+
+/// Object-safe view of a [`Startup`] setting, for the registry and doc.
+pub trait StartupSetting: Send + Sync {
+    /// Environment variable name.
+    fn name(&self) -> &'static str;
+    /// Doc row: group, default, secret, description.
+    fn doc_row(&self) -> (&'static str, String, bool, &'static str);
+}
+
+impl<T: fmt::Debug + Send + Sync + 'static> StartupSetting for Startup<T> {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn doc_row(&self) -> (&'static str, String, bool, &'static str) {
+        let default = match &self.parse {
+            Parse::Lenient(default, _) | Parse::Strict(default, _) => render_debug(default),
+            Parse::Custom(parse) => {
+                parse(Err(std::env::VarError::NotPresent)).map_or_else(|e| e, |v| render_debug(&v))
+            }
+        };
+        (self.group, default, self.secret, self.doc)
+    }
+}
+
+fn render_debug<T: fmt::Debug>(value: &T) -> String {
+    let text = format!("{value:?}");
+    match text.as_str() {
+        "None" | "\"\"" | "[]" | "Err(NotPresent)" => "not set".to_string(),
+        _ => text
+            .strip_prefix("Some(")
+            .and_then(|t| t.strip_suffix(')'))
+            .unwrap_or(&text)
+            .trim_matches('"')
+            .to_string(),
+    }
+}
+
+/// Generic parsers for [`Parse::Lenient`] and [`Parse::Strict`].
+pub mod parse {
+    use std::str::FromStr;
+
+    /// `FromStr` on the raw value.
+    pub fn exact<T: FromStr>(raw: &str) -> Option<T> {
+        raw.parse().ok()
+    }
+    /// `FromStr` on the trimmed value.
+    pub fn trimmed<T: FromStr>(raw: &str) -> Option<T> {
+        raw.trim().parse().ok()
+    }
+    /// A raw value above zero.
+    pub fn positive<T: FromStr + PartialOrd + Default>(raw: &str) -> Option<T> {
+        exact(raw).filter(|v| *v > T::default())
+    }
+    /// A trimmed value above zero.
+    pub fn positive_trimmed<T: FromStr + PartialOrd + Default>(raw: &str) -> Option<T> {
+        trimmed(raw).filter(|v| *v > T::default())
+    }
 }
 
 /// An env var that is no longer read; setting it logs a warning.
@@ -89,6 +156,12 @@ pub struct Live<T: LiveValue> {
     pub group: &'static str,
     /// One-line description.
     pub doc: &'static str,
+}
+
+impl<T: LiveValue> fmt::Debug for Live<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Live").field(&self.key).finish()
+    }
 }
 
 /// Accepts every value.
@@ -153,15 +226,14 @@ impl<T: LiveValue> LiveSetting for Live<T> {
         };
         let primary = env
             .map(|raw| {
-                let value = T::parse_env(utf8(self.env, raw)?)
-                    .map_err(|e| format!("{} {e}", self.env))?;
+                let value =
+                    T::parse_env(utf8(self.env, raw)?).map_err(|e| format!("{} {e}", self.env))?;
                 checked(self.env, value)
             })
             .transpose()?;
         let legacy = match (self.alias, alias) {
             (Some(name), Some(raw)) => {
-                let value =
-                    T::parse_alias(utf8(name, raw)?).map_err(|e| format!("{name} {e}"))?;
+                let value = T::parse_alias(utf8(name, raw)?).map_err(|e| format!("{name} {e}"))?;
                 Some((name, checked(name, value)?))
             }
             _ => None,
@@ -174,7 +246,10 @@ impl<T: LiveValue> LiveSetting for Live<T> {
                 ))
             }
             (Some(a), Some((name, _))) => {
-                warn.push(format!("{name} is deprecated and duplicates {}; remove it", self.env));
+                warn.push(format!(
+                    "{name} is deprecated and duplicates {}; remove it",
+                    self.env
+                ));
                 a
             }
             (None, Some((name, b))) => {
@@ -190,8 +265,8 @@ impl<T: LiveValue> LiveSetting for Live<T> {
 
 /// Every setting a component declares.
 pub struct Registry {
-    /// Startup-only vars.
-    pub startup: &'static [Var],
+    /// Startup-only settings.
+    pub startup: &'static [&'static dyn StartupSetting],
     /// Live settings.
     pub live: &'static [&'static dyn LiveSetting],
     /// Vars no longer read.
@@ -204,7 +279,7 @@ impl Registry {
     pub fn env_names(&self) -> BTreeSet<&'static str> {
         self.startup
             .iter()
-            .map(|v| v.name)
+            .map(|v| v.name())
             .chain(
                 self.live
                     .iter()
@@ -216,7 +291,61 @@ impl Registry {
 
     /// Whether `name` is declared as a startup var or a live env var.
     pub fn declares(&self, name: &str) -> bool {
-        self.startup.iter().any(|v| v.name == name) || self.live.iter().any(|s| s.env() == name)
+        self.startup.iter().any(|v| v.name() == name) || self.live.iter().any(|s| s.env() == name)
+    }
+
+    /// A Markdown reference of every setting, grouped as declared.
+    pub fn render_reference(&self, title: &str, intro: &str) -> String {
+        let cell = |text: &str| text.replace('|', "\\|");
+        let mut out = format!("# {title}\n\n{intro}\n\n## Live settings\n\n");
+        out.push_str(
+            "A provider value wins when it passes the setting's check, then the env \
+             var, then the default.\n\n\
+             | Env var | Provider key | Scope | Type | Default | Description |\n\
+             | --- | --- | --- | --- | --- | --- |\n",
+        );
+        for setting in self.live {
+            let (_, kind, default, doc) = setting.doc_row();
+            let alias = setting
+                .alias()
+                .map(|alias| format!(" (legacy alias `{alias}`)"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "| `{}`{alias} | `{}` | {:?} | {kind} | `{}` | {} |\n",
+                setting.env(),
+                setting.key(),
+                setting.scope(),
+                cell(&default),
+                cell(doc),
+            ));
+        }
+        out.push_str("\n## Startup settings\n\nRead once at startup.\n");
+        let mut groups: Vec<(&str, String)> = Vec::new();
+        for setting in self.startup {
+            let (group, default, secret, doc) = setting.doc_row();
+            let default = if secret {
+                "secret".to_string()
+            } else {
+                format!("`{}`", cell(&default))
+            };
+            let row = format!("| `{}` | {default} | {} |\n", setting.name(), cell(doc));
+            match groups.iter_mut().find(|(name, _)| *name == group) {
+                Some((_, rows)) => rows.push_str(&row),
+                None => groups.push((group, row)),
+            }
+        }
+        for (group, rows) in groups {
+            out.push_str(&format!(
+                "\n### {group}\n\n| Env var | Default | Description |\n| --- | --- | --- |\n{rows}"
+            ));
+        }
+        if !self.retired.is_empty() {
+            out.push_str("\n## Retired\n\nSetting one logs a warning.\n\n");
+            for retired in self.retired {
+                out.push_str(&format!("- `{}`: {}\n", retired.name, retired.note));
+            }
+        }
+        out
     }
 
     /// The live setting with `env` name, if any.
@@ -270,7 +399,12 @@ impl EnvSnapshot {
             .retired
             .iter()
             .filter(|r| raw.contains_key(r.name))
-            .map(|r| format!("{} is no longer read and will be ignored; {}", r.name, r.note))
+            .map(|r| {
+                format!(
+                    "{} is no longer read and will be ignored; {}",
+                    r.name, r.note
+                )
+            })
             .collect();
         let mut live = HashMap::new();
         for setting in registry.live {
@@ -309,10 +443,34 @@ impl EnvSnapshot {
     /// When `name` is not declared.
     pub fn var_os(&self, name: &str) -> Option<OsString> {
         assert!(
-            self.registry.startup.iter().any(|v| v.name == name),
+            self.registry.declares(name),
             "{name} is read but not declared as a startup setting"
         );
         self.raw.get(name).cloned()
+    }
+
+    /// A startup setting's value; the error is a full startup message.
+    ///
+    /// # Panics
+    /// When the setting is not in the registry.
+    pub fn get<T: Clone>(&self, setting: &Startup<T>) -> Result<T, String> {
+        let raw = self.var(setting.name);
+        // Like `std::env::var(..).ok()`: a non-Unicode value reads as unset.
+        match &setting.parse {
+            Parse::Custom(parse) => parse(raw),
+            Parse::Lenient(default, parse) => Ok(raw
+                .ok()
+                .and_then(|raw| parse(&raw))
+                .unwrap_or_else(|| default.clone())),
+            Parse::Strict(default, parse) => raw
+                .ok()
+                .map_or_else(|| Ok(default.clone()), |raw| parse(&raw)),
+        }
+    }
+
+    /// Whether a declared var is set at all.
+    pub fn is_set(&self, name: &str) -> bool {
+        self.var_os(name).is_some()
     }
 
     fn fallback<T: LiveValue>(&self, setting: &Live<T>) -> T {
@@ -521,5 +679,115 @@ impl<E: SettingEnum> LiveValue for Choice<E> {
             .iter()
             .find(|(_, value)| *value == self.0)
             .map_or_else(String::new, |(name, _)| (*name).to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FixedValues, StaticEvaluator, Value};
+
+    static LIMIT: Live<u64> = Live {
+        env: "TEST_LIMIT",
+        alias: Some("TEST_LEGACY_LIMIT"),
+        key: "test.limit",
+        default: 60,
+        scope: Scope::Process,
+        check: |value| value > 0,
+        group: "Test",
+        doc: "A limit.",
+    };
+    static PORT: Startup<u16> = Startup {
+        name: "TEST_PORT",
+        group: "Test",
+        parse: Parse::Lenient(8080, parse::trimmed),
+        secret: false,
+        doc: "A port.",
+    };
+    static REGISTRY: Registry = Registry {
+        startup: &[&PORT],
+        live: &[&LIMIT],
+        retired: &[Retired {
+            name: "TEST_OLD",
+            note: "use TEST_LIMIT",
+        }],
+    };
+
+    fn snapshot(pairs: &[(&str, &str)]) -> Result<EnvSnapshot, String> {
+        EnvSnapshot::from_pairs(&REGISTRY, pairs.iter().copied())
+    }
+
+    fn limit(pairs: &[(&str, &str)], provider: Option<Value>) -> u64 {
+        let values = FixedValues::default();
+        values.set(LIMIT.key, provider);
+        let settings = Settings::new(Arc::new(snapshot(pairs).unwrap()), Arc::new(values));
+        settings.get(&LIMIT, &EvaluationContext::for_process())
+    }
+
+    #[test]
+    fn test_resolution_order_provider_then_env_then_default() {
+        assert_eq!(limit(&[], None), 60);
+        assert_eq!(limit(&[("TEST_LIMIT", "5")], None), 5);
+        assert_eq!(limit(&[("TEST_LIMIT", "5")], Some(Value::Int(7))), 7);
+    }
+
+    #[test]
+    fn test_rejected_provider_value_falls_through_to_env() {
+        assert_eq!(limit(&[("TEST_LIMIT", "5")], Some(Value::Int(0))), 5);
+        assert_eq!(limit(&[("TEST_LIMIT", "5")], Some(Value::Bool(true))), 5);
+    }
+
+    #[test]
+    fn test_alias_alone_equal_or_conflicting() {
+        let warnings = |pairs: &[(&str, &str)]| snapshot(pairs).unwrap().warnings().to_vec();
+        assert_eq!(limit(&[("TEST_LEGACY_LIMIT", "9")], None), 9);
+        assert_eq!(warnings(&[("TEST_LEGACY_LIMIT", "9")]).len(), 1);
+        assert_eq!(
+            warnings(&[("TEST_LIMIT", "9"), ("TEST_LEGACY_LIMIT", "9")]).len(),
+            1
+        );
+        let conflict = snapshot(&[("TEST_LIMIT", "9"), ("TEST_LEGACY_LIMIT", "8")]);
+        assert!(conflict.unwrap_err().contains("disagree"));
+        assert!(snapshot(&[("TEST_LEGACY_LIMIT", "lots")]).is_err());
+        assert!(snapshot(&[("TEST_LIMIT", "0")]).is_err());
+    }
+
+    #[test]
+    fn test_startup_values_never_ask_the_provider() {
+        let env = snapshot(&[("TEST_PORT", " 9000 ")]).unwrap();
+        assert_eq!(env.get(&PORT), Ok(9000));
+        assert_eq!(
+            snapshot(&[("TEST_PORT", "junk")]).unwrap().get(&PORT),
+            Ok(8080)
+        );
+        // A startup read needs no provider at all.
+        let _ = Settings::new(Arc::new(env), Arc::new(StaticEvaluator));
+    }
+
+    #[test]
+    fn test_retired_var_warns() {
+        let env = snapshot(&[("TEST_OLD", "1")]).unwrap();
+        assert!(env.warnings().iter().any(|w| w.contains("TEST_OLD")));
+    }
+
+    #[test]
+    #[should_panic(expected = "not declared")]
+    fn test_undeclared_read_panics() {
+        let _ = snapshot(&[]).unwrap().var("TEST_UNDECLARED");
+    }
+
+    #[test]
+    fn test_reference_lists_every_setting() {
+        let doc = REGISTRY.render_reference("Test", "Intro.");
+        for name in [
+            "TEST_LIMIT",
+            "TEST_LEGACY_LIMIT",
+            "TEST_PORT",
+            "TEST_OLD",
+            "`8080`",
+            "`60`",
+        ] {
+            assert!(doc.contains(name), "{name}: {doc}");
+        }
     }
 }

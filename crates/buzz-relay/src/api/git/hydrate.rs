@@ -488,7 +488,12 @@ async fn run_git(cwd: &Path, args: &[&str]) -> Result<(), HydrateError> {
     // Match transport.rs's harden_git_env semantics for subprocesses: clear
     // user/system git config so behavior is reproducible.
     cmd.env_clear();
-    if let Ok(path) = std::env::var("PATH") {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "passes the process PATH through to git, not a relay setting"
+    )]
+    let path = std::env::var("PATH");
+    if let Ok(path) = path {
         cmd.env("PATH", path);
     }
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");

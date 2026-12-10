@@ -9,7 +9,10 @@
 use buzz_core::{CommunityId, PublicKey};
 
 pub mod settings;
-pub use settings::{Choice, EnvSnapshot, Live, LiveValue, Registry, Retired, Scope, SettingEnum, Settings, Var};
+pub use settings::{
+    Choice, EnvSnapshot, Live, LiveValue, Parse, Registry, Retired, Scope, SettingEnum, Settings,
+    Startup, StartupSetting,
+};
 
 #[cfg(feature = "launchdarkly")]
 /// LaunchDarkly-backed evaluator adapter.
@@ -79,8 +82,7 @@ pub trait FlagEvaluator: Send + Sync {
     fn int_value(&self, key: &str, context: &EvaluationContext, fallback: i64) -> Option<i64>;
 
     /// A string flag's value.
-    fn str_value(&self, key: &str, context: &EvaluationContext, fallback: &str)
-        -> Option<String>;
+    fn str_value(&self, key: &str, context: &EvaluationContext, fallback: &str) -> Option<String>;
 
     /// Whether the provider has its flag values yet. A provider that fetches
     /// them remotely returns `false` until its first data arrives, and
@@ -89,6 +91,77 @@ pub trait FlagEvaluator: Send + Sync {
     /// Providers that hold their values from construction keep this default.
     fn initialized(&self) -> bool {
         true
+    }
+}
+
+/// A provider value, for [`FixedValues`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// A boolean.
+    Bool(bool),
+    /// An integer.
+    Int(i64),
+    /// A string.
+    Str(String),
+}
+
+/// A provider serving values set by key, changeable while in use (tests and
+/// embedding). A key holding a value of another type serves nothing for the
+/// asked type, like a mistyped LaunchDarkly flag.
+#[derive(Debug, Default)]
+pub struct FixedValues(std::sync::Mutex<std::collections::HashMap<String, Value>>);
+
+impl FixedValues {
+    /// Serve `value` for `key`, or nothing when `None`.
+    pub fn set(&self, key: &str, value: Option<Value>) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match value {
+            Some(value) => values.insert(key.to_string(), value),
+            None => values.remove(key),
+        };
+    }
+
+    /// A provider serving these values.
+    pub fn of(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Self {
+        let values = Self::default();
+        for (key, value) in pairs {
+            values.set(key, Some(value));
+        }
+        values
+    }
+
+    fn get(&self, key: &str) -> Option<Value> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned()
+    }
+}
+
+impl FlagEvaluator for FixedValues {
+    fn bool_value(&self, key: &str, _: &EvaluationContext, _: bool) -> Option<bool> {
+        match self.get(key)? {
+            Value::Bool(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn int_value(&self, key: &str, _: &EvaluationContext, _: i64) -> Option<i64> {
+        match self.get(key)? {
+            Value::Int(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn str_value(&self, key: &str, _: &EvaluationContext, _: &str) -> Option<String> {
+        match self.get(key)? {
+            Value::Str(value) => Some(value),
+            _ => None,
+        }
     }
 }
 

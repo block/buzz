@@ -1,20 +1,17 @@
-//! The relay's feature-flag provider, chosen once at startup.
+//! The relay's live settings and their flag provider, chosen once at startup.
 //!
-//! `BUZZ_FEATURE_FLAGS_PROVIDER` selects exactly one evaluator for the life of
+//! `BUZZ_FEATURE_FLAGS_PROVIDER` selects exactly one provider for the life of
 //! the process (see `crates/buzz-feature-flags/README.md`):
 //!
-//! | Value | Evaluator |
-//! |-------|-----------|
-//! | unset, `static` | every flag returns its declared default |
-//! | `environment` | `BUZZ_FEATURE_FLAG_*` values, read once at startup |
+//! | Value | Provider |
+//! |-------|----------|
+//! | unset, `static` | none: every live setting uses its env value or default |
+//! | `environment` | deprecated, same as `static` |
 //! | `launchdarkly` | LaunchDarkly, keyed by `BUZZ_LAUNCHDARKLY_SDK_KEY`, optionally through the Relay Proxy at `BUZZ_LAUNCHDARKLY_RELAY_PROXY_URL` |
-//!
-//! The variable is deliberately outside the `BUZZ_FEATURE_FLAG_` namespace the
-//! environment evaluator reads, so it can never be mistaken for a flag.
 //!
 //! Local configuration errors (an unknown provider, a missing SDK key, a
 //! malformed proxy URL) fail startup. LaunchDarkly itself being unreachable
-//! does not: the relay starts on declared defaults and the SDK keeps
+//! does not: the relay starts on env values and defaults, and the SDK keeps
 //! connecting in the background, because no safety invariant may depend on
 //! remote flag availability. After LaunchDarkly first delivers data, a lost
 //! connection leaves its last-known values in force until it reconnects.
@@ -22,17 +19,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use buzz_core::CommunityId;
 use buzz_feature_flags::launchdarkly::{LaunchDarklyEvaluator, LaunchDarklyRuntimeConfig};
-use buzz_feature_flags::{EnvironmentEvaluator, FlagEvaluator, StaticEvaluator};
+use buzz_feature_flags::{
+    EnvSnapshot, EvaluationContext, FlagEvaluator, Live, LiveValue, Settings, Startup,
+    StaticEvaluator,
+};
+#[cfg(test)]
+use buzz_feature_flags::{FixedValues, Value};
 use tracing::{info, warn};
 
-/// Environment variable naming the provider.
-pub const PROVIDER_ENV: &str = "BUZZ_FEATURE_FLAGS_PROVIDER";
-const SDK_KEY_ENV: &str = "BUZZ_LAUNCHDARKLY_SDK_KEY";
-const RELAY_PROXY_ENV: &str = "BUZZ_LAUNCHDARKLY_RELAY_PROXY_URL";
+use crate::settings::{self as declared, RELAY_SETTINGS};
 
 /// How long startup waits for LaunchDarkly's first flag data before serving
-/// on declared defaults.
+/// on env values and defaults.
 const LAUNCHDARKLY_START_WAIT: Duration = Duration::from_secs(3);
 
 /// How long shutdown waits for LaunchDarkly's final analytics flush. The flush
@@ -40,70 +40,68 @@ const LAUNCHDARKLY_START_WAIT: Duration = Duration::from_secs(3);
 /// spend the pod's termination grace.
 const LAUNCHDARKLY_CLOSE_WAIT: Duration = Duration::from_secs(2);
 
-/// The provider selected by [`PROVIDER_ENV`].
+/// The provider selected by `BUZZ_FEATURE_FLAGS_PROVIDER`.
 #[derive(Debug)]
 enum Provider {
     Static,
-    Environment,
     LaunchDarkly(LaunchDarklyRuntimeConfig),
 }
 
-/// Parse the provider from `get`, which reads one environment variable.
-fn provider_from(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Provider> {
-    let value = get(PROVIDER_ENV).unwrap_or_default();
-    match value.trim() {
-        "" | "static" => Ok(Provider::Static),
-        "environment" => Ok(Provider::Environment),
-        "launchdarkly" => {
-            let sdk_key = get(SDK_KEY_ENV)
-                .filter(|key| !key.trim().is_empty())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("{PROVIDER_ENV}=launchdarkly requires {SDK_KEY_ENV}")
-                })?;
-            let mut config = LaunchDarklyRuntimeConfig::new(sdk_key);
-            if let Some(endpoint) = get(RELAY_PROXY_ENV).filter(|url| !url.trim().is_empty()) {
-                config = config.with_relay_proxy_endpoint(endpoint);
+fn provider_from(env: &EnvSnapshot) -> anyhow::Result<Provider> {
+    let get = |setting| env.get(setting).map_err(anyhow::Error::msg);
+    match get(&declared::FEATURE_FLAGS_PROVIDER)?.as_deref() {
+        None | Some("static") => Ok(Provider::Static),
+        Some("environment") => {
+            warn!(
+                "BUZZ_FEATURE_FLAGS_PROVIDER=environment is deprecated and now means static: \
+                 live settings read their own env vars; remove it"
+            );
+            Ok(Provider::Static)
+        }
+        Some("launchdarkly") => {
+            let sdk_key = get(&declared::LAUNCHDARKLY_SDK_KEY)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "BUZZ_FEATURE_FLAGS_PROVIDER=launchdarkly requires BUZZ_LAUNCHDARKLY_SDK_KEY"
+                )
+            })?;
+            let mut config = LaunchDarklyRuntimeConfig::new(sdk_key.into_owned());
+            if let Some(endpoint) = get(&declared::LAUNCHDARKLY_RELAY_PROXY_URL)? {
+                config = config.with_relay_proxy_endpoint(endpoint.into_owned());
             }
             Ok(Provider::LaunchDarkly(config))
         }
-        other => anyhow::bail!(
-            "{PROVIDER_ENV}={other:?} is not a feature flag provider; \
-             use static, environment, or launchdarkly"
+        Some(other) => anyhow::bail!(
+            "BUZZ_FEATURE_FLAGS_PROVIDER={other:?} is not a feature flag provider; \
+             use static or launchdarkly"
         ),
     }
 }
 
-/// The process's one flag evaluator, plus the concrete handle its provider
+/// The process's live settings, plus the concrete handle their provider
 /// needs for diagnostics and shutdown.
 pub struct FeatureFlags {
-    evaluator: Arc<dyn FlagEvaluator>,
+    settings: Settings,
     provider: &'static str,
-    environment: Option<Arc<EnvironmentEvaluator>>,
     launchdarkly: Option<Arc<LaunchDarklyEvaluator>>,
 }
 
 impl FeatureFlags {
-    /// Build the provider [`PROVIDER_ENV`] selects. Fails only on local
+    /// Build the provider the snapshot selects. Fails only on local
     /// configuration errors; see the module docs.
-    pub async fn from_env() -> anyhow::Result<Self> {
-        let provider = provider_from(|name| std::env::var(name).ok())?;
-        let flags = Self::build(provider, LAUNCHDARKLY_START_WAIT).await?;
+    pub async fn from_snapshot(env: Arc<EnvSnapshot>) -> anyhow::Result<Self> {
+        let provider = provider_from(&env)?;
+        let flags = Self::build(env, provider, LAUNCHDARKLY_START_WAIT).await?;
         info!(provider = flags.provider, "feature flag provider selected");
         Ok(flags)
     }
 
-    async fn build(provider: Provider, start_wait: Duration) -> anyhow::Result<Self> {
+    async fn build(
+        env: Arc<EnvSnapshot>,
+        provider: Provider,
+        start_wait: Duration,
+    ) -> anyhow::Result<Self> {
         Ok(match provider {
-            Provider::Static => Self::from_evaluator("static", Arc::new(StaticEvaluator)),
-            Provider::Environment => {
-                let owner = Arc::new(EnvironmentEvaluator::from_process_environment());
-                Self {
-                    evaluator: owner.clone(),
-                    provider: "environment",
-                    environment: Some(owner),
-                    launchdarkly: None,
-                }
-            }
+            Provider::Static => Self::new(env, "static", Arc::new(StaticEvaluator)),
             Provider::LaunchDarkly(config) => {
                 let owner = Arc::new(
                     LaunchDarklyEvaluator::from_runtime_config(config)
@@ -112,54 +110,76 @@ impl FeatureFlags {
                 if let Err(error) = owner.start_with_default_executor_and_wait(start_wait).await {
                     warn!(
                         %error,
-                        "LaunchDarkly has not delivered flags; serving declared defaults until it does"
+                        "LaunchDarkly has not delivered flags; serving env values and defaults until it does"
                     );
                 }
                 Self {
-                    evaluator: owner.clone(),
+                    settings: Settings::new(env, owner.clone()),
                     provider: "launchdarkly",
-                    environment: None,
                     launchdarkly: Some(owner),
                 }
             }
         })
     }
 
-    /// Flags backed by `evaluator` alone (tests, embedding).
-    pub fn from_evaluator(provider: &'static str, evaluator: Arc<dyn FlagEvaluator>) -> Self {
+    fn new(
+        env: Arc<EnvSnapshot>,
+        provider: &'static str,
+        evaluator: Arc<dyn FlagEvaluator>,
+    ) -> Self {
         Self {
-            evaluator,
+            settings: Settings::new(env, evaluator),
             provider,
-            environment: None,
             launchdarkly: None,
         }
     }
 
-    /// The evaluator every consumer shares.
-    pub fn evaluator(&self) -> &dyn FlagEvaluator {
-        self.evaluator.as_ref()
+    /// Settings backed by `evaluator` over an empty environment (tests,
+    /// embedding).
+    pub fn from_evaluator(provider: &'static str, evaluator: Arc<dyn FlagEvaluator>) -> Self {
+        Self::with_env(provider, evaluator, [])
     }
 
-    /// A handle to the shared evaluator, for consumers that outlive a borrow
-    /// (the search service reads `buzz.relay.search.backend` on every search).
-    pub fn shared_evaluator(&self) -> Arc<dyn FlagEvaluator> {
-        Arc::clone(&self.evaluator)
+    /// Settings backed by `evaluator` over these env pairs (tests).
+    pub fn with_env<'a>(
+        provider: &'static str,
+        evaluator: Arc<dyn FlagEvaluator>,
+        pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        let env = EnvSnapshot::from_pairs(&RELAY_SETTINGS, pairs).expect("test env must load");
+        Self::new(Arc::new(env), provider, evaluator)
     }
 
-    /// Report provider health after a round of evaluations: log malformed
-    /// environment values once each, and publish whether the provider has
-    /// initialized (`buzz_feature_flags_ready`). It does not track the
-    /// connection afterwards: an initialized LaunchDarkly client keeps serving
-    /// its last-known values through an outage.
+    /// The live settings every consumer shares.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// A startup setting whose parser never fails, such as a process setting.
+    pub fn startup<T: Clone>(&self, setting: &Startup<T>) -> T {
+        self.settings
+            .snapshot()
+            .get(setting)
+            .unwrap_or_else(|error| unreachable!("{} always parses: {error}", setting.name))
+    }
+
+    /// A community-scoped live setting's value for `community`.
+    pub fn for_community<T: LiveValue>(&self, setting: &Live<T>, community: CommunityId) -> T {
+        self.settings
+            .get(setting, &EvaluationContext::for_community(community))
+    }
+
+    /// Flags serving exactly `values`, over an empty environment.
+    #[cfg(test)]
+    pub fn fixed(values: impl IntoIterator<Item = (&'static str, Value)>) -> Self {
+        Self::from_evaluator("test", Arc::new(FixedValues::of(values)))
+    }
+
+    /// Publish whether the provider has initialized
+    /// (`buzz_feature_flags_ready`). It does not track the connection
+    /// afterwards: an initialized LaunchDarkly client keeps serving its
+    /// last-known values through an outage.
     pub fn report(&self) {
-        if let Some(environment) = &self.environment {
-            for diagnostic in environment.take_diagnostics() {
-                warn!(
-                    ?diagnostic,
-                    "malformed feature flag environment value; using its default"
-                );
-            }
-        }
         let ready = self
             .launchdarkly
             .as_ref()
@@ -210,14 +230,17 @@ impl FeatureFlags {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+
+    const PROVIDER_ENV: &str = "BUZZ_FEATURE_FLAGS_PROVIDER";
+    const SDK_KEY_ENV: &str = "BUZZ_LAUNCHDARKLY_SDK_KEY";
+    const RELAY_PROXY_ENV: &str = "BUZZ_LAUNCHDARKLY_RELAY_PROXY_URL";
+
+    fn snapshot(pairs: &[(&str, &str)]) -> Arc<EnvSnapshot> {
+        Arc::new(EnvSnapshot::from_pairs(&RELAY_SETTINGS, pairs.iter().copied()).expect("loads"))
+    }
 
     fn parse(pairs: &[(&str, &str)]) -> anyhow::Result<Provider> {
-        let env: HashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        provider_from(|name| env.get(name).cloned())
+        provider_from(&snapshot(pairs))
     }
 
     #[test]
@@ -227,9 +250,10 @@ mod tests {
             parse(&[(PROVIDER_ENV, "static")]),
             Ok(Provider::Static)
         ));
+        // The retired environment provider is accepted and means static.
         assert!(matches!(
             parse(&[(PROVIDER_ENV, " environment ")]),
-            Ok(Provider::Environment)
+            Ok(Provider::Static)
         ));
         // An SDK key alone never selects LaunchDarkly.
         assert!(matches!(
@@ -295,16 +319,16 @@ mod tests {
             (RELAY_PROXY_ENV, "http://127.0.0.1:9"),
         ])
         .expect("valid configuration");
-        let flags = FeatureFlags::build(provider, Duration::from_millis(50))
+        let flags = FeatureFlags::build(snapshot(&[]), provider, Duration::from_millis(50))
             .await
             .expect("an unreachable provider must not fail startup");
-        let flag = buzz_feature_flags::IntegerFlag::new("buzz.relay.concurrency.auth", 0);
         assert_eq!(
-            flags
-                .evaluator()
-                .evaluate_int(flag, &buzz_feature_flags::EvaluationContext::for_process()),
+            flags.settings().get(
+                &declared::AUTH_CAP,
+                &buzz_feature_flags::EvaluationContext::for_process()
+            ),
             0,
-            "an uninitialized provider serves the declared default"
+            "an uninitialized provider serves the default"
         );
         flags.close().await;
     }
@@ -328,14 +352,14 @@ mod tests {
             (RELAY_PROXY_ENV, &format!("http://{address}")),
         ])
         .expect("valid configuration");
-        let flags = FeatureFlags::build(provider, Duration::from_millis(50))
+        let flags = FeatureFlags::build(snapshot(&[]), provider, Duration::from_millis(50))
             .await
             .expect("a hanging provider must not fail startup");
         // An evaluation queues an analytics event for the final flush.
-        let flag = buzz_feature_flags::IntegerFlag::new("buzz.relay.concurrency.auth", 0);
-        flags
-            .evaluator()
-            .evaluate_int(flag, &buzz_feature_flags::EvaluationContext::for_process());
+        flags.settings().get(
+            &declared::AUTH_CAP,
+            &buzz_feature_flags::EvaluationContext::for_process(),
+        );
 
         let started = std::time::Instant::now();
         flags.close_within(Duration::from_millis(200)).await;
@@ -354,7 +378,9 @@ mod tests {
             (RELAY_PROXY_ENV, "ld-proxy.example.org"),
         ])
         .expect("parses");
-        let Err(error) = FeatureFlags::build(provider, Duration::from_millis(50)).await else {
+        let Err(error) =
+            FeatureFlags::build(snapshot(&[]), provider, Duration::from_millis(50)).await
+        else {
             panic!("a relative proxy URL must fail startup");
         };
         assert!(

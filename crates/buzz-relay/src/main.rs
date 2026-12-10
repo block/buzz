@@ -24,6 +24,7 @@ use buzz_relay::lifecycle::{BootTracker, LifecycleReason, StartupPhase};
 use buzz_relay::metrics as relay_metrics;
 use buzz_relay::process_env;
 use buzz_relay::router::{build_health_router, build_router};
+use buzz_relay::settings;
 use buzz_relay::startup_steps::{StartupStep, StepTimer};
 use buzz_relay::state::AppState;
 use buzz_relay::storage_sweep;
@@ -239,18 +240,27 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             .with_filter(tracing_subscriber::filter::LevelFilter::OFF)
     });
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "read before logging starts, so before the settings snapshot"
+    )]
+    let rust_log = std::env::var("RUST_LOG").ok();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "read before logging starts, so before the settings snapshot"
+    )]
+    let otel_filter = std::env::var("BUZZ_OTEL_FILTER").ok();
     tracing_subscriber::registry()
         .with(
             fmt::layer()
                 .json()
                 .event_format(trace_context_lookup.json_formatter(otel_enabled))
-                .with_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref())),
+                .with_filter(log_filter(rust_log.as_deref())),
         )
-        .with(otel_layer.map(|layer| {
-            layer.with_filter(telemetry::otel_filter(
-                std::env::var("BUZZ_OTEL_FILTER").ok().as_deref(),
-            ))
-        }))
+        .with(
+            otel_layer
+                .map(|layer| layer.with_filter(telemetry::otel_filter(otel_filter.as_deref()))),
+        )
         .with(trace_context_lookup_layer)
         .init();
 
@@ -271,8 +281,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     info!("Starting buzz-relay");
 
-    let (next_boot, config) = boot
-        .run_required(StartupPhase::ConfigLoad, Config::from_env, |_error| {
+    let (next_boot, (env, config)) = boot
+        .run_required(StartupPhase::ConfigLoad, load_config, |_error| {
             LifecycleReason::ConfigInvalid
         })
         .map_err(|error| {
@@ -308,10 +318,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         "NIP-FI config loaded"
     );
 
-    let usage_interval_secs = usage_metrics_interval_secs();
+    let usage_interval_secs = process_setting(&env, &settings::USAGE_METRICS_INTERVAL_SECS);
     let metrics_refresh_interval_secs =
         usage_interval_secs.max(config.partition_audit_interval.as_secs());
-    let usage_idle_timeout_secs = usage_metrics_idle_timeout_secs(metrics_refresh_interval_secs);
+    let usage_idle_timeout_secs = process_env::usage_metrics_idle_timeout_secs(
+        env.var(settings::USAGE_METRICS_IDLE_TIMEOUT_SECS.name)
+            .ok()
+            .as_deref(),
+        metrics_refresh_interval_secs,
+    );
     let dependency_sample_completion_republish_interval =
         buzz_relay::readiness::dependency_sample_completion_republish_interval(
             usage_idle_timeout_secs,
@@ -338,7 +353,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     );
 
     // Before the database: a provider misconfiguration fails startup at once.
-    let feature_flags = Arc::new(buzz_relay::feature_flags::FeatureFlags::from_env().await?);
+    let feature_flags =
+        Arc::new(buzz_relay::feature_flags::FeatureFlags::from_snapshot(Arc::clone(&env)).await?);
 
     let db_defaults = DbConfig::default();
     let db_config = DbConfig {
@@ -361,7 +377,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             .unwrap_or(db_defaults.max_lifetime_jitter_secs),
         ..db_defaults
     }
-    .with_session_timeouts_from_env();
+    .with_session_timeouts(|name| env.var(name).ok());
     let step = StepTimer::start(StartupStep::DbConnect);
     let db = Db::new(&db_config).await.map_err(|e| {
         error!("Failed to connect to Postgres: {e}");
@@ -382,7 +398,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("Postgres connected");
     }
 
-    let auto_migrate = process_env::opt_in(std::env::var("BUZZ_AUTO_MIGRATE").ok().as_deref());
+    let auto_migrate = process_setting(&env, &settings::AUTO_MIGRATE);
     if auto_migrate {
         let step = StepTimer::start(StartupStep::DbMigrate);
         db.migrate().await.map_err(|e| {
@@ -653,7 +669,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             .await
     });
 
-    let auth = AuthService::new(config.auth.clone());
+    let auth = AuthService::new();
 
     // Postgres FTS: the searchable row IS the persisted event row (its
     // `tsvector` column is populated by the `insert_event` write), so there is
@@ -684,7 +700,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         Some(index) => SearchService::with_opensearch_switch(
             search_store,
             index.clone(),
-            feature_flags.shared_evaluator(),
+            search_backend_getter(&feature_flags),
         )
         // The registry is read from the primary: deleting a replaced index
         // waits out the search cache, not a replica's lag.
@@ -809,19 +825,17 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Data backfill definitions (docs/data-backfills.md), shared by the
     // worker and the operator API. A duplicate stable ID fails startup.
     app_state.backfills = Arc::new(
-        buzz_relay::backfill::registrations(process_env::opt_in(
-            std::env::var("BUZZ_EXAMPLE_BACKFILL").ok().as_deref(),
-        ))
-        .and_then(|registrations| {
-            buzz_relay::backfill::Catalog::new(
-                registrations,
-                process_env::opt_in(std::env::var("BUZZ_AUTOMATIC_BACKFILLS").ok().as_deref()),
-            )
-        })
-        .map_err(|e| {
-            error!("Backfill startup failed: {e:#}");
-            anyhow::anyhow!("Backfill startup failed: {e:#}")
-        })?,
+        buzz_relay::backfill::registrations(process_setting(&env, &settings::EXAMPLE_BACKFILL))
+            .and_then(|registrations| {
+                buzz_relay::backfill::Catalog::new(
+                    registrations,
+                    process_setting(&env, &settings::AUTOMATIC_BACKFILLS),
+                )
+            })
+            .map_err(|e| {
+                error!("Backfill startup failed: {e:#}");
+                anyhow::anyhow!("Backfill startup failed: {e:#}")
+            })?,
     );
     let state = Arc::new(app_state);
     // Concurrency caps follow their flags from the first request: apply them
@@ -952,13 +966,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // the manifest-pointer protocol. This is a deployment gate, not a proof.
     // It runs before the mesh boots so a pod that fails it never publishes a
     // mesh ready record for peers to dial.
-    if process_env::git_conformance_probe(
-        std::env::var("BUZZ_GIT_CONFORMANCE_PROBE").ok().as_deref(),
-    ) {
-        let race_width =
-            process_env::git_probe_writers(std::env::var("BUZZ_GIT_PROBE_WRITERS").ok().as_deref());
-        let race_rounds =
-            process_env::git_probe_rounds(std::env::var("BUZZ_GIT_PROBE_ROUNDS").ok().as_deref());
+    if process_setting(&env, &settings::GIT_CONFORMANCE_PROBE) {
+        let race_width = process_setting(&env, &settings::GIT_PROBE_WRITERS);
+        let race_rounds = process_setting(&env, &settings::GIT_PROBE_ROUNDS);
         let cfg = buzz_relay::api::git::store::ProbeConfig {
             race_width,
             race_rounds,
@@ -991,6 +1001,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let step = StepTimer::start(StartupStep::MeshBoot);
     if let Some(handle) = buzz_relay::mesh_boot::boot_mesh(
         &state.config,
+        &env,
         state.redis_pool.clone(),
         state.db.clone(),
         &state.relay_keypair,
@@ -1043,9 +1054,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS (default 72; 0 turns it off). It
     // runs in the background so startup does not wait on it; replicas that
     // race on one channel are fenced by its replacement locks.
-    let discovery_lookback_hours = buzz_relay::handlers::discovery_repair::lookback_hours_from_env(
-        std::env::var("BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS"),
-    );
+    let discovery_lookback_hours =
+        process_setting(&env, &settings::DISCOVERY_REPAIR_LOOKBACK_HOURS);
     info!(
         lookback_hours = discovery_lookback_hours,
         enabled = discovery_lookback_hours > 0,
@@ -1070,7 +1080,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // deployment's community that lacks any of them (e.g. seeded via direct
     // SQL inserts). Only runs when BUZZ_RECONCILE_CHANNELS is set (dev/CI);
     // production relays use the lookback sweep above.
-    if process_env::reconcile_channels(std::env::var("BUZZ_RECONCILE_CHANNELS").ok().as_deref()) {
+    if process_setting(&env, &settings::RECONCILE_CHANNELS) {
         let reconcile_state = Arc::clone(&state);
         tokio::spawn(async move {
             // Resolve the deployment's community from the configured relay URL
@@ -1130,9 +1140,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // together with the workflow engine in a future multi-pod coordination pass.
     {
         let reaper_state = Arc::clone(&state);
-        let reaper_interval_secs = process_env::reaper_interval_secs(
-            std::env::var("BUZZ_REAPER_INTERVAL_SECS").ok().as_deref(),
-        );
+        let reaper_interval_secs = process_setting(&env, &settings::REAPER_INTERVAL_SECS);
         tokio::spawn(async move {
             info!(
                 interval_secs = reaper_interval_secs,
@@ -1310,16 +1318,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // column: only the pod that wins the atomic claim publishes.
     {
         let scheduler_state = Arc::clone(&state);
-        let scheduler_interval_secs = process_env::reminder_scheduler_interval_secs(
-            std::env::var("SPROUT_REMINDER_SCHEDULER_INTERVAL_SECS")
-                .ok()
-                .as_deref(),
-        );
-        let scheduler_batch_limit = process_env::reminder_scheduler_batch_limit(
-            std::env::var("SPROUT_REMINDER_SCHEDULER_BATCH_LIMIT")
-                .ok()
-                .as_deref(),
-        );
+        let scheduler_interval_secs =
+            process_setting(&env, &settings::REMINDER_SCHEDULER_INTERVAL_SECS);
+        let scheduler_batch_limit =
+            process_setting(&env, &settings::REMINDER_SCHEDULER_BATCH_LIMIT);
         tokio::spawn(async move {
             info!(
                 interval_secs = scheduler_interval_secs,
@@ -1507,11 +1509,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // so missed archive commands still converge without a global DB scan.
     {
         let lifecycle_state = Arc::clone(&state);
-        let interval_secs = process_env::community_revalidate_interval_secs(
-            std::env::var("BUZZ_COMMUNITY_REVALIDATE_INTERVAL_SECS")
-                .ok()
-                .as_deref(),
-        );
+        let interval_secs = process_setting(&env, &settings::COMMUNITY_REVALIDATE_INTERVAL_SECS);
         let cancel = lifecycle_state.community_revalidator_cancel.clone();
         tokio::spawn(run_community_revalidator(
             lifecycle_state,
@@ -1592,11 +1590,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // the shared Redis command connection.
     {
         let pool_state = Arc::clone(&state);
-        let interval_secs = process_env::pool_metrics_interval_secs(
-            std::env::var("BUZZ_POOL_METRICS_INTERVAL_SECS")
-                .ok()
-                .as_deref(),
-        );
+        let interval_secs = process_setting(&env, &settings::POOL_METRICS_INTERVAL_SECS);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
             loop {
@@ -2619,21 +2613,13 @@ async fn join_workers(
     }
 }
 
-fn usage_metrics_interval_secs() -> u64 {
-    process_env::usage_metrics_interval_secs(
-        std::env::var("BUZZ_USAGE_METRICS_INTERVAL_SECS")
-            .ok()
-            .as_deref(),
-    )
-}
-
-fn usage_metrics_idle_timeout_secs(interval_secs: u64) -> u64 {
-    process_env::usage_metrics_idle_timeout_secs(
-        std::env::var("BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS")
-            .ok()
-            .as_deref(),
-        interval_secs,
-    )
+/// A process setting's value: its `process_env` parser never fails.
+fn process_setting<T: Clone>(
+    env: &buzz_feature_flags::EnvSnapshot,
+    setting: &buzz_feature_flags::Startup<T>,
+) -> T {
+    env.get(setting)
+        .unwrap_or_else(|error| unreachable!("process settings always parse: {error}"))
 }
 
 /// Refresh the exporter recency for legacy event-driven gauges without changing
@@ -2735,9 +2721,7 @@ async fn run_usage_metrics_tick(
 
 /// Read worker storage snapshots only on the existing leader metrics tick.
 async fn run_storage_sweep_tick(state: &AppState) {
-    static MODE: std::sync::OnceLock<storage_sweep::StorageMetricsMode> =
-        std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(storage_sweep::StorageMetricsMode::from_env);
+    let mode = state.feature_flags.startup(&settings::STORAGE_METRICS);
     if let Err(error) =
         storage_sweep::run_storage_metrics_tick(&state.db, &state.storage_sweep, mode).await
     {
@@ -4448,4 +4432,30 @@ mod composition_tests {
             &captured[..captured.len().min(500)]
         );
     }
+}
+
+/// Load the environment once; config and settings both read this snapshot.
+fn load_config(
+) -> Result<(Arc<buzz_feature_flags::EnvSnapshot>, Config), buzz_relay::config::ConfigError> {
+    let env = buzz_relay::config::load_env()?;
+    let config = Config::from_snapshot(&env)?;
+    Ok((env, config))
+}
+
+/// Read the live search backend mode and shadow sample percent on each query.
+fn search_backend_getter(
+    feature_flags: &Arc<buzz_relay::feature_flags::FeatureFlags>,
+) -> buzz_search::BackendGetter {
+    use settings::{BackendMode, SEARCH_BACKEND_MODE, SEARCH_SHADOW_SAMPLE_PERCENT};
+    let flags = Arc::clone(feature_flags);
+    Arc::new(move || {
+        let context = buzz_feature_flags::EvaluationContext::for_process();
+        let settings = flags.settings();
+        let mode = match settings.get(&SEARCH_BACKEND_MODE, &context).0 {
+            BackendMode::Postgres => buzz_search::BackendSetting::Postgres,
+            BackendMode::Shadow => buzz_search::BackendSetting::Shadow,
+            BackendMode::OpenSearch => buzz_search::BackendSetting::OpenSearch,
+        };
+        (mode, settings.get(&SEARCH_SHADOW_SAMPLE_PERCENT, &context))
+    })
 }

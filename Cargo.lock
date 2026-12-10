@@ -1932,7 +1932,6 @@ dependencies = [
  "axum",
  "buzz-core",
  "buzz-db",
- "buzz-feature-flags",
  "buzz-search",
  "chrono",
  "hex",

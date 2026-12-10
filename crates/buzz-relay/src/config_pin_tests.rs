@@ -8,6 +8,11 @@
 
 use super::*;
 
+use std::sync::Arc;
+
+use buzz_core::CommunityId;
+use buzz_feature_flags::{EvaluationContext, Live, Settings, StaticEvaluator};
+
 /// Every env var `Config::from_env` reads. Each scenario starts from all of
 /// them unset.
 const CONFIG_VARS: &[&str] = &[
@@ -405,7 +410,7 @@ fn sigv4_explicit_region() -> Vec<(&'static str, String)> {
 
 /// Run `from_env` with exactly `vars` set and every other config var unset,
 /// restoring the previous environment afterwards.
-fn load(vars: &[(&str, String)]) -> Result<Config, ConfigError> {
+fn load(vars: &[(&str, String)]) -> Result<(Config, Settings), ConfigError> {
     let saved: Vec<_> = CONFIG_VARS
         .iter()
         .map(|name| (*name, std::env::var_os(name)))
@@ -420,7 +425,10 @@ fn load(vars: &[(&str, String)]) -> Result<Config, ConfigError> {
         );
         std::env::set_var(name, value);
     }
-    let result = Config::from_env();
+    let result = load_env().and_then(|env| {
+        let config = Config::from_snapshot(&env)?;
+        Ok((config, Settings::new(env, Arc::new(StaticEvaluator))))
+    });
     for (name, value) in saved {
         match value {
             Some(value) => std::env::set_var(name, value),
@@ -439,7 +447,7 @@ fn opt<T: ToString>(value: &Option<T>) -> String {
 
 /// One rendered entry per `Config` field. The exhaustive destructure makes a
 /// new field a compile error here until it is pinned.
-fn pinned(config: &Config) -> Vec<(&'static str, String)> {
+fn pinned(config: &Config, settings: &Settings) -> Vec<(&'static str, String)> {
     let Config {
         bind_addr,
         database_url,
@@ -463,7 +471,6 @@ fn pinned(config: &Config) -> Vec<(&'static str, String)> {
         max_frame_bytes,
         slow_client_grace_limit,
         client_ip_header,
-        auth,
         require_auth_token,
         buzz_v1_enabled,
         membership_snapshot_enabled,
@@ -527,7 +534,8 @@ fn pinned(config: &Config) -> Vec<(&'static str, String)> {
         nip_fi_changes,
         nip_fi_resolver_bounds,
     } = config;
-    let rl = &auth.rate_limits;
+    let community = EvaluationContext::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
+    let limit = |setting: &Live<u64>| settings.get(setting, &community).to_string();
     let mut listeners: Vec<_> = operator_listener_delivery_urls
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
@@ -588,35 +596,23 @@ fn pinned(config: &Config) -> Vec<(&'static str, String)> {
         ("client_ip_header", opt(client_ip_header)),
         (
             "rate_limits.human_messages_per_min",
-            rl.human_messages_per_min.to_string(),
+            limit(&crate::settings::HUMAN_MESSAGES_PER_MIN),
         ),
         (
             "rate_limits.gif_searches_per_min",
-            rl.gif_searches_per_min.to_string(),
+            limit(&crate::settings::GIF_SEARCHES_PER_MIN),
         ),
         (
             "rate_limits.human_api_calls_per_min",
-            rl.human_api_calls_per_min.to_string(),
+            limit(&crate::settings::HUMAN_API_CALLS_PER_MIN),
         ),
         (
             "rate_limits.human_ws_events_per_sec",
-            rl.human_ws_events_per_sec.to_string(),
+            limit(&crate::settings::HUMAN_WS_EVENTS_PER_SEC),
         ),
         (
             "rate_limits.agent_standard_messages_per_min",
-            rl.agent_standard_messages_per_min.to_string(),
-        ),
-        (
-            "rate_limits.agent_standard_api_calls_per_min",
-            rl.agent_standard_api_calls_per_min.to_string(),
-        ),
-        (
-            "rate_limits.agent_elevated_messages_per_min",
-            rl.agent_elevated_messages_per_min.to_string(),
-        ),
-        (
-            "rate_limits.agent_platform_messages_per_min",
-            rl.agent_platform_messages_per_min.to_string(),
+            limit(&crate::settings::AGENT_STANDARD_MESSAGES_PER_MIN),
         ),
         ("require_auth_token", require_auth_token.to_string()),
         ("buzz_v1_enabled", buzz_v1_enabled.to_string()),
@@ -790,8 +786,8 @@ fn pinned(config: &Config) -> Vec<(&'static str, String)> {
 
 /// Load `vars` and render the result with temp paths scrubbed.
 fn render(dirs: &Dirs, vars: &[(&str, String)]) -> Vec<String> {
-    let config = load(vars).unwrap_or_else(|e| panic!("scenario must load: {e}"));
-    pinned(&config)
+    let (config, settings) = load(vars).unwrap_or_else(|e| panic!("scenario must load: {e}"));
+    pinned(&config, &settings)
         .into_iter()
         .map(|(name, value)| dirs.scrub(format!("{name}={value}")))
         .collect()
@@ -937,9 +933,6 @@ rate_limits.gif_searches_per_min=30
 rate_limits.human_api_calls_per_min=300
 rate_limits.human_ws_events_per_sec=10
 rate_limits.agent_standard_messages_per_min=120
-rate_limits.agent_standard_api_calls_per_min=600
-rate_limits.agent_elevated_messages_per_min=300
-rate_limits.agent_platform_messages_per_min=600
 require_auth_token=false
 buzz_v1_enabled=false
 membership_snapshot_enabled=false
@@ -1043,9 +1036,6 @@ rate_limits.gif_searches_per_min=105
 rate_limits.human_api_calls_per_min=106
 rate_limits.human_ws_events_per_sec=108
 rate_limits.agent_standard_messages_per_min=104
-rate_limits.agent_standard_api_calls_per_min=103
-rate_limits.agent_elevated_messages_per_min=101
-rate_limits.agent_platform_messages_per_min=102
 require_auth_token=true
 buzz_v1_enabled=true
 membership_snapshot_enabled=true
@@ -1149,9 +1139,6 @@ rate_limits.gif_searches_per_min=30
 rate_limits.human_api_calls_per_min=300
 rate_limits.human_ws_events_per_sec=10
 rate_limits.agent_standard_messages_per_min=120
-rate_limits.agent_standard_api_calls_per_min=600
-rate_limits.agent_elevated_messages_per_min=300
-rate_limits.agent_platform_messages_per_min=600
 require_auth_token=false
 buzz_v1_enabled=false
 membership_snapshot_enabled=false

@@ -174,12 +174,7 @@ impl FlagEvaluator for LaunchDarklyEvaluator {
         strict_f64_to_i64(detail.value?)
     }
 
-    fn str_value(
-        &self,
-        key: &str,
-        context: &EvaluationContext,
-        fallback: &str,
-    ) -> Option<String> {
+    fn str_value(&self, key: &str, context: &EvaluationContext, fallback: &str) -> Option<String> {
         let context = launchdarkly_context(context).ok()?;
         let detail = self
             .client
@@ -347,12 +342,18 @@ mod tests {
         let context = EvaluationContext::for_process();
         assert_eq!(evaluator.bool_value("missing", &context, true), None);
         assert_eq!(evaluator.int_value("relay.feature.bool", &context, 1), None);
-        assert_eq!(evaluator.str_value("relay.feature.bool", &context, "x"), None);
+        assert_eq!(
+            evaluator.str_value("relay.feature.bool", &context, "x"),
+            None
+        );
         assert_eq!(
             evaluator.str_value("relay.feature.string", &context, "postgres"),
             Some("shadow".into())
         );
-        assert_eq!(evaluator.bool_value("relay.feature.bool", &context, false), Some(true));
+        assert_eq!(
+            evaluator.bool_value("relay.feature.bool", &context, false),
+            Some(true)
+        );
         evaluator.close();
     }
 
