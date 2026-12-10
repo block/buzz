@@ -3111,12 +3111,12 @@ mod postgres_tests {
 
     /// Replay guard that rejects any event ID it has seen before.
     /// Used to test that the replay guard is actually invoked and enforced.
-    struct TrackingReplayGuard {
+    pub(super) struct TrackingReplayGuard {
         seen: std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
     }
 
     impl TrackingReplayGuard {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 seen: std::sync::Mutex::new(std::collections::HashSet::new()),
             }

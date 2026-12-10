@@ -564,7 +564,8 @@ rejection, before authentication).
 ### Backfill routes (Operator only)
 
 Operator-managed data backfills; `docs/data-backfills.md` has the contract.
-Every route requires `nip98` mode.
+Every route requires `nip98` mode and a configured or roster-granted
+Operator. The relay-owner fallback alone is refused.
 
 - `GET /api/admin/v1/backfills`
 - `GET /api/admin/v1/backfills/:id`

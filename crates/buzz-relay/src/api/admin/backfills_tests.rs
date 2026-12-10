@@ -17,7 +17,9 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::super::auth::ADMIN_API_PREFIX;
-use super::super::postgres_tests::{nip98_state_with_real_pool, test_operator_keys};
+use super::super::postgres_tests::{
+    nip98_state_with_real_pool, test_operator_keys, TrackingReplayGuard,
+};
 use crate::backfill::{Catalog, Registration};
 use crate::state::AppState;
 use crate::test_support::database_url;
@@ -83,9 +85,12 @@ fn credential(keys: &Keys, method: &str, path: &str, body: Option<&[u8]>) -> Str
     use sha2::{Digest, Sha256};
 
     let url = format!("https://admin.example{ADMIN_API_PREFIX}{path}");
+    // A fresh nonce gives every call its own event ID, so the replay guard
+    // never refuses a repeated request as a reused proof.
     let mut tags = vec![
         Tag::parse(["u", &url]).expect("u tag"),
         Tag::parse(["method", method]).expect("method tag"),
+        Tag::parse(["nonce", &Uuid::new_v4().to_string()]).expect("nonce tag"),
     ];
     if let Some(body) = body {
         let hash = hex::encode(Sha256::digest(body));
@@ -153,21 +158,22 @@ async fn audit_rows(state: &AppState, id: &BackfillId) -> i64 {
         .expect("count audit rows")
 }
 
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn backfill_routes_read_control_and_audit() {
-    let operator = test_operator_keys();
+/// An admin state on the test database whose catalog has [`Three`] for
+/// `id`, with a replay guard that refuses a reused NIP-98 proof.
+async fn state_with(
+    id: &BackfillId,
+    configure: impl FnOnce(&mut crate::config::Config),
+) -> Arc<AppState> {
     let pool = sqlx::PgPool::connect(&database_url())
         .await
         .expect("connect to test DB");
     let mut state = nip98_state_with_real_pool(pool).await;
-    let id = unique_id("test.api");
-    let absent_from_build = unique_id("test.api.old");
-    let store = state.db.backfill_store();
-    for id in [&id, &absent_from_build] {
-        store.register(id, "test").await.expect("register");
-    }
-    Arc::get_mut(&mut state).expect("unique state").backfills = Arc::new(
+    let inner = Arc::get_mut(&mut state).expect("unique state");
+    let mut config = (*inner.config).clone();
+    configure(&mut config);
+    inner.config = Arc::new(config);
+    inner.nip98_replay = Arc::new(TrackingReplayGuard::new());
+    inner.backfills = Arc::new(
         Catalog::new(
             vec![Registration {
                 definition: Arc::new(Three(id.clone())),
@@ -177,6 +183,20 @@ async fn backfill_routes_read_control_and_audit() {
         )
         .expect("catalog"),
     );
+    state
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn backfill_routes_read_control_and_audit() {
+    let operator = test_operator_keys();
+    let id = unique_id("test.api");
+    let absent_from_build = unique_id("test.api.old");
+    let state = state_with(&id, |_| {}).await;
+    let store = state.db.backfill_store();
+    for id in [&id, &absent_from_build] {
+        store.register(id, "test").await.expect("register");
+    }
 
     // Callers that aren't operators read nothing and change nothing: an
     // unrostered signer, and a rostered moderator.
@@ -385,4 +405,52 @@ async fn backfill_routes_read_control_and_audit() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["outcome"], "current_state");
     assert_eq!(audit_rows(&state, &absent_from_build).await, 2);
+}
+
+/// The relay-owner fallback is an admin Operator, but backfill routes need
+/// an explicit grant, as `/operator/*` management does.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_owner_fallback_needs_an_explicit_operator_grant() {
+    let owner = Keys::generate();
+    let id = unique_id("test.api.owner");
+    let state = state_with(&id, |config| {
+        config.relay_operator_pubkeys.clear();
+        config.relay_owner_pubkey = Some(owner.public_key().to_hex());
+    })
+    .await;
+    state
+        .db
+        .backfill_store()
+        .register(&id, "test")
+        .await
+        .expect("register");
+
+    for path in [PATH.to_owned(), format!("{PATH}/{id}")] {
+        let (status, body) = signed(&state, &owner, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+    }
+    let (status, body) = control(&state, &owner, &id, "start", Uuid::new_v4()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(audit_rows(&state, &id).await, 0);
+    let path = format!("{PATH}/{id}");
+
+    // The fallback still staffs; a roster grant admits the same key.
+    let grant = Some(r#"{"role":"operator"}"#.to_owned());
+    let owner_path = format!("/operators/{}", owner.public_key().to_hex());
+    let (status, body) = signed(&state, &owner, "PUT", &owner_path, grant).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = signed(&state, &owner, "GET", &path, None).await;
+    assert_eq!(
+        (status, &body["backfill"]["state"]),
+        (StatusCode::OK, &Value::from("pending")),
+        "{body}"
+    );
+    let (status, body) = control(&state, &owner, &id, "start", Uuid::new_v4()).await;
+    assert_eq!(
+        (status, &body["outcome"]),
+        (StatusCode::OK, &Value::from("applied")),
+        "{body}"
+    );
+    assert_eq!(audit_rows(&state, &id).await, 1);
 }

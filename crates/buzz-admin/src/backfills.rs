@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
+use buzz_db::backfill::BackfillId;
 use clap::{Args as ClapArgs, Subcommand};
 use nostr::Keys;
 use serde_json::Value;
@@ -107,6 +108,10 @@ pub async fn run(args: Args) -> Result<i32> {
 /// The route for a list (no `id`), a read (no `action`) or a control. Each
 /// part is one encoded path segment, so an ID can't change the route.
 fn url_for(origin: &str, id: Option<&str>, action: Option<&str>) -> Result<url::Url> {
+    if let Some(id) = id {
+        // A dot segment would collapse into another route.
+        ensure!(BackfillId::new(id).is_ok(), "invalid backfill id: {id:?}");
+    }
     let mut url = endpoint(origin, PATH)?;
     url.path_segments_mut()
         .map_err(|()| anyhow::anyhow!("invalid admin origin"))?
@@ -193,13 +198,11 @@ mod tests {
                 Some("pause"),
                 "https://admin.example/api/admin/v1/backfills/example.backfill/pause",
             ),
-            (
-                Some("../operators"),
-                None,
-                "https://admin.example/api/admin/v1/backfills/..%2Foperators",
-            ),
         ] {
             assert_eq!(url_for(origin, id, action).unwrap().as_str(), url);
+        }
+        for id in [".", "..", "../operators", "Example"] {
+            assert!(url_for(origin, Some(id), None).is_err(), "{id}");
         }
     }
 

@@ -1,7 +1,7 @@
 //! Data backfill administration: list, detail and controls.
 //!
 //! See "Relay admin API" in `docs/data-backfills.md`. Every route needs a
-//! signed Operator. Every read is derived from PostgreSQL. Every control is
+//! signed, explicitly granted Operator. Every read is derived from PostgreSQL. Every control is
 //! audited by the store in the transaction that settles it, and a repeated
 //! `requestId` replays the recorded outcome.
 
@@ -115,7 +115,7 @@ async fn view_one(state: &AppState, record: &BackfillRecord) -> Result<Value, Ap
 
 /// GET /backfills
 ///
-/// Every backfill. Requires nip98 auth + Operator role.
+/// Every backfill. Requires nip98 auth + an explicit Operator grant.
 pub(super) async fn list(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -125,7 +125,8 @@ pub(super) async fn list(
 ) -> Result<Json<Value>, ApiError> {
     authorize_read(&state, &slot, &headers, &method, &uri)
         .await?
-        .operator(&slot)?;
+        .explicit_operator(&state, &slot)
+        .await?;
     let store = state.db.backfill_store();
     let records = store.list().await.map_err(unavailable)?;
     let ids: Vec<BackfillId> = records.iter().map(|r| r.id.clone()).collect();
@@ -139,7 +140,7 @@ pub(super) async fn list(
 
 /// GET /backfills/{id}
 ///
-/// One backfill. Requires nip98 auth + Operator role.
+/// One backfill. Requires nip98 auth + an explicit Operator grant.
 pub(super) async fn detail(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -150,7 +151,8 @@ pub(super) async fn detail(
 ) -> Result<Json<Value>, ApiError> {
     authorize_read(&state, &slot, &headers, &method, &uri)
         .await?
-        .operator(&slot)?;
+        .explicit_operator(&state, &slot)
+        .await?;
     let id = BackfillId::new(id).map_err(|_| invalid())?;
     let record = state
         .db
@@ -222,7 +224,8 @@ async fn respond(
 /// POST /backfills/{id}/{action}
 ///
 /// Apply one lifecycle action (`start`, `pause`, `resume`, `retry`) or run
-/// diagnostic validation (`validate`). Requires nip98 auth + Operator role.
+/// diagnostic validation (`validate`). Requires nip98 auth + an explicit
+/// Operator grant.
 pub(super) async fn control(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -244,7 +247,8 @@ pub(super) async fn control(
     });
     let operator = authorize_write(&state, &slot, &headers, &method, &uri, Some(&body_bytes))
         .await?
-        .operator(&slot)?;
+        .explicit_operator(&state, &slot)
+        .await?;
     let id = id.ok_or_else(invalid)?;
     let action = OperatorAction::parse(&action).ok_or_else(invalid)?;
     let request_id = body
