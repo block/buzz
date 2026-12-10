@@ -3139,19 +3139,65 @@ mod postgres_tests {
         .await;
         assert_eq!(described.description.as_deref(), Some(""));
         assert_eq!(described.name, "update-fields-renamed");
-        let flags = update(ChannelUpdate {
+        let guest = update(ChannelUpdate {
             join_role: Some("guest".into()),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(guest.join_role, "guest");
+        assert!(!guest.unlisted && !guest.auto_join && !guest.admin_adds);
+        // The three flags one at a time: each leaves the other two alone, and
+        // `Some(false)` clears a flag that is set.
+        let unlisted = update(ChannelUpdate {
             unlisted: Some(true),
+            ..Default::default()
+        })
+        .await;
+        assert!(unlisted.unlisted && !unlisted.auto_join && !unlisted.admin_adds);
+        let auto_join = update(ChannelUpdate {
             auto_join: Some(true),
+            ..Default::default()
+        })
+        .await;
+        assert!(auto_join.unlisted && auto_join.auto_join && !auto_join.admin_adds);
+        let admin_adds = update(ChannelUpdate {
             admin_adds: Some(true),
+            ..Default::default()
+        })
+        .await;
+        assert!(admin_adds.unlisted && admin_adds.auto_join && admin_adds.admin_adds);
+        let unlisted_off = update(ChannelUpdate {
+            unlisted: Some(false),
+            ..Default::default()
+        })
+        .await;
+        assert!(!unlisted_off.unlisted && unlisted_off.auto_join && unlisted_off.admin_adds);
+        let auto_join_off = update(ChannelUpdate {
+            auto_join: Some(false),
+            ..Default::default()
+        })
+        .await;
+        assert!(!auto_join_off.unlisted && !auto_join_off.auto_join && auto_join_off.admin_adds);
+        let admin_adds_off = update(ChannelUpdate {
+            admin_adds: Some(false),
+            ..Default::default()
+        })
+        .await;
+        assert!(
+            !admin_adds_off.unlisted && !admin_adds_off.auto_join && !admin_adds_off.admin_adds
+        );
+        assert_eq!(
+            admin_adds_off.join_role, "guest",
+            "flags leave the role alone"
+        );
+        let labelled = update(ChannelUpdate {
             labels: Some(vec!["alpha".into(), "beta".into()]),
             ..Default::default()
         })
         .await;
-        assert_eq!(flags.join_role, "guest");
-        assert!(flags.unlisted && flags.auto_join && flags.admin_adds);
-        assert_eq!(flags.labels, ["alpha", "beta"]);
-        assert_eq!(flags.description.as_deref(), Some(""));
+        assert_eq!(labelled.labels, ["alpha", "beta"]);
+        assert_eq!(labelled.join_role, "guest");
+        assert_eq!(labelled.description.as_deref(), Some(""));
         let timed = update(ChannelUpdate {
             ttl_seconds: Some(Some(3600)),
             ..Default::default()
