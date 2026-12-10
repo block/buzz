@@ -11,8 +11,11 @@ async fn incremental_resets_for_first_artifact_during_channel_transition() {
             .fetch_one(&mut *blocker)
             .await
             .unwrap();
-        sqlx::query("SELECT id FROM communities WHERE id=$1 FOR NO KEY UPDATE")
+        // The transition stamps the marker on the channel row it locks, so
+        // hold that row to keep the transition uncommitted and unstamped.
+        sqlx::query("SELECT id FROM channels WHERE community_id=$1 AND id=$2 FOR NO KEY UPDATE")
             .bind(f.community.as_uuid())
+            .bind(f.home)
             .fetch_one(&mut *blocker)
             .await
             .unwrap();
@@ -45,12 +48,12 @@ async fn incremental_resets_for_first_artifact_during_channel_transition() {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 assert!(!transition.is_finished(), "an empty channel must still advance the recovery marker");
-                let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE 'UPDATE communities SET artifact_policy_modified_at=%')")
+                let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE 'SELECT visibility::text, archived_at%')")
                     .bind(blocker_pid).fetch_one(&f.pool).await.unwrap();
                 if blocked { break; }
                 tokio::task::yield_now().await;
             }
-        }).await.expect("channel transition reaches the recovery marker");
+        }).await.expect("channel transition waits for the channel row");
         let id = Uuid::new_v4();
         let event = f.revision(id, "create", None);
         tokio::time::timeout(std::time::Duration::from_secs(2), accept(&f, &event))

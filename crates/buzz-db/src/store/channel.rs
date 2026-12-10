@@ -1552,6 +1552,21 @@ async fn update_channel_on(
         }
     }
 
+    // The current name is what a visibility or unlisted change that
+    // [`LISTED_NAME_INDEX`] refuses would have listed.
+    let (policy_changed, current_name) = if updates.visibility.is_some()
+        || updates.ttl_seconds.is_some()
+        || updates.unlisted.is_some()
+    {
+        sqlx::query_as::<_,(bool, String)>("SELECT (($3::text IS NOT NULL AND visibility::text IS DISTINCT FROM $3) OR ($4 AND ttl_seconds IS DISTINCT FROM $5::int) OR ($6::bool IS NOT NULL AND unlisted IS DISTINCT FROM $6)), name FROM channels WHERE community_id=$1 AND id=$2")
+            .bind(community_id.as_uuid()).bind(channel_id).bind(updates.visibility.as_deref())
+            .bind(updates.ttl_seconds.is_some()).bind(updates.ttl_seconds.flatten()).bind(updates.unlisted)
+            .fetch_one(tx.conn()).await
+            .map(|(changed, name)| (changed, Some(name)))?
+    } else {
+        (false, None)
+    };
+
     // Build SET clause dynamically — only include fields that are provided.
     // Track parameter index for positional placeholders.
     let mut set_parts: Vec<String> = Vec::new();
@@ -1600,6 +1615,11 @@ async fn update_channel_on(
         set_parts.push(format!("labels = ${param_idx}"));
         param_idx += 1;
     }
+    if policy_changed {
+        // The artifact-sync recovery marker lives on the channel row, so the
+        // policy change and its marker are one statement on one channel.
+        set_parts.push("artifact_policy_modified_at = clock_timestamp()".to_string());
+    }
     let channel_param_idx = param_idx + 1;
     let sql = format!(
         "UPDATE channels SET {}, updated_at = NOW() WHERE community_id = ${param_idx} AND id = ${channel_param_idx} AND deleted_at IS NULL",
@@ -1637,35 +1657,12 @@ async fn update_channel_on(
     q = q.bind(community_id.as_uuid());
     q = q.bind(channel_id);
 
-    // The current name is what a visibility or unlisted change that
-    // [`LISTED_NAME_INDEX`] refuses would have listed.
-    let (policy_changed, current_name) = if updates.visibility.is_some()
-        || updates.ttl_seconds.is_some()
-        || updates.unlisted.is_some()
-    {
-        sqlx::query_as::<_,(bool, String)>("SELECT (($3::text IS NOT NULL AND visibility::text IS DISTINCT FROM $3) OR ($4 AND ttl_seconds IS DISTINCT FROM $5::int) OR ($6::bool IS NOT NULL AND unlisted IS DISTINCT FROM $6)), name FROM channels WHERE community_id=$1 AND id=$2")
-            .bind(community_id.as_uuid()).bind(channel_id).bind(updates.visibility.as_deref())
-            .bind(updates.ttl_seconds.is_some()).bind(updates.ttl_seconds.flatten()).bind(updates.unlisted)
-            .fetch_one(tx.conn()).await
-            .map(|(changed, name)| (changed, Some(name)))?
-    } else {
-        (false, None)
-    };
     let result = q
         .execute(tx.conn())
         .await
         .map_err(|e| listed_name_taken(e, updates.name.as_deref().or(current_name.as_deref())))?;
     if result.rows_affected() == 0 {
         return Err(DbError::ChannelNotFound(channel_id));
-    }
-    if policy_changed {
-        sqlx::query(
-            "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() \
-             WHERE id=$1 AND deletion_state = 'active'",
-        )
-        .bind(community_id.as_uuid())
-        .execute(tx.conn())
-        .await?;
     }
     Ok(())
 }
@@ -2144,16 +2141,14 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
     }
     let channel_id = w.channel_id;
     let community_id = w.tx.community();
-    sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .execute(w.tx.conn())
-        .await?;
+    // A delete ends every reader's access, so it stamps the artifact-sync
+    // recovery marker on the channel row in the same statement.
     sqlx::query(
-        "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() \
-         WHERE id=$1 AND deletion_state = 'active'",
+        "UPDATE channels SET deleted_at = NOW(), artifact_policy_modified_at = clock_timestamp() \
+         WHERE community_id = $1 AND id = $2",
     )
     .bind(community_id.as_uuid())
+    .bind(channel_id)
     .execute(w.tx.conn())
     .await?;
     Ok(())

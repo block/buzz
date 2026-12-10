@@ -34,15 +34,28 @@ pub struct Candidate {
 impl Db {
     /// Read server time and the community's access-policy recovery boundary.
     ///
-    /// Scope: [`Scope::Home`].
+    /// The boundary is the newest policy marker of the community's channels
+    /// (`channels.artifact_policy_modified_at`, one index probe), or the older
+    /// community marker that relays from before the channel marker still write.
+    ///
+    /// Scope: any community scope. The read spans the community's channels, so
+    /// a caller passes [`Scope::Community`].
     pub async fn artifact_sync_boundary(
         &self,
         scope: Scope,
     ) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
-        let community = scope.home_key()?;
-        sqlx::query_as("SELECT clock_timestamp(),artifact_policy_modified_at FROM communities WHERE id=$1 AND deletion_state='active' AND deleted_at IS NULL")
-            .bind(community.as_uuid()).fetch_optional(&self.pool).await?
-            .ok_or_else(|| DbError::InvalidData("artifact sync community unavailable".into()))
+        let community = scope.community_key()?;
+        sqlx::query_as(
+            "SELECT clock_timestamp(), GREATEST(c.artifact_policy_modified_at, COALESCE(( \
+                 SELECT max(ch.artifact_policy_modified_at) FROM channels ch \
+                 WHERE ch.community_id = c.id AND ch.artifact_policy_modified_at IS NOT NULL \
+             ), 'epoch')) \
+             FROM communities c WHERE c.id = $1 AND c.deletion_state = 'active' AND c.deleted_at IS NULL",
+        )
+        .bind(community.as_uuid())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| DbError::InvalidData("artifact sync community unavailable".into()))
     }
 
     /// Find at most one page plus one look-ahead row, without a channel roster.

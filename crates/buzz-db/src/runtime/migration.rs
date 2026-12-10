@@ -1722,12 +1722,13 @@ mod postgres_tests {
                 );
             }
         }
-        // The name indexes (0083, 0122) and the default-channel index (20261209192103)
+        // The name indexes (0083, 0122) the default-channel index (20261209192103) and the policy-marker index (20261210220015)
         // are compared on their own for that reason.
         for (index, migration) in [
             ("idx_channels_listed_name", "0083"),
             ("idx_channels_group_name", "0122"),
             ("idx_channels_auto_join", "20261209192103"),
+            ("idx_channels_artifact_policy", "20261210220015"),
         ] {
             let named = |shapes: Vec<(String, String, String)>| {
                 shapes

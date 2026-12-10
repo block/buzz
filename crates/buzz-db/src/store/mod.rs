@@ -147,6 +147,9 @@ mod named_only_channels_postgres_tests;
 mod channel_name_postgres_tests;
 
 #[cfg(test)]
+mod artifact_policy_postgres_tests;
+
+#[cfg(test)]
 mod admission_postgres_tests;
 
 #[cfg(test)]
