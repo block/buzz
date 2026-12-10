@@ -4230,9 +4230,8 @@ fn every_production_single_table_guard_writer_preserves_its_invariants() {
             "set_community_icon",
             "set_community_nip_fi_policy",
             "set_community_require_relay_membership",
-            "soft_delete_on",
+            "stamp_community_policy_marker",
             "unarchive_community_owned_by",
-            "update_channel_on",
         ],
         vec![
             "complete_owner_preparation",
