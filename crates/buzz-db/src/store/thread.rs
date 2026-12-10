@@ -76,11 +76,8 @@ macro_rules! recent_thread_participants_sql {
 
 /// Correlated scalar: when the newest surviving reply among the thread's
 /// newest [`THREAD_PARTICIPANT_SCAN_LIMIT`] replies under `root.event_id` was
-/// created, or NULL. NIP-CW defines `last_reply_at` as the newest descendant;
-/// the stored column covers only direct replies and isn't rolled back by
-/// deletion, so it is only the fallback for non-root rows and for roots whose
-/// newest replies were all deleted. Bounded the same way as
-/// [`recent_thread_participants_sql`], and takes the same argument.
+/// created, or NULL. Bounded the same way as [`recent_thread_participants_sql`],
+/// and takes the same argument.
 macro_rules! latest_thread_reply_sql {
     ($extra:literal) => {
         // scope-lint: manual: thread_metadata and events both bind community_id = $1
@@ -111,14 +108,17 @@ macro_rules! latest_thread_reply_sql {
     };
 }
 
-/// A summary row's `last_reply_at`: NULL once a row has no replies left, else
-/// the newest surviving reply or the stored fallback.
+/// A summary row's `last_reply_at`. NIP-CW defines it as the newest
+/// descendant, but the stored column covers only direct replies and isn't
+/// rolled back by deletion, so a root reads its newest surviving reply instead,
+/// or NULL when none is in the bounded scan. Other rows keep the stored column
+/// while they have replies.
 macro_rules! thread_last_reply_at_sql {
     ($extra:literal) => {
         concat!(
-            "CASE WHEN root.reply_count = 0 AND root.descendant_count = 0 THEN NULL ELSE COALESCE(",
+            "CASE WHEN root.root_event_id IS NULL THEN ",
             latest_thread_reply_sql!($extra),
-            ", root.last_reply_at) END"
+            " WHEN root.reply_count > 0 THEN root.last_reply_at END"
         )
     };
 }
@@ -826,14 +826,15 @@ pub(crate) async fn get_channel_window_on(
         .map(|r| r.stored_event.event.id.as_bytes().to_vec())
         .collect();
     if !roots.is_empty() {
-        // scope-lint: manual: macro subselects on thread_metadata and events bind community_id = $1
+        // scope-lint: manual: thread_metadata and macro subselects bind community_id = $1
         let participant_rows = sqlx::query(concat!(
             "SELECT root.event_id, ",
-            latest_thread_reply_sql!(""),
+            thread_last_reply_at_sql!(""),
             " AS last_reply_at, ",
             recent_thread_participants_sql!(""),
             r#" AS participants
-            FROM unnest($2::bytea[]) AS root(event_id)
+            FROM thread_metadata root
+            WHERE root.community_id = $1 AND root.event_id = ANY($2)
             "#,
         ))
         .bind(community_id.as_uuid())
@@ -850,9 +851,7 @@ pub(crate) async fn get_channel_window_on(
                 if let Some(found) = by_root.remove(row.stored_event.event.id.as_bytes().as_slice())
                 {
                     summary.participants = found.try_get("participants")?;
-                    summary.last_reply_at = found
-                        .try_get::<Option<DateTime<Utc>>, _>("last_reply_at")?
-                        .or(summary.last_reply_at);
+                    summary.last_reply_at = found.try_get("last_reply_at")?;
                 }
             }
         }
@@ -1495,32 +1494,36 @@ mod postgres_tests {
                 .sign_with_keys(&author)
                 .expect("sign event")
         };
+        let insert = |event: nostr::Event, parent: Option<nostr::Event>, depth| {
+            let (pool, root) = (pool.clone(), root.clone());
+            async move {
+                insert_event_with_thread_metadata(
+                    &pool,
+                    community,
+                    &event,
+                    Some(channel.id),
+                    Some(ThreadMetadataParams {
+                        event_id: event.id.as_bytes(),
+                        event_created_at: event_created_at(&event),
+                        channel_id: channel.id,
+                        parent_event_id: parent
+                            .as_ref()
+                            .map(|parent| parent.id.as_bytes().as_slice()),
+                        parent_event_created_at: parent.as_ref().map(event_created_at),
+                        root_event_id: parent.as_ref().map(|_| root.id.as_bytes().as_slice()),
+                        root_event_created_at: parent.as_ref().map(|_| event_created_at(&root)),
+                        depth,
+                        broadcast: false,
+                    }),
+                )
+                .await
+                .expect("thread event");
+            }
+        };
         let (reply, nested) = (at(10, "reply"), at(20, "nested reply"));
-        for (event, parent, depth) in [
-            (&root, None, 0),
-            (&reply, Some(&root), 1),
-            (&nested, Some(&reply), 2),
-        ] {
-            insert_event_with_thread_metadata(
-                &pool,
-                community,
-                event,
-                Some(channel.id),
-                Some(ThreadMetadataParams {
-                    event_id: event.id.as_bytes(),
-                    event_created_at: event_created_at(event),
-                    channel_id: channel.id,
-                    parent_event_id: parent.map(|parent| parent.id.as_bytes().as_slice()),
-                    parent_event_created_at: parent.map(event_created_at),
-                    root_event_id: parent.map(|_| root.id.as_bytes().as_slice()),
-                    root_event_created_at: parent.map(|_| event_created_at(&root)),
-                    depth,
-                    broadcast: false,
-                }),
-            )
-            .await
-            .expect("thread event");
-        }
+        insert(root.clone(), None, 0).await;
+        insert(reply.clone(), Some(root.clone()), 1).await;
+        insert(nested.clone(), Some(reply.clone()), 2).await;
         let last_reply_at = || async {
             let summary = get_thread_summary(&pool, community, root.id.as_bytes())
                 .await
@@ -1551,6 +1554,20 @@ mod postgres_tests {
         .await
         .expect("delete nested reply");
         assert_eq!(last_reply_at().await, Some(event_created_at(&reply)));
+        // Past the bounded scan, a deleted reply's time is never reported.
+        for offset in 0..THREAD_PARTICIPANT_SCAN_LIMIT as u64 {
+            let deleted = at(30 + offset, "deleted reply");
+            insert(deleted.clone(), Some(root.clone()), 1).await;
+            db.soft_delete_event_and_update_thread(
+                Scope::Community(community),
+                deleted.id.as_bytes(),
+                Some(root.id.as_bytes()),
+                Some(root.id.as_bytes()),
+            )
+            .await
+            .expect("delete newer reply");
+        }
+        assert_eq!(last_reply_at().await, None);
         // An emptied thread reports no reply time at all.
         db.soft_delete_event_and_update_thread(
             Scope::Community(community),
