@@ -115,11 +115,6 @@ fn not_false_or_0(raw: &str) -> Option<bool> {
     Some(!(raw == "false" || raw == "0"))
 }
 
-/// Set at all, whatever the value.
-fn present(_: &str) -> Option<bool> {
-    Some(true)
-}
-
 /// The relay's strict boolean: `true|1|on`, `false|0|off|""`, any case,
 /// trimmed; non-Unicode and anything else fail startup.
 pub(crate) fn strict_bool<const DEFAULT: bool>(
@@ -356,10 +351,10 @@ pub static READ_DATABASE_URL: Startup<Option<Text>> = secret(
     Parse::Lenient(None, nonblank),
     "Read-replica PostgreSQL URL.",
 );
-pub static REPLICA_HEAD_MAX_AGE_SECS: Startup<bool> = startup(
+pub static REPLICA_HEAD_MAX_AGE_SECS: Startup<Option<()>> = startup(
     "BUZZ_REPLICA_HEAD_MAX_AGE_SECS",
     DATABASE,
-    Parse::Lenient(false, present),
+    Parse::Lenient(None, |_| Some(Some(()))),
     "Renamed to BUZZ_REPLICA_READ_MAX_AGE_MS; setting it fails startup.",
 );
 pub static REPLICA_READ_MAX_AGE_MS: Startup<u64> = startup(
@@ -1145,7 +1140,7 @@ pub static LAUNCHDARKLY_RELAY_PROXY_URL: Startup<Option<Text>> = startup(
 // ── Inert ──────────────────────────────────────────────────────────────────
 
 /// Vars that are no longer read.
-pub static RETIRED: [Retired; 5] = [
+pub static RETIRED: [Retired; 6] = [
     Retired {
         name: "BUZZ_RATE_LIMIT_AGENT_STANDARD_API_CALLS_PER_MIN",
         note: "agent API calls are not rate limited",
@@ -1167,6 +1162,10 @@ pub static RETIRED: [Retired; 5] = [
         name: "BUZZ_REQUIRE_MEDIA_READ_AUTH",
         note: "GET/HEAD /media/* always require Blossom t=get auth plus relay membership; \
                a value of `false` does not re-open unauthenticated media reads",
+    },
+    Retired {
+        name: "BUZZ_NIP_FI_MAXIMUM_ASSERTION_AGE_SECS",
+        note: "set `maximum_assertion_age_seconds` on each issuer in BUZZ_NIP_FI_ISSUERS instead",
     },
 ];
 
@@ -1244,13 +1243,21 @@ impl SettingEnum for BackendMode {
         ("shadow", Self::Shadow),
         ("opensearch", Self::OpenSearch),
     ];
-    fn parse_legacy(raw: &str) -> Option<Self> {
+    fn parse_number(raw: &str) -> Option<Self> {
+        match raw {
+            "0" => Some(Self::Postgres),
+            "1" => Some(Self::Shadow),
+            "2" => Some(Self::OpenSearch),
+            _ => None,
+        }
+    }
+    fn parse_legacy(raw: &str) -> Self {
         // The old integer flag: 1 shadow, 2 OpenSearch, anything else Postgres.
-        raw.parse::<i64>().ok().map(|value| match value {
-            1 => Self::Shadow,
-            2 => Self::OpenSearch,
+        match raw.parse::<i64>() {
+            Ok(1) => Self::Shadow,
+            Ok(2) => Self::OpenSearch,
             _ => Self::Postgres,
-        })
+        }
     }
 }
 
@@ -1416,12 +1423,6 @@ raw!(
     "BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS",
     NIP_FI,
     "Longest a federated connection lives."
-);
-raw!(
-    NIP_FI_MAXIMUM_ASSERTION_AGE_SECS,
-    "BUZZ_NIP_FI_MAXIMUM_ASSERTION_AGE_SECS",
-    NIP_FI,
-    "Oldest assertion accepted."
 );
 raw!(
     NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
@@ -1812,7 +1813,6 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &NIP_FI_ISSUERS,
     &NIP_FI_PROVISION_BINDING,
     &NIP_FI_MAX_CONNECTION_LIFETIME_SECS,
-    &NIP_FI_MAXIMUM_ASSERTION_AGE_SECS,
     &NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
     &NIP_FI_RESOLVER_NEGATIVE_CACHE_MAX,
     &NIP_FI_RESOLVER_MAX_INFLIGHT,
@@ -1890,6 +1890,8 @@ mod tests {
             "BUZZ_MEDIA_READ_MODE",
             "RELAY_OPERATOR_PUBKEYS",
             "BUZZ_ADMIN_TOKEN",
+            "BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS",
+            "BUZZ_NIP_FI_MODE",
         ] {
             assert!(
                 RELAY_SETTINGS.startup.iter().any(|s| s.name() == name),
@@ -1897,7 +1899,38 @@ mod tests {
             );
             assert!(
                 RELAY_SETTINGS.live_setting(name).is_none(),
-                "{name} must not be live"
+                "{name} must stay startup-only: auth and access-control switches \
+                 are env and startup-only, never the flag provider (Will's decision 2 \
+                 in the relay settings plan)"
+            );
+        }
+    }
+
+    #[test]
+    fn env_names_aliases_and_keys_are_unique() {
+        let mut seen = std::collections::BTreeSet::new();
+        let names = RELAY_SETTINGS
+            .startup
+            .iter()
+            .map(|s| s.name())
+            .chain(RELAY_SETTINGS.live.iter().flat_map(|s| {
+                [Some(s.env()), s.alias(), Some(s.key())]
+                    .into_iter()
+                    .flatten()
+            }))
+            .chain(RELAY_SETTINGS.retired.iter().map(|r| r.name));
+        for name in names {
+            assert!(seen.insert(name), "{name} is declared twice");
+        }
+    }
+
+    #[test]
+    fn live_keys_are_relay_keys() {
+        for setting in RELAY_SETTINGS.live {
+            assert!(
+                setting.key().starts_with("buzz.relay."),
+                "{}",
+                setting.key()
             );
         }
     }
@@ -1907,6 +1940,42 @@ mod tests {
     #[test]
     fn every_env_literal_in_the_relay_is_declared() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Quoted all-caps words that are protocol verbs, SQL, Redis commands,
+        // key prefixes or test fixtures, or env vars the relay sets for a
+        // child process rather than reads.
+        const NOT_SETTINGS: &[&str] = &[
+            "AKIA",
+            "AUTH",
+            "BUZZNIPF",
+            "BUZZSCHD",
+            "CARGO_PKG_VERSION",
+            "CLOSE",
+            "CLOSED",
+            "COUNT",
+            "DELETE",
+            "DENY",
+            "EOSE",
+            "ES256",
+            "EVAL",
+            "EVENT",
+            "GET",
+            "GIT_CONFIG_NOSYSTEM",
+            "HEAD",
+            "HGET",
+            "HOME",
+            "HSET",
+            "IOSFODNN7EXAMPLE",
+            "NOTICE",
+            "PATCH",
+            "PATH",
+            "PING",
+            "POST",
+            "PUT",
+            "REQ",
+            "RS256",
+        ];
+        let quoted = regex::Regex::new(r#""([A-Z][A-Z0-9_]{2,})""#).expect("regex");
+        let declared = RELAY_SETTINGS.env_names();
         let mut undeclared = std::collections::BTreeSet::new();
         let mut stack = vec![src];
         while let Some(dir) = stack.pop() {
@@ -1929,16 +1998,12 @@ mod tests {
                 }
                 let text = std::fs::read_to_string(&path).expect("source");
                 let production = text.split("#[cfg(test)]").next().unwrap_or_default();
-                for literal in production.split('"').skip(1).step_by(2) {
-                    let looks_like_env = ["BUZZ_", "SPROUT_", "RELAY_", "OTEL_"]
-                        .iter()
-                        .any(|prefix| literal.starts_with(prefix))
-                        && literal.len() > 6
-                        && literal
-                            .bytes()
-                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-                    if looks_like_env && !RELAY_SETTINGS.env_names().contains(literal) {
-                        undeclared.insert(format!("{literal} ({})", path.display()));
+                for name in quoted
+                    .captures_iter(production)
+                    .map(|c| c.extract::<1>().1[0])
+                {
+                    if !NOT_SETTINGS.contains(&name) && !declared.contains(name) {
+                        undeclared.insert(format!("{name} ({})", path.display()));
                     }
                 }
             }

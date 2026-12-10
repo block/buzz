@@ -1671,6 +1671,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         let usage_state = Arc::clone(&state);
         let interval_secs = usage_interval_secs;
         let mut leader = None;
+        // Resolved once, so a bad value warns once rather than every tick.
+        let storage_metrics = process_setting(&env, &settings::STORAGE_METRICS);
         tokio::spawn(async move {
             // Jitter the first tick by a random fraction of the interval so
             // that a rolling deploy with N pods doesn't hammer the DB
@@ -1687,7 +1689,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                if let Err(e) = run_usage_metrics_tick(&usage_state, &mut leader).await {
+                if let Err(e) =
+                    run_usage_metrics_tick(&usage_state, &mut leader, storage_metrics).await
+                {
                     error!(error = %e, "Usage metrics tick failed — skipping");
                 }
                 metrics::gauge!("buzz_usage_poller_is_leader").set(if leader.is_some() {
@@ -2666,6 +2670,7 @@ fn emit_in_memory_usage_metrics(state: &AppState) {
 async fn run_usage_metrics_tick(
     state: &AppState,
     leader: &mut Option<buzz_db::SessionLeader>,
+    storage_metrics: storage_sweep::StorageMetricsMode,
 ) -> anyhow::Result<()> {
     emit_in_memory_usage_metrics(state);
 
@@ -2714,15 +2719,14 @@ async fn run_usage_metrics_tick(
                 warn!(error = %error, "failed to reap expired pin command records");
             }
         }
-        run_storage_sweep_tick(state).await;
+        run_storage_sweep_tick(state, storage_metrics).await;
     }
 
     Ok(())
 }
 
 /// Read worker storage snapshots only on the existing leader metrics tick.
-async fn run_storage_sweep_tick(state: &AppState) {
-    let mode = state.feature_flags.startup(&settings::STORAGE_METRICS);
+async fn run_storage_sweep_tick(state: &AppState, mode: storage_sweep::StorageMetricsMode) {
     if let Err(error) =
         storage_sweep::run_storage_metrics_tick(&state.db, &state.storage_sweep, mode).await
     {

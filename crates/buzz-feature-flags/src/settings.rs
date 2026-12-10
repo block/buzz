@@ -77,7 +77,13 @@ impl<T: fmt::Debug + Send + Sync + 'static> StartupSetting for Startup<T> {
 fn render_debug<T: fmt::Debug>(value: &T) -> String {
     let text = format!("{value:?}");
     match text.as_str() {
-        "None" | "\"\"" | "[]" | "Err(NotPresent)" => "not set".to_string(),
+        "None" | "\"\"" | "[]" | "{}" | "Err(NotPresent)" => "not set".to_string(),
+        // A unit enum variant shows as the value an operator writes.
+        _ if text.starts_with(|c: char| c.is_ascii_uppercase())
+            && text.bytes().all(|b| b.is_ascii_alphabetic()) =>
+        {
+            text.to_ascii_lowercase()
+        }
         _ => text
             .strip_prefix("Some(")
             .and_then(|t| t.strip_suffix(')'))
@@ -635,9 +641,11 @@ impl LiveValue for u64 {
 pub trait SettingEnum: Copy + PartialEq + fmt::Debug + Send + Sync + 'static {
     /// Every variant with its name.
     const VARIANTS: &'static [(&'static str, Self)];
-    /// Parse a legacy value that is not a variant name (for example an old
+    /// Parse a non-name value the env var also accepts (for example an old
     /// integer encoding).
-    fn parse_legacy(raw: &str) -> Option<Self>;
+    fn parse_number(raw: &str) -> Option<Self>;
+    /// Parse the legacy alias's value, which has no invalid values.
+    fn parse_legacy(raw: &str) -> Self;
 }
 
 fn variant<E: SettingEnum>(raw: &str) -> Option<E> {
@@ -661,14 +669,12 @@ impl<E: SettingEnum> LiveValue for Choice<E> {
     fn parse_env(raw: &str) -> Result<Self, String> {
         let raw = raw.trim();
         variant(raw)
-            .or_else(|| E::parse_legacy(raw))
+            .or_else(|| E::parse_number(raw))
             .map(Choice)
             .ok_or_else(variant_error::<E>)
     }
     fn parse_alias(raw: &str) -> Result<Self, String> {
-        E::parse_legacy(raw.trim())
-            .map(Choice)
-            .ok_or_else(variant_error::<E>)
+        Ok(Choice(E::parse_legacy(raw.trim())))
     }
     fn query(
         provider: &dyn FlagEvaluator,
@@ -690,7 +696,7 @@ impl<E: SettingEnum> LiveValue for Choice<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FixedValues, StaticEvaluator, Value};
+    use crate::{FixedValues, Value};
 
     static LIMIT: Live<u64> = Live {
         env: "TEST_LIMIT",
@@ -765,8 +771,21 @@ mod tests {
             snapshot(&[("TEST_PORT", "junk")]).unwrap().get(&PORT),
             Ok(8080)
         );
-        // A startup read needs no provider at all.
-        let _ = Settings::new(Arc::new(env), Arc::new(StaticEvaluator));
+        // A startup read never reaches the provider, even through Settings.
+        struct Panics;
+        impl FlagEvaluator for Panics {
+            fn bool_value(&self, _: &str, _: &EvaluationContext, _: bool) -> Option<bool> {
+                panic!("startup read asked the provider")
+            }
+            fn int_value(&self, _: &str, _: &EvaluationContext, _: i64) -> Option<i64> {
+                panic!("startup read asked the provider")
+            }
+            fn str_value(&self, _: &str, _: &EvaluationContext, _: &str) -> Option<String> {
+                panic!("startup read asked the provider")
+            }
+        }
+        let settings = Settings::new(Arc::new(env), Arc::new(Panics));
+        assert_eq!(settings.snapshot().get(&PORT), Ok(9000));
     }
 
     #[test]

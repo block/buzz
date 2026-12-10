@@ -243,6 +243,29 @@ mod tests {
         provider_from(&snapshot(pairs))
     }
 
+    /// Prod bb-block today: the retired environment provider plus the
+    /// legacy Send Later vars. It must keep Send Later on and report static.
+    #[tokio::test]
+    async fn prod_environment_provider_setup_still_serves_send_later() {
+        let flags = FeatureFlags::from_snapshot(snapshot(&[
+            (PROVIDER_ENV, "environment"),
+            (
+                "BUZZ_FEATURE_FLAG_BUZZ_RELAY_SCHEDULED_SENDS_ENABLED",
+                "true",
+            ),
+            (
+                "BUZZ_FEATURE_FLAG_BUZZ_RELAY_SCHEDULED_SENDS_ACCEPTING",
+                "true",
+            ),
+        ]))
+        .await
+        .expect("starts");
+        assert_eq!(flags.provider, "static");
+        let community = CommunityId::from_uuid(uuid::Uuid::nil());
+        assert!(flags.for_community(&declared::SCHEDULED_SENDS_ENABLED, community));
+        assert!(flags.for_community(&declared::SCHEDULED_SENDS_ACCEPTING, community));
+    }
+
     #[test]
     fn provider_selection_is_one_explicit_choice() {
         assert!(matches!(parse(&[]), Ok(Provider::Static)));
