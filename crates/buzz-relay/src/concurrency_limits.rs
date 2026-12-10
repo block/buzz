@@ -8,6 +8,7 @@
 //! |------|------|---------|
 //! | `buzz.relay.concurrency.history-reads` | subscription-history reads on the reader pool | the reader-pool share [`buzz_db`] reserves for history |
 //! | `buzz.relay.concurrency.auth` | verified NIP-42 AUTH frames in their database checks | none |
+//! | `buzz.relay.concurrency.strong-reads` | `"consistency": "strong"` HTTP reads on the writer pool | the writer-pool share [`buzz_db`] allows them |
 //!
 //! A positive value sets the limit, clamped to the ceiling; zero, a negative
 //! value, or no value leaves the gate at its ceiling. A flag can therefore
@@ -41,6 +42,9 @@ pub const HISTORY_READS_FLAG: IntegerFlag =
     IntegerFlag::new("buzz.relay.concurrency.history-reads", 0);
 /// Cap on verified AUTH frames running their database checks.
 pub const AUTH_FLAG: IntegerFlag = IntegerFlag::new("buzz.relay.concurrency.auth", 0);
+/// Cap on writer-pinned (`"consistency": "strong"`) HTTP reads.
+pub const STRONG_READS_FLAG: IntegerFlag =
+    IntegerFlag::new("buzz.relay.concurrency.strong-reads", 0);
 
 /// How often the flags are re-read.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -60,7 +64,7 @@ impl ManagedGate {
     }
 }
 
-/// The relay's managed gates: history reads and AUTH.
+/// The relay's managed gates: history reads, AUTH and strong reads.
 pub fn relay_gates(state: &crate::state::AppState) -> Vec<ManagedGate> {
     vec![
         ManagedGate::new(
@@ -69,6 +73,11 @@ pub fn relay_gates(state: &crate::state::AppState) -> Vec<ManagedGate> {
             state.db.history_read_gate().clone(),
         ),
         ManagedGate::new("auth", AUTH_FLAG, state.auth_gate.clone()),
+        ManagedGate::new(
+            "strong_reads",
+            STRONG_READS_FLAG,
+            state.db.strong_read_gate().clone(),
+        ),
     ]
 }
 

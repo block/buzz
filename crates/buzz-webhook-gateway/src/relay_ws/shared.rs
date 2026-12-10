@@ -83,10 +83,13 @@ impl SharedSockets {
         tokio::spawn(async move {
             let connection = custodian.connect(key.0.as_str(), key.1).await;
             drop(custodian);
-            if let Ok(connection) = connection {
-                ready.send_replace(true);
-                // Dropping the receiver signals every reader and outstanding publisher.
-                let _ = serve(connection, &mut pending).await;
+            match connection {
+                Ok(connection) => {
+                    ready.send_replace(true);
+                    // Dropping the receiver signals every reader and outstanding publisher.
+                    let _ = serve(connection, &mut pending).await;
+                }
+                Err(error) => warn_connect_failure(&error),
             }
             drop(pending);
             drop(ready);
@@ -107,6 +110,25 @@ impl SharedSockets {
             slots: Arc::new(Semaphore::new(CAPACITY)),
         }
     }
+}
+
+fn warn_connect_failure(error: &WsClientError) {
+    let upgrade_status = error.upgrade_rejection().map(|(status, _)| status);
+    let reason = match error {
+        WsClientError::WebSocket(_) if upgrade_status.is_some() => "upgrade_rejected",
+        WsClientError::WebSocket(_) => "websocket",
+        WsClientError::Json(_) => "invalid_json",
+        WsClientError::EventBuilder(_) => "event_builder",
+        WsClientError::Url(_) => "invalid_url",
+        WsClientError::Timeout => "timeout",
+        WsClientError::ConnectionClosed => "connection_closed",
+        WsClientError::PolicyClose(_) => "policy_close",
+        WsClientError::UnexpectedMessage(_) => "unexpected_message",
+        WsClientError::AuthFailed(_) => "authentication",
+        WsClientError::EventRejected(_) => "event_rejected",
+        WsClientError::NoAuthChallenge => "missing_auth_challenge",
+    };
+    tracing::warn!(reason, upgrade_status, "relay WebSocket connection failed");
 }
 
 /// A caller's view of the shared socket. Dropping it closes its subscriptions.
