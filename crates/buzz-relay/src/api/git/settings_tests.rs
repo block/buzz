@@ -5807,10 +5807,20 @@ mod external_infra {
                 Verdict::Refused(_)
             ));
         }
+        // Main gains more history than the walk lists, so no signer can be
+        // ruled out and no approval counts, even an independent one. This
+        // fails closed until the large-history policy is decided.
         approve(&add_reviewer().await, &tip, &x).await;
-        assert_eq!(
+        assert!(matches!(
             f.land_push_as(&f.owner, &push, &parent).await,
-            Verdict::Landed
+            Verdict::Refused(_)
+        ));
+        let refused: serde_json::Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_log WHERE community_id=$1 AND object_id=$2 AND action='git_refused' ORDER BY seq DESC LIMIT 1",
+        ).bind(community.as_uuid()).bind(repo.to_string()).fetch_one(&f.pool).await.unwrap();
+        assert_eq!(
+            refused["counted"]["refs/heads/main"]["signatures_complete"],
+            serde_json::json!(false)
         );
     }
 
