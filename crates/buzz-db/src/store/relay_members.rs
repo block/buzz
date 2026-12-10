@@ -772,35 +772,6 @@ pub enum ProvisionOwnerResult {
 /// transfer-vs-create races cannot both pass a preflight count.
 pub const MAX_COMMUNITIES_PER_OWNER: i64 = 50;
 
-/// Effective per-owner community limit for this deployment.
-///
-/// Reads `BUZZ_MAX_COMMUNITIES_PER_OWNER` once (cached for the process
-/// lifetime); a missing, unparsable, or non-positive value falls back to
-/// [`MAX_COMMUNITIES_PER_OWNER`]. Lets multi-tenant operators raise the active
-/// cap without a source change while keeping the stock default for everyone
-/// else. [`MAX_LIFETIME_COMMUNITIES_PER_OWNER`] still applies and counts live
-/// ownership, so values above it are unreachable: no owner can hold more live
-/// communities than the lifetime cap allows.
-pub fn max_communities_per_owner() -> i64 {
-    static LIMIT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        effective_owner_limit(
-            std::env::var("BUZZ_MAX_COMMUNITIES_PER_OWNER")
-                .ok()
-                .as_deref(),
-        )
-    })
-}
-
-/// Pure resolution of the owner limit from a raw env value — extracted from
-/// [`max_communities_per_owner`] so the parse/fallback rules are testable
-/// without process-global env state.
-fn effective_owner_limit(raw: Option<&str>) -> i64 {
-    raw.and_then(|value| value.trim().parse::<i64>().ok())
-        .filter(|limit| *limit > 0)
-        .unwrap_or(MAX_COMMUNITIES_PER_OWNER)
-}
-
 /// Stable advisory-lock key for serializing ownership-granting operations
 /// (transfer + create) per recipient pubkey. Uses FNV-1a over the hex pubkey
 /// so the same recipient always maps to the same lock across processes.
@@ -829,10 +800,9 @@ pub(crate) struct OwnerQuota {
 }
 
 impl OwnerQuota {
-    /// Whether this owner may gain one more community.
-    pub fn admits(self) -> bool {
-        self.active < max_communities_per_owner()
-            && self.lifetime < MAX_LIFETIME_COMMUNITIES_PER_OWNER
+    /// Whether this owner may gain one more community under `limit` active ones.
+    pub fn admits(self, limit: i64) -> bool {
+        self.active < limit && self.lifetime < MAX_LIFETIME_COMMUNITIES_PER_OWNER
     }
 }
 
@@ -908,6 +878,7 @@ pub async fn transfer_ownership(
     new_owner_pubkey: &str,
     expected_owner_pubkey: &str,
     relay_keypair: &nostr::Keys,
+    max_communities_per_owner: i64,
 ) -> Result<MembershipWrite<TransferResult>> {
     let pubkey = new_owner_pubkey.to_ascii_lowercase();
     let expected_owner = expected_owner_pubkey.to_ascii_lowercase();
@@ -998,7 +969,10 @@ pub async fn transfer_ownership(
     // 4. Enforce the transferee's community ownership limit inside the same
     //    transaction that holds the advisory lock. This is the authoritative
     //    check — kgoose's preflight count is advisory only.
-    if !owner_quota_in_transaction(&mut tx, &pubkey).await?.admits() {
+    if !owner_quota_in_transaction(&mut tx, &pubkey)
+        .await?
+        .admits(max_communities_per_owner)
+    {
         tx.rollback().await?;
         return Ok(MembershipWrite::unchanged(TransferResult::LimitReached));
     }
@@ -1793,6 +1767,7 @@ impl Db {
             new_owner_pubkey,
             expected_owner_pubkey,
             relay_keypair,
+            self.max_communities_per_owner,
         )
         .await
     }
@@ -1877,44 +1852,17 @@ pub(crate) async fn assert_membership_list_matches(
 #[cfg(test)]
 mod postgres_tests {
     #[test]
-    fn owner_limit_defaults_when_unset_or_invalid() {
-        assert_eq!(
-            super::effective_owner_limit(None),
-            50,
-            "stock deployment permits 50 active communities"
-        );
-        assert_eq!(
-            super::effective_owner_limit(Some("not-a-number")),
-            super::MAX_COMMUNITIES_PER_OWNER
-        );
-        assert_eq!(
-            super::effective_owner_limit(Some("0")),
-            super::MAX_COMMUNITIES_PER_OWNER
-        );
-        assert_eq!(
-            super::effective_owner_limit(Some("-5")),
-            super::MAX_COMMUNITIES_PER_OWNER
-        );
-    }
-
-    #[test]
     fn owner_quota_admits_only_under_active_and_lifetime_caps() {
         let quota = |active, lifetime| super::OwnerQuota { active, lifetime };
-        let limit = super::max_communities_per_owner();
+        let limit = super::MAX_COMMUNITIES_PER_OWNER;
         let lifetime = super::MAX_LIFETIME_COMMUNITIES_PER_OWNER;
-        assert!(quota(0, 0).admits());
-        assert!(quota(limit - 1, lifetime - 1).admits());
-        assert!(!quota(limit, limit).admits(), "active cap");
+        assert!(quota(0, 0).admits(limit));
+        assert!(quota(limit - 1, lifetime - 1).admits(limit));
+        assert!(!quota(limit, limit).admits(limit), "active cap");
         assert!(
-            !quota(0, lifetime).admits(),
+            !quota(0, lifetime).admits(limit),
             "tombstones count toward lifetime"
         );
-    }
-
-    #[test]
-    fn owner_limit_honors_positive_override() {
-        assert_eq!(super::effective_owner_limit(Some("100")), 100);
-        assert_eq!(super::effective_owner_limit(Some(" 12 ")), 12);
     }
 
     use super::*;
@@ -2566,6 +2514,7 @@ mod postgres_tests {
             &new_owner,
             &old_owner,
             &nostr::Keys::generate(),
+            super::MAX_COMMUNITIES_PER_OWNER,
         )
         .await
         .map(|write| write.outcome)
@@ -2589,10 +2538,17 @@ mod postgres_tests {
         let pool = setup_pool().await;
         let (community, owner) = owned_community(&pool).await;
 
-        let result = transfer_ownership(&pool, community, &owner, &owner, &nostr::Keys::generate())
-            .await
-            .map(|write| write.outcome)
-            .expect("transfer ownership to self");
+        let result = transfer_ownership(
+            &pool,
+            community,
+            &owner,
+            &owner,
+            &nostr::Keys::generate(),
+            super::MAX_COMMUNITIES_PER_OWNER,
+        )
+        .await
+        .map(|write| write.outcome)
+        .expect("transfer ownership to self");
 
         assert_eq!(result, TransferResult::AlreadyOwner);
 
@@ -2617,6 +2573,7 @@ mod postgres_tests {
             &replacement,
             &owner,
             &nostr::Keys::generate(),
+            super::MAX_COMMUNITIES_PER_OWNER,
         )
         .await
         .map(|write| write.outcome)
@@ -2668,6 +2625,7 @@ mod postgres_tests {
             &new_owner,
             &expected,
             &nostr::Keys::generate(),
+            super::MAX_COMMUNITIES_PER_OWNER,
         )
         .await
         .map(|write| write.outcome)
@@ -2703,6 +2661,7 @@ mod postgres_tests {
             &new_owner,
             &owner_a,
             &nostr::Keys::generate(),
+            super::MAX_COMMUNITIES_PER_OWNER,
         )
         .await
         .map(|write| write.outcome)
@@ -2751,6 +2710,7 @@ mod postgres_tests {
             &existing_member,
             &old_owner,
             &nostr::Keys::generate(),
+            super::MAX_COMMUNITIES_PER_OWNER,
         )
         .await
         .map(|write| write.outcome)
@@ -2800,6 +2760,7 @@ mod postgres_tests {
             &new_owner,
             &wrong_expected,
             &nostr::Keys::generate(),
+            super::MAX_COMMUNITIES_PER_OWNER,
         )
         .await
         .map(|write| write.outcome)
@@ -2857,7 +2818,8 @@ mod postgres_tests {
                 fiftieth,
                 &transferee,
                 &owner,
-                &nostr::Keys::generate()
+                &nostr::Keys::generate(),
+                super::MAX_COMMUNITIES_PER_OWNER
             )
             .await
             .map(|write| write.outcome)
@@ -2892,7 +2854,8 @@ mod postgres_tests {
                 fifty_first,
                 &transferee,
                 &owner,
-                &nostr::Keys::generate()
+                &nostr::Keys::generate(),
+                super::MAX_COMMUNITIES_PER_OWNER
             )
             .await
             .map(|write| write.outcome)
@@ -3021,9 +2984,16 @@ mod postgres_tests {
         assert_eq!(write.outcome, RemoveResult::Removed);
         assert_membership_list_matches(&pool, community, &keys, write.snapshot.as_ref()).await;
 
-        let write = transfer_ownership(&pool, community, &new_owner, &owner, &keys)
-            .await
-            .expect("transfer ownership");
+        let write = transfer_ownership(
+            &pool,
+            community,
+            &new_owner,
+            &owner,
+            &keys,
+            super::MAX_COMMUNITIES_PER_OWNER,
+        )
+        .await
+        .expect("transfer ownership");
         assert!(matches!(write.outcome, TransferResult::Transferred { .. }));
         assert_membership_list_matches(&pool, community, &keys, write.snapshot.as_ref()).await;
         // Each write above deleted the list it superseded, so only the live
@@ -3251,7 +3221,15 @@ mod postgres_tests {
         let (pool, keys) = (pool.clone(), keys.clone());
         let (new_owner, owner) = (new_owner.to_owned(), owner.to_owned());
         tokio::spawn(async move {
-            transfer_ownership(&pool, community, &new_owner, &owner, &keys).await
+            transfer_ownership(
+                &pool,
+                community,
+                &new_owner,
+                &owner,
+                &keys,
+                super::MAX_COMMUNITIES_PER_OWNER,
+            )
+            .await
         })
     }
 

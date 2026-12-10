@@ -397,6 +397,15 @@ pub static REDIS_URL: Startup<Text> = secret(
     Parse::Lenient(Cow::Borrowed("redis://localhost:6379"), text),
     "Redis URL.",
 );
+pub static MAX_COMMUNITIES_PER_OWNER: Startup<i64> = startup(
+    "BUZZ_MAX_COMMUNITIES_PER_OWNER",
+    ACCESS,
+    Parse::Lenient(
+        buzz_db::relay_members::MAX_COMMUNITIES_PER_OWNER,
+        positive_trimmed,
+    ),
+    "Active communities one owner may hold.",
+);
 pub static DB_POOL_SIZE: Startup<u32> = startup(
     "BUZZ_DB_POOL_SIZE",
     DATABASE,
@@ -1671,6 +1680,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &REPLICA_READ_MAX_AGE_MS,
     &REPLICA_FENCE_PROBE_INTERVAL_MS,
     &REDIS_URL,
+    &MAX_COMMUNITIES_PER_OWNER,
     &DB_POOL_SIZE,
     &DB_READ_POOL_SIZE,
     &DB_PRIMARY_SEARCH_POOL_SIZE,

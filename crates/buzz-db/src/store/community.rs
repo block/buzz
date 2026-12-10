@@ -446,8 +446,8 @@ impl Db {
         Ok(OwnedCommunitiesPage {
             communities,
             quota_used: quota.active,
-            quota_limit: relay_members::max_communities_per_owner(),
-            can_create: quota.admits(),
+            quota_limit: self.max_communities_per_owner,
+            can_create: quota.admits(self.max_communities_per_owner),
         })
     }
 
@@ -830,7 +830,7 @@ impl Db {
             // Enforce the limit before inserting the new owner row.
             if !relay_members::owner_quota_in_transaction(&mut tx, &owner_pubkey)
                 .await?
-                .admits()
+                .admits(self.max_communities_per_owner)
             {
                 tx.rollback().await?;
                 return Ok(MembershipWrite::unchanged(
@@ -1952,7 +1952,7 @@ mod postgres_tests {
         assert_eq!(owned.quota_used, 1);
         assert_eq!(
             owned.quota_limit,
-            crate::relay_members::max_communities_per_owner()
+            crate::relay_members::MAX_COMMUNITIES_PER_OWNER
         );
         assert!(owned.can_create);
 
@@ -2099,7 +2099,7 @@ mod postgres_tests {
                 .await
                 .expect("post-race quota")
                 .quota_used,
-            crate::relay_members::max_communities_per_owner()
+            crate::relay_members::MAX_COMMUNITIES_PER_OWNER
         );
     }
 
@@ -2151,7 +2151,7 @@ mod postgres_tests {
         assert_eq!(page.quota_used, 0, "completed deletions free active slots");
         assert_eq!(
             page.quota_limit,
-            crate::relay_members::max_communities_per_owner(),
+            crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
             "active limit is shown separately"
         );
         assert!(!page.can_create, "the lifetime cap still blocks creation");
