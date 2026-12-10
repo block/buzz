@@ -69,9 +69,9 @@ pub fn needs_audience_lookup(event: &nostr::Event) -> bool {
                 match parts.first().map(String::as_str) {
                     Some("e" | "E") => true,
                     Some("k" | "K") if kind == buzz_core::kind::KIND_COMMENT as i32 => true,
-                    Some("a" | "A") => parts
-                        .get(1)
-                        .is_some_and(|value| value == "30617" || value.starts_with("30617:")),
+                    Some("a" | "A") => parts.get(1).is_some_and(|value| {
+                        matches!(value.split(':').next(), Some("30617" | "30618"))
+                    }),
                     Some("t") if kind == 1 => parts.get(1).is_some_and(|value| {
                         matches!(value.as_str(), "assignment" | "unassignment")
                     }),
@@ -232,7 +232,7 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
         ),
         refs AS (
             SELECT source.id,
-                   regexp_match(ref.tag->>1, '^30617:([0-9a-fA-F]{{64}}):([^:]+)$') AS parts
+                   regexp_match(ref.tag->>1, '^(3061[78]):([0-9a-fA-F]{{64}}):([^:]+)$') AS parts
             FROM nodes source
             CROSS JOIN LATERAL jsonb_array_elements(source.tags) AS ref(tag)
             WHERE source.kind = ANY("
@@ -241,11 +241,12 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
     q.push(format!(
         ") AND source.kind NOT IN (30617, 30618)
               AND (ref.tag->>0 = 'a' OR (ref.tag->>0 = 'A' AND source.kind = 1111))
-              AND (ref.tag->>1 LIKE '30617:%' OR ref.tag->>1 = '30617')
+              AND split_part(ref.tag->>1, ':', 1) IN ('30617', '30618')
         ),
         coordinates AS (
-            SELECT id, CASE WHEN parts IS NOT NULL THEN
-                       '30617:' || lower(parts[1]) || ':' || parts[2]
+            -- Ref-state is addressed by registry name, as its own stamp is.
+            SELECT id, CASE parts[1] WHEN '30617' THEN '30617:' || lower(parts[2]) || ':' || parts[3]
+                                     WHEN '30618' THEN '30618:' || parts[3]
                    END AS value FROM refs
             UNION ALL
             SELECT id, CASE WHEN d_tag <> '' AND d_tag NOT LIKE '%:%' THEN

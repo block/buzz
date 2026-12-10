@@ -90,6 +90,55 @@ async fn repository_scope_is_stamped_and_missing_roots_can_resolve_on_read() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn ref_state_addresses_stamp_the_ref_state_coordinate() {
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "repo_ref_state").await;
+    let db = Db::from_pool(pool.clone());
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+    let keys = Keys::generate();
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(community.as_uuid())
+        .bind(format!("repo-ref-state-{}.example", community.as_uuid()))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let address = format!("30618:{}:example", keys.public_key().to_hex());
+    let deletion = EventBuilder::new(Kind::EventDeletion, "")
+        .tag(Tag::parse(["a", &address]).unwrap())
+        .sign_with_keys(&keys)
+        .unwrap();
+    let malformed = EventBuilder::new(Kind::EventDeletion, "")
+        .tag(Tag::parse(["a", "30618"]).unwrap())
+        .sign_with_keys(&keys)
+        .unwrap();
+    for event in [&deletion, &malformed] {
+        assert!(needs_audience_lookup(event));
+        assert!(
+            db.insert_event(Scope::Home(community), event)
+                .await
+                .unwrap()
+                .1
+        );
+    }
+    let stamp = |event_id: nostr::EventId| {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT repo_coordinate FROM events WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(event_id.to_bytes().to_vec())
+        .fetch_one(&pool)
+    };
+    // Ref-state is addressed by registry name, as its own stamp is.
+    assert_eq!(
+        stamp(deletion.id).await.unwrap().as_deref(),
+        Some("30618:example")
+    );
+    assert_eq!(stamp(malformed.id).await.unwrap(), None);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn distinct_ancestry_budget_accepts_shared_parents_and_rejects_cycles() {
     let (pool, _database) =
         test_support::ScratchDb::migrated(&test_support::database_url(), "repo_ancestry").await;
