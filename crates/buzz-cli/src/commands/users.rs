@@ -181,24 +181,20 @@ fn with_archived(
 /// profile where one exists, then any requested person who has a verified
 /// profile but no kind:0.
 ///
-/// A failed verified-profile check never drops the kind:0 output; it is
-/// reported as a warning on stderr so it is never read as "not verified".
+/// Where the community advertises verified profiles, a failed check is an
+/// error, so it is never read as "not verified".
 async fn get_profiles(
     client: &BuzzClient,
     pubkeys: &[String],
 ) -> Result<Vec<serde_json::Value>, CliError> {
-    let (profiles, warning) = lookup_profiles(client, pubkeys).await?;
-    if let Some(warning) = warning {
-        eprintln!("{warning}");
-    }
-    Ok(show_verified_names(profiles))
+    Ok(show_verified_names(lookup_profiles(client, pubkeys).await?))
 }
 
-/// [`get_profiles`] with its warning returned instead of printed.
+/// [`get_profiles`] with kind:0 `display_name`s as signed.
 async fn lookup_profiles(
     client: &BuzzClient,
     pubkeys: &[String],
-) -> Result<(Vec<serde_json::Value>, Option<serde_json::Value>), CliError> {
+) -> Result<Vec<serde_json::Value>, CliError> {
     let my_pk = client.public_key().to_hex();
     let authors: Vec<&str> = if pubkeys.is_empty() {
         vec![my_pk.as_str()]
@@ -230,10 +226,7 @@ async fn lookup_profiles(
         })
         .collect();
     let requested: Vec<String> = authors.iter().map(|a| a.to_string()).collect();
-    let (verified, warning) = match verified_for(client, &requested).await {
-        Ok(verified) => (verified, None),
-        Err(e) => (HashMap::new(), Some(verified_unavailable(&e))),
-    };
+    let verified = verified_for(client, &requested).await?;
     let mut profiles = with_verified(profiles, &verified);
     // A requested person with a verified profile but no kind:0 is still found,
     // as a name search would find them.
@@ -248,15 +241,7 @@ async fn lookup_profiles(
             found.push(pubkey);
         }
     }
-    Ok((profiles, warning))
-}
-
-/// The stderr warning for a verified-profile check that could not run.
-fn verified_unavailable(error: &CliError) -> serde_json::Value {
-    serde_json::json!({
-        "warning": "verified_profiles_unavailable",
-        "message": error.to_string(),
-    })
+    Ok(profiles)
 }
 
 /// Verified profiles for `pubkeys`; empty where the community advertises none.
@@ -593,36 +578,29 @@ fn owner_scoped_profiles(
 /// Otherwise, or for a query longer than that endpoint accepts, NIP-50 search
 /// over kind:0, filtered to name substring matches (returns [] if
 /// unsupported), with verified profiles attached where advertised. As for
-/// [`get_profiles`], a failed verified check is a stderr warning, not an error.
+/// [`get_profiles`], a failed verified check is an error.
 async fn search_profiles(
     client: &BuzzClient,
     query: &str,
 ) -> Result<Vec<serde_json::Value>, CliError> {
-    let (profiles, warning) = find_profiles(client, query).await?;
-    if let Some(warning) = warning {
-        eprintln!("{warning}");
-    }
-    Ok(show_verified_names(profiles))
+    Ok(show_verified_names(find_profiles(client, query).await?))
 }
 
-/// [`search_profiles`] with its warning returned instead of printed.
+/// [`search_profiles`] with kind:0 `display_name`s as signed.
 async fn find_profiles(
     client: &BuzzClient,
     query: &str,
-) -> Result<(Vec<serde_json::Value>, Option<serde_json::Value>), CliError> {
+) -> Result<Vec<serde_json::Value>, CliError> {
     let parse = |raw: String| -> Result<Vec<serde_json::Value>, CliError> {
         serde_json::from_str(&raw)
             .map_err(|e| CliError::Other(format!("failed to parse response: {e}")))
     };
-    let (authority, warning) = match discover_authority(client).await {
-        Ok(authority) => (authority, None),
-        Err(e) => (None, Some(verified_unavailable(&e))),
-    };
+    let authority = discover_authority(client).await?;
     let fits = query.trim().chars().count() <= PROFILE_SEARCH_MAX_CHARS;
     if let Some(authority) = authority.as_ref().filter(|a| a.searchable && fits) {
         let body = serde_json::json!({"query": query.trim(), "limit": 100});
         let raw = client.post_json_authed("/profiles/search", &body).await?;
-        return Ok((search_page_profiles(&parse(raw)?, &authority.pubkey), None));
+        return Ok(search_page_profiles(&parse(raw)?, &authority.pubkey));
     }
     let filter = serde_json::json!({
         "kinds": [0],
@@ -632,16 +610,14 @@ async fn find_profiles(
     let events = parse(client.query(&filter).await?)?;
     let profiles = name_search_profiles(&events, query);
     let Some(authority) = authority else {
-        return Ok((profiles, warning));
+        return Ok(profiles);
     };
     let pubkeys: Vec<String> = profiles
         .iter()
         .filter_map(|p| p.get("pubkey").and_then(|v| v.as_str()).map(str::to_owned))
         .collect();
-    match fetch_verified_profiles(client, &authority.pubkey, &pubkeys).await {
-        Ok(verified) => Ok((with_verified(profiles, &verified), None)),
-        Err(e) => Ok((profiles, Some(verified_unavailable(&e)))),
-    }
+    let verified = fetch_verified_profiles(client, &authority.pubkey, &pubkeys).await?;
+    Ok(with_verified(profiles, &verified))
 }
 
 /// People named exactly `name` (case-insensitive), as `(pubkey, shown name)`
@@ -655,11 +631,24 @@ pub(crate) async fn people_named(
     if name.trim().is_empty() {
         return Err(CliError::Usage("a name cannot be empty".into()));
     }
-    let (profiles, warning) = find_profiles(client, name).await?;
-    if let Some(warning) = warning {
-        eprintln!("{warning}");
-    }
+    let profiles = find_profiles(client, search_words(name)).await?;
     Ok(exact_name_matches(&profiles, name))
+}
+
+/// What to search for to find everyone named `name`. Relay profile search
+/// matches a verified name only when the query's last word has at least 3
+/// characters (`PREFIX_MIN_CHARS` in buzz-db), so trailing shorter words are
+/// dropped while a word remains: "Emma Y" searches "Emma", and the exact
+/// match then filters the hits.
+fn search_words(name: &str) -> &str {
+    let mut query = name.trim();
+    while let Some((head, last)) = query.rsplit_once(char::is_whitespace) {
+        if last.chars().count() >= 3 {
+            break;
+        }
+        query = head.trim_end();
+    }
+    query
 }
 
 fn exact_name_matches(profiles: &[serde_json::Value], name: &str) -> Vec<(String, String)> {
@@ -1201,7 +1190,6 @@ pub async fn dispatch(
 
 #[cfg(test)]
 mod tests {
-    use super::people_named;
     use super::{
         archived_pubkeys, archived_pubkeys_within, compact_profile, exact_name_matches,
         find_profiles, get_profiles, get_users_output, lookup_profiles,
@@ -1209,6 +1197,7 @@ mod tests {
         parse_expiration_tag, parse_expiry, presence_subject, publish_status, read_statuses,
         search_profiles, with_archived, ARCHIVE_READ_DEADLINE,
     };
+    use super::{people_named, search_words};
     use crate::client::BuzzClient;
     use crate::error::CliError;
     use axum::{
@@ -2095,39 +2084,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_by_pubkey_keeps_profiles_and_warns_when_the_verified_check_fails() {
-        let alice = Keys::generate();
-        let pubkeys = vec![alice.public_key().to_hex()];
-        // Discovery fails (malformed NIP-11), or the kind:30382 query does.
-        for broken_lookup in [false, true] {
-            let (client, relay) = setup().await;
-            relay.lock().unwrap().info = if broken_lookup {
-                advertising(&Keys::generate())
-            } else {
-                json!({"federated_identity": "malformed"})
-            };
-            relay.lock().unwrap().broken_kind = broken_lookup.then_some(30382);
-            seed_profile(&relay, &alice, r#"{"name":"al"}"#);
-
-            let (profiles, warning) = lookup_profiles(&client, &pubkeys).await.unwrap();
-            assert_eq!(profiles.len(), 1, "{broken_lookup}");
-            assert_eq!(profiles[0]["name"], "al");
-            assert!(profiles[0].get("verified").is_none());
-            let warning = warning.expect("a failed check is reported");
-            assert_eq!(warning["warning"], "verified_profiles_unavailable");
-            assert!(warning["message"].as_str().is_some_and(|m| !m.is_empty()));
-        }
-
-        // A working check reports nothing.
-        let (client, relay) = setup().await;
-        relay.lock().unwrap().info = advertising(&Keys::generate());
-        seed_profile(&relay, &alice, r#"{"name":"al"}"#);
-        let (_, warning) = lookup_profiles(&client, &pubkeys).await.unwrap();
-        assert!(warning.is_none());
-    }
-
-    #[tokio::test]
-    async fn name_search_keeps_kind0_matches_and_warns_when_the_verified_check_fails() {
+    async fn lookups_fail_when_an_advertised_verified_check_fails() {
         // Discovery fails (malformed NIP-11), or the kind:30382 query does on
         // a relay whose profile search does not match verified names.
         for broken_lookup in [false, true] {
@@ -2143,20 +2100,29 @@ mod tests {
             let alice = Keys::generate();
             seed_profile(&relay, &alice, r#"{"name":"alice"}"#);
 
-            let (found, warning) = find_profiles(&client, "alice").await.unwrap();
-            assert_eq!(found.len(), 1, "{broken_lookup}: {found:?}");
-            assert_eq!(found[0]["pubkey"], alice.public_key().to_hex());
-            assert!(found[0].get("verified").is_none());
-            let warning = warning.expect("a failed check is reported");
-            assert_eq!(warning["warning"], "verified_profiles_unavailable");
-            assert!(relay.lock().unwrap().profile_searches.is_empty());
+            let pubkeys = vec![alice.public_key().to_hex()];
+            assert!(
+                lookup_profiles(&client, &pubkeys).await.is_err(),
+                "{broken_lookup}"
+            );
+            assert!(
+                find_profiles(&client, "alice").await.is_err(),
+                "{broken_lookup}"
+            );
+            assert!(
+                people_named(&client, "alice").await.is_err(),
+                "{broken_lookup}"
+            );
         }
+    }
 
-        // A working check reports nothing.
-        let (client, relay) = setup().await;
-        seed_profile(&relay, &Keys::generate(), r#"{"name":"alice"}"#);
-        let (_, warning) = find_profiles(&client, "alice").await.unwrap();
-        assert!(warning.is_none());
+    #[test]
+    fn search_words_drop_short_trailing_words_while_one_remains() {
+        assert_eq!(search_words(" Emma Y "), "Emma");
+        assert_eq!(search_words("John Li Y"), "John");
+        assert_eq!(search_words("Ann Lee"), "Ann Lee");
+        assert_eq!(search_words("al"), "al");
+        assert_eq!(search_words("Zoë Ån"), "Zoë");
     }
 
     #[tokio::test]

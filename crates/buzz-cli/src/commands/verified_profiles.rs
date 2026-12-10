@@ -87,14 +87,24 @@ pub(crate) fn parse_discovery(info: &Value) -> Result<Option<Authority>, CliErro
 }
 
 /// The key that signs this community's verified profiles, if it advertises any.
+///
+/// A relay that serves no NIP-11 document (a 4xx status or a body that is not
+/// JSON) advertises nothing, so its people have kind:0 names only. A relay
+/// that cannot be reached or fails (5xx) is an error.
 pub(crate) async fn discover_authority(client: &BuzzClient) -> Result<Option<Authority>, CliError> {
-    let raw = client
-        .get_public("/")
-        .await
-        .map_err(|e| CliError::Other(format!("failed to fetch relay info document: {e}")))?;
-    let info: Value = serde_json::from_str(&raw)
-        .map_err(|e| CliError::Other(format!("relay info document is not valid JSON: {e}")))?;
-    parse_discovery(&info)
+    let raw = match client.get_public("/").await {
+        Ok(raw) => raw,
+        Err(CliError::Relay { status, .. }) if status < 500 => return Ok(None),
+        Err(e) => {
+            return Err(CliError::Other(format!(
+                "failed to fetch relay info document: {e}"
+            )))
+        }
+    };
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(info) => parse_discovery(&info),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Verified profiles for `pubkeys`, keyed by lowercase pubkey. Pubkeys without
