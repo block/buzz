@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use dashmap::DashMap;
 use nostr::{Alphabet, Filter, Kind, PublicKey, SingleLetterTag};
@@ -14,8 +16,88 @@ pub type ConnId = Uuid;
 /// Subscription identifier — the client-supplied string from a REQ message.
 pub type SubId = String;
 
+/// The kinds an addressed (live mention) subscription may name, and the only
+/// channel events published to the addressed topics: chat messages, message
+/// edits, reminders and workflow approval requests. None of them is p-gated,
+/// so the existing `#p` read rules stay untouched.
+pub const ADDRESSED_KINDS: [u16; 4] = [
+    buzz_core::kind::KIND_STREAM_MESSAGE as u16,
+    buzz_core::kind::KIND_STREAM_MESSAGE_EDIT as u16,
+    buzz_core::kind::KIND_STREAM_REMINDER as u16,
+    buzz_core::kind::KIND_WORKFLOW_APPROVAL_REQUESTED as u16,
+];
+
+/// Whether `kind` is one an addressed subscription can receive.
+pub fn is_addressed_kind(kind: Kind) -> bool {
+    ADDRESSED_KINDS.contains(&kind.as_u16())
+}
+
+/// Which of a node's subscriptions an event is routed to.
+///
+/// A channel event reaches a node on up to two topics: its channel's topic,
+/// and its community's addressed topic when it mentions someone. Each topic delivers to
+/// its own kind of scope, so a subscription gets the event once whichever
+/// topics this node retains. Local ingest has both copies at hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FanoutRoute {
+    /// Ingested on this node: channel and addressed scopes both match.
+    Local,
+    /// Received on a `Channel(id)` topic: channel scopes only.
+    Channel,
+    /// Received on an `Addressed` topic: addressed scopes only.
+    Addressed,
+}
+
+impl FanoutRoute {
+    fn reaches_channel_scopes(self) -> bool {
+        !matches!(self, Self::Addressed)
+    }
+
+    fn reaches_addressed_scopes(self) -> bool {
+        !matches!(self, Self::Channel)
+    }
+}
+
+/// What the registry knows about an addressed scope that cannot change for the
+/// life of its subscription. Which channels the reader may read is decided per
+/// delivery from the reader's current access; the registry holds a
+/// channel-scoped token's channels, and the Redis link epoch the subscription's
+/// live interest is promised on (see [`Self::on_link_epoch`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddressedAccess {
+    token_channels: Option<Arc<[Uuid]>>,
+    link_epoch: u64,
+}
+
+impl AddressedAccess {
+    /// The access of a connection whose token is limited to `token_channels`,
+    /// if it is.
+    pub fn new(token_channels: Option<&[Uuid]>) -> Self {
+        Self {
+            token_channels: token_channels.map(Arc::from),
+            link_epoch: 0,
+        }
+    }
+
+    /// This access, for a subscription whose live delivery is promised on the
+    /// Redis link `epoch` (see `handlers::req::confirm_addressed_live`). A
+    /// link-loss sweep retires only holders on an older epoch, so a REQ that
+    /// replaced one on the recovered link survives it.
+    pub fn on_link_epoch(mut self, epoch: u64) -> Self {
+        self.link_epoch = epoch;
+        self
+    }
+
+    /// Whether the connection's token reaches `channel_id`.
+    pub fn permits(&self, channel_id: Uuid) -> bool {
+        self.token_channels
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&channel_id))
+    }
+}
+
 /// Server-resolved live-routing scope: the community-global topic, a set of
-/// authorized channels, or both.
+/// authorized channels, an addressed selection of channel events, or any mix.
 ///
 /// Each filter of a live subscription has its own scope, and a live event
 /// reaches the subscription only through a filter that both matches the event
@@ -29,6 +111,10 @@ pub type SubId = String;
 pub struct SubscriptionScope {
     global: bool,
     channels: Vec<Uuid>,
+    /// Channel events the filter selects by its `#p`, from any channel the
+    /// reader may read. Set only for a filter that opted in (see
+    /// [`crate::addressed`]).
+    addressed: Option<AddressedAccess>,
 }
 
 impl SubscriptionScope {
@@ -36,7 +122,7 @@ impl SubscriptionScope {
     pub fn global() -> Self {
         Self {
             global: true,
-            channels: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -55,6 +141,17 @@ impl SubscriptionScope {
         self
     }
 
+    /// This scope plus the channel events the filter's `#p` selects. The
+    /// filter must be one [`crate::addressed::parse_req`] accepted: kinds
+    /// within [`ADDRESSED_KINDS`] and a `#p`, which index it. A channel-less
+    /// event of those kinds matches the same filter in history, so the scope
+    /// also takes the community-global topic, whose own gates apply.
+    pub fn with_addressed(mut self, access: AddressedAccess) -> Self {
+        self.addressed = Some(access);
+        self.global = true;
+        self
+    }
+
     fn add_channel(&mut self, channel_id: Uuid) {
         // Sorted, so equal sets compare equal whatever the request order.
         if let Err(at) = self.channels.binary_search(&channel_id) {
@@ -69,15 +166,26 @@ impl SubscriptionScope {
         self.channels.len() != before
     }
 
-    fn matches_channel(&self, channel_id: Option<Uuid>) -> bool {
-        match channel_id {
-            None => self.global,
-            Some(channel_id) => self.channels.contains(&channel_id),
-        }
+    /// Whether this scope delivers an event of `channel_id` (`None`: a
+    /// channel-less event) that arrived on `route`, and if so whether it
+    /// does through the addressed scope. An addressed delivery does not name
+    /// its channel, so the caller must prove the reader reads it.
+    fn matches_channel(&self, channel_id: Option<Uuid>, route: FanoutRoute) -> Option<bool> {
+        let Some(channel_id) = channel_id else {
+            return self.global.then_some(false);
+        };
+        let addressed = route.reaches_addressed_scopes()
+            && self
+                .addressed
+                .as_ref()
+                .is_some_and(|access| access.permits(channel_id));
+        let named = route.reaches_channel_scopes() && self.channels.contains(&channel_id);
+        // Fail closed: a delivery any addressed scope makes is gated.
+        (addressed || named).then_some(addressed)
     }
 
     fn is_empty(&self) -> bool {
-        !self.global && self.channels.is_empty()
+        !self.global && self.channels.is_empty() && self.addressed.is_none()
     }
 
     /// The union of `scopes`: every topic any of them retains, once.
@@ -87,6 +195,9 @@ impl SubscriptionScope {
             union.global |= scope.global;
             for &channel_id in &scope.channels {
                 union.add_channel(channel_id);
+            }
+            if union.addressed.is_none() {
+                union.addressed.clone_from(&scope.addressed);
             }
         }
         union
@@ -100,6 +211,11 @@ impl SubscriptionScope {
     /// Whether this routing scope retains the community-global topic.
     pub fn is_global(&self) -> bool {
         self.global
+    }
+
+    /// Whether this routing scope retains the addressed topic.
+    pub fn is_addressed(&self) -> bool {
+        self.addressed.is_some()
     }
 }
 
@@ -130,10 +246,20 @@ struct GlobalSelectorIndexKey {
     selector: GlobalSelector,
 }
 
+/// Addressed index key: the community, a mention kind, and a `#p` recipient.
+/// Independent of the global selector index and its budget.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AddressedIndexKey {
+    community_id: CommunityId,
+    kind: Kind,
+    p: String,
+}
+
 /// One fan-out index entry a subscription occupies. All slots of one
 /// subscription share its community.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum IndexSlot {
+    Addressed(AddressedIndexKey),
     ChannelKind(IndexKey),
     ChannelWildcard(Uuid),
     GlobalSelector(GlobalSelectorIndexKey),
@@ -141,11 +267,83 @@ enum IndexSlot {
     GlobalWildcard,
 }
 
+/// Cancels its token when the registration holding it is dropped, so a close
+/// waiting for a silenced holder's room stops the moment that holder is gone.
+#[derive(Debug)]
+struct RetireOnDrop(tokio_util::sync::CancellationToken);
+
+impl Drop for RetireOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// What [`SubscriptionRegistry::send_to_addressed_holder`] did with a frame.
+#[derive(Debug)]
+pub enum AddressedSend {
+    /// The frame was queued.
+    Queued,
+    /// The frame was lost and the holder silenced. The token is cancelled
+    /// when the holder leaves the registry.
+    Lost(tokio_util::sync::CancellationToken),
+}
+
 /// A registered live subscription: each filter with its server-resolved scope.
 #[derive(Debug, Clone)]
 struct LiveSubscription {
     community_id: CommunityId,
+    /// Which registration this is: unique per registry, so a same-ID
+    /// replacement is told apart from the holder a match was found on.
+    generation: u64,
     filters: Vec<(Filter, SubscriptionScope)>,
+    /// Delivery has stopped: a live mention frame could not be queued, and
+    /// the subscription is being closed (see
+    /// [`SubscriptionRegistry::send_to_addressed_holder`]). Nothing more is
+    /// sent to it. Dropping the registration, by whatever path removes it,
+    /// cancels the close's wait for room.
+    silenced: Option<Arc<RetireOnDrop>>,
+}
+
+/// One subscription an event matched, as fan-out found it: who, which
+/// registration, and whether the match went through an addressed scope. The
+/// access gate reads the flag the match was made with, and delivery sends only
+/// while the registration is still the holder
+/// ([`SubscriptionRegistry::send_to_holder`]); neither re-reads the ID, which a
+/// same-ID REQ may have handed to a different subscription since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FanoutMatch {
+    /// The connection and subscription ID.
+    pub key: (ConnId, SubId),
+    /// The registration that matched.
+    pub generation: u64,
+    /// Whether the match went through an addressed scope, which proves nothing
+    /// about the channel.
+    pub addressed: bool,
+    /// Whether the matched subscription is a live mention subscription, by
+    /// whichever of its filters matched. Separate from `addressed`: a
+    /// channel-less event matches it through its global scope, which says
+    /// nothing about the channel but still means the subscription was promised
+    /// every mention. `send_fanout_frames` ends the connection when it cannot
+    /// queue the frame of such a match.
+    pub holder_addressed: bool,
+}
+
+impl FanoutMatch {
+    /// The matched connection.
+    pub fn conn_id(&self) -> ConnId {
+        self.key.0
+    }
+
+    /// The matched subscription ID.
+    pub fn sub_id(&self) -> &str {
+        &self.key.1
+    }
+}
+
+impl std::borrow::Borrow<(ConnId, SubId)> for FanoutMatch {
+    fn borrow(&self) -> &(ConnId, SubId) {
+        &self.key
+    }
 }
 
 impl LiveSubscription {
@@ -154,12 +352,34 @@ impl LiveSubscription {
         SubscriptionScope::union(self.filters.iter().map(|(_, scope)| scope))
     }
 
-    /// Whether some filter both matches `event` and has its channel in scope.
-    fn matches(&self, event: &StoredEvent) -> bool {
-        self.filters.iter().any(|(filter, scope)| {
-            scope.matches_channel(event.channel_id)
-                && filters_match(std::slice::from_ref(filter), event)
-        })
+    /// Whether some filter both matches `event` and has its channel in scope
+    /// for `route`; `Some(true)` when one does through an addressed scope.
+    fn matches(&self, event: &StoredEvent, route: FanoutRoute) -> Option<bool> {
+        let mut matched = None;
+        for (filter, scope) in &self.filters {
+            if let Some(addressed) = scope.matches_channel(event.channel_id, route) {
+                if filters_match(std::slice::from_ref(filter), event) {
+                    matched = Some(matched.unwrap_or(false) | addressed);
+                }
+            }
+        }
+        matched
+    }
+
+    /// The Redis link epoch an addressed filter's live delivery is promised
+    /// on. `None` for a subscription with no addressed filter.
+    fn addressed_epoch(&self) -> Option<u64> {
+        self.filters
+            .iter()
+            .find_map(|(_, scope)| scope.addressed.as_ref().map(|access| access.link_epoch))
+    }
+
+    /// Whether this subscription has an addressed filter. Addressed filters
+    /// are never mixed with others, so it then has nothing else.
+    fn is_addressed(&self) -> bool {
+        self.filters
+            .iter()
+            .any(|(_, scope)| scope.addressed.is_some())
     }
 
     /// Every index entry that can surface an event this subscription matches.
@@ -186,6 +406,9 @@ impl LiveSubscription {
                         );
                     }
                 }
+            }
+            if scope.addressed.is_some() {
+                slots.extend(addressed_index_keys(self.community_id, filter));
             }
             if scope.global {
                 global_filters.push(filter);
@@ -238,6 +461,8 @@ pub struct ChannelSubscriptionUpdate {
 /// Thread-safe registry of active subscriptions with targeted in-memory fan-out indexes.
 #[derive(Debug, Default)]
 pub struct SubscriptionRegistry {
+    /// The generation the next registration takes.
+    next_generation: AtomicU64,
     /// Maps conn_id → sub_id → live subscription (filters with their scopes).
     /// Storing scopes alongside filters enables O(1) targeted index removal
     /// and gives lifecycle code the exact Redis topics to release.
@@ -251,6 +476,10 @@ pub struct SubscriptionRegistry {
     global_selector_index: DashMap<GlobalSelectorIndexKey, Vec<(ConnId, SubId)>>,
     /// Global subscriptions with no kind filter — wildcard, receives all global events.
     global_wildcard_index: DashMap<CommunityId, Vec<(ConnId, SubId)>>,
+    /// Addressed subscriptions by community, mention kind and `#p` recipient.
+    /// Its own index, so it never depends on sibling filters or on the global
+    /// selector index's key budget.
+    addressed_index: DashMap<AddressedIndexKey, Vec<(ConnId, SubId)>>,
 }
 
 impl SubscriptionRegistry {
@@ -325,7 +554,9 @@ impl SubscriptionRegistry {
 
         let subscription = LiveSubscription {
             community_id,
+            generation: self.next_generation.fetch_add(1, Ordering::SeqCst),
             filters,
+            silenced: None,
         };
         let slots = subscription.index_slots();
         self.subs
@@ -500,53 +731,90 @@ impl SubscriptionRegistry {
         self.channel_subscriber_conns_scoped(test_community(), channel_id)
     }
 
-    /// Return all (conn_id, sub_id) pairs whose filters match the given event in
-    /// one server-resolved community.
+    /// Return every subscription whose filters match the given event in one
+    /// server-resolved community.
     #[tracing::instrument(skip_all)]
     pub fn fan_out_scoped(
         &self,
         community_id: CommunityId,
         event: &StoredEvent,
-    ) -> Vec<(ConnId, SubId)> {
+    ) -> Vec<FanoutMatch> {
+        self.fan_out_routed(community_id, event, FanoutRoute::Local)
+    }
+
+    /// [`Self::fan_out_scoped`] for an event that arrived on the topic `route`
+    /// names: only the scopes that topic delivers to match.
+    #[tracing::instrument(skip_all)]
+    pub fn fan_out_routed(
+        &self,
+        community_id: CommunityId,
+        event: &StoredEvent,
+        route: FanoutRoute,
+    ) -> Vec<FanoutMatch> {
         let mut results = Vec::new();
         let mut seen = HashSet::new();
 
         if let Some(channel_id) = event.channel_id {
-            let key = IndexKey {
-                channel_id,
-                kind: event.event.kind,
-            };
-            if let Some(candidates) = self
-                .channel_kind_index
-                .get(&(community_id, key))
-                .map(|entry| entry.value().clone())
-            {
-                for (conn_id, sub_id) in candidates {
-                    self.push_match(
-                        conn_id,
-                        &sub_id,
-                        community_id,
-                        event,
-                        &mut results,
-                        &mut seen,
-                    );
+            if route.reaches_channel_scopes() {
+                let key = IndexKey {
+                    channel_id,
+                    kind: event.event.kind,
+                };
+                if let Some(candidates) = self
+                    .channel_kind_index
+                    .get(&(community_id, key))
+                    .map(|entry| entry.value().clone())
+                {
+                    for (conn_id, sub_id) in candidates {
+                        self.push_match(
+                            conn_id,
+                            &sub_id,
+                            community_id,
+                            event,
+                            route,
+                            &mut results,
+                            &mut seen,
+                        );
+                    }
+                }
+                // Also check wildcard (channel-only, kindless) index.
+                if let Some(wildcards) = self
+                    .channel_wildcard_index
+                    .get(&(community_id, channel_id))
+                    .map(|entry| entry.value().clone())
+                {
+                    for (conn_id, sub_id) in wildcards {
+                        self.push_match(
+                            conn_id,
+                            &sub_id,
+                            community_id,
+                            event,
+                            route,
+                            &mut results,
+                            &mut seen,
+                        );
+                    }
                 }
             }
-            // Also check wildcard (channel-only, kindless) index.
-            if let Some(wildcards) = self
-                .channel_wildcard_index
-                .get(&(community_id, channel_id))
-                .map(|entry| entry.value().clone())
-            {
-                for (conn_id, sub_id) in wildcards {
-                    self.push_match(
-                        conn_id,
-                        &sub_id,
-                        community_id,
-                        event,
-                        &mut results,
-                        &mut seen,
-                    );
+            if route.reaches_addressed_scopes() {
+                for key in addressed_event_keys(community_id, event) {
+                    if let Some(candidates) = self
+                        .addressed_index
+                        .get(&key)
+                        .map(|entry| entry.value().clone())
+                    {
+                        for (conn_id, sub_id) in candidates {
+                            self.push_match(
+                                conn_id,
+                                &sub_id,
+                                community_id,
+                                event,
+                                route,
+                                &mut results,
+                                &mut seen,
+                            );
+                        }
+                    }
                 }
             }
         } else {
@@ -574,6 +842,7 @@ impl SubscriptionRegistry {
                             &sub_id,
                             community_id,
                             event,
+                            route,
                             &mut results,
                             &mut seen,
                         );
@@ -591,6 +860,7 @@ impl SubscriptionRegistry {
                         &sub_id,
                         community_id,
                         event,
+                        route,
                         &mut results,
                         &mut seen,
                     );
@@ -608,6 +878,7 @@ impl SubscriptionRegistry {
                         &sub_id,
                         community_id,
                         event,
+                        route,
                         &mut results,
                         &mut seen,
                     );
@@ -629,7 +900,7 @@ impl SubscriptionRegistry {
     /// Test-only convenience wrapper preserving the original single-tenant test API.
     #[cfg(test)]
     pub fn fan_out(&self, event: &StoredEvent) -> Vec<(ConnId, SubId)> {
-        self.fan_out_scoped(test_community(), event)
+        ids(self.fan_out_scoped(test_community(), event))
     }
 
     /// Return the filters for a specific subscription, or `None` if not found.
@@ -643,6 +914,143 @@ impl SubscriptionRegistry {
                     .collect()
             })
         })
+    }
+
+    /// How many addressed subscriptions `conn_id` holds, not counting `sub_id`
+    /// (the ID a REQ is about to replace).
+    pub fn addressed_subscription_count(&self, conn_id: ConnId, replacing: &str) -> usize {
+        self.subs.get(&conn_id).map_or(0, |conn_subs| {
+            conn_subs
+                .iter()
+                .filter(|(sub_id, subscription)| {
+                    sub_id.as_str() != replacing && subscription.is_addressed()
+                })
+                .count()
+        })
+    }
+
+    /// Whether any addressed subscription is indexed for `event`'s kind and one
+    /// of its `p` tags. A cheap index probe, so a node can drop an addressed
+    /// event nobody here reads before it takes a queue slot.
+    pub fn has_addressed_interest(&self, community_id: CommunityId, event: &StoredEvent) -> bool {
+        addressed_event_keys(community_id, event)
+            .iter()
+            .any(|key| self.addressed_index.contains_key(key))
+    }
+
+    /// The addressed subscriptions on this node whose live delivery is
+    /// promised on a Redis link epoch before `epoch`, as `(conn, sub,
+    /// generation)`: after the link moved to `epoch` they may have lost
+    /// mentions they cannot recover. One promised on `epoch` or later was
+    /// confirmed after the loss and is not among them.
+    pub fn addressed_subscriptions_before(&self, epoch: u64) -> Vec<(ConnId, SubId, u64)> {
+        let mut found = Vec::new();
+        for conn_entry in self.subs.iter() {
+            for (sub_id, subscription) in conn_entry.value() {
+                if subscription
+                    .addressed_epoch()
+                    .is_some_and(|promised| promised < epoch)
+                {
+                    found.push((*conn_entry.key(), sub_id.clone(), subscription.generation));
+                }
+            }
+        }
+        found
+    }
+
+    /// Every addressed subscription on this node, whatever epoch it is on.
+    #[cfg(test)]
+    pub fn addressed_subscriptions(&self) -> Vec<(ConnId, SubId)> {
+        self.addressed_subscriptions_before(u64::MAX)
+            .into_iter()
+            .map(|(conn_id, sub_id, _)| (conn_id, sub_id))
+            .collect()
+    }
+
+    /// Remove `sub_id` only while registration `generation` still holds it, so
+    /// a sweep that listed a holder cannot retire a same-ID replacement.
+    pub fn remove_holder(
+        &self,
+        conn_id: ConnId,
+        sub_id: &str,
+        generation: u64,
+    ) -> Option<RemovedSubscription> {
+        let mut conn_subs = self.subs.get_mut(&conn_id)?;
+        if conn_subs.get(sub_id)?.generation != generation {
+            return None;
+        }
+        let subscription = conn_subs.remove(sub_id)?;
+        self.remove_from_index(conn_id, sub_id, &subscription);
+        drop(conn_subs);
+
+        metrics::gauge!("buzz_subscriptions_active").decrement(1.0);
+        Some(RemovedSubscription {
+            community_id: subscription.community_id,
+            scope: subscription.topics(),
+        })
+    }
+
+    /// Run `send` only while the registration `found` matched still holds its
+    /// ID. The registration cannot be replaced while `send` runs: the holder
+    /// is read under the connection's map entry, which a replacement needs to
+    /// write. So a match is delivered to the subscription it was made on, or
+    /// to nobody; never to a same-ID replacement it was not made for.
+    /// `send` must not touch the registry.
+    pub fn send_to_holder<R>(&self, found: &FanoutMatch, send: impl FnOnce() -> R) -> Option<R> {
+        let conn_subs = self.subs.get(&found.key.0)?;
+        let holder = conn_subs.get(&found.key.1)?;
+        (holder.generation == found.generation && holder.silenced.is_none()).then(send)
+    }
+
+    /// [`Self::send_to_holder`] for a live mention subscription, whose lost
+    /// frame is a mention the client cannot see. `send` reports whether the
+    /// frame was queued. One that was not silences the holder in the same
+    /// critical section, so no other fan-out worker can queue a frame for it
+    /// after the lost one; it stays registered until its close retires it
+    /// under the lifecycle lock (see
+    /// `handlers::close::close_overflowed_mention_subscription`).
+    ///
+    /// `None` when the match's registration is gone, replaced or already
+    /// silenced.
+    pub fn send_to_addressed_holder(
+        &self,
+        found: &FanoutMatch,
+        send: impl FnOnce() -> bool,
+    ) -> Option<AddressedSend> {
+        let mut conn_subs = self.subs.get_mut(&found.key.0)?;
+        let holder = conn_subs.get_mut(&found.key.1)?;
+        if holder.generation != found.generation || holder.silenced.is_some() {
+            return None;
+        }
+        if send() {
+            return Some(AddressedSend::Queued);
+        }
+        let retired = tokio_util::sync::CancellationToken::new();
+        holder.silenced = Some(Arc::new(RetireOnDrop(retired.clone())));
+        Some(AddressedSend::Lost(retired))
+    }
+
+    /// Run `enqueue` for the registration of `sub_id` on `conn_id` only while
+    /// it is not silenced, holding the same guard a live send takes, so a
+    /// history replay frame and a live loss cannot interleave: either the
+    /// replay frame is queued first, or the replay sees the silence and stops
+    /// (the close sends the terminal frame). `None` when it is silenced. A
+    /// registration that is not there cannot be sent to live, so nothing
+    /// races `enqueue`.
+    pub fn unless_silenced<R>(
+        &self,
+        conn_id: ConnId,
+        sub_id: &str,
+        enqueue: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let conn_subs = self.subs.get_mut(&conn_id);
+        let silenced = conn_subs
+            .as_ref()
+            .and_then(|conn_subs| conn_subs.get(sub_id))
+            .is_some_and(|holder| holder.silenced.is_some());
+        let result = (!silenced).then(enqueue);
+        drop(conn_subs);
+        result
     }
 
     /// Return the total number of active subscriptions across all connections.
@@ -670,13 +1078,15 @@ impl SubscriptionRegistry {
         counts
     }
 
+    #[allow(clippy::too_many_arguments)] // one private helper; every call passes the same fan-out state
     fn push_match(
         &self,
         conn_id: ConnId,
         sub_id: &str,
         community_id: CommunityId,
         event: &StoredEvent,
-        results: &mut Vec<(ConnId, SubId)>,
+        route: FanoutRoute,
+        results: &mut Vec<FanoutMatch>,
         seen: &mut HashSet<(ConnId, SubId)>,
     ) {
         if let Some(conn_subs) = self.subs.get(&conn_id) {
@@ -685,10 +1095,18 @@ impl SubscriptionRegistry {
                 // moves the subscription. Re-check its authoritative per-filter
                 // scope before matching so an old index entry cannot deliver
                 // across scopes.
-                if subscription.community_id == community_id && subscription.matches(event) {
-                    let entry = (conn_id, sub_id.to_string());
-                    if seen.insert(entry.clone()) {
-                        results.push(entry);
+                if subscription.community_id != community_id {
+                    return;
+                }
+                if let Some(addressed) = subscription.matches(event, route) {
+                    let key = (conn_id, sub_id.to_string());
+                    if seen.insert(key.clone()) {
+                        results.push(FanoutMatch {
+                            key,
+                            generation: subscription.generation,
+                            addressed,
+                            holder_addressed: subscription.is_addressed(),
+                        });
                     }
                 }
             }
@@ -712,6 +1130,7 @@ impl SubscriptionRegistry {
     ) {
         let entry = (conn_id, sub_id.to_string());
         match slot {
+            IndexSlot::Addressed(key) => self.addressed_index.entry(key).or_default().push(entry),
             IndexSlot::ChannelKind(key) => self
                 .channel_kind_index
                 .entry((community_id, key))
@@ -748,6 +1167,9 @@ impl SubscriptionRegistry {
         sub_id: &str,
     ) {
         match slot {
+            IndexSlot::Addressed(key) => {
+                remove_index_entry(&self.addressed_index, key, conn_id, sub_id)
+            }
             IndexSlot::ChannelKind(key) => remove_index_entry(
                 &self.channel_kind_index,
                 &(community_id, key.clone()),
@@ -822,6 +1244,12 @@ mod test_hooks {
     }
 }
 
+/// The `(conn, sub)` pairs of `matches`, for assertions that need no more.
+#[cfg(test)]
+fn ids(matches: Vec<FanoutMatch>) -> Vec<(ConnId, SubId)> {
+    matches.into_iter().map(|found| found.key).collect()
+}
+
 fn p_tag() -> SingleLetterTag {
     SingleLetterTag::lowercase(Alphabet::P)
 }
@@ -883,6 +1311,62 @@ fn extract_global_selector_index_keys<'a>(
     }
 
     Some(keys)
+}
+
+/// Most `#p` recipients one addressed filter may name. With the four addressed
+/// kinds that bounds a filter at 1024 index keys. [`crate::addressed`] refuses
+/// a filter over it, so the registry never indexes more.
+pub const MAX_ADDRESSED_P_VALUES: usize = 256;
+
+/// Addressed index keys for `filter`: each addressed kind it names, crossed
+/// with each `#p` recipient. A kind outside [`ADDRESSED_KINDS`] adds none.
+fn addressed_index_keys(
+    community_id: CommunityId,
+    filter: &Filter,
+) -> impl Iterator<Item = IndexSlot> + '_ {
+    let recipients = filter.generic_tags.get(&p_tag());
+    filter
+        .kinds
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|&kind| is_addressed_kind(kind))
+        .flat_map(move |kind| {
+            recipients.into_iter().flatten().map(move |p| {
+                IndexSlot::Addressed(AddressedIndexKey {
+                    community_id,
+                    kind,
+                    p: p.clone(),
+                })
+            })
+        })
+}
+
+/// The addressed index keys an event can be routed by: its kind crossed with
+/// each distinct `p` tag. Empty for a kind addressed filters cannot name.
+fn addressed_event_keys(community_id: CommunityId, event: &StoredEvent) -> Vec<AddressedIndexKey> {
+    let kind = event.event.kind;
+    if !is_addressed_kind(kind) {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut keys = Vec::new();
+    // Must read `p` tags exactly as `buzz_core::filter::filters_match` does.
+    for tag in event.event.tags.iter() {
+        if tag.kind().to_string() != "p" {
+            continue;
+        }
+        if let Some(value) = tag.content() {
+            if seen.insert(value.to_string()) {
+                keys.push(AddressedIndexKey {
+                    community_id,
+                    kind,
+                    p: value.to_string(),
+                });
+            }
+        }
+    }
+    keys
 }
 
 /// The selectors a global event can be routed by: each distinct `#p` value
@@ -1105,6 +1589,7 @@ mod tests {
                 &candidate_sub_id,
                 test_community(),
                 &event,
+                FanoutRoute::Local,
                 &mut results,
                 &mut seen,
             );
@@ -2414,11 +2899,11 @@ mod tests {
 
         let event = make_stored_event(Kind::TextNote, Some(channel_id));
         assert_eq!(
-            registry.fan_out_scoped(community_a, &event),
+            ids(registry.fan_out_scoped(community_a, &event)),
             vec![(conn_a, "a".to_string())]
         );
         assert_eq!(
-            registry.fan_out_scoped(community_b, &event),
+            ids(registry.fan_out_scoped(community_b, &event)),
             vec![(conn_b, "b".to_string())]
         );
     }
@@ -2448,11 +2933,11 @@ mod tests {
 
         let event = make_stored_event(Kind::TextNote, None);
         assert_eq!(
-            registry.fan_out_scoped(community_a, &event),
+            ids(registry.fan_out_scoped(community_a, &event)),
             vec![(conn_a, "a".to_string())]
         );
         assert_eq!(
-            registry.fan_out_scoped(community_b, &event),
+            ids(registry.fan_out_scoped(community_b, &event)),
             vec![(conn_b, "b".to_string())]
         );
     }
@@ -2487,7 +2972,7 @@ mod tests {
         let event = make_stored_event(Kind::TextNote, Some(channel_id));
         assert!(registry.fan_out_scoped(community_a, &event).is_empty());
         assert_eq!(
-            registry.fan_out_scoped(community_b, &event),
+            ids(registry.fan_out_scoped(community_b, &event)),
             vec![(conn_b, "b".to_string())]
         );
     }
@@ -2516,17 +3001,16 @@ mod tests {
                 removed: false,
             }]
         );
-        assert!(registry
-            .fan_out_scoped(
-                community,
-                &make_stored_event(Kind::TextNote, Some(channel_a))
-            )
-            .is_empty());
+        assert!(ids(registry.fan_out_scoped(
+            community,
+            &make_stored_event(Kind::TextNote, Some(channel_a))
+        ))
+        .is_empty());
         assert_eq!(
-            registry.fan_out_scoped(
+            ids(registry.fan_out_scoped(
                 community,
                 &make_stored_event(Kind::TextNote, Some(channel_b))
-            ),
+            )),
             vec![(conn, "multi".to_string())]
         );
 
@@ -2800,5 +3284,660 @@ mod tests {
         );
         assert!(registry.get_filters(conn, "s").is_none());
         assert!(registry.channel_kind_index.is_empty());
+    }
+
+    // ---- Addressed (live mention) scopes ----
+
+    const CHAT: Kind = Kind::Custom(9);
+
+    fn pubkey_hex() -> String {
+        Keys::generate().public_key().to_hex()
+    }
+
+    fn addressed_filter(kinds: &[u16], recipients: &[String]) -> Filter {
+        Filter::new()
+            .kinds(kinds.iter().map(|&k| Kind::Custom(k)))
+            .custom_tags(p_tag(), recipients.iter().cloned())
+    }
+
+    fn register_addressed(
+        registry: &SubscriptionRegistry,
+        conn: ConnId,
+        sub: &str,
+        filter: Filter,
+        access: AddressedAccess,
+    ) {
+        registry.register_filters_scoped(
+            test_community(),
+            conn,
+            sub.to_string(),
+            vec![(filter, SubscriptionScope::default().with_addressed(access))],
+        );
+    }
+
+    /// The one match of an addressed subscription `sub` on `conn` for a
+    /// mention of `me`.
+    fn addressed_match(registry: &SubscriptionRegistry, me: &str) -> FanoutMatch {
+        let matches = registry.fan_out_scoped(
+            test_community(),
+            &make_stored_event_with_p(CHAT, me, Some(Uuid::new_v4())),
+        );
+        assert_eq!(matches.len(), 1);
+        matches.into_iter().next().expect("one match")
+    }
+
+    /// A lost frame silences the holder and hands back a token that is
+    /// cancelled exactly when that registration leaves the registry, by a
+    /// removal or by a same-ID replacement, so a close waiting for room ends
+    /// then. A silenced holder is not sent to, and history replay stops.
+    ///
+    /// Mutation: drop `RetireOnDrop`'s `Drop` impl → the token is never
+    /// cancelled (RED). Skip the silenced check in `unless_silenced` → the
+    /// replay frame is enqueued (RED).
+    #[test]
+    fn a_lost_addressed_frame_silences_until_the_holder_is_dropped() {
+        let me = pubkey_hex();
+        for replace in [false, true] {
+            let registry = SubscriptionRegistry::new();
+            let conn = Uuid::new_v4();
+            let register = |registry: &SubscriptionRegistry| {
+                register_addressed(
+                    registry,
+                    conn,
+                    "m",
+                    addressed_filter(&ADDRESSED_KINDS, std::slice::from_ref(&me)),
+                    AddressedAccess::default(),
+                )
+            };
+            register(&registry);
+            let found = addressed_match(&registry, &me);
+            let Some(AddressedSend::Lost(retired)) =
+                registry.send_to_addressed_holder(&found, || false)
+            else {
+                panic!("the lost frame silences the holder");
+            };
+            assert!(
+                registry.send_to_addressed_holder(&found, || true).is_none(),
+                "a silenced holder is not sent to"
+            );
+            assert_eq!(registry.unless_silenced(conn, "m", || ()), None);
+            assert!(!retired.is_cancelled(), "still registered");
+            if replace {
+                register(&registry);
+                assert_eq!(registry.unless_silenced(conn, "m", || ()), Some(()));
+            } else {
+                registry.remove_subscription(conn, "m");
+            }
+            assert!(retired.is_cancelled(), "dropped with its registration");
+        }
+    }
+
+    #[test]
+    fn addressed_scope_receives_p_tagged_channel_events_from_any_channel() {
+        let registry = SubscriptionRegistry::new();
+        let conn = Uuid::new_v4();
+        let me = pubkey_hex();
+        register_addressed(
+            &registry,
+            conn,
+            "m",
+            addressed_filter(&ADDRESSED_KINDS, std::slice::from_ref(&me)),
+            AddressedAccess::default(),
+        );
+        let hit = vec![(conn, "m".to_string())];
+        for channel in [Uuid::new_v4(), Uuid::new_v4()] {
+            assert_eq!(
+                registry.fan_out(&make_stored_event_with_p(CHAT, &me, Some(channel))),
+                hit,
+                "a mention in any channel is delivered"
+            );
+        }
+        let other = pubkey_hex();
+        assert!(
+            registry
+                .fan_out(&make_stored_event_with_p(
+                    CHAT,
+                    &other,
+                    Some(Uuid::new_v4())
+                ))
+                .is_empty(),
+            "another recipient's mention"
+        );
+        assert!(
+            registry
+                .fan_out(&make_stored_event(CHAT, Some(Uuid::new_v4())))
+                .is_empty(),
+            "an event that mentions no one"
+        );
+        assert!(
+            registry
+                .fan_out(&make_stored_event_with_p(
+                    Kind::TextNote,
+                    &me,
+                    Some(Uuid::new_v4())
+                ))
+                .is_empty(),
+            "a kind outside the mention kinds"
+        );
+        // A channel-less event of the mention kinds is in the filter's history
+        // (a kind:46010 may be posted without `h`), so it is live too, through
+        // the community-global scope rather than the addressed one.
+        assert_eq!(
+            registry.fan_out_scoped(test_community(), &make_stored_event_with_p(CHAT, &me, None)),
+            vec![FanoutMatch {
+                key: (conn, "m".to_string()),
+                generation: 0,
+                addressed: false,
+                holder_addressed: true,
+            }],
+            "a channel-less mention is delivered as a plain global match"
+        );
+        assert!(
+            registry
+                .fan_out(&make_stored_event_with_p(CHAT, &other, None))
+                .is_empty(),
+            "a channel-less event for another recipient"
+        );
+    }
+
+    /// Mutation: drop the `is_addressed_kind` filter from
+    /// `addressed_index_keys` → the filter's kind-1 key is indexed and the
+    /// count below is 2.
+    #[test]
+    fn addressed_index_holds_only_the_mention_kinds() {
+        let registry = SubscriptionRegistry::new();
+        let conn = Uuid::new_v4();
+        let me = pubkey_hex();
+        // A filter the request parser would refuse; the registry still must
+        // not index a kind outside the mention kinds.
+        register_addressed(
+            &registry,
+            conn,
+            "m",
+            addressed_filter(&[9, 1], std::slice::from_ref(&me)),
+            AddressedAccess::default(),
+        );
+        assert_eq!(registry.addressed_index.len(), 1);
+        assert!(registry
+            .fan_out(&make_stored_event_with_p(
+                Kind::TextNote,
+                &me,
+                Some(Uuid::new_v4())
+            ))
+            .is_empty());
+    }
+
+    #[test]
+    fn a_token_limited_to_channels_receives_addressed_events_only_from_them() {
+        let registry = SubscriptionRegistry::new();
+        let conn = Uuid::new_v4();
+        let (allowed, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let me = pubkey_hex();
+        register_addressed(
+            &registry,
+            conn,
+            "m",
+            addressed_filter(&[9], std::slice::from_ref(&me)),
+            AddressedAccess::new(Some(&[allowed])),
+        );
+        assert_eq!(
+            registry.fan_out(&make_stored_event_with_p(CHAT, &me, Some(allowed))),
+            vec![(conn, "m".to_string())]
+        );
+        assert!(registry
+            .fan_out(&make_stored_event_with_p(CHAT, &me, Some(other)))
+            .is_empty());
+    }
+
+    /// A channel event reaches a node on its channel topic and on an addressed
+    /// topic. Each topic delivers to its own scope kind, so a sub gets it once.
+    #[test]
+    fn each_route_reaches_only_its_own_scope_kind() {
+        let registry = SubscriptionRegistry::new();
+        let channel = Uuid::new_v4();
+        let me = pubkey_hex();
+        let (channel_conn, addressed_conn) = (Uuid::new_v4(), Uuid::new_v4());
+        registry.register(
+            channel_conn,
+            "c".into(),
+            vec![Filter::new().kind(CHAT)],
+            Some(channel),
+        );
+        register_addressed(
+            &registry,
+            addressed_conn,
+            "a",
+            addressed_filter(&[9], std::slice::from_ref(&me)),
+            AddressedAccess::default(),
+        );
+        let event = make_stored_event_with_p(CHAT, &me, Some(channel));
+        let sorted = |mut v: Vec<(ConnId, SubId)>| {
+            v.sort();
+            v
+        };
+        let both = sorted(vec![
+            (channel_conn, "c".to_string()),
+            (addressed_conn, "a".to_string()),
+        ]);
+        assert_eq!(
+            sorted(ids(registry.fan_out_routed(
+                test_community(),
+                &event,
+                FanoutRoute::Local
+            ))),
+            both
+        );
+        assert_eq!(
+            ids(registry.fan_out_routed(test_community(), &event, FanoutRoute::Channel)),
+            vec![(channel_conn, "c".to_string())]
+        );
+        assert_eq!(
+            ids(registry.fan_out_routed(test_community(), &event, FanoutRoute::Addressed)),
+            vec![(addressed_conn, "a".to_string())]
+        );
+    }
+
+    /// A subscription whose other filter names a channel or the global scope
+    /// does not widen the addressed filter, and the addressed filter does not
+    /// widen the other: scope is per filter.
+    #[test]
+    fn a_sibling_filter_neither_gains_nor_grants_addressed_scope() {
+        let registry = SubscriptionRegistry::new();
+        let conn = Uuid::new_v4();
+        let (mine, theirs) = (pubkey_hex(), pubkey_hex());
+        registry.register_filters_scoped(
+            test_community(),
+            conn,
+            "mixed".into(),
+            vec![
+                (
+                    addressed_filter(&[9], std::slice::from_ref(&mine)),
+                    SubscriptionScope::default().with_addressed(AddressedAccess::default()),
+                ),
+                (
+                    addressed_filter(&[9], std::slice::from_ref(&theirs)),
+                    SubscriptionScope::global(),
+                ),
+            ],
+        );
+        let channel = Uuid::new_v4();
+        assert_eq!(
+            registry.fan_out(&make_stored_event_with_p(CHAT, &mine, Some(channel))),
+            vec![(conn, "mixed".to_string())]
+        );
+        assert!(
+            registry
+                .fan_out(&make_stored_event_with_p(CHAT, &theirs, Some(channel)))
+                .is_empty(),
+            "the global-scope sibling does not receive channel events"
+        );
+        assert_eq!(
+            registry.fan_out(&make_stored_event_with_p(CHAT, &theirs, None)),
+            vec![(conn, "mixed".to_string())],
+            "the sibling still receives global events"
+        );
+        assert_eq!(
+            registry.fan_out(&make_stored_event_with_p(CHAT, &mine, None)),
+            vec![(conn, "mixed".to_string())],
+            "the addressed filter receives the global events its own filter selects"
+        );
+        let stranger = pubkey_hex();
+        assert!(
+            registry
+                .fan_out(&make_stored_event_with_p(CHAT, &stranger, None))
+                .is_empty(),
+            "and no others"
+        );
+    }
+
+    /// The addressed index has its own keys: a sibling filter that pushes the
+    /// global selector index past its budget leaves it alone.
+    #[test]
+    fn addressed_index_does_not_depend_on_the_global_selector_budget() {
+        let registry = SubscriptionRegistry::new();
+        let conn = Uuid::new_v4();
+        let recipients: Vec<String> = (0..MAX_ADDRESSED_P_VALUES).map(|_| pubkey_hex()).collect();
+        let authors: Vec<Keys> = (0..MAX_GLOBAL_SELECTOR_KEYS + 1)
+            .map(|_| Keys::generate())
+            .collect();
+        registry.register_filters_scoped(
+            test_community(),
+            conn,
+            "big".into(),
+            vec![
+                (
+                    addressed_filter(&ADDRESSED_KINDS, &recipients),
+                    SubscriptionScope::default().with_addressed(AddressedAccess::default()),
+                ),
+                (
+                    Filter::new().authors(authors.iter().map(Keys::public_key)),
+                    SubscriptionScope::global(),
+                ),
+            ],
+        );
+        assert!(
+            registry.global_selector_index.is_empty(),
+            "the global filter fell back past its budget"
+        );
+        assert_eq!(
+            registry.addressed_index.len(),
+            MAX_ADDRESSED_P_VALUES * ADDRESSED_KINDS.len()
+        );
+        assert_eq!(
+            registry.fan_out(&make_stored_event_with_p(
+                CHAT,
+                &recipients[MAX_ADDRESSED_P_VALUES - 1],
+                Some(Uuid::new_v4())
+            )),
+            vec![(conn, "big".to_string())]
+        );
+    }
+
+    #[test]
+    fn addressed_index_entries_leave_with_the_subscription_or_its_replacement() {
+        let registry = SubscriptionRegistry::new();
+        let conn = Uuid::new_v4();
+        let (first, second) = (pubkey_hex(), pubkey_hex());
+        register_addressed(
+            &registry,
+            conn,
+            "m",
+            addressed_filter(&[9, 40007], std::slice::from_ref(&first)),
+            AddressedAccess::default(),
+        );
+        assert_eq!(registry.addressed_index.len(), 2);
+
+        // Same-ID replacement with another recipient: the old keys go.
+        register_addressed(
+            &registry,
+            conn,
+            "m",
+            addressed_filter(&[9], std::slice::from_ref(&second)),
+            AddressedAccess::default(),
+        );
+        assert_eq!(registry.addressed_index.len(), 1);
+        assert!(registry
+            .fan_out(&make_stored_event_with_p(
+                CHAT,
+                &first,
+                Some(Uuid::new_v4())
+            ))
+            .is_empty());
+
+        // Replacement by a channel subscription: none left.
+        registry.register(
+            conn,
+            "m".into(),
+            vec![Filter::new().kind(CHAT)],
+            Some(Uuid::new_v4()),
+        );
+        assert!(registry.addressed_index.is_empty());
+        assert!(registry.addressed_subscriptions().is_empty());
+
+        register_addressed(
+            &registry,
+            conn,
+            "m",
+            addressed_filter(&[9], std::slice::from_ref(&second)),
+            AddressedAccess::default(),
+        );
+        registry.remove_connection(conn);
+        assert!(registry.addressed_index.is_empty());
+    }
+
+    #[test]
+    fn addressed_subscriptions_are_counted_per_connection_without_the_replaced_id() {
+        let registry = SubscriptionRegistry::new();
+        let (conn, other_conn) = (Uuid::new_v4(), Uuid::new_v4());
+        let me = pubkey_hex();
+        for (c, id) in [(conn, "a"), (conn, "b"), (other_conn, "z")] {
+            register_addressed(
+                &registry,
+                c,
+                id,
+                addressed_filter(&[9], std::slice::from_ref(&me)),
+                AddressedAccess::default(),
+            );
+        }
+        registry.register(conn, "plain".into(), vec![Filter::new().kind(CHAT)], None);
+        assert_eq!(registry.addressed_subscription_count(conn, "new"), 2);
+        assert_eq!(registry.addressed_subscription_count(conn, "a"), 1);
+        assert_eq!(
+            registry.addressed_subscription_count(Uuid::new_v4(), "a"),
+            0
+        );
+        let mut all = registry.addressed_subscriptions();
+        all.sort();
+        let mut expected = vec![
+            (conn, "a".to_string()),
+            (conn, "b".to_string()),
+            (other_conn, "z".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(all, expected);
+    }
+
+    /// The dispatcher drops an addressed event before queueing only when the
+    /// index has no subscription for it.
+    #[test]
+    fn addressed_interest_is_an_exact_index_probe() {
+        let registry = SubscriptionRegistry::new();
+        let conn = Uuid::new_v4();
+        let (me, other) = (pubkey_hex(), pubkey_hex());
+        register_addressed(
+            &registry,
+            conn,
+            "m",
+            addressed_filter(&[9], std::slice::from_ref(&me)),
+            AddressedAccess::default(),
+        );
+        let channel = Some(Uuid::new_v4());
+        assert!(registry.has_addressed_interest(
+            test_community(),
+            &make_stored_event_with_p(CHAT, &me, channel)
+        ));
+        assert!(!registry.has_addressed_interest(
+            test_community(),
+            &make_stored_event_with_p(CHAT, &other, channel)
+        ));
+        assert!(!registry.has_addressed_interest(
+            test_community(),
+            &make_stored_event_with_p(Kind::Custom(40007), &me, channel)
+        ));
+        assert!(!registry.has_addressed_interest(
+            CommunityId::from_uuid(Uuid::new_v4()),
+            &make_stored_event_with_p(CHAT, &me, channel)
+        ));
+    }
+
+    #[test]
+    fn a_repeated_p_tag_delivers_once() {
+        let registry = SubscriptionRegistry::new();
+        let conn = Uuid::new_v4();
+        let me = pubkey_hex();
+        register_addressed(
+            &registry,
+            conn,
+            "m",
+            addressed_filter(&[9], std::slice::from_ref(&me)),
+            AddressedAccess::default(),
+        );
+        let event = EventBuilder::new(CHAT, "x")
+            .tags([
+                Tag::parse(["p", &me]).expect("p"),
+                Tag::parse(["p", &me]).expect("p"),
+            ])
+            .sign_with_keys(&Keys::generate())
+            .expect("sign");
+        let stored = StoredEvent::with_received_at(event, Utc::now(), Some(Uuid::new_v4()), true);
+        assert_eq!(registry.fan_out(&stored), vec![(conn, "m".to_string())]);
+    }
+
+    /// A revoked channel leaves an addressed subscription alone: it names no
+    /// channel, and access is checked on every delivery.
+    #[test]
+    fn revoking_a_channel_does_not_touch_an_addressed_subscription() {
+        let registry = SubscriptionRegistry::new();
+        let conn = Uuid::new_v4();
+        let me = pubkey_hex();
+        register_addressed(
+            &registry,
+            conn,
+            "m",
+            addressed_filter(&[9], std::slice::from_ref(&me)),
+            AddressedAccess::default(),
+        );
+        assert!(registry
+            .remove_channel_subscriptions_scoped(test_community(), conn, Uuid::new_v4())
+            .is_empty());
+        assert_eq!(
+            registry.addressed_subscriptions(),
+            vec![(conn, "m".to_string())]
+        );
+    }
+
+    /// A match carries whether it went through an addressed scope, and the
+    /// generation of the registration it was made on; a same-ID replacement is
+    /// a new generation.
+    ///
+    /// Mutation: report `addressed: false` for every match, or reuse one
+    /// generation per ID → this test fails.
+    #[test]
+    fn a_match_carries_its_addressed_flag_and_registration_generation() {
+        let registry = SubscriptionRegistry::new();
+        let (addressed_conn, plain_conn) = (Uuid::new_v4(), Uuid::new_v4());
+        let me = pubkey_hex();
+        let channel = Uuid::new_v4();
+        register_addressed(
+            &registry,
+            addressed_conn,
+            "m",
+            addressed_filter(&[9], std::slice::from_ref(&me)),
+            AddressedAccess::default(),
+        );
+        registry.register(
+            plain_conn,
+            "p".into(),
+            vec![Filter::new().kind(CHAT)],
+            Some(channel),
+        );
+        let found = registry.fan_out_scoped(
+            test_community(),
+            &make_stored_event_with_p(CHAT, &me, Some(channel)),
+        );
+        let flag = |conn| {
+            found
+                .iter()
+                .find(|found| found.conn_id() == conn)
+                .map(|found| (found.addressed, found.generation))
+        };
+        let (addressed, first) = flag(addressed_conn).expect("addressed match");
+        let (plain, second) = flag(plain_conn).expect("plain match");
+        assert!(addressed && !plain);
+        assert_ne!(first, second, "each registration has its own generation");
+
+        // The same ID, registered again, is a different holder.
+        register_addressed(
+            &registry,
+            addressed_conn,
+            "m",
+            addressed_filter(&[9], std::slice::from_ref(&me)),
+            AddressedAccess::default(),
+        );
+        let replaced = registry.fan_out_scoped(
+            test_community(),
+            &make_stored_event_with_p(CHAT, &me, Some(channel)),
+        );
+        let replaced = replaced
+            .iter()
+            .find(|found| found.conn_id() == addressed_conn)
+            .expect("replacement matches");
+        assert!(replaced.generation > second);
+    }
+
+    /// A match is sent only while the registration it was made on holds its ID,
+    /// whichever way a same-ID REQ changed the subscription in between.
+    ///
+    /// Mutation: have `send_to_holder` run `send` without comparing
+    /// generations → both stale matches are sent.
+    #[test]
+    fn a_match_is_sent_only_while_its_registration_holds_the_id() {
+        let registry = SubscriptionRegistry::new();
+        let conn = Uuid::new_v4();
+        let me = pubkey_hex();
+        let channel = Uuid::new_v4();
+        let event = make_stored_event_with_p(CHAT, &me, Some(channel));
+        let plain = |registry: &SubscriptionRegistry| {
+            registry.register(
+                conn,
+                "m".into(),
+                vec![Filter::new().kind(CHAT)],
+                Some(channel),
+            );
+        };
+        let addressed = |registry: &SubscriptionRegistry| {
+            register_addressed(
+                registry,
+                conn,
+                "m",
+                addressed_filter(&[9], std::slice::from_ref(&me)),
+                AddressedAccess::default(),
+            );
+        };
+
+        // Plain, then replaced by an addressed holder.
+        plain(&registry);
+        let stale = registry.fan_out_scoped(test_community(), &event).remove(0);
+        assert!(!stale.addressed);
+        assert_eq!(registry.send_to_holder(&stale, || "sent"), Some("sent"));
+        addressed(&registry);
+        assert_eq!(registry.send_to_holder(&stale, || "sent"), None);
+
+        // Addressed, then replaced by a plain holder.
+        let stale = registry.fan_out_scoped(test_community(), &event).remove(0);
+        assert!(stale.addressed);
+        plain(&registry);
+        assert_eq!(registry.send_to_holder(&stale, || "sent"), None);
+
+        // Gone altogether.
+        let stale = registry.fan_out_scoped(test_community(), &event).remove(0);
+        registry.remove_subscription(conn, "m");
+        assert_eq!(registry.send_to_holder(&stale, || "sent"), None);
+    }
+
+    /// `remove_holder` retires the registration it was given, and leaves a
+    /// same-ID replacement alone.
+    ///
+    /// Mutation: ignore the generation in `remove_holder` → the replacement is
+    /// removed.
+    #[test]
+    fn remove_holder_leaves_a_same_id_replacement_alone() {
+        let registry = SubscriptionRegistry::new();
+        let conn = Uuid::new_v4();
+        let me = pubkey_hex();
+        let register = |epoch| {
+            register_addressed(
+                &registry,
+                conn,
+                "m",
+                addressed_filter(&[9], std::slice::from_ref(&me)),
+                AddressedAccess::default().on_link_epoch(epoch),
+            );
+        };
+        register(0);
+        let listed = registry.addressed_subscriptions_before(1);
+        assert_eq!(listed.len(), 1, "a holder on epoch 0 is older than epoch 1");
+        let (_, _, old) = listed[0].clone();
+        register(1);
+        assert!(
+            registry.addressed_subscriptions_before(1).is_empty(),
+            "a holder promised delivery on epoch 1 is not older than it"
+        );
+        assert!(registry.remove_holder(conn, "m", old).is_none());
+        assert_eq!(registry.addressed_subscriptions().len(), 1);
+        let (_, _, current) = registry.addressed_subscriptions_before(2).remove(0);
+        assert!(registry.remove_holder(conn, "m", current).is_some());
+        assert!(registry.addressed_subscriptions().is_empty());
+        assert!(registry.addressed_index.is_empty());
     }
 }

@@ -7,6 +7,8 @@
 
 /// Stdout access log: reads, auth attempts, and connection lifecycle.
 pub(crate) mod access;
+/// Live mention subscriptions: opt-in marker, request validation, NIP-11 descriptor.
+pub mod addressed;
 mod admission;
 mod build_info;
 #[cfg(test)]

@@ -4,6 +4,7 @@
 //! says that one `d` changed; the sync task then reads that artifact's current
 //! head and sends it (NIP-AR Sync rules 3 and 4). Any possible loss of a live
 //! entry ends the sync with `CLOSED "resync: ..."` (rule 5).
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
@@ -205,13 +206,17 @@ impl ArtifactSyncs {
     /// reader who just lost access to a channel no longer passes that filter,
     /// yet the change that removed it must still resync its syncs (rule 9).
     /// Only kinds that resync are signalled here; nothing is sent.
-    pub fn signal_access_change(&self, stored: &StoredEvent, matches: &[(ConnId, SubId)]) {
+    pub fn signal_access_change<M: Borrow<(ConnId, SubId)>>(
+        &self,
+        stored: &StoredEvent,
+        matches: &[M],
+    ) {
         let kind = stored.event.kind.as_u16();
         if self.syncs.is_empty() || !(kind == KIND_REDACTION || ACCESS_KINDS.contains(&kind)) {
             return;
         }
         for key in matches {
-            if let Some(handle) = self.syncs.get(key) {
+            if let Some(handle) = self.syncs.get(Borrow::<(ConnId, SubId)>::borrow(key)) {
                 handle.signal(stored);
             }
         }
@@ -219,12 +224,12 @@ impl ArtifactSyncs {
 
     /// End the syncs among `matches` with `reason`: a change reached them,
     /// but this node cannot deliver its signal (rule 5).
-    pub fn resync_matches(&self, matches: &[(ConnId, SubId)], reason: &'static str) {
+    pub fn resync_matches<M: Borrow<(ConnId, SubId)>>(&self, matches: &[M], reason: &'static str) {
         if self.syncs.is_empty() {
             return;
         }
         for key in matches {
-            if let Some(handle) = self.syncs.get(key) {
+            if let Some(handle) = self.syncs.get(Borrow::<(ConnId, SubId)>::borrow(key)) {
                 handle.resync(reason);
             }
         }
@@ -232,23 +237,25 @@ impl ArtifactSyncs {
 
     /// Divert fan-out matches that are syncs into their signal inboxes, and
     /// return the matches that receive the event itself.
-    pub fn divert(
+    pub fn divert<M: Borrow<(ConnId, SubId)>>(
         &self,
         stored: &StoredEvent,
-        matches: Vec<(ConnId, SubId)>,
-    ) -> Vec<(ConnId, SubId)> {
+        matches: Vec<M>,
+    ) -> Vec<M> {
         if self.syncs.is_empty() {
             return matches;
         }
         matches
             .into_iter()
-            .filter(|key| match self.syncs.get(key) {
-                Some(handle) => {
-                    handle.signal(stored);
-                    false
-                }
-                None => true,
-            })
+            .filter(
+                |key| match self.syncs.get(Borrow::<(ConnId, SubId)>::borrow(key)) {
+                    Some(handle) => {
+                        handle.signal(stored);
+                        false
+                    }
+                    None => true,
+                },
+            )
             .collect()
     }
 }
@@ -284,6 +291,15 @@ pub async fn watch_link(state: Arc<AppState>) {
             state
                 .artifact_syncs
                 .resync_all("resync: live delivery interrupted");
+            // A live mention subscription has no resync: it was promised
+            // every mention on an unbroken link, so it ends and the client
+            // replays from history on resubscribe.
+            super::close::close_addressed_subscriptions_before(
+                &state,
+                crate::addressed::LINK_LOST,
+                epoch,
+            )
+            .await;
         }
     }
 }
@@ -335,7 +351,10 @@ async fn publish_once(
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_event_publish(tenant.community());
     match state.pubsub.publish_event(tenant, topic, event).await {
-        Ok(_) => true,
+        Ok(_) => {
+            publish_addressed_copy(state, tenant, topic, event).await;
+            true
+        }
         Err(e) => {
             state
                 .local_event_ids
@@ -343,6 +362,40 @@ async fn publish_once(
             warn!(event_id = %event.id.to_hex(), "Redis publish failed: {e}");
             false
         }
+    }
+}
+
+/// Also publish a channel event that mentions someone to its addressed
+/// partition, for the live mention subscriptions on other nodes (see
+/// [`crate::addressed`]). The envelope carries `channel_id`, the channel this
+/// relay stored the event under.
+///
+/// A failed publish is counted and logged but not retried, like the channel
+/// publish of the same event: a subscriber's client replays from history after
+/// a reconnect, and a node whose link broke closes its subscriptions.
+async fn publish_addressed_copy(
+    state: &AppState,
+    tenant: &buzz_core::TenantContext,
+    topic: EventTopic,
+    event: &Event,
+) {
+    let EventTopic::Channel(channel_id) = topic else {
+        return;
+    };
+    if !crate::addressed::is_addressed_event(event) {
+        return;
+    }
+    state.mark_local_addressed_event(tenant.community(), &event.id);
+    if let Err(e) = state
+        .pubsub
+        .publish_addressed_event(tenant, channel_id, event)
+        .await
+    {
+        state
+            .local_addressed_event_ids
+            .invalidate(&(tenant.community(), event.id.to_bytes()));
+        metrics::counter!("buzz_addressed_publish_failed_total").increment(1);
+        warn!(event_id = %event.id.to_hex(), "Redis addressed publish failed: {e}");
     }
 }
 
