@@ -56,7 +56,10 @@ establish individual ownership.
 
 The signed-in owner can list their configurations in this community with
 `GET /v1/integrations`. It returns `integrations` with `id`, `source_agent`,
-`provider`, and `delivery_url`, plus a `next` UUID or `null`. Pass the UUID as `?after=…` on the next
+`provider`, `delivery_url`, and `settings` with `revision` and `config`. The config
+includes delivery mode, group action and the four CEL expressions. It contains no
+signing secret. Pages fit within 64 KiB, and `settings` is `null` if a single
+configuration exceeds that limit. Pass the `next` UUID as `?after=…` on the next
 request and include it in the signed URL. Both listing and deletion verify current ownership with the relay.
 To delete one, sign an empty-body
 `POST /v1/integrations/{id}/delete`. The gateway removes the configuration and
@@ -112,6 +115,13 @@ binding. Direct user configuration currently supports individually owned agents.
 Each registration binds the source agent’s `agent_pubkey` to the individual’s `owner_pubkey`.
 Configure clients with the gateway’s external HTTPS origin. Use the same origin
 when signing requests to the owner API.
+
+For custody-backed relays behind an encrypted private transport, set
+`BUZZ_WEBHOOK_RELAY_WS_CONNECT_ADDR` to its trusted endpoint, such as
+`relay.internal.example.org:80`. The gateway uses plaintext WebSockets to
+that endpoint and keeps the public community URL for the Host header,
+identity assertion and NIP-42 proof. The private transport must encrypt
+and authenticate the connection between workloads.
 
 ## Run it locally
 

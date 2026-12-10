@@ -15,6 +15,7 @@ use buzz_core::kind::{
 };
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
+use tracing::Instrument as _;
 
 use crate::error::{DbError, Result};
 use crate::store::recent_pass::Range;
@@ -2749,6 +2750,64 @@ impl Db {
             crate::observability::WriterOperation::Authorization,
         )
         .await
+    }
+
+    /// [`Db::query_events`] for a client read pinned to the writer, such as a
+    /// relay HTTP read carrying `"consistency": "strong"`.
+    ///
+    /// Each call holds a [`Db::strong_read_gate`] permit for its query, so a
+    /// fleet-wide burst of these reads, however many filters each request
+    /// carries, cannot crowd out the authentication, membership and
+    /// moderation reads only the writer serves. The permit is held until the
+    /// statement ends, even if the caller goes away first, because a dropped
+    /// sqlx future leaves its statement running on the writer. A read that
+    /// waits a second without a permit is rejected with the retryable
+    /// [`sqlx::Error::PoolTimedOut`] and never runs. A query that matches
+    /// nothing by construction (such as `limit: 0`) is answered without a
+    /// permit. Recorded on
+    /// `buzz_db_route_decision{path}` as `decision="writer", reason="strong"`
+    /// or `decision="rejected", reason="strong_read_cap"`.
+    pub async fn query_events_strong(
+        &self,
+        path: &'static str,
+        scope: Scope,
+        q: &EventQuery,
+    ) -> Result<Vec<StoredEvent>> {
+        check_query_scope(&scope, q)?;
+        if let Some(answer) = crate::event::answer_without_db(q) {
+            return answer;
+        }
+        let permit = self
+            .strong_reads
+            .admit(crate::runtime::STRONG_READ_PERMIT_WAIT)
+            .await;
+        let (decision, reason) = match permit {
+            Some(_) => ("writer", "strong"),
+            None => ("rejected", "strong_read_cap"),
+        };
+        metrics::counter!(
+            "buzz_db_route_decision",
+            "path" => path,
+            "decision" => decision,
+            "reason" => reason,
+        )
+        .increment(1);
+        let Some(permit) = permit else {
+            return Err(sqlx::Error::PoolTimedOut.into());
+        };
+        let (db, q) = (self.clone(), q.clone());
+        let read = tokio::spawn(
+            async move {
+                let rows = db.query_events(scope, &q).await;
+                drop(permit);
+                rows
+            }
+            .in_current_span(),
+        );
+        match read.await {
+            Ok(rows) => rows,
+            Err(e) => std::panic::resume_unwind(e.into_panic()),
+        }
     }
 
     /// Query authoritative event state that directly controls a durable event

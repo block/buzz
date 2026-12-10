@@ -11,6 +11,7 @@ use buzz_media::{
 };
 use chrono::NaiveDate;
 use clap::Subcommand;
+use futures_util::{stream, StreamExt};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -48,6 +49,9 @@ pub enum Command {
         /// Maximum entries per S3 listing page.
         #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u16).range(1..=250))]
         batch_size: u16,
+        /// Maximum simultaneous S3 receipt downloads within a community group.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=250))]
+        concurrency: u16,
         /// Continue past individual failed receipts and append them to this private NDJSON file.
         #[arg(long, value_name = "FILE")]
         skip_failed: Option<PathBuf>,
@@ -96,6 +100,7 @@ pub async fn run(command: Command) -> Result<i32> {
             id,
             max_batches,
             batch_size,
+            concurrency,
             skip_failed,
         } => {
             let key = id.as_u64_pair().0 as i64;
@@ -120,8 +125,15 @@ pub async fn run(command: Command) -> Result<i32> {
                 .transpose()?;
             while remaining > 0 && !request.completed {
                 ensure!(lock.is_live().await, "request lock connection lost");
-                if let Err(error) =
-                    process_page(&db, &media, &mut request, batch_size, report.as_mut()).await
+                if let Err(error) = process_page(
+                    &db,
+                    &media,
+                    &mut request,
+                    batch_size,
+                    concurrency,
+                    report.as_mut(),
+                )
+                .await
                 {
                     let message = format!("{error:#}");
                     db.fail_media_backfill(Scope::Fleet, id, request.examined, &message)
@@ -151,6 +163,7 @@ async fn process_page(
     media: &MediaStorage,
     request: &mut Request,
     limit: u16,
+    concurrency: u16,
     mut report: Option<&mut Report>,
 ) -> Result<()> {
     let mut page = media
@@ -269,8 +282,16 @@ async fn process_page(
             last_object_key: group.last().map(|entry| entry.key.as_str()),
             next,
         };
-        let progress =
-            import_group(db, media, &page, group, checkpoint, report.as_deref_mut()).await?;
+        let progress = import_group(
+            db,
+            media,
+            &page,
+            group,
+            checkpoint,
+            concurrency,
+            report.as_deref_mut(),
+        )
+        .await?;
         let skipped = progress.skipped_community_entries - request.skipped_community_entries;
         if let Some(id) = community.filter(|_| skipped > 0) {
             eprintln!("Skipped unavailable community {id} (entries: {skipped})");
@@ -289,44 +310,20 @@ async fn import_group(
     page: &ObjectVersionsPage,
     entries: &[ObjectVersionEntry],
     mut checkpoint: CommunityGroup<'_>,
+    concurrency: u16,
     report: Option<&mut Report>,
 ) -> Result<Request> {
     let mut claims = Vec::new();
     let mut failures = Vec::new();
-    for entry in entries {
-        let result = match classify_key(&entry.key) {
-            KeyClass::Auxiliary {
-                community,
-                sha256,
-                event_id,
-            } => {
-                if entry.kind == ObjectVersionKind::DeleteMarker {
-                    continue;
-                }
-                read_claim(
-                    media,
-                    page,
-                    entry,
-                    community,
-                    sha256,
-                    &event_id,
-                    checkpoint.request,
-                )
-                .await
-            }
-            _ if entry.key.ends_with(".json") => Err(ReceiptError::Invalid(anyhow!(
-                "invalid upload receipt key {} version {}",
-                entry.key,
-                entry.version_id
-            ))),
-            _ => {
-                checkpoint.unknown_keys += 1;
-                continue;
-            }
-        };
+    let request = checkpoint.request;
+    let mut reads = stream::iter(entries)
+        .map(|entry| async move { (entry, read_claim(media, page, entry, request).await) })
+        .buffered(usize::from(concurrency));
+    while let Some((entry, result)) = reads.next().await {
         match result {
-            Ok(Some(claim)) => claims.push(claim),
-            Ok(None) => {}
+            Ok(Receipt::Claim(claim)) => claims.push(claim),
+            Ok(Receipt::Skipped) => {}
+            Ok(Receipt::UnknownKey) => checkpoint.unknown_keys += 1,
             Err(ReceiptError::Invalid(error)) if report.is_some() => {
                 failures.push(serde_json::json!({
                     "request_id": checkpoint.request.id,
@@ -388,15 +385,36 @@ enum ReceiptError {
     Storage(anyhow::Error),
 }
 
+enum Receipt {
+    Claim(Claim),
+    Skipped,
+    UnknownKey,
+}
+
 async fn read_claim(
     media: &MediaStorage,
     page: &ObjectVersionsPage,
     entry: &ObjectVersionEntry,
-    community: Uuid,
-    sha256: String,
-    event_id: &str,
     request: &Request,
-) -> Result<Option<Claim>, ReceiptError> {
+) -> Result<Receipt, ReceiptError> {
+    let KeyClass::Auxiliary {
+        community,
+        sha256,
+        event_id,
+    } = classify_key(&entry.key)
+    else {
+        if entry.key.ends_with(".json") {
+            return Err(ReceiptError::Invalid(anyhow!(
+                "invalid upload receipt key {} version {}",
+                entry.key,
+                entry.version_id
+            )));
+        }
+        return Ok(Receipt::UnknownKey);
+    };
+    if entry.kind == ObjectVersionKind::DeleteMarker {
+        return Ok(Receipt::Skipped);
+    }
     if entry.version_id.is_empty() {
         return Err(ReceiptError::Invalid(anyhow!(
             "missing version ID for {}",
@@ -428,7 +446,7 @@ async fn read_claim(
                 ReceiptError::Storage(error)
             }
         })?;
-    let (record, actor) = validated_upload(&body, community, &sha256, event_id)
+    let (record, actor) = validated_upload(&body, community, &sha256, &event_id)
         .with_context(|| {
             format!(
                 "validate upload record {} version {}",
@@ -437,9 +455,9 @@ async fn read_claim(
         })
         .map_err(ReceiptError::Invalid)?;
     if !request.includes_upload(record.uploaded_at) {
-        return Ok(None);
+        return Ok(Receipt::Skipped);
     }
-    Ok(Some(Claim {
+    Ok(Receipt::Claim(Claim {
         uploader: nostr::PublicKey::from_hex(&actor)
             .context("invalid uploader public key")
             .map_err(ReceiptError::Invalid)?,
