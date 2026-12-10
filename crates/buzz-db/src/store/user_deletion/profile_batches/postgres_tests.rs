@@ -308,7 +308,7 @@ async fn limits_dependencies_and_signer_fail_before_any_mutation() {
         .is_err());
     assert!(String::from_utf8(output)
         .unwrap()
-        .contains("content/account cleanup"));
+        .contains(plan::CONTENT_BLOCKER));
     assert_eq!(before, export(&f.pool).await);
 }
 
@@ -409,7 +409,7 @@ async fn content_then_profile_cleanup_retains_canvases_and_repositories() {
         .is_err());
     assert!(String::from_utf8(blocked)
         .unwrap()
-        .contains("events: content/account cleanup"));
+        .contains(plan::CONTENT_BLOCKER));
     assert_eq!(before, export(&f.pool).await);
     f.store
         .run_message_batches(
@@ -478,12 +478,12 @@ async fn content_then_profile_cleanup_retains_canvases_and_repositories() {
     assert_eq!(after, export(&f.pool).await);
 }
 
-/// Profile checks exactly what content and account cleanup delete: channel
-/// commands are removed while the channel and its other members stay,
-/// account-only state of the human and of an owned agent blocks until account
-/// runs, a relay-signed message or schedule status attributed to the target
-/// blocks until content removes it, and kinds no stage deletes neither block
-/// nor disappear.
+/// Profile reruns content's and account's own completion checks: channel
+/// commands are removed while the channel and its other members stay; account
+/// rows of the human and of an owned agent (personal state, feedback) block
+/// until account runs; content rows attributed to the target (a relay-signed
+/// message, a schedule status, a reaction) block until content runs; and
+/// kinds no stage deletes neither block nor disappear.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn profile_checks_exactly_what_content_and_account_delete() {
@@ -562,12 +562,9 @@ async fn profile_checks_exactly_what_content_and_account_delete() {
             .unwrap()
             .prerequisites
     };
-    let blocker = |table: &str| {
-        vec![format!(
-            "{table}: content/account cleanup or shared-reference disposition required"
-        )]
-    };
-    assert!(prerequisites().await.contains(&blocker("events")[0]));
+    let content_blocker = vec![plan::CONTENT_BLOCKER.to_string()];
+    let account_blocker = vec![plan::ACCOUNT_BLOCKER.to_string()];
+    assert!(prerequisites().await.contains(&content_blocker[0]));
 
     let content = || async {
         f.store
@@ -608,7 +605,7 @@ async fn profile_checks_exactly_what_content_and_account_delete() {
     };
     content().await;
     // Content is done, but account's personal state and membership remain.
-    assert!(prerequisites().await.contains(&blocker("events")[0]));
+    assert!(prerequisites().await.contains(&account_blocker[0]));
     assert!(f
         .store
         .run_profile_batches(&opts, true, Some(&secret), &mut Vec::new())
@@ -623,7 +620,7 @@ async fn profile_checks_exactly_what_content_and_account_delete() {
             .await
             .id,
     );
-    assert_eq!(prerequisites().await, blocker("events"));
+    assert_eq!(prerequisites().await, account_blocker);
     account().await;
     assert!(prerequisites().await.is_empty());
 
@@ -637,7 +634,7 @@ async fn profile_checks_exactly_what_content_and_account_delete() {
             .await
             .id,
     );
-    assert_eq!(prerequisites().await, blocker("events"));
+    assert_eq!(prerequisites().await, content_blocker);
     content().await;
     assert!(prerequisites().await.is_empty());
 
@@ -668,8 +665,38 @@ async fn profile_checks_exactly_what_content_and_account_delete() {
     .await
     .unwrap();
     removed.push(status.id);
-    assert_eq!(prerequisites().await, blocker("scheduled_sends"));
+    assert_eq!(prerequisites().await, content_blocker);
     content().await;
+    assert!(prerequisites().await.is_empty());
+
+    // Content's reaction rows: a reaction to a surviving message.
+    sqlx::query(
+        "INSERT INTO reactions(community_id,event_created_at,event_id,pubkey,emoji)
+         SELECT community_id,created_at,id,$3,'+' FROM events WHERE community_id=$1 AND id=$2",
+    )
+    .bind(f.community)
+    .bind(kept[0].to_bytes().as_slice())
+    .bind(human_bytes.as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(prerequisites().await, content_blocker);
+    content().await;
+    assert!(prerequisites().await.is_empty());
+
+    // Account's product feedback rows.
+    sqlx::query(
+        "INSERT INTO product_feedback(community_id,event_id,submitter_pubkey,body,event_created_at)
+         VALUES($1,$2,$3,'feedback',now())",
+    )
+    .bind(f.community)
+    .bind([9u8; 32].as_slice())
+    .bind(human_bytes.as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(prerequisites().await, account_blocker);
+    account().await;
     assert!(prerequisites().await.is_empty());
 
     f.store

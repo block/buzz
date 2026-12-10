@@ -103,23 +103,20 @@ pub(super) async fn dependencies(conn: &mut PgConnection, scope: &Scope) -> Resu
         ("api_tokens","owner_pubkey=ANY($2::bytea[])"),
         ("channel_members","pubkey=ANY($2::bytea[])"),
         ("relay_members","pubkey=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k)"),
-        // Rows content cleanup selects by owner (`content_batches::owned`). A
-        // schedule row is the only pointer to its relay-signed status event,
-        // which content deletes before the row.
-        ("push_wake_outbox","author=ANY($2::bytea[])"),
-        ("push_leases","author=ANY($2::bytea[])"),
-        ("scheduled_sends","author=ANY($2::bytea[])"),
-        ("operator_listener_outbox","target_pubkey=ANY($2::bytea[]) OR listener_pubkey=ANY($2::bytea[])"),
         ("archived_identities","NOT(pubkey=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k)) AND (actor=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k) OR replaced_by=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k))"),
     ] {
         let sql=format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE community_id=$1 AND ({selector}))");
         let exists:bool=sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(scope.community).bind(&scope.bytes).fetch_one(&mut *conn).await?;
         if exists {blockers.push(format!("{table}: content/account cleanup or shared-reference disposition required"));}
     }
-    if stage_events_remain(conn, scope).await? {
-        blockers.push(
-            "events: content/account cleanup or shared-reference disposition required".into(),
-        );
+    // Rerun the earlier stages' own completion checks, so profile never
+    // removes a user while either stage still has rows to delete. Each costs
+    // a fixed number of queries however many agents the human owns.
+    if content_remains(conn, scope).await? {
+        blockers.push(CONTENT_BLOCKER.into());
+    }
+    if super::super::account_batches::remains(conn, scope.community, &scope.targets).await? {
+        blockers.push(ACCOUNT_BLOCKER.into());
     }
     // Report one actionable blocker at a time, including on the final recheck.
     if let Some((id, name, owner)) = sqlx::query_as::<_, (uuid::Uuid, String, String)>(
@@ -143,50 +140,24 @@ pub(super) async fn dependencies(conn: &mut PgConnection, scope: &Scope) -> Resu
     Ok(blockers)
 }
 
-/// Whether content or account cleanup still has authored events to delete.
-/// Reruns those stages' own selectors (`authored.sql` with the content kinds,
-/// and account's `personal_events!` for every target key), so this check
-/// covers exactly what they delete: kinds neither stage owns, such as
-/// `event_kinds::RETAINED`, never block. Content's owned rows, including
-/// schedule statuses, are checked by table in [`dependencies`].
-async fn stage_events_remain(conn: &mut PgConnection, scope: &Scope) -> Result<bool> {
-    // scope-lint: manual: authored.sql filters e.community_id = $1
-    let content = format!(
-        "WITH authored AS ({}) SELECT EXISTS(SELECT 1 FROM authored WHERE kind=ANY($4))",
-        include_str!("../content_batches/authored.sql")
-    );
-    // Content runs with at most one trusted relay key; check each one supplied here.
+pub(super) const CONTENT_BLOCKER: &str =
+    "content: rows content cleanup deletes remain; rerun content cleanup";
+pub(super) const ACCOUNT_BLOCKER: &str =
+    "account: rows account cleanup deletes remain; rerun account cleanup";
+
+/// Content's completion check, once per trusted relay key supplied here:
+/// content runs with at most one, which decides which relay-signed events it
+/// attributes to the target.
+async fn content_remains(conn: &mut PgConnection, scope: &Scope) -> Result<bool> {
     let relays: Vec<Option<&str>> = if scope.relays.is_empty() {
         vec![None]
     } else {
         scope.relays.iter().map(|key| Some(key.as_str())).collect()
     };
     for relay in relays {
-        let remaining: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(content.clone()))
-            .bind(scope.community)
-            .bind(&scope.bytes)
-            .bind(relay)
-            .bind(super::super::event_kinds::CONTENT)
-            .fetch_one(&mut *conn)
-            .await?;
-        if remaining {
-            return Ok(true);
-        }
-    }
-    // Account cleanup runs its selector once per key: the human and each
-    // directly owned agent.
-    for key in &scope.targets {
-        // scope-lint: manual: the fixed prefix filters community_id = $1
-        let remaining: bool = sqlx::query_scalar(concat!(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND ",
-            personal_events!(),
-            ")"
-        ))
-        .bind(scope.community)
-        .bind(key)
-        .fetch_one(&mut *conn)
-        .await?;
-        if remaining {
+        if super::super::content_batches::remains(conn, scope.community, &scope.bytes, relay)
+            .await?
+        {
             return Ok(true);
         }
     }

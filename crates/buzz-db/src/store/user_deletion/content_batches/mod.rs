@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 mod execute;
 mod grouped;
+pub(super) use grouped::remains;
 mod legacy_replies;
 mod owned;
 mod ownership;
