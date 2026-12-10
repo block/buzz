@@ -59,7 +59,7 @@ Read once at startup.
 | --- | --- | --- |
 | `DATABASE_URL` | secret | Primary PostgreSQL URL. |
 | `READ_DATABASE_URL` | secret | Read-replica PostgreSQL URL. |
-| `BUZZ_REPLICA_HEAD_MAX_AGE_SECS` | `false` | Renamed to BUZZ_REPLICA_READ_MAX_AGE_MS; setting it fails startup. |
+| `BUZZ_REPLICA_HEAD_MAX_AGE_SECS` | `not set` | Renamed to BUZZ_REPLICA_READ_MAX_AGE_MS; setting it fails startup. |
 | `BUZZ_REPLICA_READ_MAX_AGE_MS` | `0` | Maximum replica lag in ms for replica reads; 0 is off. |
 | `BUZZ_REPLICA_FENCE_PROBE_INTERVAL_MS` | `0` | Replica fence heartbeat in ms; 0 uses the built-in interval. |
 | `REDIS_URL` | secret | Redis URL. |
@@ -87,10 +87,10 @@ Read once at startup.
 | `BUZZ_ALLOW_NIP_OA_AUTH` | `false` | Accept NIP-OA owner attestations for agent auth. |
 | `BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS` | `false` | Allow plain-HTTP workflow webhooks. |
 | `BUZZ_AGE_ATTESTATION_REQUIRED` | `false` | Require an age attestation to join. |
-| `BUZZ_MEDIA_READ_MODE` | `Off` | Media read authorization mode. |
+| `BUZZ_MEDIA_READ_MODE` | `off` | Media read authorization mode. |
 | `BUZZ_GROUPS_ENABLED` | `true` | Enable groups. |
 | `BUZZ_AUDIT_ENABLED` | `true` | Write the audit log. |
-| `BUZZ_WORKFLOW_AGENT_MENTIONS` | `Any` | Which agents a workflow may mention. |
+| `BUZZ_WORKFLOW_AGENT_MENTIONS` | `any` | Which agents a workflow may mention. |
 
 ### Mesh
 
@@ -109,7 +109,7 @@ Read once at startup.
 | `RELAY_OWNER_PUBKEY` | `not set` | Relay owner's hex pubkey. |
 | `RELAY_OPERATOR_API_ORIGIN` | `not set` | Canonical origin of the operator provisioning API. |
 | `RELAY_OPERATOR_PUBKEYS` | `not set` | Comma-separated operator hex pubkeys. |
-| `BUZZ_OPERATOR_LISTENERS` | `{}` | Semicolon-separated pubkey:delivery_url operator listeners. |
+| `BUZZ_OPERATOR_LISTENERS` | `not set` | Semicolon-separated pubkey:delivery_url operator listeners. |
 | `BUZZ_OPERATOR_LISTENER_TIMEOUT_MS` | `5000` | Operator listener delivery timeout in ms (100..=10000). |
 | `BUZZ_STORAGE_USAGE_URL` | `not set` | Where storage usage reports are delivered. |
 
@@ -138,7 +138,7 @@ Read once at startup.
 | `BUZZ_S3_SECRET_KEY` | secret | S3 secret key. |
 | `BUZZ_S3_BUCKET` | `buzz-media` | S3 bucket. |
 | `BUZZ_S3_REGION` | `not set` | S3 region; defaults to AWS_REGION, then us-east-1. |
-| `BUZZ_S3_ADDRESSING_STYLE` | `Path` | S3 addressing: path or virtual. |
+| `BUZZ_S3_ADDRESSING_STYLE` | `path` | S3 addressing: path or virtual. |
 | `BUZZ_MAX_IMAGE_BYTES` | `52428800` | Maximum image upload size. |
 | `BUZZ_MAX_GIF_BYTES` | `10485760` | Maximum GIF upload size. |
 | `BUZZ_MAX_VIDEO_BYTES` | `524288000` | Maximum video upload size. |
@@ -223,7 +223,6 @@ Read once at startup.
 | `BUZZ_NIP_FI_ISSUERS` | `not set` | JSON array of issuer configs; required when admission evaluates. |
 | `BUZZ_NIP_FI_PROVISION_BINDING` | `not set` | JSON provisioning binding policy; must not cover a BUZZ_NIP_FI_COMMUNITIES host. |
 | `BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS` | `not set` | Longest a federated connection lives. |
-| `BUZZ_NIP_FI_MAXIMUM_ASSERTION_AGE_SECS` | `not set` | Oldest assertion accepted. |
 | `BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER` | `not set` | Disconnect records kept per issuer, 1..=10,000,000. |
 | `BUZZ_NIP_FI_RESOLVER_NEGATIVE_CACHE_MAX` | `not set` | Cached host misses, 1..=1,000,000 (default 100,000). |
 | `BUZZ_NIP_FI_RESOLVER_MAX_INFLIGHT` | `not set` | Concurrent host lookups, kept below BUZZ_DB_POOL_SIZE (default 8). |
@@ -252,7 +251,7 @@ Read once at startup.
 | `BUZZ_USAGE_METRICS_INTERVAL_SECS` | `300` | Usage metrics interval. |
 | `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS` | `not set` | Usage metrics idle timeout; defaults from the interval. |
 | `BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS` | `72` | Missing channel discovery repair lookback at startup; 0 disables. |
-| `BUZZ_STORAGE_METRICS` | `Snapshot` | Storage metrics reader: on unless off. |
+| `BUZZ_STORAGE_METRICS` | `snapshot` | Storage metrics reader: on unless off. |
 | `RUST_LOG` | `not set` | Log filter. |
 | `BUZZ_OTEL_FILTER` | `not set` | Trace export filter. |
 | `OTEL_SERVICE_NAME` | `not set` | Trace service name (default buzz-relay). |
@@ -267,3 +266,4 @@ Setting one logs a warning.
 - `BUZZ_RATE_LIMIT_AGENT_PLATFORM_MESSAGES_PER_MIN`: platform agents are not rate limited
 - `BUZZ_REQUIRE_MEDIA_GET_AUTH`: GET/HEAD /media/* always require Blossom t=get auth plus relay membership; a value of `false` does not re-open unauthenticated media reads
 - `BUZZ_REQUIRE_MEDIA_READ_AUTH`: GET/HEAD /media/* always require Blossom t=get auth plus relay membership; a value of `false` does not re-open unauthenticated media reads
+- `BUZZ_NIP_FI_MAXIMUM_ASSERTION_AGE_SECS`: set `maximum_assertion_age_seconds` on each issuer in BUZZ_NIP_FI_ISSUERS instead

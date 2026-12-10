@@ -715,7 +715,11 @@ impl Config {
 
         // The old seconds-denominated name is a hard startup error, not an
         // alias: silently honouring it would mean 1000x the intended budget.
-        if env.get(&settings::REPLICA_HEAD_MAX_AGE_SECS).map_err(get)? {
+        if env
+            .get(&settings::REPLICA_HEAD_MAX_AGE_SECS)
+            .map_err(get)?
+            .is_some()
+        {
             return Err(ConfigError::InvalidValue(
                 "BUZZ_REPLICA_HEAD_MAX_AGE_SECS was renamed to BUZZ_REPLICA_READ_MAX_AGE_MS \
                  (note: milliseconds, not seconds); refusing to start"
