@@ -1772,6 +1772,9 @@ pub struct AppState {
     /// Per-community channel visibility string, used to gate the private-channel fan-out
     /// access check so open channels stay zero-cost. Invalidated on a flip.
     pub channel_visibility_cache: Arc<moka::sync::Cache<(CommunityId, Uuid), String>>,
+    /// Coalesces concurrent uncached `get_channel` visibility reads in flight
+    /// without retaining `"open"` once the read completes.
+    pub(crate) channel_visibility_flights: Arc<crate::visibility_flights::VisibilityFlights>,
 
     /// Bounded channel for audit logging, absent when audit logging is disabled.
     pub audit_tx: Option<mpsc::Sender<buzz_audit::NewAuditEntry>>,
@@ -2162,6 +2165,9 @@ impl AppState {
                     .time_to_live(std::time::Duration::from_secs(10))
                     .support_invalidation_closures()
                     .build(),
+            ),
+            channel_visibility_flights: Arc::new(
+                crate::visibility_flights::VisibilityFlights::new(shared_read_wait),
             ),
             audit_tx: audit_enabled.then_some(audit_tx),
             media_storage: Arc::new(media_storage),
@@ -3549,10 +3555,21 @@ impl AppState {
         let visibility = match prefetched {
             Some(row) => row.visibility.clone(),
             None => {
-                self.db
-                    .get_channel(Scope::Channel(community_id, channel_id))
+                self.channel_visibility_flights
+                    .read((community_id, channel_id), || async {
+                        // A preceding flight may have just populated `"private"`.
+                        if let Some(cached) = self
+                            .channel_visibility_cache
+                            .get(&(community_id, channel_id))
+                        {
+                            return Ok(cached);
+                        }
+                        self.db
+                            .get_channel(Scope::Channel(community_id, channel_id))
+                            .await
+                            .map(|ch| ch.visibility)
+                    })
                     .await?
-                    .visibility
             }
         };
         if visibility == "private" {

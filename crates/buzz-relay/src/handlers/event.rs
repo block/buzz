@@ -394,6 +394,10 @@ async fn check_channel_fanout_access(
         matches
     };
 
+    if matches.is_empty() {
+        return verified(matches);
+    }
+
     let matches = if buzz_db::git_visibility::KINDS.contains(&(kind as i32)) {
         let ids: std::collections::HashSet<_> =
             matches.iter().map(|found| found.conn_id()).collect();
@@ -422,6 +426,10 @@ async fn check_channel_fanout_access(
     } else {
         matches
     };
+
+    if matches.is_empty() {
+        return verified(matches);
+    }
 
     let Some(channel_id) = stored_event.channel_id else {
         return verified(matches);
@@ -529,8 +537,18 @@ pub(crate) async fn fan_out_event_to_local_subscribers(
     community_id: CommunityId,
     stored: &StoredEvent,
 ) {
+    fan_out_event_to_local_subscribers_with_visibility(state, community_id, stored, None).await;
+}
+
+pub(crate) async fn fan_out_event_to_local_subscribers_with_visibility(
+    state: &AppState,
+    community_id: CommunityId,
+    stored: &StoredEvent,
+    threaded_visibility: Option<&crate::state::ThreadedChannelVisibility>,
+) {
     let matches = state.sub_registry.fan_out_scoped(community_id, stored);
-    let matches = route_fanout_matches(state, community_id, stored, matches, None).await;
+    let matches =
+        route_fanout_matches(state, community_id, stored, matches, threaded_visibility).await;
     metrics::histogram!("buzz_fanout_recipients").record(matches.len() as f64);
     if matches.is_empty() {
         return;
@@ -1558,12 +1576,32 @@ pub(super) async fn publish_channel_ephemeral_read(
         warn!(event_id = %event.id.to_hex(), "Ephemeral publish failed: {e}");
     }
 
+    // Resolve visibility from the already-fetched row through the same cache
+    // gate persistent ingest uses (Fence 2: cached `"private"` still wins;
+    // `"private"` read from the row populates the cache), avoiding a second
+    // writer-pool `get_channel` read during local fan-out.
+    let threaded_visibility = state
+        .channel_visibility_cached(tenant.community(), ch_id, Some(&channel))
+        .await
+        .ok()
+        .map(|visibility| crate::state::ThreadedChannelVisibility {
+            community_id: tenant.community(),
+            channel_id: ch_id,
+            visibility,
+        });
+
     // Direct fan-out to local WS subscribers, through the guarded send path
     // so a stale subscription on a removed/non-member connection cannot
     // receive this private-channel ephemeral event.
     // Pass the channel_id so fan_out() uses the channel-kind index.
     let stored_event = StoredEvent::new(event, Some(ch_id));
-    fan_out_event_to_local_subscribers(state, tenant.community(), &stored_event).await;
+    fan_out_event_to_local_subscribers_with_visibility(
+        state,
+        tenant.community(),
+        &stored_event,
+        threaded_visibility.as_ref(),
+    )
+    .await;
     Ok(())
 }
 
@@ -3476,6 +3514,37 @@ mod tests {
             );
         }
 
+        /// Empty or gated-to-empty recipient lists must return before checking
+        /// out a writer connection for `get_channel` visibility lookup.
+        #[tokio::test]
+        async fn empty_or_filtered_empty_matches_skip_visibility_db_lookup() {
+            use futures_util::FutureExt;
+
+            let state = test_state().await;
+            let community_a = buzz_core::tenant::CommunityId::from_uuid(Uuid::from_u128(0xa));
+            // `register_conn` binds to `Uuid::nil()`, so `community_a` drops it
+            // at the tenant chokepoint before visibility lookup.
+            let foreign_conn = register_conn(&state, Some(vec![1u8; 32]));
+            let uncached_channel = Uuid::new_v4();
+            let ev = channel_event(Some(uncached_channel));
+
+            let empty_out = filter_fanout_by_access(&state, community_a, &ev, Vec::new(), None)
+                .now_or_never()
+                .expect("empty matches must return before awaiting a DB visibility read");
+            assert!(empty_out.is_empty());
+
+            let gated_empty_out = filter_fanout_by_access(
+                &state,
+                community_a,
+                &ev,
+                vec![(foreign_conn, "s".to_string())],
+                None,
+            )
+            .now_or_never()
+            .expect("gated-to-empty matches must return before awaiting a DB visibility read");
+            assert!(gated_empty_out.is_empty());
+        }
+
         /// Matching threaded `private` gates recipients without a DB read,
         /// identically to the fresh-lookup private path.
         #[tokio::test]
@@ -5210,6 +5279,160 @@ mod tests {
                     .expect("verify B"),
                 "B's chain must verify independently"
             );
+        }
+
+        /// Binds `publish_channel_ephemeral` -> `publish_channel_ephemeral_read`
+        /// -> `fan_out_event_to_local_subscribers_with_visibility`: if the
+        /// threaded visibility returned `"open"` for a private channel, the
+        /// stale non-member subscription below would receive the typing frame.
+        #[tokio::test]
+        #[ignore = "requires Postgres and Redis — runs in postgres-ci nextest lane"]
+        async fn private_channel_ephemeral_typing_threads_private_visibility_and_blocks_non_member()
+        {
+            use buzz_core::kind::KIND_TYPING_INDICATOR;
+            use buzz_core::tenant::{CommunityId, TenantContext};
+            use nostr::{Alphabet, EventBuilder, Filter, Keys, Kind, SingleLetterTag, Tag};
+            use std::collections::HashMap;
+            use std::sync::atomic::AtomicU8;
+            use std::sync::Arc;
+            use tokio::sync::{mpsc, Mutex};
+            use tokio_util::sync::CancellationToken;
+            use uuid::Uuid;
+
+            let Some((state, audit_shutdown, pool)) = super::fanout_access::audit_state().await
+            else {
+                eprintln!("skipping private ephemeral typing test: Postgres/Redis unavailable");
+                return;
+            };
+
+            let comm_uuid = Uuid::new_v4();
+            let host = format!("ephemeral-priv-{}.example", comm_uuid.simple());
+            sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+                .bind(comm_uuid)
+                .bind(&host)
+                .execute(&pool)
+                .await
+                .expect("seed community");
+            let community = CommunityId::from_uuid(comm_uuid);
+            let tenant = TenantContext::resolved(community, host);
+
+            let member = Keys::generate();
+            let non_member = Keys::generate();
+            let member_bytes = member.public_key().to_bytes().to_vec();
+            let non_member_bytes = non_member.public_key().to_bytes().to_vec();
+            for pk in [&member_bytes, &non_member_bytes] {
+                sqlx::query(
+                    "INSERT INTO users (community_id, pubkey) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                )
+                .bind(comm_uuid)
+                .bind(pk.as_slice())
+                .execute(&pool)
+                .await
+                .expect("seed user");
+            }
+
+            let channel_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO channels (community_id, id, name, channel_type, visibility, created_by) \
+                 VALUES ($1, $2, $3, 'stream', 'private', $4)",
+            )
+            .bind(comm_uuid)
+            .bind(channel_id)
+            .bind(format!("priv-{}", channel_id.simple()))
+            .bind(member_bytes.as_slice())
+            .execute(&pool)
+            .await
+            .expect("seed private channel");
+            sqlx::query(
+                "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+                 VALUES ($1, $2, $3, 'member')",
+            )
+            .bind(comm_uuid)
+            .bind(channel_id)
+            .bind(member_bytes.as_slice())
+            .execute(&pool)
+            .await
+            .expect("seed channel member");
+
+            let register = |pk: Vec<u8>| {
+                let conn_id = Uuid::new_v4();
+                let (tx, rx) = mpsc::channel(8);
+                let (ctrl_tx, _ctrl_rx) = mpsc::channel(8);
+                state.conn_manager.register(
+                    conn_id,
+                    tx,
+                    ctrl_tx,
+                    mpsc::channel(1).0,
+                    None,
+                    CancellationToken::new(),
+                    community,
+                    Arc::new(AtomicU8::new(0)),
+                    Arc::new(Mutex::new(HashMap::new())),
+                    3,
+                    crate::state::CommunityConnectionControl::new(CancellationToken::new()),
+                );
+                state.conn_manager.set_authenticated_pubkey(conn_id, pk);
+                let filter = Filter::new()
+                    .kind(Kind::Custom(KIND_TYPING_INDICATOR as u16))
+                    .custom_tags(
+                        SingleLetterTag::lowercase(Alphabet::H),
+                        [channel_id.to_string()],
+                    );
+                state.sub_registry.register_filters_scoped(
+                    community,
+                    conn_id,
+                    "typing-sub".to_string(),
+                    vec![(
+                        filter,
+                        crate::subscription::SubscriptionScope::channels([channel_id]),
+                    )],
+                );
+                rx
+            };
+
+            let mut member_rx = register(member_bytes.clone());
+            // Stale subscription registered before an open->private flip or eviction.
+            let mut non_member_rx = register(non_member_bytes);
+            assert!(
+                state
+                    .channel_visibility_cache
+                    .get(&(community, channel_id))
+                    .is_none(),
+                "cache starts cold"
+            );
+
+            let typing = EventBuilder::new(Kind::Custom(KIND_TYPING_INDICATOR as u16), "")
+                .tags([Tag::parse(["h", &channel_id.to_string()]).unwrap()])
+                .sign_with_keys(&member)
+                .expect("sign typing");
+
+            super::super::publish_channel_ephemeral(
+                &state,
+                &tenant,
+                typing,
+                channel_id,
+                &member_bytes,
+            )
+            .await
+            .expect("member typing accepted");
+
+            assert!(
+                member_rx.try_recv().is_ok(),
+                "member subscriber must receive typing event"
+            );
+            assert!(
+                non_member_rx.try_recv().is_err(),
+                "stale non-member subscriber must NOT receive private-channel typing event"
+            );
+            assert_eq!(
+                state.channel_visibility_cache.get(&(community, channel_id)),
+                Some("private".to_string()),
+                "threaded check must populate private visibility cache (Fence 2)"
+            );
+
+            audit_shutdown
+                .drain(std::time::Duration::from_secs(2))
+                .await;
         }
     }
 }
