@@ -48,7 +48,7 @@ impl Db {
         sqlx::query_as(
             "SELECT clock_timestamp(), GREATEST(c.artifact_policy_modified_at, COALESCE(( \
                  SELECT max(ch.artifact_policy_modified_at) FROM channels ch \
-                 WHERE ch.community_id = c.id AND ch.artifact_policy_modified_at IS NOT NULL \
+                 WHERE ch.community_id = $1 AND ch.artifact_policy_modified_at IS NOT NULL \
              ), 'epoch')) \
              FROM communities c WHERE c.id = $1 AND c.deletion_state = 'active' AND c.deleted_at IS NULL",
         )

@@ -313,14 +313,16 @@ impl Db {
         let inserted = sqlx::query(
             r#"
             INSERT INTO community_nip_fi_issuers (community_id, issuer)
-            SELECT c.id, issuer
-            FROM communities c CROSS JOIN unnest($2::text[]) AS issuer
-            WHERE c.id = $1
-              AND c.deletion_state = 'active'
-              AND c.deleted_at IS NULL
-              AND NOT c.requires_nip_fi
+            SELECT $1, issuer FROM unnest($2::text[]) AS issuer
+            WHERE EXISTS (
+                      SELECT 1 FROM communities c
+                      WHERE c.id = $1
+                        AND c.deletion_state = 'active'
+                        AND c.deleted_at IS NULL
+                        AND NOT c.requires_nip_fi
+                  )
               AND NOT EXISTS (
-                  SELECT 1 FROM community_nip_fi_issuers b WHERE b.community_id = c.id
+                  SELECT 1 FROM community_nip_fi_issuers b WHERE b.community_id = $1
               )
             ON CONFLICT DO NOTHING
             "#,
