@@ -11,6 +11,7 @@ mod desktop_provider;
 mod error;
 mod federated_identity;
 pub mod git_carrier;
+#[cfg(unix)]
 mod git_ci;
 #[cfg(unix)]
 mod git_launcher;
