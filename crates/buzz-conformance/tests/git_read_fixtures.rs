@@ -364,6 +364,17 @@ fn the_guard_catches_a_silent_door() {
     }
     let sink = Arc::new(Vec_::default());
     drop(ReadGuard::arm(sink.clone(), "git_info_refs"));
+    // A disabled tracer is sent no step, so its guard owes none.
+    struct Off(Arc<Vec_>);
+    impl ReadTracer for Off {
+        fn record(&self, step: ReadStep) {
+            self.0.record(step);
+        }
+        fn enabled(&self) -> bool {
+            false
+        }
+    }
+    drop(ReadGuard::arm(Arc::new(Off(sink.clone())), "git_off"));
     {
         let (_guard, tracer) = ReadGuard::arm(sink.clone(), "git_upload_pack");
         tracer.record(served("a", ReadDoor::UploadPack, None, Some(1)));

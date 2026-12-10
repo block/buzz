@@ -99,6 +99,11 @@ The read checker sees what the trace carries, and no more:
   before the reads it judges. Governance only grows, so a repository that
   becomes governed during a run can make early reads look unrecorded. That
   is a false failure, never a false pass.
+- **A cancelled request reads as a silent door.** If a client goes away
+  while the door awaits its decision, the handler's future is dropped
+  before it emits, and the guard records `impl_bug`. That is a false
+  failure, never a false pass; the replay's clients wait for every
+  response.
 
 ## What turning the harness off means
 

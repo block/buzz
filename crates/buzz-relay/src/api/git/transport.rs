@@ -1135,9 +1135,7 @@ fn build_upload_pack_advertisement(
     manifest: &super::manifest::Manifest,
     protocol_v2: bool,
 ) -> Vec<u8> {
-    // head ref is guaranteed present by `fast_path_eligible`.
-    let head_oid = &manifest.refs[&manifest.head];
-    let object_format = if head_oid.len() == 64 {
+    let object_format = if manifest.refs.values().any(|oid| oid.len() == 64) {
         "sha256"
     } else {
         "sha1"
@@ -1158,6 +1156,8 @@ fn build_upload_pack_advertisement(
         out.extend_from_slice(b"0000");
         return out;
     }
+    // head ref is guaranteed present by `fast_path_eligible`.
+    let head_oid = &manifest.refs[&manifest.head];
 
     // Capability offer. Conservative, version-agnostic. The symref tells the
     // client which branch HEAD tracks (so `git clone` checks it out).
@@ -1280,11 +1280,17 @@ async fn info_refs_inner(
     // Track C fast path: only for clone advertisement. The receive-pack
     // advertisement carries a different capability set (report-status,
     // delete-refs, atomic, …) that we don't reproduce, so it always takes
-    // the subprocess path below, as does an upload-pack advertisement of a
-    // tagged repo.
+    // the subprocess path below, as does a v0 upload-pack advertisement of a
+    // tagged repo. A v2 advertisement lists no refs, so any repo with one
+    // takes the fast path.
     let upload_pack = service == "git-upload-pack";
     let protocol_v2 = upload_pack && requested_git_v2(headers);
-    if upload_pack && fast_path_eligible(&manifest) {
+    let fast = if protocol_v2 {
+        !manifest.refs.is_empty()
+    } else {
+        upload_pack && fast_path_eligible(&manifest)
+    };
+    if fast {
         let body = build_upload_pack_advertisement(&manifest, protocol_v2);
         return Ok(Response::builder()
             .status(StatusCode::OK)
@@ -1302,7 +1308,7 @@ async fn info_refs_inner(
 /// Subprocess-backed `info/refs` advertisement: hydrate the published state
 /// into an ephemeral bare repo and shell out to `git <svc> --advertise-refs`.
 ///
-/// This is the fallback from the Track C fast path (tagged repos, and the
+/// This is the fallback from the Track C fast path (v0 tagged repos, and the
 /// `git-receive-pack` advertisement). The advertisement is O(refs), not
 /// O(pack), so it stays buffered — streaming would buy nothing and would
 /// lose the clean timeout/error mapping that buffering gives us.
@@ -1566,6 +1572,14 @@ async fn upload_pack_inner(
 
     let protocol_v2 = requested_git_v2(headers);
     let body = decode_git_request_body(headers, body, UPLOAD_PACK_MAX_DECODED_BYTES);
+    // Read what the request asks before taking a subprocess slot or a
+    // decision, so a stalled client holds neither.
+    let (body, filter) = trace.peek_filter(body).await?;
+    let (body, ls_refs) = if protocol_v2 {
+        peek_ls_refs(body).await?
+    } else {
+        (body, false)
+    };
     let permit = acquire_git_permit(state, "upload_pack")?;
 
     let repo = super::land::coordinate(&params.owner, repo_name);
@@ -1582,20 +1596,13 @@ async fn upload_pack_inner(
     let Some((digest, manifest, record)) = committed else {
         return Err((StatusCode::NOT_FOUND, "repository not found").into_response());
     };
-    let body = trace
-        .served_with_filter(&repo, &digest, record, body)
-        .await?;
-    let (body, refs_only) = if protocol_v2
+    trace.served(&repo, &digest, record, filter);
+    let refs_only = ls_refs
         && fast_path_eligible(&manifest)
         && manifest
             .refs
             .keys()
-            .all(|name| name.starts_with("refs/heads/"))
-    {
-        peek_ls_refs(body).await?
-    } else {
-        (body, false)
-    };
+            .all(|name| name.starts_with("refs/heads/"));
     let repo = if refs_only {
         materialize_branch_refs(&manifest, &state.config.git_repo_path)
             .await

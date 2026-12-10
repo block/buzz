@@ -94,21 +94,14 @@ impl ReadTrace {
         }
     }
 
-    /// [`Self::served`], with the filter the request body asks for. Reads
-    /// the body only when the trace is armed, and hands it back whole.
-    pub(super) async fn served_with_filter(
-        &self,
-        repo: &RepoCoordinate,
-        manifest: &str,
-        record: Option<u64>,
-        body: Body,
-    ) -> Result<Body, Response> {
+    /// The filter the request body asks for, for [`Self::served`], with the
+    /// body handed back whole. Reads the body only when the trace is armed.
+    pub(super) async fn peek_filter(&self, body: Body) -> Result<(Body, Option<String>), Response> {
         if self.0.is_none() {
-            return Ok(body);
+            return Ok((body, None));
         }
         let (body, filter) = peek_filter(body).await;
-        self.served(repo, manifest, record, filter);
-        body
+        Ok((body?, filter))
     }
 
     /// End the request: one that returns before it was served was refused.

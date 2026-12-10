@@ -169,7 +169,8 @@ impl ReadTracer for NoopReadTracer {
 ///
 /// Arm it at the handler's entry and record through the returned tracer. If
 /// the request records nothing before the guard drops, the guard records
-/// [`ReadAction::ImplBug`], which the checker fails.
+/// [`ReadAction::ImplBug`], which the checker fails. A disabled tracer is
+/// sent nothing, so its guard stays silent too.
 pub struct ReadGuard {
     inner: Arc<dyn ReadTracer>,
     count: Arc<AtomicUsize>,
@@ -214,7 +215,7 @@ impl ReadGuard {
 
 impl Drop for ReadGuard {
     fn drop(&mut self) {
-        if self.count.load(Ordering::Relaxed) == 0 {
+        if self.inner.enabled() && self.count.load(Ordering::Relaxed) == 0 {
             self.inner.record(ReadStep::new(ReadAction::ImplBug {
                 seam: self.seam.to_string(),
             }));
