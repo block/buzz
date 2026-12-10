@@ -290,12 +290,17 @@ psql -c "SELECT setval('search_index_version', GREATEST((SELECT last_value FROM 
 
 Three flags, evaluated in the process (`relay`) context, steer the relay
 that holds the indexer lease. It reads them at the start of every pass, so a
-change applies within about 15 seconds (one pass of up to 10 seconds plus the
-5-second poll), plus the flag provider's own delay, with no restart. A pass
-already running finishes under the values it started with; no claim in
-flight is cancelled. Unset, unreadable or deleted flags, and a provider that
-is unavailable or panics, mean the defaults. The `environment` provider is
-read only at startup.
+change usually applies within about 15 seconds (one pass of up to 10 seconds
+plus the 5-second poll), plus the flag provider's own delay, with no restart.
+It can take up to about 2 minutes while the indexer is backing off from
+failures or throttling: a pass stops claiming batches after 10 seconds but
+lets the bulk requests in flight finish (up to 60 seconds), and after a
+failed or throttled pass the indexer waits up to 60 seconds before reading
+the flags again. A pass already running finishes under the values it
+started with; no claim in flight is cancelled. Unset, unreadable or deleted
+flags, and a provider that is unavailable or panics, mean the defaults, so a
+provider that panics resumes a paused indexer for each pass it panics on.
+The `environment` provider is read only at startup.
 
 | Flag | Default | Effect |
 | --- | --- | --- |
@@ -327,7 +332,9 @@ check, adoption or creation (a deployment with no index yet gets none), no
 backfill, drain or parked retry. It keeps the lease, so no other relay takes
 over, and checks the lease and the flags every poll. Writes keep queueing in
 `search_outbox`; nothing is lost, and the queue drains once the flag is back
-on. `buzz_search_outbox_depth`, `buzz_search_index_lag_seconds`,
+on. Removing an individually deleted message, or an edited message's old text,
+from the index waits too: a search can still match them, but every hit is
+re-read from Postgres before it is returned, so neither is shown. `buzz_search_outbox_depth`, `buzz_search_index_lag_seconds`,
 `buzz_search_outbox_parked`, `buzz_search_building_outbox_depth` and
 `buzz_search_backfill_remaining_communities` keep reporting, so the queue's
 growth stays visible. `buzz_search_index_unavailable` reads `0`, as on a relay
@@ -366,7 +373,8 @@ while OpenSearch is unhealthy. Alert on `buzz_search_indexer_enabled` being
 
 Only the indexer lease holder sets the last three, every pass and every
 poll while paused; a relay that loses the lease sets them to `0`, and other
-relays never set them. Read them with `max` across relays.
+relays never set them. Read them with `max` across relays; with `max`,
+`buzz_search_indexer_enabled` also reads `0` when no relay holds the lease.
 
 None of these metrics has a community label except `buzz_search_outbox_parked`,
 which has a series only for a community with parked rows (one whose rows

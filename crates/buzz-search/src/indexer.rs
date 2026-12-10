@@ -27,8 +27,12 @@
 //! or stopped.
 //!
 //! With [`Indexer::with_flags`], the lease holder reads three process-wide
-//! flags at the start of every pass, so a change applies within one pass
-//! (about 15 seconds) with no restart, and never to a pass already running:
+//! flags at the start of every pass, so a change applies at the next pass
+//! with no restart, and never to a pass already running. That is usually
+//! within about 15 seconds (`PASS_DRAIN_BUDGET` plus `POLL_INTERVAL`), but
+//! up to about 2 minutes when bulk requests in flight run to their write
+//! budget (`BULK_TIMEOUT`) and the indexer then backs off from failures or
+//! throttling (up to `MAX_BACKOFF`):
 //!
 //! | Flag | Default | Effect |
 //! |------|---------|--------|
@@ -36,7 +40,8 @@
 //! | [`BACKFILL_ENABLED_FLAG`] | `true` | `false` queues no backfill (into `active` or a `building` generation); queued rows, live changes and parked retries still drain. |
 //! | [`INDEXER_ENABLED_FLAG`] | `true` | `false` sends nothing to the cluster: no index checks or creation, backfill, drain or parked retries. The lease is kept and the queue gauges keep reporting. |
 //!
-//! A flag provider that panics leaves the defaults in force for that pass.
+//! A flag provider that panics leaves the defaults in force for that pass,
+//! so it resumes a paused indexer for that pass.
 
 mod prepare;
 
