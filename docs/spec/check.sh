@@ -366,6 +366,7 @@ gcheck receipt-at-accept         ReceiptsMatchDecisions        fence      receip
 gcheck receipt-at-publish        ReceiptsMatchDecisions        review     receipt-at-publish
 gcheck unfenced-accept           RefsMoveOnlyByLanding         fence      unfenced-accept
 gcheck ban-unfenced              ReservationsFenced            fence      ban-unfenced
+gcheck check-admission-unfenced  ReservationsFenced            check      check-admission-unfenced
 gcheck fence-nominal             ReservationsFenced            fence      fence-nominal
 gcheck abort-receipted           ReceiptsMatchDecisions        fence      abort-receipted
 gcheck accept-after-expiry       LandsUnderCurrentAuthority    fence      authority-at-receive

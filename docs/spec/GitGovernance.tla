@@ -650,7 +650,7 @@ PostRow(e, seq) ==
 Post(e) ==
     LET run == {q \in posts : q.signed /\ q.run = e.run /\ CheckKey(q) = CheckKey(e)} IN
     /\ e.signed /\ e.run \in Nat /\ 1 <= e.run
-    /\ ~Fenced(e.repo)
+    /\ ~Fenced(e.repo) \/ "check-admission-unfenced" \in Faults
     /\ ~\E q \in run : q.status = e.status
     /\ \/ ~\E q \in run : q.status # "pending"
        \/ "terminal-undone" \in Faults
