@@ -2037,11 +2037,18 @@ async fn diagnostic_validation_records_only_its_outcome() {
         Some(("failure", Some("1 rows unfixed"))),
         "the newest result wins"
     );
+    // The first use is recorded before the callback, then the result.
     let rows = audit(&pool, &failure).await;
-    assert_eq!(rows.len(), 1);
+    let outcomes: Vec<(&str, &str, Option<&str>)> = rows
+        .iter()
+        .map(|row| (row.0.as_str(), row.1.as_str(), row.6.as_deref()))
+        .collect();
     assert_eq!(
-        (rows[0].0.as_str(), rows[0].1.as_str(), rows[0].6.as_deref()),
-        ("validate", "failure", Some("1 rows unfixed"))
+        outcomes,
+        [
+            ("validate", "current_state", Some("validation started")),
+            ("validate", "failure", Some("1 rows unfixed"))
+        ]
     );
 
     // Repairing the row does not change a settled request's answer.
@@ -2056,7 +2063,7 @@ async fn diagnostic_validation_records_only_its_outcome() {
             .expect("replay"),
         Audited::Replayed(Checked::Failure { .. })
     ));
-    assert_eq!(audit(&pool, &failure).await.len(), 1);
+    assert_eq!(audit(&pool, &failure).await.len(), 2);
     assert!(matches!(
         store.pause(&id, &failure).await.expect("pause"),
         Audited::RequestReused(Some(_))

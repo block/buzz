@@ -255,7 +255,8 @@ mod postgres_tests {
             body["backfill"]["diagnostic_validation"]["outcome"],
             "success"
         );
-        assert_eq!(audit_rows(&state, &id).await, 5, "the reused attempt too");
+        // The validation's started row and the reused attempt count too.
+        assert_eq!(audit_rows(&state, &id).await, 6);
 
         // Unknown IDs, actions, and nil request IDs.
         let missing = BackfillId::new("test.absent").expect("valid id");
