@@ -1676,7 +1676,7 @@ async fn update_channel_on(
 /// issue a checkpoint later than a channel-only write and then never show its
 /// client the policy change. The contract release stops this write, and a
 /// later one drops the column.
-async fn stamp_community_policy_marker(
+pub(super) async fn stamp_community_policy_marker(
     conn: &mut sqlx::PgConnection,
     community_id: CommunityId,
 ) -> Result<()> {

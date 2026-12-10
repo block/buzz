@@ -12,6 +12,7 @@ use nostr::Keys;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::channel::stamp_community_policy_marker;
 use crate::channel::ChannelUpdate;
 use crate::{Db, Scope};
 
@@ -257,4 +258,75 @@ async fn the_boundary_ignores_another_communitys_channels_and_refuses_a_missing_
     f.db.artifact_sync_boundary(Scope::Fleet)
         .await
         .expect_err("a fleet scope names no community");
+}
+
+/// Acceptance criterion for the contract release that stops the community
+/// write. A channel stamps its marker with `clock_timestamp()` before it
+/// commits, so a slow writer can commit after a newer stamp. A boundary that
+/// is only the newest channel marker does not move when that late commit
+/// lands, and a client that checkpointed in between misses the change for
+/// good. Today the community stamp, taken last in the writer's transaction,
+/// moves the boundary. A boundary that replaces it must keep this test
+/// passing without that stamp (a fingerprint of per-channel policy versions
+/// or a commit-ordered change stream).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_policy_change_committed_after_a_newer_stamp_still_moves_the_boundary() {
+    let f = Fixture::new().await;
+    let slow = f.channel("slow-writer").await;
+    let fast = f.channel("fast-writer").await;
+    let community = f.community.as_uuid();
+
+    // The slow writer runs the same statements as `update_channel_on`: it
+    // stamps its channel, then (below) the community column. It stalls
+    // between the two.
+    let mut slow_tx = f.db.pool().begin().await.expect("begin slow writer");
+    sqlx::query(
+        "UPDATE channels SET visibility = 'private', artifact_policy_modified_at = clock_timestamp() \
+         WHERE community_id = $1 AND id = $2",
+    )
+    .bind(community)
+    .bind(slow)
+    .execute(&mut *slow_tx)
+    .await
+    .expect("slow writer stamps its channel");
+    let slow_stamp: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT artifact_policy_modified_at FROM channels WHERE community_id = $1 AND id = $2",
+    )
+    .bind(community)
+    .bind(slow)
+    .fetch_one(&mut *slow_tx)
+    .await
+    .expect("read the slow stamp");
+
+    // A later stamp commits first.
+    f.update(
+        fast,
+        ChannelUpdate {
+            visibility: Some("private".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let fast_stamp = f.channel_marker(fast).await.expect("fast writer stamped");
+    assert!(slow_stamp < fast_stamp, "the slow stamp is the older one");
+
+    // A client checkpoints between the two commits.
+    let checkpoint = f.boundary().await;
+    assert!(checkpoint >= fast_stamp);
+
+    stamp_community_policy_marker(&mut slow_tx, f.community)
+        .await
+        .expect("slow writer stamps the community");
+    slow_tx.commit().await.expect("commit slow writer");
+
+    // The slow change is now committed, and no channel marker is newer than
+    // the checkpoint: a channel-only boundary would not have moved.
+    assert_eq!(f.channel_marker(slow).await, Some(slow_stamp));
+    assert!(slow_stamp < checkpoint);
+    assert_ne!(
+        f.boundary().await,
+        checkpoint,
+        "the late commit must change the boundary, so the next incremental sync resets"
+    );
 }
