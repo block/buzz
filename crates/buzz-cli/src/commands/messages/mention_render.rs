@@ -28,10 +28,10 @@ pub(super) struct Mention {
     /// The `@` offset.
     pub start: usize,
     pub read: Read,
-    /// The pubkey of a verified person whose name reads at `start` but whose
+    /// The pubkeys of verified people whose name reads at `start` but whose
     /// tag loses to a longer name: their username to a longer verified name,
     /// or any verified name to a longer unverified one.
-    pub outranked: Option<String>,
+    pub outranked: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -139,7 +139,7 @@ pub(super) fn read_mentions(text: &str, people: &[Person<'_>]) -> Vec<Mention> {
             name.keys.contains(hex.as_str()).then_some((hex, end))
         });
         if let Some((hex, end)) = qualified {
-            mention(Read::Tag(hex), None);
+            mention(Read::Tag(hex), Vec::new());
             i = end + QUALIFIER_LEN;
             continue;
         }
@@ -157,36 +157,42 @@ pub(super) fn read_mentions(text: &str, people: &[Person<'_>]) -> Vec<Mention> {
                 .iter()
                 .find_map(|name| Some((name, reads(at, name.text).filter(|_| outranks(name, h))?)))
         });
-        let lost = |h: &Name<'_>| match h.keys.iter().collect::<Vec<_>>().as_slice() {
-            [key] => Some(key.to_string()),
-            _ => None,
+        let lost = |h: &Name<'_>| {
+            h.keys
+                .iter()
+                .filter(|k| verified.contains(*k))
+                .map(|k| k.to_string())
+                .collect::<Vec<_>>()
         };
         let (end, read, outranked) = match (longer, handle) {
-            (Some((_, longer_end)), Some((h, _))) => match named {
-                Some(name) if outranks(name, h) => {
-                    (at + name.text.len(), binding(keys(name)), lost(h))
-                }
+            // The longest exact-case name that itself outranks the handle.
+            (Some((_, longer_end)), Some((h, _))) => match names.iter().find(|name| {
+                outranks(name, h)
+                    && text[at..].starts_with(name.text)
+                    && fits(at + name.text.len(), name.text)
+            }) {
+                Some(name) => (at + name.text.len(), binding(keys(name)), lost(h)),
                 _ => (longer_end, Read::Literal { qualifier: None }, lost(h)),
             },
-            (None, Some((h, end))) => (end, binding(keys(h)), None),
+            (None, Some((h, end))) => (end, binding(keys(h)), Vec::new()),
             _ => match named {
                 Some(name) => {
                     // A longer self-asserted name can still swallow a verified one.
                     let unverified = !name.keys.iter().any(|k| verified.contains(k));
                     let shorter = names.iter().find(|short| {
                         unverified
-                            && short.chars < name.chars
+                            && short.chars <= name.chars
                             && short.keys.iter().any(|k| verified.contains(k))
                             && reads(at, short.text).is_some()
                     });
                     (
                         at + name.text.len(),
                         binding(keys(name)),
-                        shorter.and_then(lost),
+                        shorter.map_or_else(Vec::new, lost),
                     )
                 }
                 None => {
-                    mention(Read::Unknown, None);
+                    mention(Read::Unknown, Vec::new());
                     i += 1;
                     continue;
                 }
@@ -556,10 +562,64 @@ mod tests {
         let people = [ada(), namesake(true)];
         let longer = read_mentions("@aquill jr", &people);
         assert_eq!(longer[0].read, Read::Tag(B.into()));
-        assert_eq!(longer[0].outranked.as_deref(), Some(A));
+        assert_eq!(longer[0].outranked, [A]);
         let literal = read_mentions("@AQUILL JR", &people);
         assert_eq!(literal[0].read, Read::Literal { qualifier: None });
-        assert_eq!(literal[0].outranked.as_deref(), Some(A));
+        assert_eq!(literal[0].outranked, [A]);
+    }
+
+    #[test]
+    fn a_longer_verified_name_outranks_a_handle_beside_a_longer_unverified_one() {
+        let person = |pubkey, names, handle, verified| Person {
+            pubkey,
+            names,
+            handle,
+            verified,
+        };
+        let c = "c".repeat(64);
+        let people = [
+            person(A, vec!["Ada Smith", "asmith"], Some("asmith"), true),
+            person(B, vec!["Asmith Jones"], Some("ajones"), true),
+            person(&c, vec!["Asmith Jones please"], None, false),
+        ];
+        let read = read_mentions("@Asmith Jones please review", &people);
+        assert_eq!(read[0].read, Read::Tag(B.into()));
+        assert_eq!(read[0].outranked, [A]);
+    }
+
+    #[test]
+    fn a_longer_unverified_name_outranks_every_verified_holder() {
+        let c = "c".repeat(64);
+        let quill = |pubkey| Person {
+            pubkey,
+            names: vec!["Ada Quill"],
+            handle: None,
+            verified: true,
+        };
+        let people = [
+            quill(A),
+            quill(B),
+            Person {
+                pubkey: &c,
+                names: vec!["Ada Quill,"],
+                handle: None,
+                verified: false,
+            },
+        ];
+        let read = read_mentions("hi @Ada Quill, there", &people);
+        assert_eq!(read[0].read, Read::Tag(c.clone()));
+        assert_eq!(read[0].outranked, [A, B]);
+        // The same name in another case is outranked too.
+        let people = [
+            quill(A),
+            Person {
+                pubkey: &c,
+                names: vec!["ada quill"],
+                handle: None,
+                verified: false,
+            },
+        ];
+        assert_eq!(read_mentions("@ada quill", &people)[0].outranked, [A]);
     }
 
     #[test]

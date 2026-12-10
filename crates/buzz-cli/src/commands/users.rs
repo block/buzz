@@ -585,14 +585,15 @@ async fn search_profiles(
     client: &BuzzClient,
     query: &str,
 ) -> Result<Vec<serde_json::Value>, CliError> {
-    Ok(show_verified_names(find_profiles(client, query).await?))
+    Ok(show_verified_names(find_profiles(client, query).await?.0))
 }
 
-/// [`search_profiles`] with kind:0 `display_name`s as signed.
+/// [`search_profiles`] with kind:0 `display_name`s as signed, and whether
+/// the relay's page was full.
 async fn find_profiles(
     client: &BuzzClient,
     query: &str,
-) -> Result<Vec<serde_json::Value>, CliError> {
+) -> Result<(Vec<serde_json::Value>, bool), CliError> {
     let parse = |raw: String| -> Result<Vec<serde_json::Value>, CliError> {
         serde_json::from_str(&raw)
             .map_err(|e| CliError::Other(format!("failed to parse response: {e}")))
@@ -601,8 +602,9 @@ async fn find_profiles(
     let fits = query.trim().chars().count() <= PROFILE_SEARCH_MAX_CHARS;
     if let Some(authority) = authority.as_ref().filter(|a| a.searchable && fits) {
         let body = serde_json::json!({"query": query.trim(), "limit": SEARCH_PAGE});
-        let raw = client.post_json_authed("/profiles/search", &body).await?;
-        return Ok(search_page_profiles(&parse(raw)?, &authority.pubkey));
+        let page = parse(client.post_json_authed("/profiles/search", &body).await?)?;
+        let full = page.len() >= SEARCH_PAGE;
+        return Ok((search_page_profiles(&page, &authority.pubkey), full));
     }
     let filter = serde_json::json!({
         "kinds": [0],
@@ -610,16 +612,17 @@ async fn find_profiles(
         "limit": SEARCH_PAGE
     });
     let events = parse(client.query(&filter).await?)?;
+    let full = events.len() >= SEARCH_PAGE;
     let profiles = name_search_profiles(&events, query);
     let Some(authority) = authority else {
-        return Ok(profiles);
+        return Ok((profiles, full));
     };
     let pubkeys: Vec<String> = profiles
         .iter()
         .filter_map(|p| p.get("pubkey").and_then(|v| v.as_str()).map(str::to_owned))
         .collect();
     let verified = fetch_verified_profiles(client, &authority.pubkey, &pubkeys).await?;
-    Ok(with_verified(profiles, &verified))
+    Ok((with_verified(profiles, &verified), full))
 }
 
 /// People named exactly `name` (case-insensitive), as `(pubkey, shown name)`
@@ -634,9 +637,9 @@ pub(crate) async fn people_named(
         return Err(CliError::Usage("a name cannot be empty".into()));
     }
     let query = search_words(name);
-    let profiles = find_profiles(client, query).await?;
+    let (profiles, full) = find_profiles(client, query).await?;
     // A full page searched for fewer words may hide the exact match.
-    if query != name.trim() && profiles.len() >= SEARCH_PAGE {
+    if query != name.trim() && full {
         return Err(CliError::Usage(format!(
             "too many people match '{query}' to find '{}'; pass their pubkey instead",
             name.trim()
@@ -2132,12 +2135,14 @@ mod tests {
     #[tokio::test]
     async fn a_full_page_for_dropped_words_asks_for_a_pubkey() {
         let (client, relay) = setup().await;
+        // Half match only by bio: the page is still full, so may hide one.
         for i in 0..SEARCH_PAGE {
-            seed_profile(
-                &relay,
-                &Keys::generate(),
-                &format!(r#"{{"name":"John {i:03}"}}"#),
-            );
+            let content = if i % 2 == 0 {
+                format!(r#"{{"name":"John {i:03}"}}"#)
+            } else {
+                format!(r#"{{"name":"Bea {i:03}","about":"knows John"}}"#)
+            };
+            seed_profile(&relay, &Keys::generate(), &content);
         }
         let error = people_named(&client, "John Li")
             .await
