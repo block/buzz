@@ -408,7 +408,8 @@ async fn backfill_routes_read_control_and_audit() {
 }
 
 /// The relay-owner fallback is an admin Operator, but backfill routes need
-/// an explicit grant, as `/operator/*` management does.
+/// an explicit grant, as `/operator/*` management does: a roster grant on
+/// the owner key, or an Operator the owner grants.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn the_owner_fallback_needs_an_explicit_operator_grant() {
@@ -435,11 +436,21 @@ async fn the_owner_fallback_needs_an_explicit_operator_grant() {
     assert_eq!(audit_rows(&state, &id).await, 0);
     let path = format!("{PATH}/{id}");
 
-    // The fallback still staffs; a roster grant admits the same key.
-    let grant = Some(r#"{"role":"operator"}"#.to_owned());
-    let owner_path = format!("/operators/{}", owner.public_key().to_hex());
-    let (status, body) = signed(&state, &owner, "PUT", &owner_path, grant).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    // A roster grant left on the owner key (for example after
+    // RELAY_OPERATOR_PUBKEYS was emptied) admits the same signer. Staffing
+    // can't write it, since it treats the fallback as config-backed.
+    let owner_bytes = owner.public_key().to_bytes();
+    state
+        .db
+        .upsert_relay_operator(
+            buzz_db::Scope::Fleet,
+            &owner_bytes,
+            "operator",
+            &owner_bytes,
+            true,
+        )
+        .await
+        .expect("seed owner roster grant");
     let (status, body) = signed(&state, &owner, "GET", &path, None).await;
     assert_eq!(
         (status, &body["backfill"]["state"]),
@@ -452,5 +463,14 @@ async fn the_owner_fallback_needs_an_explicit_operator_grant() {
         (StatusCode::OK, &Value::from("applied")),
         "{body}"
     );
+
+    // An Operator the fallback grants through staffing is admitted too.
+    let granted = Keys::generate();
+    let grant = Some(r#"{"role":"operator"}"#.to_owned());
+    let granted_path = format!("/operators/{}", granted.public_key().to_hex());
+    let (status, body) = signed(&state, &owner, "PUT", &granted_path, grant).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = signed(&state, &granted, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(audit_rows(&state, &id).await, 1);
 }

@@ -548,7 +548,9 @@ routes (see `docs/admin/README.md`). A relay without `BUZZ_ADMIN_HOST` does
 not serve it. Every route needs a NIP-98 signature from a relay operator:
 a key in `RELAY_OPERATOR_PUBKEYS` or a key granted Operator in the
 `relay_operators` roster. The implicit relay-owner fallback does not qualify
-on its own, as on the `/operator/*` management routes. Moderators and
+on its own, as on the `/operator/*` management routes. A deployment that
+relies on the fallback either lists the owner key in
+`RELAY_OPERATOR_PUBKEYS` or has the owner grant Operator to another key. Moderators and
 community roles never pass, and `BUZZ_ADMIN_AUTH=disabled` refuses every
 route. JSON fields are camelCase,
 and errors use the admin envelope `{"error": {"code", "message",
