@@ -571,3 +571,96 @@ fn an_armed_admission_seam_without_an_action_fails() {
             if detail.contains("git_check_admission exited without recording a step")
     ));
 }
+
+#[test]
+fn snapshot_shape_and_admission_bounds_are_checked() {
+    let rule = requirement("integration", CheckContext::Commit);
+    let pass = statement(24, 1, CheckStatus::Passed, &rule);
+    let pending = statement(25, 2, CheckStatus::Pending, &rule);
+
+    // One current run per producer: a snapshot can't carry run 1's pass
+    // beside run 2's pending and count the pass.
+    let mut trace = vec![admitted(6, &pass), admitted(7, &pending)];
+    trace.extend(decision(
+        7,
+        LandVerdict::Deny,
+        std::slice::from_ref(&rule),
+        std::slice::from_ref(&pending),
+        &[],
+    ));
+    fixture("current_run_only_control", &trace, REQUIRED).unwrap();
+    let mut two_runs = vec![admitted(6, &pass), admitted(7, &pending)];
+    two_runs.extend(decision(
+        7,
+        LandVerdict::Allow,
+        std::slice::from_ref(&rule),
+        &[pass.clone(), pending.clone()],
+        &["24"],
+    ));
+    assert!(matches!(
+        fixture("bad_snapshot_two_runs", &two_runs, REQUIRED),
+        Err(TransitionError::StateMismatch { detail, .. })
+            if detail.contains("more than one run for a producer")
+    ));
+
+    // Signed outranks legacy: a stored legacy pass can't stand in for a
+    // visible signed failure.
+    let failed = statement(26, 1, CheckStatus::Failed, &rule);
+    let mut legacy = statement(30, 1, CheckStatus::Passed, &rule);
+    legacy.run = CheckRun::Legacy;
+    let mut trace = vec![admitted(8, &failed)];
+    trace.extend(decision(
+        8,
+        LandVerdict::Deny,
+        std::slice::from_ref(&rule),
+        std::slice::from_ref(&failed),
+        &[],
+    ));
+    fixture("signed_failure_over_legacy_control", &trace, REQUIRED).unwrap();
+    let mut trace = vec![admitted(8, &failed)];
+    trace.extend(decision(
+        8,
+        LandVerdict::Allow,
+        std::slice::from_ref(&rule),
+        &[legacy],
+        &["30"],
+    ));
+    assert!(matches!(
+        fixture("bad_legacy_outranks_signed", &trace, REQUIRED),
+        Err(TransitionError::StateMismatch { detail, .. })
+            if detail.contains("visible admitted check 26 missing from snapshot")
+    ));
+
+    // The wire's run range, at both ends.
+    for (name, run) in [("bad_run_zero", 0), ("bad_run_past_2_53", 1 << 53)] {
+        let mut trace = vec![
+            admitted(6, &pass),
+            admitted(7, &statement(25, run, CheckStatus::Pending, &rule)),
+        ];
+        trace.extend(decision(
+            7,
+            LandVerdict::Allow,
+            std::slice::from_ref(&rule),
+            std::slice::from_ref(&pass),
+            &["24"],
+        ));
+        rejects(name, &trace, "signed check run is out of range");
+    }
+
+    // One admission per repo version: the version is the snapshot cut.
+    let lint = requirement("lint", CheckContext::Commit);
+    let other = statement(27, 1, CheckStatus::Passed, &lint);
+    let mut trace = vec![admitted(6, &pass), admitted(6, &other)];
+    trace.extend(decision(
+        7,
+        LandVerdict::Allow,
+        std::slice::from_ref(&rule),
+        std::slice::from_ref(&pass),
+        &["24"],
+    ));
+    rejects(
+        "bad_shared_repo_version",
+        &trace,
+        "two check admissions at repo version 6",
+    );
+}
