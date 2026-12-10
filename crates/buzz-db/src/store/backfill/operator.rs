@@ -322,6 +322,16 @@ async fn append(
     }
 }
 
+/// Whether `request`'s ID has any audit row yet.
+async fn request_used(conn: &mut PgConnection, request: &OperatorRequest) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM backfill_audit WHERE request_id = $1)")
+            .bind(request.request_id)
+            .fetch_one(&mut *conn)
+            .await?,
+    )
+}
+
 /// Take the advisory lock for `request`'s ID until the current transaction
 /// ends.
 async fn lock_request(conn: &mut PgConnection, request: &OperatorRequest) -> Result<()> {
@@ -547,7 +557,9 @@ impl BackfillStore {
     /// the audit row commits, so no two validations of one backfill overlap,
     /// diagnostic or the worker's. The callback runs without the request
     /// lock: a retry of a running validation fails the validation lock and
-    /// answers at once. The request lock is taken only to audit the outcome.
+    /// answers at once. The request lock is taken briefly to bind the
+    /// request before the callback (see `reserve`) and again to audit the
+    /// outcome.
     /// It never claims the row and writes nothing but the audit row. A row that never started, another validation in
     /// progress, a step error or a timeout returns [`Checked::CurrentState`],
     /// which does not settle the request. A settled request replays its
@@ -598,6 +610,9 @@ impl BackfillStore {
                 return self.record_check(tx, request, id, prior, checked).await;
             }
         };
+        if let Some(done) = self.reserve(request, id).await? {
+            return Ok(done);
+        }
         let mut tx = BackfillTx { tx };
         let verdict = tokio::time::timeout(
             limits.validation_timeout,
@@ -629,6 +644,39 @@ impl BackfillStore {
             }
         };
         self.record_check(tx, request, id, prior, checked).await
+    }
+
+    /// Bind `request` to this validation before its callback runs: on the
+    /// ID's first use, commit a `current_state` row on a second connection,
+    /// under the request lock. A control that reuses the ID while the
+    /// callback runs is then refused. The request lock is released before
+    /// the callback, so a retry still answers at once. `Some` when the ID is
+    /// already settled or bound to another use.
+    async fn reserve(
+        &self,
+        request: &OperatorRequest,
+        id: &BackfillId,
+    ) -> Result<Option<Audited<Checked>>> {
+        let action = OperatorAction::Validate;
+        let tx = self.begin(Some(request)).await?;
+        let mut tx = match self.admit(tx, request, action, id).await? {
+            Admission::Proceed(tx) => tx,
+            Admission::Done(done) => return Ok(Some(*done)),
+        };
+        if !request_used(&mut tx, request).await? {
+            let current = read_row(&mut tx, id).await?;
+            let entry = Entry {
+                action,
+                id,
+                outcome: "current_state",
+                prior: current.as_ref().map(|record| record.state),
+                current: current.as_ref(),
+                detail: Some("validation started"),
+            };
+            append(&mut tx, request, entry).await?;
+        }
+        tx.commit().await?;
+        Ok(None)
     }
 
     /// Audit a validation's outcome for `request` and commit. It takes the

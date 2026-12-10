@@ -2357,9 +2357,10 @@ async fn a_diagnostic_validation_answers_with_the_row_as_it_is_now() {
     );
     // The audit keeps the state and generation the callback evaluated.
     let rows = audit(&pool, &request).await;
-    assert_eq!(rows.len(), 1);
+    let outcomes: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
+    assert_eq!(outcomes, ["current_state", "success"]);
     assert_eq!(
-        (rows[0].2.as_deref(), rows[0].3.as_deref(), rows[0].4),
+        (rows[1].2.as_deref(), rows[1].3.as_deref(), rows[1].4),
         (Some("validating"), Some("validating"), Some(evaluated))
     );
 
@@ -2443,7 +2444,57 @@ async fn a_retry_of_a_running_validation_answers_without_waiting() {
     assert_eq!(definition.validations(), 1);
     let rows = audit(&pool, &request).await;
     let outcomes: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
-    assert_eq!(outcomes, ["current_state", "success"]);
+    assert_eq!(outcomes, ["current_state", "current_state", "success"]);
+    assert_eq!(rows[0].6.as_deref(), Some("validation started"));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_running_validation_keeps_its_request_id_from_a_control_on_another_backfill() {
+    let (store, pool) = setup(5).await;
+    let checked = Arc::new(Items::new("test.checked", 10));
+    let controlled = Items::new("test.controlled", 10);
+    let claim = started(&store, &checked, "w1").await;
+    store
+        .run_batch(&*checked, &claim, &limits())
+        .await
+        .expect("batch");
+    started(&store, &controlled, "w2").await;
+    let controlled_id = Backfill::id(&controlled).clone();
+
+    let (entered, release) = checked.hold_next_validation();
+    let request = op();
+    let running = {
+        let store = store.clone();
+        let checked = Arc::clone(&checked);
+        tokio::spawn(async move { store.check(&*checked, &limits(), &request).await })
+    };
+    entered.await.expect("validation entered");
+
+    // The validation used the request ID first, so a pause of another
+    // backfill with it is refused and changes nothing.
+    let paused = store.pause(&controlled_id, &request).await.expect("pause");
+    assert!(
+        matches!(&paused, Audited::RequestReused(Some(current)) if current.state == BackfillState::Running),
+        "{paused:?}"
+    );
+    assert_eq!(row(&store, &controlled).await.state, BackfillState::Running);
+
+    release.send(()).expect("release");
+    assert!(matches!(
+        running.await.expect("join").expect("check"),
+        Audited::Fresh(Checked::Success(_))
+    ));
+    assert!(matches!(
+        store
+            .check(&*checked, &limits(), &request)
+            .await
+            .expect("check"),
+        Audited::Replayed(Checked::Success(_))
+    ));
+    let rows = audit(&pool, &request).await;
+    let outcomes: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
+    assert_eq!(outcomes, ["current_state", "reused", "success"]);
 }
 
 #[tokio::test]
