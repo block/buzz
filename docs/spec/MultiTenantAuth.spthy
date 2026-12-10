@@ -745,4 +745,339 @@ lemma executable_open_auth_registration:
   exists-trace
   "Ex pk comm host #i. OpenCommunityAutoRegistered(pk, comm, host) @ i"
 
+// ============================================================================
+// S9: Git smart-HTTP on NIP-FI enforce, with a Desktop repo-scoped handle
+// ============================================================================
+//
+// Wire (relay contract, PR 4): each Git request carries a NIP-98 proof whose
+// `u` is the exact endpoint and whose `method` is the real HTTP method, plus a
+// NIP-FI assertion whose subject is the NIP-98 signer and whose audience is
+// the tenant host. Per service there are exactly two signed forms:
+//   GET  <repo>/info/refs?service=git-<svc>     kind 'refs'
+//   POST <repo>/git-<svc>                       kind 'rpc'
+// The `payload` tag stays exempt (pack bodies stream) and is not modeled.
+// A repo is (tenant host, name); names are adversary-chosen so two tenants
+// can hold the same name.
+//
+// Desktop (credential-enforced): a trusted launcher asks the provider for a
+// handle scoped to one (repo, service); the provider signs only that handle's
+// two endpoints, and only while the handle is live. Handles, proofs and
+// assertions all go to the adversary (`Out`), so the lemmas hold against a
+// fully compromised Git process tree. CI (authorization-enforced) holds a raw
+// key outside any provider; the model treats that as `ClientKeyCompromised`:
+// such a key signs anything, and only the authority door bounds it.
+//
+// Two relay steps, matching the conformance trace (buzz-conformance
+// git_auth): `Relay_Git_Proofs` checks both proofs and emits
+// `GitProofsAccepted` (a decision record with `proofs_accepted:true`);
+// `Relay_Git_Door` then applies the authority door and emits `GitAdmitted`.
+// A provider `issued` record is `GitProofIssued`. Both are keyed by the
+// public NIP-98 event id. Credential restrictions bind before the door and
+// the door is unchanged (PR 3 owns its caps).
+//
+// Setting: the default build is Enforce with `git_legacy_root_proofs` off.
+// `-D GIT_LEGACY_ROOT` adds the compatibility path that also accepts a
+// repo-root `u`; G1-G4 must still hold there for Desktop handles, because the
+// provider never signs a repo-root `u`.
+//
+// Time and the deny map are symbolic. A check emits an action, and a
+// restriction makes the check impossible after the matching expiry or deny.
+// Not modeled: the +-120 s proof window (a proof may be replayed within it,
+// as NIP-FI allows), deny `until`, redirect stripping and the loopback proxy
+// secret (carrier tests), and whether stock Git drives the carrier (live
+// lap). This is an action-fact model of the decision, not a proof about the
+// Rust code.
+//
+// Seeded errors: each `-D MUT_GIT_*` swaps one macro for its buggy form, and
+// docs/spec/check-tamarin.sh requires the lemma named for it to be falsified.
+
+restriction Git_Route:
+  "All kind method #i. GitRoute(kind, method) @ i ==>
+      (kind = 'refs' & method = 'GET') | (kind = 'rpc' & method = 'POST')"
+
+restriction Git_Once:
+  "All x #i #j. GitOnce(x) @ i & GitOnce(x) @ j ==> #i = #j"
+
+restriction Git_FI_Live:
+  "All a #c #e. GitFILiveChecked(a) @ c & FIAssertionExpired(a) @ e ==> #c < #e"
+
+restriction Git_Handle_Live:
+  "All hd #c #e. GitHandleLiveChecked(hd) @ c & GitHandleExpired(hd) @ e ==> #c < #e"
+
+restriction Git_Not_Denied:
+  "All pk #c #d. GitNotDeniedChecked(pk) @ c & GitKeyDenied(pk) @ d ==> #c < #d"
+
+// The signed endpoint. URL tags 'root' and 'endpoint' stand for the path
+// shapes: a repo-root URL never equals an endpoint URL because
+// `validate_repo_id` (transport.rs) admits no `/` or `?` in a repo name.
+// Today's normalization (git-credential-nostr lib.rs:203, transport.rs:623)
+// signs the repo root for every endpoint: MUT_GIT_SVC. Verifying against the
+// deployment's `relay_url` instead of the tenant host: MUT_GIT_TENANT_HOST.
+macros: git_root_u(host, name) = < 'root', host, name >
+#ifdef MUT_GIT_SVC
+macros: git_u(host, name, kind, svc) = < 'root', host, name >
+#endif
+#ifdef MUT_GIT_TENANT_HOST
+macros: git_u(host, name, kind, svc) = < 'endpoint', 'relay_url', name, kind, svc >
+#endif
+#ifdef not MUT_GIT_SVC & not MUT_GIT_TENANT_HOST
+macros: git_u(host, name, kind, svc) = < 'endpoint', host, name, kind, svc >
+#endif
+
+// NIP-98 event id: a hash of the signed content, so one id names one `u`.
+macros: git_eid(pk, u, method, n) = h(< 'kind27235', pk, u, method, n >)
+
+// The provider signs the handle's repo, or (MUT_GIT_REPO) whatever repo the
+// request names.
+#ifdef MUT_GIT_REPO
+macros: git_prov_name(scoped, requested) = requested
+#else
+macros: git_prov_name(scoped, requested) = scoped
+#endif
+
+// Liveness and deny checks. A seeded error checks a fresh public constant, so
+// its restriction never binds.
+#ifdef MUT_GIT_HANDLE_EXPIRY
+macros: git_chk_hd(hd) = 'unchecked'
+#else
+macros: git_chk_hd(hd) = hd
+#endif
+#ifdef MUT_GIT_FI_CACHE
+macros: git_chk_fi(a) = 'unchecked'
+#else
+macros: git_chk_fi(a) = a
+#endif
+#ifdef MUT_GIT_DENY
+macros: git_chk_deny(pk) = 'unchecked'
+#else
+macros: git_chk_deny(pk) = pk
+#endif
+
+// Whose assertion the relay pairs with the signer: the signer's own
+// (MUT_GIT_PAIRING: any presented assertion, so a stolen assertion plus an
+// attacker key is accepted as the assertion's subject).
+#ifdef MUT_GIT_PAIRING
+macros: git_fi_subject(signer, presented) = presented
+#else
+macros: git_fi_subject(signer, presented) = signer
+#endif
+
+// Whose audience the relay requires: the tenant host (MUT_GIT_AUDIENCE: any).
+#ifdef MUT_GIT_AUDIENCE
+macros: git_fi_aud(host, presented) = presented
+#else
+macros: git_fi_aud(host, presented) = host
+#endif
+
+// Whose authority the door reads: the admitted key's (MUT_GIT_DOOR: any key's,
+// i.e. a valid credential is treated as authority).
+#ifdef MUT_GIT_DOOR
+macros: git_door_pk(pk, other) = other
+#else
+macros: git_door_pk(pk, other) = pk
+#endif
+
+// The method the relay verifies the signature over: the HTTP method
+// (MUT_GIT_METHOD: the method claimed in the proof, unchecked).
+#ifdef MUT_GIT_METHOD
+macros: git_vmethod(http, claimed) = claimed
+#else
+macros: git_vmethod(http, claimed) = http
+#endif
+
+rule Create_Git_Repo:
+  [ !HostCommunity(host, comm), In(name) ]
+  --[ GitOnce(< 'repo', host, name >), GitRepoCreated(host, name) ]->
+  [ !GitRepo(host, name) ]
+
+// Authority door inputs (authority.rs; PR 3 owns the caps). Either suffices.
+rule Add_Git_Member:
+  [ !ClientPublic(pk), !GitRepo(host, name), In(svc) ]
+  --[ GitMemberAdded(pk, host, name, svc) ]->
+  [ !GitAuthority(pk, host, name, svc, 'member') ]
+
+rule Add_Git_Grant:
+  [ !ClientPublic(pk), !GitRepo(host, name), In(svc) ]
+  --[ GitGrantAdded(pk, host, name, svc) ]->
+  [ !GitAuthority(pk, host, name, svc, 'grant') ]
+
+// NIP-FI assertion: bearer-visible, audience one tenant host.
+rule Issue_FI_Assertion:
+  [ !ClientPublic(pk), !HostCommunity(host, comm), Fr(~a) ]
+  --[ FIAssertionIssued(~a, pk, host) ]->
+  [ !FIAssertion(~a, pk, host), Out(~a) ]
+
+rule Expire_FI_Assertion:
+  [ !FIAssertion(a, pk, host) ]
+  --[ GitOnce(< 'fi_exp', a >), FIAssertionExpired(a) ]->
+  [ ]
+
+rule Deny_Git_Key:
+  [ !ClientPublic(pk) ]
+  --[ GitOnce(< 'deny', pk >), GitKeyDenied(pk) ]->
+  [ ]
+
+// Provider `git_scope [repo_url, service]`, called by the trusted launcher.
+rule Provider_Git_Scope:
+  [ !ClientSecret(pk, sk), !GitRepo(host, name), In(svc), Fr(~hd) ]
+  --[ GitHandleIssued(~hd, pk, host, name, svc) ]->
+  [ !GitHandle(~hd, pk, host, name, svc), Out(~hd) ]
+
+rule Expire_Git_Handle:
+  [ !GitHandle(hd, pk, host, name, svc) ]
+  --[ GitOnce(< 'hd_exp', hd >), GitHandleExpired(hd) ]->
+  [ ]
+
+// Provider `git_http_auth [method, url]` on the scoped handle.
+rule Provider_Git_Http_Auth:
+  [ In(< hd, method, kind, rname >),
+    !GitHandle(hd, pk, host, name, svc), !ClientSecret(pk, sk), Fr(~n) ]
+  --[ GitRoute(kind, method),
+      GitHandleLiveChecked(git_chk_hd(hd)),
+      GitProofIssued(git_eid(pk, git_u(host, git_prov_name(name, rname), kind, svc), method, ~n),
+                     hd, pk, host, name, svc, kind, method) ]->
+  [ Out(< pk, git_u(host, git_prov_name(name, rname), kind, svc), method, ~n,
+          sign(git_eid(pk, git_u(host, git_prov_name(name, rname), kind, svc), method, ~n), sk) >) ]
+
+// Relay, step 1: both proofs. The router gives (host, name, kind, svc,
+// method) from the request line; the relay rebuilds the expected `u`.
+rule Relay_Git_Proofs:
+  [ In(< 'git', host, name, kind, svc, method, < spk, smethod, n, sig >, a, fpk, ahost >),
+    !GitRepo(host, name), !ClientPublic(spk),
+    !FIAssertion(a, git_fi_subject(spk, fpk), git_fi_aud(host, ahost)) ]
+  --[ GitRoute(kind, method),
+      Eq(verify(sig, git_eid(spk, git_u(host, name, kind, svc), git_vmethod(method, smethod), n), spk), true),
+      GitFILiveChecked(git_chk_fi(a)),
+      GitNotDeniedChecked(git_chk_deny(git_fi_subject(spk, fpk))),
+      GitProofsAccepted(git_eid(spk, git_u(host, name, kind, svc), git_vmethod(method, smethod), n),
+                        git_fi_subject(spk, fpk), host, name, svc, kind, method, a) ]->
+  [ GitProofsOk(git_eid(spk, git_u(host, name, kind, svc), git_vmethod(method, smethod), n),
+                git_fi_subject(spk, fpk), host, name, svc) ]
+
+#ifdef GIT_LEGACY_ROOT
+// Compatibility (`git_legacy_root_proofs` on): a repo-root GET proof, reused
+// for every endpoint with the tautological method, as base Enforce does.
+rule Relay_Git_Proofs_Legacy_Root:
+  [ In(< 'git_legacy', host, name, kind, svc, method, < spk, n, sig >, a >),
+    !GitRepo(host, name), !ClientPublic(spk), !FIAssertion(a, spk, host) ]
+  --[ GitRoute(kind, method),
+      Eq(verify(sig, git_eid(spk, git_root_u(host, name), 'GET', n), spk), true),
+      GitFILiveChecked(a),
+      GitNotDeniedChecked(spk),
+      GitProofsAccepted(git_eid(spk, git_root_u(host, name), 'GET', n),
+                        spk, host, name, svc, kind, method, a) ]->
+  [ GitProofsOk(git_eid(spk, git_root_u(host, name), 'GET', n), spk, host, name, svc) ]
+#endif
+
+// Relay, step 2: the authority door, after the proofs.
+rule Relay_Git_Door:
+  [ GitProofsOk(eid, pk, host, name, svc), In(other),
+    !GitAuthority(git_door_pk(pk, other), host, name, svc, via) ]
+  --[ GitAdmitted(eid, pk, host, name, svc, via) ]->
+  [ ]
+
+// G1 (credential-enforced, Desktop). A Git request whose proofs pass, for a key
+// held only by the provider, carries a proof the provider issued on a handle
+// scoped to exactly that repo and service, for the same endpoint and method.
+// So a handle cannot authorize a second repo, and an upload-pack handle cannot
+// authorize receive-pack on the same repo. The second disjunct is a key held
+// outside the provider (CI's raw key, or compromise).
+// Seeded errors: MUT_GIT_SVC, MUT_GIT_REPO, MUT_GIT_TENANT_HOST,
+// MUT_GIT_PAIRING, MUT_GIT_METHOD.
+lemma git_proofs_within_desktop_handle_scope:
+  "All eid pk host name svc kind method a #j.
+      GitProofsAccepted(eid, pk, host, name, svc, kind, method, a) @ j
+    ==> (Ex hd #i. GitProofIssued(eid, hd, pk, host, name, svc, kind, method) @ i & #i < #j)
+      | (Ex #k. ClientKeyCompromised(pk) @ k)"
+
+// G2. The provider issues no proof on an expired handle. A proof issued before
+// expiry keeps its own acceptance window at the relay.
+// Seeded error: MUT_GIT_HANDLE_EXPIRY.
+lemma git_provider_refuses_after_handle_expiry:
+  "All eid hd pk host name svc kind method #i #e.
+      GitProofIssued(eid, hd, pk, host, name, svc, kind, method) @ i
+    & GitHandleExpired(hd) @ e
+    ==> #i < #e"
+
+// G3. Each request is judged on an assertion that is live at that request,
+// with the signer's key and the tenant's audience: an assertion that expires
+// between two requests of one Git invocation cannot carry the second.
+// Seeded errors: MUT_GIT_FI_CACHE (liveness), MUT_GIT_AUDIENCE (audience).
+lemma git_proofs_require_live_tenant_assertion:
+  "All eid pk host name svc kind method a #j.
+      GitProofsAccepted(eid, pk, host, name, svc, kind, method, a) @ j
+    ==> (Ex #i. FIAssertionIssued(a, pk, host) @ i & #i < #j)
+      & not (Ex #e. FIAssertionExpired(a) @ e & #e < #j)"
+
+// G4. No request passes for a key after it is denied. Seeded error: MUT_GIT_DENY.
+lemma git_proofs_not_after_deny:
+  "All eid pk host name svc kind method a #j #d.
+      GitProofsAccepted(eid, pk, host, name, svc, kind, method, a) @ j
+    & GitKeyDenied(pk) @ d
+    ==> #j < #d"
+
+// G5. Every admission passed the door for that key, repo and service, on the
+// path it names. Holds for Desktop and CI alike. Seeded error: MUT_GIT_DOOR.
+lemma git_admission_requires_door:
+  "All eid pk host name svc via #j.
+      GitAdmitted(eid, pk, host, name, svc, via) @ j
+    ==> (via = 'member' & (Ex #m. GitMemberAdded(pk, host, name, svc) @ m & #m < #j))
+      | (via = 'grant' & (Ex #g. GitGrantAdded(pk, host, name, svc) @ g & #g < #j))"
+
+// Reachability. Desktop witnesses exclude key compromise.
+
+lemma executable_git_member_without_grant:
+  exists-trace
+  "Ex eid pk host name svc #j.
+      GitAdmitted(eid, pk, host, name, svc, 'member') @ j
+    & not (Ex #g. GitGrantAdded(pk, host, name, svc) @ g)
+    & not (Ex #k. ClientKeyCompromised(pk) @ k)"
+
+lemma executable_git_grantee_without_membership:
+  exists-trace
+  "Ex eid pk host name svc #j.
+      GitAdmitted(eid, pk, host, name, svc, 'grant') @ j
+    & not (Ex #m. GitMemberAdded(pk, host, name, svc) @ m)
+    & not (Ex #k. ClientKeyCompromised(pk) @ k)"
+
+// The mid-invocation lap: discovery passes on assertion a1, a1 expires, and the
+// RPC on the same live handle passes on a fresh assertion a2.
+lemma executable_git_fi_renewal_within_one_handle:
+  exists-trace
+  "Ex hd pk host name svc e1 e2 a1 a2 #i1 #j1 #x #i2 #j2.
+      GitProofIssued(e1, hd, pk, host, name, svc, 'refs', 'GET') @ i1
+    & GitProofsAccepted(e1, pk, host, name, svc, 'refs', 'GET', a1) @ j1
+    & FIAssertionExpired(a1) @ x
+    & GitProofIssued(e2, hd, pk, host, name, svc, 'rpc', 'POST') @ i2
+    & GitProofsAccepted(e2, pk, host, name, svc, 'rpc', 'POST', a2) @ j2
+    & #j1 < #x & #x < #i2
+    & not (Ex #k. ClientKeyCompromised(pk) @ k)"
+
+// The CI ungranted-repo lap's shape: proofs pass, and the door is a separate
+// later step (the absence of an admission is not expressible as a trace event).
+lemma executable_git_proofs_then_admission:
+  exists-trace
+  "Ex eid pk host name svc kind method a via #j #k.
+      GitProofsAccepted(eid, pk, host, name, svc, kind, method, a) @ j
+    & GitAdmitted(eid, pk, host, name, svc, via) @ k & #j < #k"
+
+lemma executable_git_handle_expiry:
+  exists-trace
+  "Ex eid hd pk host name svc kind method #i #e.
+      GitProofIssued(eid, hd, pk, host, name, svc, kind, method) @ i
+    & GitHandleExpired(hd) @ e"
+
+lemma executable_git_accept_then_deny:
+  exists-trace
+  "Ex eid pk host name svc kind method a #j #d.
+      GitProofsAccepted(eid, pk, host, name, svc, kind, method, a) @ j
+    & GitKeyDenied(pk) @ d"
+
+// CI path: a raw key outside the provider passes and is admitted by the door.
+lemma executable_git_raw_key_admitted:
+  exists-trace
+  "Ex eid pk host name svc via #j #k.
+      GitAdmitted(eid, pk, host, name, svc, via) @ j
+    & ClientKeyCompromised(pk) @ k"
+
 end
