@@ -129,10 +129,20 @@ impl Scope {
 
 /// A running proxy: Git reaches it at [`Proxy::local_url`] and must send
 /// `SECRET_HEADER: <secret>` on every request.
+///
+/// Dropping it closes the listener and aborts every open connection, so the
+/// signer is unreachable once the Git job that owns the proxy ends.
 pub struct Proxy {
     pub port: u16,
     pub secret: String,
     repo_path: String,
+    serving: tokio::task::AbortHandle,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.serving.abort();
+    }
 }
 
 impl Proxy {
@@ -161,7 +171,7 @@ struct State<S> {
     client: reqwest::Client,
 }
 
-/// Bind a loopback port and serve `scope` until the runtime ends.
+/// Bind a loopback port and serve `scope` until the returned [`Proxy`] drops.
 pub async fn start<S: Signer>(scope: Scope, signer: S) -> Result<Proxy, String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -176,31 +186,43 @@ pub async fn start<S: Signer>(scope: Scope, signer: S) -> Result<Proxy, String> 
         .read_timeout(READ_TIMEOUT)
         .build()
         .map_err(|e| format!("cannot build the Git HTTP client: {e}"))?;
-    let proxy = Proxy {
-        port,
-        secret: secret.clone(),
-        repo_path: scope.repo_path.clone(),
-    };
     let state = Arc::new(State {
         scope,
-        secret,
+        secret: secret.clone(),
         signer,
         client,
     });
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let state = Arc::clone(&state);
-            tokio::spawn(async move {
-                let service = hyper::service::service_fn(move |req| {
+    let repo_path = state.scope.repo_path.clone();
+    let serving = tokio::spawn(async move {
+        // Connections live in this task's set: aborting the task drops the
+        // set, which aborts them all.
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
                     let state = Arc::clone(&state);
-                    async move { Ok::<_, Infallible>(handle(&state, req).await) }
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                    .await;
-            });
+                    connections.spawn(async move {
+                        let service = hyper::service::service_fn(move |req| {
+                            let state = Arc::clone(&state);
+                            async move { Ok::<_, Infallible>(handle(&state, req).await) }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            }
         }
-    });
+    })
+    .abort_handle();
+    let proxy = Proxy {
+        port,
+        secret,
+        repo_path,
+        serving,
+    };
     Ok(proxy)
 }
 
@@ -339,4 +361,315 @@ pub async fn remote_helper(args: Vec<String>) -> Result<i32, String> {
         .await
         .map_err(|e| format!("cannot run `git remote-http`: {e}"))?;
     Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    /// Counts calls and mints a distinct proof id per call.
+    #[derive(Clone, Default)]
+    struct Counting(Arc<Mutex<Vec<(String, String)>>>);
+
+    impl Signer for Counting {
+        async fn sign(&self, method: &str, url: &str) -> Result<Headers, String> {
+            let mut calls = self.0.lock().unwrap();
+            calls.push((method.into(), url.into()));
+            Ok(Headers {
+                authorization: format!("Nostr proof-{}", calls.len()),
+                federated_identity: format!("Bearer fi-{}", calls.len()),
+            })
+        }
+    }
+
+    /// What the upstream saw: method, path?query, and selected headers.
+    type Seen = Arc<Mutex<Vec<(String, String, Option<String>, Option<String>, bool)>>>;
+
+    /// An upstream that records each request, then serves it with
+    /// `git http-backend` from `root`, or redirects to `redirect_to`.
+    async fn upstream(root: Option<PathBuf>, redirect_to: Option<String>) -> (String, Seen) {
+        use axum::body::Bytes as B;
+        use axum::http::{HeaderMap, Method as M, Uri};
+        let seen: Seen = Arc::default();
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(
+            move |method: M, uri: Uri, headers: HeaderMap, body: B| {
+                let (log, root, redirect_to) = (log.clone(), root.clone(), redirect_to.clone());
+                async move {
+                    let h = |n: &str| {
+                        headers
+                            .get(n)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned)
+                    };
+                    log.lock().unwrap().push((
+                        method.to_string(),
+                        uri.to_string(),
+                        h("authorization"),
+                        h("git-protocol"),
+                        headers.contains_key(SECRET_HEADER),
+                    ));
+                    if let Some(to) = redirect_to {
+                        return axum::http::Response::builder()
+                            .status(302)
+                            .header("location", format!("{to}{}", uri))
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                    }
+                    cgi(root.as_deref().unwrap(), &method, &uri, &headers, &body)
+                }
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (origin, seen)
+    }
+
+    fn cgi(
+        root: &Path,
+        method: &axum::http::Method,
+        uri: &axum::http::Uri,
+        headers: &axum::http::HeaderMap,
+        body: &[u8],
+    ) -> axum::http::Response<axum::body::Body> {
+        use std::io::Write;
+        let h = |n: &str| {
+            headers
+                .get(n)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned()
+        };
+        let mut child = std::process::Command::new("git")
+            .arg("http-backend")
+            .env("GIT_PROJECT_ROOT", root)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("REQUEST_METHOD", method.as_str())
+            .env("PATH_INFO", uri.path())
+            .env("QUERY_STRING", uri.query().unwrap_or(""))
+            .env("CONTENT_TYPE", h("content-type"))
+            .env("HTTP_CONTENT_ENCODING", h("content-encoding"))
+            .env("GIT_PROTOCOL", h("git-protocol"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(body).unwrap();
+        let out = child.wait_with_output().unwrap().stdout;
+        let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let mut response = axum::http::Response::builder();
+        for line in std::str::from_utf8(&out[..split]).unwrap().split("\r\n") {
+            let (k, v) = line.split_once(": ").unwrap();
+            response = if k == "Status" {
+                response.status(v[..3].parse::<u16>().unwrap())
+            } else {
+                response.header(k, v)
+            };
+        }
+        response
+            .body(axum::body::Body::from(out[split + 4..].to_vec()))
+            .unwrap()
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A bare repo at `<root>/git/o/r.git` with one commit.
+    fn served_repo() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let seed = root.path().join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        git_ok(&seed, &["init", "-q", "-b", "main"]);
+        std::fs::write(seed.join("a.txt"), "hello\n").unwrap();
+        git_ok(&seed, &["add", "a.txt"]);
+        git_ok(
+            &seed,
+            &[
+                "-c",
+                "user.email=a@b",
+                "-c",
+                "user.name=a",
+                "commit",
+                "-qm",
+                "one",
+            ],
+        );
+        git_ok(
+            root.path(),
+            &["init", "-q", "--bare", "-b", "main", "git/o/r.git"],
+        );
+        git_ok(&seed, &["push", "-q", "../git/o/r.git", "main"]);
+        root
+    }
+
+    async fn raw(proxy: &Proxy, method: &str, path: &str, secret: Option<&str>) -> u16 {
+        let client = buzz_core::http::client_builder().build().unwrap();
+        let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let mut req = client.request(method, format!("http://127.0.0.1:{}{path}", proxy.port));
+        if let Some(secret) = secret {
+            req = req.header(SECRET_HEADER, secret);
+        }
+        req.send().await.unwrap().status().as_u16()
+    }
+
+    #[tokio::test]
+    async fn refusals_happen_before_the_signer_is_asked() {
+        let (origin, seen) = upstream(None, None).await;
+        let signer = Counting::default();
+        let scope = Scope::parse(&format!("{origin}/git/o/r"), "git-upload-pack").unwrap();
+        let proxy = start(scope, signer.clone()).await.unwrap();
+        let s = Some(proxy.secret.as_str());
+        let up = "/git/o/r/info/refs?service=git-upload-pack";
+        for (method, path, secret) in [
+            ("GET", up, None),
+            ("GET", up, Some("0".repeat(64)).as_deref()),
+            // Cross-service: an upload-pack scope never reaches receive-pack.
+            ("POST", "/git/o/r/git-receive-pack", s),
+            ("GET", "/git/o/r/info/refs?service=git-receive-pack", s),
+            // Wrong method for the endpoint, other repo, extra query.
+            ("POST", up, s),
+            ("GET", "/git/o/r/git-upload-pack", s),
+            ("POST", "/git/o/other/git-upload-pack", s),
+            ("GET", "/git/o/r/info/refs?service=git-upload-pack&x=1", s),
+            ("POST", "/git/o/r/../other/git-upload-pack", s),
+        ] {
+            assert_eq!(
+                raw(&proxy, method, path, secret).await,
+                403,
+                "{method} {path}"
+            );
+        }
+        assert!(signer.0.lock().unwrap().is_empty(), "signer was asked");
+        assert!(seen.lock().unwrap().is_empty(), "upstream was reached");
+    }
+
+    #[tokio::test]
+    async fn stock_git_v2_fetch_gets_a_fresh_proof_per_request_and_keeps_git_protocol() {
+        let root = served_repo();
+        let (origin, seen) = upstream(Some(root.path().to_owned()), None).await;
+        let signer = Counting::default();
+        let scope = Scope::parse(&format!("{origin}/git/o/r.git"), "git-upload-pack").unwrap();
+        let proxy = start(scope, signer.clone()).await.unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let config = proxy.git_config();
+        let out = tokio::process::Command::new("git")
+            .current_dir(dst.path())
+            .args(["-c", &format!("{}={}", config[0].0, config[0].1)])
+            .args([
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "protocol.version=2",
+            ])
+            .args(["clone", "-q", &proxy.local_url(), "out"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.path().join("out/a.txt")).unwrap(),
+            "hello\n"
+        );
+
+        let seen = seen.lock().unwrap();
+        let posts = seen.iter().filter(|r| r.0 == "POST").count();
+        assert!(
+            posts >= 2,
+            "v2 sends ls-refs and fetch as separate POSTs: {seen:?}"
+        );
+        let mut proofs: Vec<_> = seen.iter().map(|r| r.2.clone().unwrap()).collect();
+        let n = proofs.len();
+        proofs.dedup();
+        assert_eq!(proofs.len(), n, "one proof per request");
+        for (method, path, _, protocol, secret) in seen.iter() {
+            assert_eq!(protocol.as_deref(), Some("version=2"), "{method} {path}");
+            assert!(!secret, "the proxy secret left loopback");
+        }
+        // Each proof was signed for the exact endpoint and method it carried.
+        let calls = signer.0.lock().unwrap();
+        assert_eq!(calls.len(), n);
+        assert_eq!(
+            calls[0],
+            (
+                "GET".into(),
+                format!("{origin}/git/o/r/info/refs?service=git-upload-pack")
+            )
+        );
+        assert!(calls[1..].iter().all(|c| *c
+            == (
+                "POST".into(),
+                format!("{origin}/git/o/r/git-upload-pack")
+            )));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_refused_and_the_foreign_listener_sees_nothing() {
+        let (foreign, foreign_seen) = upstream(None, None).await;
+        let (origin, seen) = upstream(None, Some(foreign)).await;
+        let scope = Scope::parse(&format!("{origin}/git/o/r"), "git-upload-pack").unwrap();
+        let proxy = start(scope, Counting::default()).await.unwrap();
+        let up = "/git/o/r/info/refs?service=git-upload-pack";
+        assert_eq!(raw(&proxy, "GET", up, Some(&proxy.secret)).await, 502);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "the origin itself was reached"
+        );
+        assert!(
+            foreign_seen.lock().unwrap().is_empty(),
+            "the redirect was followed"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_proxy_closes_its_port() {
+        let (origin, _) = upstream(None, None).await;
+        let scope = Scope::parse(&format!("{origin}/git/o/r"), "git-upload-pack").unwrap();
+        let proxy = start(scope, Counting::default()).await.unwrap();
+        let port = proxy.port;
+        // An idle keep-alive connection is open when the job ends.
+        let held = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        drop(proxy);
+        tokio::task::yield_now().await;
+        let mut closed = false;
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+            {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(closed, "the listener survived its Proxy");
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(2), async {
+            use tokio::io::AsyncReadExt;
+            let mut held = held;
+            held.read(&mut buf).await
+        })
+        .await
+        .expect("the open connection survived its Proxy");
+        assert!(matches!(n, Ok(0) | Err(_)));
+    }
 }
