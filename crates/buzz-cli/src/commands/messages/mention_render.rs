@@ -8,7 +8,7 @@
 //! username, the ` (<64-hex pubkey>)` namesake qualifier, and its code, link
 //! and URL exclusions. Case folds per character on both sides.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// A person as the renderer knows them.
 pub(super) struct Person<'a> {
@@ -55,164 +55,233 @@ struct Name<'a> {
 
 /// Every mention `text` shows among `people`, in order.
 pub(super) fn read_mentions(text: &str, people: &[Person<'_>]) -> Vec<Mention> {
-    let mut names: Vec<Name<'_>> = Vec::new();
-    let mut handles: Vec<Name<'_>> = Vec::new();
-    fn add<'a>(list: &mut Vec<Name<'a>>, name: &'a str, pubkey: &'a str, exact: bool) {
-        let same = |known: &Name<'_>| {
-            if exact {
-                known.text == name
-            } else {
-                ci_len(known.text, name) == Some(known.text.len())
-            }
-        };
-        match list.iter_mut().find(|known| same(known)) {
-            Some(known) => {
-                known.keys.insert(pubkey);
-            }
-            None => list.push(Name {
-                text: name,
-                chars: name.chars().count(),
-                keys: BTreeSet::from([pubkey]),
-            }),
-        }
-    }
-    for person in people {
-        if let Some(handle) = person.handle {
-            add(&mut handles, handle, person.pubkey, false);
-        }
-        for name in person.names.iter().copied() {
-            if !name.is_empty() && !name.contains(['\r', '\n']) {
-                add(&mut names, name, person.pubkey, true);
-            }
-        }
-    }
-    // Ambiguous long names still consume their span, never a shorter prefix.
-    names.sort_by_key(|name| std::cmp::Reverse(name.chars));
-    let is_username = |name: &str| {
-        handles
-            .iter()
-            .any(|h| ci_len(h.text, name) == Some(h.text.len()))
-    };
-    let fits = |end: usize, name: &str| ends_cleanly(&text[end..], is_username(name));
-    let verified: BTreeSet<&str> = people
-        .iter()
-        .filter(|p| p.verified)
-        .map(|p| p.pubkey)
-        .collect();
-    // Only a longer name a verified person holds outranks a verified handle.
-    let outranks = |name: &Name<'_>, h: &Name<'_>| {
-        name.chars > h.chars && name.keys.iter().any(|k| verified.contains(k))
-    };
-    // The byte end of `name` read in any case at `at`, where it fits.
-    let reads = |at: usize, name: &str| {
-        ci_len(&text[at..], name)
-            .map(|len| at + len)
-            .filter(|&end| fits(end, name))
-    };
-    let keys = |name: &Name<'_>| name.keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+    Index::new(people).read(text)
+}
 
-    let mut links = LinkEnds::default();
-    let mut found = Vec::new();
-    let mut i = 0;
-    while i < text.len() {
-        let protected = protected_end(text, i, &mut links);
-        if protected > i {
-            i = protected;
-            continue;
-        }
-        if !mention_start(text, i) {
-            i += text[i..].chars().next().map_or(1, char::len_utf8);
-            continue;
-        }
-        let at = i + 1;
-        let mut mention = |read, outranked| {
-            found.push(Mention {
-                start: i,
-                read,
-                outranked,
-            })
-        };
-        // A qualified span names its signed key, so its name may differ in case.
-        let qualified = names.iter().find_map(|name| {
-            let end = ci_len(&text[at..], name.text).map(|len| at + len)?;
-            let hex = qualifier(&text[end..])?;
-            name.keys.contains(hex.as_str()).then_some((hex, end))
-        });
-        if let Some((hex, end)) = qualified {
-            mention(Read::Tag(hex), Vec::new());
-            i = end + QUALIFIER_LEN;
-            continue;
-        }
-        let named = names.iter().find(|name| {
-            text[at..].starts_with(name.text) && fits(at + name.text.len(), name.text)
-        });
-        // A verified handle that ends cleanly, in any case, outranks a
-        // namesake's other name; only a longer verified name outranks it.
-        let handle = handles
-            .iter()
-            .filter_map(|h| Some((h, reads(at, h.text)?)))
-            .max_by_key(|(h, _)| h.chars);
-        let longer = handle.and_then(|(h, _)| {
-            names
-                .iter()
-                .find_map(|name| Some((name, reads(at, name.text).filter(|_| outranks(name, h))?)))
-        });
-        let lost = |h: &Name<'_>| {
-            h.keys
-                .iter()
-                .filter(|k| verified.contains(*k))
-                .map(|k| k.to_string())
-                .collect::<Vec<_>>()
-        };
-        let (end, read, outranked) = match (longer, handle) {
-            // The longest exact-case name that itself outranks the handle.
-            (Some((_, longer_end)), Some((h, _))) => match names.iter().find(|name| {
-                outranks(name, h)
-                    && text[at..].starts_with(name.text)
-                    && fits(at + name.text.len(), name.text)
-            }) {
-                Some(name) => (at + name.text.len(), binding(keys(name)), lost(h)),
-                _ => (longer_end, Read::Literal { qualifier: None }, lost(h)),
-            },
-            (None, Some((h, end))) => (end, binding(keys(h)), Vec::new()),
-            _ => match named {
-                Some(name) => {
-                    // A longer self-asserted name can still swallow a verified one.
-                    let unverified = !name.keys.iter().any(|k| verified.contains(k));
-                    let shorter = names.iter().find(|short| {
-                        unverified
-                            && short.chars <= name.chars
-                            && short.keys.iter().any(|k| verified.contains(k))
-                            && reads(at, short.text).is_some()
-                    });
-                    (
-                        at + name.text.len(),
-                        binding(keys(name)),
-                        shorter.map_or_else(Vec::new, lost),
-                    )
+/// The names and handles of `people`, grouped by their first character
+/// folded, so each `@` checks only the names that could start there.
+pub(super) struct Index<'a> {
+    names: Vec<Name<'a>>,
+    handles: Vec<Name<'a>>,
+    verified: BTreeSet<&'a str>,
+    /// Indexes into `names`, longest first, and into `handles`.
+    names_by_first: HashMap<char, Vec<usize>>,
+    handles_by_first: HashMap<char, Vec<usize>>,
+}
+
+fn first_folded(text: &str) -> Option<char> {
+    text.chars().next()?.to_lowercase().next()
+}
+
+impl<'a> Index<'a> {
+    pub(super) fn new(people: &[Person<'a>]) -> Self {
+        fn add<'a>(
+            list: &mut Vec<Name<'a>>,
+            seen: &mut HashMap<String, usize>,
+            key: String,
+            name: &'a str,
+            pubkey: &'a str,
+        ) {
+            match seen.get(&key) {
+                Some(&at) => {
+                    list[at].keys.insert(pubkey);
                 }
                 None => {
-                    mention(Read::Unknown, Vec::new());
-                    i += 1;
-                    continue;
+                    seen.insert(key, list.len());
+                    list.push(Name {
+                        text: name,
+                        chars: name.chars().count(),
+                        keys: BTreeSet::from([pubkey]),
+                    });
                 }
-            },
-        };
-        // A qualifier no signed key with this name carries stays literal.
-        if let Some(hex) = qualifier(&text[end..]) {
-            mention(
-                Read::Literal {
-                    qualifier: Some(hex),
-                },
-                outranked,
-            );
-            i = end + QUALIFIER_LEN;
-            continue;
+            }
         }
-        mention(read, outranked);
-        i = end;
+        let (mut names, mut handles) = (Vec::new(), Vec::new());
+        let (mut seen_names, mut seen_handles) = (HashMap::new(), HashMap::new());
+        for person in people {
+            if let Some(handle) = person.handle {
+                add(
+                    &mut handles,
+                    &mut seen_handles,
+                    handle.to_lowercase(),
+                    handle,
+                    person.pubkey,
+                );
+            }
+            for name in person.names.iter().copied() {
+                if !name.is_empty() && !name.contains(['\r', '\n']) {
+                    add(
+                        &mut names,
+                        &mut seen_names,
+                        name.to_owned(),
+                        name,
+                        person.pubkey,
+                    );
+                }
+            }
+        }
+        // Ambiguous long names still consume their span, never a shorter prefix.
+        names.sort_by_key(|name: &Name<'_>| std::cmp::Reverse(name.chars));
+        let by_first = |list: &[Name<'_>]| {
+            let mut map: HashMap<char, Vec<usize>> = HashMap::new();
+            for (n, name) in list.iter().enumerate() {
+                if let Some(c) = first_folded(name.text) {
+                    map.entry(c).or_default().push(n);
+                }
+            }
+            map
+        };
+        Index {
+            names_by_first: by_first(&names),
+            handles_by_first: by_first(&handles),
+            names,
+            handles,
+            verified: people
+                .iter()
+                .filter(|p| p.verified)
+                .map(|p| p.pubkey)
+                .collect(),
+        }
     }
-    found
+
+    /// The entries of `list` that could start `rest`, in `list`'s order.
+    fn starting<'s>(
+        &'s self,
+        list: &'s [Name<'a>],
+        by_first: &'s HashMap<char, Vec<usize>>,
+        rest: &str,
+    ) -> impl Iterator<Item = &'s Name<'a>> + 's {
+        first_folded(rest)
+            .and_then(|c| by_first.get(&c))
+            .into_iter()
+            .flatten()
+            .map(move |&n| &list[n])
+    }
+
+    /// Every mention `text` shows, in order.
+    pub(super) fn read(&self, text: &str) -> Vec<Mention> {
+        let handles_here =
+            |at: usize| self.starting(&self.handles, &self.handles_by_first, &text[at..]);
+        let is_username = |name: &str| {
+            self.starting(&self.handles, &self.handles_by_first, name)
+                .any(|h| ci_len(h.text, name) == Some(h.text.len()))
+        };
+        let fits = |end: usize, name: &str| ends_cleanly(&text[end..], is_username(name));
+        let verified = &self.verified;
+        // Only a longer name a verified person holds outranks a verified handle.
+        let outranks = |name: &Name<'_>, h: &Name<'_>| {
+            name.chars > h.chars && name.keys.iter().any(|k| verified.contains(k))
+        };
+        // The byte end of `name` read in any case at `at`, where it fits.
+        let reads = |at: usize, name: &str| {
+            ci_len(&text[at..], name)
+                .map(|len| at + len)
+                .filter(|&end| fits(end, name))
+        };
+        let keys = |name: &Name<'_>| name.keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let mut links = LinkEnds::default();
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < text.len() {
+            let protected = protected_end(text, i, &mut links);
+            if protected > i {
+                i = protected;
+                continue;
+            }
+            if !mention_start(text, i) {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+            let at = i + 1;
+            let mut mention = |read, outranked| {
+                found.push(Mention {
+                    start: i,
+                    read,
+                    outranked,
+                })
+            };
+            // A qualified span names its signed key, so its name may differ in case.
+            let names_here = || self.starting(&self.names, &self.names_by_first, &text[at..]);
+            let qualified = names_here().find_map(|name| {
+                let end = ci_len(&text[at..], name.text).map(|len| at + len)?;
+                let hex = qualifier(&text[end..])?;
+                name.keys.contains(hex.as_str()).then_some((hex, end))
+            });
+            if let Some((hex, end)) = qualified {
+                mention(Read::Tag(hex), Vec::new());
+                i = end + QUALIFIER_LEN;
+                continue;
+            }
+            let named = names_here().find(|name| {
+                text[at..].starts_with(name.text) && fits(at + name.text.len(), name.text)
+            });
+            // A verified handle that ends cleanly, in any case, outranks a
+            // namesake's other name; only a longer verified name outranks it.
+            let handle = handles_here(at)
+                .filter_map(|h| Some((h, reads(at, h.text)?)))
+                .max_by_key(|(h, _)| h.chars);
+            let longer = handle.and_then(|(h, _)| {
+                names_here().find_map(|name| {
+                    Some((name, reads(at, name.text).filter(|_| outranks(name, h))?))
+                })
+            });
+            let lost = |h: &Name<'_>| {
+                h.keys
+                    .iter()
+                    .filter(|k| verified.contains(*k))
+                    .map(|k| k.to_string())
+                    .collect::<Vec<_>>()
+            };
+            let (end, read, outranked) = match (longer, handle) {
+                // The longest exact-case name that itself outranks the handle.
+                (Some((_, longer_end)), Some((h, _))) => match names_here().find(|name| {
+                    outranks(name, h)
+                        && text[at..].starts_with(name.text)
+                        && fits(at + name.text.len(), name.text)
+                }) {
+                    Some(name) => (at + name.text.len(), binding(keys(name)), lost(h)),
+                    _ => (longer_end, Read::Literal { qualifier: None }, lost(h)),
+                },
+                (None, Some((h, end))) => (end, binding(keys(h)), Vec::new()),
+                _ => match named {
+                    Some(name) => {
+                        // A longer self-asserted name can still swallow a verified one.
+                        let unverified = !name.keys.iter().any(|k| verified.contains(k));
+                        let shorter = names_here().find(|short| {
+                            unverified
+                                && short.chars <= name.chars
+                                && short.keys.iter().any(|k| verified.contains(k))
+                                && reads(at, short.text).is_some()
+                        });
+                        (
+                            at + name.text.len(),
+                            binding(keys(name)),
+                            shorter.map_or_else(Vec::new, lost),
+                        )
+                    }
+                    None => {
+                        mention(Read::Unknown, Vec::new());
+                        i += 1;
+                        continue;
+                    }
+                },
+            };
+            // A qualifier no signed key with this name carries stays literal.
+            if let Some(hex) = qualifier(&text[end..]) {
+                mention(
+                    Read::Literal {
+                        qualifier: Some(hex),
+                    },
+                    outranked,
+                );
+                i = end + QUALIFIER_LEN;
+                continue;
+            }
+            mention(read, outranked);
+            i = end;
+        }
+        found
+    }
 }
 
 fn binding(mut keys: Vec<String>) -> Read {

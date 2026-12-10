@@ -173,15 +173,12 @@ impl Member {
     /// What to write so the desktop renders this member's tag among
     /// `members`: their verified username or shown name, else that name
     /// with their pubkey qualifier, else a `nostr:` URI.
-    fn tagging_name(&self, members: &[Member]) -> String {
-        let people: Vec<_> = members.iter().map(Member::person).collect();
+    fn tagging_name(&self, index: &mention_render::Index<'_>) -> String {
         let tags = |text: &str| {
-            mention_render::read_mentions(text, &people)
-                .first()
-                .is_some_and(|m| {
-                    m.read == Read::Tag(self.pubkey.clone())
-                        && (m.outranked.is_empty() || self.reads_over_verified())
-                })
+            index.read(text).first().is_some_and(|m| {
+                m.read == Read::Tag(self.pubkey.clone())
+                    && (m.outranked.is_empty() || self.reads_over_verified())
+            })
         };
         let name = match &self.verified {
             Some(v) => Some(v.username.as_str()),
@@ -220,10 +217,11 @@ fn content_tags(
     has_explicit_mentions: bool,
 ) -> Result<ContentTags, CliError> {
     let people: Vec<_> = members.iter().map(Member::person).collect();
+    let index = mention_render::Index::new(&people);
     let member = |pubkey: &str| members.iter().find(|m| m.pubkey == pubkey);
     let mut found = ContentTags::default();
     let mut fixes: Vec<String> = Vec::new();
-    for mention in mention_render::read_mentions(content, &people) {
+    for mention in index.read(content) {
         let at = mention.start + 1;
         let written = &content[mention.start..at + written_len(&content[at..])];
         let owners: Vec<&Member> = mention.outranked.iter().filter_map(|p| member(p)).collect();
@@ -245,7 +243,7 @@ fn content_tags(
                     "'{written}' would not show as a verified member's tag; write one of {}",
                     owners
                         .iter()
-                        .map(|m| m.tagging_name(members))
+                        .map(|m| m.tagging_name(&index))
                         .collect::<Vec<_>>()
                         .join(", "),
                 ),
@@ -259,7 +257,7 @@ fn content_tags(
             .map(|m| {
                 let name = m.verified.as_ref().map(|v| v.display_name.as_str());
                 let name = name.or(m.shown_name.as_deref()).unwrap_or(&m.pubkey);
-                format!("; to tag {name}, write {}", m.tagging_name(members))
+                format!("; to tag {name}, write {}", m.tagging_name(&index))
             })
             .collect::<String>())),
             Read::Tag(pubkey) => found.tags.push((mention.start, pubkey)),
@@ -269,7 +267,7 @@ fn content_tags(
                 pubkeys
                     .iter()
                     .filter_map(|p| member(p))
-                    .map(|m| m.tagging_name(members))
+                    .map(|m| m.tagging_name(&index))
                     .collect::<Vec<_>>()
                     .join(", "),
             )),
@@ -288,7 +286,7 @@ fn content_tags(
                     "'{written}' would not show as a tag; write {}",
                     found_members
                         .iter()
-                        .map(|m| m.tagging_name(members))
+                        .map(|m| m.tagging_name(&index))
                         .collect::<Vec<_>>()
                         .join(" or ")
                 )),
@@ -362,6 +360,8 @@ fn check_rendered_tags(
             .iter()
             .any(|m| start.is_none_or(|s| m.start == s) && m.read == Read::Tag(pubkey.to_owned()))
     };
+    let everyone: Vec<_> = members.iter().map(Member::person).collect();
+    let index = mention_render::Index::new(&everyone);
     let member = |pubkey: &str| members.iter().find(|m| m.pubkey == pubkey);
     let mut fixes = Vec::new();
     for (start, pubkey) in &found.tags {
@@ -370,7 +370,7 @@ fn check_rendered_tags(
             fixes.push(format!(
                 "'{}' would not show as a tag; write {}",
                 &content[*start..at + written_len(&content[at..])],
-                m.tagging_name(members)
+                m.tagging_name(&index)
             ));
         }
     }
@@ -397,7 +397,7 @@ fn check_rendered_tags(
         ) {
             fixes.push(format!(
                 "--mention {pubkey} has no tag in the text; to tag them write {}",
-                m.tagging_name(members)
+                m.tagging_name(&index)
             ));
         }
     }
