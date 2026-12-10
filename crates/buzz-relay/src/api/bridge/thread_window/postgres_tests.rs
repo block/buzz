@@ -646,8 +646,8 @@ mod review_postgres_tests;
 
 /// A deletion of an author-only event is private by its `k` tag alone. Neither
 /// window's aux closure returns one to anyone but its signer, and a read by id
-/// stays author-only after its target is physically gone. Ordinary ingest can
-/// build neither case, so both use stored fixtures.
+/// stays author-only after its target is physically gone. The window fixtures
+/// exercise stored deletions with privacy tags that disagree with their targets.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn private_deletions_reach_only_their_signer_through_windows_and_id_reads() {
@@ -671,12 +671,27 @@ async fn private_deletions_reach_only_their_signer_through_windows_and_id_reads(
     let thread_public = deletion(&reply_reaction.id.to_hex(), "7");
     let channel_private = deletion(&root_reaction.id.to_hex(), &reminder);
     let channel_public = deletion(&root_reaction.id.to_hex(), "7");
+    let reminder_target = EventBuilder::new(
+        Kind::Custom(buzz_core::kind::KIND_EVENT_REMINDER as u16),
+        "",
+    )
+    .tag(Tag::parse(["d", "fixture-reminder"]).unwrap())
+    .custom_created_at(Timestamp::from(f.root.created_at.as_secs() + 119))
+    .sign_with_keys(&signer)
+    .unwrap();
+    f.state
+        .db
+        .insert_event(Scope::Home(f.community), &reminder_target)
+        .await
+        .unwrap();
+    let retained_deletion = deletion(&reminder_target.id.to_hex(), &reminder);
     let orphan_private = deletion(&"ab".repeat(32), &reminder);
     for event in [
         &thread_private,
         &thread_public,
         &channel_private,
         &channel_public,
+        &retained_deletion,
         &orphan_private,
     ] {
         f.state
@@ -697,11 +712,29 @@ async fn private_deletions_reach_only_their_signer_through_windows_and_id_reads(
     assert!(window.contains(&channel_public.id.to_hex().as_str()));
     assert!(!window.contains(&channel_private.id.to_hex().as_str()));
 
-    let by_id = json!([{"ids":[orphan_private.id.to_hex()]}]);
-    for (reader, visible) in [(&f.keys, false), (&signer, true)] {
+    let stamp: Option<String> = sqlx::query_scalar(
+        "SELECT repo_coordinate FROM events WHERE community_id = $1 AND id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(retained_deletion.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(stamp.as_deref(), Some(""));
+    let removed = sqlx::query("DELETE FROM events WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(reminder_target.id.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(removed.rows_affected(), 1);
+
+    let retained_id = retained_deletion.id.to_hex();
+    let by_id = json!([{"ids":[retained_id, orphan_private.id.to_hex()]}]);
+    for (reader, expected) in [(&f.keys, vec![]), (&signer, vec![retained_id.as_str()])] {
         let (status, body) = f.post(reader, "/query", by_id.clone()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(ids(&body, Some(5)).len(), usize::from(visible), "{body}");
+        assert_eq!(ids(&body, Some(5)), expected, "{body}");
     }
 }
 

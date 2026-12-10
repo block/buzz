@@ -202,10 +202,22 @@ async fn empty_sets_beside_an_address_match_nothing() {
     let reactor = Keys::generate();
     let reader = Keys::generate();
     let needle = format!("30175:{}:needle", reader.public_key().to_hex());
+    let target = EventBuilder::new(Kind::Custom(30175), "fixture target")
+        .tags([
+            Tag::parse(["d", "needle"]).unwrap(),
+            Tag::parse(["shared", "true"]).unwrap(),
+        ])
+        .sign_with_keys(&reader)
+        .unwrap();
+    state
+        .db
+        .insert_event(Scope::Home(tenant.community()), &target)
+        .await
+        .expect("insert reaction target");
     let event = EventBuilder::new(Kind::Reaction, "+")
         .tags([
             Tag::parse(["a", &needle]).unwrap(),
-            Tag::parse(["e", &"cd".repeat(32)]).unwrap(),
+            Tag::parse(["e", &target.id.to_hex()]).unwrap(),
             Tag::parse(["p", &reader.public_key().to_hex()]).unwrap(),
             Tag::parse(["k", "30175"]).unwrap(),
         ])
