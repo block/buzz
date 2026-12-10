@@ -801,43 +801,67 @@ admission procedure.
 > **Non-normative examples of surfaces that may appear in a protected set:**
 > HTTP API bridge, invite redemption, media storage, git smart-HTTP.
 
-### Git smart-HTTP NIP-98 credential-helper exemption
+### Git smart-HTTP NIP-98 payload exemption
 
-Git smart-HTTP endpoints (`info/refs`, `git-upload-pack`, and
-`git-receive-pack`) use the git credential-helper proof pattern. The
-credential helper signs a single NIP-98 event at credential-fetch time against
-the repository-root URL with method `GET`, and Git reuses that event across the
-session. For these endpoints, the NIP-98 event is exempt from method binding,
-endpoint-URL binding, and the `payload` tag requirement. This exemption applies
-to all three requirements on all three endpoints, including both POST
-endpoints; it is not a payload-only exemption.
+Git smart-HTTP requests carry a standard NIP-98 event bound to the exact
+request. Its `u` tag MUST be the exact endpoint URL, and its `method` tag MUST
+be the real HTTP method. Each service has exactly two forms:
 
-This exemption is required by Git's credential protocol. The credential helper
-receives only credential metadata and never sees request bodies, so a body
-hash cannot exist in the signed event. This limitation is architectural to
-Git's credential protocol.
+| Request | `method` | `u` |
+|---|---|---|
+| Ref discovery | `GET` | `{origin}/git/{owner}/{repo}/info/refs?service={svc}` |
+| Pack RPC | `POST` | `{origin}/git/{owner}/{repo}/{svc}` |
 
-The NIP-FI assertion and pairing requirement is unchanged and applies per
-request on every one of these endpoints. Each request MUST still carry and
-pass a verified NIP-FI assertion, satisfy `nostr_pubkey` == the NIP-98 event
-pubkey, and pass the deny-map check. These requirements are not satisfied by a
-prior request or by reuse of the NIP-98 event. The offboarding guarantee is
-therefore fully intact on Git: an offboarded key is denied on its next request.
+`{svc}` is `git-upload-pack` or `git-receive-pack`. Discovery carries exactly
+one query parameter, `service`. The RPC form carries no query. `{origin}` is
+the origin of the request as received, which identifies the tenant. It is never
+a configured relay URL. `{repo}` is compared as requested, including any `.git`
+suffix. Discovery binds the service in the query and RPC binds it in the path,
+so a proof for one service, one repository, or one tenant is not accepted for
+another.
 
-The following compensating controls are REQUIRED for this proof pattern:
+The only exemption is the `payload` tag on the two pack RPC `POST` endpoints.
+Pack bodies stream and can be very large, so the signer cannot hash the body
+before the request starts. A `payload` tag MAY be present but is not required
+there. Method binding and endpoint-URL binding are not exempt on any Git
+endpoint.
+
+The NIP-FI assertion and pairing requirement applies per request on every Git
+endpoint. Each request MUST carry and pass a verified NIP-FI assertion whose
+audience is the request's tenant, satisfy `nostr_pubkey` == the NIP-98 event
+pubkey, and pass the deny-map check. A prior request does not satisfy these
+requirements. An offboarded key is denied on its next request.
+
+The following controls are REQUIRED:
 
 1. NIP-FI assertion verification MUST run on every request.
-2. The reused proof's signature and timestamp MUST be re-verified on every
+2. The NIP-98 signature, `u`, `method` and timestamp MUST be verified on every
    request.
-3. The proof timestamp MUST remain within a `±120s` window for every request.
+3. The proof timestamp MUST remain within a `±120s` window.
 4. Production deployments MUST use TLS.
-5. The NIP-98 event MUST bind to the repository-root URL. This binding is
-   repo-scoped, not endpoint-scoped or service-scoped.
-6. Git endpoint routing MUST separate clone endpoints from push endpoints.
-7. Every push MUST pass pre-receive hook push authorization.
+5. Git endpoint routing MUST separate clone endpoints from push endpoints.
+6. Every push MUST pass pre-receive hook push authorization.
+7. Proof verification grants no authority by itself. After proofs pass, the
+   deployment's repository authorization decides the request.
 
-This exemption applies solely to the Git credential-helper proof pattern on
-these three endpoints. It is not a precedent for any other surface.
+#### Legacy repository-root proofs
+
+Older credential helpers sign one `GET` event for the repository-root URL
+(`{origin}/git/{owner}/{repo}`) and reuse it for all three endpoints. A
+deployment MAY accept such a proof in enforce mode for a migration period
+through an explicit compatibility setting. While that setting is on, the
+NIP-98 binding for those requests is repo-scoped, not endpoint-scoped or
+service-scoped. Requests carrying a proof bound to an exact endpoint are still
+checked against that endpoint. When the setting is off, enforce mode MUST
+reject a repository-root proof on every Git endpoint. The NIP-FI, pairing,
+deny-map and timestamp requirements apply in both settings.
+
+The endpoint-binding guarantee therefore holds for every enforce request only
+with the compatibility setting off. A signer that never issues repository-root
+proofs keeps its own endpoint and service scope in either setting.
+
+This exemption applies solely to Git smart-HTTP. It is not a precedent for any
+other surface.
 
 ### Media possession-proof exception (Blossom, kind 24242)
 

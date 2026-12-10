@@ -575,9 +575,11 @@ load-bearing *backstop*.
 Each Tamarin lemma is paired with an exists-trace sanity lemma (the honest
 protocol can run), the Tamarin analog of the mutation test.
 
-**Verification status.** S1–S8 are **machine-verified green** on
-Tamarin 1.12.0 / Maude 3.5.1 — the full selected run verifies all 32 lemmas in
-~12s with zero `analyzed` failures. S1/S2: `token_confinement`,
+**Verification status.** S1–S9 are **machine-verified green** on
+Tamarin 1.12.0 / Maude 3.5.1. The full run verifies all 44 lemmas (32 in S1–S8,
+12 in S9) in ~60s with zero `analyzed` failures, both by default and with
+`-DGIT_LEGACY_ROOT`; `docs/spec/check-tamarin.sh` also checks the S9 seeded
+errors. S1/S2: `token_confinement`,
 `cross_community_use_attempts_are_not_authorized`, the two
 `minted_*_channels_match_stamp` lemmas, `token_stamp_matches_mint`,
 `cross_community_mint_yields_no_token_for_that_request`, and the
@@ -831,14 +833,16 @@ as label-flow non-interference is, to our knowledge, new for a Nostr relay.
   actors, and ids explodes the space; symmetry + bounded observations keep the
   core isolation surface exhaustively checkable.
 - **`docs/spec/MultiTenantAuth.spthy`** — the Tamarin authorization model. Run:
-  `tamarin-prover --prove docs/spec/MultiTenantAuth.spthy`. All 32 lemmas (S1–S8)
-  verify green (Tamarin 1.12.0 / Maude 3.5.1, ~12 s) — each safety lemma paired with
+  `tamarin-prover --derivcheck-timeout=0 --prove docs/spec/MultiTenantAuth.spthy`
+  (without `--derivcheck-timeout=0`, Tamarin 1.12.0 reports a timed-out
+  wellformedness derivation check and marks every lemma incomplete). All 44 lemmas
+  (S1–S9) verify green (Tamarin 1.12.0 / Maude 3.5.1, ~60 s); S1–S8 are 32 of them — each safety lemma paired with
   a verified exists-trace sanity lemma, and the documented mutations
   (`MUTATION_Use_Token_Claimed_Community` for S1, the S3 bad-accept and S4
   splice-as-append mutations, `MUTATION_Use_Token_ChannelLess_Ignore_Host`
   for S5's host fence, `MUTATION_Use_Token_Ignore_Host` for S6's channel-bearing
   host/channel-agreement fence, and `MUTATION_Admit_Ignore_Community` for S7's
-  NIP-43 admission confinement) confirmed red. The 32 lemmas include the
+  NIP-43 admission confinement) confirmed red. The S1–S8 lemmas include the
   open-community AUTH pair added with the host-scoped-open-auth surfaces:
   `open_auth_registration_confined_to_host_community` (2 steps) proves an
   open-community auto-registration commits to the host-resolved community and never
@@ -875,6 +879,56 @@ as label-flow non-interference is, to our knowledge, new for a Nostr relay.
   Tamarin proves both kinds identically; the distinction is for reviewer hygiene,
   not a weakened theorem claim. This paragraph is prose-only to preserve the
   `.spthy` byte hash above.
+
+  **S9: Git smart-HTTP on NIP-FI enforce.** `docs/spec/check-tamarin.sh` proves
+  the whole model twice, by default (legacy repository-root proofs off) and with
+  `-DGIT_LEGACY_ROOT`. It then compiles each seeded S9 error and requires the
+  named lemma to be falsified. It is an action-fact model of the protocol, not a
+  proof about the Rust code. The model has five S9 safety lemmas:
+  - `git_proofs_within_desktop_handle_scope`: a relay proof accept for a
+    provider-held key matches a provider issuance for the same exact endpoint,
+    repository, service, method and tenant host.
+  - `git_provider_refuses_after_handle_expiry`: the provider issues no proof
+    under an expired handle. A proof issued earlier has its own relay window.
+  - `git_proofs_require_live_tenant_assertion`: each accept needs an issued,
+    unexpired FI assertion whose subject is the NIP-98 signer and whose audience
+    is the request's tenant host.
+  - `git_proofs_not_after_deny`: a denied key gets no later accept.
+  - `git_admission_requires_door`: admission needs direct membership or a grant.
+
+  The S9 seeded errors are:
+  - `svc-unbound` (repository-root `u`)
+  - `provider-any-repo`
+  - `config-host` (`u` against the configured relay URL instead of the tenant host)
+  - `fi-unpaired`
+  - `expired-handle`
+  - `fi-cached`
+  - `fi-any-audience`
+  - `deny-skipped`
+  - `door-skipped`
+
+  `method-unbound` stays verified: routing fixes `GET` for discovery and `POST`
+  for RPC, so with the exact endpoint bound, dropping the method check is
+  equivalent. The script records that result instead of omitting it.
+
+  Setting assumptions: handle scope assumes nothing, because the provider never
+  signs a repository-root `u`, and it verifies in both builds. Exact endpoint
+  binding for an arbitrary enforce request, such as a CI agent key or a raw key
+  (modelled as the `ClientKeyCompromised` disjunct and bounded only by the
+  door), holds only with legacy proofs off.
+
+  Trace correspondence, keyed by the public NIP-98 event id:
+  - the provider `issued` record maps to `GitProofIssued`
+  - the relay `decision` with `proofs_accepted:true` maps to `GitProofsAccepted`,
+    which is proof verification before the door
+  - an admitted request maps to `GitAdmitted`
+
+  The model does not cover:
+  - replay inside the `±120s` window
+  - deny `until`
+  - redirect refusal
+  - the loopback proxy secret
+  - stock Git driving the carrier
 
 ## Implementation Correspondence
 
