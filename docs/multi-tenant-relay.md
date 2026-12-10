@@ -937,10 +937,12 @@ as label-flow non-interference is, to our knowledge, new for a Nostr relay.
   Trace correspondence, keyed by the public NIP-98 event id:
   - the provider `issued` record maps to `GitProofIssued`
   - the relay `decision` with `proofs_accepted:true` maps to `GitProofsAccepted`,
-    which is proof verification before the door. `proofs_accepted:false` is a
-    request with no `GitProofsAccepted`. A CI ungranted-repo lap, where proofs
-    pass and HTTP is then denied, is `GitProofsAccepted` with no `GitAdmitted`
-    and with neither authority present. The witness
+    which is proof verification before the door. `proofs_accepted:false` means
+    no successful authentication. The proofs may still have verified before a
+    membership, ban or owner-link gate refused, so it asserts nothing about
+    `GitProofsAccepted`, and the checker constrains only `true`. A CI
+    ungranted-repo lap, where proofs pass and HTTP is then denied, is
+    `GitProofsAccepted` with no `GitAdmitted` and with neither authority present. The witness
     `executable_git_proofs_accepted_then_door_denies` shows this can happen
   - an admitted request maps to `GitAdmitted`
 
