@@ -576,9 +576,9 @@ Each Tamarin lemma is paired with an exists-trace sanity lemma (the honest
 protocol can run), the Tamarin analog of the mutation test.
 
 **Verification status.** S1–S9 are **machine-verified green** on
-Tamarin 1.12.0 / Maude 3.5.1. The full run verifies all 45 lemmas (32 in S1–S8,
-13 in S9) in ~60s with zero `analyzed` failures by default (legacy repository-root
-proofs off). With `-DGIT_LEGACY_ROOT`, 44 verify and
+Tamarin 1.12.0 / Maude 3.5.1. The full run verifies all 46 lemmas (32 in S1–S8,
+14 in S9) in ~60s with zero `analyzed` failures by default (legacy repository-root
+proofs off). With `-DGIT_LEGACY_ROOT`, 45 verify and
 `git_relay_endpoint_binding_assumes_legacy_off` is falsified, as the setting
 requires. `docs/spec/check-tamarin.sh` checks both settings and the S9 seeded
 errors. S1/S2: `token_confinement`,
@@ -837,7 +837,7 @@ as label-flow non-interference is, to our knowledge, new for a Nostr relay.
 - **`docs/spec/MultiTenantAuth.spthy`** — the Tamarin authorization model. Run:
   `tamarin-prover --derivcheck-timeout=0 --prove docs/spec/MultiTenantAuth.spthy`
   (without `--derivcheck-timeout=0`, Tamarin 1.12.0 reports a timed-out
-  wellformedness derivation check and marks every lemma incomplete). All 45 lemmas
+  wellformedness derivation check and marks every lemma incomplete). All 46 lemmas
   (S1–S9) verify green by default (Tamarin 1.12.0 / Maude 3.5.1, ~60 s); S1–S8 are 32 of them — each safety lemma paired with
   a verified exists-trace sanity lemma, and the documented mutations
   (`MUTATION_Use_Token_Claimed_Community` for S1, the S3 bad-accept and S4
@@ -937,7 +937,11 @@ as label-flow non-interference is, to our knowledge, new for a Nostr relay.
   Trace correspondence, keyed by the public NIP-98 event id:
   - the provider `issued` record maps to `GitProofIssued`
   - the relay `decision` with `proofs_accepted:true` maps to `GitProofsAccepted`,
-    which is proof verification before the door
+    which is proof verification before the door. `proofs_accepted:false` is a
+    request with no `GitProofsAccepted`. A CI ungranted-repo lap, where proofs
+    pass and HTTP is then denied, is `GitProofsAccepted` with no `GitAdmitted`
+    and with neither authority present. The witness
+    `executable_git_proofs_accepted_then_door_denies` shows this can happen
   - an admitted request maps to `GitAdmitted`
 
   The model does not cover:
