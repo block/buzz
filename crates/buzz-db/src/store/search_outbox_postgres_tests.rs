@@ -1233,3 +1233,183 @@ async fn promote_readiness_counts_tagged_rows_and_ignores_null_parked() {
         "expected ~120s lag (not 1h from parked NULL row), got {lag:?}"
     );
 }
+
+/// Limits for the consistency tests: room for every event, the production
+/// grace period, no deletion sample.
+const CHECK_LIMITS: crate::search_consistency::SampleLimits =
+    crate::search_consistency::SampleLimits {
+        events: 100,
+        deleted: 0,
+        scan_factor: 4,
+        grace: std::time::Duration::from_secs(15 * 60),
+        deleted_window: std::time::Duration::from_secs(7 * 24 * 60 * 60),
+        outbox_cap: 100,
+    };
+
+/// Sample from the first event id, so every event of a small community is
+/// read.
+const CHECK_POINT: crate::search_consistency::SamplePoint =
+    crate::search_consistency::SamplePoint {
+        event_id: [0; 32],
+        deleted_at: 0.0,
+    };
+
+/// A community with `contents` stored an hour ago, without outbox rows, and
+/// its backfill of `generation` recorded by `backfill_generation` and
+/// `backfill_complete`.
+async fn checked_community(
+    db: &Db,
+    backfill_generation: i64,
+    backfill_complete: bool,
+    contents: &[&str],
+) -> (CommunityId, Vec<Event>) {
+    let pool = db.pool();
+    let community = create_community(pool).await;
+    let keys = Keys::generate();
+    let mut events = Vec::new();
+    for content in contents {
+        let event = signed(&keys, 9, content, vec![]);
+        db.insert_event(Scope::Home(community), &event)
+            .await
+            .expect("insert");
+        events.push(event);
+    }
+    sqlx::query(
+        "UPDATE events SET received_at = received_at - interval '1 hour' WHERE community_id = $1",
+    )
+    .bind(community.as_uuid())
+    .execute(pool)
+    .await
+    .expect("backdate events");
+    sqlx::query(
+        "INSERT INTO search_backfill (community_id, completed_at, generation) \
+         VALUES ($1, CASE WHEN $3 THEN now() END, $2)",
+    )
+    .bind(community.as_uuid())
+    .bind(backfill_generation)
+    .bind(backfill_complete)
+    .execute(pool)
+    .await
+    .expect("record backfill");
+    (community, events)
+}
+
+fn sampled_ids(sample: &crate::search_consistency::Sample) -> Vec<[u8; 32]> {
+    let crate::search_consistency::Sample::Events(events) = sample else {
+        panic!("the community was skipped: {sample:?}");
+    };
+    let mut ids: Vec<[u8; 32]> = events.iter().map(|event| event.event_id).collect();
+    ids.sort();
+    ids
+}
+
+/// The consistency check never reports a change still on its way: the sample
+/// leaves out events with a queued or a parked outbox row and events stored
+/// inside the grace period, and the repair re-reads each candidate, so one
+/// whose state changed since the sample is neither confirmed nor queued.
+/// Mutations, each → RED: drop the outbox-row exclusion in
+/// `search_consistency::expected_state` (the queued and parked events are
+/// sampled); confirm every candidate in `repair` without the re-read filter
+/// (the changed event is confirmed and queued); sample with no grace period
+/// (the fresh event is sampled).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_consistency_check_leaves_out_changes_still_on_their_way() {
+    let db = connect().await;
+    let pool = db.pool();
+    seed_generation(pool, 1, "active").await;
+    let (community, events) = checked_community(
+        &db,
+        1,
+        true,
+        &["queued", "parked", "steady", "changed", "fresh"],
+    )
+    .await;
+    let [queued_event, parked_event, steady, changed, fresh] = events.as_slice() else {
+        panic!("five events");
+    };
+    for (event, parked) in [(queued_event, false), (parked_event, true)] {
+        sqlx::query(
+            "INSERT INTO search_outbox (community_id, event_id, event_created_at, parked_at) \
+             VALUES ($1, $2, now(), CASE WHEN $3 THEN now() END)",
+        )
+        .bind(community.as_uuid())
+        .bind(event.id.as_bytes().as_slice())
+        .bind(parked)
+        .execute(pool)
+        .await
+        .expect("queue a row");
+    }
+    sqlx::query("UPDATE events SET received_at = now() WHERE id = $1")
+        .bind(fresh.id.as_bytes().as_slice())
+        .execute(pool)
+        .await
+        .expect("store one event just now");
+
+    let store = db.search_outbox_store();
+    let sample = store
+        .consistency_sample(community, 1, &CHECK_LIMITS, CHECK_POINT)
+        .await
+        .expect("sample");
+    let mut expected = vec![*steady.id.as_bytes(), *changed.id.as_bytes()];
+    expected.sort();
+    assert_eq!(sampled_ids(&sample), expected);
+    let crate::search_consistency::Sample::Events(candidates) = sample else {
+        unreachable!("checked above");
+    };
+    assert!(candidates.iter().all(|event| event.indexable));
+
+    // Both are candidates (the index lacks them), but `changed` is deleted
+    // before the repair reads it again, with no outbox row to say so.
+    sqlx::query("UPDATE events SET deleted_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(changed.id.as_bytes().as_slice())
+        .execute(pool)
+        .await
+        .expect("delete one candidate");
+    let repair = store
+        .consistency_repair(community, 1, &candidates, CHECK_LIMITS.outbox_cap)
+        .await
+        .expect("repair");
+    let crate::search_consistency::Repair::Confirmed { mismatches, queued } = repair else {
+        panic!("the repair was refused: {repair:?}");
+    };
+    queued.expect("the repair is queued");
+    assert_eq!(
+        mismatches
+            .iter()
+            .map(|event| event.event_id)
+            .collect::<Vec<_>>(),
+        vec![*steady.id.as_bytes()]
+    );
+    assert_eq!(
+        outbox_rows_for(pool, community, steady.id.as_bytes()).await,
+        vec![(Some(1), false)]
+    );
+    assert_eq!(
+        outbox_rows_for(pool, community, changed.id.as_bytes()).await,
+        vec![]
+    );
+}
+
+/// During a blue/green build, a community whose backfill row the `building`
+/// generation has taken over is still checked against `active`: the build
+/// could only start once `active`'s backfill was complete.
+/// Mutation: accept only a complete row of the checked generation in
+/// `search_consistency::sample` → RED (the community is skipped as
+/// backfilling for the rest of the build).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_consistency_check_samples_communities_a_build_has_reached() {
+    let db = connect().await;
+    let pool = db.pool();
+    seed_generation(pool, 1, "active").await;
+    seed_generation(pool, 2, "building").await;
+    let (community, events) = checked_community(&db, 2, false, &["rebuilding"]).await;
+
+    let sample = db
+        .search_outbox_store()
+        .consistency_sample(community, 1, &CHECK_LIMITS, CHECK_POINT)
+        .await
+        .expect("sample");
+    assert_eq!(sampled_ids(&sample), vec![*events[0].id.as_bytes()]);
+}

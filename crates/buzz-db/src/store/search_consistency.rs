@@ -142,7 +142,8 @@ pub async fn communities(pool: &PgPool, start: Uuid, limit: i64) -> Result<Vec<C
 ///
 /// Runs in one admitted transaction, so a community fenced for deletion is
 /// skipped, and only once the community's backfill of `generation` is
-/// complete.
+/// complete (or a blue/green build's backfill has reached it, which needed
+/// that).
 pub async fn sample(
     pool: &PgPool,
     community: CommunityId,
@@ -159,11 +160,18 @@ pub async fn sample(
     else {
         return Ok(Sample::Skipped(SampleSkip::Fenced));
     };
+    // A blue/green build takes over each community's row as its backfill
+    // reaches it. `search_index::start` refuses unless `generation`'s
+    // backfill is complete, and `replace` refuses while a build runs, so a
+    // row of the newer `building` generation means `generation`'s is
+    // complete too.
     let backfilled: bool = sqlx::query_scalar(
         "SELECT EXISTS ( \
              SELECT 1 FROM search_backfill \
-             WHERE community_id = $1 AND completed_at IS NOT NULL \
-               AND COALESCE(generation, $3) = $2 \
+             WHERE community_id = $1 \
+               AND ((completed_at IS NOT NULL AND COALESCE(generation, $3) = $2) \
+                    OR generation = (SELECT generation FROM search_index_generations \
+                                     WHERE state = 'building' AND generation > $2)) \
          )",
     )
     .bind(community.as_uuid())

@@ -3,10 +3,10 @@
 //! queues a repair for each document that is missing or left behind.
 //!
 //! Lag and outbox metrics stay healthy when the index drifts from Postgres:
-//! a document lost to a version sequence that repeated after a crash, a
-//! deleted one a late write brought back, or a change a bulk batch carried
-//! only to a replaced index. Nothing else notices, because a missing
-//! document is simply never found.
+//! a deleted message's document brought back by a write that landed late, or
+//! a new message or a deletion that a bulk batch carried only to an index
+//! being replaced. Nothing else notices, because a missing document is
+//! simply never found.
 //!
 //! Each run picks up to [`CHECK_COMMUNITIES`] communities from a random
 //! place and, for each, samples events at random and among its recent
@@ -17,6 +17,9 @@
 //! Postgres, and only one that still holds is counted, logged and given a
 //! `search_outbox` row for the active generation, which the next drain
 //! applies like any other change.
+//!
+//! The lookup relies on OpenSearch's realtime get by id, and has been
+//! exercised against self-hosted OpenSearch only.
 //!
 //! A run is skipped while indexing is paused or after a pass that failed,
 //! never overlaps a drain (both run on the lease holder's loop), stops when
@@ -83,13 +86,14 @@ pub(super) fn check_delay(interval: Duration) -> Duration {
     interval.mul_f64(0.75 + rand::random::<f64>() / 2.0)
 }
 
-/// The direction of a disagreement between what the indexer would write and
-/// what the index holds, or `None` when they agree.
-fn mismatch(indexable: bool, held: bool) -> Option<&'static str> {
-    match (indexable, held) {
-        (true, false) => Some("missing"),
-        (false, true) => Some("left_behind"),
-        _ => None,
+/// The `direction` label of a mismatch, which is a document held exactly
+/// when it is not `indexable`: `missing` if the index lacks a message it
+/// should hold, `left_behind` if it holds one it should not.
+fn direction(indexable: bool) -> &'static str {
+    if indexable {
+        "missing"
+    } else {
+        "left_behind"
     }
 }
 
@@ -116,16 +120,18 @@ impl Indexer {
         let mut report = Report::default();
         let outcome = match skip {
             Some(reason) => Outcome::Skipped(reason),
-            None => {
-                match tokio::time::timeout(CHECK_DEADLINE, self.check_once(lease, &mut report))
-                    .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(_) => Outcome::Failed(IndexerError::Index(crate::SearchError::Timeout(
-                        "the consistency check ran out of time",
-                    ))),
-                }
-            }
+            None => match tokio::time::timeout(
+                CHECK_DEADLINE,
+                self.check_communities(lease, &mut report),
+            )
+            .await
+            {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(error)) => Outcome::Failed(error),
+                Err(_) => Outcome::Failed(IndexerError::Index(crate::SearchError::Timeout(
+                    "the consistency check ran out of time",
+                ))),
+            },
         };
         let label = match &outcome {
             Outcome::Completed => "completed",
@@ -150,13 +156,6 @@ impl Indexer {
                 mismatches = report.mismatches,
                 "search index consistency check failed"
             ),
-        }
-    }
-
-    async fn check_once(&self, lease: &LeaseGuard, report: &mut Report) -> Outcome {
-        match self.check_communities(lease, report).await {
-            Ok(outcome) => outcome,
-            Err(error) => Outcome::Failed(error),
         }
     }
 
@@ -205,7 +204,7 @@ impl Indexer {
             let candidates: Vec<SampledEvent> = events
                 .iter()
                 .zip(held)
-                .filter(|(event, held)| mismatch(event.indexable, *held).is_some())
+                .filter(|(event, held)| event.indexable != *held)
                 .map(|(event, _)| *event)
                 .collect();
             if candidates.is_empty() {
@@ -223,12 +222,7 @@ impl Indexer {
                 Repair::Confirmed { mismatches, queued } => (mismatches, queued),
             };
             for event in &mismatches {
-                // A confirmed mismatch is held exactly when it is not indexable.
-                let direction = if event.indexable {
-                    "missing"
-                } else {
-                    "left_behind"
-                };
+                let direction = direction(event.indexable);
                 metrics::counter!(CONSISTENCY_MISMATCHES_COUNTER, "direction" => direction)
                     .increment(1);
                 warn!(
@@ -259,17 +253,10 @@ impl Indexer {
 mod tests {
     use super::*;
 
+    /// The labels are the metric's contract with dashboards and alerts.
     #[test]
-    fn a_mismatch_is_a_disagreement_with_the_indexers_own_read() {
-        // (indexable, held, direction)
-        let rows = [
-            (true, true, None),
-            (true, false, Some("missing")),
-            (false, true, Some("left_behind")),
-            (false, false, None),
-        ];
-        for (indexable, held, direction) in rows {
-            assert_eq!(mismatch(indexable, held), direction, "{indexable} {held}");
-        }
+    fn a_mismatch_direction_names_what_the_index_got_wrong() {
+        assert_eq!(direction(true), "missing");
+        assert_eq!(direction(false), "left_behind");
     }
 }

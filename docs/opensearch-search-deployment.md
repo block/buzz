@@ -366,7 +366,8 @@ taking the lease) the relay holding the indexer lease checks a sample:
 3. Whether the index should hold each one is the indexer's own read of the
    message: live and of a message kind. It looks them up by id in the active
    generation's index, one real-time `_mget` per community, so no refresh is
-   needed.
+   needed. That real-time lookup has been exercised against self-hosted
+   OpenSearch only.
 4. It reads each disagreement again from Postgres and, if it still holds,
    counts it, logs it (`search index disagrees with Postgres`, with the event
    and community ids) and queues a `search_outbox` row for the active
@@ -382,8 +383,13 @@ complete, or with more than 2,000 queued rows, since its index is expected to
 differ. It skips the whole run while `buzz.relay.search.indexer-enabled` is
 off, after a pass that failed, and stops when the lease is lost or the active
 generation changes (a promote or replace mid-run). While backfill is paused
-it still checks the communities whose backfill is complete. A run that is
-skipped, fails or times out counts no mismatches.
+it still checks the communities whose backfill is complete, and during a
+blue/green build it checks `active` in the communities the build's backfill
+has reached too (the build could only start once `active`'s backfill was
+complete). A run counts mismatches and queues their repairs community by
+community, so one that ends failed, timed out or skipped part-way (lease lost,
+active generation changed) has already counted and queued those of the
+communities it checked before.
 
 It cannot see:
 
@@ -404,6 +410,9 @@ Alert on, for example:
 - `increase(buzz_search_consistency_runs_total{outcome="completed"}[3h]) == 0`
   while OpenSearch is in use: nothing is being checked, so a quiet mismatch
   counter means nothing.
+- `increase(buzz_search_consistency_checked_documents_total[3h]) == 0` while
+  OpenSearch is in use: runs complete but check no documents, for example
+  because every sampled community is skipped as backfilling or busy.
 - `increase(buzz_search_consistency_repair_failures_total[6h]) > 0`: repairs
   could not be queued. A later run finds the same mismatches again.
 
@@ -433,9 +442,10 @@ Alert on, for example:
 | `buzz_search_consistency_mismatches_total` | It rises: the index lacked a message it should hold (`direction="missing"`) or held one it should not (`left_behind`). Each is logged with its event and community and queued for repair. |
 | `buzz_search_consistency_repair_failures_total` | It is not zero: confirmed mismatches whose repair could not be queued. |
 
-Only the indexer lease holder sets the three before the consistency
-counters, every pass and every poll while paused; a relay that loses the lease sets them to `0`, and other
-relays never set them. Read them with `max` across relays; with `max`,
+Only the indexer lease holder sets `buzz_search_indexer_workers`,
+`buzz_search_indexer_enabled` and `buzz_search_backfill_enabled`, every pass
+and every poll while paused; a relay that loses the lease sets them to `0`,
+and other relays never set them. Read them with `max` across relays; with `max`,
 `buzz_search_indexer_enabled` also reads `0` when no relay holds the lease.
 
 None of these metrics has a community label except `buzz_search_outbox_parked`,
