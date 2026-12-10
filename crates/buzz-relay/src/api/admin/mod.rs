@@ -952,7 +952,7 @@ async fn list_operators(
     //    "db" to its sources rather than creating a duplicate. Matching against
     //    the accumulated entries — not just config — is what folds an owner
     //    whose pubkey also carries a DB row into a single combined-source entry.
-    let db_rows = state.db.list_relay_operators(Scope::Fleet).await?;
+    let db_rows = state.db.control_plane().list_relay_operators().await?;
     for row in db_rows {
         let hex = hex::encode(&row.pubkey);
         if let Some(e) = entries.iter_mut().find(|e| e.pubkey == hex) {
@@ -1023,8 +1023,8 @@ async fn upsert_operator(
 
     state
         .db
+        .control_plane()
         .upsert_relay_operator(
-            Scope::Fleet,
             &target_bytes,
             &body.role,
             &principal.pubkey,
@@ -1082,8 +1082,8 @@ async fn delete_operator(
 
     let removed = state
         .db
+        .control_plane()
         .remove_relay_operator(
-            Scope::Fleet,
             &target_bytes,
             &principal.pubkey,
             config_operator_exists(&state.config),
@@ -3777,7 +3777,8 @@ mod postgres_tests {
             .expect("clear prior operator row");
         state
             .db
-            .upsert_relay_operator(Scope::Fleet, &owner_bytes, "moderator", &owner_bytes, true)
+            .control_plane()
+            .upsert_relay_operator(&owner_bytes, "moderator", &owner_bytes, true)
             .await
             .expect("insert DB operator row for owner");
 
@@ -11984,7 +11985,8 @@ mod postgres_tests {
         let db_staff = [0x6bu8; 32];
         state
             .db
-            .upsert_relay_operator(Scope::Fleet, &db_staff, "moderator", &[1u8; 32], true)
+            .control_plane()
+            .upsert_relay_operator(&db_staff, "moderator", &[1u8; 32], true)
             .await
             .unwrap();
         let targets = [test_operator_keys().public_key().to_bytes(), db_staff];
@@ -12183,7 +12185,8 @@ mod postgres_tests {
         };
         state
             .db
-            .upsert_relay_operator(Scope::Fleet, &target, "moderator", &actor, true)
+            .control_plane()
+            .upsert_relay_operator(&target, "moderator", &actor, true)
             .await
             .unwrap();
 

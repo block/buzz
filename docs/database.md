@@ -51,6 +51,21 @@ The move to declarative, out-of-band schema changes is in progress. The last
 triggers, functions, and foreign keys are already dropped. Rules 1 and 2 keep
 new ones out, and CI enforces both.
 
+### Control-plane store
+
+Operator-global tables (the ones registered in `_operator_global_tables`) are
+moving behind one `buzz_db::ControlPlane` handle, so they can later sit in
+their own database while tenant data shards. Today the handle shares the
+relay's writer pool: it is the same database, with no new configuration. A
+`ControlPlane` method takes no `Scope`, because every call on it works across
+communities by design.
+
+A table that has moved MUST be named only by its owner file in
+`crates/buzz-db/src/store/`. Tenant code that still reads or writes it is a
+cross-store call; `crates/buzz-db/tests/control_plane_source.rs` lists those
+files, and a new entry needs a reason a reviewer accepts. Moved so far:
+`relay_operators` and `relay_operator_audit`.
+
 ## Rules for changes now
 
 These rules apply to every change, starting now, including changes that touch
