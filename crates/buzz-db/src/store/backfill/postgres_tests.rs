@@ -2190,11 +2190,14 @@ async fn started_after_register(store: &BackfillStore, definition: &Items) -> Cl
         .expect("claimable")
 }
 
-/// Hold `table` in EXCLUSIVE mode until the returned transaction ends: reads
-/// pass, writes wait.
-async fn hold_writes(pool: &PgPool, table: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+/// Hold one table in EXCLUSIVE mode with `lock` until the returned
+/// transaction ends: reads pass, writes wait.
+async fn hold_writes(
+    pool: &PgPool,
+    lock: &'static str,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let mut tx = pool.begin().await.expect("begin");
-    sqlx::query(&format!("LOCK TABLE {table} IN EXCLUSIVE MODE"))
+    sqlx::query(lock)
         .execute(&mut *tx)
         .await
         .expect("lock table");
@@ -2243,7 +2246,7 @@ async fn validations_of_one_backfill_are_serialized_through_settlement() {
         tokio::spawn(async move { store.check(&*definition, &limits(), &op()).await })
     };
     entered.await.expect("validation entered");
-    let audit_writes = hold_writes(&pool, "backfill_audit").await;
+    let audit_writes = hold_writes(&pool, "LOCK TABLE backfill_audit IN EXCLUSIVE MODE").await;
     release.send(()).expect("release");
     validated.await.expect("callback returned");
     lock_waiters(&pool, 1).await;
@@ -2294,7 +2297,7 @@ async fn validations_of_one_backfill_are_serialized_through_settlement() {
         })
     };
     entered.await.expect("validation entered");
-    let row_writes = hold_writes(&pool, "backfills").await;
+    let row_writes = hold_writes(&pool, "LOCK TABLE backfills IN EXCLUSIVE MODE").await;
     release.send(()).expect("release");
     validated.await.expect("callback returned");
     lock_waiters(&pool, 1).await;
@@ -2412,7 +2415,7 @@ async fn first_uses_of_one_request_id_on_two_backfills_bind_one_identity() {
         .execute(&mut *held)
         .await
         .expect("hold validation lock");
-    let audit_writes = hold_writes(&pool, "backfill_audit").await;
+    let audit_writes = hold_writes(&pool, "LOCK TABLE backfill_audit IN EXCLUSIVE MODE").await;
     let validating = {
         let store = store.clone();
         let checked = Arc::clone(&checked);
