@@ -374,7 +374,7 @@ async fn find_or_create_dm(
         format!("Group DM ({})", participants.len())
     };
 
-    let id = Uuid::new_v4();
+    let id = buzz_core::new_row_id();
 
     // A savepoint, so losing to a concurrent open of the same DM leaves the
     // transaction usable.

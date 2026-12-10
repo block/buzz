@@ -377,7 +377,7 @@ pub async fn create_workflow(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    let id = Uuid::new_v4();
+    let id = buzz_core::new_row_id();
 
     require_workflow_parents(tx.conn(), community_id, owner_pubkey, channel_id).await?;
     sqlx::query(
@@ -979,7 +979,7 @@ pub async fn create_workflow_run(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    let id = Uuid::new_v4();
+    let id = buzz_core::new_row_id();
 
     reference_check::require_workflow(tx.conn(), community_id, workflow_id).await?;
     sqlx::query(

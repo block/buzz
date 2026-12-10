@@ -178,11 +178,12 @@ pub async fn resolve_report_decision_atomic(
     sqlx::query(
         r#"
         INSERT INTO moderation_actions (
-            community_id, actor_pubkey, action, target_pubkey, target_event_id,
+            id, community_id, actor_pubkey, action, target_pubkey, target_event_id,
             channel_id, public_reason, actor_authority
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(community_id.as_uuid())
     .bind(actor_pubkey)
     .bind(audit_action)
@@ -296,15 +297,16 @@ pub async fn claim_report(
     let action_row = sqlx::query(
         r#"
         INSERT INTO relay_admin_actions (
-            report_id, report_community_id, request_id, actor_pubkey, actor_role,
+            id, report_id, report_community_id, request_id, actor_pubkey, actor_role,
             action, reason, timeout_until, state, enforcement_target_pubkey, enforcement_channel_id
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', $10, $11)
         RETURNING id, report_id, report_community_id, request_id, actor_pubkey, actor_role,
                   action, reason, timeout_until, state, step_marker, cancelled_by, error_message,
                   enforcement_target_pubkey, enforcement_channel_id, enforcement_target_event_id,
                   created_at, updated_at
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(report_id)
     .bind(community_id.as_uuid())
     .bind(request_id)
@@ -324,11 +326,12 @@ pub async fn claim_report(
     sqlx::query(
         r#"
         INSERT INTO moderation_actions (
-            community_id, actor_pubkey, action, target_pubkey, target_event_id,
+            id, community_id, actor_pubkey, action, target_pubkey, target_event_id,
             channel_id, public_reason, actor_authority
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(community_id.as_uuid())
     .bind(actor_pubkey)
     .bind(audit_action)
@@ -1390,11 +1393,12 @@ pub async fn reopen_report(
     sqlx::query(
         r#"
         INSERT INTO relay_admin_actions (
-            report_id, report_community_id, request_id, actor_pubkey, actor_role,
+            id, report_id, report_community_id, request_id, actor_pubkey, actor_role,
             action, reason, state
-        ) VALUES ($1, $2, $3, $4, $5, 'reopen', $6, 'succeeded')
+        ) VALUES ($1, $2, $3, $4, $5, $6, 'reopen', $7, 'succeeded')
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(report_id)
     .bind(community_id.as_uuid())
     .bind(request_id)
@@ -1462,11 +1466,12 @@ pub async fn enqueue_outbox(
 ) -> Result<()> {
     sqlx::query(
         r#"
-        INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO relay_admin_outbox (id, action_id, task_type, payload, dedup_key)
+        VALUES ($1, $2, $3, $4, $5)
         ON CONFLICT (dedup_key) DO NOTHING
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(action_id)
     .bind(task_type)
     .bind(payload)
@@ -1891,14 +1896,15 @@ pub async fn claim_direct_action(
     let inserted = sqlx::query(
         r#"
         INSERT INTO relay_admin_actions (
-            report_community_id, request_id, actor_pubkey, actor_role, action, reason,
+            id, report_community_id, request_id, actor_pubkey, actor_role, action, reason,
             timeout_secs, timeout_until, state, enforcement_target_pubkey,
             enforcement_target_event_id, enforcement_channel_id
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10, $11)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', $10, $11, $12)
         ON CONFLICT (report_community_id, request_id) WHERE report_id IS NULL DO NOTHING
         RETURNING *
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(input.community_id.as_uuid())
     .bind(input.request_id)
     .bind(input.actor_pubkey)
@@ -1935,11 +1941,12 @@ pub async fn claim_direct_action(
     sqlx::query(
         r#"
         INSERT INTO moderation_actions (
-            community_id, actor_pubkey, action, target_pubkey, target_event_id,
+            id, community_id, actor_pubkey, action, target_pubkey, target_event_id,
             channel_id, public_reason, actor_authority
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(input.community_id.as_uuid())
     .bind(input.actor_pubkey)
     .bind(audit_action)

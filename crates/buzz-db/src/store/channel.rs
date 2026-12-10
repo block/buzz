@@ -136,7 +136,7 @@ pub async fn create_channel(
         return Err(DbError::InvalidData("channel name is required".into()));
     }
 
-    let id = Uuid::new_v4();
+    let id = buzz_core::new_row_id();
 
     let mut tx = crate::begin_community_write_transaction(
         pool,
