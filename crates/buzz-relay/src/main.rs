@@ -724,7 +724,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     .map_err(|e| anyhow::anyhow!("Search indexer DB URL is invalid: {e}"))?;
             let indexer = buzz_search::indexer::Indexer::new(db.clone(), index)
                 .with_pool(&pool)
-                .with_flags(feature_flags.shared_evaluator());
+                .with_flags(search_indexer_flags_getter(&feature_flags));
             Some((indexer, pool))
         }
         None => None,
@@ -4441,6 +4441,27 @@ fn load_config(
     let env = buzz_relay::config::load_env()?;
     let config = Config::from_snapshot(&env)?;
     Ok((env, config))
+}
+
+/// Read the live indexer settings at the start of each indexer pass, or
+/// nothing while the flag provider has not initialized.
+fn search_indexer_flags_getter(
+    feature_flags: &Arc<buzz_relay::feature_flags::FeatureFlags>,
+) -> buzz_search::indexer::IndexerFlagsGetter {
+    use settings::{SEARCH_BACKFILL_ENABLED, SEARCH_INDEXER_ENABLED, SEARCH_INDEXER_WORKER_LIMIT};
+    let flags = Arc::clone(feature_flags);
+    Arc::new(move || {
+        let settings = flags.settings();
+        if !settings.provider_initialized() {
+            return None;
+        }
+        let context = buzz_feature_flags::EvaluationContext::for_process();
+        Some(buzz_search::indexer::IndexerFlags {
+            indexing: settings.get(&SEARCH_INDEXER_ENABLED, &context),
+            backfill: settings.get(&SEARCH_BACKFILL_ENABLED, &context),
+            workers: settings.get(&SEARCH_INDEXER_WORKER_LIMIT, &context),
+        })
+    })
 }
 
 /// Read the live search backend mode and shadow sample percent on each query.

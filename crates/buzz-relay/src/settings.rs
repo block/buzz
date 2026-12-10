@@ -1275,6 +1275,39 @@ pub static SEARCH_SHADOW_SAMPLE_PERCENT: Live<i64> = Live {
     doc: "Percent of searches mirrored in shadow mode, clamped to 0..=100.",
 };
 
+pub static SEARCH_INDEXER_WORKER_LIMIT: Live<i64> = Live {
+    env: "BUZZ_SEARCH_INDEXER_WORKER_LIMIT",
+    alias: Some("BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_INDEXER_WORKERS"),
+    key: "buzz.relay.search.indexer-workers",
+    default: 0,
+    scope: Scope::Process,
+    check: buzz_feature_flags::settings::any,
+    group: SEARCH,
+    doc: "Lowers the indexer's drain workers below BUZZ_SEARCH_INDEXER_WORKERS; 0 or below means that count.",
+};
+
+pub static SEARCH_BACKFILL_ENABLED: Live<bool> = Live {
+    env: "BUZZ_SEARCH_BACKFILL_ENABLED",
+    alias: Some("BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKFILL_ENABLED"),
+    key: "buzz.relay.search.backfill-enabled",
+    default: true,
+    scope: Scope::Process,
+    check: buzz_feature_flags::settings::any,
+    group: SEARCH,
+    doc: "false pauses search backfill; new messages still index.",
+};
+
+pub static SEARCH_INDEXER_ENABLED: Live<bool> = Live {
+    env: "BUZZ_SEARCH_INDEXER_ENABLED",
+    alias: Some("BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_INDEXER_ENABLED"),
+    key: "buzz.relay.search.indexer-enabled",
+    default: true,
+    scope: Scope::Process,
+    check: buzz_feature_flags::settings::any,
+    group: SEARCH,
+    doc: "false pauses all search indexing; the outbox keeps its rows.",
+};
+
 fn positive_limit(value: u64) -> bool {
     value > 0
 }
@@ -1645,6 +1678,9 @@ pub static RELAY_SETTINGS: Registry = Registry {
         &SCHEDULED_SENDS_ACCEPTING,
         &SEARCH_BACKEND_MODE,
         &SEARCH_SHADOW_SAMPLE_PERCENT,
+        &SEARCH_INDEXER_WORKER_LIMIT,
+        &SEARCH_BACKFILL_ENABLED,
+        &SEARCH_INDEXER_ENABLED,
         &HUMAN_MESSAGES_PER_MIN,
         &AGENT_STANDARD_MESSAGES_PER_MIN,
         &HUMAN_WS_EVENTS_PER_SEC,

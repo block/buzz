@@ -505,6 +505,11 @@ impl Settings {
         }
     }
 
+    /// Whether the provider has its values yet (see [`FlagEvaluator::initialized`]).
+    pub fn provider_initialized(&self) -> bool {
+        self.provider.initialized()
+    }
+
     /// The snapshot these settings fall back to.
     pub fn snapshot(&self) -> &EnvSnapshot {
         &self.snapshot

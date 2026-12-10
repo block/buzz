@@ -36,9 +36,9 @@
 //!
 //! | Flag | Default | Effect |
 //! |------|---------|--------|
-//! | [`INDEXER_WORKERS_FLAG`] | `0` | A positive value lowers the drain workers, clamped to `1..=` the startup count; `0`, a negative value or no value means the startup count. |
-//! | [`BACKFILL_ENABLED_FLAG`] | `true` | `false` queues no backfill (into `active` or a `building` generation); queued rows, live changes and parked retries still drain. |
-//! | [`INDEXER_ENABLED_FLAG`] | `true` | `false` sends nothing to the cluster: no index checks or creation, backfill, drain or parked retries. The lease is kept and the queue gauges keep reporting. |
+//! | `buzz.relay.search.indexer-workers` | `0` | A positive value lowers the drain workers, clamped to `1..=` the startup count; `0`, a negative value or no value means the startup count. |
+//! | `buzz.relay.search.backfill-enabled` | `true` | `false` queues no backfill (into `active` or a `building` generation); queued rows, live changes and parked retries still drain. |
+//! | `buzz.relay.search.indexer-enabled` | `true` | `false` sends nothing to the cluster: no index checks or creation, backfill, drain or parked retries. The lease is kept and the queue gauges keep reporting. |
 //!
 //! Until the flag provider has initialized (LaunchDarkly before its first
 //! data arrives), the lease holder treats indexing as paused, since the
@@ -60,7 +60,6 @@ use std::time::{Duration, Instant};
 use buzz_db::search_index::{IndexGeneration, IndexState, SearchIndexStore};
 use buzz_db::search_outbox::{self, GenerationOutcome, SearchOutboxStore};
 use buzz_db::{Db, DbError, SearchIndexerPool};
-use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
 use tracing::{debug, error, info, warn};
 
 use crate::opensearch::{SearchIndex, BULK_TIMEOUT};
@@ -118,37 +117,34 @@ pub const UNAVAILABLE_GAUGE: &str = "buzz_search_index_unavailable";
 /// generation is skipped (settling, backing off, or broken).
 pub const BUILDING_OUTBOX_DEPTH_GAUGE: &str = "buzz_search_building_outbox_depth";
 
-/// Integer flag lowering the lease holder's drain workers below
-/// `BUZZ_SEARCH_INDEXER_WORKERS`, which stays the ceiling because the
-/// indexer's pool is sized from it. Environment form:
-/// `BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_INDEXER_WORKERS`.
-pub const INDEXER_WORKERS_FLAG: IntegerFlag =
-    IntegerFlag::new("buzz.relay.search.indexer-workers", 0);
+/// The indexer flags' values for one pass, as the relay reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexerFlags {
+    /// `buzz.relay.search.indexer-enabled`: `false` pauses all indexing.
+    pub indexing: bool,
+    /// `buzz.relay.search.backfill-enabled`: `false` pauses backfill.
+    pub backfill: bool,
+    /// `buzz.relay.search.indexer-workers`: a positive value lowers the
+    /// drain workers below the startup count.
+    pub workers: i64,
+}
 
-/// Boolean flag; `false` pauses backfill queueing while everything already
-/// queued keeps draining. Environment form:
-/// `BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKFILL_ENABLED`.
-pub const BACKFILL_ENABLED_FLAG: BooleanFlag =
-    BooleanFlag::new("buzz.relay.search.backfill-enabled", true);
-
-/// Boolean flag; `false` pauses all indexing on the lease holder while
-/// writes keep queueing. Environment form:
-/// `BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_INDEXER_ENABLED`.
-pub const INDEXER_ENABLED_FLAG: BooleanFlag =
-    BooleanFlag::new("buzz.relay.search.indexer-enabled", true);
+/// Reads [`IndexerFlags`] for the next pass, or `None` while the flag
+/// provider has not initialized.
+pub type IndexerFlagsGetter = Arc<dyn Fn() -> Option<IndexerFlags> + Send + Sync>;
 
 /// Gauge the indexer lease holder sets every pass to the drain workers in
-/// effect, after [`INDEXER_WORKERS_FLAG`]. A relay that loses the lease sets
+/// effect, after `buzz.relay.search.indexer-workers`. A relay that loses the lease sets
 /// it to 0.
 pub const WORKERS_GAUGE: &str = "buzz_search_indexer_workers";
 
 /// Gauge the indexer lease holder sets every pass to 1 while
-/// [`INDEXER_ENABLED_FLAG`] allows indexing and 0 while it pauses it. A
+/// `buzz.relay.search.indexer-enabled` allows indexing and 0 while it pauses it. A
 /// relay that loses the lease sets it to 0.
 pub const INDEXER_ENABLED_GAUGE: &str = "buzz_search_indexer_enabled";
 
 /// Gauge the indexer lease holder sets every pass to 1 while
-/// [`BACKFILL_ENABLED_FLAG`] allows backfill and 0 while it pauses it. A
+/// `buzz.relay.search.backfill-enabled` allows backfill and 0 while it pauses it. A
 /// relay that loses the lease sets it to 0.
 pub const BACKFILL_ENABLED_GAUGE: &str = "buzz_search_backfill_enabled";
 
@@ -358,7 +354,7 @@ impl PassSettings {
     }
 }
 
-/// The drain workers an [`INDEXER_WORKERS_FLAG`] value asks for under
+/// The drain workers a `buzz.relay.search.indexer-workers` value asks for under
 /// `ceiling`: a positive value clamped to `1..=ceiling`, otherwise `ceiling`.
 fn flag_workers(value: i64, ceiling: usize) -> usize {
     if value <= 0 {
@@ -367,11 +363,11 @@ fn flag_workers(value: i64, ceiling: usize) -> usize {
     usize::try_from(value).map_or(ceiling, |value| value.min(ceiling))
 }
 
-/// The relay's flag evaluator, for [`Indexer::with_flags`].
+/// The relay's flag reader, for [`Indexer::with_flags`].
 #[derive(Clone)]
-struct IndexerFlags(Arc<dyn FlagEvaluator>);
+struct FlagsReader(IndexerFlagsGetter);
 
-impl std::fmt::Debug for IndexerFlags {
+impl std::fmt::Debug for FlagsReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("IndexerFlags")
     }
@@ -395,7 +391,7 @@ pub struct Indexer {
     probe_spacing: Duration,
     published_parked: Arc<Mutex<HashSet<CommunityId>>>,
     leading: Arc<AtomicBool>,
-    flags: Option<IndexerFlags>,
+    flags: Option<FlagsReader>,
 }
 
 impl Indexer {
@@ -454,19 +450,17 @@ impl Indexer {
     /// community or several. This also bounds the bulk requests in flight.
     /// For an indexer without its own pool; [`Indexer::with_pool`] sets the
     /// workers from the pool. Under [`Indexer::with_flags`] it is the ceiling
-    /// [`INDEXER_WORKERS_FLAG`] can lower.
+    /// `buzz.relay.search.indexer-workers` can lower.
     pub fn with_workers(mut self, workers: usize) -> Self {
         self.workers = workers.max(1);
         self
     }
 
-    /// Read [`INDEXER_ENABLED_FLAG`], [`BACKFILL_ENABLED_FLAG`] and
-    /// [`INDEXER_WORKERS_FLAG`] from `flags`, in the process context, at the
-    /// start of every pass of [`Indexer::run`]. Without it every flag keeps
+    /// Read the [`IndexerFlags`] from `flags` at the start of every pass of [`Indexer::run`]. Without it every flag keeps
     /// its default. The tool entry points ([`Indexer::backfill`],
     /// [`Indexer::drain`] and [`Indexer::retry_parked`]) never read them.
-    pub fn with_flags(mut self, flags: Arc<dyn FlagEvaluator>) -> Self {
-        self.flags = Some(IndexerFlags(flags));
+    pub fn with_flags(mut self, flags: IndexerFlagsGetter) -> Self {
+        self.flags = Some(FlagsReader(flags));
         self
     }
 
@@ -505,25 +499,21 @@ impl Indexer {
     /// `last`, the settings in force, unchanged.
     fn pass_settings(&self, last: PassSettings) -> PassSettings {
         let defaults = PassSettings::defaults(self.workers);
-        let Some(IndexerFlags(flags)) = &self.flags else {
+        let Some(FlagsReader(flags)) = &self.flags else {
             return defaults;
         };
         let read = std::panic::AssertUnwindSafe(|| {
-            if !flags.initialized() {
+            let Some(read) = flags() else {
                 debug!("flag provider not initialized; search indexing stays paused");
                 return PassSettings {
                     indexing: false,
                     ..defaults
                 };
-            }
-            let context = EvaluationContext::for_process();
+            };
             PassSettings {
-                indexing: flags.evaluate_bool(INDEXER_ENABLED_FLAG, &context),
-                backfill: flags.evaluate_bool(BACKFILL_ENABLED_FLAG, &context),
-                workers: flag_workers(
-                    flags.evaluate_int(INDEXER_WORKERS_FLAG, &context),
-                    self.workers,
-                ),
+                indexing: read.indexing,
+                backfill: read.backfill,
+                workers: flag_workers(read.workers, self.workers),
             }
         });
         std::panic::catch_unwind(read).unwrap_or_else(|_| {
@@ -1380,7 +1370,7 @@ impl Indexer {
     }
 
     /// Keep the lease holder's gauges over the queue reporting while
-    /// [`INDEXER_ENABLED_FLAG`] pauses indexing, from Postgres alone. The
+    /// `buzz.relay.search.indexer-enabled` pauses indexing, from Postgres alone. The
     /// index is not checked, so [`UNAVAILABLE_GAUGE`] reads 0, as on a relay
     /// without the lease.
     async fn publish_paused_gauges(&self) {
@@ -1567,7 +1557,7 @@ impl Indexer {
     /// attempts and failed passes back off up to [`MAX_BACKOFF`]; so does
     /// throttling, which is counted and logged apart from failures.
     ///
-    /// While [`INDEXER_ENABLED_FLAG`] pauses indexing, or the flag provider
+    /// While `buzz.relay.search.indexer-enabled` pauses indexing, or the flag provider
     /// has not initialized, the lease holder keeps the lease, checks it and
     /// the flags every poll interval, and only publishes its queue gauges.
     pub async fn run(self) {
@@ -1783,24 +1773,16 @@ mod tests {
         }
     }
 
-    /// An evaluator that pauses everything and asks for one worker, or
-    /// panics on every call.
-    struct Flags {
-        panics: bool,
-    }
-
-    impl FlagEvaluator for Flags {
-        fn evaluate_bool(&self, _: BooleanFlag, context: &EvaluationContext) -> bool {
-            assert_eq!(*context, EvaluationContext::for_process());
-            assert!(!self.panics, "injected evaluation panic");
-            false
-        }
-
-        fn evaluate_int(&self, _: IntegerFlag, context: &EvaluationContext) -> i64 {
-            assert_eq!(*context, EvaluationContext::for_process());
-            assert!(!self.panics, "injected evaluation panic");
-            1
-        }
+    /// Flags that pause everything and ask for one worker, or panic.
+    fn flags(panics: bool) -> IndexerFlagsGetter {
+        Arc::new(move || {
+            assert!(!panics, "injected evaluation panic");
+            Some(IndexerFlags {
+                indexing: false,
+                backfill: false,
+                workers: 1,
+            })
+        })
     }
 
     #[tokio::test]
@@ -1819,9 +1801,7 @@ mod tests {
         let indexer = Indexer::new(Db::from_pool(pool), index).with_workers(4);
         let defaults = PassSettings::defaults(4);
         assert_eq!(indexer.pass_settings(defaults), defaults, "no flags");
-        let flagged = indexer
-            .clone()
-            .with_flags(Arc::new(Flags { panics: false }));
+        let flagged = indexer.clone().with_flags(flags(false));
         assert_eq!(
             flagged.pass_settings(defaults),
             PassSettings {
@@ -1830,7 +1810,7 @@ mod tests {
                 workers: 1
             }
         );
-        let panicking = indexer.with_flags(Arc::new(Flags { panics: true }));
+        let panicking = indexer.with_flags(flags(true));
         assert_eq!(panicking.pass_settings(defaults), defaults, "a panic");
         // A panic on the first read, before any value was read, starts
         // nothing.
