@@ -244,6 +244,7 @@ mod tests {
             sites,
             annotations,
             errors: Vec::new(),
+            ..Scan::default()
         };
         check(scan, &tenant()).errors
     }
@@ -279,6 +280,7 @@ mod tests {
             sites: vec![fleet],
             annotations: vec![],
             errors: Vec::new(),
+            ..Scan::default()
         };
         let report = check(scan, &tenant());
         assert!(report.errors.is_empty(), "{:?}", report.errors);

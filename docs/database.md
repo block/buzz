@@ -63,7 +63,9 @@ communities by design.
 A table that has moved MUST be named only by its owner file in
 `crates/buzz-db/src/store/`. Tenant code that still reads or writes it is a
 cross-store call; `crates/buzz-db/tests/control_plane_source.rs` lists those
-files, and a new entry needs a reason a reviewer accepts. Moved so far:
+places by function or const and by number of references, and a new entry needs
+a reason a reviewer accepts. The test reads string literals, `include_str!`
+files and paths, so SQL kept in its own file counts. Moved so far:
 `relay_operators` and `relay_operator_audit`.
 
 ## Rules for changes now
