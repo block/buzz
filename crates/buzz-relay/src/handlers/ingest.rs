@@ -2556,10 +2556,9 @@ fn validate_event_reminder(event: &Event) -> Result<(), &'static str> {
     if let Some(nb) = not_before {
         // Reject reminders scheduled beyond the configured horizon. The same
         // SPROUT_MAX_NOT_BEFORE_DELTA env var is advertised in NIP-11.
-        let max_delta: u64 = std::env::var("SPROUT_MAX_NOT_BEFORE_DELTA")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(31_536_000); // 1 year default
+        let max_delta = crate::process_env::max_not_before_delta(
+            std::env::var("SPROUT_MAX_NOT_BEFORE_DELTA").ok().as_deref(),
+        );
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()

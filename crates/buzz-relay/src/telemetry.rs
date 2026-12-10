@@ -251,10 +251,8 @@ pub fn service_resource() -> Resource {
     // Honor OTEL_SERVICE_NAME when set+non-empty; otherwise use buzz-relay.
     // EnvResourceDetector overlays OTEL_RESOURCE_ATTRIBUTES last, so an
     // explicit service.name there still wins over OTEL_SERVICE_NAME per spec.
-    let service_name = std::env::var("OTEL_SERVICE_NAME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "buzz-relay".to_string());
+    let service_name =
+        crate::process_env::otel_service_name(std::env::var("OTEL_SERVICE_NAME").ok().as_deref());
 
     Resource::builder_empty()
         .with_service_name(service_name)
@@ -283,7 +281,9 @@ pub enum TracerInit {
 /// Callers may log a fixed, credential-free message for
 /// [`TracerInit::ExporterBuildFailed`], but must not log its inner error.
 pub fn try_init_tracer(resource: Resource) -> TracerInit {
-    if std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_err() {
+    if !crate::process_env::otlp_export_enabled(
+        std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().as_deref(),
+    ) {
         return TracerInit::Disabled;
     }
 

@@ -22,6 +22,7 @@ use buzz_search::SearchService;
 use buzz_relay::config::{Config, MAX_DRAIN_JITTER_MS};
 use buzz_relay::lifecycle::{BootTracker, LifecycleReason, StartupPhase};
 use buzz_relay::metrics as relay_metrics;
+use buzz_relay::process_env;
 use buzz_relay::router::{build_health_router, build_router};
 use buzz_relay::startup_steps::{StartupStep, StepTimer};
 use buzz_relay::state::AppState;
@@ -29,16 +30,6 @@ use buzz_relay::storage_sweep;
 use buzz_relay::telemetry;
 use buzz_workflow::WorkflowEngine;
 use tokio_util::sync::CancellationToken;
-
-/// Parses an opt-in boolean environment flag: off unless set to true/1/yes/on.
-fn opt_in_flag(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|value| {
-        matches!(
-            value.to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        )
-    })
-}
 
 /// Publish the search outbox's depth and index lag every
 /// [`buzz_search::outbox_metrics::SAMPLE_INTERVAL`], starting at a random
@@ -391,7 +382,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("Postgres connected");
     }
 
-    let auto_migrate = opt_in_flag(std::env::var("BUZZ_AUTO_MIGRATE").ok().as_deref());
+    let auto_migrate = process_env::opt_in(std::env::var("BUZZ_AUTO_MIGRATE").ok().as_deref());
     if auto_migrate {
         let step = StepTimer::start(StartupStep::DbMigrate);
         db.migrate().await.map_err(|e| {
@@ -818,13 +809,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Data backfill definitions (docs/data-backfills.md), shared by the
     // worker and the operator API. A duplicate stable ID fails startup.
     app_state.backfills = Arc::new(
-        buzz_relay::backfill::registrations(opt_in_flag(
+        buzz_relay::backfill::registrations(process_env::opt_in(
             std::env::var("BUZZ_EXAMPLE_BACKFILL").ok().as_deref(),
         ))
         .and_then(|registrations| {
             buzz_relay::backfill::Catalog::new(
                 registrations,
-                opt_in_flag(std::env::var("BUZZ_AUTOMATIC_BACKFILLS").ok().as_deref()),
+                process_env::opt_in(std::env::var("BUZZ_AUTOMATIC_BACKFILLS").ok().as_deref()),
             )
         })
         .map_err(|e| {
@@ -961,18 +952,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // the manifest-pointer protocol. This is a deployment gate, not a proof.
     // It runs before the mesh boots so a pod that fails it never publishes a
     // mesh ready record for peers to dial.
-    if std::env::var("BUZZ_GIT_CONFORMANCE_PROBE")
-        .map(|v| v != "false")
-        .unwrap_or(true)
-    {
-        let race_width = std::env::var("BUZZ_GIT_PROBE_WRITERS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(32);
-        let race_rounds = std::env::var("BUZZ_GIT_PROBE_ROUNDS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3);
+    if process_env::git_conformance_probe(
+        std::env::var("BUZZ_GIT_CONFORMANCE_PROBE").ok().as_deref(),
+    ) {
+        let race_width =
+            process_env::git_probe_writers(std::env::var("BUZZ_GIT_PROBE_WRITERS").ok().as_deref());
+        let race_rounds =
+            process_env::git_probe_rounds(std::env::var("BUZZ_GIT_PROBE_ROUNDS").ok().as_deref());
         let cfg = buzz_relay::api::git::store::ProbeConfig {
             race_width,
             race_rounds,
@@ -1084,7 +1070,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // deployment's community that lacks any of them (e.g. seeded via direct
     // SQL inserts). Only runs when BUZZ_RECONCILE_CHANNELS is set (dev/CI);
     // production relays use the lookback sweep above.
-    if std::env::var("BUZZ_RECONCILE_CHANNELS").is_ok() {
+    if process_env::reconcile_channels(std::env::var("BUZZ_RECONCILE_CHANNELS").ok().as_deref()) {
         let reconcile_state = Arc::clone(&state);
         tokio::spawn(async move {
             // Resolve the deployment's community from the configured relay URL
@@ -1144,10 +1130,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // together with the workflow engine in a future multi-pod coordination pass.
     {
         let reaper_state = Arc::clone(&state);
-        let reaper_interval_secs: u64 = std::env::var("BUZZ_REAPER_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(60);
+        let reaper_interval_secs = process_env::reaper_interval_secs(
+            std::env::var("BUZZ_REAPER_INTERVAL_SECS").ok().as_deref(),
+        );
         tokio::spawn(async move {
             info!(
                 interval_secs = reaper_interval_secs,
@@ -1325,14 +1310,16 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // column: only the pod that wins the atomic claim publishes.
     {
         let scheduler_state = Arc::clone(&state);
-        let scheduler_interval_secs: u64 = std::env::var("SPROUT_REMINDER_SCHEDULER_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10);
-        let scheduler_batch_limit: i64 = std::env::var("SPROUT_REMINDER_SCHEDULER_BATCH_LIMIT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(100);
+        let scheduler_interval_secs = process_env::reminder_scheduler_interval_secs(
+            std::env::var("SPROUT_REMINDER_SCHEDULER_INTERVAL_SECS")
+                .ok()
+                .as_deref(),
+        );
+        let scheduler_batch_limit = process_env::reminder_scheduler_batch_limit(
+            std::env::var("SPROUT_REMINDER_SCHEDULER_BATCH_LIMIT")
+                .ok()
+                .as_deref(),
+        );
         tokio::spawn(async move {
             info!(
                 interval_secs = scheduler_interval_secs,
@@ -1520,11 +1507,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // so missed archive commands still converge without a global DB scan.
     {
         let lifecycle_state = Arc::clone(&state);
-        let interval_secs = std::env::var("BUZZ_COMMUNITY_REVALIDATE_INTERVAL_SECS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(30)
-            .clamp(1, 300);
+        let interval_secs = process_env::community_revalidate_interval_secs(
+            std::env::var("BUZZ_COMMUNITY_REVALIDATE_INTERVAL_SECS")
+                .ok()
+                .as_deref(),
+        );
         let cancel = lifecycle_state.community_revalidator_cancel.clone();
         tokio::spawn(run_community_revalidator(
             lifecycle_state,
@@ -1605,11 +1592,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // the shared Redis command connection.
     {
         let pool_state = Arc::clone(&state);
-        let interval_secs = std::env::var("BUZZ_POOL_METRICS_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(10)
-            .max(1); // tokio::time::interval panics on Duration::ZERO
+        let interval_secs = process_env::pool_metrics_interval_secs(
+            std::env::var("BUZZ_POOL_METRICS_INTERVAL_SECS")
+                .ok()
+                .as_deref(),
+        );
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
             loop {
@@ -2632,27 +2619,21 @@ async fn join_workers(
     }
 }
 
-/// Return the usage poll interval, with a floor that prevents a busy loop.
 fn usage_metrics_interval_secs() -> u64 {
-    std::env::var("BUZZ_USAGE_METRICS_INTERVAL_SECS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(300)
-        .max(5)
+    process_env::usage_metrics_interval_secs(
+        std::env::var("BUZZ_USAGE_METRICS_INTERVAL_SECS")
+            .ok()
+            .as_deref(),
+    )
 }
 
-/// Return a gauge lifetime that always outlives several usage-poller ticks.
 fn usage_metrics_idle_timeout_secs(interval_secs: u64) -> u64 {
-    let configured = std::env::var("BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|value| value.parse().ok());
-    idle_timeout_secs(configured, interval_secs)
-}
-
-fn idle_timeout_secs(configured: Option<u64>, interval_secs: u64) -> u64 {
-    configured
-        .unwrap_or(900)
-        .max(interval_secs.saturating_mul(3))
+    process_env::usage_metrics_idle_timeout_secs(
+        std::env::var("BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+        interval_secs,
+    )
 }
 
 /// Refresh the exporter recency for legacy event-driven gauges without changing
@@ -2772,9 +2753,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        counted_partition_audit, idle_timeout_secs, join_workers,
-        jwks_next_retry_after_failed_refresh, nip_fi_jwks_refresh_loop, opt_in_flag,
-        refresh_legacy_active_gauge_recency, relay_keypair_from_config,
+        counted_partition_audit, join_workers, jwks_next_retry_after_failed_refresh,
+        nip_fi_jwks_refresh_loop, refresh_legacy_active_gauge_recency, relay_keypair_from_config,
         run_jwks_refresh_supervisor, run_periodic_until_cancelled, startup_partition_audit,
         PartitionAuditSchedule,
     };
@@ -3099,6 +3079,7 @@ mod tests {
 
     #[test]
     fn opt_in_flags_default_off() {
+        use buzz_relay::process_env::opt_in as opt_in_flag;
         assert!(!opt_in_flag(None));
         assert!(!opt_in_flag(Some("")));
         assert!(!opt_in_flag(Some("false")));
@@ -3183,9 +3164,10 @@ mod tests {
 
     #[test]
     fn test_idle_timeout_is_at_least_three_metric_refresh_intervals() {
-        assert_eq!(idle_timeout_secs(None, 300), 900);
-        assert_eq!(idle_timeout_secs(Some(10), 1_000), 3_000);
-        assert_eq!(idle_timeout_secs(None, 86_400), 259_200);
+        use buzz_relay::process_env::usage_metrics_idle_timeout_secs as idle;
+        assert_eq!(idle(None, 300), 900);
+        assert_eq!(idle(Some("10"), 1_000), 3_000);
+        assert_eq!(idle(None, 86_400), 259_200);
     }
 
     // ── F1: JWKS hard-dead recovery cadence ──────────────────────────────────

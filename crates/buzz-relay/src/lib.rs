@@ -81,6 +81,8 @@ pub mod nip_fi_resolver;
 pub mod nip_fi_store;
 /// Deployment-global operator-listener mention delivery worker.
 pub mod operator_listener;
+/// Parsers for env vars read outside `Config`.
+pub mod process_env;
 /// NIP-01 client/relay message parsing.
 pub mod protocol;
 /// Durable NIP-PL matcher and delivery worker.

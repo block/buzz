@@ -190,10 +190,9 @@ pub struct RelayLimitation {
 /// `AuthState::Authenticated`. This is independent of the REST API token
 /// toggle (`config.require_auth_token`).
 fn relay_limitation(max_message_length: usize, advertise_fi: bool) -> RelayLimitation {
-    let max_not_before_delta: u64 = std::env::var("SPROUT_MAX_NOT_BEFORE_DELTA")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(31_536_000); // 1 year default
+    let max_not_before_delta = crate::process_env::max_not_before_delta(
+        std::env::var("SPROUT_MAX_NOT_BEFORE_DELTA").ok().as_deref(),
+    );
 
     RelayLimitation {
         max_message_length: Some(max_message_length as u64),
