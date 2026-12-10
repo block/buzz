@@ -207,6 +207,11 @@ pub struct Config {
     pub membership_snapshot_enabled: bool,
     /// Opt-in NIP-CL public memberships, independent of self discovery.
     pub membership_public_enabled: bool,
+    /// Serve and advertise live mention subscriptions (`buzz-live-mentions`).
+    /// Every relay always publishes the addressed topics; this flag only
+    /// turns the subscription on, so it is set after the whole fleet runs
+    /// the publishing code. Dark by default.
+    pub live_mentions_enabled: bool,
     /// Author-time unread tracking duration, independent of NIP-RS retention.
     pub buzz_v1_retention_seconds: u32,
     /// Comma-separated list of allowed CORS origins.
@@ -1706,6 +1711,8 @@ impl Config {
             membership_snapshot_enabled: std::env::var("BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED")
                 .is_ok_and(|v| v == "true"),
             membership_public_enabled: std::env::var("BUZZ_MEMBERSHIP_PUBLIC_ENABLED")
+                .is_ok_and(|v| v == "true"),
+            live_mentions_enabled: std::env::var("BUZZ_LIVE_MENTIONS_ENABLED")
                 .is_ok_and(|v| v == "true"),
             buzz_v1_retention_seconds,
             cors_origins,

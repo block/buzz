@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod addressed_postgres_tests;
 /// NIP-42 authentication handler.
 pub mod admin_action_worker;
 #[cfg(test)]
