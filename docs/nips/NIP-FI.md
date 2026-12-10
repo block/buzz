@@ -1035,9 +1035,9 @@ with two exceptions.  A relay's verified profile (kind:30382, signed by the
 relay key; see [profile search](../profile-search.md)) MAY carry the fields the issuer
 marked publishable.  A client MAY copy its own verified `username`,
 `display_name` or `full_name` from that profile into its own kind:0 on the
-same relay; this copy is the person's own explicit act, not an implicit
-write, so it does not conflict with NIP-FA's bar on writing legal names to
-public events implicitly.  A copied name stays self-asserted: clients MUST
+same relay, with or without a prompt.  The copy reveals nothing the
+relay's kind:30382 does not already publish on that relay, so it is not
+the implicit disclosure NIP-FA bars.  A copied name stays self-asserted: clients MUST
 derive verification only from the relay-signed kind:30382, never from a
 kind:0.  [FI-TRACE-PRIVACY-NONPUBLIC]
 
