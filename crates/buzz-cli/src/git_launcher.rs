@@ -125,7 +125,7 @@ pub fn resolve(dir: &Path, args: &[String]) -> Result<Option<Target>, CliError> 
     }
     // A submodule has its own remote; it gets its own `buzz git` run.
     let recursing = sub == "submodule"
-        || ["clone", "fetch", "pull"].contains(&sub.as_str())
+        || ["clone", "fetch", "pull", "push"].contains(&sub.as_str())
             && rest.iter().any(|a| a.starts_with("--rec"));
     if recursing {
         return Err(CliError::Usage(
@@ -312,6 +312,7 @@ pub fn routing(target: &Target, to: &str) -> Vec<(String, String)> {
         (format!("{key}.insteadOf"), target.raw.clone()),
         ("fetch.recurseSubmodules".into(), "false".into()),
         ("submodule.recurse".into(), "false".into()),
+        ("push.recurseSubmodules".into(), "no".into()),
         ("credential.helper".into(), String::new()),
     ];
     if target.service == RECEIVE {
@@ -603,10 +604,17 @@ mod tests {
             &["clone", "--recursive", "https://h.example/git/o/x"],
             &["fetch", "--recurse-submodules=yes"],
             &["pull", "--rec"],
+            &["push", "--recurse-submodules=on-demand"],
+            &["push", "--receive-pack=git-receive-pack", "origin"],
             &["submodule", "update", "--init"],
         ] {
             refused(a);
         }
+        // The explicit opt-out recurses into nothing, so it routes.
+        assert_eq!(
+            url(d, &["fetch", "--no-recurse-submodules"]).unwrap().0,
+            "https://h.example/git/o/r"
+        );
         // Under `fetch.all`, a fetch that names no repository reaches them all.
         sh(d, &["config", "fetch.all", "true"]);
         for a in [&["fetch"][..], &["pull"], &["fetch", "-j", "4"]] {
@@ -681,6 +689,15 @@ mod tests {
         // Git's on-demand default reaches the submodule's remote; routed, it doesn't.
         assert!(fetched("control", false));
         assert!(!fetched("routed", true));
+        // Push never recurses either, whatever the user's config says.
+        let target = Target {
+            raw: "https://h.example/git/o/r".into(),
+            url: "https://h.example/git/o/r".into(),
+            service: RECEIVE,
+            remote: Some("origin".into()),
+        };
+        let entry = ("push.recurseSubmodules".to_owned(), "no".to_owned());
+        assert!(routing(&target, "buzz::x").contains(&entry));
     }
 
     #[test]
@@ -773,7 +790,11 @@ mod tests {
         let dir = repo();
         let log = dir.path().join("called");
         let helper = format!("!echo x >> '{}'", log.display());
-        sh(dir.path(), &["config", "credential.helper", &helper]);
+        // Scoped to the relay's own URL; the empty reset clears it too.
+        sh(
+            dir.path(),
+            &["config", "credential.https://h.example.helper", &helper],
+        );
         let fill = |routed: bool| {
             let mut fill = git(dir.path());
             if routed {
@@ -788,6 +809,7 @@ mod tests {
             let mut child = fill
                 .args(["credential", "fill"])
                 .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "/usr/bin/false")
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
