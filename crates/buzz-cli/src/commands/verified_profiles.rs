@@ -93,7 +93,7 @@ pub(crate) fn parse_discovery(info: &Value) -> Result<Option<Authority>, CliErro
 ///
 /// A relay that answers 404 serves no NIP-11 document and advertises nothing,
 /// so its people have kind:0 names only. Any other failure, or a body that is
-/// not JSON, is an error: it may hide an advertisement.
+/// not a JSON object, is an error: it may hide an advertisement.
 pub(crate) async fn discover_authority(client: &BuzzClient) -> Result<Option<Authority>, CliError> {
     let raw = match client.get_public("/").await {
         Ok(raw) => raw,
@@ -104,9 +104,9 @@ pub(crate) async fn discover_authority(client: &BuzzClient) -> Result<Option<Aut
             )))
         }
     };
-    let info: Value = serde_json::from_str(&raw)
-        .map_err(|e| CliError::Other(format!("relay info document is not JSON: {e}")))?;
-    parse_discovery(&info)
+    let info: serde_json::Map<String, Value> = serde_json::from_str(&raw)
+        .map_err(|e| CliError::Other(format!("relay info document is not a JSON object: {e}")))?;
+    parse_discovery(&Value::Object(info))
 }
 
 /// Verified profiles for `pubkeys`, keyed by lowercase pubkey. Pubkeys without
@@ -526,6 +526,10 @@ mod tests {
             (404, "not found", true),
             (200, "<html>hi</html>", false),
             (403, "forbidden", false),
+            (405, "method not allowed", false),
+            (406, "not acceptable", false),
+            (410, "gone", false),
+            (200, "[]", false),
             (200, "{}", true),
             (429, "slow down", false),
             (500, "oops", false),

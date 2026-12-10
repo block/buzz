@@ -2754,7 +2754,7 @@ mod tests {
         for (info, verified) in [
             (advertising(&authority), Some(true)),
             (json!({}), Some(false)),
-            (json!("not a NIP-11 document"), Some(false)),
+            (json!("not a NIP-11 document"), None),
             (broken, None),
         ] {
             let (url, _) = members_relay(info.clone(), events.clone()).await;

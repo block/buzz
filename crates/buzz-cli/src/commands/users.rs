@@ -1235,7 +1235,7 @@ mod tests {
         failing_kind: Option<u64>,
         /// Hold kind:0 queries until the archive-list query has arrived.
         profiles_after_archive: bool,
-        /// NIP-11 document served at `/`.
+        /// NIP-11 document served at `/`; unset serves `{}`.
         info: Value,
         /// Body of `POST /profiles/search`; `None` answers 404 like an older relay.
         profile_search: Option<Value>,
@@ -1318,7 +1318,8 @@ mod tests {
             .route(
                 "/",
                 get(|State(relay): State<Shared>| async move {
-                    Json(relay.lock().unwrap().info.clone())
+                    let info = relay.lock().unwrap().info.clone();
+                    Json(if info.is_null() { json!({}) } else { info })
                 }),
             )
             .route(
