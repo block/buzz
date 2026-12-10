@@ -682,16 +682,15 @@ pub(crate) async fn people_named(
             searched.query
         )));
     }
-    let (matches, verified) = exact_name_matches(&profiles, name);
     // Profile search skips verified names for a last word this short, so a
-    // verified holder may be missing beside an unverified match.
+    // verified holder may be missing even when another one matched.
     let last_word = searched.query.split_whitespace().next_back();
-    if searched.verified_names && !verified && last_word.is_some_and(has_short_part) {
+    if searched.verified_names && last_word.is_some_and(has_short_part) {
         return Err(CliError::Usage(format!(
             "'{name}' is too short to search verified names; pass their pubkey instead"
         )));
     }
-    Ok(matches)
+    Ok(exact_name_matches(&profiles, name))
 }
 
 /// Whether a whitespace-separated word has an alphanumeric part, as
@@ -726,8 +725,8 @@ fn search_words(name: &str) -> &str {
     query
 }
 
-/// The people named `name`, and whether they hold it as a verified name.
-fn exact_name_matches(profiles: &[serde_json::Value], name: &str) -> (Vec<(String, String)>, bool) {
+/// The people named `name`: its verified holders, else its kind:0 holders.
+fn exact_name_matches(profiles: &[serde_json::Value], name: &str) -> Vec<(String, String)> {
     let lower = name.to_lowercase();
     let named = |value: &serde_json::Value, fields: &[&str]| {
         fields.iter().any(|field| {
@@ -762,11 +761,14 @@ fn exact_name_matches(profiles: &[serde_json::Value], name: &str) -> (Vec<(Strin
             self_named.push(entry);
         }
     }
-    let found_verified = !verified.is_empty();
-    let mut matches = if found_verified { verified } else { self_named };
+    let mut matches = if verified.is_empty() {
+        self_named
+    } else {
+        verified
+    };
     matches.sort();
     matches.dedup();
-    (matches, found_verified)
+    matches
 }
 
 /// Search for users by name. Owner-scoped searches resolve managed-agent records
@@ -1706,15 +1708,15 @@ mod tests {
         let profiles = [alice, namesake.clone(), substring];
         for name in ["ALICE", "alice example"] {
             assert_eq!(
-                exact_name_matches(&profiles, name).0,
+                exact_name_matches(&profiles, name),
                 vec![("aa".to_string(), "Alice".to_string())],
                 "{name}"
             );
         }
         // A stale kind:0 name still finds its holder when no one is verified by it.
-        assert_eq!(exact_name_matches(&profiles, "al").0.len(), 1);
+        assert_eq!(exact_name_matches(&profiles, "al").len(), 1);
         let twin = json!({"pubkey": "dd", "display_name": "Alice"});
-        assert_eq!(exact_name_matches(&[namesake, twin], "alice").0.len(), 2);
+        assert_eq!(exact_name_matches(&[namesake, twin], "alice").len(), 2);
     }
 
     #[tokio::test]
@@ -2247,14 +2249,13 @@ mod tests {
             let error = people_named(&client, name).await.unwrap_err().to_string();
             assert!(error.contains("pass their pubkey"), "{name}: {error}");
         }
-        // A verified match on the page still resolves.
+        // A verified match on the page doesn't prove it's the only holder.
         let jd = Keys::generate();
         seed_verified(&relay, &authority, &jd, "jd", 100);
         let events = relay.lock().unwrap().events.clone();
         relay.lock().unwrap().profile_search = Some(json!(events));
-        let found = people_named(&client, "jd").await.unwrap();
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].0, jd.public_key().to_hex());
+        let error = people_named(&client, "jd").await.unwrap_err().to_string();
+        assert!(error.contains("pass their pubkey"), "{error}");
     }
 
     #[tokio::test]
