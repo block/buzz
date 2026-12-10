@@ -85,7 +85,7 @@ async fn stand_in(
     let mut sh = Command::new("sh");
     sh.current_dir(dir.path()).args(["-c", script]);
     let mut found = HashMap::new();
-    let ran = batch(sh, oids, timeout, &mut found).await;
+    let ran = batch(sh, oids, timeout, signer, &mut found).await;
     let pid = std::fs::read_to_string(dir.path().join("pid")).ok();
     (found, ran, pid)
 }
@@ -191,4 +191,58 @@ async fn a_failed_parse_does_not_wait_on_a_full_stdin() {
     assert_ne!(ran.unwrap_err().kind(), io::ErrorKind::TimedOut);
     assert_eq!(found, HashMap::from([(commits[0].0.clone(), key)]));
     assert!(!alive(&pid.unwrap()), "the child is reaped");
+}
+
+static ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A signer that holds the first batch until the test releases it.
+fn held(_: &[u8]) -> Option<String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    CALLS.fetch_add(1, SeqCst);
+    ENTERED.store(true, SeqCst);
+    while !RELEASED.load(SeqCst) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Some("k".into())
+}
+
+#[tokio::test]
+async fn a_timeout_during_verification_keeps_the_batch_in_flight() {
+    use std::sync::atomic::Ordering::SeqCst;
+    // Ten 900 KB objects: two verify batches. The reader hands off the
+    // first, then times out awaiting it at the second handoff while the
+    // signer holds it.
+    let oids: Vec<String> = (0..10).map(|i| format!("{i:040x}")).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let mut sh = Command::new("sh");
+    sh.current_dir(dir.path()).args([
+        "-c",
+        "echo $$ > pid; for o; do printf '%s commit 900000\\n' $o; \
+         head -c 900000 /dev/zero; printf '\\n'; done; exec sleep 30",
+        "sh",
+    ]);
+    sh.args(&oids);
+    // Release the signer only once the reader has timed out and killed
+    // the child, so the timeout fired with the batch still in flight.
+    let pid = dir.path().join("pid");
+    let release = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let killed =
+            || ENTERED.load(SeqCst) && std::fs::read_to_string(&pid).is_ok_and(|p| !alive(&p));
+        while !killed() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        RELEASED.store(true, SeqCst);
+        killed()
+    });
+    let wanted = oids.iter().map(String::as_str).collect();
+    let mut found = HashMap::new();
+    let ran = batch(sh, &wanted, Duration::from_millis(500), held, &mut found).await;
+    assert!(release.join().unwrap(), "released only after the kill");
+    assert_eq!(ran.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    let all: HashMap<_, _> = oids.iter().map(|o| (o.clone(), Some("k".into()))).collect();
+    assert_eq!(found, all, "both batches kept");
+    assert_eq!(CALLS.load(SeqCst), 10, "each object verified once");
 }
