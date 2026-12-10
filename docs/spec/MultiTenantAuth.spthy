@@ -777,8 +777,9 @@ lemma executable_open_auth_registration:
 //
 // Setting: the default build is Enforce with `git_legacy_root_proofs` off.
 // `-D GIT_LEGACY_ROOT` adds the compatibility path that also accepts a
-// repo-root `u`; G1-G4 must still hold there for Desktop handles, because the
-// provider never signs a repo-root `u`.
+// repo-root `u`; G1-G5 must still hold there for Desktop handles, because the
+// provider never signs a repo-root `u`. G6 (relay-side endpoint binding for any
+// key) assumes legacy off and must be falsified under -D GIT_LEGACY_ROOT.
 //
 // Time and the deny map are symbolic. A check emits an action, and a
 // restriction makes the check impossible after the matching expiry or deny.
@@ -989,6 +990,18 @@ lemma git_proofs_within_desktop_handle_scope:
       GitProofsAccepted(eid, pk, host, name, svc, kind, method, a) @ j
     ==> (Ex hd #i. GitProofIssued(eid, hd, pk, host, name, svc, kind, method) @ i & #i < #j)
       | (Ex #k. ClientKeyCompromised(pk) @ k)"
+
+// G6 (relay-side endpoint binding, any key). Every proof the relay accepts is a
+// NIP-98 event over the exact endpoint `u` (tenant host, repo, kind, service)
+// and the request's method. No provider issuance and no honest-key assumption:
+// this covers CI and broad keys too. It assumes `git_legacy_root_proofs` OFF;
+// with -DGIT_LEGACY_ROOT it is falsified (a repo-root GET proof is accepted on
+// every endpoint), and check-tamarin.sh requires that.
+// Seeded errors: MUT_GIT_SVC, MUT_GIT_TENANT_HOST.
+lemma git_relay_endpoint_binding_assumes_legacy_off:
+  "All eid pk host name svc kind method a #j.
+      GitProofsAccepted(eid, pk, host, name, svc, kind, method, a) @ j
+    ==> Ex n. eid = h(< 'kind27235', pk, < 'endpoint', host, name, kind, svc >, method, n >)"
 
 // G2. The provider issues no proof on an expired handle. A proof issued before
 // expiry keeps its own acceptance window at the relay.
