@@ -1599,9 +1599,11 @@ dependencies = [
  "buzz-core",
  "http",
  "launchdarkly-server-sdk",
+ "metrics",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
