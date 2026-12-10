@@ -180,7 +180,6 @@ impl Db {
         sqlx::query("SET LOCAL statement_timeout = '120s'")
             .execute(&mut *tx)
             .await?;
-        // scope-lint: fleet: collect every recorded community for these exact file hashes
         let pairs = sqlx::query_as(
             r#"SELECT sha256 COLLATE "C" AS hash, community_id FROM media_uploaders
                WHERE sha256 = ANY($1) AND (sha256 COLLATE "C", community_id) > ($2, $3)
