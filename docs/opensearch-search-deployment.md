@@ -105,8 +105,8 @@ backfills that community again.
 
 Each index the relay creates is a numbered generation, recorded in the
 deployment-wide `search_index_generations` table: generation `N` is an
-index `buzz-messages-v4-gN-<suffix>`, written only through its own alias
-`buzz-messages-v4-gN-<suffix>-write`. The suffix is random, so neither name
+index `buzz-messages-v5-gN-<suffix>`, written only through its own alias
+`buzz-messages-v5-gN-<suffix>-write`. The suffix is random, so neither name
 is ever reused, not even when a Postgres restore hands out a generation
 number again while the cluster kept that generation's index. A cluster that
 still resolves a deleted index's name for a while (as OpenSearch Serverless
@@ -119,12 +119,13 @@ Backfill progress records the generation it was made for, so a new
 generation backfills every community without clearing the old progress.
 
 The first relay with migration `0113` to hold the indexer lease records the
-index the alias `buzz-messages` points at (such as `buzz-messages-v3`, from
-before generations) as generation 1 and keeps its backfill progress. An
-adopted index of a mapping version the relay does not support is never
-written: indexing stops until an operator
+index the alias `buzz-messages` points at (`buzz-messages-v4` from the last
+relays before generations) as generation 1, at the mapping version its name
+carries, and keeps its backfill progress. Until then relays search
+`buzz-messages-v4`. An adopted index of a mapping version the relay does not
+support is never written: indexing stops until an operator
 [replaces it](#replacing-the-index). With no such index it records
-and creates `buzz-messages-v4-g1-<suffix>`. It also creates a
+and creates `buzz-messages-v5-g1-<suffix>`. It also creates a
 generation an operator recorded with `buzz-admin search-index replace`.
 Nothing else changes generations: when the active generation's index is
 missing, or present without its write alias (created again under its old
@@ -140,7 +141,7 @@ and its `search_index_generations` rows to start over under the new one.
 Every index also carries the alias `buzz-messages`. A relay or
 `buzz-admin deletions` from before generations starts each indexing pass and
 each search purge by checking that this alias points only at its own
-index, such as `buzz-messages-v3`. So it keeps working while generation 1 is that index,
+index, such as `buzz-messages-v4`. So it keeps working while generation 1 is that index,
 and once a later generation exists its passes and purges fail with "alias
 points at ..." instead of writing. One case it does not cover: if the index
 is lost while such a relay holds the indexer lease, that relay creates
@@ -310,7 +311,16 @@ request is still in flight. A lower timeout than a slow cluster needs for
 one bulk request stops indexing; the queue keeps its rows.
 
 The index holds the words of every indexed message, DMs included, so anyone
-who can query the cluster can search them. Limit cluster access to the relays.
+who can query the cluster can search them. From mapping version 5 it also
+stores each message's text in the document's `_source`, so read access to the
+cluster is read access to message text, DMs included: one request returns a
+message as it was last written. Limit cluster access to the relays and
+`buzz-admin`. The text is stored so that an index can be copied (`_reindex`)
+or updated in place (`_update_by_query`) from its own documents, which both
+read `_source`. The relay does not copy indexes yet: every rebuild still
+reads Postgres. Storing the text grows the index by about the size of the
+compressed message text. Searches never ask for it, and the relay re-reads
+every hit from Postgres.
 
 If you stream Postgres changes through logical replication, leave
 `search_outbox` and `search_backfill` out of the publication. Their rows are
@@ -435,7 +445,7 @@ Serverless. Postgres finds it as soon as it is stored.
 
 ## Changing the mapping
 
-The index name carries its mapping version (`buzz-messages-v4-g2-<suffix>`),
+The index name carries its mapping version (`buzz-messages-v5-g2-<suffix>`),
 and each generation keeps the version it was built at. A release that
 introduces mapping version N also reads and writes version N-1, so a relay
 writes each generation in its own shape and searches whichever is active. A
@@ -462,6 +472,19 @@ To move from version N-1 to N:
    promoted and retired. Community deletion, `retire` and `abort` need no
    document shape, so a forgotten N-1 generation can still be purged and
    retired after that release.
+
+**Versions.** This release builds version 5 and also reads and writes
+version 4:
+
+- 4: word parts, accent folding, stems and recency, without prefix subfields.
+  Message text is indexed but left out of `_source`.
+- 5: version 4, keeping the message text in `_source` (see
+  [Operating](#operating) for what that means for cluster access and size).
+  Searches and their results are the same.
+
+A deployment at version 4 keeps searching and indexing its version 4
+generation after upgrading, and changes nothing on its own. Move it to version
+5 with the steps above. A new deployment starts at version 5.
 
 **Rolling back.** Before `promote`, run `abort` first, then roll back the
 release: an older release ignores a `building` generation it cannot write,
@@ -509,8 +532,8 @@ unavailable; rows stay queued, so no write is lost once it is upgraded.
   carried after the new generation's backfill read that message reaches only
   the old index, until the message changes again.
 - **Removed text on disk.** A removed document can no longer be found, but
-  its text stays in the index's files until OpenSearch merges them. The
-  relay does not force that merge.
+  its words, and from version 5 its stored text, stay in the index's files
+  until OpenSearch merges them. The relay does not force that merge.
 
 In the two cases before this one, a search can match text a message no longer has. Every
 hit is re-read from Postgres before it is returned, so that text is never
