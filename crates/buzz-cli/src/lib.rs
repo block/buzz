@@ -3333,7 +3333,7 @@ mod tests {
 
     #[test]
     fn command_inventory_is_stable() {
-        let expected_groups: Vec<&str> = vec![
+        let mut expected_groups: Vec<&str> = vec![
             "agents",
             "auth",
             "canvas",
@@ -3364,6 +3364,11 @@ mod tests {
             "users",
             "workflows",
         ];
+        // `buzz git` runs the Unix remote helper, so it exists only there.
+        if cfg!(unix) {
+            expected_groups.push("git");
+            expected_groups.sort();
+        }
 
         let cmd = Cli::command();
         let mut actual: Vec<String> = cmd

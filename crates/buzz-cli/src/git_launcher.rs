@@ -14,18 +14,11 @@ use std::process::Command;
 use crate::error::CliError;
 use crate::git_carrier::HANDLE_ENV;
 
-/// Variables that carry broad credentials; no Git process ever sees them.
-pub const SCRUBBED: [&str; 9] = [
-    crate::desktop_provider::PROVIDER_ENV,
-    "BUZZ_PRIVATE_KEY",
-    "NOSTR_PRIVATE_KEY",
-    "BUZZ_AUTH_TAG",
-    "BUZZ_API_TOKEN",
-    "BUZZ_ACP_PRIVATE_KEY",
-    "BUZZ_ACP_API_TOKEN",
-    "BUZZ_FEDERATED_IDENTITY_TOKEN",
-    "BUZZ_FEDERATED_IDENTITY_ADAPTER",
-];
+/// Prefixes of the variables that can carry Buzz or Nostr credentials (the
+/// provider pairing, keys, tokens, CI enrollment). Git needs none of them,
+/// so every Git process the launcher starts loses all of them, including
+/// ones added after this was written; `run` then sets only `BUZZ_GIT_HANDLE`.
+const SCRUBBED_PREFIXES: [&str; 2] = ["BUZZ_", "NOSTR_"];
 
 pub const UPLOAD: &str = "git-upload-pack";
 pub const RECEIVE: &str = "git-receive-pack";
@@ -44,12 +37,21 @@ pub struct Target {
 
 /// A Git process with broad credentials scrubbed, run in `dir`.
 pub fn git(dir: &Path) -> Command {
+    scrubbed(dir, std::env::vars_os().map(|(name, _)| name))
+}
+
+/// `git` in `dir`, removing each broad name among `inherited`.
+fn scrubbed(dir: &Path, inherited: impl Iterator<Item = std::ffi::OsString>) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir);
-    for var in SCRUBBED {
-        cmd.env_remove(var);
+    for name in inherited {
+        let broad = name
+            .to_str()
+            .is_none_or(|name| SCRUBBED_PREFIXES.iter().any(|p| name.starts_with(p)));
+        if broad {
+            cmd.env_remove(name);
+        }
     }
-    cmd.env_remove(HANDLE_ENV);
     cmd
 }
 
@@ -231,9 +233,10 @@ fn remote_target(
     }))
 }
 
-/// `GIT_CONFIG_*` entries routing `target` through `git-remote-buzz`.
-pub fn routing(target: &Target) -> Vec<(String, String)> {
-    let key = format!("url.buzz::{}", target.url);
+/// `GIT_CONFIG_*` entries routing `target` to `to`: `buzz::<url>` for
+/// `git-remote-buzz`, or the launcher's own proxy URL.
+pub fn routing(target: &Target, to: &str) -> Vec<(String, String)> {
+    let key = format!("url.{to}");
     let mut entries = vec![(format!("{key}.insteadOf"), target.raw.clone())];
     if target.service == RECEIVE {
         entries.push((format!("{key}.pushInsteadOf"), target.raw.clone()));
@@ -254,21 +257,21 @@ pub fn add_config(cmd: &mut Command, entries: &[(String, String)]) {
     cmd.env("GIT_CONFIG_COUNT", (base + entries.len()).to_string());
 }
 
-/// Confirm Git now contacts `buzz::<url>` for `target`, so a rewrite rule
-/// the launcher did not anticipate fails closed instead of going around it.
-pub fn check_routed(dir: &Path, target: &Target) -> Result<(), CliError> {
+/// Confirm Git now contacts `to` for `target`, so a rewrite rule the
+/// launcher did not anticipate fails closed instead of going around it.
+pub fn check_routed(dir: &Path, target: &Target, to: &str) -> Result<(), CliError> {
     let Some(remote) = &target.remote else {
         return Ok(());
     };
     let mut get = git(dir);
-    add_config(&mut get, &routing(target));
+    add_config(&mut get, &routing(target, to));
     get.args(["remote", "get-url", "--all"]);
     if target.service == RECEIVE {
         get.arg("--push");
     }
     get.arg(remote);
     let routed = output(get)?.unwrap_or_default();
-    if routed != format!("buzz::{}", target.url) {
+    if routed != to {
         return Err(CliError::Usage(format!(
             "could not route remote `{remote}` through Buzz (Git would use {routed})"
         )));
@@ -311,31 +314,43 @@ pub async fn run(args: Vec<String>) -> Result<i32, CliError> {
         .map_err(|e| CliError::Other(format!("no working directory: {e}")))?;
     let mut cmd = git(&dir);
     cmd.args(&args);
-    let mut _helper = None;
+    // Held until Git exits: the CI proxy, or the helper's PATH entry.
+    let mut _carrier: Option<(Option<crate::git_carrier::Proxy>, Option<HelperDir>)> = None;
     if let Some(target) = resolve(&dir, &args)? {
-        check_routed(&dir, &target)?;
         let relay = url::Url::parse(&target.url)
             .map_err(|_| CliError::Usage(format!("invalid repository URL {}", target.url)))?;
         let relay = relay.origin().ascii_serialization();
-        let provider = crate::desktop_provider::discover(&relay)
-            .await?
-            .ok_or_else(|| {
-                CliError::Auth(format!(
-                    "no Buzz desktop acts on {relay}; open Buzz, or run `buzz auth desktop pair`"
-                ))
-            })?;
-        let handle = provider.git_handle(&target.url, target.service).await?;
-        let helper = HelperDir::create()?;
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let mut paths = vec![helper.0.clone()];
-        paths.extend(std::env::split_paths(&path));
-        let path = std::env::join_paths(paths)
-            .map_err(|e| CliError::Other(format!("cannot extend PATH: {e}")))?;
-        let handle = serde_json::to_string(&handle)
-            .map_err(|_| CliError::Other("cannot encode the Git handle".into()))?;
-        cmd.env("PATH", path).env(HANDLE_ENV, handle);
-        add_config(&mut cmd, &routing(&target));
-        _helper = Some(helper);
+        // An enrolled CI agent signs in this process; Git talks to its proxy.
+        if let Some(proxy) = crate::git_ci::start(&target.url, target.service).await? {
+            let to = proxy.local_url();
+            check_routed(&dir, &target, &to)?;
+            let mut entries = routing(&target, &to);
+            entries.extend(proxy.git_config());
+            add_config(&mut cmd, &entries);
+            _carrier = Some((Some(proxy), None));
+        } else {
+            let to = format!("buzz::{}", target.url);
+            check_routed(&dir, &target, &to)?;
+            let provider = crate::desktop_provider::discover(&relay)
+                .await?
+                .ok_or_else(|| {
+                    CliError::Auth(format!(
+                        "no Buzz desktop acts on {relay}; open Buzz, or run `buzz auth desktop pair`"
+                    ))
+                })?;
+            let handle = provider.git_handle(&target.url, target.service).await?;
+            let helper = HelperDir::create()?;
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![helper.0.clone()];
+            paths.extend(std::env::split_paths(&path));
+            let path = std::env::join_paths(paths)
+                .map_err(|e| CliError::Other(format!("cannot extend PATH: {e}")))?;
+            let handle = serde_json::to_string(&handle)
+                .map_err(|_| CliError::Other("cannot encode the Git handle".into()))?;
+            cmd.env("PATH", path).env(HANDLE_ENV, handle);
+            add_config(&mut cmd, &routing(&target, &to));
+            _carrier = Some((None, Some(helper)));
+        }
     }
     let status = cmd
         .status()
@@ -419,7 +434,7 @@ mod tests {
         assert_eq!(push.url, "https://h.example/git/o/fork");
         assert_eq!(push.raw, "https://h.example/git/o/fork");
         assert_eq!(url(d, &["fetch"]).unwrap().0, "https://h.example/git/o/r");
-        check_routed(d, &push).unwrap();
+        check_routed(d, &push, &format!("buzz::{}", push.url)).unwrap();
         // A user pushInsteadOf is resolved, but its rule ties with the route
         // and Git keeps the user's, so the push is refused, not sent around.
         sh(d, &["config", "--unset", "remote.origin.pushurl"]);
@@ -433,7 +448,7 @@ mod tests {
         );
         let push = resolve(d, &args(&["push"])).unwrap().unwrap();
         assert_eq!(push.url, "https://h.example/git/o/mirror");
-        assert!(check_routed(d, &push).is_err());
+        assert!(check_routed(d, &push, &format!("buzz::{}", push.url)).is_err());
     }
 
     #[test]
@@ -549,7 +564,7 @@ mod tests {
         let before = std::fs::read(d.join(".git/config")).unwrap();
         for sub in ["fetch", "push"] {
             let target = resolve(d, &args(&[sub])).unwrap().unwrap();
-            check_routed(d, &target).unwrap();
+            check_routed(d, &target, &format!("buzz::{}", target.url)).unwrap();
         }
         assert_eq!(std::fs::read(d.join(".git/config")).unwrap(), before);
         let mut get = git(d);
@@ -576,20 +591,42 @@ mod tests {
         );
         let target = resolve(d, &args(&["fetch"])).unwrap().unwrap();
         assert_eq!(target.url, "https://elsewhere.example/x");
-        let err = check_routed(d, &target).unwrap_err().to_string();
+        let err = check_routed(d, &target, &format!("buzz::{}", target.url))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("could not route"), "{err}");
     }
 
     #[test]
     fn preflight_and_git_never_see_broad_credentials() {
-        let cmd = git(Path::new("."));
+        // Every name the launcher must keep from Git, including the CI
+        // enrollment and names nobody has invented yet.
+        let broad = [
+            crate::desktop_provider::PROVIDER_ENV,
+            "BUZZ_PRIVATE_KEY",
+            "NOSTR_PRIVATE_KEY",
+            "BUZZ_API_TOKEN",
+            "BUZZ_FEDERATED_IDENTITY_ADAPTER",
+            "BUZZ_FEDERATED_IDENTITY_AGENT_GRANT",
+            "BUZZ_FEDERATED_IDENTITY_AGENT_OWNER",
+            "BUZZ_FEDERATED_IDENTITY_AGENT_ISSUER",
+            "BUZZ_FUTURE_SECRET",
+            "NOSTR_FUTURE_SECRET",
+            HANDLE_ENV,
+        ];
+        let kept = "GIT_TERMINAL_PROMPT";
+        let cmd = scrubbed(Path::new("."), broad.iter().chain([&kept]).map(Into::into));
         let removed: Vec<_> = cmd
             .get_envs()
             .filter(|(_, v)| v.is_none())
             .map(|(k, _)| k.to_string_lossy().into_owned())
             .collect();
-        for var in SCRUBBED.iter().chain([&HANDLE_ENV]) {
-            assert!(removed.iter().any(|r| r == var), "{var}");
+        for name in broad {
+            assert!(removed.iter().any(|r| r == name), "{name} reaches Git");
         }
+        assert!(
+            !removed.iter().any(|r| r == kept),
+            "Git's own settings stay"
+        );
     }
 }
