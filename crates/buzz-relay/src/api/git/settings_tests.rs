@@ -2884,24 +2884,164 @@ mod external_infra {
             "http.extraHeader=Authorization: {}",
             token(&f.member, "GET", &repo_url, None)
         );
-        git(
-            f.scratch.path(),
-            &["-c", &auth, "clone", &repo_url, "clone"],
-        )
-        .await;
+        // Count hydrations on this thread, where the current-thread runtime
+        // also runs the server. A refs-only ls-refs bypasses the hydration
+        // counter by construction, so pack lookups are counted too. Each
+        // snapshot drains the counters: it reads what happened since the last.
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let hydrated = || {
+            let mut counts = (0, 0);
+            for (key, .., value) in snapshotter.snapshot().into_vec() {
+                let metrics_util::debugging::DebugValue::Counter(n) = value else {
+                    continue;
+                };
+                match key.key().name() {
+                    "buzz_git_hydrations_total" => counts.0 += n,
+                    "buzz_git_pack_cache_lookups_total" => counts.1 += n,
+                    _ => {}
+                }
+            }
+            counts
+        };
+        let mut expected = vec!["state"];
+        // (protocol, command, requests, hydrations). v0: advertisement and
+        // pack. v2: capability discovery, ls-refs and pack. Each request has
+        // its own authorized read; only a pack hydrates.
+        hydrated();
+        for (protocol, command, requests, hydrations) in [
+            (2, "ls-remote", 2, 0),
+            (0, "clone", 2, 1),
+            (2, "clone", 3, 1),
+        ] {
+            let version = format!("protocol.version={protocol}");
+            let target = format!("{command}-v{protocol}");
+            let mut args = vec!["-c", &auth, "-c", &version, command, &repo_url];
+            if command == "clone" {
+                args.push(&target);
+            }
+            git(f.scratch.path(), &args).await;
+            let (hydrations_seen, lookups) = hydrated();
+            assert_eq!(
+                (hydrations_seen, lookups > 0),
+                (hydrations, hydrations > 0),
+                "{command} v{protocol}: hydrations, and pack lookups"
+            );
+            expected.extend(std::iter::repeat_n("fetch", requests));
+            assert_eq!(f.reads(&f.member).await, expected, "{command} v{protocol}");
+        }
         server.abort();
-        assert_eq!(
-            f.reads(&f.member).await,
-            ["state", "fetch", "fetch"],
-            "a clone is an advertisement and a pack, each recorded"
-        );
 
         f.state
             .db
             .archive_channel(buzz_db::Scope::Channel(f.tenant.community(), f.channel))
             .await
             .unwrap();
-        assert_eq!(f.reads(&f.member).await, ["state", "fetch", "fetch"]);
+        assert_eq!(f.reads(&f.member).await, expected);
+    }
+
+    /// Pins the documented window: an authorized reader can fetch any object
+    /// still in the packs, commits included, by id until compaction. A branch
+    /// delete leaves its commit, tree and blob in the manifest's packs, no
+    /// longer reachable from any ref, and upload-pack serves each by id.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn objects_a_push_unreferences_stay_fetchable_by_id_until_compaction() {
+        let f = Fixture::new().await;
+        let _ = f.snapshot().await;
+        let source = f.scratch.path().join("source");
+        let id = |spec: &'static str| {
+            let source = source.clone();
+            async move { git(&source, &["rev-parse", spec]).await.trim().to_owned() }
+        };
+        let (commit, tree, blob) = (
+            id("main").await,
+            id("main^{tree}").await,
+            id("main:main.txt").await,
+        );
+        let owner = f.owner.public_key().to_hex();
+        let hydrate = || {
+            super::super::super::hydrate::hydrate_for_write(
+                &f.state.git_store,
+                &f.tenant,
+                &owner,
+                &f.repo,
+                super::super::super::hydrate::HydrationOptions {
+                    pack_cache: &f.state.git_pack_cache,
+                    scratch_dir: f.scratch.path(),
+                    max_pack_bytes: 1024 * 1024,
+                    max_repo_bytes: 2 * 1024 * 1024,
+                },
+            )
+        };
+        let (push, parent) = hydrate().await.unwrap();
+        git(push.path(), &["update-ref", "-d", "refs/heads/main"]).await;
+        assert_eq!(
+            f.land_push(&push, &parent).await,
+            super::super::super::land::Verdict::Landed
+        );
+        // Precondition: the published state no longer reaches the objects,
+        // and its packs still hold them.
+        let (published, _) = hydrate().await.unwrap();
+        let reachable = git(published.path(), &["rev-list", "--all", "--objects"]).await;
+        for oid in [&commit, &tree, &blob] {
+            assert!(!reachable.contains(oid.as_str()), "{oid} is unreferenced");
+            git(published.path(), &["cat-file", "-e", oid]).await;
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        sqlx::query("UPDATE communities SET host = $1 WHERE id = $2")
+            .bind(addr.to_string())
+            .bind(f.tenant.community().as_uuid())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let router = super::super::super::transport::git_router(f.state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let repo_url = format!("http://{addr}/git/{owner}/{}", f.repo);
+        let auth = format!(
+            "http.extraHeader=Authorization: {}",
+            token(&f.member, "GET", &repo_url, None)
+        );
+        git(
+            f.scratch.path(),
+            &[
+                "-c",
+                &auth,
+                "clone",
+                "--filter=blob:none",
+                "--no-checkout",
+                &repo_url,
+                "partial",
+            ],
+        )
+        .await;
+        let partial = f.scratch.path().join("partial");
+        // Each object is absent locally, then fetched by id alone: the blob
+        // and the tree by lazy fetch, the commit by `git fetch <id>`.
+        for (oid, fetch) in [
+            (&blob, vec!["cat-file", "-p"]),
+            (&tree, vec!["cat-file", "-p"]),
+            (&commit, vec!["fetch", "--no-tags", "origin"]),
+        ] {
+            let mut local = tokio::process::Command::new("git");
+            local.current_dir(&partial).args(["cat-file", "-e", oid]);
+            super::super::super::transport::harden_git_env(&mut local);
+            local.env("GIT_NO_LAZY_FETCH", "1");
+            assert!(!local.status().await.unwrap().success(), "{oid} not local");
+            let mut args = vec!["-c", auth.as_str()];
+            args.extend(fetch);
+            args.push(oid);
+            git(&partial, &args).await;
+            git(&partial, &["cat-file", "-e", oid]).await;
+        }
+        assert_eq!(
+            git(&partial, &["cat-file", "-p", &blob]).await,
+            "selected branch\n"
+        );
+        server.abort();
     }
 
     /// Seeds state-for-community, and evidence-for-community as far as the

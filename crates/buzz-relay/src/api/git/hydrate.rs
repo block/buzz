@@ -367,6 +367,49 @@ async fn materialize_manifest(
     }
 
     // Phase 2: install refs and HEAD. After this point, the repo advertises.
+    install_manifest_refs(&path, manifest).await?;
+
+    Ok(HydratedRepo {
+        _tempdir: tempdir,
+        path,
+        hydrated_bytes,
+        hydrated_packs: manifest.packs.len(),
+    })
+}
+
+/// Build a workspace with refs and no objects, for v2 ls-refs on a repo of
+/// branches only: listing branches needs no object lookups, while peeling an
+/// annotated tag would. Initialized in the object format of the refs, which
+/// Git checks against the client's.
+pub(super) async fn materialize_branch_refs(
+    manifest: &Manifest,
+    scratch_dir: &Path,
+) -> Result<HydratedRepo, HydrateError> {
+    let tempdir = TempDir::new_in(scratch_dir)
+        .map_err(|e| HydrateError::Hydrate(format!("tempdir in {scratch_dir:?}: {e}")))?;
+    let path = tempdir.path().to_path_buf();
+    let sha256 = manifest.refs.values().any(|oid| oid.len() == 64);
+    let format = if sha256 { "sha256" } else { "sha1" };
+    run_git(
+        &path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            &format!("--object-format={format}"),
+        ],
+    )
+    .await?;
+    install_manifest_refs(&path, manifest).await?;
+    Ok(HydratedRepo {
+        _tempdir: tempdir,
+        path,
+        hydrated_bytes: 0,
+        hydrated_packs: 0,
+    })
+}
+
+async fn install_manifest_refs(path: &Path, manifest: &Manifest) -> Result<(), HydrateError> {
     for (refname, oid) in &manifest.refs {
         // Defensive: refuse any ref name that escapes the repo or contains
         // null/newline. The writer should already have sanitized; double-check
@@ -404,12 +447,7 @@ async fn materialize_manifest(
         .await
         .map_err(|e| HydrateError::Hydrate(format!("write HEAD: {e}")))?;
 
-    Ok(HydratedRepo {
-        _tempdir: tempdir,
-        path,
-        hydrated_bytes,
-        hydrated_packs: manifest.packs.len(),
-    })
+    Ok(())
 }
 
 pub(super) async fn install_or_generate_idx(
@@ -552,6 +590,56 @@ mod tests {
                 .trim(),
             "ref: refs/heads/main"
         );
+    }
+
+    /// The refs-only workspace answers v2 ls-refs in the manifest's object
+    /// format: Git refuses a client whose format differs from the repo's.
+    #[tokio::test]
+    async fn branch_refs_answer_ls_refs_in_their_object_format() {
+        for (format, width) in [("sha1", 40), ("sha256", 64)] {
+            let oid = "a".repeat(width);
+            let manifest = Manifest {
+                version: crate::api::git::manifest::MANIFEST_VERSION,
+                head: "refs/heads/main".into(),
+                refs: BTreeMap::from([("refs/heads/main".into(), oid.clone())]),
+                packs: Vec::new(),
+                parent: None,
+                published_at: Some(1),
+            };
+            let scratch = TempDir::new().unwrap();
+            let repo = materialize_branch_refs(&manifest, scratch.path())
+                .await
+                .unwrap();
+            let mut git = Command::new("git");
+            git.env_clear()
+                .env("PATH", std::env::var("PATH").unwrap_or_default())
+                .env("GIT_PROTOCOL", "version=2")
+                .args(["upload-pack", "--stateless-rpc"])
+                .arg(repo.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = git.spawn().unwrap();
+            let request = format!(
+                "0014command=ls-refs\n{:04x}object-format={format}\n0001000csymrefs\n0000",
+                format.len() + 19
+            );
+            use tokio::io::AsyncWriteExt;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(request.as_bytes()).await.unwrap();
+            drop(stdin);
+            let output = child.wait_with_output().await.unwrap();
+            assert!(
+                output.status.success(),
+                "{format}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let listed = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                listed.contains(&format!("{oid} refs/heads/main")),
+                "{format}: {listed}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -273,6 +273,19 @@ These reads produce no `git_read` entry:
 Other logging may also see these reads. The audit log is the record this
 document describes.
 
+### What a fetch can return
+
+Upload-pack speaks Git protocol v2 when the client asks for it, and accepts
+two partial-clone filters, `blob:none` and `tree:0`. It refuses every other
+filter. A partial clone fetches deferred blobs later, by id, and each of
+those fetches is a separate read that is decided and recorded.
+
+An authorized reader can fetch any object still in the packs, commits
+included, by id until compaction. Force-push is not a purge. A force-push or
+a branch delete removes refs, but the manifest keeps the earlier packs until
+compaction rebuilds them from the current refs. Removing content that has
+landed is an operator action.
+
 ### NIP-34 ancestry limit
 
 The relay follows at most 16 links to resolve the audience of a NIP-34

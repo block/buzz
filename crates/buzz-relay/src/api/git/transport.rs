@@ -39,8 +39,8 @@ use super::cas_publish::{
 };
 use super::hook::install_hook;
 use super::hydrate::{
-    hydrate_loaded_for_write, hydrate_manifest_for_read, HydrateError, HydratedRepo,
-    HydrationOptions,
+    hydrate_loaded_for_write, hydrate_manifest_for_read, materialize_branch_refs, HydrateError,
+    HydratedRepo, HydrationOptions,
 };
 use crate::state::AppState;
 use buzz_core::TenantContext;
@@ -1110,9 +1110,9 @@ fn pkt_line(out: &mut Vec<u8>, payload: &[u8]) {
 }
 
 /// Build the **complete** `info/refs` HTTP body for `git-upload-pack` directly
-/// from the published manifest — no hydrate, no subprocess. Byte-compatible
-/// with `git upload-pack --advertise-refs` for the branches-only case that
-/// [`fast_path_eligible`] gates on.
+/// from the published manifest — no hydrate, no subprocess. For v0,
+/// byte-compatible with `git upload-pack --advertise-refs` for the
+/// branches-only case that [`fast_path_eligible`] gates on.
 ///
 /// Protocol v2 advertises only capabilities here. Its `ls-refs` command is
 /// handled by the upload-pack RPC. The v0 layout is:
@@ -1478,6 +1478,31 @@ fn decode_git_request_body(
     Body::from_stream(capped)
 }
 
+/// Recognize stock Git's first ls-refs packet across HTTP chunk boundaries.
+/// Replay every byte to Git, which still parses the entire command and its
+/// arguments. Other packet layouts take the ordinary upload-pack path.
+async fn peek_ls_refs(body: Body) -> Result<(Body, bool), Response> {
+    use futures_util::TryStreamExt;
+    use tokio::io::AsyncReadExt;
+    use tokio_util::io::{ReaderStream, StreamReader};
+
+    const COMMAND: &[u8] = b"0014command=ls-refs\n";
+    let mut reader = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
+    let mut prefix = Vec::with_capacity(COMMAND.len());
+    tokio::time::timeout(
+        INFO_REFS_TIMEOUT,
+        (&mut reader)
+            .take(COMMAND.len() as u64)
+            .read_to_end(&mut prefix),
+    )
+    .await
+    .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "git request timed out").into_response())?
+    .map_err(|_| (StatusCode::BAD_REQUEST, "could not read git request").into_response())?;
+    let ls_refs = prefix == COMMAND;
+    let reader = std::io::Cursor::new(prefix).chain(reader);
+    Ok((Body::from_stream(ReaderStream::new(reader)), ls_refs))
+}
+
 /// `POST /git/{owner}/{repo}/git-upload-pack`
 ///
 /// Handles clone/fetch — client sends wants/haves, server sends pack data.
@@ -1523,18 +1548,38 @@ pub async fn upload_pack(
         || super::land::committed_for_read(state.as_ref(), &auth.tenant, &repo),
     )
     .await?;
-    let repo = match hydrate_manifest_for_read(
-        &state.git_store,
-        committed.map(|(_, manifest)| manifest),
-        HydrationOptions {
-            pack_cache: &state.git_pack_cache,
-            scratch_dir: &state.config.git_repo_path,
-            max_pack_bytes: state.config.git_max_pack_bytes,
-            max_repo_bytes: state.config.git_max_repo_bytes,
-        },
-    )
-    .await
+    let Some((_, manifest)) = committed else {
+        return Err((StatusCode::NOT_FOUND, "repository not found").into_response());
+    };
+    let (body, refs_only) = if protocol_v2
+        && fast_path_eligible(&manifest)
+        && manifest
+            .refs
+            .keys()
+            .all(|name| name.starts_with("refs/heads/"))
     {
+        peek_ls_refs(body).await?
+    } else {
+        (body, false)
+    };
+    let repo = if refs_only {
+        materialize_branch_refs(&manifest, &state.config.git_repo_path)
+            .await
+            .map(Some)
+    } else {
+        hydrate_manifest_for_read(
+            &state.git_store,
+            Some(manifest),
+            HydrationOptions {
+                pack_cache: &state.git_pack_cache,
+                scratch_dir: &state.config.git_repo_path,
+                max_pack_bytes: state.config.git_max_pack_bytes,
+                max_repo_bytes: state.config.git_max_repo_bytes,
+            },
+        )
+        .await
+    };
+    let repo = match repo {
         Ok(Some(repo)) => repo,
         Ok(None) => return Err((StatusCode::NOT_FOUND, "repository not found").into_response()),
         Err(e) => return Err(hydrate_error_to_response(&params.owner, &params.repo, e)),
@@ -5121,6 +5166,33 @@ mod track_c_tests {
         }));
         headers.append("git-protocol", "version=2".parse().unwrap());
         assert!(!requested_git_v2(&headers));
+    }
+
+    #[tokio::test]
+    async fn ls_refs_peek_replays_fragmented_request_bytes() {
+        use bytes::Bytes;
+
+        for (command, ls_refs) in [
+            (b"0014command=ls-refs\n".as_slice(), true),
+            (b"0012command=fetch\n", false),
+        ] {
+            let (first, rest) = command.split_at(6);
+            let chunks = [
+                Bytes::copy_from_slice(first),
+                Bytes::copy_from_slice(rest),
+                Bytes::from_static(b"0000"),
+            ];
+            let expected = chunks.concat();
+            let body = Body::from_stream(futures_util::stream::iter(
+                chunks.into_iter().map(Ok::<_, std::io::Error>),
+            ));
+            let (body, recognized) = peek_ls_refs(body).await.unwrap();
+            assert_eq!(recognized, ls_refs);
+            assert_eq!(
+                axum::body::to_bytes(body, expected.len()).await.unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
