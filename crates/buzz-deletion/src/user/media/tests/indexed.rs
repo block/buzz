@@ -65,7 +65,7 @@ async fn partial_failure_retains_only_unfinished_files_and_retries_receipts_last
         storage.object(format!("{hash}.png"), ObjectVersionKind::Object);
         storage.object(format!("{hash}.thumb.webp"), ObjectVersionKind::Object);
     }
-    *storage.fail_delete.borrow_mut() = Some(format!("{}.png", hashes[1]));
+    storage.fail_delete.push(format!("{}.png", hashes[1]));
     let mut output = Vec::new();
     let error = run_handler_with_inventory(
         &db,
@@ -91,12 +91,72 @@ async fn partial_failure_retains_only_unfinished_files_and_retries_receipts_last
         .borrow()
         .iter()
         .any(|e| e.key.starts_with("_uploads/") && e.key.contains(&hashes[1])));
-    storage.fail_delete.borrow_mut().take();
+    storage.fail_delete.clear();
     let result = execute(&db, &storage).await.unwrap();
     assert_eq!(result["deleted_versions"], 2);
     assert!(storage.entries.borrow().is_empty());
     // The first hash still has audit evidence. Empty listings permit cleanup.
     assert_eq!(&db.removed.borrow()[1..], hashes);
+}
+
+#[tokio::test]
+async fn delete_errors_are_reported_after_all_pages_finish() {
+    let page_size = usize::from(PAGE_SIZE);
+    let hashes: Vec<_> = (0..page_size + 2).map(|n| format!("{n:064x}")).collect();
+    let failed = [&hashes[0], &hashes[page_size]];
+    let success = &hashes[page_size + 1];
+    let community = uuid::Uuid::from_u128(1);
+    let db = FakeDb {
+        candidates: hashes.clone(),
+        shared: hashes[1..page_size].to_vec(),
+        communities: [failed[0], failed[1], success]
+            .into_iter()
+            .map(|hash| (hash.clone(), community))
+            .collect(),
+        ..Default::default()
+    };
+    let mut storage = FakeStorage::default();
+    for hash in [failed[0], failed[1], success] {
+        storage.object(format!("{hash}.png"), ObjectVersionKind::Object);
+        storage.upload(hash, ALICE, 1);
+    }
+    storage.fail_delete = failed.map(|hash| format!("{hash}.png")).into();
+    let mut output = Vec::new();
+    let error = run_handler_with_inventory(
+        &db,
+        &storage,
+        ALICE,
+        true,
+        &mut output,
+        Inventory::new().await.unwrap(),
+        DiscoveryOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("media deletion failed for 2 files"));
+    let report: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["summary"]["failed_files"], 2);
+    assert_eq!(report["summary"]["selected_files"], hashes.len());
+    for index in [0, page_size] {
+        let hash = &hashes[index];
+        assert_eq!(report["files"][index]["file_hash"], *hash);
+        assert!(report["files"][index]["storage_error"].is_string());
+        assert!(!db.removed.borrow().contains(hash));
+        assert!(storage.entries.borrow().iter().any(|entry| {
+            entry
+                .key
+                .starts_with(&format!("_uploads/{community}/{hash}/"))
+        }));
+    }
+    assert!(db.removed.borrow().contains(success));
+    assert_eq!(report["files"][page_size + 1]["deleted_versions"], 2);
+    assert!(storage
+        .entries
+        .borrow()
+        .iter()
+        .all(|entry| !entry.key.contains(success)));
 }
 
 #[tokio::test]

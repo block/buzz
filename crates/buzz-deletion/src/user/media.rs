@@ -618,7 +618,7 @@ mod tests {
         bodies: BTreeMap<String, Vec<u8>>,
         deleted: RefCell<Vec<ObjectVersionEntry>>,
         batches: RefCell<Vec<usize>>,
-        fail_delete: RefCell<Option<String>>,
+        fail_delete: Vec<String>,
         fail_second_pass: bool,
         passes: RefCell<Vec<String>>,
     }
@@ -721,7 +721,7 @@ mod tests {
             Ok(errors)
         }
         async fn delete(&self, entry: &ObjectVersionEntry) -> Result<()> {
-            if self.fail_delete.borrow().as_deref() == Some(entry.key.as_str()) {
+            if self.fail_delete.contains(&entry.key) {
                 bail!("injected deletion failure");
             }
             self.deleted.borrow_mut().push(entry.clone());
@@ -806,7 +806,7 @@ mod tests {
         media.object(format!("{hash}.png"), ObjectVersionKind::Object);
         let thumb = format!("{hash}.thumb.webp");
         media.object(thumb.clone(), ObjectVersionKind::Object);
-        *media.fail_delete.borrow_mut() = Some(thumb);
+        media.fail_delete.push(thumb);
         assert!(run_handler(&db, &media, ALICE, true, &mut Vec::new())
             .await
             .is_err());
@@ -816,7 +816,7 @@ mod tests {
             .borrow()
             .iter()
             .any(|v| v.key == claim && v.kind == ObjectVersionKind::Object));
-        *media.fail_delete.borrow_mut() = None;
+        media.fail_delete.clear();
         let result = run_handler(&db, &media, ALICE, true, &mut Vec::new())
             .await
             .unwrap();

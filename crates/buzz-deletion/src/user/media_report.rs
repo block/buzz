@@ -119,9 +119,6 @@ pub(super) async fn execute(
             deleted_versions += handled;
             after = hash;
         }
-        if failure.is_some() {
-            break;
-        }
     }
     let mut summary = json!({"mode": mode, "storage_versions_inspected": inventory.storage_versions_inspected, "selected_files": selected,
         "kept_files": kept, "deleted_versions": deleted_versions});
