@@ -325,11 +325,7 @@ fn content_tags(
     }
     refuse(fixes).map(|()| found)
 }
-/// The members whose names read in any case at `at` up to a word boundary,
-/// and whether a verified name reads there: every holder of the longest
-/// verified name, then every holder of the longest name of any kind. A
-/// verified member's kind:0 name is self-asserted, so it counts only where
-/// no verified name reads.
+
 /// Every member's names bucketed by first folded character, and the folded
 /// verified usernames, built once per send for the refusal hints.
 struct Hints<'m> {
@@ -337,6 +333,7 @@ struct Hints<'m> {
     usernames: HashSet<String>,
 }
 
+/// `text` lowercased character by character, as `ci_len` compares it.
 fn fold(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
@@ -367,6 +364,11 @@ impl<'m> Hints<'m> {
     }
 }
 
+/// The members whose names read in any case at `at` up to a word boundary,
+/// and whether a verified name reads there: every holder of the longest
+/// verified name, then every holder of the longest name of any kind. A
+/// verified member's kind:0 name is self-asserted, so it counts only where
+/// no verified name reads.
 fn suggestions<'m>(content: &str, at: usize, hints: &Hints<'m>) -> (Vec<&'m Member>, bool) {
     let bucket = mention_render::first_folded(&content[at..])
         .and_then(|first| hints.names_by_first.get(&first))
