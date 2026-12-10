@@ -90,6 +90,8 @@ pub struct MessageKey {
 /// `attempts` already counts this attempt and fences its settlement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedMessage {
+    /// The destination came from the provider and needs a membership check before posting.
+    pub caller_selected: bool,
     /// A managed registration must publish as its bound agent in either routing mode.
     pub required_author: Option<nostr::PublicKey>,
     /// Set once the message's group has an accepted first message.

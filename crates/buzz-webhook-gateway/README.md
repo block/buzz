@@ -281,8 +281,12 @@ For caller-selected routing, set `delivery_mode` to `caller_selects_channel`,
 `{"destination_channel_id":"d14c01c8-aa35-4e30-8c73-85ffe089f35a","message":"Build passed"}`
 queues one message with that channel's `h` tag. Subscriptions are ignored in
 this mode. A missing value, non-string, malformed UUID or nil UUID fails the
-delivery and records the error in its timeline. The relay checks posting
-permission when the gateway submits the message.
+delivery and records the error in its timeline. Before posting, the gateway
+checks whether the registered agent belongs to that channel. If absent, it
+submits a signed NIP-29 join request (kind 9021) as the agent. The relay's
+ordinary self-join and posting rules apply. A private channel therefore needs
+to invite the agent first. A refused join fails the message. Transient
+failures retry through the outbox.
 
 Caller-selected routing requires a source-agent registration. In both routing modes,
 a registered integration publishes with its bound agent’s key. The person who
@@ -306,6 +310,12 @@ The gateway sends JSON POST requests relative to the configured directory:
 | `sign-message` | `agent_pubkey`, `channel_id`, Unix-seconds `created_at`, and `post: {content, operation_id}` | `post: {event_id, event_json}` where `event_json` is the serialized signed event |
 | `relay-assertion` | `agent_pubkey`, `community_url` (canonical WebSocket origin) | `assertion` containing the agent's NIP-FI bearer token |
 | `sign-relay-auth` | `agent_pubkey`, `community_url`, `challenge` | `event_id` and `event_json` for the signed NIP-42 challenge |
+
+For a missing membership, the gateway sends `sign-message` with
+`agent_pubkey`, `channel_id`, `created_at` and `"join": {}`. The custodian
+returns the signed event under `join`. The event must be an empty kind 9021
+with exactly one `h` tag naming the requested channel. Remote custodians need
+this operation to support joining provider-selected destinations.
 
 The post carries a channel `h` tag and a `nonce` containing the operation UUID
 or its lowercase SHA-256 digest. Grouped replies also send `post.root_event_id`.

@@ -587,6 +587,7 @@ impl OutboxStore for MemoryStore {
             row.next_attempt_at = Some(now + lease);
             let signed_at = *row.signed_at.get_or_insert(now);
             claimed.push(ClaimedMessage {
+                caller_selected: row.required_author.is_some(),
                 signed_event: row.signed_event.clone(),
                 required_author: row.required_author.or(source_agent),
                 follow_up,

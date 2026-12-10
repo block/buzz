@@ -218,10 +218,55 @@ impl Sender {
             let error = "signed event could not be journaled under this claim".into();
             return self.retry_or_fail(message, None, error, None);
         }
+        if message.caller_selected {
+            if let Err(outcome) = self
+                .ensure_membership(message, &events, pubkey, &author)
+                .await
+            {
+                return outcome;
+            }
+        }
         let event_id = event.id.to_hex();
         let started = std::time::Instant::now();
         let result = self.client.submit(&events, &event, &author).await;
         self.submitted(message, event_id, result, started.elapsed().as_secs_f64())
+    }
+
+    /// A provider-selected channel may accept posts from nonmembers, so
+    /// check membership before publishing even when a post would succeed.
+    async fn ensure_membership(
+        &self,
+        message: &ClaimedMessage,
+        events: &Url,
+        agent: nostr::PublicKey,
+        author: &Identity,
+    ) -> Result<(), ForwardOutcome> {
+        let mut count = events.clone();
+        count.set_path("/count");
+        let retry = |reason| self.retry_or_fail(message, None, reason, None);
+        if self
+            .client
+            .is_member(&count, message.channel_id, agent, author)
+            .await
+            .map_err(retry)?
+        {
+            return Ok(());
+        }
+        let at = nostr::Timestamp::from_secs((self.now)().timestamp().max(0) as u64);
+        let join = author
+            .sign_join(message.channel_id, at)
+            .await
+            .map_err(|e| match e {
+                SignerError::Unavailable(_) => retry(e.to_string()),
+                SignerError::Unconfigured(_) => failed(None, e.to_string()),
+            })?;
+        match self.client.submit(events, &join, author).await {
+            SubmitResult::Accepted => Ok(()),
+            SubmitResult::Rejected(reason) => {
+                Err(failed(None, format!("channel join rejected: {reason}")))
+            }
+            SubmitResult::Retry(reason) => Err(retry(format!("channel join: {reason}"))),
+        }
     }
 
     /// Sign the message as `author`.

@@ -26,12 +26,90 @@ async fn custody(keys: &Keys, admissions: usize) -> (RemoteSigner, tokio::task::
                 }
             }),
         )
+        .route(
+            "/sign-message",
+            post(
+                |State(c): State<Custodian>, Json(request): Json<Value>| async move {
+                    assert_eq!(request["agent_pubkey"], c.keys.public_key().to_hex());
+                    assert_eq!(request["join"], json!({}));
+                    assert!(request.get("post").is_none() && request.get("edit").is_none());
+                    let channel: Uuid =
+                        serde_json::from_value(request["channel_id"].clone()).unwrap();
+                    let at = Timestamp::from_secs(request["created_at"].as_u64().unwrap());
+                    let event = buzz_sdk::build_join(channel)
+                        .unwrap()
+                        .custom_created_at(at)
+                        .sign_with_keys(&c.keys)
+                        .unwrap();
+                    Json(json!({"join": response(event)}))
+                },
+            ),
+        )
         .with_state(Custodian {
             keys: keys.clone(),
             signs: Arc::default(),
         });
     let task = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
     (RemoteSigner::new(base, false).unwrap(), task)
+}
+
+#[tokio::test]
+async fn directed_delivery_counts_membership_and_submits_a_custodied_join() {
+    let keys = Keys::generate();
+    let agent = keys.public_key();
+    let channel = Uuid::new_v4();
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/events", relay.local_addr().unwrap())).unwrap();
+    let (remote, server) = custody(&keys, 1).await;
+    let author = Identity::Remote {
+        agent,
+        custodian: remote,
+    };
+    let client = NetworkRelayClient::new().unwrap();
+    let peer = async {
+        let mut ws = admit(&relay).await;
+        let frame = read(&mut ws).await;
+        assert_eq!(frame[0], "COUNT");
+        assert_eq!(
+            frame[2],
+            json!({"kinds":[39002],"#d":[channel],"#p":[agent]})
+        );
+        ws.send(Message::text(
+            json!(["COUNT", frame[1], {"count":0}]).to_string(),
+        ))
+        .await
+        .unwrap();
+        let frame = read(&mut ws).await;
+        assert_eq!(frame[0], "EVENT");
+        let join: Event = serde_json::from_value(frame[1].clone()).unwrap();
+        join.verify().unwrap();
+        assert_eq!(join.pubkey, agent);
+        assert_eq!(join.kind.as_u16(), 9021);
+        assert_eq!(
+            join.tags.first().unwrap().as_slice(),
+            ["h", &channel.to_string()]
+        );
+        ws.send(Message::text(json!(["OK", join.id, true, ""]).to_string()))
+            .await
+            .unwrap();
+    };
+    let gateway = async {
+        assert!(!client
+            .is_member(&url.join("/count").unwrap(), channel, agent, &author)
+            .await
+            .unwrap());
+        let join = author.sign_join(channel, Timestamp::now()).await.unwrap();
+        assert_eq!(
+            client.submit(&url, &join, &author).await,
+            SubmitResult::Accepted
+        );
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(peer, gateway);
+    })
+    .await
+    .unwrap();
+    server.abort();
 }
 
 /// A single relay peer serves the real subscription source, two simultaneous

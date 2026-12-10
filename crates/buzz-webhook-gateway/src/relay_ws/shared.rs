@@ -147,6 +147,7 @@ struct Route {
 
 enum Command {
     Request {
+        verb: &'static str,
         wire: String,
         route: Route,
         filters: Vec<Value>,
@@ -198,12 +199,26 @@ impl SharedSession {
     }
 
     pub(super) fn request(&mut self, id: &str, filters: Vec<Value>) -> Result<(), WsClientError> {
+        self.route_request("REQ", id, filters)
+    }
+
+    pub(crate) fn count(&mut self, id: &str, filter: Value) -> Result<(), WsClientError> {
+        self.route_request("COUNT", id, vec![filter])
+    }
+
+    fn route_request(
+        &mut self,
+        verb: &'static str,
+        id: &str,
+        filters: Vec<Value>,
+    ) -> Result<(), WsClientError> {
         let wire = self
             .ids
             .entry(id.to_owned())
             .or_insert_with(|| Uuid::new_v4().to_string())
             .clone();
         self.queue(Command::Request {
+            verb,
             wire,
             route: Route {
                 name: id.to_owned(),
@@ -221,7 +236,7 @@ impl SharedSession {
         Ok(())
     }
 
-    pub(super) async fn next(&mut self) -> Result<RelayMessage, WsClientError> {
+    pub(crate) async fn next(&mut self) -> Result<RelayMessage, WsClientError> {
         tokio::select! {
             biased;
             _ = self.commands.closed() => Err(WsClientError::ConnectionClosed),
@@ -271,6 +286,7 @@ impl Pending {
         }
         match command {
             Command::Request {
+                verb,
                 wire,
                 route,
                 filters,
@@ -282,7 +298,7 @@ impl Pending {
                     };
                     return route.deliver(closed);
                 }
-                let mut frame = vec![json!("REQ"), json!(wire)];
+                let mut frame = vec![json!(verb), json!(wire)];
                 frame.extend(filters);
                 self.routes.insert(wire, route);
                 send(connection, Value::Array(frame)).await
@@ -308,6 +324,14 @@ impl Pending {
             RelayMessage::Ok(ok) => {
                 if let Some((_, receipt)) = self.receipts.remove(&ok.event_id) {
                     let _ = receipt.reply.send(ok.clone());
+                }
+            }
+            RelayMessage::Count {
+                subscription_id, ..
+            } => {
+                if let Some(route) = self.routes.remove(subscription_id) {
+                    subscription_id.clone_from(&route.name);
+                    route.deliver(message)?;
                 }
             }
             RelayMessage::Event {

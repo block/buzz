@@ -123,7 +123,12 @@ async fn exercise(store: Arc<dyn Store>) {
     }
     assert_eq!(fanout.run_once().await.unwrap(), 6);
     assert_eq!(fanout.run_once().await.unwrap(), 0);
-    let relay = FakeRelay::new(vec![SubmitResult::Accepted, SubmitResult::Accepted]);
+    let relay = FakeRelay::new(vec![SubmitResult::Accepted; 3]);
+    relay
+        .memberships
+        .lock()
+        .unwrap()
+        .extend([(first, false), (second, true)]);
     let mut sender = Forwarder {
         store: store.clone(),
         client: relay.clone(),
@@ -137,19 +142,48 @@ async fn exercise(store: Arc<dyn Store>) {
     {
         let seen = relay.seen.lock().unwrap();
         let mut expected = std::collections::HashSet::from([first.to_string(), second.to_string()]);
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 3);
+        let mut joined_first = false;
         for (_, event, request_key) in seen.iter() {
             event.verify().unwrap();
             assert_eq!(
                 (*request_key, event.pubkey),
                 (agent.public_key(), agent.public_key())
             );
+            if event.kind.as_u16() == 9021 {
+                assert_eq!(
+                    event.tags.first().unwrap().as_slice(),
+                    ["h", &first.to_string()]
+                );
+                assert!(!joined_first);
+                joined_first = true;
+                continue;
+            }
+            if event.tags.first().unwrap().content() == Some(first.to_string().as_str()) {
+                assert!(joined_first, "join before posting");
+            }
             assert_eq!(event.content, message);
             assert_eq!(event.kind, CHANNEL_MESSAGE_KIND);
             let h = event.tags.iter().find(|t| t.as_slice()[0] == "h").unwrap();
             assert!(expected.remove(&h.as_slice()[1]));
         }
         assert!(expected.is_empty());
+    }
+    // A refused self-join cannot fall through to a post (even where
+    // the relay would allow a nonmember to post).
+    relay.responses.lock().unwrap().push(SubmitResult::Rejected(
+        "restricted: channel is private".into(),
+    ));
+    store
+        .insert_delivery(delivery("join-refused", payload(first)))
+        .await
+        .unwrap();
+    assert_eq!(fanout.run_once().await.unwrap(), 1);
+    assert_eq!(sender.run_once().await.unwrap(), 1);
+    {
+        let seen = relay.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.last().unwrap().1.kind.as_u16(), 9021);
     }
     // The configured key cannot use its own posting rights for this agent.
     store
@@ -159,7 +193,7 @@ async fn exercise(store: Arc<dyn Store>) {
     assert_eq!(fanout.run_once().await.unwrap(), 1);
     sender.signer = Arc::new(GatewayKeySigner::new(Keys::generate()));
     assert_eq!(sender.run_once().await.unwrap(), 1);
-    assert_eq!(relay.seen.lock().unwrap().len(), 2);
+    assert_eq!(relay.seen.lock().unwrap().len(), 4);
     assert!(relay.asked.lock().unwrap().is_empty());
     let mut unbound_delivery = delivery("unbound", payload(first));
     unbound_delivery.integration_id = unbound_id;
@@ -189,11 +223,11 @@ async fn exercise(store: Arc<dyn Store>) {
         )
         .await
         .unwrap();
-    assert_eq!(timeline.len(), 8);
+    assert_eq!(timeline.len(), 9);
     for row in timeline {
         match row.delivery_id.as_str() {
             "first" | "second" => assert_eq!(row.messages.accepted, 1),
-            "wrong-signer" => assert_eq!(row.messages.failed, 1),
+            "wrong-signer" | "join-refused" => assert_eq!(row.messages.failed, 1),
             _ => {
                 assert_eq!(row.state, DeliveryState::Failed);
                 assert!(row.last_error.is_some());

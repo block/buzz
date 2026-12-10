@@ -163,6 +163,8 @@ impl OutboxStore for PostgresStore {
                 None => None,
             };
             Ok(ClaimedMessage {
+                // Only directed messages snapshot source_agent on the outbox row.
+                caller_selected: row.try_get::<Option<String>, _>("source_agent")?.is_some(),
                 required_author: super::public_key_column(&row, "required_author")?,
                 follow_up,
                 signed_event: row.try_get::<Option<sqlx::types::Json<nostr::Event>>, _>("signed_event")?.map(|j| j.0),
@@ -287,6 +289,15 @@ mod postgres_tests {
 
     #[async_trait]
     impl RelayClient for AcceptingRelay {
+        async fn is_member(
+            &self,
+            _: &Url,
+            _: Uuid,
+            _: nostr::PublicKey,
+            _: &Identity,
+        ) -> Result<bool, String> {
+            Ok(true)
+        }
         async fn submit(&self, url: &Url, event: &Event, _: &Identity) -> SubmitResult {
             self.0.lock().unwrap().push((url.clone(), event.clone()));
             SubmitResult::Accepted

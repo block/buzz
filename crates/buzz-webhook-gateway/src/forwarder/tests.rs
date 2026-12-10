@@ -16,6 +16,7 @@ fn t0() -> DateTime<Utc> {
 
 fn claimed(attempts: i32, subscription_id: Uuid) -> ClaimedMessage {
     ClaimedMessage {
+        caller_selected: false,
         signed_event: None,
         required_author: None,
         follow_up: None,
@@ -143,6 +144,7 @@ fn relay_url_uses_scheme_host_and_endpoint() {
 type Seen = (Url, Event, PublicKey);
 
 struct FakeRelay {
+    memberships: Mutex<std::collections::HashMap<Uuid, bool>>,
     responses: Mutex<Vec<SubmitResult>>,
     lookups: Mutex<Vec<LookupResult>>,
     seen: Mutex<Vec<Seen>>,
@@ -156,6 +158,7 @@ impl FakeRelay {
 
     fn with_lookups(responses: Vec<SubmitResult>, lookups: Vec<LookupResult>) -> Arc<Self> {
         Arc::new(Self {
+            memberships: Mutex::default(),
             responses: Mutex::new(responses),
             lookups: Mutex::new(lookups),
             seen: Mutex::default(),
@@ -175,6 +178,21 @@ fn next<T>(scripted: &Mutex<Vec<T>>, otherwise: T) -> T {
 
 #[async_trait]
 impl RelayClient for FakeRelay {
+    async fn is_member(
+        &self,
+        url: &Url,
+        channel: Uuid,
+        _: PublicKey,
+        _: &Identity,
+    ) -> Result<bool, String> {
+        assert_eq!(url.path(), "/count");
+        Ok(*self
+            .memberships
+            .lock()
+            .unwrap()
+            .get(&channel)
+            .expect("unexpected membership check"))
+    }
     async fn submit(&self, url: &Url, event: &Event, author: &Identity) -> SubmitResult {
         let request_signer = match author {
             Identity::Local(signer) => signer.get_public_key().await.unwrap(),
