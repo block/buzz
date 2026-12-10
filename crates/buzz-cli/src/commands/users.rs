@@ -585,9 +585,24 @@ async fn search_profiles(
     client: &BuzzClient,
     query: &str,
 ) -> Result<Vec<serde_json::Value>, CliError> {
-    Ok(show_verified_names(
-        find_profiles(client, query, false).await?.0,
-    ))
+    let (mut profiles, searched) = find_profiles(client, query, false).await?;
+    // A search for fewer words keeps only the names holding the whole query.
+    if searched.query != query.trim() {
+        let lower = query.trim().to_lowercase();
+        profiles.retain(|profile| {
+            [
+                "/name",
+                "/display_name",
+                "/verified/display_name",
+                "/verified/username",
+                "/verified/full_name",
+            ]
+            .iter()
+            .filter_map(|f| profile.pointer(f)?.as_str())
+            .any(|name| name.to_lowercase().contains(&lower))
+        });
+    }
+    Ok(show_verified_names(profiles))
 }
 
 /// How [`find_profiles`] searched.
@@ -601,14 +616,14 @@ struct Searched<'a> {
     verified_names: bool,
 }
 
-/// [`search_profiles`] with kind:0 `display_name`s as signed. With
-/// `shorten`, for a name lookup, profile search drops the query's short
-/// trailing words (see [`search_words`]), and a relay with verified profiles
-/// it can't search refuses; NIP-50 always searches the whole query.
+/// [`search_profiles`] with kind:0 `display_name`s as signed. Profile search
+/// drops the query's short trailing words (see [`search_words`]); NIP-50
+/// always searches the whole query. With `lookup`, for a name lookup, a relay
+/// with verified profiles it can't search refuses.
 async fn find_profiles<'a>(
     client: &BuzzClient,
     query: &'a str,
-    shorten: bool,
+    lookup: bool,
 ) -> Result<(Vec<serde_json::Value>, Searched<'a>), CliError> {
     let parse = |raw: String| -> Result<Vec<serde_json::Value>, CliError> {
         serde_json::from_str(&raw)
@@ -617,11 +632,7 @@ async fn find_profiles<'a>(
     let authority = discover_authority(client).await?;
     let fits = query.trim().chars().count() <= PROFILE_SEARCH_MAX_CHARS;
     if let Some(authority) = authority.as_ref().filter(|a| a.searchable && fits) {
-        let query = if shorten {
-            search_words(query)
-        } else {
-            query.trim()
-        };
+        let query = search_words(query);
         let body = serde_json::json!({"query": query, "limit": SEARCH_PAGE});
         let page = parse(client.post_json_authed("/profiles/search", &body).await?)?;
         let profiles = search_page_profiles(&page, &authority.pubkey);
@@ -633,7 +644,7 @@ async fn find_profiles<'a>(
         return Ok((profiles, searched));
     }
     // NIP-50 finds kind:0 names only, so a lookup could miss a verified holder.
-    if shorten && authority.is_some() {
+    if lookup && authority.is_some() {
         return Err(CliError::Usage(format!(
             "this relay can't search verified names for '{}'; pass their pubkey instead",
             query.trim()
@@ -1734,12 +1745,12 @@ mod tests {
             }
             relay.lock().unwrap().info = info;
             let emma = Keys::generate();
-            seed_profile(&relay, &emma, r#"{"display_name":"Emma Why"}"#);
+            seed_profile(&relay, &emma, r#"{"display_name":"Emma Wren"}"#);
             seed_verified(&relay, &authority, &emma, "emma", 100);
             let events = relay.lock().unwrap().events.clone();
             relay.lock().unwrap().profile_search = Some(json!(events));
 
-            let found = people_named(&client, "emma why").await;
+            let found = people_named(&client, "emma wren").await;
             if shape == "not searchable" {
                 let error = found.unwrap_err().to_string();
                 assert!(error.contains("pass their pubkey"), "{error}");
@@ -2256,6 +2267,23 @@ mod tests {
         relay.lock().unwrap().profile_search = Some(json!(events));
         let error = people_named(&client, "jd").await.unwrap_err().to_string();
         assert!(error.contains("pass their pubkey"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_search_with_a_short_word_keeps_only_names_holding_it() {
+        let (client, relay) = setup().await;
+        let authority = Keys::generate();
+        relay.lock().unwrap().info = advertising(&authority);
+        let wanted = Keys::generate();
+        seed_profile(&relay, &wanted, r#"{"name":"Emma Ye"}"#);
+        seed_profile(&relay, &Keys::generate(), r#"{"name":"Emma Stone"}"#);
+        let events = relay.lock().unwrap().events.clone();
+        relay.lock().unwrap().profile_search = Some(json!(events));
+        let found = search_profiles(&client, "Emma Y").await.unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["pubkey"], wanted.public_key().to_hex());
+        let searches = relay.lock().unwrap().profile_searches.clone();
+        assert_eq!(searches, vec![json!({"query": "Emma", "limit": 100})]);
     }
 
     #[tokio::test]
