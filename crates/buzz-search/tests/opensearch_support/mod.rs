@@ -540,9 +540,13 @@ impl buzz_feature_flags::FlagEvaluator for BackendFlag {
 
     fn evaluate_int(
         &self,
-        _flag: buzz_feature_flags::IntegerFlag,
+        flag: buzz_feature_flags::IntegerFlag,
         _context: &buzz_feature_flags::EvaluationContext,
     ) -> i64 {
-        self.0
+        if flag == buzz_search::SEARCH_BACKEND_FLAG {
+            self.0
+        } else {
+            flag.default()
+        }
     }
 }
