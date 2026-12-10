@@ -8484,8 +8484,8 @@ pub(crate) mod postgres_tests {
                     "/buzz/v1/me/activity",
                     b"".as_slice(),
                 ),
-                // Git signs the repository root, not the request path.
-                ("GET", git_path.as_str(), repo_root.as_str(), b"".as_slice()),
+                // In Enforce mode Git signs the exact smart-HTTP endpoint URL.
+                ("GET", git_path.as_str(), git_path.as_str(), b"".as_slice()),
             ] {
                 let url = format!("https://{host}{signed_path}");
                 let mut headers = make_nip98_headers(&agent, &url, method, body);
@@ -8742,23 +8742,23 @@ pub(crate) mod postgres_tests {
                     Some("/buzz/v1/me/read-state".into()),
                     br#"{"intents":[]}"#.to_vec(),
                 ),
-                // Git signs the repository root, not the request path.
+                // In Enforce mode Git signs the exact smart-HTTP endpoint URL.
                 (
                     "GET",
                     format!("{repo}/info/refs?service=git-upload-pack"),
-                    Some(repo.clone()),
+                    Some(format!("{repo}/info/refs?service=git-upload-pack")),
                     vec![],
                 ),
                 (
                     "POST",
                     format!("{repo}/git-upload-pack"),
-                    Some(repo.clone()),
+                    Some(format!("{repo}/git-upload-pack")),
                     vec![],
                 ),
                 (
                     "POST",
                     format!("{repo}/git-receive-pack"),
-                    Some(repo.clone()),
+                    Some(format!("{repo}/git-receive-pack")),
                     vec![],
                 ),
                 (

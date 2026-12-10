@@ -8030,11 +8030,28 @@ mod external_infra {
         let bound = Arc::new(bound);
         let mode = Arc::new(std::sync::Mutex::new(nip_fi_state(&bound, NipFiMode::Off)));
         let serving = mode.clone();
+        let signer = f.owner.clone();
         // One listener; each request is served by the state of the mode under test.
+        // Inject a per-request endpoint- and method-bound NIP-98 proof on Git
+        // Smart HTTP routes so Enforce mode verifies exact service binding while
+        // the test controls the attached FI assertion expiry directly.
         let router = axum::Router::new()
-            .fallback(move |request: Request<Body>| {
+            .fallback(move |mut request: Request<Body>| {
                 let state = serving.lock().unwrap().clone();
+                let signer = signer.clone();
                 async move {
+                    if request.uri().path().starts_with("/git/") {
+                        let pq = request
+                            .uri()
+                            .path_and_query()
+                            .map(|pq| pq.as_str())
+                            .unwrap_or(request.uri().path());
+                        let url = format!("http://{addr}{pq}");
+                        let auth = token(&signer, request.method().as_str(), &url, None);
+                        request
+                            .headers_mut()
+                            .insert(axum::http::header::AUTHORIZATION, auth.parse().unwrap());
+                    }
                     super::super::super::transport::git_router(state.clone())
                         .merge(super::super::super::git_policy_router(state))
                         .oneshot(request)
@@ -8046,24 +8063,18 @@ mod external_infra {
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let owner = f.owner.public_key().to_hex();
         let repo_url = format!("http://{addr}/git/{owner}/{}", f.repo);
-        let headers = |exp: i64| {
-            [
-                format!(
-                    "http.extraHeader=Authorization: {}",
-                    token(&f.owner, "GET", &repo_url, None)
-                ),
-                format!(
-                    "http.extraHeader={}: Bearer {}",
-                    buzz_auth::CLIENT_ATTACHED_HEADER,
-                    mint(&owner, None, exp)
-                ),
-            ]
+        let assertion_header = |exp: i64| {
+            format!(
+                "http.extraHeader={}: Bearer {}",
+                buzz_auth::CLIENT_ATTACHED_HEADER,
+                mint(&owner, None, exp)
+            )
         };
-        let [auth, assertion] = headers(chrono::Utc::now().timestamp() + 600);
+        let assertion = assertion_header(chrono::Utc::now().timestamp() + 600);
         *mode.lock().unwrap() = nip_fi_state(&bound, NipFiMode::Enforce);
         git(
             f.scratch.path(),
-            &["-c", &auth, "-c", &assertion, "clone", &repo_url, "clone"],
+            &["-c", &assertion, "clone", &repo_url, "clone"],
         )
         .await;
         let clone = f.scratch.path().join("clone");
@@ -8091,11 +8102,9 @@ mod external_infra {
             .await;
             let before = f.snapshot().await.digest;
             let exp = chrono::Utc::now().timestamp() + 4;
-            let [auth, assertion] = headers(exp);
+            let assertion = assertion_header(exp);
             let mut push = tokio::process::Command::new("git");
             push.current_dir(&clone).args([
-                "-c",
-                &auth,
                 "-c",
                 &assertion,
                 "push",

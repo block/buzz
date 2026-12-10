@@ -735,6 +735,16 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         media_storage,
     );
     app_state.feature_flags = Arc::clone(&feature_flags);
+    if let Some(path) = std::env::var_os("BUZZ_GIT_RELAY_TRACE").filter(|p| !p.is_empty()) {
+        let trace_path = std::path::Path::new(&path);
+        let sink = buzz_relay::conformance::open_git_auth_jsonl_sink(trace_path).map_err(|e| {
+            anyhow::anyhow!(
+                "BUZZ_GIT_RELAY_TRACE failed to open {}: {e}",
+                trace_path.display()
+            )
+        })?;
+        app_state.git_auth_tracer = Some(sink);
+    }
     // NIP-FI S4: construct deny map + command verifier from startup config,
     // before Arc::new so we can mutate app_state directly. The installer does
     // no JWKS I/O; the warm + refresh block below is the single key lifecycle

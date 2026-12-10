@@ -423,6 +423,13 @@ pub struct Config {
     /// HMAC secret for git pre-receive hook callbacks.
     /// Used to authenticate internal policy endpoint requests.
     pub git_hook_hmac_secret: String,
+    /// Temporary compatibility switch for pre-PR-4 Git clients under NIP-FI
+    /// Enforce (`BUZZ_GIT_LEGACY_ROOT_PROOFS`, default `true` for this
+    /// migration release). When `true`, Enforce tries exact endpoint+method
+    /// NIP-98 proofs first and falls back to legacy repo-root proofs while
+    /// still requiring per-request NIP-FI assertions, signer pairing, and
+    /// deny-map checks. Set `false` for strict exact-only Enforce mode.
+    pub git_legacy_root_proofs: bool,
 
     /// Whether NIP-PL push discovery, lease acceptance, enqueueing, matching, and delivery
     /// are enabled for this deployment. Defaults to false.
@@ -1367,6 +1374,7 @@ impl Config {
                 let secret: [u8; 32] = rand::random();
                 hex::encode(secret)
             });
+        let git_legacy_root_proofs = parse_bool("BUZZ_GIT_LEGACY_ROOT_PROOFS", true)?;
         let push_enabled = parse_bool("BUZZ_PUSH_ENABLED", false)?;
         let push_executor_key_id =
             std::env::var("BUZZ_PUSH_EXECUTOR_KEY_ID").unwrap_or_else(|_| "relay-v1".to_string());
@@ -1743,6 +1751,7 @@ impl Config {
             git_max_repos_per_pubkey,
             git_max_concurrent_ops,
             git_hook_hmac_secret,
+            git_legacy_root_proofs,
             push_enabled,
             push_executor_key_id,
             push_gateway_delivery_url,
@@ -1942,6 +1951,37 @@ mod tests {
         match before {
             Some(value) => std::env::set_var("BUZZ_NIP_FI_CHANGES", value),
             None => std::env::remove_var("BUZZ_NIP_FI_CHANGES"),
+        }
+    }
+
+    #[test]
+    fn git_legacy_root_proofs_defaults_on_and_parses_bool() {
+        let (_fi, _cfg) = env_guards();
+        let before = std::env::var("BUZZ_GIT_LEGACY_ROOT_PROOFS").ok();
+        std::env::remove_var("BUZZ_GIT_LEGACY_ROOT_PROOFS");
+        assert!(Config::from_env().unwrap().git_legacy_root_proofs);
+        for value in ["true", "TRUE", "1", "on", " On "] {
+            std::env::set_var("BUZZ_GIT_LEGACY_ROOT_PROOFS", value);
+            assert!(
+                Config::from_env().unwrap().git_legacy_root_proofs,
+                "{value}"
+            );
+        }
+        for value in ["false", "FALSE", "0", "off", "", " Off "] {
+            std::env::set_var("BUZZ_GIT_LEGACY_ROOT_PROOFS", value);
+            assert!(
+                !Config::from_env().unwrap().git_legacy_root_proofs,
+                "{value}"
+            );
+        }
+        std::env::set_var("BUZZ_GIT_LEGACY_ROOT_PROOFS", "flase");
+        assert!(
+            matches!(Config::from_env(), Err(ConfigError::InvalidValue(message))
+            if message.contains("BUZZ_GIT_LEGACY_ROOT_PROOFS must be true or false"))
+        );
+        match before {
+            Some(value) => std::env::set_var("BUZZ_GIT_LEGACY_ROOT_PROOFS", value),
+            None => std::env::remove_var("BUZZ_GIT_LEGACY_ROOT_PROOFS"),
         }
     }
 

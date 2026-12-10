@@ -196,6 +196,7 @@ async fn nip_fi_assertion_guard(
         return next.run(request).await;
     }
     if state.config.nip_fi.mode.denies_unconditionally() {
+        api::git::transport::record_early_git_auth_denial(&state, request.method(), request.uri());
         return nip_fi_unavailable(&slot);
     }
     let policy = match crate::nip_fi_policy::resolve(&state, request.headers()).await {
@@ -221,6 +222,13 @@ async fn nip_fi_assertion_guard(
             .await;
         }
         Err(response) => {
+            if state.config.nip_fi.mode.restricts() {
+                api::git::transport::record_early_git_auth_denial(
+                    &state,
+                    request.method(),
+                    request.uri(),
+                );
+            }
             slot.method(AuthMethod::NipFi);
             slot.finish(AuthResult::Denied(
                 crate::access::AuthReason::AuthorizationUnavailable,
@@ -242,6 +250,7 @@ async fn nip_fi_assertion_guard(
         }
     };
     if policy.policy_required && state.nip_fi_deny_map.is_none() {
+        api::git::transport::record_early_git_auth_denial(&state, request.method(), request.uri());
         return nip_fi_unavailable(&slot);
     }
     crate::nip_fi_policy::with_policy(
@@ -254,7 +263,7 @@ async fn nip_fi_assertion_guard(
 async fn nip_fi_assertion_guard_with_policy(
     state: Arc<AppState>,
     slot: crate::access::AccessSlot,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: middleware::Next,
     mode: buzz_auth::NipFiMode,
 ) -> axum::response::Response {
@@ -262,11 +271,22 @@ async fn nip_fi_assertion_guard_with_policy(
         return next.run(request).await;
     }
 
+    let git_guard = if mode.restricts()
+        && api::git::transport::is_git_smart_http_request(request.method(), request.uri().path())
+    {
+        api::git::transport::ArmedGitAuthGuard::arm(&state)
+    } else {
+        None
+    };
+
     // DenyProtected: unconditional 503 regardless of assertion presence.
     // (`admit_nip_fi_http_on_state` also does this; the guard is the backstop.)
     // Refusals here end the request before any handler, so the guard logs
     // them; shadow mode refuses nothing and logs nothing.
     if mode.denies_unconditionally() {
+        if let Some(guard) = git_guard {
+            guard.record_early_denial(request.method(), request.uri());
+        }
         let denial = http_denial(buzz_auth::DenialClass::AuthorizationUnavailable);
         slot.method(AuthMethod::NipFi);
         slot.finish(AuthResult::Denied(
@@ -291,10 +311,16 @@ async fn nip_fi_assertion_guard_with_policy(
     }
     match (verdict, community) {
         (Ok(()), Ok(community)) => {
+            if let Some(guard) = git_guard {
+                request.extensions_mut().insert(guard);
+            }
             let run = crate::nip_fi_http::with_resolved_community(Ok(community), next.run(request));
             crate::nip_fi_http::with_enforce_verdict(run).await
         }
         (Err((deny, result)), community) => {
+            if let Some(guard) = git_guard {
+                guard.record_early_denial(request.method(), request.uri());
+            }
             let label = crate::nip_fi_shadow::label(&community);
             crate::nip_fi_shadow::record_denial("http", label, deny);
             let denial = if community.is_err() {
@@ -311,6 +337,9 @@ async fn nip_fi_assertion_guard_with_policy(
             denial
         }
         (Ok(()), Err(class)) => {
+            if let Some(guard) = git_guard {
+                guard.record_early_denial(request.method(), request.uri());
+            }
             let denial = crate::nip_fi_core::community_denial(
                 state.nip_fi_communities(),
                 request.headers(),

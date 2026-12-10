@@ -120,11 +120,174 @@ impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
     }
 }
 
+type BoxedGitAuthEmit = Box<dyn Fn(buzz_conformance::git_auth::GitAuthRecord) + Send + Sync>;
+
+/// Returns `true` when `(method, path)` routes to one of the three Git Smart
+/// HTTP endpoints (`info/refs`, `git-upload-pack`, `git-receive-pack`) whose
+/// first fallible extractor is [`GitAuth`].
+pub(crate) fn is_git_smart_http_request(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/git/") else {
+        return false;
+    };
+    let Some((owner, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    if owner.is_empty() {
+        return false;
+    }
+    let Some((repo, suffix)) = tail.split_once('/') else {
+        return false;
+    };
+    if repo.is_empty() {
+        return false;
+    }
+    match suffix {
+        "info/refs" => *method == axum::http::Method::GET || *method == axum::http::Method::HEAD,
+        "git-upload-pack" | "git-receive-pack" => *method == axum::http::Method::POST,
+        _ => false,
+    }
+}
+
+fn git_service_from_uri(
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+) -> Option<buzz_conformance::git_auth::GitService> {
+    use buzz_conformance::git_auth::GitService;
+
+    let path = uri.path();
+    let query = uri.query();
+    if path.ends_with("/info/refs") {
+        if *method != axum::http::Method::GET {
+            return None;
+        }
+        return match query {
+            Some("service=git-upload-pack") => Some(GitService::UploadPack),
+            Some("service=git-receive-pack") => Some(GitService::ReceivePack),
+            _ => None,
+        };
+    }
+    if query.is_some() || *method != axum::http::Method::POST {
+        return None;
+    }
+    if path.ends_with("/git-upload-pack") {
+        Some(GitService::UploadPack)
+    } else if path.ends_with("/git-receive-pack") {
+        Some(GitService::ReceivePack)
+    } else {
+        None
+    }
+}
+
+/// Armed Enforce-mode Git auth trace guard shared between the outer NIP-FI
+/// assertion middleware and [`GitAuth`] so every Smart HTTP request — including
+/// early middleware refusals and forgotten-extractor bypasses — records
+/// exactly one `Begin` and one `Decision` (or `MissingDecision` on drop).
+#[derive(Clone)]
+pub(crate) struct ArmedGitAuthGuard {
+    inner:
+        Arc<std::sync::Mutex<Option<buzz_conformance::git_auth::GitAuthGuard<BoxedGitAuthEmit>>>>,
+}
+
+impl ArmedGitAuthGuard {
+    /// Arm a new trace guard when `state.git_auth_tracer` is installed.
+    pub(crate) fn arm(state: &AppState) -> Option<Self> {
+        let sink = state.git_auth_tracer.as_ref().map(Arc::clone)?;
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let emit: BoxedGitAuthEmit = Box::new(move |record| sink(record));
+        let guard = buzz_conformance::git_auth::GitAuthGuard::arm(request_id, emit);
+        Some(Self {
+            inner: Arc::new(std::sync::Mutex::new(Some(guard))),
+        })
+    }
+
+    /// Record the final authentication decision and disarm the drop guard.
+    pub(crate) fn decide(self, decision: buzz_conformance::git_auth::GitAuthDecision) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(guard) = guard {
+            guard.decide(decision);
+        }
+    }
+
+    /// Record a refusal that ended before [`GitAuth`] ran (for example in the
+    /// outer NIP-FI assertion middleware).
+    pub(crate) fn record_early_denial(self, method: &axum::http::Method, uri: &axum::http::Uri) {
+        self.decide(buzz_conformance::git_auth::GitAuthDecision {
+            event_id: None,
+            repo: None,
+            service: git_service_from_uri(method, uri),
+            nip98_ok: false,
+            fi_ok: false,
+            nip98_pubkey: None,
+            fi_pubkey: None,
+            proofs_accepted: false,
+        });
+    }
+}
+
+/// Record a `Begin` + refused `Decision` pair when an outer middleware refuses
+/// an Enforce Smart HTTP request before arming a request-scoped guard.
+pub(crate) fn record_early_git_auth_denial(
+    state: &AppState,
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+) {
+    if is_git_smart_http_request(method, uri.path()) {
+        if let Some(guard) = ArmedGitAuthGuard::arm(state) {
+            guard.record_early_denial(method, uri);
+        }
+    }
+}
+
+#[derive(Default)]
+struct GitAuthTraceSnapshot {
+    event_id: Option<String>,
+    repo: Option<String>,
+    service: Option<buzz_conformance::git_auth::GitService>,
+    nip98_ok: bool,
+    fi_ok: bool,
+    nip98_pubkey: Option<String>,
+    fi_pubkey: Option<String>,
+}
+
 impl GitAuth {
     async fn from_parts_with_policy(
         parts: &mut axum::http::request::Parts,
         state: &Arc<AppState>,
         mode: buzz_auth::NipFiMode,
+    ) -> Result<Self, Response> {
+        let mut snap = GitAuthTraceSnapshot::default();
+        let guard = parts.extensions.remove::<ArmedGitAuthGuard>().or_else(|| {
+            if mode.restricts() {
+                ArmedGitAuthGuard::arm(state)
+            } else {
+                None
+            }
+        });
+        let result = Self::authenticate_inner(parts, state, mode, &mut snap).await;
+        if let Some(guard) = guard {
+            guard.decide(buzz_conformance::git_auth::GitAuthDecision {
+                event_id: snap.event_id,
+                repo: snap.repo,
+                service: snap.service,
+                nip98_ok: snap.nip98_ok,
+                fi_ok: snap.fi_ok,
+                nip98_pubkey: snap.nip98_pubkey,
+                fi_pubkey: snap.fi_pubkey,
+                proofs_accepted: result.is_ok(),
+            });
+        }
+        result
+    }
+
+    async fn authenticate_inner(
+        parts: &mut axum::http::request::Parts,
+        state: &Arc<AppState>,
+        mode: buzz_auth::NipFiMode,
+        snap: &mut GitAuthTraceSnapshot,
     ) -> Result<Self, Response> {
         let method = parts.method.as_str();
 
@@ -162,9 +325,10 @@ impl GitAuth {
         let tenant = crate::nip_fi_shadow::bind_tenant(state, &parts.headers)
             .await
             .ok_or_else(|| (StatusCode::NOT_FOUND, "repository not found").into_response())?;
-        let expected_url = git_expected_url(
+        let expected_urls = git_expected_urls(
             &state.config.relay_url,
             &tenant,
+            method,
             parts
                 .uri
                 .path_and_query()
@@ -172,6 +336,8 @@ impl GitAuth {
                 .unwrap_or(parts.uri.path()),
         )
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "unrecognized git endpoint").into_response())?;
+        snap.repo = expected_urls.canonical_repo.clone();
+        snap.service = expected_urls.service;
 
         // NIP-FI admission: the NIP-98 extraction closure runs inside
         // `admit_nip_fi_http_on_state` so all proof failures (missing header,
@@ -182,27 +348,45 @@ impl GitAuth {
         // syntax cases.
         // [FI-TRACE-AUTHORITY-UNIFORM, FI-TRACE-DENIAL-ORACLE]
         //
-        // Skip HTTP method check for git routes.
+        // In strict Enforce mode (`mode.restricts() && !git_legacy_root_proofs`),
+        // the NIP-98 proof MUST match the exact smart-HTTP endpoint URL
+        // (including `?service=…` on `info/refs`) and the actual HTTP method
+        // (`GET` or `POST`).  This prevents a proof minted for `git-upload-pack`
+        // from authenticating `git-receive-pack` on the same repository and
+        // prevents `GET` discovery proofs from replaying against `POST` RPC
+        // endpoints.
         //
-        // Git's credential helper signs with `method=GET` (the initial /info/refs request)
-        // then reuses the token for POST (pack data). Method binding can't work here.
+        // In migration compatibility Enforce (`git_legacy_root_proofs = true`,
+        // default for this release) and in Off/Shadow mode (`!mode.restricts()`),
+        // exact endpoint+method proofs are tried first and legacy repo-root
+        // proofs remain accepted for pre-PR-4 clients. Even when
+        // `git_legacy_root_proofs` is true, Enforce still requires per-request
+        // NIP-FI assertions, key pairing, and deny-map checks, and an exact
+        // `git-upload-pack` proof still never authorizes `git-receive-pack`.
         //
-        // Security is provided by: service-binding in the URL (clone vs push scoped),
-        // ±120s timestamp, and the pre-receive hook for push authorization.
-        // We pass the method from the event itself so verify_nip98_event always accepts.
-        //
-        // body=None: can't buffer streaming pack data to verify payload hash.
-        // Token is time-bounded (±120s) and URL-locked — acceptable trade-off.
-        let headers_clone = parts.headers.clone();
-        let method_str = method.to_owned();
-        let proof_slot = slot.clone();
-        let admission = crate::nip_fi_http::admit_nip_fi_http_on_state(
-            state,
-            &parts.headers,
-            &slot,
-            move || verify_git_proof(&headers_clone, &method_str, &expected_url, &proof_slot),
-        )
-        .await?;
+        // `body = None`: pack bodies stream, so payload-hash verification is
+        // intentionally omitted.
+        let require_exact = mode.restricts() && !state.config.git_legacy_root_proofs;
+        let mut nip98_verified: Option<(String, String)> = None;
+        let admission_result =
+            crate::nip_fi_http::admit_nip_fi_http_on_state(state, &parts.headers, &slot, || {
+                let proof =
+                    verify_git_proof(&parts.headers, method, &expected_urls, require_exact, &slot)?;
+                nip98_verified = Some((proof.extra.0.id.to_hex(), proof.extra.0.pubkey.to_hex()));
+                Ok(proof)
+            })
+            .await;
+        if let Some((id, pk)) = nip98_verified {
+            snap.event_id = Some(id);
+            snap.nip98_pubkey = Some(pk);
+            snap.nip98_ok = true;
+        }
+        let admission = admission_result?;
+        snap.fi_pubkey = admission
+            .assertion()
+            .and_then(buzz_auth::VerifiedAssertion::asserted_key)
+            .map(|pk| pk.to_hex());
+        snap.fi_ok = admission.assertion().is_some();
 
         let pubkey = *admission.proven_pubkey();
         // Git reuses one signed token per session, so there is no replay
@@ -473,39 +657,57 @@ fn git_failed(slot: &AccessSlot, reason: &'static str) {
 
 /// Verify a git request's NIP-98 proof (the admission closure). Each failure
 /// records a fixed code, never the error text.
+///
+/// When `require_exact` is `true` (NIP-FI Enforce), the NIP-98 proof must bind
+/// the exact smart-HTTP endpoint URL (including `?service=…` on `info/refs`)
+/// and the actual HTTP method (`GET` / `POST`).
+///
+/// When `require_exact` is `false` (Off / Shadow), the exact endpoint URL and
+/// actual HTTP method are verified first; legacy repo-root proofs (with the
+/// event's own `method` tag) remain accepted for pre-PR-4
+/// `git-credential-nostr` clients. Even when `require_exact` is `false`, a
+/// proof signed for one service endpoint (`git-upload-pack`) never matches
+/// either the other service (`git-receive-pack`) or the repo root.
 #[allow(clippy::result_large_err)]
 fn verify_git_proof(
     headers: &axum::http::HeaderMap,
     method: &str,
-    expected_url: &str,
+    expected_urls: &GitExpectedUrls,
+    require_exact: bool,
     slot: &AccessSlot,
 ) -> Result<crate::nip_fi_http::Nip98Proof<(nostr::Event, u64)>, Response> {
     // In Off mode `parse_git_auth_header` already ran above and
     // succeeded, so re-parsing here is purely for the return value.
     // In Enforce mode it runs for the first time inside this closure
     // (on the auth-rejection path the NIP-FI layer maps the error).
-    let (event_json, method_for_verify) = parse_git_auth_header_full(headers, method)
+    let (event_json, legacy_method) = parse_git_auth_header_full(headers, method)
         .inspect_err(|_| git_header_rejected(slot, headers))?;
 
-    // SECURITY: method intentionally not verified for git routes. The tautological
-    // check (event.method == event.method) is deliberate — see comment block above.
-    // Git's credential protocol signs once with GET and reuses for POST. The URL tag
-    // provides the real security boundary (±120s timestamp + URL lock + HTTPS).
-    let pubkey =
-        buzz_auth::nip98::verify_nip98_event(&event_json, expected_url, &method_for_verify, None)
-            .map_err(|e| {
-            // Fixed code only: a URL-mismatch error echoes the
-            // client's whole signed `u` tag.
-            git_failed(slot, auth_error_code(&e));
-            (StatusCode::UNAUTHORIZED, "NIP-98 auth failed").into_response()
-        })?;
-
-    // NOTE: NIP-98 event-ID dedup intentionally NOT implemented here.
-    // Git's credential protocol reuses one signed token across multiple requests
-    // in a session (info_refs GET -> upload-pack/receive-pack POST). Rejecting
-    // replayed event IDs would break normal clone/push operations.
-    // The ±120s timestamp window + URL scoping + HTTPS transport provide sufficient
-    // replay protection for v1. Per-request signing requires protocol changes.
+    let pubkey = if require_exact {
+        let Some(exact_url) = expected_urls.exact.as_deref() else {
+            git_failed(slot, "nip98_invalid");
+            return Err((StatusCode::UNAUTHORIZED, "NIP-98 auth failed").into_response());
+        };
+        buzz_auth::nip98::verify_nip98_event(&event_json, exact_url, method, None)
+    } else {
+        match expected_urls.exact.as_deref().map(|exact_url| {
+            buzz_auth::nip98::verify_nip98_event(&event_json, exact_url, method, None)
+        }) {
+            Some(Ok(pubkey)) => Ok(pubkey),
+            _ => buzz_auth::nip98::verify_nip98_event(
+                &event_json,
+                &expected_urls.legacy_root,
+                &legacy_method,
+                None,
+            ),
+        }
+    }
+    .map_err(|e| {
+        // Fixed code only: a URL-mismatch error echoes the
+        // client's whole signed `u` tag.
+        git_failed(slot, auth_error_code(&e));
+        (StatusCode::UNAUTHORIZED, "NIP-98 auth failed").into_response()
+    })?;
 
     let event: nostr::Event = serde_json::from_str(&event_json).map_err(|_| {
         git_failed(slot, "nip98_invalid");
@@ -613,31 +815,127 @@ fn parse_git_auth_header_full(
     Ok((event_json, method_for_verify))
 }
 
-/// Construct the repo-root NIP-98 `u` URL expected for a git HTTP request.
+/// Expected NIP-98 `u` URLs for a Git Smart HTTP request.
 ///
 /// The host is always the server-resolved tenant host. `config_relay_url` only
 /// contributes the deployment scheme (`wss://` => `https://`, otherwise
 /// `http://`) so a request to community B cannot authenticate with a token
 /// signed for community A's URL just because the deployment has one global
 /// `relay_url`.
-fn git_expected_url(
+///
+/// - `exact`: service- and endpoint-bound URL
+///   (`…/info/refs?service=git-upload-pack`,
+///   `…/info/refs?service=git-receive-pack`, `…/git-upload-pack`, or
+///   `…/git-receive-pack`). Required in Enforce mode; tried first in
+///   Off/Shadow mode.
+/// - `legacy_root`: repo-root URL (`…/git/{owner}/{repo}`), accepted only in
+///   Off/Shadow mode for pre-PR-4 `git-credential-nostr` clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitExpectedUrls {
+    exact: Option<String>,
+    legacy_root: String,
+    /// Canonical `.git`-free absolute repository root (`{scheme}://{host}/git/{owner}/{repo}`)
+    /// for conformance tracing; `None` if the repo path is malformed or `.git.git`.
+    canonical_repo: Option<String>,
+    /// Smart HTTP service identified by the inbound route, method, and query.
+    service: Option<buzz_conformance::git_auth::GitService>,
+}
+
+fn canonical_repo_root(scheme: &str, host: &str, repo_path: &str) -> Option<String> {
+    let rest = repo_path.strip_prefix("/git/")?;
+    let (owner, repo) = rest.split_once('/')?;
+    if owner.is_empty() || repo.contains('/') {
+        return None;
+    }
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    if repo.is_empty() || repo.ends_with(".git") {
+        return None;
+    }
+    let norm_host = buzz_core::normalize_host(host);
+    if norm_host.is_empty() {
+        return None;
+    }
+    let norm_owner = owner.to_ascii_lowercase();
+    Some(format!("{scheme}://{norm_host}/git/{norm_owner}/{repo}"))
+}
+
+/// Construct the expected NIP-98 `u` URLs for a Git Smart HTTP request.
+///
+/// Strict service-query allowlist: on `/info/refs`, `exact` is populated only
+/// for `GET` with the exact query string `service=git-upload-pack` or
+/// `service=git-receive-pack` (no extra or duplicate query parameters). On
+/// `/git-upload-pack` and `/git-receive-pack`, no query string is permitted
+/// and `exact` is populated only for `POST`.
+fn git_expected_urls(
     config_relay_url: &str,
     tenant: &TenantContext,
+    method: &str,
     path_and_query: &str,
-) -> Option<String> {
+) -> Option<GitExpectedUrls> {
+    use buzz_conformance::git_auth::GitService;
+
     let scheme = if config_relay_url.trim_start().starts_with("wss://") {
         "https"
     } else {
         "http"
     };
-    let repo_path = if let Some((prefix, _query)) = path_and_query.split_once("/info/refs") {
-        prefix
-    } else if let Some(prefix) = path_and_query.strip_suffix("/git-upload-pack") {
-        prefix
-    } else {
-        path_and_query.strip_suffix("/git-receive-pack")?
+    let host = buzz_core::normalize_host(tenant.host());
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
     };
-    Some(format!("{scheme}://{}{repo_path}", tenant.host()))
+    if let Some(repo_path) = path.strip_suffix("/info/refs") {
+        let legacy_root = format!("{scheme}://{host}{repo_path}");
+        let canonical_repo = canonical_repo_root(scheme, &host, repo_path);
+        let (service, exact) = match query {
+            Some("service=git-upload-pack") if method.eq_ignore_ascii_case("GET") => (
+                Some(GitService::UploadPack),
+                canonical_repo
+                    .as_ref()
+                    .map(|_| format!("{scheme}://{host}{path}?service=git-upload-pack")),
+            ),
+            Some("service=git-receive-pack") if method.eq_ignore_ascii_case("GET") => (
+                Some(GitService::ReceivePack),
+                canonical_repo
+                    .as_ref()
+                    .map(|_| format!("{scheme}://{host}{path}?service=git-receive-pack")),
+            ),
+            _ => (None, None),
+        };
+        return Some(GitExpectedUrls {
+            exact,
+            legacy_root,
+            canonical_repo,
+            service,
+        });
+    }
+    if query.is_some() {
+        return None;
+    }
+    let (repo_path, rpc_service) = if let Some(repo_path) = path.strip_suffix("/git-upload-pack") {
+        (repo_path, GitService::UploadPack)
+    } else {
+        let repo_path = path.strip_suffix("/git-receive-pack")?;
+        (repo_path, GitService::ReceivePack)
+    };
+    let legacy_root = format!("{scheme}://{host}{repo_path}");
+    let canonical_repo = canonical_repo_root(scheme, &host, repo_path);
+    let (service, exact) = if method.eq_ignore_ascii_case("POST") {
+        (
+            Some(rpc_service),
+            canonical_repo
+                .as_ref()
+                .map(|_| format!("{scheme}://{host}{path}")),
+        )
+    } else {
+        (None, None)
+    };
+    Some(GitExpectedUrls {
+        exact,
+        legacy_root,
+        canonical_repo,
+        service,
+    })
 }
 
 /// Validate URL `(owner, repo)` parameters and return the canonical repo
@@ -4873,52 +5171,163 @@ mod track_c_tests {
     }
 
     #[test]
-    fn git_expected_url_uses_tenant_host_not_config_host() {
+    fn git_expected_urls_binds_tenant_host_endpoint_service_and_method() {
         let tenant_a = tenant("host-a.example", 1);
         let tenant_b = tenant("host-b.example", 2);
 
-        let url_a = git_expected_url(
+        let up_info_a = git_expected_urls(
             "wss://config-host.example",
             &tenant_a,
+            "GET",
             "/git/owner/repo/info/refs?service=git-upload-pack",
         )
-        .expect("recognized info/refs path");
-        let url_b = git_expected_url(
+        .expect("recognized upload-pack info/refs");
+        let up_info_b = git_expected_urls(
             "wss://config-host.example",
             &tenant_b,
+            "GET",
             "/git/owner/repo/info/refs?service=git-upload-pack",
         )
-        .expect("recognized info/refs path");
+        .expect("recognized upload-pack info/refs");
+        let rp_info_a = git_expected_urls(
+            "wss://config-host.example",
+            &tenant_a,
+            "GET",
+            "/git/owner/repo/info/refs?service=git-receive-pack",
+        )
+        .expect("recognized receive-pack info/refs");
 
-        assert_eq!(url_a, "https://host-a.example/git/owner/repo");
-        assert_eq!(url_b, "https://host-b.example/git/owner/repo");
-        assert_ne!(url_a, url_b);
+        assert_eq!(
+            up_info_a.exact.as_deref(),
+            Some("https://host-a.example/git/owner/repo/info/refs?service=git-upload-pack")
+        );
+        assert_eq!(
+            up_info_a.legacy_root,
+            "https://host-a.example/git/owner/repo"
+        );
+        assert_eq!(
+            up_info_b.exact.as_deref(),
+            Some("https://host-b.example/git/owner/repo/info/refs?service=git-upload-pack")
+        );
+        assert_eq!(
+            rp_info_a.exact.as_deref(),
+            Some("https://host-a.example/git/owner/repo/info/refs?service=git-receive-pack")
+        );
+        assert_ne!(up_info_a.exact, up_info_b.exact);
+        assert_ne!(up_info_a.exact, rp_info_a.exact);
 
-        let url_a_alt_config = git_expected_url(
+        // .git suffix is preserved verbatim in exact/legacy URLs while
+        // canonical_repo strips the single alias for trace correlation.
+        let dot_git = git_expected_urls(
             "wss://different-config.example",
             &tenant_a,
-            "/git/owner/repo/git-upload-pack",
+            "POST",
+            "/git/owner/repo.git/git-upload-pack",
         )
-        .expect("recognized upload-pack path");
-        assert_eq!(url_a_alt_config, "https://host-a.example/git/owner/repo");
+        .expect("recognized .git upload-pack");
+        assert_eq!(
+            dot_git.exact.as_deref(),
+            Some("https://host-a.example/git/owner/repo.git/git-upload-pack")
+        );
+        assert_eq!(
+            dot_git.legacy_root,
+            "https://host-a.example/git/owner/repo.git"
+        );
+        assert_eq!(
+            dot_git.canonical_repo.as_deref(),
+            Some("https://host-a.example/git/owner/repo")
+        );
+        assert_eq!(
+            dot_git.service,
+            Some(buzz_conformance::git_auth::GitService::UploadPack)
+        );
+
+        // Double .git.git suffix must never produce an exact Enforce URL or canonical repo.
+        let double_dot_git = git_expected_urls(
+            "wss://different-config.example",
+            &tenant_a,
+            "POST",
+            "/git/owner/repo.git.git/git-upload-pack",
+        )
+        .expect("route parses for Off-mode fallback");
+        assert!(double_dot_git.exact.is_none());
+        assert!(double_dot_git.canonical_repo.is_none());
+
+        let rp_rpc = git_expected_urls(
+            "ws://different-config.example",
+            &tenant_a,
+            "POST",
+            "/git/owner/repo/git-receive-pack",
+        )
+        .expect("recognized receive-pack rpc");
+        assert_eq!(
+            rp_rpc.exact.as_deref(),
+            Some("http://host-a.example/git/owner/repo/git-receive-pack")
+        );
+
+        // Wrong HTTP method, missing/unknown service, or polluted query string
+        // never produce an exact service-bound URL.
+        for (method, pq) in [
+            ("POST", "/git/owner/repo/info/refs?service=git-upload-pack"),
+            ("GET", "/git/owner/repo/info/refs"),
+            ("GET", "/git/owner/repo/info/refs?service=bogus"),
+            (
+                "GET",
+                "/git/owner/repo/info/refs?service=git-upload-pack&service=git-receive-pack",
+            ),
+            (
+                "GET",
+                "/git/owner/repo/info/refs?service=git-upload-pack&extra=1",
+            ),
+            ("GET", "/git/owner/repo/git-upload-pack"),
+            ("GET", "/git/owner/repo/git-receive-pack"),
+        ] {
+            let urls = git_expected_urls("wss://config-host.example", &tenant_a, method, pq)
+                .expect("recognized route shape");
+            assert!(
+                urls.exact.is_none(),
+                "{method} {pq} must not yield an exact service-bound URL; got {:?}",
+                urls.exact
+            );
+        }
+
+        // Query strings on RPC pack endpoints are unrecognized outright.
+        assert!(git_expected_urls(
+            "wss://config-host.example",
+            &tenant_a,
+            "POST",
+            "/git/owner/repo/git-upload-pack?service=git-receive-pack",
+        )
+        .is_none());
+        assert!(git_expected_urls(
+            "wss://config-host.example",
+            &tenant_a,
+            "POST",
+            "/git/owner/repo/git-receive-pack?extra=1",
+        )
+        .is_none());
     }
 
     /// GitAuth host-bind bite: a token signed for community A's repo URL must
-    /// fail when the request Host resolved to community B. If `git_expected_url`
+    /// fail when the request Host resolved to community B. If `git_expected_urls`
     /// is changed back to `config.relay_url`'s host, the expected URL below
     /// becomes A's URL and this wrongly verifies.
     #[test]
     fn git_nip98_rejects_token_signed_for_wrong_community_host() {
         let keys = Keys::generate();
-        let signed_for_a = "https://host-a.example/git/alice/repo";
+        let signed_for_a =
+            "https://host-a.example/git/alice/repo/info/refs?service=git-upload-pack";
         let event_json = git_nip98_event_json(&keys, signed_for_a, "GET");
         let tenant_b = tenant("host-b.example", 2);
-        let expected_for_b = git_expected_url(
+        let expected_for_b = git_expected_urls(
             "wss://host-a.example",
             &tenant_b,
+            "GET",
             "/git/alice/repo/info/refs?service=git-upload-pack",
         )
-        .expect("recognized info/refs path");
+        .expect("recognized info/refs path")
+        .exact
+        .expect("exact url");
 
         let err = buzz_auth::nip98::verify_nip98_event(&event_json, &expected_for_b, "GET", None)
             .expect_err("cross-host git NIP-98 token must be rejected");
@@ -4931,20 +5340,305 @@ mod track_c_tests {
     #[test]
     fn git_nip98_accepts_token_signed_for_matching_community_host() {
         let keys = Keys::generate();
-        let signed_for_a = "https://host-a.example/git/alice/repo";
-        let event_json = git_nip98_event_json(&keys, signed_for_a, "GET");
+        let signed_for_a = "https://host-a.example/git/alice/repo/git-upload-pack";
+        let event_json = git_nip98_event_json(&keys, signed_for_a, "POST");
         let tenant_a = tenant("host-a.example", 1);
-        let expected_for_a = git_expected_url(
+        let expected_for_a = git_expected_urls(
             "wss://different-config.example",
             &tenant_a,
+            "POST",
             "/git/alice/repo/git-upload-pack",
         )
-        .expect("recognized upload-pack path");
+        .expect("recognized upload-pack path")
+        .exact
+        .expect("exact url");
 
         let pubkey =
-            buzz_auth::nip98::verify_nip98_event(&event_json, &expected_for_a, "GET", None)
+            buzz_auth::nip98::verify_nip98_event(&event_json, &expected_for_a, "POST", None)
                 .expect("matching-host git NIP-98 token must verify");
         assert_eq!(pubkey, keys.public_key());
+    }
+
+    /// Service, method, repo, and mode binding on `verify_git_proof`.
+    ///
+    /// - Enforce (`require_exact = true`): accepts only exact endpoint URL +
+    ///   actual HTTP method; rejects legacy repo-root, cross-service replay
+    ///   (`upload-pack` -> `receive-pack`), GET-to-POST replay, cross-repo
+    ///   replay, and polluted queries.
+    /// - Off/Shadow (`require_exact = false`): accepts exact endpoint+method
+    ///   first and legacy repo-root for `git-credential-nostr` compatibility,
+    ///   while still rejecting a read-only `upload-pack` proof on
+    ///   `receive-pack` and rejecting cross-repo replay.
+    #[test]
+    fn verify_git_proof_enforces_service_method_and_repo_binding() {
+        let keys = Keys::generate();
+        let tenant_a = tenant("relay-a.example", 1);
+        let auth_headers = |url: &str, method: &str| {
+            let json = git_nip98_event_json(&keys, url, method);
+            let token = base64::engine::general_purpose::STANDARD.encode(json);
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(
+                header::AUTHORIZATION,
+                format!("Nostr {token}").parse().unwrap(),
+            );
+            h
+        };
+        let check =
+            |headers: &axum::http::HeaderMap, method: &str, pq: &str, require_exact: bool| {
+                let expected =
+                    git_expected_urls("wss://config.example", &tenant_a, method, pq).unwrap();
+                let slot = AccessSlot::default();
+                verify_git_proof(headers, method, &expected, require_exact, &slot).is_ok()
+            };
+
+        let up_info_url = "https://relay-a.example/git/alice/r1/info/refs?service=git-upload-pack";
+        let rp_info_url = "https://relay-a.example/git/alice/r1/info/refs?service=git-receive-pack";
+        let up_rpc_url = "https://relay-a.example/git/alice/r1/git-upload-pack";
+        let rp_rpc_url = "https://relay-a.example/git/alice/r1/git-receive-pack";
+        let legacy_r1_url = "https://relay-a.example/git/alice/r1";
+
+        let up_info_hdr = auth_headers(up_info_url, "GET");
+        let up_rpc_hdr = auth_headers(up_rpc_url, "POST");
+        let rp_info_hdr = auth_headers(rp_info_url, "GET");
+        let rp_rpc_hdr = auth_headers(rp_rpc_url, "POST");
+        let legacy_r1_hdr = auth_headers(legacy_r1_url, "GET");
+
+        // Exact endpoint+method proofs succeed in BOTH Enforce and Off.
+        for require_exact in [true, false] {
+            assert!(check(
+                &up_info_hdr,
+                "GET",
+                "/git/alice/r1/info/refs?service=git-upload-pack",
+                require_exact
+            ));
+            assert!(check(
+                &up_rpc_hdr,
+                "POST",
+                "/git/alice/r1/git-upload-pack",
+                require_exact
+            ));
+            assert!(check(
+                &rp_info_hdr,
+                "GET",
+                "/git/alice/r1/info/refs?service=git-receive-pack",
+                require_exact
+            ));
+            assert!(check(
+                &rp_rpc_hdr,
+                "POST",
+                "/git/alice/r1/git-receive-pack",
+                require_exact
+            ));
+
+            // Read-only upload-pack proofs NEVER authorize receive-pack (discovery or RPC),
+            // nor replay across GET<->POST, nor authorize repo r2, in ANY mode.
+            assert!(!check(
+                &up_info_hdr,
+                "GET",
+                "/git/alice/r1/info/refs?service=git-receive-pack",
+                require_exact
+            ));
+            assert!(!check(
+                &up_info_hdr,
+                "POST",
+                "/git/alice/r1/git-upload-pack",
+                require_exact
+            ));
+            assert!(!check(
+                &up_info_hdr,
+                "POST",
+                "/git/alice/r1/git-receive-pack",
+                require_exact
+            ));
+            assert!(!check(
+                &up_rpc_hdr,
+                "POST",
+                "/git/alice/r1/git-receive-pack",
+                require_exact
+            ));
+            assert!(!check(
+                &up_rpc_hdr,
+                "GET",
+                "/git/alice/r1/info/refs?service=git-receive-pack",
+                require_exact
+            ));
+            assert!(!check(
+                &up_info_hdr,
+                "GET",
+                "/git/alice/r2/info/refs?service=git-upload-pack",
+                require_exact
+            ));
+            assert!(!check(
+                &up_rpc_hdr,
+                "POST",
+                "/git/alice/r2/git-upload-pack",
+                require_exact
+            ));
+            // Wrong HTTP method tag on the right URL is rejected in ANY mode.
+            let wrong_method_hdr = auth_headers(up_rpc_url, "GET");
+            assert!(!check(
+                &wrong_method_hdr,
+                "POST",
+                "/git/alice/r1/git-upload-pack",
+                require_exact
+            ));
+            // Query pollution (HPP) is rejected in ANY mode for exact proofs.
+            assert!(!check(
+                &up_info_hdr,
+                "GET",
+                "/git/alice/r1/info/refs?service=git-upload-pack&service=git-receive-pack",
+                require_exact
+            ));
+        }
+
+        // Legacy repo-root GET proof: REJECTED in Enforce, ACCEPTED in Off/Shadow.
+        for (method, pq) in [
+            ("GET", "/git/alice/r1/info/refs?service=git-upload-pack"),
+            ("POST", "/git/alice/r1/git-upload-pack"),
+            ("GET", "/git/alice/r1/info/refs?service=git-receive-pack"),
+            ("POST", "/git/alice/r1/git-receive-pack"),
+        ] {
+            assert!(
+                !check(&legacy_r1_hdr, method, pq, true),
+                "Enforce must reject legacy repo-root proof on {method} {pq}"
+            );
+            assert!(
+                check(&legacy_r1_hdr, method, pq, false),
+                "Off/Shadow must keep legacy repo-root compatibility on {method} {pq}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_git_smart_http_request_matches_only_smart_http_routes() {
+        use axum::http::Method;
+
+        assert!(is_git_smart_http_request(
+            &Method::GET,
+            "/git/alice/repo/info/refs"
+        ));
+        assert!(is_git_smart_http_request(
+            &Method::HEAD,
+            "/git/alice/repo.git/info/refs"
+        ));
+        assert!(is_git_smart_http_request(
+            &Method::POST,
+            "/git/alice/repo/git-upload-pack"
+        ));
+        assert!(is_git_smart_http_request(
+            &Method::POST,
+            "/git/alice/repo/git-receive-pack"
+        ));
+
+        // Non-Smart-HTTP routes and wrong methods must not match.
+        assert!(!is_git_smart_http_request(
+            &Method::GET,
+            "/git/alice/repo/default-branch"
+        ));
+        assert!(!is_git_smart_http_request(
+            &Method::POST,
+            "/git/alice/repo/info/refs"
+        ));
+        assert!(!is_git_smart_http_request(
+            &Method::GET,
+            "/git/alice/repo/git-upload-pack"
+        ));
+        assert!(!is_git_smart_http_request(
+            &Method::GET,
+            "/git/alice/repo/git-receive-pack"
+        ));
+        assert!(!is_git_smart_http_request(&Method::GET, "/git/alice/repo"));
+        assert!(!is_git_smart_http_request(
+            &Method::GET,
+            "/git//repo/info/refs"
+        ));
+        assert!(!is_git_smart_http_request(
+            &Method::GET,
+            "/git/alice//info/refs"
+        ));
+        assert!(!is_git_smart_http_request(&Method::GET, "/buzz/v1/me"));
+    }
+
+    /// Shared canonicalization fixture aligned with Desktop's `git_scope`
+    /// provider: mixed-case host with default HTTPS port (`Relay.Example:443`)
+    /// and a `.git`-suffixed repo (`widgets.git`) signs the exact `.git`
+    /// request spelling on the normalized origin while emitting the lowercased,
+    /// default-port-free, suffix-free canonical root in the conformance trace.
+    #[test]
+    fn git_expected_urls_matches_desktop_canonicalization_fixture() {
+        let owner_lower = "a".repeat(64);
+        let tenant_mixed = tenant("Relay.Example:443", 1);
+
+        let info = git_expected_urls(
+            "wss://config-host.example",
+            &tenant_mixed,
+            "GET",
+            &format!("/git/{owner_lower}/widgets.git/info/refs?service=git-upload-pack"),
+        )
+        .expect("recognized .git info/refs");
+        assert_eq!(
+            info.exact.as_deref(),
+            Some(
+                format!(
+                    "https://relay.example/git/{owner_lower}/widgets.git/info/refs?service=git-upload-pack"
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            info.canonical_repo.as_deref(),
+            Some(format!("https://relay.example/git/{owner_lower}/widgets").as_str())
+        );
+        assert_eq!(
+            info.service,
+            Some(buzz_conformance::git_auth::GitService::UploadPack)
+        );
+
+        let rpc = git_expected_urls(
+            "wss://config-host.example",
+            &tenant_mixed,
+            "POST",
+            &format!("/git/{owner_lower}/widgets.git/git-upload-pack"),
+        )
+        .expect("recognized .git upload-pack");
+        assert_eq!(
+            rpc.exact.as_deref(),
+            Some(
+                format!("https://relay.example/git/{owner_lower}/widgets.git/git-upload-pack")
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            rpc.canonical_repo.as_deref(),
+            Some(format!("https://relay.example/git/{owner_lower}/widgets").as_str())
+        );
+        assert_eq!(
+            rpc.service,
+            Some(buzz_conformance::git_auth::GitService::UploadPack)
+        );
+
+        // Non-default ports remain intact in both exact and canonical URLs.
+        let tenant_port = tenant("Relay.Example:8443", 1);
+        let custom_port = git_expected_urls(
+            "wss://config-host.example",
+            &tenant_port,
+            "GET",
+            &format!("/git/{owner_lower}/widgets.git/info/refs?service=git-upload-pack"),
+        )
+        .expect("recognized custom port");
+        assert_eq!(
+            custom_port.exact.as_deref(),
+            Some(
+                format!(
+                    "https://relay.example:8443/git/{owner_lower}/widgets.git/info/refs?service=git-upload-pack"
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            custom_port.canonical_repo.as_deref(),
+            Some(format!("https://relay.example:8443/git/{owner_lower}/widgets").as_str())
+        );
     }
 
     /// Split a pkt-line stream into `(len_prefix, payload)` frames, validating
@@ -6102,7 +6796,7 @@ mod off_mode_precedence_tests {
                 } else {
                     "http"
                 };
-                let signed_url = format!("{scheme}://{host}/git/{OWNER_HEX}/myrepo");
+                let signed_url = format!("{scheme}://{host}{GIT_PATH}");
                 let event_json = serde_json::to_string(
                     &nostr::EventBuilder::new(nostr::Kind::HttpAuth, "")
                         .tags([
@@ -6729,16 +7423,12 @@ mod off_mode_precedence_tests {
                 .await
                 .expect("ensure community");
 
-            // Build a syntactically valid Nostr token signed for the repo-root URL.
-            // `git_expected_url()` strips `/info/refs?service=…` and keeps only
-            // the repository path prefix: `http://{host}/git/{OWNER_HEX}/myrepo`.
+            // Build a valid Nostr token signed for the exact smart-HTTP endpoint URL.
             // No Nostr-Federated-Identity header → MissingEvidence in Enforce.
             let keys = nostr::Keys::generate();
-            // GIT_PATH strips "/info/refs?..." suffix → repo root used for URL signing.
             // OWNER_HEX is valid 64-hex so validate_repo_id would pass if auth succeeded.
-            let git_repo_root = format!("/git/{OWNER_HEX}/myrepo");
             let tags = vec![
-                nostr::Tag::parse(["u", &format!("http://{host}{git_repo_root}")]).unwrap(),
+                nostr::Tag::parse(["u", &format!("http://{host}{GIT_PATH}")]).unwrap(),
                 nostr::Tag::parse(["method", "GET"]).unwrap(),
             ];
             let event = nostr::EventBuilder::new(nostr::Kind::Custom(27235), "")
@@ -6948,23 +7638,24 @@ mod off_mode_precedence_tests {
                 .await
                 .expect("ensure community");
 
-            // Build a valid NIP-98 token signed for the upload-pack repo root.
-            // Git credential helper signs once with GET and reuses for POST pack requests.
+            // Helper: mint an exact-endpoint NIP-98 token for Enforce mode.
             let keys = nostr::Keys::generate();
             let repo_root = format!("/git/{OWNER_HEX}/myrepo");
-            let tags = vec![
-                nostr::Tag::parse(["u", &format!("http://{host}{repo_root}")]).unwrap(),
-                nostr::Tag::parse(["method", "GET"]).unwrap(),
-            ];
-            let event = nostr::EventBuilder::new(nostr::Kind::Custom(27235), "")
-                .tags(tags)
-                .sign_with_keys(&keys)
-                .unwrap();
-            let nip98_token = format!(
-                "Nostr {}",
-                base64::engine::general_purpose::STANDARD
-                    .encode(serde_json::to_vec(&event).unwrap())
-            );
+            let sign_endpoint = |signer: &nostr::Keys, method: &str, path_and_query: &str| {
+                let tags = vec![
+                    nostr::Tag::parse(["u", &format!("http://{host}{path_and_query}")]).unwrap(),
+                    nostr::Tag::parse(["method", method]).unwrap(),
+                ];
+                let event = nostr::EventBuilder::new(nostr::Kind::Custom(27235), "")
+                    .tags(tags)
+                    .sign_with_keys(signer)
+                    .unwrap();
+                format!(
+                    "Nostr {}",
+                    base64::engine::general_purpose::STANDARD
+                        .encode(serde_json::to_vec(&event).unwrap())
+                )
+            };
 
             // Helper: send a pack-route POST request and return (status, headers, body).
             let send_pack_request =
@@ -7030,6 +7721,7 @@ mod off_mode_precedence_tests {
 
                 for route in &["git-upload-pack", "git-receive-pack"] {
                     let route: &'static str = route;
+                    let nip98_token = sign_endpoint(&keys, "POST", &format!("{repo_root}/{route}"));
 
                     // ── Case 1: missing assertion → 401 MissingEvidence ─────────
                     let (status, headers, body) = send_pack_request(
@@ -7297,20 +7989,15 @@ mod off_mode_precedence_tests {
                     let same_key_assertion = jsonwebtoken::encode(&header, &claims, &git_enc_key)
                         .expect("sign assertion");
 
-                    // Build same-key NIP-98 token for upload-pack repo root.
-                    let admitted_nip98_tags = vec![
-                        nostr::Tag::parse(["u", &format!("http://{host}{repo_root}")]).unwrap(),
-                        nostr::Tag::parse(["method", "GET"]).unwrap(),
-                    ];
-                    let admitted_event = nostr::EventBuilder::new(nostr::Kind::Custom(27235), "")
-                        .tags(admitted_nip98_tags)
-                        .sign_with_keys(&test_keys)
-                        .unwrap();
-                    let admitted_nip98_token = format!(
-                        "Nostr {}",
-                        base64::engine::general_purpose::STANDARD
-                            .encode(serde_json::to_vec(&admitted_event).unwrap())
-                    );
+                    // Build same-key exact-endpoint NIP-98 tokens for each Enforce route.
+                    let admitted_up_token =
+                        sign_endpoint(&test_keys, "POST", &format!("{repo_root}/git-upload-pack"));
+                    let admitted_rp_token =
+                        sign_endpoint(&test_keys, "POST", &format!("{repo_root}/git-receive-pack"));
+                    let info_refs_uri =
+                        format!("/git/{OWNER_HEX}/myrepo/info/refs?service=git-upload-pack");
+                    let info_refs_keys_token = sign_endpoint(&keys, "GET", &info_refs_uri);
+                    let admitted_info_refs_token = sign_endpoint(&test_keys, "GET", &info_refs_uri);
 
                     // ── git-upload-pack (POST): same-key admission → 404 ─────────
                     //
@@ -7324,7 +8011,7 @@ mod off_mode_precedence_tests {
                             Arc::clone(&state),
                             "git-upload-pack",
                             vec![
-                                ("authorization", admitted_nip98_token.clone()),
+                                ("authorization", admitted_up_token.clone()),
                                 (
                                     buzz_auth::CLIENT_ATTACHED_HEADER,
                                     format!("Bearer {same_key_assertion}"),
@@ -7365,7 +8052,7 @@ mod off_mode_precedence_tests {
                             Arc::clone(&state),
                             "git-receive-pack",
                             vec![
-                                ("authorization", admitted_nip98_token.clone()),
+                                ("authorization", admitted_rp_token.clone()),
                                 (
                                     buzz_auth::CLIENT_ATTACHED_HEADER,
                                     format!("Bearer {same_key_assertion}"),
@@ -7393,15 +8080,14 @@ mod off_mode_precedence_tests {
                     // assertion, missing / malformed / duplicate proof with a valid
                     // assertion, and the same-key positive.
                     {
-                        let uri =
-                            format!("/git/{OWNER_HEX}/myrepo/info/refs?service=git-upload-pack");
+                        let uri = info_refs_uri.clone();
                         // ── info/refs Case 1: missing assertion → 401 ────────────
                         let (s, _, b) = {
                             let req = axum::http::Request::builder()
                                 .method("GET")
                                 .uri(&uri)
                                 .header("host", &host)
-                                .header("authorization", &nip98_token)
+                                .header("authorization", &info_refs_keys_token)
                                 .body(axum::body::Body::empty())
                                 .expect("build request");
                             let resp = git_router(Arc::clone(&state))
@@ -7463,7 +8149,10 @@ mod off_mode_precedence_tests {
                                 "malformed proof",
                             ),
                             (
-                                vec![admitted_nip98_token.clone(), admitted_nip98_token.clone()],
+                                vec![
+                                    admitted_info_refs_token.clone(),
+                                    admitted_info_refs_token.clone(),
+                                ],
                                 "duplicate proof",
                             ),
                         ] {
@@ -7512,7 +8201,7 @@ mod off_mode_precedence_tests {
                                 .method("GET")
                                 .uri(&uri)
                                 .header("host", &host)
-                                .header("authorization", &admitted_nip98_token)
+                                .header("authorization", &admitted_info_refs_token)
                                 .header(
                                     buzz_auth::CLIENT_ATTACHED_HEADER,
                                     format!("Bearer {same_key_assertion}"),
@@ -7573,13 +8262,16 @@ mod access_log_tests {
 
         let (refused, out) = crate::access::tests::capture(|| {
             let slot = AccessSlot::default();
-            let refused = verify_git_proof(
-                &headers,
-                "GET",
-                "https://relay.example/git/o/r.git/info/refs",
-                &slot,
-            )
-            .is_err();
+            let expected = GitExpectedUrls {
+                exact: Some(
+                    "https://relay.example/git/o/r.git/info/refs?service=git-upload-pack"
+                        .to_string(),
+                ),
+                legacy_root: "https://relay.example/git/o/r.git".to_string(),
+                canonical_repo: Some("https://relay.example/git/o/r".to_string()),
+                service: Some(buzz_conformance::git_auth::GitService::UploadPack),
+            };
+            let refused = verify_git_proof(&headers, "GET", &expected, true, &slot).is_err();
             slot.emit("/git/{owner}/{repo}/info/refs", 401);
             refused
         });
