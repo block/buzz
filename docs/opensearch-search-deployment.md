@@ -46,6 +46,9 @@ load that takes too long but does not stop a helper that hangs.
    indexed, set `buzz.relay.search.indexer-enabled` to `false` before this
    deploy and back to `true` when indexing should start
    ([Controlling the indexer at runtime](#controlling-the-indexer-at-runtime)).
+   Under LaunchDarkly the lease holder indexes nothing until the provider
+   has delivered its flags, so a relay that starts while LaunchDarkly is
+   unreachable does not index on the flag's default.
 
 If a relay without the setting ran after the backfill started, wait until
 every relay has it, then replace the index while searches run on
@@ -298,15 +301,22 @@ lets the bulk requests in flight finish (up to 60 seconds), and after a
 failed or throttled pass the indexer waits up to 60 seconds before reading
 the flags again. A pass already running finishes under the values it
 started with; no claim in flight is cancelled. Unset, unreadable or deleted
-flags, and a provider that is unavailable or panics, mean the defaults, so a
-provider that panics resumes a paused indexer for each pass it panics on.
-The `environment` provider is read only at startup.
+flags mean the defaults. Until the `launchdarkly` provider has initialized
+(it has not yet delivered flag data, as when LaunchDarkly or its Relay Proxy
+is unreachable at startup), the lease holder treats indexing as paused
+whatever the flags' defaults say, and starts on the first read that allows
+indexing; `buzz_feature_flags_ready` reads `0` meanwhile. Once initialized,
+LaunchDarkly keeps serving its last-known values through an outage. A
+provider that panics leaves the settings from the last read in force, and a
+panic before any read leaves indexing paused. The `static` and `environment`
+providers are ready at startup, so with them the defaults apply at once. The
+`environment` provider is read only at startup.
 
 | Flag | Default | Effect |
 | --- | --- | --- |
 | `buzz.relay.search.indexer-workers` | `0` | A positive value sets the drain workers, clamped to `BUZZ_SEARCH_INDEXER_WORKERS`. `0`, a negative value or no value means `BUZZ_SEARCH_INDEXER_WORKERS`. It also scales the backfill bound (two batches queued per worker) and each batch's share of a community's queue. |
 | `buzz.relay.search.backfill-enabled` | `true` | `false` pauses backfill. |
-| `buzz.relay.search.indexer-enabled` | `true` | `false` pauses all indexing. |
+| `buzz.relay.search.indexer-enabled` | `true` | `false` pauses all indexing. Indexing is also paused while the `launchdarkly` provider has not initialized; it resumes on the first read of `true` (or of no value) once it has. |
 
 `BUZZ_SEARCH_INDEXER_WORKERS` stays the ceiling because the indexer's pool is
 sized from it. To ramp throughput without restarts, deploy with a high
@@ -327,12 +337,14 @@ is paused: `buzz_search_backfill_remaining_communities` and
 `search-index start` (which needs `active`'s backfill complete) and
 `promote` (which needs `building`'s) refuse unless overridden.
 
-**Indexing paused.** The lease holder sends nothing to OpenSearch: no index
+**Indexing paused** (the flag is `false`, or the `launchdarkly` provider
+has not initialized). The lease holder sends nothing to OpenSearch: no index
 check, adoption or creation (a deployment with no index yet gets none), no
 backfill, drain or parked retry. It keeps the lease, so no other relay takes
 over, and checks the lease and the flags every poll. Writes keep queueing in
 `search_outbox`; nothing is lost, and the queue drains once the flag is back
-on. Removing an individually deleted message, or an edited message's old text,
+on, at the first pass that reads `true` from an initialized provider.
+Removing an individually deleted message, or an edited message's old text,
 from the index waits too: a search can still match them, but every hit is
 re-read from Postgres before it is returned, so neither is shown. `buzz_search_outbox_depth`, `buzz_search_index_lag_seconds`,
 `buzz_search_outbox_parked`, `buzz_search_building_outbox_depth` and

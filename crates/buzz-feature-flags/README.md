@@ -78,7 +78,10 @@ then serves declared defaults while the SDK keeps connecting, and
 `buzz_feature_flags_ready{provider}` reports whether the provider has
 initialized. Once initialized, LaunchDarkly serves its last-known values
 through a later outage, so the gauge stays 1 and flag values do not revert to
-defaults until the SDK reconnects and receives new data.
+defaults until the SDK reconnects and receives new data. A consumer that must
+not act on a default before the operator's value is known (the search
+indexer's pause) checks `FlagEvaluator::initialized`, which only LaunchDarkly
+reports as `false`, before its first data.
 
 ## `buzz-db` Boundary (approved correction)
 
