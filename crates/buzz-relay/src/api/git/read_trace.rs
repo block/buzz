@@ -5,7 +5,7 @@
 //! showed and the audit row it wrote, or refused. A request that is served
 //! and then fails in Git (hydration, the subprocess, a filter Git refuses)
 //! stays served: it was authorized and recorded. Production's tracer is the
-//! no-op, and then nothing here reads the request.
+//! no-op, and then the trace is empty: no guard, no labels, no body read.
 
 // Response is the natural error type for axum handlers.
 #![allow(clippy::result_large_err)]
@@ -20,6 +20,7 @@ use buzz_conformance::git_read::{
     ReadAction, ReadDoor, ReadGuard, ReadOutcome, ReadStep, ReadTracer,
 };
 use buzz_conformance::{ActorLabel, OpaqueId};
+use buzz_core::governance::RepoCoordinate;
 
 use super::transport::{GitAuth, GitRepoParams};
 use crate::state::AppState;
@@ -28,11 +29,15 @@ use crate::state::AppState;
 /// sends comes before the request's first flush packet.
 const FILTER_SCAN_BYTES: usize = 64 * 1024;
 
-/// One request's trace at a read door.
-pub(super) struct ReadTrace {
+/// One request's trace at a read door; empty when the tracer is off.
+pub(super) struct ReadTrace(Option<Armed>);
+
+struct Armed {
     _guard: ReadGuard,
     tracer: Arc<dyn ReadTracer>,
-    repo: String,
+    /// The repository as the request named it, for a refusal that may come
+    /// before its id is validated.
+    named: String,
     actor: String,
     door: ReadDoor,
     emitted: AtomicBool,
@@ -40,68 +45,69 @@ pub(super) struct ReadTrace {
 
 impl ReadTrace {
     /// Arm the trace at the handler's entry, before anything can refuse.
+    /// With the tracer off this does nothing.
     pub(super) fn arm(
         state: &AppState,
         auth: &GitAuth,
         params: &GitRepoParams,
         door: ReadDoor,
     ) -> Self {
+        if !state.read_tracer.enabled() {
+            return Self(None);
+        }
         let seam = match door {
             ReadDoor::InfoRefs => "git_info_refs",
             ReadDoor::UploadPack => "git_upload_pack",
         };
         let (guard, tracer) = ReadGuard::arm(state.read_tracer.clone(), seam);
-        Self {
+        Self(Some(Armed {
             _guard: guard,
             tracer,
-            repo: super::land::coordinate(&params.owner, &params.repo).to_string(),
+            named: super::land::coordinate(
+                &params.owner,
+                params.repo.strip_suffix(".git").unwrap_or(&params.repo),
+            )
+            .to_string(),
             actor: auth.pubkey.to_hex(),
             door,
             emitted: AtomicBool::new(false),
-        }
+        }))
     }
 
-    fn emit(
+    /// The read of `repo` (the validated id the decision and its audit row
+    /// use) was decided shown at `manifest` and recorded at `record`.
+    pub(super) fn served(
         &self,
-        outcome: ReadOutcome,
-        manifest: Option<&str>,
+        repo: &RepoCoordinate,
+        manifest: &str,
         record: Option<u64>,
         filter: Option<String>,
     ) {
-        self.emitted.store(true, Ordering::Relaxed);
-        if !self.tracer.enabled() {
-            return;
+        if let Some(armed) = &self.0 {
+            armed.emit(
+                repo.to_string(),
+                ReadOutcome::Served,
+                Some(manifest),
+                record,
+                filter,
+            );
         }
-        self.tracer.record(ReadStep::new(ReadAction::Read {
-            repo: OpaqueId(self.repo.clone()),
-            actor: ActorLabel(self.actor.clone()),
-            door: self.door,
-            filter,
-            outcome,
-            manifest: manifest.map(|m| OpaqueId(m.to_string())),
-            record,
-        }));
-    }
-
-    /// The read was decided shown at `manifest` and recorded at `record`.
-    pub(super) fn served(&self, manifest: &str, record: Option<u64>, filter: Option<String>) {
-        self.emit(ReadOutcome::Served, Some(manifest), record, filter);
     }
 
     /// [`Self::served`], with the filter the request body asks for. Reads
-    /// the body only when the trace is observed, and hands it back whole.
+    /// the body only when the trace is armed, and hands it back whole.
     pub(super) async fn served_with_filter(
         &self,
+        repo: &RepoCoordinate,
         manifest: &str,
         record: Option<u64>,
         body: Body,
     ) -> Result<Body, Response> {
-        if !self.tracer.enabled() {
-            self.served(manifest, record, None);
+        if self.0.is_none() {
             return Ok(body);
         }
         let (body, filter) = peek_filter(body).await;
-        self.served(manifest, record, filter);
+        self.served(repo, manifest, record, filter);
         body
     }
 
@@ -110,10 +116,34 @@ impl ReadTrace {
         &self,
         response: Result<Response, Response>,
     ) -> Result<Response, Response> {
-        if response.is_err() && !self.emitted.load(Ordering::Relaxed) {
-            self.emit(ReadOutcome::Refused, None, None, None);
+        if let Some(armed) = &self.0 {
+            if response.is_err() && !armed.emitted.load(Ordering::Relaxed) {
+                armed.emit(armed.named.clone(), ReadOutcome::Refused, None, None, None);
+            }
         }
         response
+    }
+}
+
+impl Armed {
+    fn emit(
+        &self,
+        repo: String,
+        outcome: ReadOutcome,
+        manifest: Option<&str>,
+        record: Option<u64>,
+        filter: Option<String>,
+    ) {
+        self.emitted.store(true, Ordering::Relaxed);
+        self.tracer.record(ReadStep::new(ReadAction::Read {
+            repo: OpaqueId(repo),
+            actor: ActorLabel(self.actor.clone()),
+            door: self.door,
+            filter,
+            outcome,
+            manifest: manifest.map(|m| OpaqueId(m.to_string())),
+            record,
+        }));
     }
 }
 
@@ -125,16 +155,24 @@ async fn peek_filter(body: Body) -> (Result<Body, Response>, Option<String>) {
 
     let mut stream = body.into_data_stream();
     let mut seen = Vec::new();
-    while seen.len() < FILTER_SCAN_BYTES && !reaches_flush(&seen) {
-        match stream.next().await {
-            Some(Ok(chunk)) => seen.extend_from_slice(&chunk),
-            Some(Err(_)) => {
-                let refused =
-                    (StatusCode::BAD_REQUEST, "could not read git request").into_response();
-                return (Err(refused), None);
+    let scan = async {
+        while seen.len() < FILTER_SCAN_BYTES && !reaches_flush(&seen) {
+            match stream.next().await {
+                Some(Ok(chunk)) => seen.extend_from_slice(&chunk),
+                Some(Err(_)) => {
+                    return Err((StatusCode::BAD_REQUEST, "could not read git request"));
+                }
+                None => break,
             }
-            None => break,
         }
+        Ok(())
+    };
+    // The same read bound as the ls-refs peek.
+    let scanned = tokio::time::timeout(super::transport::INFO_REFS_TIMEOUT, scan)
+        .await
+        .unwrap_or(Err((StatusCode::REQUEST_TIMEOUT, "git request timed out")));
+    if let Err(refused) = scanned {
+        return (Err(refused.into_response()), None);
     }
     let filter = filter_arg(&seen);
     let replay =
@@ -182,6 +220,7 @@ fn filter_arg(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
 
     fn pkt(s: &str) -> String {
         format!("{:04x}{s}", s.len() + 4)
@@ -211,6 +250,17 @@ mod tests {
         let ls_refs = format!("{}0001{}0000", pkt("command=ls-refs\n"), pkt("symrefs\n"));
         assert_eq!(filter_arg(ls_refs.as_bytes()), None);
         assert!(!reaches_flush(pkt("command=fetch\n").as_bytes()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_filter_peek_times_out_on_a_stalled_request() {
+        let stalled = futures_util::stream::once(async {
+            Ok::<_, std::io::Error>(pkt("command=fetch\n").into_bytes())
+        })
+        .chain(futures_util::stream::pending());
+        let (body, filter) = peek_filter(Body::from_stream(stalled)).await;
+        assert_eq!(filter, None);
+        assert_eq!(body.unwrap_err().status(), StatusCode::REQUEST_TIMEOUT);
     }
 
     #[tokio::test]

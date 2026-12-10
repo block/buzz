@@ -239,6 +239,8 @@ pub fn check_read_trace(trace: &[ReadStep], required: &[&str]) -> Result<(), Tra
     let mut governed: BTreeSet<&OpaqueId> = BTreeSet::new();
     // audit seq -> (repo, reader, manifest) a served read says it recorded.
     let mut owed: BTreeMap<u64, (&OpaqueId, &ActorLabel, &OpaqueId)> = BTreeMap::new();
+    // Every seq any read has named, settled or not: a row records one read.
+    let mut named: BTreeSet<u64> = BTreeSet::new();
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
 
     for (i, step) in trace.iter().enumerate() {
@@ -277,9 +279,10 @@ pub fn check_read_trace(trace: &[ReadStep], required: &[&str]) -> Result<(), Tra
                 };
                 match (shown, governed.contains(repo), record) {
                     (Some(m), true, Some(seq)) => {
-                        if owed.insert(*seq, (repo, actor, m)).is_some() {
+                        if !named.insert(*seq) {
                             return Err(illegal(i, format!("two reads name audit row {seq}")));
                         }
+                        owed.insert(*seq, (repo, actor, m));
                     }
                     (Some(_), true, None) => {
                         return Err(breach(&format!(

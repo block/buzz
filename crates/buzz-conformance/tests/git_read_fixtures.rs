@@ -113,6 +113,19 @@ fn record_shared() -> Vec<ReadStep> {
     t
 }
 
+/// A row's receipt comes before a later read names it again: one read was
+/// served on another's record, interleaved so the first is already settled.
+fn record_reused_after_receipt() -> Vec<ReadStep> {
+    use ReadDoor::UploadPack;
+    vec![
+        governed(),
+        served("a", UploadPack, None, Some(7)),
+        receipt(7, "a", "m1"),
+        served("a", UploadPack, None, Some(7)),
+        receipt(7, "a", "m1"),
+    ]
+}
+
 /// A row records the refused non-member as a reader.
 fn refused_recorded() -> Vec<ReadStep> {
     let mut t = honest();
@@ -236,6 +249,17 @@ fn a_shared_record_fails() {
         "illegal",
         Some(5),
         "two reads name audit row 14",
+    );
+}
+
+#[test]
+fn a_record_reused_after_its_receipt_fails() {
+    fails(
+        "git_read_bad_record_reused.jsonl",
+        &record_reused_after_receipt(),
+        "illegal",
+        Some(3),
+        "two reads name audit row 7",
     );
 }
 

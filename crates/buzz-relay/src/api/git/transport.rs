@@ -49,7 +49,7 @@ use buzz_core::TenantContext;
 use buzz_db::Scope;
 
 /// Timeout for `info/refs` — ref advertisement is fast (essentially `git show-ref`).
-const INFO_REFS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+pub(super) const INFO_REFS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Timeout for pack operations (upload-pack, receive-pack) — large repos need time.
 const PACK_OPS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// Maximum buffered response bytes for receive-pack status output.
@@ -1275,7 +1275,7 @@ async fn info_refs_inner(
         return Err((StatusCode::NOT_FOUND, "repository not found").into_response());
     };
     // An advertisement carries no filter: a client sends one with a fetch.
-    trace.served(&digest, record, None);
+    trace.served(&repo, &digest, record, None);
 
     // Track C fast path: only for clone advertisement. The receive-pack
     // advertisement carries a different capability set (report-status,
@@ -1582,7 +1582,9 @@ async fn upload_pack_inner(
     let Some((digest, manifest, record)) = committed else {
         return Err((StatusCode::NOT_FOUND, "repository not found").into_response());
     };
-    let body = trace.served_with_filter(&digest, record, body).await?;
+    let body = trace
+        .served_with_filter(&repo, &digest, record, body)
+        .await?;
     let (body, refs_only) = if protocol_v2
         && fast_path_eligible(&manifest)
         && manifest

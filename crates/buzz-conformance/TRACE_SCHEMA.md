@@ -172,8 +172,9 @@ read.
   names a `seq` whose row never committed; a door exited silently
   (`impl_bug`); the trace is empty; or a required kind is missing.
 - **Illegal transition.** A committed row no read names, a record named by
-  a refused or ungoverned read, two reads naming one row, a served read
-  with no manifest, or a refused one with a manifest.
+  a refused or ungoverned read, two reads naming one row (anywhere in the
+  trace, even after its receipt), a served read with no manifest, or a
+  refused one with a manifest.
 - **State mismatch.** The row a read names records another repository,
   reader or manifest than the read was shown.
 

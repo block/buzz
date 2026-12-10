@@ -3094,6 +3094,12 @@ mod external_infra {
             )
         };
         let member = auth(&f.member);
+        // The usual `.git` URL names the same repository and its rows.
+        let dot_git_url = format!("{repo_url}.git");
+        let dot_git = format!(
+            "http.extraHeader=Authorization: {}",
+            token(&f.member, "GET", &dot_git_url, None)
+        );
         let mut trace = vec![ReadStep::new(ReadAction::Governed {
             repo: OpaqueId(repo.clone()),
         })];
@@ -3110,6 +3116,13 @@ mod external_infra {
                 "ls-remote",
                 &member,
                 vec!["ls-remote", repo_url.as_str()],
+                true,
+                vec![served(InfoRefs, None), served(UploadPack, None)],
+            ),
+            (
+                "ls-remote .git",
+                &dot_git,
+                vec!["ls-remote", dot_git_url.as_str()],
                 true,
                 vec![served(InfoRefs, None), served(UploadPack, None)],
             ),
