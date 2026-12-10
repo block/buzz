@@ -292,25 +292,84 @@ fn binding(mut keys: Vec<String>) -> Read {
     }
 }
 
-/// `text` with each code span and block the renderer protects blanked to
-/// a space, so text found in what's left shows outside code.
+/// `text` with its markdown code blanked, so a `nostr:` link found in what's
+/// left renders as a link. Unlike the mask for name mentions, this follows
+/// markdown: an indented line is code only after a blank line and outside a
+/// list, and a backtick or tilde span only once it closes.
 pub(super) fn without_code(text: &str) -> String {
-    let mut links = LinkEnds::default();
     let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        let end = protected_end(text, i, &mut links);
-        let span = &text[i..end];
-        let body = span.trim_start_matches(' ');
-        if end > i && (body.starts_with(['`', '~', '\t']) || span.len() - body.len() >= 4) {
-            out.push(' ');
-            i = end;
+    let (mut fence, mut blank_before, mut in_list, mut indented) = (None, true, false, false);
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let spaces = body.len() - body.trim_start_matches(' ').len();
+        let tail = &body[spaces..];
+        if let Some((c, len)) = fence {
+            let run = tail.len() - tail.trim_start_matches(c).len();
+            if spaces <= 3 && run >= len && tail[run..].trim().is_empty() {
+                fence = None;
+            }
+            out.push('\n');
             continue;
         }
-        let len = text[i..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&text[i..i + len]);
-        i += len;
+        if body.trim().is_empty() {
+            blank_before = true;
+            out.push_str(line);
+            continue;
+        }
+        let code_indent = spaces >= 4 || (spaces <= 3 && tail.starts_with('\t'));
+        if code_indent && (indented || blank_before && !in_list) {
+            indented = true;
+            out.push('\n');
+            continue;
+        }
+        indented = false;
+        let marker = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+        let list_item = tail.starts_with(['-', '*', '+']) && tail[1..].starts_with([' ', '\t'])
+            || marker.len() < tail.len()
+                && marker.starts_with(['.', ')'])
+                && marker[1..].starts_with([' ', '\t']);
+        in_list = list_item || in_list && (code_indent || spaces > 0 || !blank_before);
+        blank_before = false;
+        let fence_char = tail.chars().next().filter(|c| matches!(c, '`' | '~'));
+        if let (true, Some(c)) = (spaces <= 3, fence_char) {
+            let len = tail.len() - tail.trim_start_matches(c).len();
+            if len >= 3 {
+                fence = Some((c, len));
+                out.push('\n');
+                continue;
+            }
+        }
+        out.push_str(line);
     }
+    blank_closed_spans(&out)
+}
+
+/// `text` with each backtick span, and each span of three or more tildes,
+/// blanked to a space once a matching run closes it.
+fn blank_closed_spans(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(n) = text[i..].find(['`', '~']) {
+        let start = i + n;
+        let c = text[start..].chars().next().unwrap_or('`');
+        let run = text[start..].len() - text[start..].trim_start_matches(c).len();
+        let delimiter = &text[start..start + run];
+        let close = (c == '`' || run >= 3)
+            .then(|| text[start + run..].find(delimiter))
+            .flatten();
+        out.push_str(&text[i..start]);
+        match close {
+            Some(close) => {
+                out.push(' ');
+                i = start + run + close + run;
+            }
+            None => {
+                out.push_str(delimiter);
+                i = start + run;
+            }
+        }
+    }
+    out.push_str(&text[i..]);
     out
 }
 
