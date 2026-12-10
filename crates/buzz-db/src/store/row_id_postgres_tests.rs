@@ -135,6 +135,18 @@ async fn moderation_writers_bind_uuid_v7_ids() {
     .await
     .expect("insert action");
     assert_v7("moderation action", action_id);
+    // The returned id is the key of the stored row: reading the kick row back
+    // by its target must give the same id the writer returned.
+    let stored: Uuid = sqlx::query_scalar(
+        "SELECT id FROM moderation_actions \
+         WHERE community_id = $1 AND action = 'kick' AND target_pubkey = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&target)
+    .fetch_one(&f.pool)
+    .await
+    .expect("read back kick row");
+    assert_eq!(stored, action_id, "insert_action returned a different id");
 
     // Audit rows written by the lift paths.
     moderation::ban_member(&f.pool, f.community, &target, &actor, None, None)
@@ -193,6 +205,16 @@ async fn moderation_writers_bind_uuid_v7_ids() {
         panic!("report was not claimed: {claim:?}");
     };
     assert_v7("admin action", record.id);
+    let stored: Uuid = sqlx::query_scalar(
+        "SELECT id FROM relay_admin_actions \
+         WHERE report_community_id = $1 AND report_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(claimed_report)
+    .fetch_one(&f.pool)
+    .await
+    .expect("read back admin action");
+    assert_eq!(stored, record.id, "claim_report returned a different id");
 
     // Outbox row for that action.
     relay_admin_actions::enqueue_outbox(
@@ -274,6 +296,130 @@ async fn moderation_writers_bind_uuid_v7_ids() {
     .await
     .expect("outbox versions");
     assert_eq!((outbox > 0, outbox_not_v7), (true, 0), "relay_admin_outbox");
+}
+
+/// Claim a report-backed action, drive it to the state `finalize_success`
+/// requires, then run the production finalizer. Returns the action id.
+async fn finalize_report_action(
+    f: &Fixture,
+    actor: &[u8],
+    action: &str,
+    target: &[u8],
+    target_event_id: Option<&[u8]>,
+    channel_id: Option<Uuid>,
+) -> Uuid {
+    let report = new_report(f).await;
+    let claim = relay_admin_actions::claim_report(
+        &f.pool,
+        f.community,
+        report,
+        Uuid::new_v4(),
+        actor,
+        "operator",
+        action,
+        None,
+        None,
+        action,
+        "relay_operator",
+        Some(target),
+        target_event_id,
+        channel_id,
+    )
+    .await
+    .expect("claim report");
+    let ClaimResult::Claimed(record) = claim else {
+        panic!("report was not claimed: {claim:?}");
+    };
+    assert!(relay_admin_actions::begin_enforcing(&f.pool, record.id)
+        .await
+        .expect("begin enforcing"));
+    assert!(
+        relay_admin_actions::commit_mutation_step(&f.pool, record.id)
+            .await
+            .expect("commit mutation step")
+    );
+    assert!(relay_admin_actions::finalize_success(
+        &f.pool,
+        record.id,
+        f.community,
+        Some(report),
+        "resolved",
+        actor,
+        action,
+        Some(target),
+        target_event_id,
+        channel_id,
+        None,
+        None,
+    )
+    .await
+    .expect("finalize success"));
+    record.id
+}
+
+/// The outbox rows the production finalizer writes in its own transaction
+/// (tombstone, system message, reporter notice, affected-user notice).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn finalizer_outbox_rows_bind_uuid_v7_ids() {
+    let f = Fixture::new().await;
+    let owner = f.person().await;
+    let actor = random_32();
+    let channel = create_channel(
+        &f.pool,
+        f.community,
+        "row-id-finalize",
+        ChannelType::Stream,
+        ChannelVisibility::Open,
+        None,
+        &owner,
+        None,
+        &[],
+        false,
+    )
+    .await
+    .expect("create channel");
+
+    // Report-backed delete: tombstone, reporter notice, affected-user notice.
+    let delete_id = finalize_report_action(
+        &f,
+        &actor,
+        "delete",
+        &random_32(),
+        Some(&random_32()),
+        Some(channel.id),
+    )
+    .await;
+    // Kick: system message, reporter notice, affected-user notice.
+    let kick_id =
+        finalize_report_action(&f, &actor, "kick", &random_32(), None, Some(channel.id)).await;
+
+    for (action_id, expected) in [
+        (
+            delete_id,
+            ["tombstone", "reporter_notice", "affected_user_notice"],
+        ),
+        (
+            kick_id,
+            ["system_message", "reporter_notice", "affected_user_notice"],
+        ),
+    ] {
+        let rows: Vec<(String, Uuid)> = sqlx::query_as(
+            "SELECT task_type, id FROM relay_admin_outbox \
+             WHERE action_id = $1 ORDER BY task_type",
+        )
+        .bind(action_id)
+        .fetch_all(&f.pool)
+        .await
+        .expect("read outbox rows");
+        let mut want: Vec<&str> = expected.to_vec();
+        want.sort_unstable();
+        let got: Vec<&str> = rows.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(got, want, "outbox task types for action {action_id}");
+        for (task_type, id) in &rows {
+            assert_v7(&format!("{task_type} outbox"), *id);
+        }
+    }
 }
 
 /// Invites, API tokens, channels, direct messages, workflows and runs. The

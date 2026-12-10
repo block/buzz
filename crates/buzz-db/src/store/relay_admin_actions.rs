@@ -1015,17 +1015,13 @@ pub async fn finalize_success(
                 "actor": hex::encode(actor_pubkey),
                 "reason_code": reason.unwrap_or(""),
             });
-            sqlx::query(
-                r#"
-                INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-                VALUES ($1, 'tombstone', $2, $3)
-                ON CONFLICT (dedup_key) DO NOTHING
-                "#,
+            enqueue_outbox_on(
+                tx.conn(),
+                action_id,
+                "tombstone",
+                payload,
+                &format!("tombstone:{action_str}"),
             )
-            .bind(action_id)
-            .bind(payload)
-            .bind(format!("tombstone:{action_str}"))
-            .execute(tx.conn())
             .await?;
         }
     }
@@ -1038,17 +1034,13 @@ pub async fn finalize_success(
                 "target": hex::encode(target_pk),
                 "action_id": action_str,
             });
-            sqlx::query(
-                r#"
-                INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-                VALUES ($1, 'system_message', $2, $3)
-                ON CONFLICT (dedup_key) DO NOTHING
-                "#,
+            enqueue_outbox_on(
+                tx.conn(),
+                action_id,
+                "system_message",
+                payload,
+                &format!("system_message:{action_str}"),
             )
-            .bind(action_id)
-            .bind(payload)
-            .bind(format!("system_message:{action_str}"))
-            .execute(tx.conn())
             .await?;
         }
     }
@@ -1060,17 +1052,13 @@ pub async fn finalize_success(
             "action_id": action_str,
             "community_id": community_str,
         });
-        sqlx::query(
-            r#"
-        INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-        VALUES ($1, 'reporter_notice', $2, $3)
-        ON CONFLICT (dedup_key) DO NOTHING
-        "#,
+        enqueue_outbox_on(
+            tx.conn(),
+            action_id,
+            "reporter_notice",
+            notice_payload,
+            &format!("reporter_notice:{action_str}"),
         )
-        .bind(action_id)
-        .bind(notice_payload)
-        .bind(format!("reporter_notice:{action_str}"))
-        .execute(tx.conn())
         .await?;
     }
 
@@ -1109,17 +1097,13 @@ pub async fn finalize_success(
                 affected_payload["timeout_until"] = serde_json::Value::String(until.to_rfc3339());
             }
         }
-        sqlx::query(
-            r#"
-            INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-            VALUES ($1, 'affected_user_notice', $2, $3)
-            ON CONFLICT (dedup_key) DO NOTHING
-            "#,
+        enqueue_outbox_on(
+            tx.conn(),
+            action_id,
+            "affected_user_notice",
+            affected_payload,
+            &format!("affected_user_notice:{action_str}"),
         )
-        .bind(action_id)
-        .bind(affected_payload)
-        .bind(format!("affected_user_notice:{action_str}"))
-        .execute(tx.conn())
         .await?;
     }
 
@@ -1464,6 +1448,19 @@ pub async fn enqueue_outbox(
     payload: serde_json::Value,
     dedup_key: &str,
 ) -> Result<()> {
+    enqueue_outbox_on(pool, action_id, task_type, payload, dedup_key).await
+}
+
+/// Executor-generic outbox insert shared by [`enqueue_outbox`] and the
+/// finalization transaction in [`finalize_success`]. Binds the row id from the
+/// application; a duplicate `dedup_key` is a no-op.
+async fn enqueue_outbox_on<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    action_id: Uuid,
+    task_type: &str,
+    payload: serde_json::Value,
+    dedup_key: &str,
+) -> Result<()> {
     sqlx::query(
         r#"
         INSERT INTO relay_admin_outbox (id, action_id, task_type, payload, dedup_key)
@@ -1476,7 +1473,7 @@ pub async fn enqueue_outbox(
     .bind(task_type)
     .bind(payload)
     .bind(dedup_key)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
