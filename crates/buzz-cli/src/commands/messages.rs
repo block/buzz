@@ -2804,6 +2804,8 @@ mod tests {
             ("1. Review\n\t- cc [Ada](nostr:{npub C})", &[], Ok(&["C"])),
             ("it's 5` long, cc [Ada](nostr:{npub C})", &[], Ok(&["C"])),
             ("it's 5` long\n\ncc [Ada](nostr:{npub C}) and `y`", &[], Ok(&["C"])),
+            ("it's 5` long\r\n\r\ncc [Ada](nostr:{npub C}) and `y`", &[], Ok(&["C"])),
+            ("it's 5` long\n   \ncc [Ada](nostr:{npub C}) and `y`", &[], Ok(&["C"])),
             ("see ~~~ [Ada](nostr:{npub C}) ~~~", &[], Ok(&["C"])),
             ("a ` b [Ada](nostr:{npub C}) ``c``", &[], Ok(&["C"])),
             (

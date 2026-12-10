@@ -313,7 +313,7 @@ pub(super) fn without_code(text: &str) -> String {
         }
         if body.trim().is_empty() {
             blank_before = true;
-            out.push_str(line);
+            out.push('\n');
             continue;
         }
         let code_indent = spaces >= 4 || (spaces <= 3 && tail.starts_with('\t'));
