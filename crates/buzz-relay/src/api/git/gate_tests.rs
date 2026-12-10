@@ -183,6 +183,10 @@ impl Case {
             key: PUSHER.into(),
             facts: &self.pusher,
             grant: self.grant,
+            ceiling: buzz_core::governance::delegation_ceiling(
+                &self.policy.floor.value.1,
+                &self.policy.labels.value,
+            ),
         };
         assemble(
             &self.policy,
@@ -531,8 +535,7 @@ fn a_restricted_relay_admits_an_agent_through_its_owner() {
             PUSHER,
             read,
             None,
-            Some(buzz_core::channel::MemberRole::Member),
-            None,
+            (Some(buzz_core::channel::MemberRole::Member), None),
             false,
             &BTreeSet::new(),
         )
@@ -712,5 +715,41 @@ fn floor_label_max_grant_caps_delegated_pushes_only() {
     assert!(
         !del_case.lands(),
         "push ceiling must block ref deletion even with a manage grant"
+    );
+
+    // `assemble` consumes the ceiling passed on `Principal` directly rather than
+    // recomputing from `policy`: an empty policy with a read ceiling still blocks.
+    let pusher_facts = git_land::KeyFacts {
+        key: Facts {
+            channel_role: None,
+            ..facts("member")
+        },
+        owner: Some((hex::decode(OWNER).unwrap(), facts("admin"))),
+    };
+    let controller = hex::decode(OWNER).unwrap();
+    let empty = policy(vec![], vec![]);
+    let principal = Principal {
+        controller: &controller,
+        key: PUSHER.into(),
+        facts: &pusher_facts,
+        grant: Some(buzz_core::channel::MemberRole::Member),
+        ceiling: Some(GrantAction::Read),
+    };
+    let decision = assemble(
+        &empty,
+        &repo(),
+        &principal,
+        &[ff()],
+        &[Vec::new()],
+        gate::Scan::Clean,
+        &[],
+        &HashMap::new(),
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(
+        decision.verdict.is_err(),
+        "Principal.ceiling must bind the gate even when policy carries no labels"
     );
 }

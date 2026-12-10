@@ -209,6 +209,11 @@ make_hook!(git_membership_hook, before_git_membership);
 // land's locks, immediately before the row swap. An assertion that lapses
 // here was live at the door and must still refuse the swap.
 make_hook!(git_swap_hook, before_git_swap);
+// `before_git_land`: fires in `transport::finalize_push` after receive-pack
+// preflight, the pre-receive hook, and `prepare_publish` have all succeeded,
+// immediately before `land::land` starts its transaction. Lowering a floor cap
+// here exercises the final-land recheck on an in-flight push.
+make_hook!(git_before_land_hook, before_git_land);
 // `before_git_cache_advance`: fires when a write's load advances a cache at
 // the chain bound, under the advance's lease, before its CAS. Moving the
 // pointer here makes that CAS lose.

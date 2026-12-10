@@ -85,6 +85,15 @@ guard at entry — that's enforced by code review, not by the harness.
     that computes the right inputs and then decides with different ones
     is caught only where the verdict contradicts the inputs. The Verus
     proof of `decide`, not replay, covers the pure gate.
+  - The receive-pack preflight (`authorize_git_access` at member, in
+    `transport.rs` `receive_pack`) is untraced. A push it refuses ends
+    before the pack is decoded or the hook runs, and emits no `decide`, so
+    a fresh push after a cap is lowered shows only the client-visible
+    refusal. The trace cannot see a preflight that refuses wrongly. A
+    preflight that admits wrongly is caught only if that push goes on to
+    reach the land's `decide`. The final recheck under the land's own
+    snapshot is checked by the in-flight test, which lowers the cap after
+    the hook succeeds and before the land.
   - Approvers' keys, reviewer counting and check evidence are not
     re-derived. The checker judges only whether the pusher's authority
     reaches the command's role.

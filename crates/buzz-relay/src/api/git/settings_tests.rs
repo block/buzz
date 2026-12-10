@@ -8401,4 +8401,586 @@ mod external_infra {
             "a person's approval outlives its assertion"
         );
     }
+
+    /// With two unexpiring grants (push and manage) and no floor, a plain push
+    /// must land under the weakest sufficient route (`member`), not inflate the
+    /// audit role to `admin`.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn two_unexpiring_grants_without_floor_land_plain_push_as_member() {
+        use super::super::super::land::{coordinate, Verdict};
+
+        let f = Fixture::new().await;
+        let community = f.tenant.community();
+        let agent = Keys::generate();
+        f.state
+            .db
+            .ensure_user(Scope::Home(community), agent.public_key().as_bytes())
+            .await
+            .unwrap();
+        assert!(f
+            .state
+            .db
+            .set_agent_owner(
+                Scope::Home(community),
+                agent.public_key().as_bytes(),
+                f.owner.public_key().as_bytes(),
+            )
+            .await
+            .unwrap());
+        let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        // No floor installed; grant both unexpiring `push` and `manage`.
+        for level in ["push", "manage"] {
+            super::super::super::authority::test_grants::give(
+                &f.pool,
+                community,
+                f.owner.public_key().as_bytes(),
+                agent.public_key().as_bytes(),
+                Some(&repo),
+                level,
+                None,
+            )
+            .await;
+        }
+        let _ = f.snapshot().await;
+        let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+            &f.state.git_store,
+            &f.tenant,
+            &f.owner.public_key().to_hex(),
+            &f.repo,
+            super::super::super::hydrate::HydrationOptions {
+                pack_cache: &f.state.git_pack_cache,
+                scratch_dir: f.scratch.path(),
+                max_pack_bytes: 1024 * 1024,
+                max_repo_bytes: 2 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+        git(
+            push.path(),
+            &["update-ref", "refs/heads/plain", "refs/heads/main"],
+        )
+        .await;
+        assert_eq!(
+            f.land_push_as(&agent, &push, &parent).await,
+            Verdict::Landed
+        );
+        let role: String = sqlx::query_scalar(
+            "SELECT detail->>'role' FROM audit_log \
+             WHERE community_id = $1 AND object_id = $2 AND action = 'git_landed' \
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(community.as_uuid())
+        .bind(repo.to_string())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            role, "member",
+            "plain push with unexpiring push+manage grants must credit member, not admin"
+        );
+    }
+
+    /// Read the committed delegation ceiling straight from `audit_log` JSON
+    /// without calling production's `repo_delegation_ceiling` or
+    /// `delegation_ceiling`, so conformance replay receives an independent witness.
+    async fn read_committed_cap_independently(
+        pool: &sqlx::PgPool,
+        community: buzz_core::CommunityId,
+        repo: &buzz_core::governance::RepoCoordinate,
+    ) -> buzz_conformance::git_land::Role {
+        use buzz_conformance::git_land::Role;
+        let load = |doc: String| async move {
+            let content: Option<String> = sqlx::query_scalar(
+                "SELECT detail->'state'->>'content' FROM audit_log \
+                 WHERE community_id = $1 AND action = 'governance_changed' \
+                 AND detail->>'document' = $2 ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(community.as_uuid())
+            .bind(doc)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            content.map(|raw| serde_json::from_str::<serde_json::Value>(&raw).unwrap())
+        };
+        let Some(floor_doc) = load("floor".into()).await else {
+            return Role::Admin;
+        };
+        let floor_labels = floor_doc["body"]["labels"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let repo_labels_doc = load(format!("labels:{repo}")).await;
+        let effective: std::collections::BTreeMap<String, String> = match repo_labels_doc {
+            Some(doc) => doc["body"]["values"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect(),
+            None => floor_labels
+                .iter()
+                .filter_map(|(k, def)| Some((k.clone(), def.get("default")?.as_str()?.to_string())))
+                .collect(),
+        };
+        let mut ceiling = Role::Admin;
+        for (name, def) in &floor_labels {
+            let Some(active) = effective.get(name) else {
+                continue;
+            };
+            let Some(level) = def
+                .get("max_grant")
+                .and_then(|m| m.get(active))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            let cap = match level {
+                "read" => Role::Guest,
+                "push" => Role::Member,
+                "manage" => Role::Admin,
+                other => panic!("unexpected max_grant level in audit_log: {other}"),
+            };
+            ceiling = ceiling.min(cap);
+        }
+        ceiling
+    }
+
+    /// Two-client delegation-cap live laps over real Git HTTP transport:
+    /// 1. Over-cap repo-scoped grant is refused at admission.
+    /// 2. A push lands under a `push` cap; then an in-flight push pauses after
+    ///    receive-pack preflight and pre-receive hook succeed, the floor cap is
+    ///    lowered to `read`, an independent raw-SQL `CapSet` witness is recorded,
+    ///    and final `land` refuses the push with original `grant_level: member`,
+    ///    `cap: guest`, zero `Land`, unchanged refs, followed by a successful
+    ///    read on the same grant. The unedited raw `VecLandTracer` trace passes
+    ///    `check_land_trace` (and a mutated stale-cap copy fails it).
+    /// 3. A fresh push after the cap lowers is refused at receive-pack preflight
+    ///    with no `Decide` emitted.
+    /// 4. A direct channel member with no grant is unaffected by the `read` cap.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn delegation_cap_live_laps_and_lowered_cap_replay() {
+        use super::super::super::land::coordinate;
+        use buzz_conformance::git_land::{
+            check_land_trace, Authority, LandAction, LandStep, LandTracer,
+            LandVerdict as TraceVerdict, ReadOutcome, Role,
+        };
+        use buzz_core::governance::{grant_command_builder, ExpectedHead, GrantAction, GrantScope};
+
+        let mut f = Fixture::new().await;
+        let community = f.tenant.community();
+        let owner_hex = f.owner.public_key().to_hex();
+        let repo = coordinate(&owner_hex, &f.repo);
+
+        // Agent owned by f.owner (channel admin), with NO direct channel role.
+        let agent = Keys::generate();
+        f.state
+            .db
+            .ensure_user(Scope::Home(community), agent.public_key().as_bytes())
+            .await
+            .unwrap();
+        assert!(f
+            .state
+            .db
+            .set_agent_owner(
+                Scope::Home(community),
+                agent.public_key().as_bytes(),
+                f.owner.public_key().as_bytes(),
+            )
+            .await
+            .unwrap());
+
+        // Make f.owner a relay admin so it can publish Floor documents.
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'admin') \
+             ON CONFLICT (community_id, pubkey) DO UPDATE SET role = 'admin'",
+        )
+        .bind(community.as_uuid())
+        .bind(&owner_hex)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+        // Bind a real HTTP listener serving both git transport and policy hooks,
+        // with a live VecLandTracer wired into AppState.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        sqlx::query("UPDATE communities SET host = $1 WHERE id = $2")
+            .bind(addr.to_string())
+            .bind(community.as_uuid())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let tracer = Arc::new(VecLandTracer::default());
+        let mut state = (*f.state).clone();
+        Arc::make_mut(&mut state.config).bind_addr = addr;
+        state.land_tracer = tracer.clone();
+        let state = Arc::new(state);
+        f.state = state.clone();
+        let router = super::super::super::transport::git_router(state.clone())
+            .merge(super::super::super::git_policy_router(state.clone()))
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let repo_url = format!("http://{addr}/git/{owner_hex}/{}", f.repo);
+        let auth_arg = |key: &Keys| {
+            format!(
+                "http.extraHeader=Authorization: {}",
+                token(key, "GET", &repo_url, None)
+            )
+        };
+        let git_id = [
+            "-c",
+            "user.name=lap",
+            "-c",
+            "user.email=lap@example.invalid",
+        ];
+
+        // Reconcile the fixture manifest and clone before starting the traced lap.
+        let _ = f.snapshot().await;
+        git(
+            f.scratch.path(),
+            &["-c", &auth_arg(&f.owner), "clone", &repo_url, "agent_clone"],
+        )
+        .await;
+        git(
+            f.scratch.path(),
+            &[
+                "-c",
+                &auth_arg(&f.member),
+                "clone",
+                &repo_url,
+                "member_clone",
+            ],
+        )
+        .await;
+        let agent_clone = f.scratch.path().join("agent_clone");
+        let member_clone = f.scratch.path().join("member_clone");
+        git(
+            &agent_clone,
+            &["checkout", "-q", "-B", "main", "origin/main"],
+        )
+        .await;
+        git(
+            &member_clone,
+            &["checkout", "-q", "-B", "main", "origin/main"],
+        )
+        .await;
+        let _ = tracer.take();
+
+        // Floor v1: default label tier=prod capped at `push`.
+        let floor_v1 = r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{"tier":{"values":["prod"],"default":"prod","max_grant":{"prod":"push"}}},"max_grant_seconds":3600}}"#;
+        let floor_v1_head = f
+            .govern(&f.owner, "floor", &ExpectedHead::Absent, floor_v1)
+            .await;
+        let cap_v1 = read_committed_cap_independently(&f.pool, community, &repo).await;
+        assert_eq!(cap_v1, Role::Member);
+        tracer.record(LandStep::new(LandAction::CapSet {
+            repo: buzz_conformance::OpaqueId(repo.to_string()),
+            cap: cap_v1,
+        }));
+
+        // Lap 1: over-cap repo-scoped grant (`manage` above `push` ceiling) is refused.
+        let submit_grant = |level: GrantAction| {
+            let exp = nostr::Timestamp::now().as_secs() + 1800;
+            let event = grant_command_builder(
+                *community.as_uuid(),
+                &GrantScope::Repo(repo.clone()),
+                &agent.public_key(),
+                level,
+                Some(exp),
+            )
+            .unwrap()
+            .sign_with_keys(&f.owner)
+            .unwrap();
+            let auth = crate::handlers::ingest::IngestAuth::Http {
+                pubkey: f.owner.public_key(),
+                scopes: vec![buzz_auth::Scope::ReposWrite],
+                auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+                issuer: None,
+            };
+            let state = f.state.clone();
+            let tenant = f.tenant.clone();
+            async move { crate::handlers::ingest::ingest_event(&state, &tenant, event, auth).await }
+        };
+        let over_cap = submit_grant(GrantAction::Manage).await.map(|_| ());
+        assert!(
+            matches!(
+                over_cap,
+                Err(crate::handlers::ingest::IngestError::AuthFailed(ref msg))
+                    if msg.contains("caps delegated grants at push")
+            ),
+            "manage grant above push ceiling must be refused at admission: {over_cap:?}"
+        );
+        submit_grant(GrantAction::Push)
+            .await
+            .expect("push grant at push ceiling accepted");
+
+        // Push 1 (p1): agent pushes cleanly over real HTTP git push under `push` cap.
+        git(
+            &agent_clone,
+            &[&git_id[..], &["commit", "--allow-empty", "-qm", "p1"]].concat(),
+        )
+        .await;
+        let p1 = git(&agent_clone, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        git(
+            &agent_clone,
+            &["-c", &auth_arg(&agent), "push", "origin", "main"],
+        )
+        .await;
+
+        let remote_main = |key: &Keys| {
+            let auth = auth_arg(key);
+            let url = repo_url.clone();
+            let dir = f.scratch.path().to_path_buf();
+            async move {
+                let mut cmd = tokio::process::Command::new("git");
+                cmd.current_dir(&dir)
+                    .args(["-c", &auth, "ls-remote", &url, "refs/heads/main"]);
+                super::super::super::transport::harden_git_env(&mut cmd);
+                let out = cmd.output().await.unwrap();
+                assert!(
+                    out.status.success(),
+                    "ls-remote failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout)
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            }
+        };
+        assert_eq!(remote_main(&f.owner).await, p1, "p1 must land on main");
+
+        // Lap 2b: in-flight push (p2) passes receive-pack Member preflight, pack
+        // upload, pre-receive hook, and prepare_publish, then pauses right before
+        // `land::land`. Lower the floor cap to `read` before releasing.
+        git(
+            &agent_clone,
+            &[&git_id[..], &["commit", "--allow-empty", "-qm", "p2"]].concat(),
+        )
+        .await;
+        let (arrived_rx, release) = crate::nip_fi_test_hooks::git_before_land_hook::arm(community);
+        let agent_auth_p2 = auth_arg(&agent);
+        let agent_clone_p2 = agent_clone.clone();
+        let in_flight = tokio::spawn(async move {
+            let mut cmd = tokio::process::Command::new("git");
+            cmd.current_dir(&agent_clone_p2)
+                .args(["-c", &agent_auth_p2, "push", "origin", "main"]);
+            super::super::super::transport::harden_git_env(&mut cmd);
+            cmd.output().await.unwrap()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(15), arrived_rx)
+            .await
+            .expect("in-flight push did not reach before_git_land after hook success")
+            .expect("before_git_land sender dropped");
+
+        // Commit Floor v2 lowering `prod` max_grant to `read`.
+        let floor_v2 = r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{"tier":{"values":["prod"],"default":"prod","max_grant":{"prod":"read"}}},"max_grant_seconds":3600}}"#;
+        let _ = f
+            .govern(
+                &f.owner,
+                "floor",
+                &ExpectedHead::Event(floor_v1_head.to_hex()),
+                floor_v2,
+            )
+            .await;
+
+        // Independent storage witness: read committed `audit_log` directly without
+        // calling `repo_delegation_ceiling` or `delegation_ceiling`.
+        let cap_v2 = read_committed_cap_independently(&f.pool, community, &repo).await;
+        assert_eq!(
+            cap_v2,
+            Role::Guest,
+            "independent witness must observe read cap"
+        );
+        tracer.record(LandStep::new(LandAction::CapSet {
+            repo: buzz_conformance::OpaqueId(repo.to_string()),
+            cap: cap_v2,
+        }));
+
+        // Resume final land: it must refuse p2 and leave refs unchanged.
+        release.notify_one();
+        let p2_out = tokio::time::timeout(std::time::Duration::from_secs(15), in_flight)
+            .await
+            .expect("in-flight push timed out after release")
+            .unwrap();
+        assert!(
+            !p2_out.status.success(),
+            "in-flight push p2 must be refused by final land after cap lowers: stdout={} stderr={}",
+            String::from_utf8_lossy(&p2_out.stdout),
+            String::from_utf8_lossy(&p2_out.stderr),
+        );
+        assert_eq!(
+            remote_main(&f.owner).await,
+            p1,
+            "refused in-flight push must leave main at p1"
+        );
+
+        // Subsequent read by the agent on the exact same original push grant succeeds.
+        assert_eq!(
+            remote_main(&agent).await,
+            p1,
+            "agent read on original push grant must still succeed under read cap"
+        );
+
+        // Capture the raw unedited trace and verify conformance + exact authority shape.
+        let steps = tracer.take();
+        if let Ok(path) = std::env::var("BUZZ_PR3_LAP_TRACE_PATH") {
+            let mut out = String::new();
+            for step in &steps {
+                out.push_str(&serde_json::to_string(step).unwrap());
+                out.push('\n');
+            }
+            if let Some(parent) = std::path::Path::new(&path).parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, out).unwrap();
+        }
+        check_land_trace(&steps, &["decide", "land", "receipt", "read", "cap_set"])
+            .expect("unedited live lap trace must pass check_land_trace");
+
+        let expected_authority = Authority::Read {
+            admitted: true,
+            own_role: Role::None,
+            owner_role: Some(Role::Admin),
+            grant_level: Role::Member,
+            cap: Role::Guest,
+        };
+        let cap_v2_idx = steps
+            .iter()
+            .rposition(|s| {
+                matches!(
+                    s.action,
+                    LandAction::CapSet {
+                        cap: Role::Guest,
+                        ..
+                    }
+                )
+            })
+            .expect("CapSet(Guest) step present");
+        let after_lower = &steps[cap_v2_idx + 1..];
+        let denied_decide = after_lower
+            .iter()
+            .find_map(|s| match &s.action {
+                LandAction::Decide {
+                    verdict, authority, ..
+                } => Some((verdict, authority)),
+                _ => None,
+            })
+            .expect("denied Decide after CapSet(Guest)");
+        assert_eq!(*denied_decide.0, TraceVerdict::Deny);
+        assert_eq!(
+            *denied_decide.1, expected_authority,
+            "denied Decide must preserve original push grant and lowered read cap"
+        );
+        assert!(
+            !after_lower
+                .iter()
+                .any(|s| matches!(s.action, LandAction::Land { .. })),
+            "no Land step may appear after CapSet(Guest)"
+        );
+        let agent_read = after_lower
+            .iter()
+            .filter_map(|s| match &s.action {
+                LandAction::Read {
+                    authority, outcome, ..
+                } if *authority == expected_authority => Some(*outcome),
+                _ => None,
+            })
+            .next()
+            .expect("shown agent Read with grant_level=member and cap=guest");
+        assert_eq!(agent_read, ReadOutcome::Shown);
+
+        // Mutation control on the real trace: flipping the post-lowering Decide cap
+        // back to Member must fail check_land_trace with StateMismatch.
+        let mut mutated = steps.clone();
+        for step in &mut mutated[cap_v2_idx + 1..] {
+            if let LandAction::Decide {
+                authority: Authority::Read { cap, .. },
+                ..
+            } = &mut step.action
+            {
+                *cap = Role::Member;
+            }
+        }
+        assert!(
+            matches!(
+                check_land_trace(&mutated, &["decide", "land", "receipt", "read", "cap_set"]),
+                Err(buzz_conformance::transitions::TransitionError::StateMismatch { .. })
+            ),
+            "stale-cap mutation on real trace must fail StateMismatch"
+        );
+
+        // Lap 2a: a fresh push after the cap lowers is refused at receive-pack
+        // Member preflight (client-visible refusal, no land Decide emitted).
+        let mut fresh_push = tokio::process::Command::new("git");
+        fresh_push.current_dir(&agent_clone).args([
+            "-c",
+            &auth_arg(&agent),
+            "push",
+            "origin",
+            "main",
+        ]);
+        super::super::super::transport::harden_git_env(&mut fresh_push);
+        let fresh_out = fresh_push.output().await.unwrap();
+        assert!(
+            !fresh_out.status.success(),
+            "fresh push after read cap must be refused at receive-pack preflight"
+        );
+        let fresh_steps = tracer.take();
+        assert!(
+            !fresh_steps
+                .iter()
+                .any(|s| matches!(s.action, LandAction::Decide { .. })),
+            "preflight refusal must happen before land Decide"
+        );
+        assert_eq!(
+            remote_main(&f.owner).await,
+            p1,
+            "fresh refused push must leave main at p1"
+        );
+
+        // Lap 3: a direct channel member with no grant is unaffected by the `read` cap.
+        git(
+            &member_clone,
+            &[
+                "-c",
+                &auth_arg(&f.member),
+                "pull",
+                "--ff-only",
+                "origin",
+                "main",
+            ],
+        )
+        .await;
+        git(
+            &member_clone,
+            &[&git_id[..], &["commit", "--allow-empty", "-qm", "p3"]].concat(),
+        )
+        .await;
+        let p3 = git(&member_clone, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        git(
+            &member_clone,
+            &["-c", &auth_arg(&f.member), "push", "origin", "main"],
+        )
+        .await;
+        assert_eq!(
+            remote_main(&f.owner).await,
+            p3,
+            "direct member with no grant must land p3 under read delegation cap"
+        );
+
+        server.abort();
+    }
 }

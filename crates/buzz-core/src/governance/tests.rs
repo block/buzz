@@ -246,7 +246,7 @@ fn nip_gg_names_every_kind_and_wire_variant() {
         "git_grants truncated"
     );
     for level in [GrantAction::Read, GrantAction::Push, GrantAction::Manage] {
-        let name = serde_json::to_value(&level).unwrap();
+        let name = serde_json::to_value(level).unwrap();
         assert!(
             nip.contains(&format!("`{}`", name.as_str().unwrap())),
             "{name}"

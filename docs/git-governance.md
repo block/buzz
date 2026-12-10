@@ -353,7 +353,7 @@ patch chains or for ref-state notices.
 
 **Conformance replay checks traces that ran.** `buzz_conformance::git_land`
 replays the land's trace against an independent checker, only in runs with a
-tracer armed (tests; production uses `NoopLandTracer`). Four limits apply:
+tracer armed (tests; production uses `NoopLandTracer`). Five limits apply:
 
 - It compares the repository's `authority_version`. Community, membership
   and admission writes are fenced by other locks, which the trace doesn't
@@ -369,6 +369,11 @@ tracer armed (tests; production uses `NoopLandTracer`). Four limits apply:
   witness, which laps and tests record and production writers do not. It
   is caught only for decisions that started after that write committed,
   because a floor write bumps no repository's `authority_version`.
+- The receive-pack preflight, a member check before the pack is decoded,
+  emits no `Decide`. A fresh push it refuses leaves no trace, and the trace
+  can't see a preflight that refuses wrongly. The final land decision,
+  under its own snapshot, is traced. A test that lowers a cap mid-push
+  replays it.
 
 **Limits the decision keeps on purpose.** Each one fails closed or is
 documented as unsupported:

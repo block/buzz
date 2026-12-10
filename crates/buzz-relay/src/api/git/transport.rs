@@ -2491,6 +2491,8 @@ async fn finalize_push_inner(
 
     // Step 7: the land. The decision that binds is taken here, in the
     // transaction that commits the change, under the authority in force now.
+    #[cfg(test)]
+    crate::nip_fi_test_hooks::before_git_land(ctx.tenant.community()).await;
     let pusher = ctx.pusher.to_bytes();
     let verdict = super::land::land(
         state,

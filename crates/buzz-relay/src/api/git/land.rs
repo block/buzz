@@ -459,11 +459,11 @@ async fn judge(
 }
 
 /// The ways `facts` may act, weakest first: direct membership, then each
-/// grant level that raises the uncapped role, with the latest expiry among
-/// the grants that reach it and the capped role under `ceiling`. A level
-/// whose uncapped role matches a weaker one adds nothing, so a change never
-/// relies on a stronger grant than it needs, while a cap-refused push still
-/// carries the original grant level and ceiling into the gate and trace.
+/// grant level that raises the credited role under `ceiling`, with the latest
+/// expiry among the grants that reach it. Equivalent credited routes collapse
+/// to one route keeping the longest eligible deadline; when a ceiling caps a
+/// stronger grant sharing that exact deadline, the route carries that stronger
+/// grant level into the gate and trace.
 fn routes(
     facts: &git_land::KeyFacts,
     open: bool,
@@ -476,26 +476,23 @@ fn routes(
         role: admitted_role(facts, open, None, ceiling_role),
         valid_until: None,
     }];
-    let mut best_uncapped = admitted_role(facts, open, None, None);
     for level in [GrantAction::Read, GrantAction::Push, GrantAction::Manage] {
         let Some(valid_until) = buzz_db::git_grants::deadline(grants, &level) else {
             continue;
         };
-        // Keep the stored level of the grant that supplied this route's deadline
-        // so both the gate and trace observe the original grant before capping.
-        let stored = grants
-            .iter()
-            .filter(|g| g.level >= level && g.expires_at == valid_until)
-            .map(|g| g.level)
-            .max()
-            .unwrap_or(level);
-        let grant = Some(super::authority::grant_role(stored));
-        let uncapped = admitted_role(facts, open, grant, None);
-        if uncapped == best_uncapped {
-            continue;
-        }
-        best_uncapped = uncapped;
+        let grant = Some(super::authority::grant_role(level));
         let role = admitted_role(facts, open, grant, ceiling_role);
+        if let Some(last) = routes.last_mut() {
+            if last.role == role {
+                if last.grant.is_some()
+                    && last.valid_until == valid_until
+                    && ceiling.is_some_and(|c| c < level)
+                {
+                    last.grant = grant;
+                }
+                continue;
+            }
+        }
         routes.push(Route {
             grant,
             role,
@@ -1273,7 +1270,8 @@ mod tests {
             ]
         );
 
-        // Distinct deadlines still prefer the later-expiring push grant before manage.
+        // Equivalent credited routes collapse to one route with the longest
+        // eligible deadline and its source grant.
         let both = [
             buzz_db::git_grants::Grant {
                 level: GrantAction::Manage,
@@ -1294,16 +1292,101 @@ mod tests {
                     valid_until: None,
                 },
                 Route {
+                    grant: Some(MemberRole::Guest),
+                    role: Some(MemberRole::Guest),
+                    valid_until: at(17),
+                },
+                Route {
                     grant: Some(MemberRole::Member),
                     role: Some(MemberRole::Member),
                     valid_until: at(17),
                 },
+            ]
+        );
+
+        // Under a read cap, a longer read grant beats a shorter push grant on
+        // the collapsed guest route.
+        let longer_read = [
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Read,
+                expires_at: at(20),
+            },
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Push,
+                expires_at: at(17),
+            },
+        ];
+        let r = routes(&facts, false, &longer_read, Some(GrantAction::Read));
+        assert_eq!(
+            r,
+            vec![
                 Route {
-                    grant: Some(MemberRole::Admin),
-                    role: Some(MemberRole::Member),
-                    valid_until: at(12),
+                    grant: None,
+                    role: None,
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Guest),
+                    role: Some(MemberRole::Guest),
+                    valid_until: at(20),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn routes_keep_weakest_role_for_unexpiring_grants_without_floor() {
+        let facts = git_land::KeyFacts {
+            key: git_land::Facts {
+                banned: false,
+                community_member: true,
+                channel_role: None,
+            },
+            owner: Some((
+                vec![1u8; 32],
+                git_land::Facts {
+                    banned: false,
+                    community_member: true,
+                    channel_role: Some("admin".into()),
+                },
+            )),
+        };
+        let both = [
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Push,
+                expires_at: None,
+            },
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Manage,
+                expires_at: None,
+            },
+        ];
+        let r = routes(&facts, false, &both, None);
+        assert_eq!(
+            r,
+            vec![
+                Route {
+                    grant: None,
+                    role: None,
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Guest),
+                    role: Some(MemberRole::Guest),
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Member),
+                    role: Some(MemberRole::Member),
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Admin),
+                    role: Some(MemberRole::Admin),
+                    valid_until: None,
+                },
+            ],
+            "uncapped unexpiring push + manage grants must preserve the weakest-first Member route"
         );
     }
 }

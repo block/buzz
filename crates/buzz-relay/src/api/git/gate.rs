@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use buzz_core::git_perms::{Denial, RefPattern, RefUpdate, UpdateKind};
 use buzz_core::governance::{
-    delegation_ceiling, effective_labels, Body, Document, DocumentId, EvidenceBody, GrantAction,
-    LabelDefinition, RepoCoordinate, Requirement, Rule as DocRule,
+    effective_labels, Body, Document, DocumentId, EvidenceBody, GrantAction, LabelDefinition,
+    RepoCoordinate, Requirement, Rule as DocRule,
 };
 use buzz_db::git_evidence::EvidenceRow;
 use buzz_db::git_land;
@@ -81,7 +81,7 @@ pub(crate) async fn read_policy(
     };
     let labels = match head(tx, &DocumentId::Labels(repo.clone())).await? {
         Some((Body::Labels { values }, id)) => Sourced {
-            value: effective_labels(&floor.value.1, Some(&values)),
+            value: values,
             head: Some(id),
         },
         // No head: the floor's defaults apply. No labels at all would make
@@ -298,6 +298,7 @@ pub(super) async fn decide(
         controller: &authority.controller,
         facts: &authority.facts,
         grant: authority.grant,
+        ceiling: authority.ceiling,
     };
     let authors = if let Some(brought) = brought {
         if brought.len() != updates.len() {
@@ -331,6 +332,7 @@ pub(super) struct Principal<'a> {
     pub key: String,
     pub facts: &'a git_land::KeyFacts,
     pub grant: Option<buzz_core::channel::MemberRole>,
+    pub ceiling: Option<GrantAction>,
 }
 
 /// The latest approval statement per producer and subject, by audit
@@ -377,14 +379,12 @@ fn assemble(
         }
     }
     let trusted_keys: BTreeSet<u64> = trusted.iter().map(|r| r.key).collect();
-    let ceiling = delegation_ceiling(&policy.floor.value.1, &policy.labels.value);
     let pusher = key_facts(
         &mut ids,
         &pusher.key,
         pusher.facts,
         Some(pusher.controller),
-        pusher.grant,
-        ceiling,
+        (pusher.grant, pusher.ceiling),
         open,
         &trusted_keys,
     );
@@ -466,8 +466,7 @@ fn assemble(
             &row.actor,
             read,
             None,
-            None,
-            None,
+            (None, None),
             open,
             &trusted_keys,
         );
@@ -544,17 +543,16 @@ fn assemble(
 }
 
 /// The gate's view of a key from the facts read under the land's locks.
-#[allow(clippy::too_many_arguments)]
 fn key_facts(
     ids: &mut Interner,
     hex_key: &str,
     read: &git_land::KeyFacts,
     controller: Option<&[u8]>,
-    grant: Option<buzz_core::channel::MemberRole>,
-    ceiling: Option<GrantAction>,
+    delegation: (Option<buzz_core::channel::MemberRole>, Option<GrantAction>),
     open: bool,
     trusted: &BTreeSet<u64>,
 ) -> gate::KeyFacts {
+    let (grant, ceiling) = delegation;
     let key = ids.key(hex_key);
     gate::KeyFacts {
         key,
