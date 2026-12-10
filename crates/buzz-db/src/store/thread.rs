@@ -74,30 +74,51 @@ macro_rules! recent_thread_participants_sql {
     };
 }
 
-/// Correlated scalar: when the newest surviving reply in the thread rooted at
-/// `root.event_id` was created, or NULL. NIP-CW defines `last_reply_at` as the
-/// newest descendant; the stored column covers only direct replies and isn't
-/// rolled back by deletion, so it is only the fallback for non-root rows.
-/// Reads one index row per deleted reply above the newest survivor. Same
-/// argument as [`recent_thread_participants_sql`].
+/// Correlated scalar: when the newest surviving reply among the thread's
+/// newest [`THREAD_PARTICIPANT_SCAN_LIMIT`] replies under `root.event_id` was
+/// created, or NULL. NIP-CW defines `last_reply_at` as the newest descendant;
+/// the stored column covers only direct replies and isn't rolled back by
+/// deletion, so it is only the fallback for non-root rows and for roots whose
+/// newest replies were all deleted. Bounded the same way as
+/// [`recent_thread_participants_sql`], and takes the same argument.
 macro_rules! latest_thread_reply_sql {
     ($extra:literal) => {
+        // scope-lint: manual: thread_metadata and events both bind community_id = $1
         concat!(
             r#"(
                 SELECT e.created_at
-                FROM thread_metadata tm
-                JOIN events e
-                    ON e.community_id = $1
-                   AND e.created_at   = tm.event_created_at
-                   AND e.id           = tm.event_id
-                WHERE tm.community_id = $1
-                  AND tm.root_event_id = root.event_id "#,
+                FROM (
+                    SELECT tm.event_created_at, tm.event_id
+                    FROM thread_metadata tm
+                    WHERE tm.community_id = $1
+                      AND tm.root_event_id = root.event_id "#,
             $extra,
             r#"
-                  AND e.deleted_at IS NULL
-                ORDER BY tm.event_created_at DESC, tm.event_id ASC
+                    ORDER BY tm.event_created_at DESC, tm.event_id ASC
+                    LIMIT "#,
+            thread_participant_scan_limit!(),
+            r#"
+                ) recent
+                JOIN events e
+                    ON e.community_id = $1
+                   AND e.created_at   = recent.event_created_at
+                   AND e.id           = recent.event_id
+                WHERE e.deleted_at IS NULL
+                ORDER BY e.created_at DESC, e.id ASC
                 LIMIT 1
             )"#
+        )
+    };
+}
+
+/// A summary row's `last_reply_at`: NULL once a row has no replies left, else
+/// the newest surviving reply or the stored fallback.
+macro_rules! thread_last_reply_at_sql {
+    ($extra:literal) => {
+        concat!(
+            "CASE WHEN root.reply_count = 0 AND root.descendant_count = 0 THEN NULL ELSE COALESCE(",
+            latest_thread_reply_sql!($extra),
+            ", root.last_reply_at) END"
         )
     };
 }
@@ -560,9 +581,9 @@ pub async fn get_thread_summary(
     .await?;
     // scope-lint: manual: thread_metadata and macro subselects bind community_id = $1
     let row = sqlx::query(concat!(
-        "SELECT root.reply_count, root.descendant_count, COALESCE(",
-        latest_thread_reply_sql!(""),
-        ", root.last_reply_at) AS last_reply_at, ",
+        "SELECT root.reply_count, root.descendant_count, ",
+        thread_last_reply_at_sql!(""),
+        " AS last_reply_at, ",
         recent_thread_participants_sql!(""),
         r#" AS participants
         FROM thread_metadata root
@@ -1087,9 +1108,9 @@ impl Db {
         .await?;
         // scope-lint: manual: thread_metadata and macro subselects bind community_id = $1
         let rows = sqlx::query(concat!(
-            "SELECT root.event_id, root.reply_count, root.descendant_count, COALESCE(",
-            latest_thread_reply_sql!("AND tm.channel_id = root.channel_id"),
-            ", root.last_reply_at) AS last_reply_at, ",
+            "SELECT root.event_id, root.reply_count, root.descendant_count, ",
+            thread_last_reply_at_sql!("AND tm.channel_id = root.channel_id"),
+            " AS last_reply_at, ",
             recent_thread_participants_sql!("AND tm.channel_id = root.channel_id"),
             r#" AS participants
             FROM thread_metadata root
@@ -1530,6 +1551,21 @@ mod postgres_tests {
         .await
         .expect("delete nested reply");
         assert_eq!(last_reply_at().await, Some(event_created_at(&reply)));
+        // An emptied thread reports no reply time at all.
+        db.soft_delete_event_and_update_thread(
+            Scope::Community(community),
+            reply.id.as_bytes(),
+            Some(root.id.as_bytes()),
+            Some(root.id.as_bytes()),
+        )
+        .await
+        .expect("delete last reply");
+        let emptied = get_thread_summary(&pool, community, root.id.as_bytes())
+            .await
+            .expect("summary")
+            .expect("thread metadata");
+        assert_eq!(emptied.descendant_count, 0);
+        assert_eq!(emptied.last_reply_at, None);
     }
 
     #[tokio::test]
