@@ -637,16 +637,18 @@ pub(crate) async fn people_named(
 
 /// What to search for to find everyone named `name`. Relay profile search
 /// matches a verified name only when the query's last word has at least 3
-/// characters (`PREFIX_MIN_CHARS` in buzz-db), so trailing shorter words are
-/// dropped while a word remains: "Emma Y" searches "Emma", and the exact
+/// characters (`PREFIX_MIN_CHARS` in buzz-db), so trailing shorter words,
+/// split on non-alphanumerics as Postgres `simple` does, are dropped while a
+/// word remains: "Emma Y" searches "Emma", and the exact
 /// match then filters the hits.
 fn search_words(name: &str) -> &str {
+    let separator = |c: char| !c.is_alphanumeric();
     let mut query = name.trim();
-    while let Some((head, last)) = query.rsplit_once(char::is_whitespace) {
-        if last.chars().count() >= 3 {
+    while let Some((head, last)) = query.rsplit_once(separator) {
+        if last.chars().count() >= 3 || head.trim_end_matches(separator).is_empty() {
             break;
         }
-        query = head.trim_end();
+        query = head.trim_end_matches(separator);
     }
     query
 }
@@ -2123,6 +2125,8 @@ mod tests {
         assert_eq!(search_words("Ann Lee"), "Ann Lee");
         assert_eq!(search_words("al"), "al");
         assert_eq!(search_words("Zoë Ån"), "Zoë");
+        assert_eq!(search_words("Ada-Li"), "Ada");
+        assert_eq!(search_words("Ada Q."), "Ada");
     }
 
     #[tokio::test]

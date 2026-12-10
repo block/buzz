@@ -88,13 +88,17 @@ pub(crate) fn parse_discovery(info: &Value) -> Result<Option<Authority>, CliErro
 
 /// The key that signs this community's verified profiles, if it advertises any.
 ///
-/// A relay that serves no NIP-11 document (a 4xx status or a body that is not
-/// JSON) advertises nothing, so its people have kind:0 names only. A relay
-/// that cannot be reached or fails (5xx) is an error.
+/// A relay that serves no NIP-11 document (404, 405, 406 or 410, or a body
+/// that is not JSON) advertises nothing, so its people have kind:0 names
+/// only. Any other failure, such as a redirect, 401, 403, 408, 429 or 5xx, is
+/// an error: it may hide an advertisement.
 pub(crate) async fn discover_authority(client: &BuzzClient) -> Result<Option<Authority>, CliError> {
     let raw = match client.get_public("/").await {
         Ok(raw) => raw,
-        Err(CliError::Relay { status, .. }) if status < 500 => return Ok(None),
+        Err(CliError::Relay {
+            status: 404 | 405 | 406 | 410,
+            ..
+        }) => return Ok(None),
         Err(e) => {
             return Err(CliError::Other(format!(
                 "failed to fetch relay info document: {e}"
@@ -508,5 +512,38 @@ mod tests {
         let upper = Keys::generate().public_key().to_hex().to_uppercase();
         let event = sign(&relay, 30382, "", &tag_pairs(&upper, &[]), AT);
         assert!(verified_profiles_from_events(&[event], &authority).is_empty());
+    }
+
+    #[tokio::test]
+    async fn discovery_treats_only_a_missing_document_as_no_verified_profiles() {
+        use axum::http::StatusCode;
+        for (status, body, missing) in [
+            (404, "not found", true),
+            (200, "<html>hi</html>", true),
+            (200, "{}", true),
+            (429, "slow down", false),
+            (500, "oops", false),
+        ] {
+            let app = axum::Router::new().route(
+                "/",
+                axum::routing::get(
+                    move || async move { (StatusCode::from_u16(status).unwrap(), body) },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = BuzzClient::new(
+                format!("http://{addr}"),
+                crate::credentials::Credentials::from_keys(Keys::generate()),
+            )
+            .unwrap();
+            let found = discover_authority(&client).await;
+            if missing {
+                assert!(found.unwrap().is_none(), "{status} {body}");
+            } else {
+                assert!(found.is_err(), "{status} {body}");
+            }
+        }
     }
 }
