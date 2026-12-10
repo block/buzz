@@ -1852,6 +1852,25 @@ static STARTUP: &[&dyn StartupSetting] = &[
 mod tests {
     use super::*;
 
+    #[test]
+    fn owner_limit_accepts_only_positive_overrides() {
+        let limit = |value: Option<&str>| {
+            let pairs: Vec<(&str, &str)> = value
+                .map(|v| ("BUZZ_MAX_COMMUNITIES_PER_OWNER", v))
+                .into_iter()
+                .collect();
+            buzz_feature_flags::EnvSnapshot::from_pairs(&RELAY_SETTINGS, pairs)
+                .unwrap()
+                .get(&MAX_COMMUNITIES_PER_OWNER)
+                .unwrap()
+        };
+        let default = buzz_db::relay_members::MAX_COMMUNITIES_PER_OWNER;
+        for value in [None, Some("0"), Some("-5"), Some("not-a-number")] {
+            assert_eq!(limit(value), default, "{value:?}");
+        }
+        assert_eq!(limit(Some(" 12 ")), 12);
+    }
+
     const DOC: &str = "docs/relay-settings.md";
 
     fn reference() -> String {

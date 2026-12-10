@@ -2747,6 +2747,55 @@ mod tests {
         run_jwks_refresh_supervisor, run_periodic_until_cancelled, startup_partition_audit,
         PartitionAuditSchedule,
     };
+
+    struct Uninitialized;
+
+    impl buzz_feature_flags::FlagEvaluator for Uninitialized {
+        fn bool_value(
+            &self,
+            _: &str,
+            _: &buzz_feature_flags::EvaluationContext,
+            _: bool,
+        ) -> Option<bool> {
+            None
+        }
+        fn int_value(
+            &self,
+            _: &str,
+            _: &buzz_feature_flags::EvaluationContext,
+            _: i64,
+        ) -> Option<i64> {
+            None
+        }
+        fn str_value(
+            &self,
+            _: &str,
+            _: &buzz_feature_flags::EvaluationContext,
+            _: &str,
+        ) -> Option<String> {
+            None
+        }
+        fn initialized(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn indexer_flags_getter_waits_for_the_provider() {
+        let flags = |evaluator: Arc<dyn buzz_feature_flags::FlagEvaluator>| {
+            Arc::new(buzz_relay::feature_flags::FeatureFlags::from_evaluator(
+                "test", evaluator,
+            ))
+        };
+        assert!(super::search_indexer_flags_getter(&flags(Arc::new(Uninitialized)))().is_none());
+        let served = super::search_indexer_flags_getter(&flags(Arc::new(
+            buzz_feature_flags::StaticEvaluator,
+        )))()
+        .expect("the static provider is always initialized");
+        assert!(served.indexing);
+        assert!(served.backfill);
+        assert_eq!(served.workers, 0);
+    }
     use metrics::GaugeFn;
     use metrics_util::{
         debugging::DebugValue,
