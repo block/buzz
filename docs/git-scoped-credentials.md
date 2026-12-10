@@ -42,7 +42,10 @@ Each command reaches exactly one repository:
 `push` gets a `git-receive-pack` credential for the URL from
 `git remote get-url --push`, so `pushurl` and `pushInsteadOf` decide the
 repository. Every other command gets a `git-upload-pack` credential for the
-fetch URL. Commands that reach no HTTP remote (local, SSH, `file://`) run
+fetch URL. That includes local commands such as `checkout`, `log -p` or
+`blame` run inside a clone with an HTTPS remote, so a partial clone can fetch
+missing objects, and so the Buzz desktop must act on that remote's relay.
+Commands that reach no HTTP remote (SSH, `file://`, or no remote at all) run
 plain Git with no credential.
 
 `buzz git` refuses these, so that it never routes a different repository
