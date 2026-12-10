@@ -83,10 +83,18 @@ impl SharedSockets {
         tokio::spawn(async move {
             let connection = custodian.connect(key.0.as_str(), key.1).await;
             drop(custodian);
-            if let Ok(connection) = connection {
-                ready.send_replace(true);
-                // Dropping the receiver signals every reader and outstanding publisher.
-                let _ = serve(connection, &mut pending).await;
+            match connection {
+                Ok(connection) => {
+                    ready.send_replace(true);
+                    // Dropping the receiver signals every reader and outstanding publisher.
+                    let _ = serve(connection, &mut pending).await;
+                }
+                // Callers only learn the socket closed. The relay can put its
+                // own text in the error, so keep the line bounded.
+                Err(error) => {
+                    let error: String = error.to_string().chars().take(256).collect();
+                    tracing::warn!(url = %key.0, %error, "webhook gateway relay connection failed");
+                }
             }
             drop(pending);
             drop(ready);

@@ -338,3 +338,46 @@ async fn publishes_beyond_the_receipt_limit_wait_for_a_slot() {
     .unwrap();
     server.abort();
 }
+
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Callers only see a closed socket, so the log is the one place the cause survives.
+#[tokio::test]
+async fn failed_relay_connection_logs_its_cause() {
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let _logs = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let (custodian, custody) = custody(&Keys::generate(), 0).await;
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = closed.local_addr().unwrap().to_string().parse().unwrap();
+    drop(closed);
+    let custodian = custodian.with_relay_ws_connect_addr(Some(addr));
+
+    let session = custodian
+        .session("wss://example.org", Keys::generate().public_key())
+        .await;
+
+    assert!(session.is_err());
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("webhook gateway relay connection failed"),
+        "{logs}"
+    );
+    assert!(logs.contains("wss://example.org"), "{logs}");
+    assert!(logs.contains("IO error"), "{logs}");
+    custody.abort();
+}
