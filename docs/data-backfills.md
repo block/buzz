@@ -559,9 +559,11 @@ and errors use the admin envelope `{"error": {"code", "message",
 - `GET /backfills` lists every row. `GET /backfills/{id}` reads one, or
   answers `404 backfill_not_found`. Each row carries its PostgreSQL state,
   `retryEligible`, `validation` (the worker's completing validation, from
-  the row), `diagnosticValidation` (the latest diagnostic validation from
-  the audit: `success`, `failure`, or an inconclusive `current_state` with
-  its reason), and two fields from the serving relay's own build and
+  the row), `diagnosticValidation` (the latest diagnostic validation result
+  from the audit: `success`, `failure`, or an inconclusive `current_state`
+  with its reason; the row that binds a running validation's request and the
+  answer to a validation that found another one running are not results), and
+  two fields from the serving relay's own build and
   configuration: `inBuild` (the build has the definition) and
   `gatesReadiness` (the definition is automatic and automatic mode is on).
   Pods in a mixed rollout can disagree on these two.
@@ -589,9 +591,11 @@ answers `reused`, with the requested row, and is audited as a `reused` row. A
 validation again. Uses of one request ID are serial: each takes a per-request
 advisory lock before it reads the ID's owner and holds it until it commits, so
 the first use records its identity before a concurrent one can read it. The
-lock is held only briefly. A validation of a started row takes it first, in
-its own short transaction, to record the ID's first use as a `current_state`
-row ("validation started"), and again after the callback to write its result.
+lock is held only briefly. A validation takes it first, in its own short
+transaction. A missing row or a row that never started is answered there. For
+a started row it records the ID's first use as a `current_state` row
+("validation started"), and takes the lock again after the callback to write
+its result.
 It never holds two database connections at once. A control that reuses the ID
 while the callback runs answers `reused`, and a retry of the running
 validation answers `current_state` at once instead of waiting.

@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 
 use buzz_core::CommunityId;
 
+use super::operator::{NOT_STARTED, VALIDATION_BUSY, VALIDATION_STARTED};
 use super::*;
 use crate::DbConfig;
 
@@ -1709,6 +1710,77 @@ async fn a_timed_out_start_leaves_a_newer_generation_alone() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn a_timed_out_start_that_loses_the_row_answers_as_the_row_is() {
+    let (store, pool) = setup(5).await;
+    let limits = ExecutionLimits {
+        batch_timeout: Duration::from_millis(300),
+        lock_timeout: Duration::from_secs(2),
+        ..limits()
+    };
+    for (name, state, outcome) in [
+        ("test.running", "running", "unchanged"),
+        ("test.paused", "paused", "conflict"),
+    ] {
+        let definition = Items::new(name, 10);
+        let id = Backfill::id(&definition).clone();
+        store.register(&id, "test").await.expect("register");
+        let (entered, _release) = definition.hold_next_capture();
+
+        let request = op();
+        let start = store.start(&definition, &limits, &request);
+        let other = async {
+            entered.await.expect("the capture holds the row");
+            // Queue behind the capture's row lock, so this transaction
+            // takes the row after the timed-out capture rolls back and
+            // before its fallback write.
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("SELECT 1 FROM backfills WHERE id = $1 FOR UPDATE")
+                .bind(id.as_str())
+                .execute(&mut *tx)
+                .await
+                .expect("lock row");
+            // Another start wins, and the row may move on from there.
+            sqlx::query(
+                "UPDATE backfills SET state = $2, started_at = clock_timestamp(), \
+                     generation = generation + 1 WHERE id = $1",
+            )
+            .bind(id.as_str())
+            .bind(state)
+            .execute(&mut *tx)
+            .await
+            .expect("start elsewhere");
+            tx.commit().await.expect("commit");
+        };
+        let (started, ()) = tokio::join!(start, other);
+        let started = started.map(fresh).expect("start");
+        let answered = match (&started, outcome) {
+            (Control::Unchanged(current), "unchanged")
+            | (Control::Conflict(current), "conflict") => current.state.as_str(),
+            _ => panic!("{name}: {started:?}"),
+        };
+        assert_eq!(answered, state);
+
+        let after = row(&store, &definition).await;
+        assert_eq!(
+            (after.attempts, after.last_error),
+            (0, None),
+            "{name}: the timeout charges nothing"
+        );
+        let rows = audit(&pool, &request).await;
+        let audited: Vec<(&str, Option<&str>, Option<&str>)> = rows
+            .iter()
+            .map(|row| (row.1.as_str(), row.2.as_deref(), row.3.as_deref()))
+            .collect();
+        assert_eq!(
+            audited,
+            [(outcome, Some("pending"), Some(state))],
+            "{name}: the audit outcome agrees with the resulting state"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn replicas_racing_on_a_due_start_make_one_attempt() {
     let (store, _pool) = setup(5).await;
     let limits = ExecutionLimits {
@@ -2443,19 +2515,57 @@ async fn a_diagnostic_validation_answers_with_the_row_as_it_is_now() {
         (Some("validating"), Some("validating"), Some(evaluated))
     );
 
-    // An inconclusive check is the latest one shown.
+    // A validation that finds another one running commits its binding row
+    // and its answer after the result. Neither is a result, so the result
+    // stays the latest one shown.
     let mut held = pool.begin().await.expect("begin");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("buzz.backfill.validation:{}", id.as_str()))
         .execute(&mut *held)
         .await
         .expect("hold validation lock");
-    let inconclusive = op();
-    store
-        .check(&*definition, &limits(), &inconclusive)
+    let busy = op();
+    let answer = store
+        .check(&*definition, &limits(), &busy)
         .await
         .expect("check");
     held.rollback().await.expect("release");
+    assert!(
+        matches!(&answer, Audited::Fresh(Checked::CurrentState { reason, .. }) if reason == VALIDATION_BUSY),
+        "{answer:?}"
+    );
+    let busy_rows: Vec<Option<String>> = audit(&pool, &busy)
+        .await
+        .into_iter()
+        .map(|row| row.6)
+        .collect();
+    assert_eq!(
+        busy_rows,
+        [
+            Some(VALIDATION_STARTED.to_owned()),
+            Some(VALIDATION_BUSY.to_owned())
+        ]
+    );
+    let latest = store
+        .latest_checks(std::slice::from_ref(&id))
+        .await
+        .expect("latest");
+    assert_eq!(
+        latest.get(&id).map(|c| (c.outcome.as_str(), c.request_id)),
+        Some(("success", request.request_id))
+    );
+
+    // An inconclusive result, such as a timeout, is still the latest shown.
+    definition.faults().validate_stall = Some(Duration::from_secs(3));
+    let timed_out = op();
+    let limits = ExecutionLimits {
+        validation_timeout: Duration::from_millis(300),
+        ..limits()
+    };
+    store
+        .check(&*definition, &limits, &timed_out)
+        .await
+        .expect("check");
     let latest = store
         .latest_checks(std::slice::from_ref(&id))
         .await
@@ -2466,10 +2576,62 @@ async fn a_diagnostic_validation_answers_with_the_row_as_it_is_now() {
             .map(|c| (c.outcome.as_str(), c.request_id, c.detail.as_deref())),
         Some((
             "current_state",
-            inconclusive.request_id,
-            Some("another validation of this backfill is running")
+            timed_out.request_id,
+            Some("validation exceeded its time bound")
         ))
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_validation_of_an_unstarted_row_settles_under_its_request_lock() {
+    let (store, pool) = setup(5).await;
+    let definition = Items::new("test.items", 10);
+    let other = Items::new("test.other", 10);
+    let id = Backfill::id(&definition).clone();
+    store.register(&id, "test").await.expect("register");
+    started(&store, &other, "w1").await;
+
+    // Hold the validation lock. A pending row is answered before the
+    // validation lock is tried, in the same transaction that binds the
+    // request ID, so no start can slip between the two and run the
+    // callback with the ID unbound.
+    let mut held = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("buzz.backfill.validation:{}", id.as_str()))
+        .execute(&mut *held)
+        .await
+        .expect("hold validation lock");
+    let request = op();
+    let checked = store
+        .check(&definition, &limits(), &request)
+        .await
+        .expect("check");
+    held.rollback().await.expect("release");
+    assert!(
+        matches!(&checked, Audited::Fresh(Checked::CurrentState { current, reason })
+            if reason == NOT_STARTED && current.state == BackfillState::Pending),
+        "{checked:?}"
+    );
+    assert_eq!(definition.validations(), 0);
+    let rows = audit(&pool, &request).await;
+    let outcomes: Vec<(&str, Option<&str>)> = rows
+        .iter()
+        .map(|row| (row.1.as_str(), row.6.as_deref()))
+        .collect();
+    assert_eq!(outcomes, [("current_state", Some(NOT_STARTED))]);
+
+    // The answer bound the ID to this validation: a control on another
+    // backfill with it is refused and changes nothing.
+    let paused = store
+        .pause(Backfill::id(&other), &request)
+        .await
+        .expect("pause");
+    assert!(
+        matches!(&paused, Audited::RequestReused(Some(current)) if current.state == BackfillState::Running),
+        "{paused:?}"
+    );
+    assert_eq!(row(&store, &other).await.state, BackfillState::Running);
 }
 
 #[tokio::test]

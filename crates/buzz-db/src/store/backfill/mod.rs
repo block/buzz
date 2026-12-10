@@ -420,15 +420,7 @@ impl BackfillStore {
         let due: bool = row.try_get("due")?;
         if current.state != BackfillState::Pending || (request.is_none() && !due) {
             let prior = Some(current.state);
-            let needs_other_action = matches!(
-                current.state,
-                BackfillState::Paused | BackfillState::Blocked | BackfillState::Failed
-            );
-            let control = if request.is_some() && needs_other_action {
-                Control::Conflict(current)
-            } else {
-                Control::Unchanged(current)
-            };
+            let control = not_startable(current, request.is_some());
             return self
                 .settle(tx.tx, request, action, id, prior, control)
                 .await;
@@ -461,8 +453,14 @@ impl BackfillStore {
                         Admission::Done(done) => return Ok(*done),
                     };
                 }
-                let failed =
-                    record_start_failure(&mut fresh, &current, &error, &limits.retry).await?;
+                let failed = record_start_failure(
+                    &mut fresh,
+                    &current,
+                    &error,
+                    &limits.retry,
+                    request.is_some(),
+                )
+                .await?;
                 let prior = Some(current.state);
                 return self.settle(fresh, request, action, id, prior, failed).await;
             }
@@ -473,8 +471,14 @@ impl BackfillStore {
                 sqlx::query("ROLLBACK TO SAVEPOINT backfill_capture")
                     .execute(&mut *tx.tx)
                     .await?;
-                let failed =
-                    record_start_failure(&mut tx.tx, &current, &error, &limits.retry).await?;
+                let failed = record_start_failure(
+                    &mut tx.tx,
+                    &current,
+                    &error,
+                    &limits.retry,
+                    request.is_some(),
+                )
+                .await?;
                 let prior = Some(current.state);
                 return self.settle(tx.tx, request, action, id, prior, failed).await;
             }
@@ -1082,18 +1086,37 @@ async fn lock_row(conn: &mut PgConnection, id: &BackfillId) -> Result<()> {
     Ok(())
 }
 
+/// The answer to a start of `current`, a row that is not a `pending` row
+/// this start may begin: `conflict` for an operator start of a row that
+/// needs `resume` or `retry`, else `unchanged`.
+fn not_startable(current: BackfillRecord, operator: bool) -> Control {
+    let needs_other_action = matches!(
+        current.state,
+        BackfillState::Paused | BackfillState::Blocked | BackfillState::Failed
+    );
+    if operator && needs_other_action {
+        Control::Conflict(current)
+    } else {
+        Control::Unchanged(current)
+    }
+}
+
 /// Record a failed start on `current`, a `pending` row read under the lock
 /// `conn` holds, and return the row after it. The write is fenced to the
 /// generation, attempt and backoff as read, so a racing start that already
-/// recorded this window counts nothing more.
+/// recorded this window counts nothing more. When the fence matched no row
+/// and the row has left `pending` (another start won after a timed-out
+/// capture), the start answers as one that found the row so: see
+/// [`not_startable`].
 async fn record_start_failure(
     conn: &mut PgConnection,
     current: &BackfillRecord,
     error: &StepError,
     policy: &RetryPolicy,
+    operator: bool,
 ) -> Result<Control> {
     // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
-    sqlx::query(concat!(
+    let recorded = sqlx::query(concat!(
         "UPDATE backfills SET ",
         failure_accounting!("$4::text", "$5", "$6", "$7"),
         ", last_error = $8, updated_at = clock_timestamp() \
@@ -1110,10 +1133,14 @@ async fn record_start_failure(
     .bind(bounded(error.diagnostic.clone()))
     .bind(current.generation)
     .execute(&mut *conn)
-    .await?;
+    .await?
+    .rows_affected();
     let current = read_row(conn, &current.id)
         .await?
         .ok_or_else(|| DbError::InvalidData(format!("backfill {} vanished", current.id)))?;
+    if recorded == 0 && current.state != BackfillState::Pending {
+        return Ok(not_startable(current, operator));
+    }
     Ok(Control::StartFailed {
         current,
         diagnostic: bounded(error.diagnostic.clone()),

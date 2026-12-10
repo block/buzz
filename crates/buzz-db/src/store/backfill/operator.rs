@@ -342,6 +342,17 @@ async fn lock_request(conn: &mut PgConnection, request: &OperatorRequest) -> Res
     Ok(())
 }
 
+/// The `current_state` detail that binds a validation's request ID before its
+/// callback runs (see `BackfillStore::reserve`).
+pub(super) const VALIDATION_STARTED: &str = "validation started";
+
+/// Why a validation has no result while another validation of the backfill
+/// holds its lock.
+pub(super) const VALIDATION_BUSY: &str = "another validation of this backfill is running";
+
+/// Why a validation of a backfill that never started has no result.
+pub(super) const NOT_STARTED: &str = "not started: no bound to validate";
+
 /// The advisory lock key that serializes validation of one backfill.
 fn validation_lock_key(id: &BackfillId) -> String {
     format!("buzz.backfill.validation:{}", id.as_str())
@@ -560,8 +571,9 @@ impl BackfillStore {
     /// answers at once. The request lock is taken briefly to bind the
     /// request before the callback (see `reserve`) and again to audit the
     /// outcome.
-    /// It never claims the row and writes nothing but the audit row. A row that never started, another validation in
-    /// progress, a step error or a timeout returns [`Checked::CurrentState`],
+    /// It never claims the row and writes nothing but the audit row. A row
+    /// that never started, another validation in progress, a step error or
+    /// a timeout returns [`Checked::CurrentState`],
     /// which does not settle the request. A settled request replays its
     /// outcome. The audit records the state and generation the callback
     /// evaluated; the answer shows the row as it is now.
@@ -599,13 +611,11 @@ impl BackfillStore {
             reason: bounded(reason.to_owned()),
         };
         if !locked {
-            let checked = no_result(current, "another validation of this backfill is running");
+            let checked = no_result(current, VALIDATION_BUSY);
             return self.record_check(tx, request, id, prior, checked).await;
         }
-        if current.started_at.is_none() {
-            let checked = no_result(current, "not started: no bound to validate");
-            return self.record_check(tx, request, id, prior, checked).await;
-        }
+        // `reserve` answered for a row that never started, and a start is
+        // never undone, so the row has its bound.
         let bound: Option<B::Position> = match decode(current.upper_bound.as_ref(), "bound") {
             Ok(bound) => bound,
             Err(error) => {
@@ -647,15 +657,15 @@ impl BackfillStore {
         self.record_check(tx, request, id, prior, checked).await
     }
 
-    /// Bind `request` to a validation of a started row before its callback
-    /// can run: on the ID's first use, commit a `current_state` row under
-    /// the request lock. A control that reuses the ID while the callback runs
-    /// is then refused. The lock is released before the validation begins,
-    /// so a retry still answers at once, and the two transactions never hold
-    /// two pool connections at once. A row that is missing or not started
-    /// here gets no reservation, since it normally runs no callback; its
-    /// outcome binds the ID when it is audited. `Some` when the ID is already
-    /// settled or bound to another use.
+    /// Bind `request` to a validation before its callback can run, under the
+    /// request lock. A missing row or a row that never started runs no
+    /// callback, so its outcome is audited here and returned as `Some`. For a
+    /// started row, the ID's first use commits a `current_state` row, so a
+    /// control that reuses the ID while the callback runs is refused. The
+    /// lock is released before the validation begins, so a retry still
+    /// answers at once, and the two transactions never hold two pool
+    /// connections at once. Also `Some` when the ID is already settled or
+    /// bound to another use.
     async fn reserve(
         &self,
         request: &OperatorRequest,
@@ -667,24 +677,32 @@ impl BackfillStore {
             Admission::Proceed(tx) => tx,
             Admission::Done(done) => return Ok(Some(*done)),
         };
-        let started = read_row(&mut tx, id)
-            .await?
-            .filter(|record| record.started_at.is_some());
-        if let Some(current) = started {
-            if !request_used(&mut tx, request).await? {
-                let entry = Entry {
-                    action,
-                    id,
-                    outcome: "current_state",
-                    prior: Some(current.state),
-                    current: Some(&current),
-                    detail: Some("validation started"),
-                };
-                append(&mut tx, request, entry).await?;
+        let checked = match read_row(&mut tx, id).await? {
+            None => Checked::Missing,
+            Some(current) if current.started_at.is_none() => Checked::CurrentState {
+                current,
+                reason: NOT_STARTED.to_owned(),
+            },
+            Some(current) => {
+                if !request_used(&mut tx, request).await? {
+                    let entry = Entry {
+                        action,
+                        id,
+                        outcome: "current_state",
+                        prior: Some(current.state),
+                        current: Some(&current),
+                        detail: Some(VALIDATION_STARTED),
+                    };
+                    append(&mut tx, request, entry).await?;
+                }
+                tx.commit().await?;
+                return Ok(None);
             }
-        }
-        tx.commit().await?;
-        Ok(None)
+        };
+        let prior = checked.row().map(|record| record.state);
+        self.settle(tx, Some(request), action, id, prior, checked)
+            .await
+            .map(Some)
     }
 
     /// Audit a validation's outcome for `request` and commit. It takes the
@@ -716,9 +734,12 @@ impl BackfillStore {
         })
     }
 
-    /// The latest diagnostic validation for each of `ids` that has one:
-    /// `success`, `failure`, or an inconclusive `current_state` with its
-    /// reason.
+    /// The latest diagnostic validation result for each of `ids` that has
+    /// one: `success`, `failure`, or an inconclusive `current_state` with its
+    /// reason. Two `current_state` notices are not results and are skipped:
+    /// the row that binds a request before its callback, and the answer to a
+    /// validation that found another one running. Either can commit after
+    /// the running validation's result.
     pub async fn latest_checks(
         &self,
         ids: &[BackfillId],
@@ -729,9 +750,11 @@ impl BackfillStore {
              FROM backfill_audit \
              WHERE backfill_id = ANY($1) AND action = 'validate' \
                AND outcome IN ('success', 'failure', 'current_state') \
+               AND NOT (outcome = 'current_state' AND coalesce(detail = ANY($2), false)) \
              ORDER BY backfill_id, seq DESC",
         )
         .bind(&ids)
+        .bind(&[VALIDATION_STARTED, VALIDATION_BUSY][..])
         .fetch_all(&self.pool)
         .await?;
         rows.iter()
