@@ -173,6 +173,17 @@ struct State<S> {
 
 /// Bind a loopback port and serve `scope` until the returned [`Proxy`] drops.
 pub async fn start<S: Signer>(scope: Scope, signer: S) -> Result<Proxy, String> {
+    start_trusting(scope, signer, None).await
+}
+
+/// [`start`], also trusting `extra_root` for the upstream's TLS. It is added
+/// to the system roots, never replaces them, and only a caller can pass it:
+/// no environment variable or Git config reaches it.
+pub async fn start_trusting<S: Signer>(
+    scope: Scope,
+    signer: S,
+    extra_root: Option<reqwest::Certificate>,
+) -> Result<Proxy, String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|e| format!("cannot bind the Git proxy: {e}"))?;
@@ -184,6 +195,7 @@ pub async fn start<S: Signer>(scope: Scope, signer: S) -> Result<Proxy, String> 
     let client = buzz_core::http::client_builder()
         .timeout(REQUEST_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .tls_certs_merge(extra_root)
         .build()
         .map_err(|e| format!("cannot build the Git HTTP client: {e}"))?;
     let state = Arc::new(State {
@@ -646,6 +658,62 @@ mod tests {
             foreign_seen.lock().unwrap().is_empty(),
             "the redirect was followed"
         );
+    }
+
+    /// An HTTPS upstream on a fresh self-signed `localhost` certificate that
+    /// answers every request `200`; returns its origin and certificate.
+    async fn tls_upstream() -> (String, reqwest::Certificate) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let der = cert.cert.der().clone();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der.clone()], key.into())
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let _ = tls.read(&mut [0; 4096]).await;
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        let root = reqwest::Certificate::from_der(der.as_ref()).unwrap();
+        (format!("https://localhost:{port}"), root)
+    }
+
+    #[tokio::test]
+    async fn an_extra_root_is_trusted_only_when_the_caller_passes_it() {
+        let (origin, root) = tls_upstream().await;
+        let up = "/git/o/r/info/refs?service=git-upload-pack";
+        let scope = || Scope::parse(&format!("{origin}/git/o/r"), "git-upload-pack").unwrap();
+        let untrusted = start(scope(), Counting::default()).await.unwrap();
+        assert_eq!(
+            raw(&untrusted, "GET", up, Some(&untrusted.secret)).await,
+            502,
+            "a private CA was trusted without being passed"
+        );
+        let trusted = start_trusting(scope(), Counting::default(), Some(root))
+            .await
+            .unwrap();
+        assert_eq!(raw(&trusted, "GET", up, Some(&trusted.secret)).await, 200);
     }
 
     #[tokio::test]
