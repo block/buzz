@@ -156,8 +156,3 @@ deny = [
     { name = "ringbuf", version = "<0.5.2", wrappers = ["neteq"], reason = "only audited NetEQ may declare this unused vulnerable dependency; all other consumers must use a patched release" },
 ]
 
-# The rmcp 1 advisory exception is valid only without HTTP transports.
-[[bans.features]]
-name = "rmcp"
-version = "<3.9.0"
-allow = ["client", "transport-child-process", "transport-async-rw"]

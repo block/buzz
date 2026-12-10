@@ -1,8 +1,5 @@
 # Persona Pack Specification
 
-> **Note:** `buzz-acp`, the harness this spec names, has been removed from this
-> repository. Read its references as the agent harness that deploys the pack.
-
 ## 1. Overview & Goals
 
 A **Persona Pack** is a portable, self-contained bundle that defines one or more AI agent personas

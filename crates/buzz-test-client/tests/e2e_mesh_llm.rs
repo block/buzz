@@ -216,7 +216,7 @@ async fn trust_nonmember_read_denied() {
 }
 
 /// Assertion 4 (the headline demo): with desktop A serving a model and desktop
-/// B running a mesh client + a launched buzz-agent pointed at B's local
+/// B running a mesh client + an agent pointed at B's local
 /// `:9337/v1`, a chat completion returns a non-empty response routed over the
 /// mesh to A's GPU.
 ///
