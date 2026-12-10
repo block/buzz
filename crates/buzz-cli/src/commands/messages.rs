@@ -16,8 +16,8 @@ use crate::validate::{
 use std::collections::{HashMap, HashSet};
 
 use super::verified_profiles::{
-    discover_authority, fetch_verified_profiles, verified_profiles_from_events, VerifiedProfile,
-    READS_IN_FLIGHT,
+    discover_authority, fetch_verified_profiles, verified_profiles_from_events, Authority,
+    VerifiedProfile, READS_IN_FLIGHT,
 };
 use buzz_sdk::mentions::{extract_nostr_uris, MENTION_CAP};
 use futures_util::{StreamExt, TryStreamExt};
@@ -552,8 +552,10 @@ async fn resolve_content_mentions(
         });
     }
 
+    let authority = discover_authority(client).await?;
     if let Some(keys) = search_for {
-        if let Some(members) = searched_members(client, content, keys, &member_pubkeys).await? {
+        let searched = searched_members(client, content, keys, &member_pubkeys, authority.as_ref());
+        if let Some(members) = searched.await? {
             return Ok(ContentMentions {
                 member_pubkeys,
                 members,
@@ -578,7 +580,7 @@ async fn resolve_content_mentions(
         Ok::<_, CliError>(pages.concat())
     };
     let verified = async {
-        match discover_authority(client).await? {
+        match &authority {
             Some(authority) => {
                 fetch_verified_profiles(client, &authority.pubkey, &member_pubkeys).await
             }
@@ -604,11 +606,12 @@ async fn searched_members(
     content: &str,
     keys: &[String],
     member_pubkeys: &[String],
+    authority: Option<&Authority>,
 ) -> Result<Option<Vec<Member>>, CliError> {
     let Some(queries) = mention_queries(content) else {
         return Ok(None);
     };
-    let Some(authority) = discover_authority(client).await?.filter(|a| a.searchable) else {
+    let Some(authority) = authority.filter(|a| a.searchable) else {
         return Ok(None);
     };
     let mut events = Vec::new();
@@ -3249,6 +3252,57 @@ mod tests {
                     .unwrap();
             let loaded: Vec<&str> = found.members.iter().map(|m| m.pubkey.as_str()).collect();
             assert_eq!((found.searched, loaded), (searched, expected), "{text}");
+        }
+    }
+
+    /// A relay whose profiles aren't searchable, or a search that fills a
+    /// page, loads the whole member list.
+    #[tokio::test]
+    async fn content_mentions_load_every_member_when_search_cannot_find_them_all() {
+        let authority = Keys::generate();
+        let ada = Keys::generate();
+        let a = ada.public_key().to_hex();
+        let crowd: Vec<_> = (0..super::super::users::SEARCH_PAGE)
+            .map(|n| {
+                signed(
+                    &Keys::generate(),
+                    0,
+                    &format!(r#"{{"name":"Ada {n}"}}"#),
+                    vec![],
+                )
+            })
+            .collect();
+        let mut events = vec![
+            signed(
+                &authority,
+                39002,
+                "",
+                vec![vec!["d", SEND_TEST_CHANNEL], vec!["p", &a]],
+            ),
+            signed(&ada, 0, r#"{"name":"Ada"}"#, vec![]),
+        ];
+        let mut unsearchable = advertising(&authority);
+        unsearchable["federated_identity"]["public_profile"]["searchable"] = json!(false);
+        let full_page = events.iter().cloned().chain(crowd).collect();
+        events.push(verified_profile(&authority, &a, "aquill", "Ada Quill"));
+        for (info, events) in [(unsearchable, events), (advertising(&authority), full_page)] {
+            let (url, _) = members_relay(info, events).await;
+            let client = BuzzClient::new(
+                url,
+                crate::credentials::Credentials::from_keys(Keys::generate()),
+            )
+            .unwrap();
+            let found = super::resolve_content_mentions(
+                &client,
+                SEND_TEST_CHANNEL,
+                "hi @Ada",
+                true,
+                Some(&[]),
+            )
+            .await
+            .unwrap();
+            let loaded: Vec<&str> = found.members.iter().map(|m| m.pubkey.as_str()).collect();
+            assert_eq!((found.searched, loaded), (false, vec![a.as_str()]));
         }
     }
 
