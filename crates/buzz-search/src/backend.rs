@@ -20,6 +20,11 @@
 //! before the search runs, not a fallback: an
 //! OpenSearch failure at setting 2 still fails the search.
 //!
+//! At setting 1, [`SHADOW_SAMPLE_PERCENT_FLAG`] sets the share of
+//! shadow-eligible searches that are shadowed, so shadow load can be ramped
+//! without a deploy. It is read per search, for the relay process, like the backend
+//! flag; a search sampled out runs on Postgres alone.
+//!
 //! Metrics and the shadow log line never carry query text.
 
 use std::collections::HashSet;
@@ -39,6 +44,17 @@ use crate::{ChannelScope, SearchError, SearchMode, SearchQuery, SearchResult, Se
 /// Integer flag choosing the search backend for the relay; see the module
 /// docs. Environment form: `BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND`.
 pub const SEARCH_BACKEND_FLAG: IntegerFlag = IntegerFlag::new("buzz.relay.search.backend", 0);
+
+/// Integer flag giving the percentage (`0..=100`, out-of-range values clamp)
+/// of shadow-eligible searches that run the shadow OpenSearch query at
+/// setting 1. The default, 100, shadows every eligible search, so a relay
+/// without a flag provider shadows as it did before this flag existed.
+/// The flag only changes off-path shadow work and never a response, so it
+/// is not an operational limit under the feature-flag guardrails: 0 is a
+/// valid value, not a stand-in for the ceiling.
+/// Environment form: `BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_SHADOW_SAMPLE_PERCENT`.
+pub const SHADOW_SAMPLE_PERCENT_FLAG: IntegerFlag =
+    IntegerFlag::new("buzz.relay.search.shadow-sample-percent", 100);
 
 /// Longest a shadow OpenSearch query may run before it is abandoned and
 /// counted as a timeout.
@@ -113,6 +129,27 @@ impl Selection {
             ),
         }
     }
+
+    /// The percentage of shadow-eligible searches to shadow, in `0..=100`.
+    /// A fixed selection names no flags, so it shadows every one.
+    fn shadow_sample_percent(&self) -> u8 {
+        match self {
+            Self::Fixed(_) => 100,
+            Self::Flag(flags) => {
+                let value = flags.evaluate_int(
+                    SHADOW_SAMPLE_PERCENT_FLAG,
+                    &EvaluationContext::for_process(),
+                );
+                u8::try_from(value.clamp(0, 100)).unwrap_or(100)
+            }
+        }
+    }
+}
+
+/// Whether a search with `draw`, uniform in `0..100`, falls inside
+/// `percent`: 0 samples none in and 100 samples every one in.
+fn sampled_in(percent: u8, draw: u8) -> bool {
+    draw < percent
 }
 
 /// The OpenSearch side of a [`crate::SearchService`].
@@ -203,6 +240,15 @@ impl OpenSearchBackend {
         // One comparison per search: later pages of the same query would
         // multiply the shadow's load without saying much more.
         if query.page > 1 {
+            return Route::Postgres;
+        }
+        // Sample before taking a slot, so a search sampled out never holds
+        // one or counts as `shadow_busy`.
+        if !sampled_in(
+            self.selection.shadow_sample_percent(),
+            rand::random_range(0..100),
+        ) {
+            skipped(setting, "shadow_sampled_out");
             return Route::Postgres;
         }
         let Ok(permit) = Arc::clone(&self.shadow_slots).try_acquire_owned() else {
@@ -596,6 +642,59 @@ mod tests {
     }
 
     #[test]
+    fn sampled_in_admits_exactly_percent_of_the_draws() {
+        for percent in 0..=100u8 {
+            let admitted = (0..100u8).filter(|&draw| sampled_in(percent, draw)).count();
+            assert_eq!(admitted, usize::from(percent), "{percent}%");
+        }
+    }
+
+    /// Answers [`SHADOW_SAMPLE_PERCENT_FLAG`] with its value, and only for
+    /// the process context.
+    struct SamplePercent(i64);
+
+    impl FlagEvaluator for SamplePercent {
+        fn evaluate_bool(
+            &self,
+            flag: buzz_feature_flags::BooleanFlag,
+            _: &EvaluationContext,
+        ) -> bool {
+            flag.default()
+        }
+
+        fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64 {
+            assert_eq!(*context, EvaluationContext::for_process());
+            if flag == SHADOW_SAMPLE_PERCENT_FLAG {
+                self.0
+            } else {
+                1
+            }
+        }
+    }
+
+    #[test]
+    fn the_sample_percent_clamps_and_defaults_to_every_search() {
+        let flagged = |value| Selection::Flag(Arc::new(SamplePercent(value)));
+        for (value, percent) in [
+            (i64::MIN, 0),
+            (-1, 0),
+            (0, 0),
+            (37, 37),
+            (100, 100),
+            (101, 100),
+            (i64::MAX, 100),
+        ] {
+            assert_eq!(flagged(value).shadow_sample_percent(), percent, "{value}");
+        }
+        let unprovided = Selection::Flag(Arc::new(buzz_feature_flags::StaticEvaluator));
+        assert_eq!(unprovided.shadow_sample_percent(), 100);
+        assert_eq!(
+            Selection::Fixed(BackendSetting::Shadow).shadow_sample_percent(),
+            100
+        );
+    }
+
+    #[test]
     fn only_searches_of_indexed_kinds_reach_the_index() {
         let query = |kinds: Option<Vec<i32>>| SearchQuery {
             community: buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -782,5 +881,74 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         server.abort();
+    }
+
+    /// With every shadow slot taken, a search sampled out at 0% is counted
+    /// as `shadow_sampled_out`, never `shadow_busy`; at 100% the same search
+    /// is `shadow_busy`.
+    /// Mutation: sample after taking a slot → RED (the 0% search is busy).
+    #[test]
+    fn a_sampled_out_search_is_never_counted_busy() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let scrape = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let skipped = |reason: &str| -> u64 {
+            let label = format!("reason=\"{reason}\"");
+            scrape
+                .render()
+                .lines()
+                .filter(|line| {
+                    line.starts_with("buzz_search_opensearch_skipped_total{")
+                        && line.contains(&label)
+                })
+                .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                .sum()
+        };
+        let config = crate::opensearch::OpenSearchConfig {
+            url: "http://127.0.0.1:1".into(),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: "test-".into(),
+        };
+        let index = SearchIndex::new(&config).expect("index client");
+        let query = SearchQuery {
+            community: buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+            q: "deploy".into(),
+            channel_scope: ChannelScope::Any,
+            kinds: Some(vec![9]),
+            authors: None,
+            since: None,
+            until: None,
+            page: 1,
+            per_page: 10,
+            mode: SearchMode::FullText,
+            sort: SearchSort::Relevance,
+            from: None,
+        };
+
+        let all_slots = u32::try_from(SHADOW_MAX_IN_FLIGHT).expect("slot count fits u32");
+        let route_with_full_slots = |percent| {
+            let backend = OpenSearchBackend::new(
+                index.clone(),
+                Selection::Flag(Arc::new(SamplePercent(percent))),
+            );
+            let _held = backend
+                .shadow_slots
+                .try_acquire_many(all_slots)
+                .expect("every slot is free");
+            matches!(backend.route(&query), Route::Postgres)
+        };
+
+        assert!(route_with_full_slots(0));
+        assert_eq!(
+            (skipped("shadow_sampled_out"), skipped("shadow_busy")),
+            (1, 0)
+        );
+
+        assert!(route_with_full_slots(100));
+        assert_eq!(
+            (skipped("shadow_sampled_out"), skipped("shadow_busy")),
+            (1, 1)
+        );
     }
 }

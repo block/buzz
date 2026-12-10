@@ -24,7 +24,7 @@ use buzz_search::SearchService;
 use nostr::Keys;
 use uuid::Uuid;
 
-use opensearch_support::{find, message, opensearch_url, sync_db};
+use opensearch_support::{find, message, opensearch_url, raw_exists, sync_db, unsupported_version};
 
 /// Per-alias fault injection for fan-out tests.
 #[derive(Clone)]
@@ -1095,4 +1095,63 @@ async fn mixed_whole_request_400_and_503_isolates_building_from_active() {
     idx1.delete().await.expect("delete gen 1");
     idx2.delete().await.expect("delete gen 2");
     proxy_task.abort();
+}
+
+/// A `building` generation of a mapping version this build does not
+/// support, as a newer release's `start` records, is skipped and never
+/// created: live writes keep reaching `active`, and the outbox row is
+/// narrowed to the `building` generation for a relay that supports it.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn an_unsupported_building_generation_does_not_stop_active_indexing() {
+    let db = sync_db().await;
+    let base = SearchIndex::new(&OpenSearchConfig {
+        url: opensearch_url(),
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
+    })
+    .expect("OpenSearch client");
+    let (idx2, community, msg) = seed_active_and_building(&db, &base, false).await;
+    sqlx::query("UPDATE search_index_generations SET mapping_version = $1 WHERE generation = 3")
+        .bind(i32::try_from(unsupported_version()).expect("version"))
+        .execute(db.pool())
+        .await
+        .expect("record gen 3 at an unsupported version");
+    let gen3 = db
+        .search_index_store()
+        .get(3)
+        .await
+        .expect("get")
+        .expect("gen 3");
+    let indexer = Indexer::new(db.clone(), base.clone()).with_new_index_settle(Duration::ZERO);
+    let task = tokio::spawn(indexer.run());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if outbox_rows_for_event(db.pool(), community, msg.id.as_bytes()).await
+                == vec![(Some(3), false)]
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("active generation drained and narrowed the outbox row to building gen 3");
+    task.abort();
+    idx2.refresh().await.expect("refresh");
+    let svc2 = SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        idx2.clone(),
+    );
+    assert_eq!(
+        find(&svc2, community, "activeisolatedword").await,
+        vec![*msg.id.as_bytes()],
+        "active generation must keep receiving live writes"
+    );
+    assert!(
+        !raw_exists(&gen3.index_name).await,
+        "an index of an unsupported version is never created"
+    );
+    idx2.delete().await.expect("delete gen 2");
 }

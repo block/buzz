@@ -354,6 +354,9 @@ pub struct Db {
     /// from [`Db::read_max_connections`] (see [`history_reads`]). Shared
     /// across `Db` clones.
     pub(crate) history_reads: crate::concurrency_gate::ConcurrencyGate,
+    /// Concurrency cap on client reads pinned to the writer (see
+    /// [`Db::query_events_strong`]). Shared across `Db` clones.
+    pub(crate) strong_reads: crate::concurrency_gate::ConcurrencyGate,
 }
 
 /// The session that served (or will serve) a routed read, so follow-up
@@ -977,6 +980,7 @@ impl Db {
             .then(|| push_enqueue::PushEnqueue::new(&pool));
         Ok(Self {
             media_authorization_slots: media_authorization_slots(&pool),
+            strong_reads: strong_reads_gate(&pool),
             host_policy_pool: crate::community_auth::connect_host_policy_pool(&pool),
             push_enqueue,
             pool,
@@ -1595,6 +1599,7 @@ impl Db {
             max_connections: pool.options().get_max_connections(),
             read_max_connections: pool.options().get_max_connections(),
             history_reads: history_reads::gate_for_read_pool(pool.options().get_max_connections()),
+            strong_reads: strong_reads_gate(&pool),
             pool,
             read_pool: None,
             fence: std::sync::Arc::new(replica_fence::ReplicaFence::new()),
@@ -1619,6 +1624,7 @@ impl Db {
             push_enqueue: None,
             max_connections: pool.options().get_max_connections(),
             read_max_connections: read_pool.options().get_max_connections(),
+            strong_reads: strong_reads_gate(&pool),
             pool,
             history_reads: history_reads::gate_for_read_pool(
                 read_pool.options().get_max_connections(),
@@ -1683,6 +1689,12 @@ impl Db {
     /// leaves room for authorization reads; operators may lower it at runtime.
     pub fn history_read_gate(&self) -> &crate::concurrency_gate::ConcurrencyGate {
         &self.history_reads
+    }
+
+    /// The cap on concurrent writer-pinned client reads (see
+    /// [`Db::query_events_strong`]). Operators may lower it at runtime.
+    pub fn strong_read_gate(&self) -> &crate::concurrency_gate::ConcurrencyGate {
+        &self.strong_reads
     }
 
     /// Check one connection out of the reader pool.
@@ -2527,6 +2539,20 @@ fn media_authorization_slots(pool: &PgPool) -> std::sync::Arc<tokio::sync::Semap
     std::sync::Arc::new(tokio::sync::Semaphore::new(
         (pool.options().get_max_connections() as usize / 4).clamp(1, 8),
     ))
+}
+
+/// How long a writer-pinned client read waits for a [`Db::strong_read_gate`]
+/// permit before it is rejected as retryable.
+pub(crate) const STRONG_READ_PERMIT_WAIT: Duration = Duration::from_secs(1);
+
+/// Writer-pinned client reads allowed at once: a quarter of the writer pool,
+/// at least one and at most four, so a burst of them leaves the rest of the
+/// pool to the authentication, membership and moderation reads only the
+/// writer serves.
+fn strong_reads_gate(pool: &PgPool) -> crate::concurrency_gate::ConcurrencyGate {
+    crate::concurrency_gate::ConcurrencyGate::new(
+        (pool.options().get_max_connections() as usize / 4).clamp(1, 4),
+    )
 }
 
 #[cfg(test)]
