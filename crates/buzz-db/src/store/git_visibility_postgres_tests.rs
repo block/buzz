@@ -217,3 +217,135 @@ async fn resolve_ancestry(
         .await
         .unwrap()
 }
+
+/// Records the relay's discussion trace, as an instrumented relay logs it.
+#[derive(Clone, Default)]
+struct TraceRecords(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TraceRecords {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Record<'a>(&'a mut Vec<String>);
+        impl tracing::field::Visit for Record<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "record" {
+                    self.0.push(format!("{value:?}"));
+                }
+            }
+        }
+        if event.metadata().target() == "buzz_discussion_audience" {
+            event.record(&mut Record(&mut self.0.lock().unwrap()));
+        }
+    }
+}
+
+// Deleting a bound private channel withholds its discussion as unbound, and
+// the trace must say so: replay of a bind, a delete and a read must pass.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn deleting_a_bound_channel_traces_the_lost_binding() {
+    use buzz_conformance::discussion::{check_discussion_trace, Coverage, DiscussionStep};
+    use tracing_subscriber::prelude::*;
+
+    std::env::set_var("BUZZ_TRACE_DISCUSSION_AUDIENCE", "true");
+    let records = TraceRecords::default();
+    let _trace =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+    assert!(trace::enabled());
+
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "repo_delete").await;
+    let db = Db::from_pool(pool.clone());
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+    let (owner, reader) = (Keys::generate(), Keys::generate());
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(community.as_uuid())
+        .bind(format!("repo-delete-{}.example", community.as_uuid()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let channel = crate::channel::create_channel(
+        &pool,
+        community,
+        "bound",
+        crate::channel::ChannelType::Stream,
+        crate::channel::ChannelVisibility::Private,
+        None,
+        &owner.public_key().to_bytes(),
+        None,
+        &[],
+        false,
+    )
+    .await
+    .unwrap()
+    .id;
+    let repo = buzz_core::governance::RepoCoordinate {
+        owner: owner.public_key().to_hex(),
+        name: "example".into(),
+    };
+    sqlx::query(
+        "INSERT INTO git_repo_names (community_id, repo_id, owner_pubkey, channel_id) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(community.as_uuid())
+    .bind(&repo.name)
+    .bind(&repo.owner)
+    .bind(channel)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut tx = crate::begin_community_write_transaction(
+        &pool,
+        community,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::git_land::bind_channel(&mut tx, &repo, None)
+            .await
+            .unwrap(),
+        Some(channel)
+    );
+    tx.commit().await.unwrap();
+    let issue = EventBuilder::new(Kind::Custom(1621), "Example issue")
+        .tag(Tag::parse(["a", &repo.to_string()]).unwrap())
+        .sign_with_keys(&owner)
+        .unwrap();
+    assert!(
+        db.insert_event(Scope::Home(community), &issue)
+            .await
+            .unwrap()
+            .1
+    );
+
+    assert!(
+        crate::channel::soft_delete_channel(&pool, community, channel)
+            .await
+            .unwrap()
+    );
+    let mut query = EventQuery::for_community(community);
+    query.ids = Some(vec![issue.id.to_bytes().to_vec()]);
+    query.git_reader = Some(Reader {
+        pubkey: reader.public_key().to_bytes(),
+        channel_ids: None,
+    });
+    assert!(db
+        .query_events(query.scope(), &query)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let steps: Vec<DiscussionStep> = records
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|record| serde_json::from_str(record).unwrap())
+        .collect();
+    let kinds = ["visibility", "bind", "stamp", "deliver", "pass"];
+    let coverage = Coverage {
+        kinds: &kinds,
+        seams: &["req_history"],
+    };
+    check_discussion_trace(&steps, coverage).unwrap();
+}

@@ -6,6 +6,7 @@ use buzz_conformance::{
     discussion::{DeliveryPath, DiscussionAction, DiscussionStep, DISCUSSION_SCHEMA_VERSION},
     OpaqueId,
 };
+use buzz_core::governance::RepoCoordinate;
 use serde_json::{json, Value};
 use sqlx::{postgres::PgRow, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
@@ -100,6 +101,25 @@ pub(crate) fn stage_binding(tx: &mut CommunityTx, repo: &str, channel: Option<Uu
         "type": "bind", "community": community.as_uuid(),
         "repo": opaque(repo.as_bytes()), "channel": channel,
     }));
+}
+
+/// Deleting a channel unbinds every repository pinned to it: the read gate
+/// no longer finds the channel, so replay must not either.
+pub(crate) async fn stage_channel_deleted(tx: &mut CommunityTx, channel: Uuid) -> Result<()> {
+    if !enabled() {
+        return Ok(());
+    }
+    let pinned: Vec<(String, String)> = sqlx::query_as(
+        "SELECT owner_pubkey, repo_id FROM git_repo_names WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(channel)
+    .fetch_all(tx.conn())
+    .await?;
+    for (owner, name) in pinned {
+        stage_binding(tx, &RepoCoordinate { owner, name }.to_string(), None);
+    }
+    Ok(())
 }
 
 pub(crate) fn stage_visibility(tx: &mut CommunityTx, channel: Uuid, private: bool) {
