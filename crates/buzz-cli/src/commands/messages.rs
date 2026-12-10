@@ -282,9 +282,15 @@ fn content_tags(
                 (_, false) if has_explicit_mentions => {
                     found.guessed.push(written[1..].to_owned())
                 }
-                (named, _) if named.is_empty() => fixes.push(format!(
+                (named, _) if named.is_empty() => fixes.push(match continued_username(&content[at..], members) {
+                    Some((username, len)) => format!(
+                        "'@{}' continues the username @{username}, so it would not show as a tag; end the username there, or write nostr:npub… for anyone else",
+                        &content[at..at + len]
+                    ),
+                    None => format!(
                     "mention '{written}' does not match a current channel member; write the person's @username, or nostr:npub… for anyone else"
-                )),
+                    ),
+                }),
                 (named, _) => fixes.push(format!(
                     "'{written}' would not show as a tag; write {}{}",
                     if named.len() > 1 { "one of " } else { "" },
@@ -344,6 +350,22 @@ fn suggestions<'m>(content: &str, at: usize, members: &'m [Member]) -> (Vec<&'m 
         }
     }
     (found, any_verified)
+}
+
+/// A member's verified username that `rest` starts with and continues past
+/// with `-` or `.word`, and the length of the whole continued text.
+fn continued_username<'m>(rest: &str, members: &'m [Member]) -> Option<(&'m str, usize)> {
+    let username = members.iter().find_map(|m| {
+        let username = m.verified.as_ref()?.username.as_str();
+        let end = mention_render::ci_len(rest, username)?;
+        (!mention_render::ends_cleanly(&rest[end..], true)
+            && mention_render::ends_cleanly(&rest[end..], false))
+        .then_some(username)
+    })?;
+    let len = rest
+        .find(|c: char| !(mention_render::word(c) || matches!(c, '-' | '.')))
+        .unwrap_or(rest.len());
+    Some((username, rest[..len].trim_end_matches(['-', '.']).len()))
 }
 
 /// The first word's length, for quoting what was written.
@@ -2785,7 +2807,12 @@ mod tests {
             (
                 "@aquill-bot hi",
                 &[],
-                Err("mention '@aquill' does not match"),
+                Err("'@aquill-bot' continues the username @aquill"),
+            ),
+            (
+                "hi @aquill.dev.",
+                &[],
+                Err("'@aquill.dev' continues the username @aquill"),
             ),
             (
                 "hi @Ada Quill ({B})",
