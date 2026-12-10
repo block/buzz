@@ -236,7 +236,8 @@ A check result is version 2 and names one run of the check:
 
 A version 2 event also carries `["context","commit|target|merge"]`, and
 exactly in `merge` context `["merge","<merge commit ID>"]`, with the same
-length as `head`. The context says which fields the result binds, and only
+length as `head`. A check result's `head` and `merge` are never all zeros;
+`base` is all zeros when the update creates the ref. The context says which fields the result binds, and only
 those are judged when the change lands:
 
 | Context | Binds | Signed provenance only |

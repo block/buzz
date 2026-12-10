@@ -379,8 +379,9 @@ documented as unsupported:
   need the target or the merge result must say so
   ([Check scope](#check-scope)).
 - Check history is not capped per check. A land reads at most the current
-  run's rows per producer and subject, and each repository keeps its limit on
-  distinct evidence subjects.
+  run's rows per producer and subject. Each signer has at most 256 distinct
+  evidence subjects per judged commit (the merge in `merge` context), and
+  can always update a subject it already has.
 - Imported history and history from before the upgrade have no receipts, so
   their committers are not excluded from review
   ([Receipts](#receipts)). Reviewer checks walk the commits gained by each

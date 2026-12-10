@@ -208,52 +208,12 @@ pub async fn prepare(
         if now.abs_diff(timestamp) > 120 {
             return Err(DbError::InvalidData("invalid: stale evidence".into()));
         }
-        // The exclusive repo fence serializes this check with the append. A
-        // producer can always update an existing subject, including withdrawing
-        // an approval or turning a passing check into a failure.
-        let kind = match &evidence.body {
-            EvidenceBody::Approval { .. } => "approval",
-            _ => "check_run",
-        };
-        let name = evidence.body.check_name();
-        let allowed: bool = sqlx::query_scalar(
-            "WITH subjects AS (
-                 SELECT DISTINCT detail->'evidence'->>'git_ref' AS git_ref,
-                     detail->'evidence'->>'base' AS base,
-                     detail->'evidence'->'body'->>'type' AS kind,
-                     detail->'evidence'->'body'->>'name' AS name,
-                     COALESCE(detail->'evidence'->>'context','commit') AS context,
-                     detail->'evidence'->>'merge' AS merge
-                 FROM audit_log WHERE community_id=$1 AND action='git_evidence'
-                 AND detail->'evidence'->>'repo'=$2 AND detail->'evidence'->>'head'=$3
-                 AND actor_pubkey=$4
-             )
-             SELECT count(*) < 256 OR COALESCE(bool_or(git_ref=$5 AND base=$6 AND kind=$7
-                        AND name IS NOT DISTINCT FROM $8 AND context=$9
-                        AND merge IS NOT DISTINCT FROM $10), false) FROM subjects",
-        )
-        .bind(community.as_uuid())
-        .bind(&evidence.repo)
-        .bind(&evidence.head)
-        .bind(event.pubkey.as_bytes().as_slice())
-        .bind(&evidence.git_ref)
-        .bind(&evidence.base)
-        .bind(kind)
-        .bind(name)
-        .bind(evidence.context.as_str())
-        .bind(evidence.merge.as_deref())
-        .fetch_one(tx.conn())
-        .await?;
-        if !allowed {
-            return Err(DbError::InvalidData(
-                "evidence subject limit reached for signer and head".into(),
-            ));
-        }
     }
     if let EvidenceBody::CheckRun { name, run, status } = &evidence.body {
         // The statuses this producer already recorded for this run of the
         // check on the same bound subject. The exclusive fence serializes
-        // this read with the append.
+        // this read with the append. It runs before the subject limit, so a
+        // retry of a recorded result is a no-op even on a full head.
         let recorded: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT e->'body'->>'status' FROM (
                  SELECT detail->'evidence' AS e FROM audit_log
@@ -294,6 +254,57 @@ pub async fn prepare(
         if terminal.is_some() {
             return Err(DbError::InvalidData(
                 "invalid: check run already finished".into(),
+            ));
+        }
+    }
+    {
+        // At most 256 subjects per signer and judged object: the merge in
+        // merge context, else the head. A subject is what the gate judges,
+        // so provenance neither consumes another object's capacity nor
+        // partitions its own. A producer can always update an existing
+        // subject, including withdrawing an approval or finishing a run.
+        // The exclusive repo fence serializes this check with the append.
+        let kind = match &evidence.body {
+            EvidenceBody::Approval { .. } => "approval",
+            _ => "check_run",
+        };
+        // A commit-context check binds the object alone.
+        let bound = kind == "approval" || !evidence.context.is_commit();
+        let allowed: bool = sqlx::query_scalar(
+            "WITH rows AS (
+                 SELECT e->'body'->>'type' AS kind, e->'body'->>'name' AS name,
+                     COALESCE(e->>'context','commit') AS context,
+                     e->>'git_ref' AS git_ref, e->>'base' AS base
+                 FROM (SELECT detail->'evidence' AS e FROM audit_log
+                     WHERE community_id=$1 AND action='git_evidence' AND actor_pubkey=$4
+                     AND detail->'evidence'->>'repo'=$2
+                     AND (detail->'evidence'->>'head'=$3 OR detail->'evidence'->>'merge'=$3)) r
+                 WHERE COALESCE(e->>'merge', e->>'head')=$3
+             ), subjects AS (
+                 SELECT DISTINCT kind, name, context,
+                     CASE WHEN kind='approval' OR context<>'commit' THEN git_ref END AS git_ref,
+                     CASE WHEN kind='approval' OR context<>'commit' THEN base END AS base
+                 FROM rows
+             )
+             SELECT count(*) < 256 OR COALESCE(bool_or(kind=$7
+                        AND name IS NOT DISTINCT FROM $8 AND context=$9
+                        AND git_ref IS NOT DISTINCT FROM $5
+                        AND base IS NOT DISTINCT FROM $6), false) FROM subjects",
+        )
+        .bind(community.as_uuid())
+        .bind(&evidence.repo)
+        .bind(evidence.merge.as_deref().unwrap_or(&evidence.head))
+        .bind(event.pubkey.as_bytes().as_slice())
+        .bind(bound.then_some(&evidence.git_ref))
+        .bind(bound.then_some(&evidence.base))
+        .bind(kind)
+        .bind(evidence.body.check_name())
+        .bind(evidence.context.as_str())
+        .fetch_one(tx.conn())
+        .await?;
+        if !allowed {
+            return Err(DbError::InvalidData(
+                "evidence subject limit reached for signer and object".into(),
             ));
         }
     }

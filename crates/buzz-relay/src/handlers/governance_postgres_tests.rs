@@ -534,6 +534,98 @@ async fn check_runs_admit_each_status_once() {
     assert_eq!(evidence_rows(&state, &tenant).await, 4);
 }
 
+/// The subject limit counts what the gate judges: the merge in merge context.
+/// At capacity, a retry of a recorded result is a no-op and an existing run
+/// can still finish; provenance can neither open a new subject nor exhaust
+/// another object's capacity.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn the_subject_limit_counts_judged_objects() {
+    let (state, tenant, keys, subject) = fixture().await;
+    let merge = "d".repeat(40);
+    let statement = |head: &str, git_ref: &str, run, status| {
+        Evidence {
+            git_ref: git_ref.into(),
+            head: head.into(),
+            context: CheckContext::Merge,
+            merge: Some(merge.clone()),
+            body: EvidenceBody::CheckRun {
+                name: "ci".into(),
+                run,
+                status,
+            },
+            ..subject.clone()
+        }
+        .builder()
+        .unwrap()
+        .sign_with_keys(&keys)
+        .unwrap()
+    };
+    let submit = |event| ingest_event(&state, &tenant, event, auth(&keys));
+    use CheckStatus::*;
+    // The provenance head is full of approvals; the merge is not.
+    let fill = |seq: i64, evidence: serde_json::Value| {
+        let pool = state.db.pool().clone();
+        let community = *tenant.community().as_uuid();
+        let actor = keys.public_key().to_bytes().to_vec();
+        async move {
+            sqlx::query(
+                "INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,detail)
+                SELECT $1,$2+n,decode(md5(($2+n)::text),'hex'),'git_evidence',$3,
+                       jsonb_set($4::jsonb,'{evidence,git_ref}',to_jsonb('refs/heads/r'||n))
+                FROM generate_series(1,256) n",
+            )
+            .bind(community)
+            .bind(seq)
+            .bind(actor)
+            .bind(serde_json::json!({ "evidence": evidence }))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    fill(100000, serde_json::to_value(&subject).unwrap()).await;
+    submit(statement(&subject.head, "refs/heads/main", 1, Pending))
+        .await
+        .unwrap();
+    // The merge fills up through statements signed with another head.
+    let other = "e".repeat(40);
+    let row = Evidence::parse(&statement(&other, "refs/heads/main", 1, Pending)).unwrap();
+    fill(200000, serde_json::to_value(&row).unwrap()).await;
+    let rows = evidence_rows(&state, &tenant).await;
+    submit(statement(&"f".repeat(40), "refs/heads/main", 1, Pending))
+        .await
+        .unwrap();
+    assert_eq!(evidence_rows(&state, &tenant).await, rows, "a retry");
+    // An existing subject finishes and reruns under the full head.
+    submit(statement(&subject.head, "refs/heads/main", 1, Passed))
+        .await
+        .unwrap();
+    submit(statement(&subject.head, "refs/heads/main", 2, Failed))
+        .await
+        .unwrap();
+    assert_eq!(evidence_rows(&state, &tenant).await, rows + 2);
+    // A fresh provenance head opens no new subject on the full merge.
+    let Err(error) = submit(statement(&"f".repeat(40), "refs/heads/new", 1, Passed)).await else {
+        panic!("a new subject on a full merge");
+    };
+    assert!(format!("{error:?}").contains("subject limit"), "{error:?}");
+    // Merge rows signed with `other` leave its own capacity alone.
+    let commit = Evidence {
+        head: other,
+        body: EvidenceBody::CheckRun {
+            name: "ci".into(),
+            run: 1,
+            status: Passed,
+        },
+        ..subject.clone()
+    };
+    submit(commit.builder().unwrap().sign_with_keys(&keys).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(evidence_rows(&state, &tenant).await, rows + 3);
+}
+
 /// The land reads each producer's current run only, however many reruns
 /// the history holds, finds merge results by the merge they publish, and
 /// reads a stored version 1 row verbatim.

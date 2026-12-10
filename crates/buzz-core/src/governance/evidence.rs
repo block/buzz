@@ -145,6 +145,16 @@ impl Evidence {
             EvidenceBody::CheckRun { run, .. } if !(1..=MAX_CHECK_RUN).contains(run) => {
                 return Err("invalid check run".into())
             }
+            // A check judges a commit or merge that exists. Only base may be
+            // all zeros, for a ref the update creates.
+            EvidenceBody::CheckRun { .. }
+                if [Some(&self.head), self.merge.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|o| o.bytes().all(|b| b == b'0')) =>
+            {
+                return Err("invalid evidence commit subject".into())
+            }
             EvidenceBody::CheckRun { .. } => {}
             _ if !self.context.is_commit() => return Err("invalid evidence context".into()),
             _ => {}
@@ -457,6 +467,25 @@ mod tests {
             &[["context", "commit"]],
         );
         assert!(Evidence::parse(&tagged).is_err());
+    }
+
+    #[test]
+    fn check_runs_judge_an_existing_object() {
+        let zero = "0".repeat(40);
+        let created = Evidence {
+            base: zero.clone(),
+            ..run(CheckContext::Target, 1, CheckStatus::Passed)
+        };
+        assert!(created.builder().is_ok(), "a created ref has a zero base");
+        for (head, merge) in [(&zero, None), (&"a".repeat(40), Some(&zero))] {
+            let context = merge.map_or(CheckContext::Commit, |_| CheckContext::Merge);
+            let bad = Evidence {
+                head: head.clone(),
+                merge: merge.cloned(),
+                ..run(context, 1, CheckStatus::Passed)
+            };
+            assert!(bad.builder().is_err(), "{head} {merge:?}");
+        }
     }
 
     #[test]
