@@ -587,6 +587,22 @@ impl Provider {
         .map_err(|e| e.into_cli(method))
     }
 
+    /// A Git-only handle (`git_scope`) limited to `repo_url` and `service`.
+    pub async fn git_handle(&self, repo_url: &str, service: &str) -> Result<GitHandle, CliError> {
+        let raw = self
+            .call("git_scope", &[repo_url.to_owned(), service.to_owned()])
+            .await?;
+        let mut handle: GitHandle = serde_json::from_str(&raw)
+            .map_err(|_| CliError::Auth("Buzz desktop: unreadable `git_scope` answer".into()))?;
+        if !usable_token(&handle.token) {
+            return Err(CliError::Auth(
+                "Buzz desktop: `git_scope` returned an unusable token".into(),
+            ));
+        }
+        handle.service = service.to_owned();
+        Ok(handle)
+    }
+
     /// The identity's NIP-OA `auth` tag JSON, if it has one.
     pub async fn auth_tag(&self) -> Result<Option<String>, CliError> {
         if !self.methods.iter().any(|m| m == "auth_tag") {
@@ -770,34 +786,6 @@ pub struct GitHandle {
 }
 
 impl GitHandle {
-    /// Ask the provider behind `endpoint`/`token` for a handle limited to
-    /// `repo_url` and `service`.
-    pub async fn issue(
-        endpoint: &Endpoint,
-        token: &str,
-        repo_url: &str,
-        service: &str,
-    ) -> Result<Self, CliError> {
-        let raw = call(
-            endpoint,
-            Some(token),
-            true,
-            "git_scope",
-            &[repo_url.to_owned(), service.to_owned()],
-        )
-        .await
-        .map_err(|e| e.into_cli("git_scope"))?;
-        let mut handle: Self = serde_json::from_str(&raw)
-            .map_err(|_| CliError::Auth("Buzz desktop: unreadable `git_scope` answer".into()))?;
-        if !usable_token(&handle.token) {
-            return Err(CliError::Auth(
-                "Buzz desktop: `git_scope` returned an unusable token".into(),
-            ));
-        }
-        handle.service = service.to_owned();
-        Ok(handle)
-    }
-
     /// Headers for one Git HTTP request (`git_http_auth`).
     pub async fn http_auth(&self, method: &str, url: &str) -> Result<(String, String), CliError> {
         #[derive(serde::Deserialize)]

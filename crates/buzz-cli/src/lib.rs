@@ -12,6 +12,8 @@ mod error;
 mod federated_identity;
 pub mod git_carrier;
 mod git_ci;
+#[cfg(unix)]
+mod git_launcher;
 mod help_tree;
 mod links;
 mod validate;
@@ -364,6 +366,14 @@ enum Cmd {
     /// Persona pack operations (local, no relay connection needed)
     #[command(subcommand)]
     Pack(PackCmd),
+    /// Run stock Git with a credential limited to one Buzz repository and
+    /// one operation (local; asks the Buzz desktop for the scoped handle)
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Git {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Credentials: pair this CLI with the running Buzz desktop
     #[command(subcommand)]
     Auth(AuthCmd),
@@ -2946,6 +2956,14 @@ pub(crate) async fn connect(
 
 async fn run(cli: Cli) -> Result<(), CliError> {
     // Pack commands are local-only — no relay connection needed.
+    #[cfg(unix)]
+    if let Cmd::Git { args } = cli.command {
+        let code = git_launcher::run(args).await?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     if let Cmd::Pack(ref sub) = cli.command {
         return match sub {
             PackCmd::Validate { path } => commands::pack::cmd_validate(path),
@@ -3007,6 +3025,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Moderation(sub) => commands::moderation::dispatch(sub, &client, &cli.format).await,
         Cmd::Raw(sub) => commands::raw::dispatch(sub, &client).await,
         Cmd::Pack(_) | Cmd::Auth(_) => unreachable!("handled above"),
+        #[cfg(unix)]
+        Cmd::Git { .. } => unreachable!("handled above"),
     }
 }
 
