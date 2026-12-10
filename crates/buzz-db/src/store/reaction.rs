@@ -1398,8 +1398,7 @@ mod postgres_tests {
                 &pubkey,
                 emoji
             )
-            .await
-            .expect("add reaction under A"),
+            .await,
             "first reaction under A must be inserted"
         );
         // Idempotent: re-adding the same active reaction is a no-op.
@@ -1413,8 +1412,7 @@ mod postgres_tests {
                 &pubkey,
                 emoji
             )
-            .await
-            .expect("duplicate reaction under A"),
+            .await,
             "active duplicate under A must not re-insert"
         );
 
@@ -1475,8 +1473,7 @@ mod postgres_tests {
                 &pubkey,
                 emoji
             )
-            .await
-            .expect("add reaction under B"),
+            .await,
             "B must be able to add the same shape as its own scoped row"
         );
 
