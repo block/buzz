@@ -53,6 +53,31 @@ pub(crate) fn scope_kinds() -> Vec<i32> {
     NIP34_KINDS.into_iter().chain(DISCUSSION_KINDS).collect()
 }
 
+/// A replica can serve non-scope kinds and rows stamped ordinary at insert.
+/// Any other stamp needs current audience resolution on the writer.
+pub(crate) fn push_replica_probe(q: &mut QueryBuilder<Postgres>, event: &str) {
+    q.push(format!("{event}.kind = ANY("))
+        .push_bind(scope_kinds())
+        .push(format!(
+            ") AND ({event}.repo_coordinate IS NULL OR {event}.repo_coordinate <> '')"
+        ));
+}
+
+pub(crate) fn push_replica_projection(q: &mut QueryBuilder<Postgres>, event: &str) {
+    q.push(", ");
+    push_replica_probe(q, event);
+    q.push(" AS needs_repo_audience");
+}
+
+pub(crate) fn replica_page_needs_writer(rows: &[sqlx::postgres::PgRow]) -> Result<bool> {
+    for row in rows {
+        if row.try_get::<bool, _>("needs_repo_audience")? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Initial stamp for a new event. Repository candidates are classified by
 /// the post-insert hook in the same transaction.
 pub(crate) fn initial_coordinate(kind: i32) -> Option<&'static str> {

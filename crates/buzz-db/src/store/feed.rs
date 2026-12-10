@@ -94,6 +94,7 @@ fn build_mentions_query(
     since: Option<DateTime<Utc>>,
     limit: i64,
     tracing: bool,
+    probe_git: bool,
 ) -> QueryBuilder<sqlx::Postgres> {
     let limit = limit.min(FEED_MAX_LIMIT);
     // scope-lint: manual: events and event_mentions both filtered by community_id = bound param
@@ -105,6 +106,8 @@ fn build_mentions_query(
     qb.push("SELECT ").push(EVENT_COLS);
     if tracing {
         trace::push_projection(&mut qb, "e", reader);
+    } else if probe_git {
+        git_visibility::push_replica_projection(&mut qb, "e");
     }
     qb.push(
         " FROM events e \
@@ -131,7 +134,9 @@ fn build_mentions_query(
     if tracing {
         trace::finish_page(&mut qb, "mentions", "created_at DESC", limit, 0);
     } else {
-        git_visibility::push_filter(&mut qb, "e", reader);
+        if !probe_git {
+            git_visibility::push_filter(&mut qb, "e", reader);
+        }
         qb.push(" ORDER BY m.event_created_at DESC LIMIT ")
             .push_bind(limit);
     }
@@ -166,21 +171,48 @@ pub async fn query_mentions(
         crate::observability::WriterOperation::SubscriptionHistory,
     )
     .await?;
-    let pass = trace::enabled().then(|| trace::Pass::start(community, TraceSeam::FeedMentions));
-    let mut qb = build_mentions_query(
+    Ok(query_mentions_on(
+        &mut conn,
         community,
         &reader,
         accessible_channel_ids,
         since,
         limit,
+        false,
+    )
+    .await?
+    .0)
+}
+
+async fn query_mentions_on(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    reader: &Reader,
+    accessible_channel_ids: &[Uuid],
+    since: Option<DateTime<Utc>>,
+    limit: i64,
+    probe_git: bool,
+) -> Result<(Vec<StoredEvent>, bool)> {
+    let pass = (!probe_git && trace::enabled())
+        .then(|| trace::Pass::start(community, TraceSeam::FeedMentions));
+    let mut qb = build_mentions_query(
+        community,
+        reader,
+        accessible_channel_ids,
+        since,
+        limit,
         pass.is_some(),
+        probe_git,
     );
-    let rows = qb.build().fetch_all(&mut *conn).await?;
+    let rows = qb.build().fetch_all(conn).await?;
+    if probe_git && git_visibility::replica_page_needs_writer(&rows)? {
+        return Ok((Vec::new(), true));
+    }
     let rows = match pass {
         Some(pass) => pass.filter_page(rows)?,
         None => rows,
     };
-    collect_stored_events(rows)
+    Ok((collect_stored_events(rows)?, false))
 }
 
 fn build_needs_action_query(
@@ -358,6 +390,73 @@ impl Db {
             limit,
         )
         .await
+    }
+
+    /// [`Db::query_feed_mentions`] with bounded replica routing for display.
+    ///
+    /// The feed can mix channels and global rows. If any candidate on the
+    /// replica page needs repository authorization, the writer re-runs the
+    /// full page with current audience filtering before the limit.
+    ///
+    /// Scope: as [`Db::query_feed_mentions`].
+    #[datastore_span(name = "query_feed_mentions_routed", system = "postgresql")]
+    pub async fn query_feed_mentions_routed(
+        &self,
+        scope: Scope,
+        path: &'static str,
+        accessible_channel_ids: &[Uuid],
+        since: Option<DateTime<Utc>>,
+        limit: i64,
+    ) -> Result<Vec<StoredEvent>> {
+        let (community, pubkey) = scope.user_key()?;
+        if trace::enabled() {
+            Self::record_route(path, "writer", "git_visibility");
+            return self
+                .query_feed_mentions(scope, accessible_channel_ids, since, limit)
+                .await;
+        }
+        if let RouteDecision::Replica(mut tx, _entry, reason) = self
+            .route_read(
+                path,
+                RoutePredicate::Bounded,
+                crate::observability::ReaderOperation::SubscriptionHistory,
+            )
+            .await?
+        {
+            let reader = Reader {
+                pubkey: pubkey.to_bytes(),
+                channel_ids: None,
+            };
+            match query_mentions_on(
+                &mut tx,
+                community,
+                &reader,
+                accessible_channel_ids,
+                since,
+                limit,
+                true,
+            )
+            .await
+            {
+                Ok((rows, false)) => {
+                    Self::record_route(path, "replica", reason);
+                    return Ok(rows);
+                }
+                Ok((_, true)) => Self::record_route(path, "writer", "git_visibility"),
+                Err(e) if e.is_statement_cancelled() => {
+                    Self::record_route(path, "replica", "statement_cancelled");
+                    return Err(e);
+                }
+                Err(e) => {
+                    tracing::warn!(path, error_kind = %e.kind(), "replica read failed; re-running on writer");
+                    Self::record_route(path, "writer", "replica_error");
+                }
+            }
+            // Release the reader and its history permit before re-running.
+            drop(tx);
+        }
+        self.query_feed_mentions(scope, accessible_channel_ids, since, limit)
+            .await
     }
 
     /// Find events that require action from the given pubkey.
@@ -1183,7 +1282,8 @@ mod postgres_tests {
             channel_ids: None,
         };
         let channel_id = Uuid::new_v4();
-        let mut qb = build_mentions_query(community, &reader, &[channel_id], None, 10, false);
+        let mut qb =
+            build_mentions_query(community, &reader, &[channel_id], None, 10, false, false);
         let query = qb.build();
         let sql_str = sqlx::Execute::sql(query);
         let sql = sql_str.as_str();

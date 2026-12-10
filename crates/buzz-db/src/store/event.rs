@@ -618,8 +618,17 @@ pub(crate) async fn query_events_on(
     q: &EventQuery,
     deadline: ReadDeadline,
 ) -> Result<Vec<StoredEvent>> {
+    Ok(query_events_with_probe(conn, q, deadline, false).await?.0)
+}
+
+async fn query_events_with_probe(
+    conn: &mut sqlx::PgConnection,
+    q: &EventQuery,
+    deadline: ReadDeadline,
+    probe_git: bool,
+) -> Result<(Vec<StoredEvent>, bool)> {
     if let Some(answer) = answer_without_db(q) {
-        return answer;
+        return answer.map(|rows| (rows, false));
     }
 
     // A nested parent's replies are recorded under the thread's root, so only
@@ -628,6 +637,9 @@ pub(crate) async fn query_events_on(
         Some(root) if !is_recorded_reply(conn, q, &root, deadline).await? => Some(root),
         _ => None,
     };
+    // The thread route only reads stream message kinds, which cannot carry
+    // repository scope. The generic path may need to inspect each stamp.
+    let probe_git = probe_git && root.is_none();
     // Thread-reply reads must be planned with their root: a cached generic
     // plan sorts every reply of a large thread. Tag and `#d` matches likewise.
     let persistent = !plans_with_bound_values(q) && root.is_none();
@@ -650,7 +662,7 @@ pub(crate) async fn query_events_on(
             fetch_with_read_deadline(conn, qb.build().persistent(persistent), deadline).await?
         }
         (None, None) => {
-            let mut qb = build_query_events_sql(q, Range::All, limit);
+            let mut qb = build_query_events_sql(q, Range::All, limit, probe_git);
             fetch_with_read_deadline(conn, qb.build().persistent(persistent), deadline).await?
         }
         (None, Some(split)) => {
@@ -658,7 +670,7 @@ pub(crate) async fn query_events_on(
             let mut rows = Vec::new();
             let mut pass = Some((Range::Recent(split), limit));
             while let Some((range, pass_limit)) = pass {
-                let mut qb = build_query_events_sql(q, range, pass_limit);
+                let mut qb = build_query_events_sql(q, range, pass_limit, probe_git);
                 rows.extend(read.fetch(qb.build().persistent(persistent)).await?);
                 pass = crate::store::recent_pass::next(range, rows.len(), limit);
             }
@@ -667,6 +679,9 @@ pub(crate) async fn query_events_on(
         }
     };
 
+    if probe_git && crate::git_visibility::replica_page_needs_writer(&rows)? {
+        return Ok((Vec::new(), true));
+    }
     let rows = if let Some(pass) = pass {
         pass.filter_page(rows)?
     } else {
@@ -678,7 +693,7 @@ pub(crate) async fn query_events_on(
             out.push(ev);
         }
     }
-    Ok(out)
+    Ok((out, false))
 }
 
 /// The result of `q` when its shape alone decides it: an invalid query, or one
@@ -756,6 +771,7 @@ fn build_query_events_sql(
     q: &EventQuery,
     range: Range,
     limit_val: i64,
+    probe_git: bool,
 ) -> QueryBuilder<sqlx::Postgres> {
     // scope-lint: manual: both branches bind e.community_id; helpers add only correlated filters
     let offset_val = q.offset.unwrap_or(0);
@@ -779,6 +795,8 @@ fn build_query_events_sql(
         );
         if let Some(reader) = trace_reader {
             crate::git_visibility::trace::push_projection(&mut b, "e", reader);
+        } else if probe_git {
+            crate::git_visibility::push_replica_projection(&mut b, "e");
         }
         b.push(" FROM events e INNER JOIN event_mentions m ON ");
         push_mention_join(&mut b, q, p_hex);
@@ -798,6 +816,8 @@ fn build_query_events_sql(
         b.push("SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id");
         if let Some(reader) = trace_reader {
             crate::git_visibility::trace::push_projection(&mut b, "events", reader);
+        } else if probe_git {
+            crate::git_visibility::push_replica_projection(&mut b, "events");
         }
         b.push(" FROM events WHERE community_id = ");
         b.push_bind(q.community_id.as_uuid());
@@ -1690,7 +1710,7 @@ pub(crate) async fn count_events_on(
     Ok(count_events_with_probe(conn, q, deadline, false).await?.0)
 }
 
-// For kindless replica COUNT, detect Git candidates in the same statement and
+// For replica COUNT, detect Git candidates in the same statement and
 // snapshot as the count. The caller discards the count if any candidate exists.
 async fn count_events_with_probe(
     conn: &mut sqlx::PgConnection,
@@ -1769,14 +1789,10 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
         QueryBuilder::new("SELECT COUNT(*) as cnt")
     };
     if probe_git {
-        let kind = if q.p_tag_hex.is_some() {
-            "e.kind"
-        } else {
-            "kind"
-        };
-        qb.push(format!(", COALESCE(bool_or({kind} = ANY("))
-            .push_bind(crate::git_visibility::scope_kinds())
-            .push(")), FALSE) AS has_git");
+        let event = if q.p_tag_hex.is_some() { "e" } else { "events" };
+        qb.push(", COALESCE(bool_or(");
+        crate::git_visibility::push_replica_probe(&mut qb, event);
+        qb.push("), FALSE) AS has_git");
     }
     if let Some(ref p_hex) = q.p_tag_hex {
         qb.push(" FROM events e INNER JOIN event_mentions m ON ");
@@ -2842,12 +2858,12 @@ impl Db {
         .await
     }
 
-    // An explicit Git filter always uses current visibility on the primary.
-    // A kindless page with no offset can use the replica if no Git row makes
-    // its candidate page. An offset could hide Git candidates in earlier pages.
+    // An offset may skip an earlier row that the audience check would hide.
+    // Traced reads also need the writer path to record audience decisions.
     fn git_read_needs_primary(&self, query: &EventQuery) -> bool {
         query.git_reader.is_some()
-            && (query.kinds.is_some() || query.offset.is_some_and(|offset| offset > 0))
+            && (query.offset.is_some_and(|offset| offset > 0)
+                || crate::git_visibility::trace::enabled())
             && self.read_pool.is_some()
             && self.replica_read_max_age.is_some()
     }
@@ -2938,19 +2954,15 @@ impl Db {
         {
             crate::RouteDecision::Replica(mut tx, _entry, reason) => {
                 let probe = git_replica_probe(q);
-                match crate::event::query_events_on(
+                match query_events_with_probe(
                     &mut tx,
                     probe.as_ref().unwrap_or(q),
                     crate::event::ReadDeadline::Session,
+                    probe.is_some(),
                 )
                 .await
                 {
-                    Ok(events)
-                        if probe.is_some()
-                            && events.iter().any(|event| {
-                                crate::git_visibility::needs_audience_lookup(&event.event)
-                            }) =>
-                    {
+                    Ok((_, true)) => {
                         // None of the replica's Git candidates can cross the
                         // authorization boundary. Re-run the full page so
                         // visibility is applied before the limit on primary.
@@ -2958,7 +2970,7 @@ impl Db {
                         Self::record_route(path, "writer", "git_visibility");
                         self.query_events(scope, q).await
                     }
-                    Ok(events) => {
+                    Ok((events, false)) => {
                         Self::record_route(path, "replica", reason);
                         Ok(events)
                     }
@@ -3532,7 +3544,7 @@ mod e_tag_filter_shape_tests {
         let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
         q.kinds = Some(vec![7]);
         q.e_tags = Some((0..188).map(|i| format!("{i:064x}")).collect());
-        let qb = build_query_events_sql(&q, Range::All, page_limit(&q));
+        let qb = build_query_events_sql(&q, Range::All, page_limit(&q), false);
         let sql = qb.sql().as_str().to_owned();
 
         assert!(sql.starts_with("WITH m AS MATERIALIZED (SELECT "));
@@ -3597,7 +3609,7 @@ mod e_tag_filter_shape_tests {
             let mut q = routed();
             change(&mut q);
             assert!(thread_reply_root(&q).is_none(), "{label}");
-            let sql = build_query_events_sql(&q, Range::All, page_limit(&q))
+            let sql = build_query_events_sql(&q, Range::All, page_limit(&q), false)
                 .sql()
                 .as_str()
                 .to_owned();
@@ -3612,7 +3624,7 @@ mod e_tag_filter_shape_tests {
         let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
         q.kinds = Some(vec![7]);
         q.a_tags = Some(vec![format!("30175:{}:persona", "ab".repeat(32))]);
-        let sql = build_query_events_sql(&q, Range::All, page_limit(&q))
+        let sql = build_query_events_sql(&q, Range::All, page_limit(&q), false)
             .sql()
             .as_str()
             .to_owned();
@@ -3630,7 +3642,7 @@ mod e_tag_filter_shape_tests {
     #[test]
     fn non_e_tag_query_is_not_fenced() {
         let q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
-        let qb = build_query_events_sql(&q, Range::All, page_limit(&q));
+        let qb = build_query_events_sql(&q, Range::All, page_limit(&q), false);
         assert!(!qb.sql().as_str().contains("MATERIALIZED"));
     }
 
@@ -3651,7 +3663,7 @@ mod e_tag_filter_shape_tests {
         let floor = "'2026-10-01T00:00:00Z'::timestamptz";
         let ceiling = "'2026-12-01T00:00:00Z'::timestamptz";
         let sql = |q: &EventQuery, range| {
-            build_query_events_sql(q, range, 7)
+            build_query_events_sql(q, range, 7, false)
                 .sql()
                 .as_str()
                 .to_owned()
@@ -3808,7 +3820,7 @@ mod e_tag_filter_shape_tests {
         q.until = Some(Utc::now());
         q.before_id = Some(vec![7; 32]);
         q.kinds = Some(vec![9]);
-        let select = build_query_events_sql(&q, Range::All, page_limit(&q))
+        let select = build_query_events_sql(&q, Range::All, page_limit(&q), false)
             .sql()
             .as_str()
             .to_owned();
@@ -3843,7 +3855,7 @@ mod e_tag_filter_shape_tests {
         q.before_id = None;
         q.until = None;
         q.kinds = None;
-        let unbounded = build_query_events_sql(&q, Range::All, page_limit(&q))
+        let unbounded = build_query_events_sql(&q, Range::All, page_limit(&q), false)
             .sql()
             .as_str()
             .to_owned();
@@ -3864,7 +3876,7 @@ mod e_tag_filter_shape_tests {
             q.pubkey = Some(vec![7; 32]);
             q.d_tags = Some((0..n).map(|i| format!("d{i}")).collect());
             (
-                build_query_events_sql(&q, Range::All, page_limit(&q))
+                build_query_events_sql(&q, Range::All, page_limit(&q), false)
                     .sql()
                     .as_str()
                     .to_owned(),
@@ -3894,7 +3906,7 @@ mod e_tag_filter_shape_tests {
             q.channel_ids = Some((0..n).map(|_| uuid::Uuid::new_v4()).collect());
             q.channel_ids_include_global = include_global;
             (
-                build_query_events_sql(&q, Range::All, page_limit(&q))
+                build_query_events_sql(&q, Range::All, page_limit(&q), false)
                     .sql()
                     .as_str()
                     .to_owned(),
@@ -4527,7 +4539,7 @@ mod postgres_tests {
         rows: usize,
     ) -> std::collections::BTreeSet<String> {
         let mut tx = sqlx::Connection::begin(conn).await.expect("begin");
-        let mut qb = build_query_events_sql(q, range, 10);
+        let mut qb = build_query_events_sql(q, range, 10, false);
         let read = qb
             .build()
             .persistent(true)
@@ -4704,7 +4716,7 @@ mod postgres_tests {
         .fetch_all(&mut *conn)
         .await
         .expect("read prepared statements");
-        let recent_pass = build_query_events_sql(&q, Range::Recent(split), 10)
+        let recent_pass = build_query_events_sql(&q, Range::Recent(split), 10, false)
             .sql()
             .as_str()
             .to_owned();
