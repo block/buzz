@@ -17,6 +17,7 @@
 //! Postgres, and only one that still holds is counted, logged and given a
 //! `search_outbox` row for the active generation, which the next drain
 //! applies like any other change.
+//! A run that cannot queue that row fails.
 //!
 //! The lookup relies on OpenSearch's realtime get by id, and has been
 //! exercised against self-hosted OpenSearch only.
@@ -63,7 +64,8 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Counter of check runs by `outcome`: `completed`, `skipped` (indexing
 /// paused, the pass before it failed, the lease was lost or the active
-/// generation changed) or `failed`. Alert when no run completes for a few
+/// generation changed) or `failed` (an error, the deadline, or a repair
+/// that could not be queued). Alert when no run completes for a few
 /// intervals: zero mismatches means nothing then.
 pub const CONSISTENCY_RUNS_COUNTER: &str = "buzz_search_consistency_runs_total";
 
@@ -76,6 +78,8 @@ pub const CONSISTENCY_CHECKED_COUNTER: &str = "buzz_search_consistency_checked_d
 pub const CONSISTENCY_MISMATCHES_COUNTER: &str = "buzz_search_consistency_mismatches_total";
 
 /// Counter of confirmed mismatches whose repair row could not be queued.
+/// Their run ends as `failed`, and each is logged with its event, since
+/// later runs sample other events and may not find it again.
 pub const CONSISTENCY_REPAIR_FAILURES_COUNTER: &str =
     "buzz_search_consistency_repair_failures_total";
 
@@ -221,28 +225,35 @@ impl Indexer {
                 Repair::Fenced => continue,
                 Repair::Confirmed { mismatches, queued } => (mismatches, queued),
             };
+            report.mismatches += mismatches.len() as u64;
             for event in &mismatches {
                 let direction = direction(event.indexable);
                 metrics::counter!(CONSISTENCY_MISMATCHES_COUNTER, "direction" => direction)
                     .increment(1);
-                warn!(
-                    %community,
-                    event_id = %hex::encode(event.event_id),
-                    generation,
-                    direction,
-                    "search index disagrees with Postgres; queued its repair"
-                );
+                let event_id = hex::encode(event.event_id);
+                match &queued {
+                    Ok(()) => warn!(
+                        %community,
+                        event_id,
+                        generation,
+                        direction,
+                        "search index disagrees with Postgres; queued its repair"
+                    ),
+                    Err(_) => warn!(
+                        %community,
+                        event_id,
+                        generation,
+                        direction,
+                        "search index disagrees with Postgres; its repair was not queued"
+                    ),
+                }
             }
-            report.mismatches += mismatches.len() as u64;
+            // The repair row is the only record of a mismatch, so a run that
+            // could not write it fails: later runs sample other events.
             if let Err(error) = queued {
                 metrics::counter!(CONSISTENCY_REPAIR_FAILURES_COUNTER)
                     .increment(mismatches.len() as u64);
-                warn!(
-                    %community,
-                    %error,
-                    mismatches = mismatches.len(),
-                    "could not queue the repair of search index mismatches; a later check finds them again"
-                );
+                return Err(error.into());
             }
         }
         Ok(Outcome::Completed)

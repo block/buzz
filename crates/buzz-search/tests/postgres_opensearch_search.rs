@@ -2514,6 +2514,7 @@ async fn wait_for_series(
 }
 
 const CHECKS_COMPLETED: &str = "buzz_search_consistency_runs_total{outcome=\"completed\"}";
+const CHECKS_FAILED: &str = "buzz_search_consistency_runs_total{outcome=\"failed\"}";
 const MISSING: &str = "buzz_search_consistency_mismatches_total{direction=\"missing\"}";
 const LEFT_BEHIND: &str = "buzz_search_consistency_mismatches_total{direction=\"left_behind\"}";
 
@@ -2638,6 +2639,64 @@ async fn the_consistency_check_restores_a_missing_document() {
     assert_eq!(series(&scrape, MISSING), 1, "the mismatch is counted once");
     assert_eq!(series(&scrape, LEFT_BEHIND), 0);
     assert!(series(&scrape, "buzz_search_consistency_checked_documents_total") >= 4);
+
+    task.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// A confirmed mismatch whose repair row Postgres refuses fails its run and
+/// is counted as a repair failure: the run is not reported as completed
+/// with the repair lost. Once Postgres takes the row, a later run repairs
+/// the document.
+/// Mutation: log the failed queue and carry on in `check_communities` → RED
+/// (no run fails).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_consistency_check_fails_a_run_whose_repair_is_not_queued() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    let community = search_suite::mk_community(db.pool(), "unqueued.example").await;
+    let keys = Keys::generate();
+    let lost = message(&keys, "checkword unqueued");
+    db.insert_event(Scope::Home(community), &lost)
+        .await
+        .expect("insert");
+    let task = tokio::spawn(checking_indexer(&db, &index).run());
+    wait_until_indexed(&db, &index).await;
+    wait_until_backfill_complete(&db).await;
+    backdate(&db, community).await;
+    // Only a repair row names a generation here, so this refuses exactly the
+    // check's insert for this community.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE search_outbox ADD CONSTRAINT refuse_repair_rows \
+         CHECK (generation IS NULL OR community_id <> '{}') NOT VALID",
+        community.as_uuid()
+    )))
+    .execute(db.pool())
+    .await
+    .expect("refuse repair rows");
+    remove_document(&db, community, &lost).await;
+
+    wait_for_series(&scrape, CHECKS_FAILED, 1).await;
+    assert!(series(&scrape, "buzz_search_consistency_repair_failures_total") >= 1);
+    assert!(
+        series(&scrape, MISSING) >= 1,
+        "the mismatch is still counted"
+    );
+    assert!(
+        !indexed(&prefix, community, &lost).await,
+        "nothing repaired the document"
+    );
+
+    sqlx::query("ALTER TABLE search_outbox DROP CONSTRAINT refuse_repair_rows")
+        .execute(db.pool())
+        .await
+        .expect("accept repair rows");
+    wait_until_held(&prefix, community, &lost, true).await;
 
     task.abort();
     index.delete().await.expect("delete index");
