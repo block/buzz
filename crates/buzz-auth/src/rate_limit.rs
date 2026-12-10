@@ -97,7 +97,8 @@ pub struct RateLimitConfig {
     /// Maximum HTTP API calls per minute for human users. Default: 300.
     #[serde(default = "default_human_api")]
     pub human_api_calls_per_min: u64,
-    /// Maximum WebSocket events per second for human users. Default: 10.
+    /// Sustained WebSocket admission rate per second. Default: 10.
+    /// The relay's burst capacity is 20 times this rate.
     #[serde(default = "default_human_ws")]
     pub human_ws_events_per_sec: u64,
     /// Maximum messages per minute for standard-tier agent tokens. Default: 120.

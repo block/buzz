@@ -74,15 +74,11 @@ pub(crate) async fn enforce_ws_admission(
     };
 
     let limits = &state.auth.config().rate_limits;
-    let (ws_window_secs, ws_limit) =
-        crate::admission::ws_admission_budget(limits.human_ws_events_per_sec);
-    let ws_result = crate::admission::check_principal(
+    let ws_result = crate::admission::check_ws_principal(
         state.admission_rate_limiter.as_ref(),
         &conn.tenant,
         &pubkey,
-        LimitType::WsEvents,
-        ws_window_secs,
-        ws_limit,
+        limits.human_ws_events_per_sec,
     )
     .await;
     send_admission_result(conn, state, ws_result, msg, "ws_operations").await?;

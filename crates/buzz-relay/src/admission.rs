@@ -1,12 +1,10 @@
 use buzz_auth::{LimitType, RateLimiter};
 use buzz_core::TenantContext;
+use buzz_pubsub::rate_limiter::RedisRateLimiter;
 use nostr::PublicKey;
 
-// Desktop startup establishes several independent live subscriptions at once.
-// Preserve the configured average rate while allowing that bounded burst. This
-// is still a fixed-window limiter, so a Redis-backed token bucket would be a
-// better long-term fit for smoother refill behavior.
-const WS_BURST_WINDOW_SECS: u64 = 5;
+// A reconnect opens live subscriptions, history and metadata REQs together.
+const WS_BURST_SECONDS: u64 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmissionError {
@@ -37,11 +35,32 @@ pub(crate) async fn check_principal<L: RateLimiter>(
     }
 }
 
-pub(crate) fn ws_admission_budget(per_second_limit: u64) -> (u64, u64) {
-    (
-        WS_BURST_WINDOW_SECS,
-        per_second_limit.saturating_mul(WS_BURST_WINDOW_SECS),
-    )
+pub(crate) async fn check_ws_principal(
+    limiter: &RedisRateLimiter,
+    tenant: &TenantContext,
+    pubkey: &PublicKey,
+    per_second_limit: u64,
+) -> Result<(), AdmissionError> {
+    match limiter
+        .check_ws_admission(
+            tenant,
+            pubkey,
+            per_second_limit,
+            ws_burst_capacity(per_second_limit),
+        )
+        .await
+    {
+        Ok(None) => Ok(()),
+        Ok(Some(reset_in_secs)) => Err(AdmissionError::Exceeded { reset_in_secs }),
+        Err(error) => {
+            tracing::warn!(error = %error, "shared rate-limit admission unavailable");
+            Err(AdmissionError::Unavailable)
+        }
+    }
+}
+
+fn ws_burst_capacity(per_second_limit: u64) -> u64 {
+    per_second_limit.saturating_mul(WS_BURST_SECONDS)
 }
 
 #[cfg(test)]
@@ -104,12 +123,12 @@ mod tests {
 
     #[test]
     fn websocket_budget_preserves_rate_with_a_bounded_burst() {
-        assert_eq!(ws_admission_budget(10), (5, 50));
+        assert_eq!(ws_burst_capacity(10), 200);
     }
 
     #[test]
     fn websocket_budget_saturates_on_overflow() {
-        assert_eq!(ws_admission_budget(u64::MAX), (5, u64::MAX));
+        assert_eq!(ws_burst_capacity(u64::MAX), u64::MAX);
     }
 
     #[tokio::test]
