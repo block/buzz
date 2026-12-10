@@ -30,6 +30,9 @@ pub enum ChannelAuthzError {
     /// Actor tried to grant `owner`/`admin` without holding it.
     #[error("only owners/admins may grant elevated roles")]
     ElevatedRoleGrantDenied,
+    /// Actor tried to grant ownership or change an owner's role without being an owner.
+    #[error("only owners may grant ownership or change an owner's role")]
+    OwnershipChangeDenied,
     /// Actor tried to change an active member's role without being elevated.
     #[error("only owners/admins may change an active member's role")]
     RoleChangeDenied,
@@ -62,6 +65,10 @@ pub enum ChannelAuthzError {
     /// `join_role`.
     #[error("joining this channel gives the guest role; ask a member to make you a member")]
     SelfJoinAboveJoinRole,
+    /// The channel has `admin_adds` on and the actor is not an owner or
+    /// admin.
+    #[error("only owners and admins can add people to this channel")]
+    AdminOnlyAdds,
 }
 
 impl From<MemberPutDenial> for ChannelAuthzError {
@@ -69,9 +76,11 @@ impl From<MemberPutDenial> for ChannelAuthzError {
         match denial {
             MemberPutDenial::NotAMember => Self::ActorNotAuthorized,
             MemberPutDenial::ElevatedRoleGrant => Self::ElevatedRoleGrantDenied,
+            MemberPutDenial::OwnershipChange => Self::OwnershipChangeDenied,
             MemberPutDenial::GuestCannotAdd => Self::GuestCannotAdd,
             MemberPutDenial::SelfJoinAboveJoinRole => Self::SelfJoinAboveJoinRole,
             MemberPutDenial::RoleChange => Self::RoleChangeDenied,
+            MemberPutDenial::AdminOnlyAdds => Self::AdminOnlyAdds,
         }
     }
 }
@@ -80,7 +89,7 @@ impl From<MemberPutDenial> for ChannelAuthzError {
 ///
 /// This is the single definition of last-owner protection. Every call site
 /// that once restated it — kind:9000 demotion, kind:9001 self-removal,
-/// kind:9022 leave, and the `handle_remove_user` / `handle_leave_request`
+/// kind:9022 leave, and the `handle_leave_request`
 /// appliers — asks this one question and supplies its own wording.
 ///
 /// `members` must already be filtered to *active* membership; both
@@ -131,9 +140,11 @@ pub enum PutUserDecision {
 /// caller: this returns [`PutUserDecision::CheckAddPolicy`] when that read is
 /// still required. It also returns the role the target would hold, so a
 /// caller deciding several people in order can apply each to its roster.
+#[allow(clippy::too_many_arguments)]
 pub fn decide_put_user(
     visibility: &str,
     join_role: ChannelJoinRole,
+    admin_adds: bool,
     actor_role: Option<MemberRole>,
     requested_role: Option<MemberRole>,
     members: &[MemberRecord],
@@ -152,6 +163,7 @@ pub fn decide_put_user(
     let role = decide_member_put(MemberPut {
         private: visibility == "private",
         join_role,
+        admin_adds,
         actor_role,
         target_is_actor: target == actor,
         target_role: existing.map(|m| m.role.as_str()),
@@ -203,19 +215,31 @@ pub fn decide_channel_add_policy(
 /// What authority `actor` holds to remove *somebody else* (kind:9001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoveOtherDecision {
-    /// Channel owner or admin — authorized for any target.
+    /// Channel owner, or an admin removing a non-owner.
     Allow,
     /// An active non-elevated member. Authorized only if they own the target
     /// agent, which the caller must confirm with a database read.
     CheckAgentOwner,
-    /// Not an active member. Denied without any further read — you must be in
-    /// the channel to remove anyone, even your own bot.
+    /// Not an active member, or a non-owner removing an owner. Denied even
+    /// when the actor owns the target agent.
     Deny,
 }
 
 /// Classify `actor`'s authority to remove another member (NIP-29 kind:9001).
-pub fn classify_remove_other(members: &[MemberRecord], actor: &[u8]) -> RemoveOtherDecision {
+pub fn classify_remove_other(
+    members: &[MemberRecord],
+    actor: &[u8],
+    target: &[u8],
+) -> RemoveOtherDecision {
     match members.iter().find(|m| m.pubkey == actor) {
+        Some(m)
+            if m.role != "owner"
+                && members
+                    .iter()
+                    .any(|m| m.pubkey == target && m.role == "owner") =>
+        {
+            RemoveOtherDecision::Deny
+        }
         Some(m) if m.role == "owner" || m.role == "admin" => RemoveOtherDecision::Allow,
         Some(_) => RemoveOtherDecision::CheckAgentOwner,
         None => RemoveOtherDecision::Deny,
@@ -254,8 +278,8 @@ mod tests {
     type SoleOwnerCase<'a> = (Roster<'a>, u8, bool);
     /// `(roster, actor, expected_error)`.
     type DepartureCase<'a> = (Roster<'a>, u8, Option<ChannelAuthzError>);
-    /// `(roster, actor, expected_decision)`.
-    type RemoveOtherCase<'a> = (Roster<'a>, u8, RemoveOtherDecision);
+    /// `(roster, actor, target, expected_decision)`.
+    type RemoveOtherCase<'a> = (Roster<'a>, u8, u8, RemoveOtherDecision);
     /// `(policy, owner_tag, actor, expected_error)`.
     type AddPolicyCase<'a> = (&'a str, Option<u8>, u8, Option<ChannelAuthzError>);
 
@@ -488,16 +512,16 @@ mod tests {
                 Some(Member),
                 Err(E::LastOwnerDemotion),
             ),
-            // Another owner demoting the sole owner is impossible (they'd be an
-            // owner too), but an admin demoting the sole owner is not.
+            // An admin cannot demote even one of multiple owners; the
+            // ownership boundary applies before the last-owner guard.
             (
                 "open",
-                &[(1, "owner"), (2, "admin")],
+                &[(1, "owner"), (2, "admin"), (3, "owner")],
                 2,
                 Some(Admin),
                 1,
                 Some(Member),
-                Err(E::LastOwnerDemotion),
+                Err(E::OwnershipChangeDenied),
             ),
             // With a co-owner present the demotion is allowed.
             (
@@ -653,6 +677,7 @@ mod tests {
                 decide_put_user(
                     visibility,
                     ChannelJoinRole::Member,
+                    false,
                     *actor_role,
                     *requested_role,
                     &members,
@@ -754,6 +779,7 @@ mod tests {
                 decide_put_user(
                     "open",
                     *join_role,
+                    false,
                     *actor_role,
                     *requested,
                     &members,
@@ -811,25 +837,32 @@ mod tests {
         use RemoveOtherDecision::{Allow, CheckAgentOwner, Deny};
 
         let cases: &[RemoveOtherCase] = &[
-            // Owners and admins may remove anyone.
-            (&[(1, "owner"), (2, "member")], 1, Allow),
-            (&[(1, "owner"), (2, "admin")], 2, Allow),
+            // Owners manage any target; admins manage non-owners.
+            (&[(1, "owner"), (2, "owner")], 1, 2, Allow),
+            (&[(1, "owner"), (2, "admin")], 1, 2, Allow),
+            (&[(1, "admin"), (2, "member")], 1, 2, Allow),
+            (&[(1, "admin"), (2, "admin")], 1, 2, Allow),
+            // Owner targets never fall through to the agent-owner exception.
+            (&[(1, "admin"), (2, "owner"), (3, "owner")], 1, 2, Deny),
+            (&[(1, "member"), (2, "owner")], 1, 2, Deny),
+            (&[(1, "guest"), (2, "owner")], 1, 2, Deny),
+            (&[(1, "bot"), (2, "owner")], 1, 2, Deny),
             // A plain member, guest, or bot may only remove an agent they own.
-            (&[(1, "owner"), (2, "member")], 2, CheckAgentOwner),
-            (&[(1, "owner"), (2, "guest")], 2, CheckAgentOwner),
-            (&[(1, "owner"), (2, "bot")], 2, CheckAgentOwner),
+            (&[(1, "member"), (2, "bot")], 1, 2, CheckAgentOwner),
+            (&[(1, "guest"), (2, "bot")], 1, 2, CheckAgentOwner),
+            (&[(1, "bot"), (2, "bot")], 1, 2, CheckAgentOwner),
             // Non-members are denied without an agent-owner read: you must be
             // in the channel to remove anyone, even your own bot.
-            (&[(1, "owner")], 9, Deny),
-            (&[], 9, Deny),
+            (&[(1, "owner")], 9, 1, Deny),
+            (&[], 9, 1, Deny),
         ];
 
-        for (entries, actor, expected) in cases {
+        for (entries, actor, target, expected) in cases {
             let members = roster(entries);
             assert_eq!(
-                classify_remove_other(&members, &pk(*actor)),
+                classify_remove_other(&members, &pk(*actor), &pk(*target)),
                 *expected,
-                "roster {entries:?} actor {actor}"
+                "roster {entries:?} actor {actor} target {target}"
             );
         }
     }
@@ -850,6 +883,10 @@ mod tests {
             (
                 ChannelAuthzError::RoleChangeDenied,
                 "only owners/admins may change an active member's role",
+            ),
+            (
+                ChannelAuthzError::OwnershipChangeDenied,
+                "only owners may grant ownership or change an owner's role",
             ),
             (
                 ChannelAuthzError::LastOwnerDemotion,

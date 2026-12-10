@@ -20,7 +20,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 
-use super::close::refuse;
 use crate::access::ReadLog;
 use crate::connection::{AuthState, ConnectionState};
 use crate::protocol::RelayMessage;
@@ -301,7 +300,11 @@ pub(crate) async fn publish_reliably(
     if publish_once(state, tenant, topic, &stored.event).await {
         return;
     }
-    if !LIVE_KINDS.contains(&stored.event.kind.as_u16()) {
+    let kind_u16 = stored.event.kind.as_u16();
+    let retry_kind = LIVE_KINDS.contains(&kind_u16)
+        || u32::from(kind_u16) == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
+        || u32::from(kind_u16) == buzz_core::kind::KIND_SCHEDULE_STATUS;
+    if !retry_kind {
         return;
     }
     metrics::counter!("buzz_artifact_sync_publish_retry_total").increment(1);
@@ -343,6 +346,35 @@ async fn publish_once(
     }
 }
 
+/// The most specific scope for the channels a request names: the channel
+/// when there is one, the list when there are several, the whole community
+/// when there are none.
+pub(crate) fn channels_scope(
+    community: buzz_core::CommunityId,
+    channels: &[Uuid],
+) -> buzz_db::Scope {
+    match channels {
+        [] => buzz_db::Scope::Community(community),
+        [channel] => buzz_db::Scope::Channel(community, *channel),
+        _ => buzz_db::Scope::Channels(community, channels.to_vec()),
+    }
+}
+
+/// [`channels_scope`] for the channels an artifact query names with `#h`.
+/// Malformed values name no channel.
+pub(crate) fn query_scope(
+    community: buzz_core::CommunityId,
+    query: &buzz_core::artifact::ArtifactQuery,
+) -> buzz_db::Scope {
+    let channels: Vec<Uuid> = query
+        .tags
+        .iter()
+        .filter(|(name, _)| name == "h")
+        .flat_map(|(_, values)| values.iter().filter_map(|value| value.parse().ok()))
+        .collect();
+    channels_scope(community, &channels)
+}
+
 /// The fan-out filter a sync registers: every change signal in its channels.
 pub(crate) fn live_filter(channels: &[Uuid]) -> Filter {
     Filter::new()
@@ -353,10 +385,14 @@ pub(crate) fn live_filter(channels: &[Uuid]) -> Filter {
         )
 }
 
-/// Serve one sync `REQ`. `permit` is the handler slot; it is held only for
-/// the initial read.
+/// Serve one sync `REQ` that `close::admit` admitted with `owner`. `permit`
+/// is the handler slot; it is held only for the initial read. Every exit
+/// before the claim refuses through `close_if_owner`, so a sync that a newer
+/// same-ID request or a `CLOSE` superseded sends nothing and registers
+/// nothing.
 pub async fn handle_sync(
     sub_id: String,
+    owner: u64,
     filter: Result<ArtifactSyncFilter, &'static str>,
     conn: Arc<ConnectionState>,
     state: Arc<AppState>,
@@ -365,7 +401,14 @@ pub async fn handle_sync(
     let filter = match filter {
         Ok(filter) => filter,
         Err(reason) => {
-            refuse(&sub_id, &format!("invalid: {reason}"), &conn, &state).await;
+            super::close::close_if_owner(
+                &sub_id,
+                owner,
+                Some(&format!("invalid: {reason}")),
+                &conn,
+                &state,
+            )
+            .await;
             ReadLog::refused_sync(&conn, &sub_id, None, "invalid_filter");
             return;
         }
@@ -375,7 +418,14 @@ pub async fn handle_sync(
     let (reader, bound) = match conn.auth_state_snapshot() {
         AuthState::Authenticated(ctx) => {
             if !ctx.scopes.is_empty() && !ctx.scopes.contains(&Scope::MessagesRead) {
-                refuse(&sub_id, "restricted: insufficient scope", &conn, &state).await;
+                super::close::close_if_owner(
+                    &sub_id,
+                    owner,
+                    Some("restricted: insufficient scope"),
+                    &conn,
+                    &state,
+                )
+                .await;
                 access.deny("insufficient_scope");
                 return;
             }
@@ -383,7 +433,8 @@ pub async fn handle_sync(
             // them the answer matches an unreadable channel.
             if let Some(allowed) = ctx.channel_ids.as_deref() {
                 if filter.channels.iter().any(|id| !allowed.contains(id)) {
-                    refuse(&sub_id, RESTRICTED, &conn, &state).await;
+                    super::close::close_if_owner(&sub_id, owner, Some(RESTRICTED), &conn, &state)
+                        .await;
                     access.deny("not_channel_member");
                     return;
                 }
@@ -391,7 +442,14 @@ pub async fn handle_sync(
             (ctx.pubkey.to_bytes().to_vec(), ctx.channel_ids)
         }
         _ => {
-            refuse(&sub_id, "auth-required: not authenticated", &conn, &state).await;
+            super::close::close_if_owner(
+                &sub_id,
+                owner,
+                Some("auth-required: not authenticated"),
+                &conn,
+                &state,
+            )
+            .await;
             access.deny("auth_required");
             return;
         }
@@ -399,7 +457,14 @@ pub async fn handle_sync(
     let _effect = match conn.nip_fi_gate.acquire_effect().await {
         Ok(permit) => permit,
         Err(crate::nip_fi_gate::SessionExpired) => {
-            refuse(&sub_id, "restricted: authorization denied", &conn, &state).await;
+            super::close::close_if_owner(
+                &sub_id,
+                owner,
+                Some("restricted: authorization denied"),
+                &conn,
+                &state,
+            )
+            .await;
             access.deny("session_expired");
             return;
         }
@@ -408,16 +473,7 @@ pub async fn handle_sync(
     // Rule 1: live interest first, confirmed by Redis on an unbroken link.
     let start = *state.pubsub.link_state().borrow();
     let handle = Arc::new(SyncHandle::new());
-    let Some(owner) = claim(
-        &sub_id,
-        &filter.channels,
-        &handle,
-        &mut access,
-        &conn,
-        &state,
-    )
-    .await
-    else {
+    let Some(owner) = claim(&sub_id, owner, &filter.channels, &handle, &conn, &state).await else {
         return;
     };
     if !start.up || !confirm(&filter.channels, start.epoch, &conn, &state).await {
@@ -437,8 +493,17 @@ pub async fn handle_sync(
     // time budget and the cancellation race, so a slow reader cannot hold
     // the handler slot past the budget or get EOSE after retirement.
     let initial = async {
-        let sent =
-            send_initial_set(&sub_id, owner, &filter, &reader, &mut access, &conn, &state).await?;
+        let sent = send_initial_set(
+            &sub_id,
+            owner,
+            &filter,
+            &reader,
+            &handle,
+            &mut access,
+            &conn,
+            &state,
+        )
+        .await?;
         // A resync requested before EOSE is queued ends the sync without it.
         send_eose(&sub_id, owner, &handle, &conn).await?;
         Ok::<_, Stop>(sent)
@@ -505,35 +570,23 @@ enum Stop {
     Retired,
 }
 
-/// Claim `sub_id` under the lifecycle lock. The sync's inbox is installed
-/// before fan-out registration, so no event frame is ever sent to it.
+/// Claim `sub_id` for the sync admitted with `owner`, under the lifecycle
+/// lock, retiring the previous holder. The sync's inbox is installed before
+/// fan-out registration, so no event frame is ever sent to it. `None` once the
+/// connection is closing or this sync was superseded.
 async fn claim(
     sub_id: &str,
+    owner: u64,
     channels: &[Uuid],
     handle: &Arc<SyncHandle>,
-    access: &mut ReadLog,
     conn: &ConnectionState,
     state: &AppState,
 ) -> Option<u64> {
     let mut subs = conn.subscriptions.lock().await;
-    if conn.cancel.is_cancelled() {
+    if !super::close::claim_locked(&mut subs, sub_id, owner, conn) {
         return None;
     }
-    if !subs.contains_key(sub_id) && subs.len() >= super::req::MAX_SUBSCRIPTIONS {
-        // A new ID has no old holder to retire, but a lost CLOSED would leave
-        // the client waiting on a refused sync.
-        if !conn.send(RelayMessage::closed(
-            sub_id,
-            "error: too many subscriptions",
-        )) {
-            conn.cancel.cancel();
-        }
-        access.deny("too_many_subscriptions");
-        return None;
-    }
-    super::close::retire_locked(&mut subs, sub_id, conn, state).await;
-    let owner = super::close::next_owner();
-    subs.insert(sub_id.to_owned(), owner);
+    super::close::retire_holder_locked(sub_id, conn, state).await;
     state
         .artifact_syncs
         .insert(conn.conn_id, sub_id, Arc::clone(handle));
@@ -576,18 +629,23 @@ async fn confirm(channels: &[Uuid], epoch: u64, conn: &ConnectionState, state: &
 
 /// Read and send every head in scope from one snapshot, and return their
 /// `d`. After an `Err` nothing more is sent.
+#[allow(clippy::too_many_arguments)]
 async fn send_initial_set(
     sub_id: &str,
     owner: u64,
     filter: &ArtifactSyncFilter,
     reader: &[u8],
+    handle: &SyncHandle,
     access: &mut ReadLog,
     conn: &ConnectionState,
     state: &AppState,
 ) -> Result<HashSet<Uuid>, Stop> {
     let mut snapshot = match state
         .db
-        .open_artifact_snapshot(conn.tenant.community(), reader, &filter.channels)
+        .open_artifact_snapshot(
+            buzz_db::Scope::Channels(conn.tenant.community(), filter.channels.to_vec()),
+            reader,
+        )
         .await
     {
         Ok(Ok(snapshot)) => snapshot,
@@ -619,6 +677,7 @@ async fn send_initial_set(
                 owner,
                 RelayMessage::event(sub_id, &stored.event),
                 conn,
+                Some(handle),
             )
             .await?;
             access.queued_one();
@@ -636,13 +695,15 @@ async fn send_initial_set(
 /// during the initial set. The slot is reserved first and the owner checked
 /// under the lifecycle lock, so the lock is never held while waiting, and a
 /// CLOSE or replacing REQ (which retire under that lock) fences the frame.
+/// With `handle`, a pending resync fences it too.
 async fn send_owned(
     sub_id: &str,
     owner: u64,
     frame: String,
     conn: &ConnectionState,
+    handle: Option<&SyncHandle>,
 ) -> Result<(), Stop> {
-    send_reserved(sub_id, owner, frame, None, conn).await
+    send_reserved(sub_id, owner, frame, handle, conn).await
 }
 
 /// Queue `EOSE` like `send_owned`, unless the sync must resync. The pending
@@ -678,7 +739,7 @@ async fn send_reserved(
         .await
         .map_err(|_| Stop::Close("error: connection closed"))?;
     let subs = conn.subscriptions.lock().await;
-    if subs.get(sub_id) != Some(&owner) {
+    if conn.cancel.is_cancelled() || !super::close::owns(&subs, sub_id, owner) {
         return Err(Stop::Retired);
     }
     let pending = unless_resync.map(|handle| {
@@ -701,10 +762,15 @@ async fn try_send_owned(
     owner: u64,
     frame: String,
     conn: &ConnectionState,
+    handle: Option<&SyncHandle>,
 ) -> Result<(), Stop> {
     let subs = conn.subscriptions.lock().await;
-    if subs.get(sub_id) != Some(&owner) {
+    if conn.cancel.is_cancelled() || !super::close::owns(&subs, sub_id, owner) {
         return Err(Stop::Retired);
+    }
+    let pending = handle.map(|h| h.pending.lock().unwrap_or_else(PoisonError::into_inner));
+    if let Some(reason) = pending.as_ref().and_then(|p| p.resync) {
+        return Err(Stop::Close(reason));
     }
     conn.send_tx
         .try_send(WsMessage::Text(frame.into()))
@@ -741,7 +807,12 @@ async fn run_live(
             }
             let head = match state
                 .db
-                .artifact_head(conn.tenant.community(), reader, d, &filter.channels)
+                .artifact_head(
+                    channels_scope(conn.tenant.community(), &filter.channels),
+                    reader,
+                    d,
+                    &filter.channels,
+                )
                 .await
             {
                 Ok(head) => head.filter(|(head, _)| {
@@ -774,7 +845,15 @@ async fn run_live(
             };
             #[cfg(test)]
             super::close::test_seam::pause_at(&test_seam::LIVE_SEND_PAUSE).await;
-            match try_send_owned(sub_id, owner, RelayMessage::event(sub_id, &event), conn).await {
+            match try_send_owned(
+                sub_id,
+                owner,
+                RelayMessage::event(sub_id, &event),
+                conn,
+                Some(handle),
+            )
+            .await
+            {
                 Ok(()) => {}
                 Err(Stop::Retired) => return,
                 // One lost frame breaks the copy; the slow-client grace limit
@@ -829,6 +908,52 @@ mod tests {
             .sign_with_keys(&Keys::generate())
             .unwrap();
         StoredEvent::new(event, Some(Uuid::new_v4()))
+    }
+
+    #[test]
+    fn requests_use_the_narrowest_scope_for_their_channels() {
+        use buzz_core::artifact::{ArtifactQuery, ArtifactView};
+        let community = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let query = |h: &[String]| ArtifactQuery {
+            view: ArtifactView::Current,
+            tags: vec![("h".into(), h.to_vec()), ("type".into(), vec!["t".into()])],
+            limit: 10,
+            offset: 0,
+        };
+
+        assert_eq!(
+            channels_scope(community, &[]),
+            buzz_db::Scope::Community(community)
+        );
+        assert_eq!(
+            channels_scope(community, &[a]),
+            buzz_db::Scope::Channel(community, a)
+        );
+        assert_eq!(
+            channels_scope(community, &[a, b]),
+            buzz_db::Scope::Channels(community, vec![a, b])
+        );
+        assert_eq!(
+            query_scope(community, &query(&[a.to_string()])),
+            buzz_db::Scope::Channel(community, a)
+        );
+        assert_eq!(
+            query_scope(community, &query(&[a.to_string(), b.to_string()])),
+            buzz_db::Scope::Channels(community, vec![a, b])
+        );
+        assert_eq!(
+            query_scope(community, &query(&["not-a-uuid".into()])),
+            buzz_db::Scope::Community(community)
+        );
+        let no_h = ArtifactQuery {
+            tags: vec![],
+            ..query(&[])
+        };
+        assert_eq!(
+            query_scope(community, &no_h),
+            buzz_db::Scope::Community(community)
+        );
     }
 
     #[test]
@@ -966,8 +1091,15 @@ mod tests {
         conn.subscriptions
             .try_lock()
             .unwrap()
-            .insert("s".into(), owner);
+            .insert("s".into(), held(owner));
         (conn, rx)
+    }
+
+    fn held(owner: u64) -> super::super::close::SubOwner {
+        super::super::close::SubOwner {
+            owner,
+            claimed: true,
+        }
     }
 
     /// A live frame goes out only while its request still owns the ID.
@@ -976,18 +1108,40 @@ mod tests {
     async fn live_frame_is_fenced_by_the_owner() {
         let (conn, mut rx) = conn_with_sub(1);
         assert!(matches!(
-            try_send_owned("s", 2, "x".into(), &conn).await,
+            try_send_owned("s", 2, "x".into(), &conn, None).await,
             Err(Stop::Retired)
         ));
         conn.subscriptions.lock().await.remove("s");
         assert!(matches!(
-            try_send_owned("s", 1, "x".into(), &conn).await,
+            try_send_owned("s", 1, "x".into(), &conn, None).await,
             Err(Stop::Retired)
         ));
         assert!(rx.try_recv().is_err());
-        conn.subscriptions.lock().await.insert("s".into(), 1);
-        assert!(try_send_owned("s", 1, "x".into(), &conn).await.is_ok());
+        conn.subscriptions.lock().await.insert("s".into(), held(1));
+        assert!(try_send_owned("s", 1, "x".into(), &conn, None)
+            .await
+            .is_ok());
         assert!(rx.try_recv().is_ok());
+    }
+
+    /// A resync recorded after a head read (an access change or redaction
+    /// signal) fences snapshot and live frames, so nothing more reaches a
+    /// reader that must resync. Mutation: drop the pending check from
+    /// `send_reserved` or `try_send_owned` → the frame is queued → RED.
+    #[tokio::test]
+    async fn pending_resync_fences_snapshot_and_live_frames() {
+        let (conn, mut rx) = conn_with_sub(1);
+        let handle = SyncHandle::new();
+        handle.resync("resync: test");
+        assert!(matches!(
+            send_owned("s", 1, "x".into(), &conn, Some(&handle)).await,
+            Err(Stop::Close("resync: test"))
+        ));
+        assert!(matches!(
+            try_send_owned("s", 1, "x".into(), &conn, Some(&handle)).await,
+            Err(Stop::Close("resync: test"))
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     /// A frame (such as `EOSE`) waiting for queue room is checked against
@@ -1002,11 +1156,11 @@ mod tests {
                 .try_send(WsMessage::Text("fill".into()))
                 .unwrap();
         }
-        let mut waiting = std::pin::pin!(send_owned("s", 1, "eose".into(), &conn));
+        let mut waiting = std::pin::pin!(send_owned("s", 1, "eose".into(), &conn, None));
         // Polled once, the frame is now waiting in `reserve`.
         assert!(futures_util::poll!(&mut waiting).is_pending());
         // A replacing REQ takes the ID while the frame waits.
-        conn.subscriptions.lock().await.insert("s".into(), 2);
+        conn.subscriptions.lock().await.insert("s".into(), held(2));
         rx.recv().await.unwrap();
         assert!(matches!(waiting.await, Err(Stop::Retired)));
         let mut rest = 0;

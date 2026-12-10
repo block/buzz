@@ -1,5 +1,6 @@
 use super::*;
 use crate::thread_window::{AuxQuery, ScanBudget};
+use crate::Scope;
 use buzz_core::thread_window::Request;
 use nostr::{EventBuilder, Kind, Tag, Timestamp};
 
@@ -36,7 +37,11 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
     db.fence()
         .force_open_for_tests(chrono::DateTime::from_timestamp(base as i64 + 15, 0).unwrap());
     let (page, session) = db
-        .get_thread_window_with_session(community, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(community, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert!(!session.is_replica());
@@ -49,7 +54,11 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
     // Counterfactual: over-claiming coverage demonstrably loses the middle row.
     db.fence().force_open_for_tests(chrono::Utc::now());
     let (page, session) = db
-        .get_thread_window_with_session(community, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(community, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert!(session.is_replica());
@@ -60,7 +69,11 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
     // Default head route remains writer despite an open fence.
     req.cursor = None;
     let (head, session) = db
-        .get_thread_window_with_session(community, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(community, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert!(!session.is_replica());
@@ -72,7 +85,11 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
     insert_thread_reply(&replica, cid, channel, &root, &middle).await;
     req = request(channel, &root, base + 30);
     let (_, mut session) = db
-        .get_thread_window_with_session(community, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(community, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert!(session.is_replica());
@@ -87,9 +104,7 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
         .sign_with_keys(&keys)
         .unwrap();
     for pool in [&writer, &replica] {
-        event::insert_event(pool, community, &edit, Some(channel))
-            .await
-            .unwrap();
+        crate::test_support::insert_historical_event(pool, community, &edit, channel).await;
         event::insert_event(pool, community, &deletion, None)
             .await
             .unwrap();
@@ -101,6 +116,7 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
         kinds: &[5, 40003],
         accessible: &[channel],
         cursor: None,
+        since: None,
     };
     let mut budget = ScanBudget::default();
     let stale = session
@@ -112,7 +128,11 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
         "held snapshot must not advance after page proof"
     );
     let (_, mut fresh) = db
-        .get_thread_window_with_session(community, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(community, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -142,7 +162,11 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
     // not reinterpret an unavailable reader as an empty terminal window.
     replica.close().await;
     let (page, session) = db
-        .get_thread_window_with_session(community, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(community, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert!(!session.is_replica());
@@ -239,7 +263,7 @@ async fn migration_schema_thread_window_prebuild_does_not_queue_behind_writer() 
         .unwrap();
 
     // Model an ingestion transaction already holding the table's writer lock.
-    // It stays held through every control: releasing it would hide the convoy.
+    // It stays held through the 0049 index controls that this test exercises.
     let mut writer = pool.begin().await.unwrap();
     sqlx::query("LOCK TABLE thread_metadata IN ROW EXCLUSIVE MODE")
         .execute(&mut *writer)
@@ -285,8 +309,10 @@ async fn migration_schema_thread_window_prebuild_does_not_queue_behind_writer() 
         .await
         .unwrap();
 
-    // Also bind the public migrator: the advisory schema/destruction lock,
-    // ledger write and post-migration catalog checks must work with ingestion.
+    // Later migrations include table DDL such as the universal-fence trigger
+    // retirement, which correctly waits for writers. Release this writer after
+    // proving 0049 does not queue, then validate the full public migrator.
+    writer.rollback().await.unwrap();
     let production_result = migration::run_migrations(&pool).await;
     sqlx::query(insert)
         .bind(community)
@@ -311,7 +337,6 @@ async fn migration_schema_thread_window_prebuild_does_not_queue_behind_writer() 
             .await
             .unwrap();
     drop(witness);
-    writer.rollback().await.unwrap();
 
     assert!(
         result.is_ok(),

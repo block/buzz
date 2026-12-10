@@ -1,44 +1,103 @@
 //! Atomic event deletion, retention-free purging, and thread accounting.
 
-use buzz_core::{kind::KIND_CANVAS, CommunityId};
+use buzz_core::{
+    kind::{KIND_CANVAS, KIND_CHANNEL_PINS, PINNABLE_KINDS},
+    CommunityId,
+};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
     error::{DbError, Result},
-    AdmittedTx,
+    CommunityTx,
 };
+
+/// SQL predicate over an `events` row for a conforming NIP-RS read-state
+/// coordinate: kind 30078, a `read-state:<32 lowercase hex>` (read positions),
+/// `read-state-unread-v2:<32 lowercase hex>` (unread record) or
+/// `thread-follows:<32 lowercase hex>` (thread follows) d-tag carried by
+/// exactly one `d` tag, and exactly one tag naming that same namespace
+/// (`["t", "read-state"]`, `["t", "read-state-unread-v2"]` or
+/// `["t", "thread-follows"]`).
+macro_rules! nip_rs_event_predicate {
+    () => {
+        "(kind = 30078 \
+          AND d_tag ~ '^(read-state(-unread-v2)?|thread-follows):[0-9a-f]{32}$' \
+          AND (SELECT count(*) \
+               FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) tag \
+               WHERE jsonb_typeof(tag) = 'array' AND tag->0 = '\"d\"'::jsonb) = 1 \
+          AND EXISTS (SELECT 1 \
+               FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) tag \
+               WHERE jsonb_typeof(tag) = 'array' AND jsonb_array_length(tag) >= 2 \
+                 AND jsonb_typeof(tag->1) = 'string' AND tag->>0 = 'd' AND tag->>1 = d_tag) \
+          AND (SELECT count(*) \
+               FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) tag \
+               WHERE tag = jsonb_build_array('t', split_part(d_tag, ':', 1))) = 1)"
+    };
+}
+
+/// SQL predicate over an `events` row for a Buzz mesh heartbeat: kind 30003,
+/// a `buzz-mesh-member-status:` d-tag, and a tag containing both `k` and
+/// `buzz-mesh-status` (jsonb containment, so extra or reordered elements still
+/// match).
+macro_rules! mesh_status_event_predicate {
+    () => {
+        "(kind = 30003 \
+          AND d_tag LIKE 'buzz-mesh-member-status:%' \
+          AND tags @> '[[\"k\", \"buzz-mesh-status\"]]'::jsonb)"
+    };
+}
 
 /// SQL predicate over an `events` row for coordinates that carry no
 /// historical value: NIP-RS read state and Buzz mesh heartbeats. Their
 /// deletion is physical, including the mention index, so soft-deleted payloads
-/// never accumulate. This is exactly the classification used by the migration
-/// 0011 / 0019 purge triggers this path replaces.
+/// never accumulate. These predicates are the only definition of the class:
+/// every removal path decides row by row through
+/// [`remove_coordinate_versions_in_tx`] rather than re-implementing them in Rust.
 macro_rules! retention_free_event_predicate {
     () => {
-        "((kind = 30078 \
-           AND d_tag ~ '^read-state:[0-9a-f]{32}$' \
-           AND (SELECT count(*) \
-                FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) tag \
-                WHERE jsonb_typeof(tag) = 'array' AND tag->0 = '\"d\"'::jsonb) = 1 \
-           AND EXISTS (SELECT 1 \
-                FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) tag \
-                WHERE jsonb_typeof(tag) = 'array' AND jsonb_array_length(tag) >= 2 \
-                  AND jsonb_typeof(tag->1) = 'string' AND tag->>0 = 'd' AND tag->>1 = d_tag) \
-           AND (SELECT count(*) \
-                FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) tag \
-                WHERE tag = '[\"t\", \"read-state\"]'::jsonb) = 1) \
-          OR (kind = 30003 \
-              AND d_tag LIKE 'buzz-mesh-member-status:%' \
-              AND tags @> '[[\"k\", \"buzz-mesh-status\"]]'::jsonb))"
+        concat!(
+            "(",
+            nip_rs_event_predicate!(),
+            " OR ",
+            mesh_status_event_predicate!(),
+            ")"
+        )
     };
 }
 
 /// Kinds that can hold a retention-free coordinate. Cheap Rust gate so
-/// ordinary deletions skip the purge statement entirely.
+/// ordinary writes skip the classification and purge statements entirely.
 fn may_be_retention_free(kind: i32) -> bool {
     kind == 30078 || kind == 30003
+}
+
+/// Whether an event that has not been written yet is a conforming NIP-RS
+/// read-state coordinate, which advances the stale-write watermark. Uses the
+/// same SQL predicate as the purge and delete paths so the two cannot drift.
+pub(crate) async fn is_nip_rs_event(
+    conn: &mut sqlx::PgConnection,
+    kind: i32,
+    d_tag: &str,
+    tags: &serde_json::Value,
+) -> Result<bool> {
+    // scope-lint: manual: reads no table; evaluates the predicate on one bound row of values
+    if kind != 30078 {
+        return Ok(false);
+    }
+    let nip_rs: bool = sqlx::query_scalar(concat!(
+        "SELECT COALESCE(",
+        nip_rs_event_predicate!(),
+        ", false) \
+         FROM (SELECT $1::integer AS kind, $2::text AS d_tag, $3::jsonb AS tags) event_row"
+    ))
+    .bind(kind)
+    .bind(d_tag)
+    .bind(tags)
+    .fetch_one(conn)
+    .await?;
+    Ok(nip_rs)
 }
 
 /// Soft-delete the live row for an addressable coordinate
@@ -82,18 +141,60 @@ pub async fn soft_delete_by_coordinate(
         .ok_or(DbError::InvalidTimestamp(deletion_created_at_secs))?;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    let deleted = remove_coordinate_versions_in_tx(
+        &mut tx,
+        kind,
+        pubkey,
+        d_tag,
+        deletion_created_at,
+        CoordinateRemoval::Deletion,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+/// Why [`remove_coordinate_versions_in_tx`] retires a coordinate's versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoordinateRemoval {
+    /// NIP-09 coordinate deletion. Soft-deleted versions keep their mention
+    /// rows, like every other deletion path.
+    Deletion,
+    /// Parameterized replacement. Soft-deleted versions leave with their
+    /// mention rows, as `superseded_with_mentions_sql!` does for the other
+    /// replacement paths.
+    Supersede,
+}
+
+/// Remove every live version of `(kind, pubkey, d_tag)` created at or before
+/// `created_at_or_before`, in the caller's transaction. Each row is classified
+/// by its own stored shape: retention-free rows are purged physically with
+/// their mentions, every other row is soft-deleted. NIP-09 coordinate deletion
+/// and parameterized replacement both remove versions through this function.
+///
+/// Returns `true` if any row was removed.
+pub(crate) async fn remove_coordinate_versions_in_tx(
+    tx: &mut CommunityTx,
+    kind: i32,
+    pubkey: &[u8],
+    d_tag: &str,
+    created_at_or_before: DateTime<Utc>,
+    removal: CoordinateRemoval,
+) -> Result<bool> {
+    // scope-lint: manual: both statements bind community_id = $1; mention rows too
+    let community_id = tx.community();
     let purged = if may_be_retention_free(kind) {
         purge_retention_free_events(
-            &mut tx,
+            tx,
             RetentionFreeTarget::Coordinate {
                 kind,
                 pubkey,
                 d_tag,
-                created_at_or_before: deletion_created_at,
+                created_at_or_before,
             },
         )
         .await?
@@ -104,28 +205,54 @@ pub async fn soft_delete_by_coordinate(
     // statement order: under READ COMMITTED this UPDATE takes a fresh snapshot,
     // so a retention-free head committed by a racing replacement after the
     // purge ran is spared instead of soft-deleted (the "deletion arrived
-    // first" outcome documented above). COALESCE keeps a NULL predicate
-    // (e.g. NULL `d_tag`) on the ordinary soft-delete path, as the triggers do.
-    let result = sqlx::query(concat!(
-        "UPDATE events SET deleted_at = NOW() \
-         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL \
-         AND created_at <= $5 AND NOT COALESCE(",
-        retention_free_event_predicate!(),
-        ", false)"
-    ))
-    .bind(community_id.as_uuid())
-    .bind(kind)
-    .bind(pubkey)
-    .bind(d_tag)
-    .bind(deletion_created_at)
-    .execute(tx.conn())
-    .await?;
+    // first" outcome documented on [`soft_delete_by_coordinate`]). COALESCE
+    // keeps a NULL predicate (e.g. NULL `d_tag`) on the ordinary soft-delete
+    // path.
+    let soft_deleted: i64 = match removal {
+        CoordinateRemoval::Deletion => sqlx::query(concat!(
+            "UPDATE events SET deleted_at = NOW() \
+             WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL \
+             AND created_at <= $5 AND NOT COALESCE(",
+            retention_free_event_predicate!(),
+            ", false)"
+        ))
+        .bind(community_id.as_uuid())
+        .bind(kind)
+        .bind(pubkey)
+        .bind(d_tag)
+        .bind(created_at_or_before)
+        .execute(tx.conn())
+        .await?
+        .rows_affected() as i64,
+        CoordinateRemoval::Supersede => {
+            // scope-lint: manual: the UPDATE and the mention DELETE both bind community_id = $1; the macro tests the row only
+            sqlx::query_scalar(concat!(
+                "WITH superseded AS ( \
+                     UPDATE events SET deleted_at = NOW() \
+                     WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL \
+                     AND created_at <= $5 AND NOT COALESCE(",
+                retention_free_event_predicate!(),
+                ", false) RETURNING id \
+                 ), superseded_mentions AS ( \
+                     DELETE FROM event_mentions mention USING superseded \
+                     WHERE mention.community_id = $1 AND mention.event_id = superseded.id \
+                 ) \
+                 SELECT count(*) FROM superseded"
+            ))
+            .bind(community_id.as_uuid())
+            .bind(kind)
+            .bind(pubkey)
+            .bind(d_tag)
+            .bind(created_at_or_before)
+            .fetch_one(tx.conn())
+            .await?
+        }
+    };
 
-    tx.commit().await?;
-
-    Ok(purged > 0 || result.rows_affected() > 0)
+    Ok(purged > 0 || soft_deleted > 0)
 }
 
+// scope-lint: manual: DELETE events and event_mentions both bind community_id = $1
 /// Purge live retention-free rows matching `$target`, plus their mention rows,
 /// and return the number of events removed.
 macro_rules! purge_retention_free_sql {
@@ -156,6 +283,7 @@ macro_rules! purge_retention_free_sql {
 // partition selected by `created_at` is locked.
 const SELECT_KNOWN_EVENT_SQL: &str = "SELECT kind, channel_id, created_at FROM events \
      WHERE community_id = $1 AND id = $2 AND created_at = $3";
+// scope-lint: manual: UPDATE events WHERE community_id = $1; predicate reads only that row
 const SOFT_DELETE_KNOWN_EVENT_SQL: &str = concat!(
     "UPDATE events SET deleted_at = NOW() \
      WHERE community_id = $1 AND id = $2 AND created_at = $3 \
@@ -185,22 +313,16 @@ enum RetentionFreeTarget<'a> {
 /// purged here or left live, never soft-deleted. Returns the number of events
 /// removed.
 async fn purge_retention_free_events(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     target: RetentionFreeTarget<'_>,
 ) -> Result<u64> {
     let community_id = tx.community();
-    // Migration 0011 fences NIP-RS hard deletes behind a transaction-local
-    // opt-in. The fence and this opt-in are removed together once the
-    // migration-only triggers are dropped.
-    sqlx::query("SELECT set_config('buzz.nip_rs_hard_delete', 'on', true)")
-        .execute(tx.conn())
-        .await?;
-
     let purged: i64 = match target {
         RetentionFreeTarget::Event {
             event_id,
             created_at,
         } => {
+            // scope-lint: manual: purge_retention_free_sql! deletes events and event_mentions WHERE community_id = $1
             sqlx::query_scalar(PURGE_KNOWN_EVENT_SQL)
                 .persistent(false)
                 .bind(community_id.as_uuid())
@@ -215,6 +337,7 @@ async fn purge_retention_free_events(
             d_tag,
             created_at_or_before,
         } => {
+            // scope-lint: manual: purge_retention_free_sql! deletes events and event_mentions WHERE community_id = $1
             sqlx::query_scalar(purge_retention_free_sql!(
                 "kind = $2 AND pubkey = $3 AND d_tag = $4 AND created_at <= $5"
             ))
@@ -267,11 +390,11 @@ pub async fn soft_delete_event_and_update_thread(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    let deleted = soft_delete_event_and_update_thread_in_tx(
+    let (deleted, _) = soft_delete_event_and_update_thread_in_tx(
         &mut tx,
         event_id,
         None,
@@ -288,13 +411,18 @@ pub async fn soft_delete_event_and_update_thread(
 /// Callers that must fence the delete with their own writes (e.g. the admin
 /// action lease/marker) run this inside their transaction; the caller commits.
 /// `None` discovers the target timestamp once; `Some` never falls back to ID-only.
+///
+/// Returns whether this call deleted the event, and the channel of a target
+/// that is a message. That channel's NIP-PM pin list may hold the message: the
+/// caller passes it to [`crate::pins::unpin_deleted_messages`] once it has
+/// deleted every target.
 pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event_id: &[u8],
     created_at: Option<DateTime<Utc>>,
     parent_event_id: Option<&[u8]>,
     root_event_id: Option<&[u8]>,
-) -> Result<bool> {
+) -> Result<(bool, Option<Uuid>)> {
     let community_id = tx.community();
     use crate::store::replaceable::event_replacement_lock_key;
 
@@ -324,13 +452,20 @@ pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
         }
     };
     let Some((kind, channel_id, created_at)) = target else {
-        return Ok(false);
+        return Ok((false, None));
     };
 
     // Relay-signed move removals are the source channel's only replay record.
     if kind == 45011 {
         return Err(DbError::InvalidData(
             "artifact removal markers cannot be deleted".into(),
+        ));
+    }
+    // A deleted pin list would clear a channel's pins with no new list for
+    // subscribers to replace their copy with.
+    if kind == KIND_CHANNEL_PINS as i32 {
+        return Err(DbError::InvalidData(
+            "the pin list cannot be deleted".into(),
         ));
     }
 
@@ -372,6 +507,7 @@ pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
     let deleted = purged > 0 || result.rows_affected() > 0;
 
     if deleted {
+        crate::search_outbox::enqueue_in_transaction(tx, event_id, created_at, kind).await?;
         sqlx::query("UPDATE artifact_heads SET modified_at=clock_timestamp() WHERE community_id=$1 AND artifact_id=(SELECT artifact_id FROM artifact_revisions WHERE community_id=$1 AND event_id=$2) AND event_id=$2")
             .bind(community_id.as_uuid()).bind(event_id).execute(tx.conn()).await?;
         if let Some(pid) = parent_event_id {
@@ -399,7 +535,9 @@ pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
         }
     }
 
-    Ok(deleted)
+    let message_channel =
+        channel_id.filter(|_| PINNABLE_KINDS.map(|kind| kind as i32).contains(&kind));
+    Ok((deleted, message_channel))
 }
 
 #[cfg(test)]

@@ -25,12 +25,24 @@ pub struct EntityRequest {
     pub reason: Option<String>,
     /// Time of the original submission.
     pub created_at: DateTime<Utc>,
-    /// Time of the last change; identical resubmissions do not change it.
+    /// Time of the last change to this request.
     pub updated_at: DateTime<Utc>,
     /// Saved communities in processing order; absent on legacy intake.
     pub inventory_manifest: Option<serde_json::Value>,
     /// SHA-256 of the saved inventory.
     pub inventory_digest: Option<String>,
+}
+
+impl EntityRequest {
+    /// Read-only user intake persists the mode in the target, independently of CLI flags.
+    pub fn is_user_preview(&self) -> bool {
+        self.entity_type == "user" && self.target.starts_with("read-only:")
+    }
+
+    /// Whether this lifecycle state permits creating the first stage with empty history.
+    pub fn can_initialize(&self) -> bool {
+        self.status == "approved" || (self.status == "inventoried" && self.is_user_preview())
+    }
 }
 
 /// A consistent snapshot of a request, its approvals, and reached stages.
@@ -54,6 +66,7 @@ impl EntityDeletionStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
+        // scope-lint: manual: entity_deletion_requests is not a tenant table; no community data read
         let request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
              FROM entity_deletion_requests WHERE id = $1",
@@ -91,6 +104,7 @@ impl EntityDeletionStore {
 
     /// Load a request from the authoritative writer database.
     pub async fn get(&self, id: Uuid) -> Result<EntityRequest> {
+        // scope-lint: manual: entity_deletion_requests is not a tenant table; no community data read
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
              FROM entity_deletion_requests WHERE id = $1",
@@ -103,6 +117,7 @@ impl EntityDeletionStore {
 
     /// List up to 1,000 requests, newest first.
     pub async fn list(&self, limit: u16) -> Result<Vec<EntityRequest>> {
+        // scope-lint: manual: entity_deletion_requests is not a tenant table; no community data read
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
              FROM entity_deletion_requests ORDER BY created_at DESC, id LIMIT $1",
@@ -129,7 +144,7 @@ pub fn inventory_digest(inventory: &serde_json::Value) -> Result<String> {
     canonical.sort_all_objects();
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&canonical)?)))
 }
-pub(super) fn validated_inventory_digest(request: &EntityRequest) -> Result<String> {
+pub(crate) fn validated_inventory_digest(request: &EntityRequest) -> Result<String> {
     let inventory = request
         .inventory_manifest
         .as_ref()

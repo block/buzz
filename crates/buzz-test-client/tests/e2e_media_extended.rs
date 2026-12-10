@@ -3,6 +3,9 @@
 //!
 //! Run: cargo test -p buzz-test-client --test e2e_media_extended -- --ignored --nocapture
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
 use reqwest::Client;
@@ -125,6 +128,19 @@ fn tiny_jpeg() -> Vec<u8> {
         0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0xFF, 0xD9,
     ]
+}
+
+/// An 8x8 PNG of random pixels, so every call has its own blob hash.
+/// Publishing a hash leaves a sticky publication marker. Until the hash has a
+/// readable reference (never, if the event is rejected), the relay refuses
+/// uploader previews of it. A blob of its own keeps a publishing test from
+/// reaching the fixed blobs, like `tiny_jpeg`, that other media tests read.
+fn unique_png() -> Vec<u8> {
+    let mut png = Vec::new();
+    image::RgbImage::from_fn(8, 8, |_, _| image::Rgb(rand::random()))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode PNG");
+    png
 }
 
 fn tiny_png() -> Vec<u8> {
@@ -340,7 +356,9 @@ async fn test_auth_expired_token() {
         vec![
             Tag::parse(["t", "upload"]).unwrap(),
             Tag::parse(["x", &sha256]).unwrap(),
-            Tag::parse(["expiration", &(now - 60).to_string()]).unwrap(),
+            // Past the 120 s grace a slow client gets.
+            Tag::parse(["expiration", &(now - 180).to_string()]).unwrap(),
+            Tag::parse(["server", &relay_server_authority()]).unwrap(),
         ],
     );
     let resp = upload_with_auth(&client, &auth, &sha256, &jpeg).await;
@@ -658,10 +676,10 @@ async fn test_ws_valid_imeta() {
     let channel_id = channel_uuid.to_string();
     println!("Channel: {channel_id}");
 
-    // Upload a JPEG to get a valid sha256
-    let jpeg = tiny_jpeg();
-    let sha256 = hex::encode(Sha256::digest(&jpeg));
-    let resp = upload(&http, &keys, &jpeg).await;
+    // Upload an image of its own to get a valid sha256
+    let png = unique_png();
+    let sha256 = hex::encode(Sha256::digest(&png));
+    let resp = upload(&http, &keys, &png).await;
     assert_eq!(resp.status(), 200);
 
     // Connect via WebSocket
@@ -675,10 +693,10 @@ async fn test_ws_valid_imeta() {
             Tag::parse(["h", &channel_id]).unwrap(),
             Tag::parse([
                 "imeta",
-                &format!("url http://localhost:3000/media/{sha256}.jpg"),
-                "m image/jpeg",
+                &format!("url http://localhost:3000/media/{sha256}.png"),
+                "m image/png",
                 &format!("x {sha256}"),
-                "size 347",
+                &format!("size {}", png.len()),
             ])
             .unwrap(),
         ])

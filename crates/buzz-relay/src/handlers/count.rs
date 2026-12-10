@@ -25,11 +25,9 @@ pub async fn handle_count(
 ) {
     let mut access = crate::access::ReadLog::count(&conn, &sub_id, &filters);
     // Require auth
-    let (pubkey_bytes, token_channel_ids) = {
+    let (pubkey, token_channel_ids) = {
         match conn.auth_state_snapshot() {
-            AuthState::Authenticated(ctx) => {
-                (ctx.pubkey.to_bytes().to_vec(), ctx.channel_ids.clone())
-            }
+            AuthState::Authenticated(ctx) => (ctx.pubkey.to_bytes(), ctx.channel_ids.clone()),
             _ => {
                 conn.send(RelayMessage::closed(
                     &sub_id,
@@ -43,6 +41,7 @@ pub async fn handle_count(
 
     // P-gated kinds (gift wraps, member notifications, observer frames) require
     // the caller's own pubkey in the #p tag — same enforcement as WS REQ handler.
+    let pubkey_bytes = pubkey.to_vec();
     let authed_pubkey_hex = hex::encode(&pubkey_bytes);
     if !super::req::p_gated_filters_authorized(&filters, &authed_pubkey_hex) {
         conn.send(RelayMessage::closed(
@@ -88,11 +87,11 @@ pub async fn handle_count(
         };
 
     // Get channels this user can access — same enforcement as WS REQ handler.
-    let mut accessible_channels = match state
-        .get_accessible_channel_ids_cached(conn.tenant.community(), &pubkey_bytes)
+    let (mut accessible_channels, cached_access) = match state
+        .get_channel_access_cached(conn.tenant.community(), &pubkey_bytes)
         .await
     {
-        Ok(ids) => ids,
+        Ok(mut access) => (std::mem::take(&mut access.implicit), access),
         Err(e) => {
             warn!(sub_id = %sub_id, error_kind = %e.kind(), "Failed to get accessible channels");
             conn.send(RelayMessage::closed(&sub_id, DATABASE_ERROR_CLOSED));
@@ -117,6 +116,7 @@ pub async fn handle_count(
         &pubkey_bytes,
         &filters,
         &accessible_channels,
+        &cached_access,
         token_channel_ids.as_deref(),
     )
     .await
@@ -156,10 +156,6 @@ pub async fn handle_count(
     // For each filter, count matching events with channel access enforcement.
     let mut total: u64 = 0;
     for (filter, requested_channels) in filters.iter().zip(requested_channel_sets) {
-        // Determine if this filter can match author-only kinds — if so, the
-        // fast-path count_events() cannot be used because it doesn't do
-        // per-event author filtering.
-        let needs_author_only_filtering = super::req::filter_can_match_author_only_kinds(filter);
         // Determine if this filter can match a shared-gated kind (30175, 30178)
         // — if so, the fast path must be bypassed because it has no per-event
         // shared-tag check. A fast count over those kinds would include foreign
@@ -228,29 +224,24 @@ pub async fn handle_count(
             // Channel is accessible — count with pushability check.
             let mut query = super::req::build_event_query_from_filter(
                 filter,
-                &pubkey_bytes,
+                &pubkey,
+                token_channel_ids.as_deref(),
                 &state,
                 conn.tenant.community(),
             )
             .await;
             super::req::apply_channel_scope_to_query(&mut query, filter, ch_id, &filter_scope);
-            // Shared-gated visibility pushdown: pre-filter the fallback
-            // query_events candidate page before ORDER/LIMIT.
-            if needs_shared_gate_filtering {
-                query.shared_gated_reader = Some(pubkey_bytes.clone());
-            }
-            let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
-                !authors.is_empty()
-                    && authors
-                        .iter()
-                        .all(|a| a.to_hex().eq_ignore_ascii_case(&authed_pubkey_hex))
-            });
+            // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+            query.reader = Some(pubkey_bytes.clone());
             if super::req::filter_fully_pushable(filter)
-                && (!needs_author_only_filtering || author_is_self)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
             {
-                match state.db.count_events_routed("count_req", &query).await {
+                match state
+                    .db
+                    .count_events_routed(query.scope(), "count_req", &query)
+                    .await
+                {
                     Ok(n) => total += n as u64,
                     Err(e) => {
                         conn.send(RelayMessage::closed(
@@ -267,7 +258,7 @@ pub async fn handle_count(
                 super::req::prepare_count_fallback(&mut q);
                 match state
                     .db
-                    .query_events_routed_bounded("count_req_fallback", &q)
+                    .query_events_routed_bounded(q.scope(), "count_req_fallback", &q)
                     .await
                 {
                     Ok(stored_events) => {
@@ -310,7 +301,8 @@ pub async fn handle_count(
             // query + post-filter to avoid overcounting.
             let mut query = super::req::build_event_query_from_filter(
                 filter,
-                &pubkey_bytes,
+                &pubkey,
+                token_channel_ids.as_deref(),
                 &state,
                 conn.tenant.community(),
             )
@@ -323,24 +315,20 @@ pub async fn handle_count(
                 )
                 .into_owned(),
             );
-            // Shared-gated visibility pushdown for the fallback query_events path.
-            if needs_shared_gate_filtering {
-                query.shared_gated_reader = Some(pubkey_bytes.clone());
-            }
+            super::system_channels::narrow_system_discovery(&mut query, filter, &named_only);
+            // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+            query.reader = Some(pubkey_bytes.clone());
 
-            let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
-                !authors.is_empty()
-                    && authors
-                        .iter()
-                        .all(|a| a.to_hex().eq_ignore_ascii_case(&authed_pubkey_hex))
-            });
             if super::req::filter_fully_pushable(filter)
-                && (!needs_author_only_filtering || author_is_self)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
             {
                 query.limit = None; // COUNT doesn't need a row limit
-                match state.db.count_events_routed("count_req", &query).await {
+                match state
+                    .db
+                    .count_events_routed(query.scope(), "count_req", &query)
+                    .await
+                {
                     Ok(n) => total += n as u64,
                     Err(e) => {
                         conn.send(RelayMessage::closed(
@@ -356,7 +344,7 @@ pub async fn handle_count(
                 super::req::prepare_count_fallback(&mut query);
                 match state
                     .db
-                    .query_events_routed_bounded("count_req_fallback", &query)
+                    .query_events_routed_bounded(query.scope(), "count_req_fallback", &query)
                     .await
                 {
                     Ok(stored_events) => {

@@ -1,3 +1,6 @@
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 pub mod agent_management;
 mod cached_assertion;
 mod client;
@@ -132,7 +135,9 @@ Configuration (flags override env vars):
                      Buzz desktop credential acts on; else, with no private key,
                      the one relay a running Buzz desktop accepts this CLI's
                      pairing for (see `buzz auth desktop list`); else
-                     http://localhost:3000]
+                     http://localhost:3000. `auth desktop pair` given none
+                     pairs for the desktop's active community. A bare host
+                     means https://]
   BUZZ_PRIVATE_KEY   Nostr private key (hex or nsec)  [unless a Buzz desktop provides it]
   BUZZ_AUTH_TAG      NIP-OA auth tag JSON  [optional]
   BUZZ_FEDERATED_IDENTITY_TOKEN    Your NIP-FA sign-in session token  [optional]
@@ -148,11 +153,13 @@ Exit codes: 0=ok  1=bad input  2=relay/network error  3=auth error  4=other  5=w
 Errors are JSON on stderr: {\"error\": \"<category>\", \"message\": \"<detail>\"}"
 )]
 struct Cli {
-    /// Relay URL (http:// or https://). Overrides BUZZ_RELAY_URL env var.
-    /// Without either, the relay an agent's inherited Buzz desktop credential
-    /// acts on; else, with no private key, the one relay a running Buzz
-    /// desktop accepts this CLI's pairing for; otherwise http://localhost:3000.
-    #[arg(long, env = "BUZZ_RELAY_URL")]
+    /// Relay URL; a bare host means https://. Overrides BUZZ_RELAY_URL env
+    /// var. Without either, the relay an agent's inherited Buzz desktop
+    /// credential acts on; else, with no private key, the one relay a running
+    /// Buzz desktop accepts this CLI's pairing for; otherwise
+    /// http://localhost:3000. Pairing given none uses the desktop's active
+    /// community.
+    #[arg(long, global = true, env = "BUZZ_RELAY_URL")]
     relay: Option<String>,
 
     /// Nostr private key (hex or nsec). This is the CLI's identity.
@@ -285,6 +292,10 @@ enum Cmd {
     /// Create, configure, and manage channels
     #[command(subcommand)]
     Channels(ChannelsCmd),
+    /// Create and manage groups: named lists of people (people only, never
+    /// agents) that only their owners and admins can add to
+    #[command(subcommand)]
+    Groups(GroupsCmd),
     /// Get and set channel canvas documents
     #[command(subcommand)]
     Canvas(CanvasCmd),
@@ -322,8 +333,11 @@ enum Cmd {
     #[command(subcommand)]
     Notes(NotesCmd),
     /// Announce and discover git repositories (NIP-34)
-    #[command(subcommand)]
+    #[command(subcommand, visible_alias = "repo")]
     Repos(ReposCmd),
+    /// Publish community Git governance
+    #[command(subcommand)]
+    Gov(GovCmd),
     /// Create and manage multi-repo projects (NIP-MP)
     #[command(subcommand)]
     Projects(ProjectsCmd),
@@ -354,6 +368,52 @@ enum Cmd {
     /// Community moderation — reports queue, bans, timeouts, audit trail
     #[command(subcommand)]
     Moderation(ModerationCmd),
+    /// Escape hatch: run any Nostr filter or publish any event with the CLI's own credentials
+    #[command(subcommand)]
+    Raw(RawCmd),
+}
+
+/// `buzz raw` subcommands: query or publish any Nostr event with the CLI's
+/// own credentials, for reads and writes no purpose-built command covers.
+#[derive(Subcommand)]
+pub enum RawCmd {
+    /// Query events with one Nostr filter or an array of filters (POST /query).
+    ///
+    /// Prints the relay's JSON response as-is: usually an array of events,
+    /// signatures included, but some filters return an object. The relay
+    /// bounds each response, so pass your own `limit`.
+    #[command(
+        after_help = "Examples:\n  buzz raw query '{\"kinds\":[39002],\"#p\":[\"<hex pubkey>\"]}'\n  buzz raw query '[{\"kinds\":[0],\"authors\":[\"<hex>\"]},{\"kinds\":[3],\"limit\":1}]'\n  echo '{\"ids\":[\"<hex>\"]}' | buzz raw query -"
+    )]
+    Query {
+        /// Filter JSON: one object or an array of objects. Use `-` to read it from stdin.
+        filter: String,
+    },
+    /// Build, sign, and publish any event.
+    ///
+    /// Give `--kind` with optional `--tag` and `--content`, or a full unsigned
+    /// template with `--event-json` (fields: kind, content, tags, created_at).
+    /// The CLI signs with its own identity and attaches its NIP-OA auth tag;
+    /// an `auth` tag in the input is rejected, and so are gift wraps (kind 1059).
+    /// Replaceable and addressable kinds replace the whole stored event; use the
+    /// dedicated commands to change part of a profile or list.
+    #[command(
+        after_help = "Examples:\n  buzz raw publish --kind 1 --content 'hello'\n  buzz raw publish --kind 9 --tag '[\"h\",\"<channel uuid>\"]' --content 'hi'\n  buzz raw publish --event-json '{\"kind\":1,\"content\":\"hi\",\"tags\":[]}'"
+    )]
+    Publish {
+        /// Event kind.
+        #[arg(long, conflicts_with = "event_json")]
+        kind: Option<u16>,
+        /// Tag as a JSON array of strings, e.g. '["p","<hex>"]'. May be repeated.
+        #[arg(long = "tag", conflicts_with = "event_json")]
+        tag: Vec<String>,
+        /// Event content. Use `-` to read it from stdin.
+        #[arg(long, conflicts_with = "event_json")]
+        content: Option<String>,
+        /// Unsigned event template as JSON. Use `-` to read it from stdin.
+        #[arg(long)]
+        event_json: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -365,8 +425,9 @@ enum AuthCmd {
 
 #[derive(Subcommand)]
 enum DesktopAuthCmd {
-    /// Ask the running Buzz desktop to let this CLI act as you on --relay.
-    /// Approve in Buzz; the token is stored in the OS keychain.
+    /// Ask the running Buzz desktop to let this CLI act as you on --relay,
+    /// or, given none, on its active community. Approve in Buzz; the token
+    /// is stored in the OS keychain.
     Pair {
         /// Name shown in the desktop's approval prompt
         #[arg(long, default_value = "buzz CLI")]
@@ -388,10 +449,11 @@ enum DesktopAuthCmd {
 
 /// The relay for a command given none: the one an agent's inherited Buzz
 /// desktop credential acts on; else, without an explicit key, the one relay
-/// a running Buzz desktop still accepts this CLI's pairing for; else
-/// `http://localhost:3000`. Local-only unpairing never asks the desktop,
+/// a running Buzz desktop still accepts this CLI's pairing for; else `None`,
+/// which [`connect`] reads as [`FALLBACK_RELAY`] and pairing as the
+/// desktop's active community. Local-only unpairing never asks the desktop,
 /// and pairing never asks for other pairings.
-async fn default_relay(command: &Cmd, explicit_key: bool) -> Result<String, CliError> {
+async fn default_relay(command: &Cmd, explicit_key: bool) -> Result<Option<String>, CliError> {
     #[cfg(unix)]
     let (inherited, paired) = (
         desktop_provider::inherited_relay(),
@@ -410,14 +472,14 @@ pub(crate) async fn default_relay_with(
     explicit_key: bool,
     inherited: impl std::future::Future<Output = Result<Option<String>, CliError>>,
     paired: impl std::future::Future<Output = Result<Option<String>, CliError>>,
-) -> Result<String, CliError> {
+) -> Result<Option<String>, CliError> {
     #[cfg(unix)]
     if !matches!(
         command,
         Cmd::Auth(AuthCmd::Desktop(DesktopAuthCmd::Unpair { .. }))
     ) {
         if let Some(relay) = inherited.await? {
-            return Ok(relay);
+            return Ok(Some(relay));
         }
         // Pairing asks its own desktop; another desktop's answer is moot.
         let pairing = matches!(
@@ -426,17 +488,29 @@ pub(crate) async fn default_relay_with(
         );
         if !explicit_key && !pairing {
             if let Some(relay) = paired.await? {
-                return Ok(relay);
+                return Ok(Some(relay));
             }
         }
     }
     #[cfg(not(unix))]
     let _ = (command, explicit_key, inherited, paired);
-    Ok("http://localhost:3000".to_owned())
+    Ok(None)
+}
+
+/// The relay a command given none, and found none, acts on.
+const FALLBACK_RELAY: &str = "http://localhost:3000";
+
+/// `raw` as a relay URL: a bare host means `https://`; any scheme stays.
+fn relay_url(raw: &str) -> String {
+    if raw.contains("://") {
+        raw.to_owned()
+    } else {
+        format!("https://{raw}")
+    }
 }
 
 #[cfg(unix)]
-async fn run_auth(cmd: AuthCmd, relay_url: &str) -> Result<(), CliError> {
+async fn run_auth(cmd: AuthCmd, relay_url: Option<&str>) -> Result<(), CliError> {
     let AuthCmd::Desktop(cmd) = cmd;
     let out = match cmd {
         DesktopAuthCmd::Pair { name, instance } => {
@@ -472,7 +546,7 @@ async fn list_pairings(_: &OutputFormat) -> Result<(), CliError> {
 }
 
 #[cfg(not(unix))]
-async fn run_auth(_: AuthCmd, _: &str) -> Result<(), CliError> {
+async fn run_auth(_: AuthCmd, _: Option<&str>) -> Result<(), CliError> {
     Err(CliError::Usage(
         "the Buzz desktop credential provider is not available on Windows yet".into(),
     ))
@@ -770,7 +844,7 @@ pub enum MessagesCmd {
     },
     /// Full-text search across messages
     #[command(
-        after_help = "Examples:\n  buzz messages search --query checkout\n  buzz messages search --author npub1... --since 1783497600\n  buzz messages search --author Aaron --query checkout --limit 20"
+        after_help = "Examples:\n  buzz messages search --query checkout\n  buzz messages search --author npub1... --since 1783497600\n  buzz messages search --author Aaron --query checkout --limit 20\n  buzz messages search --author npub1... --before 1783584000 --before-id <last result id> --limit 100"
     )]
     Search {
         /// Search query string (optional when --author is given)
@@ -782,6 +856,14 @@ pub enum MessagesCmd {
         /// Unix timestamp — return messages after this time
         #[arg(long)]
         since: Option<i64>,
+        /// Unix timestamp cursor — return messages created at or before this time.
+        /// To page back, pass the last result's `created_at` here and its `id` as --before-id.
+        #[arg(long)]
+        before: Option<i64>,
+        /// Event ID cursor — with --before, resume after this event, so events from the
+        /// same second are neither repeated nor skipped. Not allowed with --query.
+        #[arg(long, requires = "before")]
+        before_id: Option<String>,
         /// Maximum number of results to return
         #[arg(long)]
         limit: Option<u32>,
@@ -797,11 +879,110 @@ pub enum MessagesCmd {
     },
 }
 
+/// `buzz groups`. A group is a named list of people: always open, so anyone
+/// in the community can read its name, description and members; only its
+/// owners and admins add or remove people; and agents can never be members.
+/// Refused if the relay does not advertise `buzz-groups`.
+#[derive(Subcommand)]
+pub enum GroupsCmd {
+    /// Create a group. You become its owner.
+    Create {
+        /// Group name
+        #[arg(long)]
+        name: String,
+        /// Group description
+        #[arg(long)]
+        description: Option<String>,
+        /// Person to add as a member (64-char hex pubkey); repeat for several,
+        /// at most 32
+        #[arg(long)]
+        member: Vec<String>,
+    },
+    /// List groups in the community
+    List {
+        /// Only groups you belong to
+        #[arg(long)]
+        member: bool,
+        /// Include archived groups
+        #[arg(long)]
+        include_archived: bool,
+        /// Maximum number of groups to return
+        #[arg(long, default_value_t = 500)]
+        limit: u32,
+    },
+    /// Get a group with its members and their roles
+    Get {
+        /// Group UUID
+        #[arg(long)]
+        group: String,
+    },
+    /// Rename a group or change its description (owners and admins)
+    Update {
+        /// Group UUID
+        #[arg(long)]
+        group: String,
+        /// New name
+        #[arg(long)]
+        name: Option<String>,
+        /// New description
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Add people to a group (owners and admins)
+    Add {
+        /// Group UUID
+        #[arg(long)]
+        group: String,
+        /// Person's pubkey (64-char hex); repeat to add several people
+        #[arg(long, required_unless_present = "pubkeys_file")]
+        pubkey: Vec<String>,
+        /// File with one pubkey per line (`-` reads stdin)
+        #[arg(long)]
+        pubkeys_file: Option<String>,
+        /// Role to give them: `member`, `admin` (can also add and remove
+        /// people) or `owner`. Also changes the role of people already in
+        /// the group. Without it, new people join with the group's join
+        /// role (member unless changed) and people already in the group keep
+        /// their role.
+        #[arg(long, value_enum)]
+        role: Option<GroupRoleArg>,
+    },
+    /// Remove a person from a group (owners and admins)
+    Remove {
+        /// Group UUID
+        #[arg(long)]
+        group: String,
+        /// Person's pubkey (64-char hex)
+        #[arg(long)]
+        pubkey: String,
+    },
+}
+
+/// A role `buzz groups add --role` gives. Groups hold people only, so the
+/// channel roles `guest` and `bot` are not offered.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum GroupRoleArg {
+    Member,
+    Admin,
+    Owner,
+}
+
+impl GroupRoleArg {
+    /// The role as `channels add-member --role` names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Admin => "admin",
+            Self::Owner => "owner",
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum ChannelsCmd {
     /// List channels visible to the current identity
     #[command(
-        after_help = "Examples:\n  buzz channels list\n  buzz channels list --visibility open"
+        after_help = "Examples:\n  buzz channels list\n  buzz channels list --visibility open\n  buzz channels list --member --include-archived"
     )]
     List {
         /// Filter by visibility
@@ -810,6 +991,9 @@ pub enum ChannelsCmd {
         /// Only show channels where the current identity is a member
         #[arg(long, default_value_t = false)]
         member: bool,
+        /// Include archived channels in results
+        #[arg(long, default_value_t = false)]
+        include_archived: bool,
         /// Maximum number of channels to return [default: 500]
         #[arg(long)]
         limit: Option<u32>,
@@ -853,7 +1037,7 @@ pub enum ChannelsCmd {
     },
     /// Create a new channel
     #[command(
-        after_help = "Examples:\n  buzz channels create --name general --type stream --visibility open\n  buzz channels create --name design --type forum --visibility open --description \"Design discussions\"\n  buzz channels create --name standup --type stream --visibility open --ttl 3600  # ephemeral, archived after 1h idle\n  buzz channels create --name project-x --template \"Buzz Team\"  # type/visibility/canvas/roster from the template; explicit flags override\n  buzz channels create --name notes --type stream --visibility private --unlisted  # never listed, even after it is made open"
+        after_help = "Examples:\n  buzz channels create --name general --type stream --visibility open\n  buzz channels create --name design --type forum --visibility open --description \"Design discussions\"\n  buzz channels create --name standup --type stream --visibility open --ttl 3600  # ephemeral, archived after 1h idle\n  buzz channels create --name project-x --template \"Buzz Team\"  # type/visibility/canvas/roster from the template; explicit flags override\n  buzz channels create --name notes --type stream --visibility private --unlisted  # never listed, even after it is made open\n  buzz channels create --name leads --type stream --visibility open --admin-adds  # only owners and admins add people"
     )]
     Create {
         /// Channel name
@@ -880,6 +1064,12 @@ pub enum ChannelsCmd {
         /// `buzz-unlisted-channels`.
         #[arg(long)]
         unlisted: bool,
+        /// Let only owners and admins add people: nobody else can add
+        /// anyone, and nobody can join on their own. Change it later with
+        /// `channels update --admin-adds`. Refused if the relay does not
+        /// advertise `buzz-admin-adds`.
+        #[arg(long)]
+        admin_adds: bool,
         /// Apply a desktop-local channel template by name (case-insensitive):
         /// supplies default type/visibility/description/canvas, and resolves
         /// its agent roster against the relay to add as members.
@@ -890,9 +1080,9 @@ pub enum ChannelsCmd {
         #[arg(long, value_name = "PATH")]
         templates_file: Option<String>,
     },
-    /// Update channel name, description, visibility, join role, unlisted, auto-join, or ephemeral TTL
+    /// Update channel name, description, visibility, join role, unlisted, admin-only adds, auto-join, or ephemeral TTL
     #[command(
-        after_help = "Examples:\n  buzz channels update --channel <uuid> --name general\n  buzz channels update --channel <uuid> --visibility open\n  buzz channels update --channel <uuid> --visibility private\n  buzz channels update --channel <uuid> --join-role guest\n  buzz channels update --channel <uuid> --visibility open --unlisted true\n  buzz channels update --channel <uuid> --auto-join true"
+        after_help = "Examples:\n  buzz channels update --channel <uuid> --name general\n  buzz channels update --channel <uuid> --visibility open\n  buzz channels update --channel <uuid> --visibility private\n  buzz channels update --channel <uuid> --join-role guest\n  buzz channels update --channel <uuid> --visibility open --unlisted true\n  buzz channels update --channel <uuid> --admin-adds true\n  buzz channels update --channel <uuid> --auto-join true"
     )]
     Update {
         /// Channel UUID
@@ -926,6 +1116,12 @@ pub enum ChannelsCmd {
         /// does not advertise `buzz-unlisted-channels`.
         #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
         unlisted: Option<bool>,
+        /// Let only owners and admins add people (`true`): nobody else can
+        /// add anyone or change a role, and nobody can join on their own.
+        /// `false` restores the usual rules. Owner/admin only. `true` is
+        /// refused if the relay does not advertise `buzz-admin-adds`.
+        #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+        admin_adds: Option<bool>,
         /// Whether the relay joins every new community member into this
         /// channel (a default channel). Relay owner/admin only; accepted only
         /// on an open, unarchived stream channel.
@@ -986,16 +1182,26 @@ pub enum ChannelsCmd {
         #[arg(long)]
         channel: String,
     },
-    /// Add a member to a channel
+    /// Add members to a channel
+    ///
+    /// People are sent in events of up to 100 each, in order. People who are
+    /// already members are not skipped: `--role` also changes their role.
+    /// Unless exactly one `--pubkey` is given, it prints a report; `unknown`
+    /// lists people whose outcome is uncertain (no per-person result, or a
+    /// lost receipt), so check them before retrying.
     #[command(name = "add-member")]
     AddMember {
         /// Channel UUID
         #[arg(long)]
         channel: String,
-        /// Member pubkey (64-char hex)
+        /// Member pubkey (64-char hex); repeat to add several people
+        #[arg(long, required_unless_present = "pubkeys_file")]
+        pubkey: Vec<String>,
+        /// File with one member pubkey per line (`-` reads stdin)
         #[arg(long)]
-        pubkey: String,
-        /// Member role (owner, admin, member, guest, bot)
+        pubkeys_file: Option<String>,
+        /// Role for everyone added (owner, admin, member, guest, bot); also
+        /// changes the role of people who are already members
         #[arg(long)]
         role: Option<String>,
     },
@@ -1038,6 +1244,13 @@ pub enum CanvasCmd {
         /// Canvas content (markdown; use '-' to read from stdin)
         #[arg(long)]
         content: String,
+        /// Replace only if this revision (64-char hex event ID) is still the
+        /// head, or `none` to create only when no canvas exists. Take it from
+        /// `canvas history --limit 1` and read that revision with
+        /// `canvas get --revision`. A moved head exits 5 (conflict). Without
+        /// it, set replaces whatever is current.
+        #[arg(long)]
+        expected: Option<String>,
     },
     /// List canvas revision history for a channel, newest first
     History {
@@ -1317,7 +1530,8 @@ pub enum DmsCmd {
     },
     /// Open a new direct message with one or more users
     Open {
-        /// User pubkey(s) to DM (64-char hex, 1-8)
+        /// User pubkey(s) to DM (64-char hex). A DM holds at most 9 people,
+        /// you included; agents do not count.
         #[arg(long = "pubkey")]
         pubkeys: Vec<String>,
     },
@@ -1329,6 +1543,11 @@ pub enum DmsCmd {
         /// User pubkey to add (64-char hex)
         #[arg(long)]
         pubkey: String,
+        /// Add them to this DM with its history, instead of starting a new DM
+        /// of its people and them (agents stay behind). A person added to a DM of one person and their agents
+        /// always starts a new DM. Agents cannot use this.
+        #[arg(long)]
+        include_history: bool,
     },
     /// Hide a DM conversation from your DM list
     Hide {
@@ -1340,17 +1559,24 @@ pub enum DmsCmd {
 
 #[derive(Subcommand)]
 pub enum UsersCmd {
-    /// Look up user profiles by pubkey or name
+    /// Look up user profiles by pubkey or name. Where the community
+    /// advertises verified profiles, a person's relay-verified username, full
+    /// name and issuer appear in a `verified` object
     Get {
         /// User pubkey(s) to look up (64-char hex). Omit for your own profile
         #[arg(long = "pubkey")]
         pubkeys: Vec<String>,
-        /// Search by display name (case-insensitive substring match)
+        /// Search by display name (case-insensitive substring match). Where
+        /// verified profiles are advertised: profile or verified name, by word prefix
         #[arg(long = "name")]
         name: Option<String>,
         /// Scope an exact-name agent lookup to its owner (`me`, hex, or npub)
         #[arg(long = "owner", requires = "name")]
         owner: Option<String>,
+        /// Keep archived identities in `--name` results (marked `"archived": true`).
+        /// `--pubkey` lookups always return and mark them
+        #[arg(long = "include-archived", requires = "name")]
+        include_archived: bool,
     },
     /// Update the current identity's profile
     #[command(name = "set-profile")]
@@ -1698,7 +1924,106 @@ pub enum NotesCmd {
 }
 
 #[derive(Subcommand)]
+pub enum GovCmd {
+    /// Read or publish the community floor
+    #[command(subcommand)]
+    Floor(GovernanceDocumentCmd),
+    /// Read or publish trusted check identities
+    #[command(subcommand)]
+    Trusted(GovernanceDocumentCmd),
+}
+
+#[derive(Subcommand)]
+pub enum GovernanceDocumentCmd {
+    /// Read the signed current head (or authenticated absence)
+    Get,
+    /// Replace the whole document at an exact head
+    Set {
+        /// JSON document file
+        #[arg(long)]
+        file: std::path::PathBuf,
+        /// Current event ID, or 'absent' for first publication
+        #[arg(long)]
+        expected: String,
+    },
+}
+
+#[derive(clap::Args)]
+pub struct RepoGovernanceArgs {
+    /// Exact 30617:<owner-pubkey>:<repository-id> coordinate
+    #[arg(long)]
+    repo: String,
+    #[command(subcommand)]
+    command: GovernanceDocumentCmd,
+}
+
+#[derive(clap::Args)]
+pub struct RepoGrantArgs {
+    /// Exact 30617:<owner-pubkey>:<repository-id> coordinate
+    #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+    repo: Option<String>,
+    /// Every repository in this community you can act in
+    #[arg(long)]
+    all: bool,
+    /// Agent's lowercase hexadecimal public key (you must be its recorded owner)
+    #[arg(long)]
+    agent: String,
+    /// Maximum Git authority (each level includes the levels below it)
+    #[arg(long, value_parser = ["read", "push", "manage"])]
+    git: String,
+    /// Duration such as 30m, 2h, or 7d; omit for no expiry (a floor
+    /// max_grant_seconds requires one within it)
+    #[arg(long = "for")]
+    duration: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub struct RepoRevokeArgs {
+    /// The coordinate the grant covers
+    #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+    repo: Option<String>,
+    /// The grant covers every repository in this community
+    #[arg(long)]
+    all: bool,
+    /// The grant's ID: its granting event ID, as listed
+    #[arg(long)]
+    grant: String,
+}
+
+#[derive(Subcommand)]
 pub enum ReposCmd {
+    /// Read current governance and legacy protection policy with source heads
+    Effective {
+        /// Original repository coordinate (30617:author:name)
+        #[arg(long)]
+        repo: String,
+    },
+    /// Read recorded Git successes and refusals under current repository access
+    Receipts {
+        /// Original repository coordinate (30617:author:name)
+        #[arg(long)]
+        repo: String,
+        /// Exclusive audit sequence cursor from the previous page
+        #[arg(long)]
+        before: Option<i64>,
+        /// Maximum receipts per page (1..200)
+        #[arg(long, default_value_t = 30)]
+        limit: u32,
+    },
+    /// Read or replace additional repository rules
+    Rules(RepoGovernanceArgs),
+    /// Read or replace protected labels (community admin required)
+    Labels(RepoGovernanceArgs),
+    /// Grant your agent Git access to one repository, or every one here
+    Grant(RepoGrantArgs),
+    /// Revoke a grant (its issuer, a repository admin, or for --all a community admin)
+    Revoke(RepoRevokeArgs),
+    /// List live grants that reach a repository
+    Grants {
+        /// Original repository coordinate (30617:author:name)
+        #[arg(long)]
+        repo: String,
+    },
     /// Announce a git repository (NIP-34)
     Create {
         /// Repository identifier: [a-zA-Z0-9._-]{1,64}
@@ -1745,15 +2070,16 @@ pub enum ReposCmd {
     },
     /// Bind (or rebind) one of your repositories to a channel.
     ///
-    /// The `buzz-channel` tag on the announcement is the git ACL: the relay
-    /// authorizes clone/fetch/push by membership in the bound channel. A
-    /// repo announced without it (e.g. by a vanilla NIP-34 client) returns
-    /// 404 for everyone until its author binds it here.
+    /// The relay authorizes clone/fetch/push by membership in the bound
+    /// channel. A repo announced without a `buzz-channel` tag (e.g. by a
+    /// vanilla NIP-34 client) returns 404 for everyone until its author binds
+    /// it here. Moving a bound repo is a governed bind: you must be an admin
+    /// of both its channel and the new one.
     Bind {
         /// Repository identifier (d-tag).
         #[arg(long)]
         id: String,
-        /// Channel UUID to bind. Replaces any existing binding.
+        /// Channel UUID to bind.
         #[arg(long)]
         channel: String,
     },
@@ -2608,15 +2934,16 @@ pub(crate) fn normalize_auth_tag_input(input: &str) -> String {
     trimmed.to_owned()
 }
 
-/// Binds the configured community: `auth` pairs it, anything else builds
-/// the client. A desktop binds the whole community URL, trailing slash
+/// Binds the configured community: `auth` pairs it (`None`: the desktop's
+/// active one), anything else builds the client ([`FALLBACK_RELAY`] for
+/// `None`). A desktop binds the whole community URL, trailing slash
 /// included, so pairing and the credential chain take it as configured; only
 /// requests use the trimmed base, which the client derives. The two steps are parameters so a test can
 /// run them against a fake desktop.
 pub(crate) async fn connect(
-    configured: &str,
+    configured: Option<&str>,
     command: Cmd,
-    pair: impl AsyncFnOnce(AuthCmd, &str) -> Result<(), CliError>,
+    pair: impl AsyncFnOnce(AuthCmd, Option<&str>) -> Result<(), CliError>,
     credentials: impl AsyncFnOnce(&str) -> Result<credentials::Credentials, CliError>,
 ) -> Result<Option<(Cmd, BuzzClient)>, CliError> {
     // Pairing runs before any credential exists.
@@ -2624,6 +2951,7 @@ pub(crate) async fn connect(
         pair(sub, configured).await?;
         return Ok(None);
     }
+    let configured = configured.unwrap_or(FALLBACK_RELAY);
     let credentials = credentials(configured).await?;
     let client = BuzzClient::new(configured.to_owned(), credentials)?;
     Ok(Some((command, client)))
@@ -2652,10 +2980,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
     }
     let explicit_key = settings.private_key.is_some();
     let relay = match cli.relay {
-        Some(relay) => relay,
+        Some(relay) => Some(relay_url(&relay)),
         None => default_relay(&cli.command, explicit_key).await?,
     };
-    let Some((command, client)) = connect(&relay, cli.command, run_auth, async |relay| {
+    let Some((command, client)) = connect(relay.as_deref(), cli.command, run_auth, async |relay| {
         credentials::resolve(settings, relay).await
     })
     .await?
@@ -2667,6 +2995,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Agents(sub) => commands::agents::dispatch(sub, &client).await,
         Cmd::Messages(sub) => commands::messages::dispatch(sub, &client, &cli.format).await,
         Cmd::Channels(sub) => commands::channels::dispatch(sub, &client, &cli.format).await,
+        Cmd::Groups(sub) => commands::groups::dispatch(sub, &client, &cli.format).await,
         Cmd::Canvas(sub) => commands::channels::dispatch_canvas(sub, &client).await,
         Cmd::Sidebar(sub) => commands::sidebar::dispatch(sub, &client).await,
         Cmd::Reactions(sub) => commands::reactions::dispatch(sub, &client).await,
@@ -2680,6 +3009,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Social(sub) => commands::social::dispatch(sub, &client).await,
         Cmd::Notes(sub) => commands::notes::dispatch(sub, &client).await,
         Cmd::Repos(sub) => commands::repos::dispatch(sub, &client).await,
+        Cmd::Gov(sub) => commands::governance::dispatch(sub, &client).await,
         Cmd::Projects(sub) => commands::projects::dispatch(sub, &client).await,
         Cmd::Patches(sub) => commands::patches::dispatch(sub, &client).await,
         Cmd::Issues(sub) => commands::issues::dispatch(sub, &client).await,
@@ -2688,6 +3018,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Upload(sub) => commands::upload::dispatch(sub, &client).await,
         Cmd::Mem(sub) => commands::mem::dispatch(sub, &client).await,
         Cmd::Moderation(sub) => commands::moderation::dispatch(sub, &client, &cli.format).await,
+        Cmd::Raw(sub) => commands::raw::dispatch(sub, &client).await,
         Cmd::Pack(_) | Cmd::Auth(_) => unreachable!("handled above"),
     }
 }
@@ -2775,12 +3106,17 @@ mod tests {
     async fn relay_selection_asks_only_what_a_command_needs() {
         use clap::Parser;
         const INHERITED: &str = "wss://inherited.example/";
-        const DEFAULT: &str = "http://localhost:3000";
         let cases = [
-            ("users get", true, Some(None), DEFAULT),
-            ("auth desktop unpair", false, None, DEFAULT),
-            ("auth desktop pair", false, Some(None), DEFAULT),
-            ("users get", false, Some(Some(INHERITED)), INHERITED),
+            ("users get", true, Some(None), None),
+            ("auth desktop unpair", false, None, None),
+            ("auth desktop pair", false, Some(None), None),
+            (
+                "auth desktop pair",
+                false,
+                Some(Some(INHERITED)),
+                Some(INHERITED),
+            ),
+            ("users get", false, Some(Some(INHERITED)), Some(INHERITED)),
         ];
         for (args, explicit_key, inherited, want) in cases {
             let argv = std::iter::once("buzz").chain(args.split(' '));
@@ -2794,7 +3130,26 @@ mod tests {
             let relay = default_relay_with(&cli.command, explicit_key, inherited, paired)
                 .await
                 .unwrap();
-            assert_eq!(relay, want, "`{args}`");
+            assert_eq!(relay.as_deref(), want, "`{args}`");
+        }
+    }
+
+    /// `--relay` is accepted after the subcommand, and a bare host means
+    /// `https://` while an explicit scheme stays as typed.
+    #[test]
+    fn relay_flag_is_global_and_a_bare_host_means_https() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["buzz", "auth", "desktop", "pair", "--relay", "h.example"])
+            .unwrap();
+        assert_eq!(cli.relay.as_deref(), Some("h.example"));
+        assert_eq!(relay_url("h.example"), "https://h.example");
+        assert_eq!(relay_url("h.example/team"), "https://h.example/team");
+        for kept in [
+            "http://localhost:3000",
+            "ws://h.example",
+            "wss://h.example/",
+        ] {
+            assert_eq!(relay_url(kept), kept);
         }
     }
 
@@ -2840,6 +3195,26 @@ mod tests {
             event.as_str(),
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn messages_search_parses_cursor_and_requires_before_for_before_id() {
+        let search = |extra: &[&str]| {
+            let mut argv = vec!["buzz", "messages", "search", "--author", "x"];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv)
+        };
+        let id = "a".repeat(64);
+        match search(&["--before", "200", "--before-id", &id]).map(|c| c.command) {
+            Ok(Cmd::Messages(MessagesCmd::Search {
+                before, before_id, ..
+            })) => {
+                assert_eq!(before, Some(200));
+                assert_eq!(before_id.as_deref(), Some(id.as_str()));
+            }
+            _ => panic!("messages search should parse --before and --before-id"),
+        }
+        assert!(search(&["--before-id", &id]).is_err());
     }
 
     #[test]
@@ -2917,6 +3292,46 @@ mod tests {
     }
 
     #[test]
+    fn governance_set_requires_explicit_expected_and_repo_alias_works() {
+        assert!(
+            Cli::try_parse_from(["buzz", "gov", "floor", "set", "--file", "floor.json"]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "buzz",
+            "gov",
+            "floor",
+            "set",
+            "--file",
+            "floor.json",
+            "--expected",
+            "absent"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "buzz",
+            "repo",
+            "rules",
+            "--repo",
+            "30617:owner:repo",
+            "get"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "buzz",
+            "repo",
+            "grant",
+            "--repo",
+            "30617:owner:repo",
+            "--agent",
+            "key",
+            "set",
+            "--file",
+            "grant.json"
+        ])
+        .is_err());
+    }
+
+    #[test]
     fn command_inventory_is_stable() {
         let expected_groups: Vec<&str> = vec![
             "agents",
@@ -2927,6 +3342,8 @@ mod tests {
             "emoji",
             "feed",
             "gifs",
+            "gov",
+            "groups",
             "huddles",
             "issues",
             "media",
@@ -2938,6 +3355,7 @@ mod tests {
             "patches",
             "pr",
             "projects",
+            "raw",
             "reactions",
             "repos",
             "sidebar",
@@ -3033,6 +3451,10 @@ mod tests {
             ]
         );
         assert_eq!(
+            names(&cmd, "groups"),
+            vec!["add", "create", "get", "list", "remove", "update"]
+        );
+        assert_eq!(
             names(&cmd, "canvas"),
             vec!["get", "history", "restore", "set"]
         );
@@ -3075,7 +3497,21 @@ mod tests {
         );
         assert_eq!(
             names(&cmd, "repos"),
-            vec!["bind", "create", "default-branch", "get", "list", "protect"]
+            vec![
+                "bind",
+                "create",
+                "default-branch",
+                "effective",
+                "get",
+                "grant",
+                "grants",
+                "labels",
+                "list",
+                "protect",
+                "receipts",
+                "revoke",
+                "rules"
+            ]
         );
         let repos = cmd
             .get_subcommands()
@@ -3121,6 +3557,7 @@ mod tests {
         assert_eq!(names(&cmd, "media"), vec!["get"]);
         assert_eq!(names(&cmd, "upload"), vec!["file"]);
         assert_eq!(names(&cmd, "pack"), vec!["inspect", "validate"]);
+        assert_eq!(names(&cmd, "raw"), vec!["publish", "query"]);
         assert_eq!(
             names(&cmd, "moderation"),
             vec![
@@ -3153,8 +3590,10 @@ mod tests {
             ("patches", 4),
             ("pr", 5),
             ("projects", 8),
+            ("raw", 2),
             ("reactions", 3),
-            ("repos", 6),
+            ("repos", 13),
+            ("gov", 2),
             ("social", 7),
             ("upload", 1),
             ("users", 6),

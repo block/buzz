@@ -18,6 +18,9 @@
 //! RELAY_URL=ws://relay.example.com cargo test --test e2e_relay -- --ignored
 //! ```
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -223,22 +226,43 @@ async fn test_connect_and_authenticate() {
 #[tokio::test]
 #[ignore]
 async fn test_client_submitted_nip43_membership_snapshots_are_rejected() {
-    let url = relay_url();
     let keys = Keys::generate();
     // Prove this actor can submit a normal event so the rejection below is
     // specifically the relay-only invariant, not a broader authorization failure.
     create_test_channel(&keys).await;
-    let forged = EventBuilder::new(Kind::Custom(13_534), "")
-        .tags([Tag::parse(["member", &keys.public_key().to_hex(), "owner"]).unwrap()])
-        .sign_with_keys(&keys)
-        .expect("sign forged membership snapshot");
+    let member = Tag::parse(["member", &keys.public_key().to_hex(), "owner"]).unwrap();
+    assert_relay_only_snapshot_rejected(&keys, 13_534, member).await;
+}
 
-    let mut ws = BuzzTestClient::connect(&url, &keys).await.expect("connect");
+/// NIP-IA's kind:13535 archived-identities list is relay-signed, like the
+/// kind:13534 membership list; a client-signed copy is rejected at ingest.
+#[tokio::test]
+#[ignore]
+async fn test_client_submitted_nip_ia_archive_snapshots_are_rejected() {
+    let keys = Keys::generate();
+    create_test_channel(&keys).await;
+    let archived = Tag::parse(["p", &Keys::generate().public_key().to_hex()]).unwrap();
+    assert_relay_only_snapshot_rejected(&keys, 13_535, archived).await;
+}
+
+/// Submit a `kind` snapshot signed by `keys` over WebSocket and HTTP and
+/// assert that both transports reject it as a relay-only kind.
+async fn assert_relay_only_snapshot_rejected(keys: &Keys, kind: u16, tag: Tag) {
+    let url = relay_url();
+    let forged = EventBuilder::new(Kind::Custom(kind), "")
+        .tags([tag])
+        .sign_with_keys(keys)
+        .expect("sign forged snapshot");
+
+    let mut ws = BuzzTestClient::connect(&url, keys).await.expect("connect");
     let ok = ws
         .send_event(forged.clone())
         .await
         .expect("submit forged snapshot via websocket");
-    assert!(!ok.accepted, "forged WebSocket snapshot must be rejected");
+    assert!(
+        !ok.accepted,
+        "forged WebSocket kind:{kind} snapshot must be rejected"
+    );
     assert_eq!(ok.message, "restricted: relay-only kind");
     ws.disconnect().await.expect("disconnect");
 
@@ -254,7 +278,7 @@ async fn test_client_submitted_nip43_membership_snapshots_are_rejected() {
     let body = response.text().await.expect("read HTTP rejection");
     assert!(
         body.contains("restricted: relay-only kind"),
-        "unexpected HTTP rejection: {body}"
+        "unexpected kind:{kind} HTTP rejection: {body}"
     );
 }
 
@@ -300,6 +324,39 @@ async fn test_invite_mint_and_claim_admits_new_pubkey() {
             .and_then(serde_json::Value::as_str),
         Some("already_member")
     );
+}
+
+/// A never-expiring link mints with a null expiry, admits a joiner, and stops
+/// admitting once revoked by its code.
+#[tokio::test]
+#[ignore]
+async fn test_never_expiring_invite_claims_then_revokes() {
+    let owner = test_owner_keys();
+    seed_relay_owner(&owner).await;
+
+    let mint_response = invite_post(&owner, "/api/invites", r#"{"never_expires":true}"#).await;
+    assert_eq!(mint_response.status(), reqwest::StatusCode::OK);
+    let mint_json: serde_json::Value = mint_response.json().await.expect("mint JSON");
+    assert_eq!(mint_json.get("expires_at"), Some(&serde_json::Value::Null));
+    let code = mint_json
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .expect("mint response includes code");
+    let claim_body = serde_json::json!({ "code": code }).to_string();
+
+    let claim_response = invite_post(&Keys::generate(), "/api/invites/claim", &claim_body).await;
+    assert_eq!(claim_response.status(), reqwest::StatusCode::OK);
+    let claim_json: serde_json::Value = claim_response.json().await.expect("claim JSON");
+    assert_eq!(
+        claim_json.get("status").and_then(serde_json::Value::as_str),
+        Some("joined")
+    );
+
+    let revoke_response = invite_post(&owner, "/api/invites/revoke", &claim_body).await;
+    assert_eq!(revoke_response.status(), reqwest::StatusCode::OK);
+
+    let refused = invite_post(&Keys::generate(), "/api/invites/claim", &claim_body).await;
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
 }
 
 /// Claiming an invite joins the new member to the community's default
@@ -523,6 +580,54 @@ async fn test_send_event_and_receive_via_subscription() {
 
     client_a.disconnect().await.expect("disconnect A");
     client_b.disconnect().await.expect("disconnect B");
+}
+
+/// Live events keep a subscription id that needs JSON escaping.
+#[tokio::test]
+#[ignore]
+async fn test_live_event_keeps_escaped_sub_id() {
+    let url = relay_url();
+    let kind: u16 = 9;
+    let keys = Keys::generate();
+    let channel = create_test_channel(&keys).await;
+    let mut client = BuzzTestClient::connect(&url, &keys).await.expect("connect");
+
+    let sid = sub_id(r#"quote"back\slash"#);
+    let filter = Filter::new()
+        .kind(Kind::Custom(kind))
+        .custom_tags(SingleLetterTag::lowercase(Alphabet::H), [channel.as_str()]);
+    client
+        .subscribe(&sid, vec![filter])
+        .await
+        .expect("subscribe");
+    client
+        .collect_until_eose(&sid, Duration::from_secs(5))
+        .await
+        .expect("EOSE");
+
+    let content = format!("live {}", Uuid::new_v4());
+    let ok = client
+        .send_text_message(&keys, &channel, &content, kind)
+        .await
+        .expect("send");
+    assert!(ok.accepted, "relay rejected event: {}", ok.message);
+
+    match client
+        .recv_event(Duration::from_secs(5))
+        .await
+        .expect("recv")
+    {
+        RelayMessage::Event {
+            subscription_id,
+            event,
+        } => {
+            assert_eq!(subscription_id, sid);
+            assert_eq!(event.content, content);
+        }
+        other => panic!("Expected Event, got {other:?}"),
+    }
+
+    client.disconnect().await.expect("disconnect");
 }
 
 #[tokio::test]

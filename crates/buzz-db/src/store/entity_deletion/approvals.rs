@@ -22,8 +22,8 @@ impl EntityDeletionStore {
     ///
     /// An identical retry is read-only. Another operator adds retained evidence
     /// without restarting the workflow. This store does not authenticate the
-    /// operator: today's dummy CLI accepts self-asserted operator names. Callers
-    /// enabling real deletion must authenticate and authorize the operator.
+    /// operator: the CLI accepts self-asserted operator names. Callers must
+    /// authenticate and authorize the operator.
     pub async fn approve(
         &self,
         id: Uuid,
@@ -45,6 +45,7 @@ impl EntityDeletionStore {
         F: FnOnce(&EntityRequest) -> Result<()> + Send,
     {
         validate_operator(approved_by)?;
+        // scope-lint: manual: only entity_deletion_requests, not a tenant table; {} is columns
         let mut tx = self.pool.begin().await?;
         let request: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
@@ -55,6 +56,15 @@ impl EntityDeletionStore {
         .await?
         .ok_or_else(|| DbError::NotFound(format!("entity deletion request {id}")))?;
         validate(&request)?;
+        if request.is_user_preview() {
+            // Cloned previews carry their original UUID. Legacy standalone previews
+            // have no original and retain their historical approval behavior.
+            if let Some((original, _)) = request.target["read-only:".len()..].split_once('/') {
+                return Err(DbError::DeletionSafety(format!(
+                    "this is a read-only preview; approve original request {original}"
+                )));
+            }
+        }
         let digest = validated_inventory_digest(&request)?;
         if expected_inventory_digest != digest {
             return Err(DbError::DeletionSafety(
@@ -93,6 +103,7 @@ impl EntityDeletionStore {
         if request.status != "inventoried" {
             return Err(DbError::DeletionSafety("request is not inventoried".into()));
         }
+        // scope-lint: manual: updates entity_deletion_requests by id, which is not a tenant table; {} is columns
         let request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "UPDATE entity_deletion_requests
              SET status = 'approved', updated_at = now()

@@ -178,8 +178,9 @@ snapshot loads in `off`, but every `BUZZ_NIP_FI_RESOLVER_*` and
 
 Set `BUZZ_NIP_FI_MODE=shadow`. Each pod now loads the snapshot before any
 listener binds, refreshes it every 30 s, and records what enforce would decide
-without refusing anything. Shadow labels database-source records
-`community="bound"` or `"unmapped"`, never a host.
+without refusing anything in communities whose effective policy is optional;
+stored-Required and cohort communities still enforce. Shadow labels
+database-source records `community="bound"` or `"unmapped"`, never a host.
 
 - Go, held for at least a day of normal traffic:
   - `time() - buzz_nip_fi_binding_snapshot_loaded_timestamp_seconds` stays
@@ -192,15 +193,81 @@ without refusing anything. Shadow labels database-source records
     to deny; `community="unmapped"` comes only from hosts you do not serve.
   - `stage="owner"` counts as would-deny: each is an agent enforce will refuse
     for its token owner.
-- No-go: any of these fails. Return to `off` and investigate.
+- No-go: any of these fails. Stay in `shadow` with
+  `BUZZ_NIP_FI_ENFORCE_PERCENT=0` and investigate; stored-Required
+  communities stay required. Setting `mode=off` is an emergency action only:
+  it suspends NIP-FI for stored-Required communities.
+
+### Staged enforce
+
+To enforce for a growing share of communities before switching the whole relay,
+keep `BUZZ_NIP_FI_MODE=shadow` and set `BUZZ_NIP_FI_ENFORCE_PERCENT`, an integer
+from 0 to 100 (default 0). It is read once at startup, so each change is a
+rollout; a malformed or out-of-range value refuses startup.
+
+- It acts only in `shadow`. In `off` it has no effect, and `enforce` ignores it
+  because every community already enforces.
+- A community stored as Optional enforces when its bucket is below the
+  percentage. The bucket is the SHA-256 digest of the community UUID's 16
+  RFC 4122 bytes, with the digest's first 8 bytes read as a big-endian `u64`,
+  mod 100. The bucket never changes for a community, so raising the
+  percentage only adds communities, and lowering it removes the most recently
+  added ones.
+- A community stored as Required enforces at any percentage.
+- An enforcing community gets the same treatment as a stored-Required one:
+  logins without valid evidence are refused, its NIP-11 document reports
+  `requires_nip_fi: true`, and open sockets without valid evidence are closed.
+  Its stored flag does not change.
+- A required admission, stored Required or inside the cohort, is refused when
+  the receiving pod holds an active deny that covers the assertion: one for
+  the key without `revoke_through`, or one whose `revoke_through` is at or
+  after the assertion's verified `iat`. This deny does not cover an assertion
+  issued after the cutoff; other admission checks still apply. A revocation
+  closes open connections only in `enforce`; in `shadow` an open connection
+  stays until its deadline. Stored-Required communities already behave this
+  way.
+- Denies are stored in PostgreSQL (`nip_fi_disconnects`) and restored on
+  restart, while healthy pods learn of new ones through best-effort Redis
+  pub/sub and can miss one until their next restore. See
+  [Revocation during a deploy](#revocation-during-a-deploy).
+
+Raise the percentage in steps, holding each one for normal traffic.
+
+- Go: the shadow signals keep holding, the `nip-fi enforce deny` lines on log
+  target `buzz_relay::nip_fi_enforce` are only what you expect to deny, and
+  login 503s stay at their shadow baseline.
+- No-go: set `BUZZ_NIP_FI_ENFORCE_PERCENT=0` and investigate.
+
+A rollback is a full rollout too: pods run mixed percentages until it
+finishes. There is no per-community exemption, so removing one community
+means lowering the percentage to its bucket or below, which also drops every
+community in a higher bucket.
 
 ### Enforce
 
-Set `BUZZ_NIP_FI_MODE=enforce`. Watch the same signals, plus the rate of 503
-responses on login.
+Set `BUZZ_NIP_FI_MODE=enforce` and leave `BUZZ_NIP_FI_ENFORCE_PERCENT` at 100.
+It has no effect in `enforce`. Follow
+[Switching shadow → enforce](#switching-shadow--enforce) so shadow-accepted
+disconnects carry over.
+Watch the same signals, plus the rate of 503 responses on login.
 
 - Go: the shadow signals keep holding, and 503s stay at their shadow baseline.
-- No-go: logins return 503 or are refused unexpectedly. Set `mode=off` (below).
+- No-go: logins return 503 or are refused unexpectedly. Set `mode=shadow` and
+  lower `BUZZ_NIP_FI_ENFORCE_PERCENT` to the last known-good value. A mode-only
+  rollback at 100 still requires every community: it restores only the staged
+  revocation behavior, not optional admission. Stored-Required communities stay
+  required either way. Never roll back with `mode=off`: `off` also turns off
+  stored-Required enforcement. In the same rollout, unset
+  `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS` or set it to `false`: `true` is
+  invalid in `shadow` and the pods refuse to start.
+
+  Shadow pods restore active denies from both stores. Those denies still
+  reject admission for stored-Required and remaining cohort communities;
+  optional communities only record the would-deny verdict. Shadow does not
+  close existing sessions. When returning to `enforce`, set
+  `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS=true` and follow
+  [Switching shadow → enforce](#switching-shadow--enforce) again, measuring the
+  bridge-retention interval from the latest shadow pods.
 
 ### Alerts
 
@@ -230,16 +297,143 @@ added, so they usually arrive during normal growth, not at a deploy.
   (8 by default). Concurrent logins for the same host share one lookup, and a
   login waits up to 50 ms for a free slot; how many are shed depends on login
   load across distinct hosts and on lookup latency. In enforce, a shed login
-  gets 503 (`authorization_unavailable`); in shadow it
-  is only recorded as a would-deny.
+  gets 503 (`authorization_unavailable`). In shadow, a shed login for a
+  stored-Required or cohort community also gets 503; for an optional
+  community it is only recorded as a would-deny.
 
 Ways out, in order:
 
 1. Raise `BUZZ_NIP_FI_SNAPSHOT_MAX_ROWS` (up to 10,000,000) or
    `BUZZ_NIP_FI_SNAPSHOT_REFRESH_TIMEOUT_MS` (under 30,000), whichever the
    failure `reason` names, and roll out.
-2. If that cannot land quickly, set `BUZZ_NIP_FI_MODE=off`. `off` loads no
-   snapshot, so pods boot and admit as they did before NIP-FI.
+2. Emergency only, if that cannot land quickly: set `BUZZ_NIP_FI_MODE=off`.
+   `off` loads no snapshot, so pods boot and admit as they did before NIP-FI,
+   which suspends enforcement for stored-Required communities. `shadow` is
+   not a way out because it loads the snapshot too. Coming from `enforce`,
+   unset `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS` or set it to `false` in the
+   same rollout: `true` is invalid outside `enforce` and the pods refuse to
+   start.
+
+## Revocation during a deploy
+
+An accepted `POST /api/nip-fi/disconnect` is written to PostgreSQL
+(`nip_fi_command_replays` and `nip_fi_disconnects`) before the relay answers
+200, while Redis carries cross-pod pub/sub broadcasts only. A pod that starts,
+or that loses its Redis subscription, restores every active entry from
+PostgreSQL before it admits a NIP-FI assertion again. Until then it refuses
+every assertion-bearing connection, so a key revoked just before a deploy
+can't come back in on a fresh pod.
+
+What this covers, and what it does not:
+
+- **Upgrading from Redis-backed deny storage:** older relay builds stored active
+  denies in Redis (`buzz:nip-fi:deny*`) rather than PostgreSQL. Before rolling
+  out this release on an `enforce` or `shadow` fleet, check whether any live
+  denies exist in Redis (`ZCOUNT buzz:nip-fi:deny:<sha256(iss)> (<now_ms> +inf`,
+  plus `shadow-deny`). Repeat that `ZCOUNT` check after the last old pod
+  terminates to catch any disconnect accepted by an old pod during the rolling
+  update. If either check is non-zero, either copy those active entries into
+  `nip_fi_disconnects` (`is_active = true`) or have the issuer re-push active
+  disconnects once all pods are on the new build. Rolling back to a previous
+  Redis-backed build drops denies recorded only in PostgreSQL; re-push active
+  disconnects after any such rollback.
+- **Covered:** pod restarts, Redis restarts, and a pod that loses its Redis
+  subscription or falls behind on it. During a Redis outage, protected
+  admission stays closed because pods cannot hear cross-pod broadcasts, while
+  `POST /api/nip-fi/disconnect` still commits to PostgreSQL, closes local
+  sessions, and returns `200`; remote pods restore and close their matching
+  sessions once pub/sub reconnects.
+- **Not covered:** a pod that stays healthy still learns of a disconnect only
+  through live pub/sub, which is best effort. If a publication never reaches
+  it, that pod neither closes the target's open sessions nor refuses the
+  target at its own admission check until its next restore.
+- **Redis or PostgreSQL down at startup:** if Redis is completely unreachable
+  at boot, the relay exits before it binds, and the process supervisor restarts
+  it. If the restore query from PostgreSQL fails, the pod runs and refuses
+  assertion-bearing connections with `503` (authorization unavailable) until
+  it has restored. Watch `buzz_nip_fi_deny_restore_failures_total{reason}`.
+- **Unreadable deny record:** `reason="unreadable"` means PostgreSQL answered
+  but an active row could not be decoded (for example, an out-of-range
+  `until_secs` or `revoke_through` timestamp written outside the relay). The
+  pod still applies the issuer's other records and closes their sessions, but
+  stays closed until the bad row in `nip_fi_disconnects` is corrected or
+  removed. The warning log names the record; the pod retries restore on its
+  own. A new active disconnect merging over an unreadable stored cutoff also
+  fails with `503` until that row is repaired.
+- **Deny set over capacity on a pod:** if a revocation this pod receives does
+  not fit its `deny_set_capacity`, the pod closes admission the same way and
+  restores until its active entries fit.
+
+### Disconnect responses
+
+- `403` is a replay: this command's `jti` was already used (stored in
+  `nip_fi_command_replays`).
+- `503 deny set full` means the issuer's active deny set (`deny_set_capacity`)
+  or unexpired retained historical disconnect ceiling
+  (`BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER`, default `50000`,
+  counting only rows with `retain_until_secs > now`) is full. Nothing was
+  recorded, so the same command can be retried.
+- `503 authorization unavailable` after a PostgreSQL error means the outcome
+  is unknown. If PostgreSQL committed before the reply was lost, the deny is
+  already stored and its `jti` is used up, so a retry returns `403`. Send a
+  freshly signed command to get a `200`.
+
+### Capacity
+
+`deny_set_capacity` applies to each issuer's active rows across all pods, not
+per pod. `BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER` (default
+`50000`) independently caps unexpired retained historical (`is_active = false`
+and `retain_until_secs > now`) rows per `(mode, issuer)`; expired active rows
+are demoted in place and past-`until` disconnects insert historical rows for
+deferred-action fencing without touching active rows or `deny_set_capacity`. A
+single-leader background pruner removes expired replays and expired historical
+rows once `retain_until_secs` elapses and no pending deferred action depends on
+them.
+
+If a restore doesn't fit a pod's map, the pod stays closed and
+`buzz_nip_fi_deny_restore_failures_total{reason="capacity"}` increases. This
+can happen during the shadow → enforce switch below, when an enforce pod
+restores both namespaces. To recover, either:
+
+- raise `deny_set_capacity` to at least the sum of the issuer's live entries
+  and roll out; or
+- wait for entries to expire (at most one assertion lifetime). The pod retries
+  the restore on its own.
+
+Count live active entries per `(mode, issuer)` in PostgreSQL with:
+
+```sql
+SELECT mode, issuer, COUNT(*)
+FROM nip_fi_disconnects
+WHERE is_active
+  AND (until_secs, until_nanos) > (FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::bigint, 0)
+GROUP BY mode, issuer;
+```
+
+### Switching shadow → enforce
+
+Shadow pods write their accepts under `mode = 'shadow'` in
+`nip_fi_command_replays` and `nip_fi_disconnects`, and enforce pods normally
+read only `mode = 'enforce'`. For the deploy that switches modes, the bridge
+setting `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS=true` makes enforce pods also
+subscribe to the shadow pub/sub channel and restore `mode = 'shadow'` rows.
+It gives disconnects accepted by shadow pods real effect on enforce pods, so
+keep the issuer configuration identical across the switch.
+
+Let `L` be the largest `maximum_assertion_age_seconds + skew_seconds` across
+configured issuers.
+
+1. Deploy this relay version while still in `shadow`.
+2. Wait until the last pod of the previous version has been gone for at least
+   `L`. Older versions stored accepts in Redis (or memory), so this wait lets
+   those expire before anything relies on PostgreSQL alone.
+3. Deploy `BUZZ_NIP_FI_MODE=enforce` with
+   `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS=true`.
+4. Keep the setting until both hold:
+   - the last shadow pod has been gone for at least `L`;
+   - active `mode = 'shadow'` count in `nip_fi_disconnects` is `0` for every
+     configured issuer.
+5. Deploy without the setting.
 
 ## Assertion policy ID change
 
@@ -255,3 +449,67 @@ is only carried on the verified assertion and never compared with a stored ID, s
 admission is unaffected. Anything outside the relay that recorded old policy IDs,
 such as dashboards, log queries or allow-lists, should expect new values after
 the upgrade.
+
+## Send Later (NIP-SL) and NIP-FI deferred actions
+
+### Settings and feature flags
+
+- **Process prerequisite:** `RELAY_PRIVATE_KEY` must be configured so the relay
+  advertises a stable NIP-11 `self` key for signing `kind:30361` status events.
+  Without it, Send Later stays disabled on that pod.
+- **`buzz.relay.scheduled-sends.enabled`** (per-community boolean feature flag,
+  default `false`): enables releasing pending sends and serving the NIP-11
+  `"nip-sl"` extension descriptor (`accepting: false` unless `accepting` is also
+  on).
+- **`buzz.relay.scheduled-sends.accepting`** (per-community boolean feature
+  flag, default `false`): implies `enabled` and accepts new `kind:30360`
+  schedules and edits (`accepting: true`). Turning `accepting` off while
+  keeping `enabled` on drains existing pending sends without accepting new ones.
+- **`BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER`** (default
+  `50000`): caps unexpired retained historical (`is_active = false` and
+  `retain_until_secs > now`) rows in `nip_fi_disconnects` per `(mode, issuer)`
+  so expired history waiting for the pruner never causes a `503 deny set full`.
+  The sweep-gated pruner keeps each disconnect row until
+  `ceil(max(recorded_at, until)) + max(L, 60s) + drift` and thereafter only
+  while a pending `scheduled_sends` row it fences remains in a non-tombstoned
+  community.
+- **Shadow → enforce bridge uniformity:** keep
+  `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS` uniform across the fleet during the
+  shadow → enforce switch so the scheduled-send release leader evaluates the
+  same disconnect namespaces (`enforce` + `shadow`) as pods accepting new
+  schedules.
+- **Session leader TCP keepalives:** `Db::try_lock_session_leader` sets
+  per-session `tcp_keepalives_idle = 15`, `tcp_keepalives_interval = 5`, and
+  `tcp_keepalives_count = 3` (~30 s dead-peer detection) on the detached lock
+  connection. This applies to every `SessionLeader` on the relay (scheduled-send
+  release, search indexer, storage-usage delivery, usage metrics, and NIP-FI
+  store pruner).
+
+### Rollout order
+
+1. Ensure community-deletion skip support for unlisted `community_id` tables
+   (PR #10074) is deployed on every deletion executor before applying migration
+   `0117_scheduled_sends.sql`.
+2. Deploy the PostgreSQL NIP-FI disconnect store release (migration
+   `0114_nip_fi_disconnects.sql`) fleet-wide so every pod answering
+   `POST /api/nip-fi/disconnect` writes durable records to `nip_fi_disconnects`.
+3. Apply `0117_scheduled_sends.sql` and deploy the NIP-SL relay build to every
+   pod before enabling either Send Later feature flag.
+4. Enable `buzz.relay.scheduled-sends.accepting` (or `enabled`) per community.
+
+### Config-off vs. binary rollback
+
+- **Turning Send Later off by config is safe:** setting both
+  `buzz.relay.scheduled-sends.accepting` and `buzz.relay.scheduled-sends.enabled`
+  to `false` (or a feature-flag service outage) stops new schedules and pauses
+  releases while keeping `nip_fi_disconnects` enforcement and author cancels
+  working. Sends whose `[T, T + release_window]` elapses while Send Later is off
+  are not released and end as `missed` once `T + release_window` has passed
+  (without waiting for Send Later to be re-enabled).
+- **Binary rollback below the NIP-FI Postgres disconnect / NIP-SL floor is NOT
+  safe while sends are pending:** processes that do not enforce NIP-FI deferred
+  actions MUST NOT run against storage holding pending rows in
+  `scheduled_sends` (a pre-PR build answering `POST /api/nip-fi/disconnect`
+  would not write `nip_fi_disconnects`, or a pre-PR deletion executor would skip
+  `scheduled_sends`). To stop Send Later quickly during an incident, turn the
+  feature flags off rather than rolling back the relay binary.

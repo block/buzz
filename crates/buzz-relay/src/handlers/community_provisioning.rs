@@ -2,18 +2,9 @@
 //!
 //! ## Authorization: operator, not owner
 //!
-//! Every other admin surface in this relay is community-scoped — the sender's
-//! role is looked up in `relay_members (community_id, pubkey)` for the
-//! host-resolved tenant. Community *creation* cannot work that way: its effect
-//! is the creation of tenancy itself, so the authorizing identity must sit
-//! above tenants. The gate here is the deployment-level
-//! `RELAY_OPERATOR_PUBKEYS` allowlist (see `Config::relay_operator_pubkeys`).
-//! An empty allowlist (the default) disables provisioning entirely.
-//!
-//! The public surface is `POST /operator/communities`, authenticated by NIP-98
-//! and gated by the deployment-level `RELAY_OPERATOR_PUBKEYS` allowlist. The
-//! endpoint is intentionally outside the Nostr event ingest data plane: no
-//! relay-membership bypass, no special event kind, no storage or fan-out.
+//! Community creation spans tenants. The operator HTTP handler verifies the
+//! NIP-98 request and requires an explicit deployment operator grant before
+//! passing the authorized signer to provisioning.
 //!
 //! ## Request shape
 //!
@@ -25,6 +16,7 @@
 //! rotate ownership only while the community is active and has no durable
 //! deletion intent. Archive freezes ownership.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +43,9 @@ pub struct ProvisionCommunityRequest {
     /// Initial policy for an atomic create only; absent/null preserves legacy behavior.
     #[serde(default)]
     pub initial_requires_nip_fi: Option<bool>,
+    /// Initial members-only admission for an atomic create only.
+    #[serde(default)]
+    pub initial_require_relay_membership: Option<bool>,
 }
 
 /// JSON response from `POST /operator/communities`.
@@ -69,6 +64,9 @@ pub struct ProvisionCommunityResponse {
     /// Current stored policy, present for the create-only writer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requires_nip_fi: Option<bool>,
+    /// Current members-only admission, present for the create-only writer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_relay_membership: Option<bool>,
 }
 
 pub(crate) fn validate_pubkey_hex(value: &str) -> Option<String> {
@@ -233,31 +231,18 @@ pub(crate) fn record_binding_creation(
 /// The caller is an HTTP operator endpoint, not the Nostr event ingest path.
 /// That keeps the tenant data-plane fences unchanged: no relay-membership
 /// bypass, no special event kind, no command routed ahead of moderation/write
-/// blocks. The endpoint authenticates its NIP-98 signer first, then passes the
-/// signer here for the deployment-level `RELAY_OPERATOR_PUBKEYS` allowlist.
+/// blocks. The operator endpoint supplies the authorized signer for the audit log.
 ///
 /// Idempotency and owner semantics: the request is idempotent on the host row
 /// (re-sending it never duplicates a community). Initial owner bootstrap still
 /// converges after a partial create, but rotating an existing owner requires an
 /// active, non-archived community with no non-aborted deletion request.
-pub async fn provision_community(
+pub(crate) async fn provision_community(
     state: &Arc<AppState>,
-    operator_pubkey: &nostr::PublicKey,
+    operator: &crate::api::operator::AuthorizedOperator,
     request: ProvisionCommunityRequest,
 ) -> Result<ProvisionCommunityResponse, String> {
-    let operator_hex = operator_pubkey.to_hex();
-
-    // Operator gate. Deliberately NOT a relay_members lookup: provisioning
-    // authority spans tenants and lives in deployment config only. Empty
-    // allowlist → everyone is rejected (fail closed).
-    if !state
-        .config
-        .relay_operator_pubkeys
-        .iter()
-        .any(|pk| pk == &operator_hex)
-    {
-        return Err("actor not authorized: not a relay operator".to_string());
-    }
+    let operator_hex = operator.to_hex();
 
     if request.initial_requires_nip_fi.is_some() && !request.create_only {
         return Err(
@@ -265,7 +250,21 @@ pub async fn provision_community(
                 .to_owned(),
         );
     }
+    if request.initial_require_relay_membership.is_some() && !request.create_only {
+        return Err("initial_policy_requires_create_only: \
+            initial_require_relay_membership requires create_only"
+            .to_owned());
+    }
+    let require_relay_membership = request.initial_require_relay_membership.unwrap_or(false);
+    if require_relay_membership && state.config.relay_private_key.is_none() {
+        return Err(
+            "relay_key_required: members-only communities need a stable relay key".to_owned(),
+        );
+    }
     validate_host(&request.host)?;
+    if !crate::single_community::serves_host(&state.config, &request.host) {
+        return Err("community_creation_disabled".to_owned());
+    }
     let nip_fi_policy = state.config.nip_fi_provision_binding.as_ref();
     // Unbound either way: `issuers_for_new_host` binds nothing on a reserved host.
     let nip_fi_issuers =
@@ -282,6 +281,9 @@ pub async fn provision_community(
         .transpose()?;
 
     if request.create_only {
+        if !state.config.multi_community_relay {
+            return Err("community_creation_disabled".to_string());
+        }
         if nip_fi_policy.is_some_and(|policy| policy.is_reserved(&request.host)) {
             return Err(buzz_auth::BindRefusal::ReservedHost.to_string());
         }
@@ -291,10 +293,12 @@ pub async fn provision_community(
         let write = state
             .db
             .create_community_with_owner_and_nip_fi_policy(
+                Scope::Fleet,
                 &request.host,
                 owner_hex,
                 nip_fi_issuers,
                 request.initial_requires_nip_fi.unwrap_or(false),
+                require_relay_membership,
                 &state.relay_keypair,
             )
             .await
@@ -334,17 +338,33 @@ pub async fn provision_community(
             status: if record.created { "created" } else { "existed" },
             owner_pubkey: initial_owner,
             requires_nip_fi: Some(record.requires_nip_fi),
+            require_relay_membership: Some(record.require_relay_membership),
         });
     }
 
     // Legacy convergence mode remains available to deployment operators and
     // startup tooling. Clients provisioning on behalf of end users must use
     // create_only so an existing owner can never be rotated by a create race.
-    let record = state
-        .db
-        .ensure_configured_community_with_nip_fi_issuers(&request.host, nip_fi_issuers)
-        .await
-        .map_err(|e| format!("failed to create community: {e}"))?;
+    let record = if state.config.multi_community_relay {
+        state
+            .db
+            .ensure_configured_community_with_nip_fi_issuers(
+                Scope::Fleet,
+                &request.host,
+                nip_fi_issuers,
+            )
+            .await
+            .map_err(|e| format!("failed to create community: {e}"))?
+    } else {
+        // Never call an inserting ensure/upsert after an existence check: the
+        // disabled path must be unable to create even if the host disappears.
+        state
+            .db
+            .existing_configured_community(Scope::Fleet, &request.host)
+            .await
+            .map_err(|e| format!("failed to create community: {e}"))?
+            .ok_or_else(|| "community_creation_disabled".to_string())?
+    };
     state.invalidate_community_host(&TenantContext::resolved(record.id, &record.host));
     if record.created {
         record_binding_creation(
@@ -357,7 +377,7 @@ pub async fn provision_community(
     if let Some(owner_hex) = &initial_owner {
         let write = state
             .db
-            .provision_owner(record.id, owner_hex, &state.relay_keypair)
+            .provision_owner(Scope::Home(record.id), owner_hex, &state.relay_keypair)
             .await
             .map_err(|e| format!("community provisioned but owner bootstrap failed: {e}"))?;
         match write.outcome {
@@ -389,6 +409,7 @@ pub async fn provision_community(
         status: if record.created { "created" } else { "existed" },
         owner_pubkey: initial_owner,
         requires_nip_fi: None,
+        require_relay_membership: None,
     })
 }
 
@@ -403,7 +424,7 @@ pub async fn ensure_deployment_community(
         return Ok(None);
     }
     let issuers = policy.map_or(&[][..], |policy| policy.issuers_for_new_host(host));
-    db.ensure_configured_community_for_bootstrap(host, issuers)
+    db.ensure_configured_community_for_bootstrap(Scope::Fleet, host, issuers)
         .await
         .map(Some)
 }
@@ -430,7 +451,7 @@ pub async fn verify_reserved_hosts_unbound(
     policy: &buzz_auth::ProvisionBindingPolicy,
 ) -> Result<(), ReservedHostsError> {
     let bound = db
-        .nip_fi_bound_hosts(&policy.reserved_hosts())
+        .nip_fi_bound_hosts(Scope::Fleet, &policy.reserved_hosts())
         .await
         .map_err(ReservedHostsError::Check)?;
     if bound.is_empty() {

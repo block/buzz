@@ -7,6 +7,7 @@ use buzz_core::{
     TenantContext,
 };
 use buzz_db::artifact_sync::{Candidate, Position, PAGE_ROWS};
+use buzz_db::Scope;
 use chrono::{DateTime, Duration, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
@@ -156,7 +157,7 @@ async fn execute(
     }
     let (now, policy) = state
         .db
-        .artifact_sync_boundary(tenant.community())
+        .artifact_sync_boundary(Scope::Home(tenant.community()))
         .await
         .map_err(db_error)?;
     if request.action.as_deref() == Some("current") {
@@ -255,7 +256,7 @@ async fn execute(
     let candidates = state
         .db
         .artifact_sync_candidates(
-            tenant.community(),
+            crate::handlers::artifact_sync::query_scope(tenant.community(), &parsed),
             reader.as_bytes(),
             token.since,
             token.at,
@@ -317,7 +318,7 @@ async fn execute(
     }
     let (_, final_policy) = state
         .db
-        .artifact_sync_boundary(tenant.community())
+        .artifact_sync_boundary(Scope::Home(tenant.community()))
         .await
         .map_err(db_error)?;
     if final_policy != token.policy {
@@ -347,7 +348,12 @@ async fn current(
 ) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
     let events = state
         .db
-        .artifact_sync_current(tenant.community(), reader.as_bytes(), query, ids)
+        .artifact_sync_current(
+            crate::handlers::artifact_sync::query_scope(tenant.community(), query),
+            reader.as_bytes(),
+            query,
+            ids,
+        )
         .await
         .map_err(db_error)?;
     let mut by_id = HashMap::new();

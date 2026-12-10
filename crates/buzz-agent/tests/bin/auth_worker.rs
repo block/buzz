@@ -49,6 +49,9 @@
 //! Result JSON: `{ "result": "ok"|"<error_code>", "bearer": <string|null>,
 //! "launches": <u64> }`.
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;

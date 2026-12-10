@@ -5,11 +5,17 @@
 ```bash
 just test-unit          # unit tests — no infrastructure needed
 just test               # unit + integration (starts Docker if needed)
+just test-search        # Postgres FTS + OpenSearch tests (auto-starts Postgres & OpenSearch)
+just test-postgres      # full PostgreSQL-backed lane (auto-starts Docker services)
 ```
 
 `just test` runs unit tests plus integration tests against Postgres and Redis
-(started automatically if not already running). Neither task runs the E2E suites in
-`buzz-test-client` — those are marked `#[ignore]` and require a running relay:
+(started automatically if not already running). `just test-search` and
+`just test-postgres` run the isolated per-test-database PostgreSQL lane
+(requiring `cargo-nextest` and `psql`/`createdb`/`dropdb`; on macOS,
+`brew install libpq` is detected automatically). Neither `just test-unit` nor
+`just test` runs the E2E suites in `buzz-test-client` — those are marked
+`#[ignore]` and require a running relay:
 
 ```bash
 # Start a relay first (see below), then:
@@ -416,9 +422,11 @@ out of the box with `just setup` or `just relay`. Common overrides:
 | `DATABASE_URL`                    | Local PostgreSQL database `buzz` (development default) | |
 | `REDIS_URL`                       | `redis://localhost:6379`    | |
 | `BUZZ_REQUIRE_AUTH_TOKEN`       | `false`                     | When true, REST requires NIP-98 (no `X-Pubkey` fallback) |
-| `BUZZ_REQUIRE_RELAY_MEMBERSHIP` | `false`                     | When true, only pubkeys in `relay_members` can connect |
+| `BUZZ_REQUIRE_RELAY_MEMBERSHIP` | `false`                     | When true, only pubkeys in `relay_members` can connect to any community; an operator can also close one community with the membership-policy route |
 | `BUZZ_DRAIN_JITTER_MS`          | `0` (off)                   | Per-connection upper bound, in ms, for the random delay before each live WebSocket gets its `1012 Service Restart` close on graceful shutdown. `0` closes every socket at once (the previous behavior). A positive value spreads closes uniformly over `[1, value]` ms to avoid a reconnect thundering herd on rolling deploys. Values above `20000` are capped to `20000` (`MAX_DRAIN_JITTER_MS`) to leave close-frame delivery headroom under the relay's 30s hard-drain timeout. Empty or whitespace-only is treated as unset (off); a non-integer fails startup loudly. |
 | `BUZZ_AUDIT_ENABLED`            | `true`                      | Tamper-evident event/media audit log. Set `false`/`0`/`off` to skip its DB pool and writes. Does not disable the separate moderation audit trail. |
+| `BUZZ_GROUPS_ENABLED`           | `true`                      | Group creation (`channel_type = group`, NOSTR.md Groups). Set `false` to refuse group creates and leave `buzz-groups` out of NIP-11; existing groups keep every group rule. |
+| `BUZZ_WORKFLOW_AGENT_MENTIONS`  | `any`                       | `owner` turns on owner-only agent mentions: only runs the owner or a timer started can direct agents. Any value other than `any` or `owner` fails startup. See [docs/operator-workflow-agent-mentions.md](docs/operator-workflow-agent-mentions.md). |
 | `BUZZ_AUTO_MIGRATE`             | `false`                     | Opt in with `true`/`1`/`yes`/`on` to run embedded SQLx migrations on relay startup |
 | `RELAY_OWNER_PUBKEY`              | unset                       | Bootstrapped as `owner` in `relay_members` at first start |
 | `BUZZ_ALLOW_NIP_OA_AUTH`        | `false`                     | Enable NIP-OA owner attestation for membership |
@@ -448,4 +456,4 @@ CLI-side, only two matter for testing:
 | ACP agent ignores all events | `BUZZ_ACP_RESPOND_TO=owner-only` (default) with no owner configured | Set `BUZZ_ACP_RESPOND_TO=anyone` for testing |
 | ACP logs `discovered 0 channel(s)` / `no channel subscriptions resolved` | Agent identity isn't a member of any channel | `buzz channels add-member --channel "$CHANNEL" --pubkey "$AGENT_PUBKEY" --role member` from another identity |
 | `GOOSE_MODE` warning, agent hangs | Not set | `export GOOSE_MODE=auto` |
-| Tests pass locally but CI fails | Forgot to run `just ci` | `just ci` runs the gate (fmt, clippy, unit tests, desktop/web builds) |
+| Tests pass locally but CI fails | Forgot to run `just ci` | `just ci` runs the gate (fmt, clippy, unit tests, web build) |

@@ -4,16 +4,76 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use crate::{observability, AdmittedTx, Db, Result};
+use crate::{observability, CommunityTx, Db, Result, Scope};
 
-pub(super) fn event_id(value: &str) -> Option<Vec<u8>> {
-    if value.len() != 64 || value.bytes().any(|b| !b.is_ascii_hexdigit()) {
-        return None;
-    }
-    hex::decode(value).ok()
+/// `carry_unread` intents ignored because the person's carryover had already
+/// closed. Each one is a scope that NIP-RS showed unread and the relay does
+/// not: a client that let another intent ahead of its carryover, a late
+/// retry, or a second device upgrading after the first.
+const CARRY_AFTER_CLOSE: &str = "buzz_db_activity_carry_unread_after_close_total";
+
+/// An intent's ids, decoded before any database work: a malformed one is
+/// `invalid`, never `blocked`, and takes no lock.
+struct Operands {
+    /// The thread root, empty for a channel timeline.
+    root: Vec<u8>,
+    /// What the intent changes.
+    op: Op,
 }
 
-pub(super) async fn deadlines(conn: &mut PgConnection) -> Result<()> {
+/// An intent's change, with the message it names, if it names one.
+enum Op {
+    At(At),
+    Unread,
+    Carry,
+    State(ReadState),
+}
+
+/// An intent that names a message: what it does, and the message's id.
+struct At {
+    what: AtMessage,
+    id: [u8; 32],
+}
+
+/// What an intent that names a message does with it.
+#[derive(Clone, Copy)]
+enum AtMessage {
+    /// `mark_through`.
+    Through,
+    /// `mark_read`.
+    Read,
+    /// `mark_unread` with a `message_id`.
+    UnreadFrom,
+}
+
+fn operands(intent: &ReadIntent) -> Option<Operands> {
+    let root = match &intent.target().root_id {
+        Some(root) => parse_event_id(root)?.to_vec(),
+        None => Vec::new(),
+    };
+    let at = |what, id: &str| {
+        Some(Op::At(At {
+            what,
+            id: parse_event_id(id)?,
+        }))
+    };
+    let op = match intent {
+        ReadIntent::MarkThrough { message_id, .. } => at(AtMessage::Through, message_id)?,
+        ReadIntent::MarkRead { message_id, .. } => at(AtMessage::Read, message_id)?,
+        ReadIntent::MarkUnread {
+            message_id: Some(message_id),
+            ..
+        } => at(AtMessage::UnreadFrom, message_id)?,
+        ReadIntent::MarkUnread {
+            message_id: None, ..
+        } => Op::Unread,
+        ReadIntent::CarryUnread { .. } => Op::Carry,
+        ReadIntent::SetState { state, .. } => Op::State(*state),
+    };
+    Some(Operands { root, op })
+}
+
+pub(crate) async fn deadlines(conn: &mut PgConnection) -> Result<()> {
     sqlx::query("SET LOCAL statement_timeout = '2000ms'")
         .execute(&mut *conn)
         .await?;
@@ -23,30 +83,28 @@ pub(super) async fn deadlines(conn: &mut PgConnection) -> Result<()> {
     Ok(())
 }
 
-/// Start the account if this is the actor's first read intent, then serialize
-/// private frontier writes, never shared conversation rows.
-pub(super) async fn lock_account(
-    tx: &mut AdmittedTx,
+/// Take the person's account row, starting the account if this is their
+/// first personal write. Returns the next value of their change counter and
+/// whether their NIP-RS carryover is still open: they have made no mark or
+/// unread here, and a `set_state` of any kind leaves it open. Holding the row
+/// serializes the person's own writes, never shared conversation rows, so
+/// counter order is commit order.
+async fn lock_account(
+    tx: &mut CommunityTx,
     community: CommunityId,
     actor: &[u8],
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO personal_read_accounts (community_id,actor,started_at) VALUES ($1,$2,now())
-        ON CONFLICT (community_id,actor) DO UPDATE SET started_at=now()
-        WHERE personal_read_accounts.started_at IS NULL",
-    )
-    .bind(community.as_uuid())
-    .bind(actor)
-    .execute(tx.conn())
-    .await?;
-    sqlx::query(
-        "SELECT actor FROM personal_read_accounts WHERE community_id=$1 AND actor=$2 FOR UPDATE",
+) -> Result<(i64, bool)> {
+    Ok(sqlx::query_as(
+        "INSERT INTO personal_read_accounts AS a (community_id,actor,started_at,seq)
+         VALUES ($1,$2,now(),1)
+         ON CONFLICT (community_id,actor) DO UPDATE
+         SET started_at=COALESCE(a.started_at, now()), seq=a.seq+1
+         RETURNING seq, carry_closed_at IS NULL",
     )
     .bind(community.as_uuid())
     .bind(actor)
     .fetch_one(tx.conn())
-    .await?;
-    Ok(())
+    .await?)
 }
 
 /// Resource access is independent of roster membership. Do not row-lock shared
@@ -86,6 +144,8 @@ struct Message {
     id: Vec<u8>,
     received_at: DateTime<Utc>,
     root: Option<Vec<u8>>,
+    /// A depth-1 reply broadcast to the channel: part of both timelines.
+    broadcast: bool,
 }
 
 /// A channel event and its canonical ancestry. `kinds` bounds the lookup: an
@@ -98,7 +158,8 @@ async fn message(
     kinds: Option<&[i32]>,
 ) -> Result<Option<Message>> {
     let row = sqlx::query(
-        "SELECT e.id, e.received_at, e.tags, tm.root_event_id
+        "SELECT e.id, e.received_at, e.tags, tm.root_event_id,
+             COALESCE(tm.depth = 1 AND tm.broadcast, false) AS broadcast
          FROM events e LEFT JOIN thread_metadata tm ON tm.community_id=e.community_id
              AND tm.event_created_at=e.created_at AND tm.event_id=e.id AND tm.channel_id=e.channel_id
          WHERE e.community_id=$1 AND e.channel_id=$2 AND e.id=$3
@@ -123,113 +184,361 @@ async fn message(
             id,
             received_at,
             root,
+            broadcast: row.try_get("broadcast")?,
         })
     })
     .transpose()
 }
 
-pub(super) async fn valid_target(
-    conn: &mut PgConnection,
+/// Whose write this is, and what `lock_account` read for it.
+#[derive(Clone, Copy)]
+struct Account<'a> {
     community: CommunityId,
-    actor: &[u8],
-    target: &ReadTarget,
-) -> Result<Option<Vec<u8>>> {
-    let root = match &target.root_id {
-        Some(root) => match event_id(root) {
-            Some(id) => id,
-            None => return Ok(None),
-        },
-        None => Vec::new(),
-    };
-    if !access(conn, community, actor, target.channel_id).await? {
-        return Ok(None);
+    actor: &'a [u8],
+    /// The value of their change counter this write takes.
+    seq: i64,
+    /// Whether their NIP-RS carryover is still open.
+    carry_open: bool,
+}
+
+/// What an intent changes: a channel's timeline, or one thread of it (`root`
+/// is empty for the timeline).
+#[derive(Clone, Copy)]
+struct Context<'a> {
+    channel: Uuid,
+    root: &'a [u8],
+}
+
+impl Context<'_> {
+    /// Whether the message is one of the context's own: a channel's
+    /// top-level message or broadcast reply, or a thread's root or reply.
+    fn holds(&self, msg: &Message) -> bool {
+        let root = self.root;
+        if root.is_empty() {
+            let is_reply = msg.root.as_ref().is_some_and(|r| r != &msg.id);
+            return !is_reply || msg.broadcast;
+        }
+        msg.id == root || msg.root.as_deref() == Some(root)
+    }
+}
+
+/// Whether the person may change the context: a channel they can access, and
+/// for a thread, a root of that channel.
+async fn valid_target(
+    conn: &mut PgConnection,
+    account: Account<'_>,
+    context: Context<'_>,
+) -> Result<bool> {
+    let Account {
+        community, actor, ..
+    } = account;
+    let Context { channel, root } = context;
+    if !access(conn, community, actor, channel).await? {
+        return Ok(false);
     }
     if !root.is_empty() {
         // Deleted roots still own living replies, and so do roots of a kind
         // that is never unread itself (a diff). Validate actual ancestry, not
         // absence of metadata: a missing index row is not a top-level proof.
-        let Some(msg) = message(conn, community, target.channel_id, &root, None).await? else {
-            return Ok(None);
+        let Some(msg) = message(conn, community, channel, root, None).await? else {
+            return Ok(false);
         };
         if msg.root.as_ref().is_some_and(|r| r != &msg.id) {
-            return Ok(None);
+            return Ok(false);
         }
     }
-    Ok(Some(root))
+    Ok(true)
 }
 
-/// Advance a monotone frontier. The anchor ID follows the greatest arrival;
-/// an equal arrival keeps the existing anchor.
-async fn frontier(
-    tx: &mut AdmittedTx,
-    community: CommunityId,
-    actor: &[u8],
-    target: &ReadTarget,
-    root: &[u8],
-    msg: &Message,
+/// What an applied intent does to the context's row.
+enum Change<'a> {
+    /// Advance through a message and clear a manual unread.
+    Through(&'a Message),
+    Unread,
+    State(ReadState),
+    /// Stamp the row with the counter only, so `since` reports a change
+    /// made beside it (a mention read on its own).
+    Touch,
+}
+
+/// Write the person's row for a context, stamped with their counter. A read
+/// position only advances: the anchor follows the greatest arrival, and an
+/// equal arrival keeps the existing anchor.
+async fn write(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    context: Context<'_>,
+    change: Change<'_>,
 ) -> Result<()> {
+    let (through, unread, state) = match change {
+        Change::Through(msg) => (Some(msg), Some(false), None),
+        Change::Unread => (None, Some(true), None),
+        Change::State(state) => (None, None, Some(state.as_str())),
+        Change::Touch => (None, None, None),
+    };
     sqlx::query(
-        "INSERT INTO personal_read_frontiers
-         (community_id, actor, channel_id, root_id, through_timestamp, through_message_id)
-         VALUES ($1,$2,$3,$4,$5,$6)
+        "INSERT INTO personal_read_frontiers AS f
+         (community_id, actor, channel_id, root_id, through_timestamp, through_message_id,
+            marked_unread, state, seq)
+         VALUES ($1,$2,$3,$4,$5,$6,COALESCE($7,false),COALESCE($8,'default'),$9)
          ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE
-         SET through_timestamp=GREATEST(personal_read_frontiers.through_timestamp, EXCLUDED.through_timestamp),
-            through_message_id=CASE
-                WHEN EXCLUDED.through_timestamp > personal_read_frontiers.through_timestamp
-                THEN EXCLUDED.through_message_id ELSE personal_read_frontiers.through_message_id END",
-    ).bind(community.as_uuid()).bind(actor).bind(target.channel_id).bind(root)
-        .bind(msg.received_at).bind(&msg.id)
-        .execute(tx.conn()).await?;
+         SET through_message_id=CASE
+                WHEN EXCLUDED.through_timestamp > COALESCE(f.through_timestamp,'-infinity')
+                THEN EXCLUDED.through_message_id ELSE f.through_message_id END,
+            through_timestamp=GREATEST(f.through_timestamp, EXCLUDED.through_timestamp),
+            marked_unread=COALESCE($7, f.marked_unread),
+            state=COALESCE($8, f.state),
+            seq=EXCLUDED.seq",
+    )
+    .bind(account.community.as_uuid())
+    .bind(account.actor)
+    .bind(context.channel)
+    .bind(context.root)
+    .bind(through.map(|msg| msg.received_at))
+    .bind(through.map(|msg| msg.id.as_slice()))
+    .bind(unread)
+    .bind(state)
+    .bind(account.seq)
+    .execute(tx.conn())
+    .await?;
     Ok(())
 }
 
-pub(super) async fn apply(
-    tx: &mut AdmittedTx,
+/// "Mark unread from here": the read position moves back to the instant
+/// before the message's arrival, and the context is flagged unread. It only
+/// moves back, so nothing before the message is read by it: a position
+/// already earlier, or never set, stays as it is. Messages that share its
+/// arrival stamp are unread with it, as they are read with it. Mentions read
+/// on their own from that message on are unread again.
+async fn before(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    context: Context<'_>,
+    msg: &Message,
+) -> Result<()> {
+    let position = msg.received_at - chrono::Duration::microseconds(1);
+    sqlx::query(
+        "INSERT INTO personal_read_frontiers AS f
+         (community_id, actor, channel_id, root_id, through_timestamp, through_message_id,
+            marked_unread, seq)
+         VALUES ($1,$2,$3,$4,NULL,NULL,true,$6)
+         ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE
+         SET through_message_id=CASE WHEN f.through_timestamp > $5
+                THEN NULL ELSE f.through_message_id END,
+            through_timestamp=CASE WHEN f.through_timestamp > $5
+                THEN $5 ELSE f.through_timestamp END,
+            marked_unread=true, seq=EXCLUDED.seq",
+    )
+    .bind(account.community.as_uuid())
+    .bind(account.actor)
+    .bind(context.channel)
+    .bind(context.root)
+    .bind(position)
+    .bind(account.seq)
+    .execute(tx.conn())
+    .await?;
+    // The mentions of the messages `anchor` accepts for this context: a
+    // channel's top-level messages and broadcast replies, or a thread's root
+    // and its replies.
+    sqlx::query(
+        "UPDATE event_mentions m SET read_at=NULL
+         WHERE m.community_id=$1 AND m.pubkey_hex=$2 AND m.received_at >= $3
+            AND m.channel_id=$4 AND m.read_at IS NOT NULL
+            AND CASE WHEN $5 = ''::bytea
+                THEN m.root_id IS NULL OR EXISTS (
+                    SELECT 1 FROM thread_metadata tm
+                    WHERE tm.community_id=m.community_id
+                        AND tm.event_created_at=m.event_created_at
+                        AND tm.event_id=m.event_id AND tm.channel_id=m.channel_id
+                        AND tm.depth=1 AND tm.broadcast)
+                ELSE m.root_id=$5 OR m.event_id=$5 END",
+    )
+    .bind(account.community.as_uuid())
+    .bind(hex::encode(account.actor))
+    .bind(msg.received_at)
+    .bind(context.channel)
+    .bind(context.root)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
+/// Read one mention of the person on its own. Whether anything changed.
+async fn read_mention(tx: &mut CommunityTx, account: Account<'_>, msg: &Message) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE event_mentions SET read_at=now()
+         WHERE community_id=$1 AND pubkey_hex=$2 AND event_id=$3 AND read_at IS NULL",
+    )
+    .bind(account.community.as_uuid())
+    .bind(hex::encode(account.actor))
+    .bind(msg.id.as_slice())
+    .execute(tx.conn())
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Whether the person's list shows this thread: they muted, flagged or
+/// followed it, or were part of it within the horizon. The same test as the
+/// list's and `since`'s removed threads.
+async fn thread_listed(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    context: Context<'_>,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM personal_read_frontiers f
+            WHERE f.community_id=$1 AND f.actor=$2 AND f.channel_id=$3 AND f.root_id=$4
+               AND (f.state<>'default' OR f.marked_unread
+                    OR COALESCE(f.engaged_at >= now() - make_interval(secs => $5), false)))",
+    )
+    .bind(account.community.as_uuid())
+    .bind(account.actor)
+    .bind(context.channel)
+    .bind(context.root)
+    .bind(crate::store::activity::HORIZON_SECONDS as f64)
+    .fetch_one(tx.conn())
+    .await?)
+}
+
+/// An eligible message of the context: a channel's timeline message, or a
+/// thread's root or reply.
+async fn anchor(
+    conn: &mut PgConnection,
     community: CommunityId,
-    actor: &[u8],
+    context: Context<'_>,
+    id: &[u8],
+) -> Result<Option<Message>> {
+    let msg = message(conn, community, context.channel, id, Some(&ELIGIBLE_KINDS)).await?;
+    Ok(msg.filter(|msg| context.holds(msg)))
+}
+
+/// Close the carryover on the person's first mark or unread. A `set_state` of
+/// any kind leaves it open.
+async fn close_carry(tx: &mut CommunityTx, account: Account<'_>) -> Result<()> {
+    sqlx::query(
+        "UPDATE personal_read_accounts SET carry_closed_at=now()
+         WHERE community_id=$1 AND actor=$2 AND carry_closed_at IS NULL",
+    )
+    .bind(account.community.as_uuid())
+    .bind(account.actor)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
+async fn apply(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
     intent: &ReadIntent,
+    operands: &Operands,
 ) -> Result<IntentOutcome> {
-    match intent {
-        ReadIntent::MarkThrough { target, message_id } => {
-            let Some(id) = event_id(message_id) else {
-                return Ok(IntentOutcome::Invalid);
-            };
-            let Some(root) = valid_target(tx.conn(), community, actor, target).await? else {
-                return Ok(IntentOutcome::Blocked);
-            };
-            let Some(msg) = message(
-                tx.conn(),
-                community,
-                target.channel_id,
-                &id,
-                Some(&ELIGIBLE_KINDS),
-            )
-            .await?
-            else {
-                return Ok(IntentOutcome::Blocked);
-            };
-            let is_reply = msg.root.as_ref().is_some_and(|r| r != &msg.id);
-            if (root.is_empty() && is_reply)
-                || (!root.is_empty() && msg.id != root && msg.root.as_ref() != Some(&root))
-            {
-                return Ok(IntentOutcome::Blocked);
-            }
-            frontier(tx, community, actor, target, &root, &msg).await?;
+    let outcome = apply_one(tx, account, intent, operands).await?;
+    // A state change leaves it open: moving mutes over is the client's other
+    // one-time startup step, and a later carry cannot undo a mute (a muted
+    // scope never shows unread).
+    let closes_carry = account.carry_open
+        && outcome == IntentOutcome::Applied
+        && !matches!(
+            intent,
+            ReadIntent::CarryUnread { .. } | ReadIntent::SetState { .. }
+        );
+    if closes_carry {
+        close_carry(tx, account).await?;
+    }
+    Ok(outcome)
+}
+
+/// Reads one mention on its own. A thread the person's list does not show
+/// stamps the conversation instead, which is always listed, so `since`
+/// reports the change and never a thread it did not list as removed.
+async fn mark_read(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    context: Context<'_>,
+    msg: &Message,
+) -> Result<IntentOutcome> {
+    if !read_mention(tx, account, msg).await? {
+        return Ok(IntentOutcome::Applied);
+    }
+    let stamped = if context.root.is_empty() || thread_listed(tx, account, context).await? {
+        context
+    } else {
+        Context {
+            channel: context.channel,
+            root: &[],
         }
+    };
+    write(tx, account, stamped, Change::Touch).await?;
+    Ok(IntentOutcome::Applied)
+}
+
+async fn apply_one(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    intent: &ReadIntent,
+    operands: &Operands,
+) -> Result<IntentOutcome> {
+    let context = Context {
+        channel: intent.target().channel_id,
+        root: &operands.root,
+    };
+    if !valid_target(tx.conn(), account, context).await? {
+        return Ok(IntentOutcome::Blocked);
+    }
+    let change = match &operands.op {
+        Op::At(at) => return at_message(tx, account, context, at).await,
+        Op::Unread => Change::Unread,
+        Op::Carry if !account.carry_open => {
+            // Still applied, so the client stops retrying it.
+            metrics::counter!(CARRY_AFTER_CLOSE).increment(1);
+            return Ok(IntentOutcome::Applied);
+        }
+        Op::Carry => Change::Unread,
+        Op::State(state) => Change::State(*state),
+    };
+    write(tx, account, context, change).await?;
+    Ok(IntentOutcome::Applied)
+}
+
+/// Apply an intent that names a message: blocked unless the message is in
+/// its context.
+async fn at_message(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    context: Context<'_>,
+    at: &At,
+) -> Result<IntentOutcome> {
+    let Some(msg) = anchor(tx.conn(), account.community, context, &at.id).await? else {
+        return Ok(IntentOutcome::Blocked);
+    };
+    match at.what {
+        AtMessage::Through => write(tx, account, context, Change::Through(&msg)).await?,
+        AtMessage::UnreadFrom => before(tx, account, context, &msg).await?,
+        AtMessage::Read => return mark_read(tx, account, context, &msg).await,
     }
     Ok(IntentOutcome::Applied)
 }
 
 impl Db {
-    /// Apply one independent intent. Blocked/invalid intents roll back *all*
-    /// private account changes. Retrying after an
-    /// ambiguous commit is safe because only fixed max operands are used.
+    /// Apply one independent intent. A malformed id is `invalid` before the
+    /// transaction starts. Blocked/invalid intents roll back *all* private
+    /// account changes, the counter included. Retrying after an
+    /// ambiguous commit is safe because only fixed operands are used.
+    ///
+    /// Scope: [`Scope::User`] naming the actor. The intent's channel is part of
+    /// the intent, so the caller does not repeat it. A cross-scope read: it
+    /// also reads that channel's member, event and thread rows
+    /// ([`Scope::Channel`]).
     pub async fn apply_personal_read_intent(
         &self,
-        community: CommunityId,
-        actor: &nostr::PublicKey,
+        scope: Scope,
         intent: &ReadIntent,
     ) -> Result<IntentOutcome> {
+        let (community, actor) = scope.user_key()?;
+        let Some(operands) = operands(intent) else {
+            return Ok(IntentOutcome::Invalid);
+        };
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
             community,
@@ -238,12 +547,223 @@ impl Db {
         .await?;
         deadlines(tx.conn()).await?;
         let actor = actor.to_bytes();
-        lock_account(&mut tx, community, &actor).await?;
-        let outcome = apply(&mut tx, community, &actor, intent).await?;
+        let (seq, carry_open) = lock_account(&mut tx, community, &actor).await?;
+        let account = Account {
+            community,
+            actor: &actor,
+            seq,
+            carry_open,
+        };
+        let outcome = apply(&mut tx, account, intent, &operands).await?;
         match outcome {
             IntentOutcome::Applied => tx.commit().await?,
             IntentOutcome::Blocked | IntentOutcome::Invalid => tx.rollback().await?,
         }
         Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod lock_probe_postgres_tests {
+    //! An intent's open transaction locks no shared conversation row:
+    //! ingest and the legacy writers never wait on a person's read intent.
+    use super::*;
+    use crate::channel::{ChannelType, ChannelVisibility};
+    use nostr::{EventBuilder, Keys, Kind};
+    use sqlx::PgPool;
+
+    /// A private channel with a TTL, both people in it, and one message.
+    struct Probe {
+        pool: PgPool,
+        db: Db,
+        community: CommunityId,
+        channel: Uuid,
+        me: Keys,
+        message: nostr::Event,
+    }
+
+    async fn probe() -> Probe {
+        let pool = PgPool::connect(&crate::test_support::database_url())
+            .await
+            .expect("connect");
+        let db = Db::from_pool(pool.clone());
+        let community = db
+            .ensure_configured_community(
+                crate::Scope::Fleet,
+                &format!("lockprobe-{}.local", Uuid::new_v4()),
+            )
+            .await
+            .expect("community")
+            .id;
+        let me = Keys::generate();
+        let other = Keys::generate();
+        let channel = db
+            .create_channel(
+                crate::Scope::Home(community),
+                &format!("lockprobe-{}", Uuid::new_v4().simple()),
+                ChannelType::Stream,
+                ChannelVisibility::Private,
+                None,
+                &other.public_key().to_bytes(),
+                None,
+            )
+            .await
+            .expect("channel")
+            .id;
+        for member in [&me, &other] {
+            sqlx::query(
+                "INSERT INTO channel_members (community_id, channel_id, pubkey) \
+                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            )
+            .bind(community.as_uuid())
+            .bind(channel)
+            .bind(member.public_key().to_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .expect("join");
+        }
+        sqlx::query("UPDATE channels SET ttl_seconds=86400 WHERE community_id=$1 AND id=$2")
+            .bind(community.as_uuid())
+            .bind(channel)
+            .execute(&pool)
+            .await
+            .expect("ttl");
+        let message = EventBuilder::new(Kind::Custom(9), "anchor")
+            .sign_with_keys(&other)
+            .expect("sign");
+        db.insert_event(crate::Scope::Channel(community, channel), &message)
+            .await
+            .expect("store anchor");
+
+        Probe {
+            pool,
+            db,
+            community,
+            channel,
+            me,
+            message,
+        }
+    }
+
+    /// Ingest stores a message within 2 s, and the legacy writers take the
+    /// channel, event and membership rows within 100 ms each.
+    async fn assert_shared_rows_free(probe: &Probe) {
+        // Ingest in the channel, TTL refresh included, while the intent is open.
+        let incoming = EventBuilder::new(Kind::Custom(9), "concurrent ingest")
+            .sign_with_keys(&Keys::generate())
+            .expect("sign");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            probe.db.insert_event(
+                crate::Scope::Channel(probe.community, probe.channel),
+                &incoming,
+            ),
+        )
+        .await
+        .expect("ingest waited on the open intent")
+        .expect("ingest");
+        let mut legacy = probe.pool.begin().await.expect("begin legacy");
+        sqlx::query("SET LOCAL lock_timeout='100ms'")
+            .execute(&mut *legacy)
+            .await
+            .expect("lock timeout");
+        sqlx::query(
+            "UPDATE channels SET ttl_deadline=clock_timestamp()+interval '1 day' \
+             WHERE community_id=$1 AND id=$2",
+        )
+        .bind(probe.community.as_uuid())
+        .bind(probe.channel)
+        .execute(&mut *legacy)
+        .await
+        .expect("channel row free");
+        sqlx::query(
+            "UPDATE events SET deleted_at=clock_timestamp() WHERE community_id=$1 AND id=$2",
+        )
+        .bind(probe.community.as_uuid())
+        .bind(probe.message.id.as_bytes().as_slice())
+        .execute(&mut *legacy)
+        .await
+        .expect("event row free");
+        sqlx::query(
+            "UPDATE channel_members SET removed_at=clock_timestamp() \
+             WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3",
+        )
+        .bind(probe.community.as_uuid())
+        .bind(probe.channel)
+        .bind(probe.me.public_key().to_bytes().as_slice())
+        .execute(&mut *legacy)
+        .await
+        .expect("membership row free");
+        legacy.rollback().await.expect("rollback legacy");
+    }
+
+    async fn held_intent(make: impl Fn(Uuid, &nostr::Event) -> ReadIntent) {
+        let probe = probe().await;
+        let community = probe.community;
+        let mut held = crate::begin_community_write_transaction(
+            &probe.pool,
+            community,
+            observability::WriterOperation::EventWrite,
+        )
+        .await
+        .expect("begin");
+        deadlines(held.conn()).await.expect("deadlines");
+        let actor = probe.me.public_key().to_bytes();
+        let (seq, carry_open) = lock_account(&mut held, community, &actor)
+            .await
+            .expect("lock account");
+        let account = Account {
+            community,
+            actor: &actor,
+            seq,
+            carry_open,
+        };
+        let intent = make(probe.channel, &probe.message);
+        let ops = operands(&intent).expect("operands");
+        assert_eq!(
+            apply(&mut held, account, &intent, &ops)
+                .await
+                .expect("apply"),
+            IntentOutcome::Applied
+        );
+        assert_shared_rows_free(&probe).await;
+        held.rollback().await.expect("rollback held");
+    }
+
+    fn target(channel: Uuid) -> ReadTarget {
+        ReadTarget {
+            channel_id: channel,
+            root_id: None,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn probe_held_mark_through_locks_no_shared_row() {
+        held_intent(|c, m| ReadIntent::MarkThrough {
+            target: target(c),
+            message_id: m.id.to_hex(),
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn probe_held_mark_unread_from_here_locks_no_shared_row() {
+        held_intent(|c, m| ReadIntent::MarkUnread {
+            target: target(c),
+            message_id: Some(m.id.to_hex()),
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn probe_held_mark_read_locks_no_shared_row() {
+        held_intent(|c, m| ReadIntent::MarkRead {
+            target: target(c),
+            message_id: m.id.to_hex(),
+        })
+        .await;
     }
 }

@@ -9,11 +9,17 @@ use uuid::Uuid;
 
 use crate::channel::{row_to_channel_record, ChannelRecord};
 use crate::error::{DbError, Result};
-use crate::{AdmittedTx, Db, ReadAt};
-use buzz_core::CommunityId;
+use crate::{CommunityTx, Db, ReadAt, Scope};
+use buzz_core::{
+    kind::{KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS},
+    CommunityId, StoredEvent,
+};
 use buzz_datastore_tracing::datastore_span;
 
 pub use buzz_core::channel::MemberRole;
+
+/// `(pubkey, channel_id)` membership rows.
+pub type PubkeyChannels = Vec<(Vec<u8>, Uuid)>;
 
 /// A channel membership row as returned from the database.
 #[derive(Debug, Clone)]
@@ -30,6 +36,16 @@ pub struct MemberRecord {
     pub invited_by: Option<Vec<u8>>,
     /// When the member was removed, if applicable.
     pub removed_at: Option<DateTime<Utc>>,
+}
+
+/// A conditional role change for an existing Solo member.
+pub struct SoloMemberRoleChange {
+    /// The member whose role is being edited.
+    pub target: nostr::PublicKey,
+    /// The active role the signer saw when confirming.
+    pub expected_role: MemberRole,
+    /// The requested access (admin, participating, or viewing only).
+    pub role: MemberRole,
 }
 
 /// Namespace for the per-channel membership advisory lock. Serializes the
@@ -49,53 +65,6 @@ pub struct MemberRecord {
 /// `buzz_channel_ttl:`.
 const CHANNEL_MEMBERSHIP_LOCK_NAMESPACE: &str = "buzz_channel_membership:";
 
-/// Verify that migration 0032's roster fence is active on the partitioned
-/// `events` parent and every attached partition.
-///
-/// Only tests use this. The relay no longer requires the trigger at startup or
-/// after migrating: [`validate_channel_roster_snapshot`] enforces the same rule
-/// in every roster writer, so the trigger can be dropped.
-#[cfg(test)]
-pub(crate) async fn verify_channel_roster_fence_catalog<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
-) -> Result<()> {
-    // tgtype bits: 1 = ROW, 2 = BEFORE, 4 = INSERT, 16 = UPDATE, 64 = INSTEAD.
-    // Required: ROW + BEFORE + INSERT set; UPDATE + INSTEAD clear.
-    let missing: Vec<String> = sqlx::query_scalar(
-        r#"
-        SELECT n.nspname || '.' || c.relname
-        FROM (
-            SELECT 'public.events'::regclass AS oid
-            UNION ALL
-            SELECT inhrelid FROM pg_inherits WHERE inhparent = 'public.events'::regclass
-        ) rels
-        JOIN pg_class c ON c.oid = rels.oid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE NOT EXISTS (
-            SELECT 1 FROM pg_trigger t
-            WHERE t.tgrelid = rels.oid
-              AND t.tgname = 'trg_events_guard_channel_roster_snapshot'
-              AND t.tgfoid = to_regprocedure('public.guard_channel_roster_snapshot()')
-              AND t.tgenabled IN ('O', 'A')
-              AND t.tgtype & 1 = 1      -- row-level
-              AND t.tgtype & 2 = 2      -- BEFORE
-              AND t.tgtype & 4 = 4      -- fires on INSERT
-              AND t.tgtype & 16 = 0     -- not UPDATE
-              AND t.tgtype & 64 = 0     -- not INSTEAD OF
-        )
-        "#,
-    )
-    .fetch_all(executor)
-    .await?;
-    if !missing.is_empty() {
-        return Err(DbError::InvalidData(format!(
-            "channel roster fence trigger missing, disabled, or mis-shaped on: {}",
-            missing.join(", ")
-        )));
-    }
-    Ok(())
-}
-
 /// Take the per-channel membership lock. MUST be the first statement in the
 /// transaction that then reads roles/owner counts and writes membership, so the
 /// whole check-then-write sequence is atomic against a concurrent one.
@@ -104,9 +73,34 @@ pub(crate) async fn acquire_channel_membership_lock(
     community_id: CommunityId,
     channel_id: Uuid,
 ) -> Result<()> {
+    take_channel_membership_lock(tx, community_id, channel_id, false).await
+}
+
+/// Take the per-channel membership lock in shared mode: a DM message holds it
+/// while it reads and clears hides, so it never overlaps a hide (which takes
+/// it exclusively) yet never waits on another message.
+pub(crate) async fn acquire_channel_membership_lock_shared(
+    tx: &mut PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+) -> Result<()> {
+    take_channel_membership_lock(tx, community_id, channel_id, true).await
+}
+
+async fn take_channel_membership_lock(
+    tx: &mut PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    shared: bool,
+) -> Result<()> {
+    let sql = if shared {
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))"
+    } else {
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"
+    };
     crate::observability::observe_advisory_lock(
         crate::observability::LockType::Membership,
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        sqlx::query(sql)
             .bind(format!(
                 "{CHANNEL_MEMBERSHIP_LOCK_NAMESPACE}{}:{}",
                 community_id.as_uuid(),
@@ -118,7 +112,8 @@ pub(crate) async fn acquire_channel_membership_lock(
     Ok(())
 }
 
-/// Check the same p-tag shape and canonical active membership as migration 0032.
+/// Check that a kind:39002 roster has canonical p tags and names exactly the
+/// active members, each with its role.
 /// The caller holds this channel's membership advisory lock on the admitted
 /// transaction before calling. Every writer that changes the membership of an
 /// existing channel takes that key before reading roles or changing rows
@@ -126,16 +121,13 @@ pub(crate) async fn acquire_channel_membership_lock(
 /// including both kick paths
 /// (`execute_kick_with_marker` and `deploy_kick_member` in
 /// relay_admin_actions.rs), so no removal can commit between this check and
-/// the roster commit.
-/// Legacy replacement takes the replacement key, locks
-/// old-head rows in its UPDATE, then takes the membership key at trigger INSERT.
-/// The app path takes replacement key -> membership key -> old-head row locks,
-/// removing the row-lock/membership-key cycle rather than preserving it.
+/// the roster commit. The replacement writer takes replacement key ->
+/// membership key -> old-head row locks.
 ///
-/// On failure, DO raises the trigger's exact PostgreSQL error during mixed-version
-/// rollout. Phase 2 can replace this with a typed DbError once legacy pods retire.
+/// On failure, DO raises the PostgreSQL error that migration 0032's retired
+/// trigger raised, so callers see the same SQLSTATE and message.
 pub(crate) async fn validate_channel_roster_snapshot(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     tags: &serde_json::Value,
 ) -> Result<()> {
@@ -171,6 +163,7 @@ pub(crate) async fn validate_channel_roster_snapshot(
     .bind(tags)
     .fetch_one(tx.conn())
     .await?;
+    // scope-lint: manual: the DO blocks only raise an error; they read no table
     match verdict {
         0 => return Ok(()),
         1 => sqlx::query(
@@ -187,11 +180,11 @@ pub(crate) async fn validate_channel_roster_snapshot(
     ))
 }
 
-/// Apply the app-side roster fence to a general event writer. The trigger
-/// reacquires this transaction's advisory key until the fleet has upgraded;
-/// PostgreSQL advisory locks are reentrant for their current owner.
+/// Apply the roster fence to a general event writer. A caller that already
+/// holds the membership key takes it again; PostgreSQL advisory locks are
+/// reentrant for their current owner.
 pub(crate) async fn guard_channel_roster_event(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     kind: i32,
     channel_id: Option<Uuid>,
     tags: &serde_json::Value,
@@ -216,14 +209,14 @@ pub(crate) async fn guard_channel_roster_event(
 /// work on the caller's transaction (a huddle join) are methods on it, so
 /// they cannot run without the lock.
 pub struct ChannelMembershipLocks<'tx> {
-    tx: &'tx mut AdmittedTx,
+    tx: &'tx mut CommunityTx,
     channels: Vec<Uuid>,
 }
 
 impl ChannelMembershipLocks<'_> {
     /// The locked transaction, for the other reads and writes of the caller's
     /// operation.
-    pub fn tx(&mut self) -> &mut AdmittedTx {
+    pub fn tx(&mut self) -> &mut CommunityTx {
         self.tx
     }
 
@@ -245,6 +238,11 @@ impl ChannelMembershipLocks<'_> {
     ///
     /// Used by `commit_participant_join` to atomically add membership and the
     /// `48101` event in a single transaction under a session effect permit.
+    ///
+    /// The channel must exist in the transaction's community; it is locked
+    /// `FOR KEY SHARE` before the insert, and a missing channel returns
+    /// [`DbError::NotFound`] without writing. The membership lock this proof
+    /// holds is an advisory lock and does not guard the channel row.
     pub async fn insert_auto_membership(
         &mut self,
         channel_id: Uuid,
@@ -253,6 +251,8 @@ impl ChannelMembershipLocks<'_> {
     ) -> Result<()> {
         self.check_covers(channel_id)?;
         let community_id = self.tx.community();
+        crate::store::reference_check::require_channel(self.tx.conn(), community_id, channel_id)
+            .await?;
         sqlx::query(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
@@ -274,52 +274,63 @@ impl ChannelMembershipLocks<'_> {
     }
 }
 
-/// Take the membership lock of each channel in `channels`, in that order, on
-/// a caller-owned transaction, and return the proof that holds them.
+/// Take the membership lock of each distinct channel in UUID order on a
+/// caller-owned transaction, and return the proof that holds them.
 ///
 /// These locks come first in the channel lock order (membership, then TTL,
 /// then the channel row; see `channel::lock_channel_for_settings_write`).
 /// Take them before any other channel lock on `tx`.
 pub async fn lock_channel_memberships_in_transaction<'tx>(
-    tx: &'tx mut AdmittedTx,
+    tx: &'tx mut CommunityTx,
     channels: &[Uuid],
 ) -> Result<ChannelMembershipLocks<'tx>> {
     let community_id = tx.community();
-    for channel_id in channels {
-        acquire_channel_membership_lock(tx.conn(), community_id, *channel_id).await?;
+    let mut channels = channels.to_vec();
+    channels.sort_unstable();
+    channels.dedup();
+    for &channel_id in &channels {
+        acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
     }
-    Ok(ChannelMembershipLocks {
-        tx,
-        channels: channels.to_vec(),
-    })
+    Ok(ChannelMembershipLocks { tx, channels })
 }
 
-/// Lock the live channel row on a caller-owned transaction and return its
-/// `archived_at` (`None` when the channel is missing, deleted, or not archived).
+/// Lock the channel row on a caller-owned transaction and return its
+/// `archived_at` (`None` when the channel is not archived, or is soft-deleted).
+///
+/// A channel with no row in the transaction's community returns
+/// [`DbError::ChannelNotFound`]: a join into a channel that was purged must not
+/// proceed as if the channel were merely not archived. A soft-deleted channel
+/// keeps its row, so it is not a missing parent and reads as not archived; the
+/// callers' own checks refuse it.
 ///
 /// The `FOR NO KEY UPDATE` row lock makes `archive_channel`'s
 /// `UPDATE channels SET archived_at = NOW()` wait until the caller commits or
 /// rolls back, so a join cannot commit into a channel archived concurrently.
-/// `FOR UPDATE` would invert the lock order against `add_member`, whose
-/// membership INSERT needs `KEY SHARE` on `channels` for its foreign key
-/// after taking the advisory membership lock; `FOR NO KEY UPDATE` still blocks
-/// archive (a non-key update) but is compatible with `KEY SHARE`. Re-reading
-/// under the lock is safe: the caller already holds it.
+/// `FOR UPDATE` would invert the lock order against a membership writer that
+/// key-share locks `channels` after taking the advisory membership lock
+/// ([`ChannelMembershipLocks::insert_auto_membership`]'s channel check);
+/// `FOR NO KEY UPDATE` still
+/// blocks archive (a non-key update) and a delete, but is compatible with
+/// `KEY SHARE`. Re-reading under the lock is safe: the caller already holds it.
 pub async fn lock_channel_archived_at_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
 ) -> Result<Option<DateTime<Utc>>> {
     let community_id = tx.community();
-    let archived_at: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
-        "SELECT archived_at FROM channels \
-         WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL \
+    let row: Option<(Option<DateTime<Utc>>, bool)> = sqlx::query_as(
+        "SELECT archived_at, deleted_at IS NOT NULL FROM channels \
+         WHERE community_id = $1 AND id = $2 \
          FOR NO KEY UPDATE",
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
     .fetch_optional(tx.conn())
     .await?;
-    Ok(archived_at.flatten())
+    match row {
+        None => Err(DbError::ChannelNotFound(channel_id)),
+        Some((_, true)) => Ok(None),
+        Some((archived_at, false)) => Ok(archived_at),
+    }
 }
 
 /// Take the shared TTL lock of `channel_id` on a caller-owned transaction.
@@ -330,7 +341,7 @@ pub async fn lock_channel_archived_at_in_transaction(
 /// membership lock, TTL lock, row against a TTL change in `update_channel`.
 /// The commit-time refresh takes the same lock again, which is a no-op.
 pub async fn lock_channel_ttl_shared_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
 ) -> Result<()> {
     let community_id = tx.community();
@@ -344,17 +355,28 @@ pub async fn lock_channel_ttl_shared_in_transaction(
     Ok(())
 }
 
-/// The live channel's `(visibility, join_role)` on a caller-owned transaction,
-/// or `None` when the channel is missing or deleted. Both settings change only
-/// under the channel's membership lock, so a caller holding that lock reads
-/// the value that stays in force until it commits.
+/// The channel settings that decide whether a non-member may write.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ChannelWriteSettings {
+    /// `"open"` or `"private"`.
+    pub visibility: String,
+    /// The stored `join_role`.
+    pub join_role: String,
+    /// Whether only owners and admins may add people.
+    pub admin_adds: bool,
+}
+
+/// The live channel's [`ChannelWriteSettings`] on a caller-owned
+/// transaction, or `None` when the channel is missing or deleted. These
+/// settings change only under the channel's membership lock, so a caller
+/// holding that lock reads the value that stays in force until it commits.
 pub async fn channel_write_settings_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<ChannelWriteSettings>> {
     let community_id = tx.community();
-    let settings: Option<(String, String)> = sqlx::query_as(
-        "SELECT visibility::text, join_role FROM channels \
+    let settings = sqlx::query_as::<_, ChannelWriteSettings>(
+        "SELECT visibility::text AS visibility, join_role, admin_adds FROM channels \
          WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL",
     )
     .bind(community_id.as_uuid())
@@ -369,7 +391,7 @@ pub async fn channel_write_settings_in_transaction(
 /// Runs the same query as `is_member` but within the caller's transaction so
 /// the read is serialized with any concurrent membership writes on the same lock.
 pub async fn is_member_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     pubkey: &[u8],
 ) -> Result<bool> {
@@ -391,7 +413,7 @@ pub async fn is_member_in_transaction(
 /// Read a pubkey's active channel role on a caller-owned transaction, or
 /// `None` when it is not an active member.
 pub async fn active_role_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     pubkey: &[u8],
 ) -> Result<Option<String>> {
@@ -424,7 +446,7 @@ pub struct LockedMemberSnapshot {
     pub identity: Option<ChannelIdentity>,
     channel_id: Uuid,
     relay_pubkey: Vec<u8>,
-    tx: AdmittedTx,
+    tx: CommunityTx,
 }
 
 impl LockedMemberSnapshot {
@@ -473,15 +495,18 @@ impl LockedMemberSnapshot {
         let created_at_secs = event.created_at.as_secs() as i64;
         let created_at = chrono::DateTime::from_timestamp(created_at_secs, 0)
             .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
-        let existing: Option<(chrono::DateTime<Utc>, Vec<u8>)> = sqlx::query_as(
-            "SELECT created_at, id FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
-        )
-        .bind(community_id.as_uuid())
-        .bind(kind)
-        .bind(pubkey.as_slice())
-        .bind(channel_id)
-        .fetch_optional(self.tx.conn())
-        .await?;
+        let (head_sql, supersede_sql) = crate::replaceable::replacement_sql(
+            true,
+            crate::replaceable::hard_deletes_superseded(kind),
+        );
+        // scope-lint: manual: replacement_sql head read: events WHERE community_id = $1 (replacement_scope!)
+        let existing: Option<(chrono::DateTime<Utc>, Vec<u8>)> = sqlx::query_as(head_sql)
+            .bind(community_id.as_uuid())
+            .bind(kind)
+            .bind(pubkey.as_slice())
+            .bind(channel_id)
+            .fetch_optional(self.tx.conn())
+            .await?;
         let incoming_id = event.id.as_bytes().as_slice();
         if let Some((existing_ts, existing_id)) = existing {
             if created_at < existing_ts
@@ -500,11 +525,21 @@ impl LockedMemberSnapshot {
         }
         let tags = serde_json::to_value(&event.tags)?;
         validate_channel_roster_snapshot(&mut self.tx, channel_id, &tags).await?;
-        sqlx::query(superseded_with_mentions_sql!(
-            "UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id = $4 AND deleted_at IS NULL"
-        ))
-            .bind(community_id.as_uuid()).bind(kind).bind(pubkey.as_slice()).bind(channel_id)
-            .execute(self.tx.conn()).await?;
+        crate::replica_fence::guard_event_created_at_floor(
+            &mut self.tx,
+            created_at,
+            Some(channel_id),
+        )
+        .await?;
+        // A superseded roster is deleted, not soft-deleted.
+        // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
+        sqlx::query(supersede_sql)
+            .bind(community_id.as_uuid())
+            .bind(kind)
+            .bind(pubkey.as_slice())
+            .bind(channel_id)
+            .execute(self.tx.conn())
+            .await?;
         let received_at = Utc::now();
         let sig = event.sig.serialize();
         let inserted = sqlx::query("INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
@@ -558,22 +593,23 @@ pub async fn lock_member_snapshot(
 ) -> Result<LockedMemberSnapshot> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    // Match the canonical replacement writer's lock order. Old binaries take
-    // this key before INSERT; migration 0032 then takes the membership key in
-    // the INSERT trigger. Taking both in that order avoids mixed-version
-    // duplicate heads without introducing a lock-order inversion.
+    // Match the canonical replacement writer's lock order: the replacement
+    // key, then the membership key (`guard_channel_roster_event` takes it
+    // again before the insert; advisory locks are reentrant).
+    let members_kind = buzz_core::kind::KIND_NIP29_GROUP_MEMBERS as i32;
     let replacement_lock = crate::replaceable::event_replacement_lock_key(
         community_id,
-        39002,
+        members_kind,
         relay_pubkey,
         Some(channel_id.as_bytes()),
     );
-    crate::observability::observe_advisory_lock(
+    crate::observability::observe_event_lock(
         crate::observability::LockType::Replacement,
+        members_kind,
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(replacement_lock)
             .execute(tx.conn()),
@@ -634,10 +670,10 @@ pub async fn add_member(
 /// This is the authority for every admission rule
 /// ([`buzz_core::channel::decide_member_put`]), and for the last-owner rule.
 /// The relay validator applies the same rules earlier only to give the client
-/// a real error. Everything the decision reads — the channel's visibility and
-/// `join_role`, and the actor's and target's active roles — is read in one
-/// transaction after the channel's membership lock. A change to visibility or
-/// `join_role` takes the same lock ([`crate::channel::update_channel`]), so
+/// a real error. Everything the decision reads — the channel's visibility,
+/// `join_role` and `admin_adds`, and the actor's and target's active roles —
+/// is read in one transaction after the channel's membership lock. A change
+/// to any of those settings takes the same lock ([`crate::channel::update_channel`]), so
 /// neither a membership write nor a setting change can slip between the
 /// decision and the write.
 ///
@@ -852,7 +888,7 @@ pub(crate) async fn put_members_with_event(
     check_distinct_targets(targets)?;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -894,7 +930,10 @@ pub(crate) async fn put_members_with_event(
 /// tag, the TTL reaper's single UPDATE), and none of them takes the
 /// membership lock. So an archive either commits before [`put_members_on`]
 /// reads `archived_at`, or waits until this write commits.
-async fn lock_channel_for_member_put(tx: &mut AdmittedTx, channel_id: Uuid) -> Result<()> {
+pub(crate) async fn lock_channel_for_member_put(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+) -> Result<()> {
     let community_id = tx.community();
     acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
     lock_channel_ttl_shared_in_transaction(tx, channel_id).await?;
@@ -917,7 +956,7 @@ fn check_distinct_targets(targets: &[MemberPut<'_>]) -> Result<()> {
 /// `channel_id`'s [`lock_channel_for_member_put`] locks. The caller owns the
 /// commit.
 async fn put_members_on(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     targets: &[MemberPut<'_>],
     invited_by: Option<&[u8]>,
@@ -927,6 +966,7 @@ async fn put_members_on(
     let archived = channel.archived_at.is_some();
     let private = channel.visibility == "private";
     let join_role = buzz_core::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
+    let admin_adds = channel.admin_adds;
 
     // Active roles of everyone the decisions read: the targets and the actor.
     let mut involved: Vec<Vec<u8>> = targets.iter().map(|t| t.pubkey.to_vec()).collect();
@@ -980,6 +1020,7 @@ async fn put_members_on(
             match buzz_core::channel::decide_member_put(buzz_core::channel::MemberPut {
                 private,
                 join_role,
+                admin_adds,
                 actor_role,
                 target_is_actor: actor == target.pubkey,
                 target_role: current_role.as_deref(),
@@ -1086,18 +1127,22 @@ fn member_put_denial_message(denial: buzz_core::channel::MemberPutDenial) -> &'s
     match denial {
         D::NotAMember => "private channel requires an invite from an active member",
         D::ElevatedRoleGrant => "only owners/admins may grant elevated roles",
+        D::OwnershipChange => "only owners may grant ownership or change an owner's role",
         D::GuestCannotAdd => "only members can add people in this channel",
         D::SelfJoinAboveJoinRole => {
             "joining this channel gives the guest role; ask a member to make you a member"
         }
         D::RoleChange => "only owners/admins may change an active member's role",
+        D::AdminOnlyAdds => "only owners and admins can add people to this channel",
     }
 }
 
 /// Remove a member from a channel (soft delete).
 ///
-/// `actor_pubkey` must be an active owner/admin, the agent's owner, or the member
-/// removing themselves.
+/// `actor_pubkey` must be an active owner/admin, the agent's owner, a person
+/// removing an agent from a DM, or the member removing themselves. Only a
+/// channel owner may remove another channel owner, even when the target is
+/// their own agent.
 ///
 /// Returns `Err(DbError::MemberNotFound)` if the target is not an active member.
 ///
@@ -1107,12 +1152,13 @@ fn member_put_denial_message(denial: buzz_core::channel::MemberPutDenial) -> &'s
 /// actor could commit after their role was read and this removal would proceed on
 /// a stale elevated role.
 ///
-/// The `is_agent_owner` lookup deliberately runs *before* the transaction opens:
-/// it borrows a second connection from `pool`, and issuing it while holding the
-/// lock could deadlock against ourselves on a small pool. That is safe because
-/// `agent_owner_pubkey` is immutable — [`crate::user::set_agent_owner`] only
-/// updates it when it `IS NULL` (first-mint-wins), so its value cannot change
-/// under us and needs no serialization.
+/// The `actor_may_remove_member` lookup deliberately runs *before* the
+/// transaction opens: it borrows a second connection from `pool`, and issuing
+/// it while holding the lock could deadlock against ourselves on a small pool.
+/// That is safe because a channel's type never changes and
+/// `agent_owner_pubkey` is immutable once set — [`crate::user::set_agent_owner`]
+/// only updates it when it `IS NULL` (first-mint-wins), so the answer cannot
+/// change under us in a way that needs serialization.
 pub async fn remove_member(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1125,11 +1171,8 @@ pub async fn remove_member(
     // Immutable, and must not be queried while holding the lock (second pool
     // connection). Resolved up front so every *mutable* authorization read can
     // sit behind the serialization point below.
-    let actor_is_agent_owner = if is_self_remove {
-        false
-    } else {
-        crate::user::is_agent_owner(pool, community_id, pubkey, actor_pubkey).await?
-    };
+    let actor_may_remove_target = !is_self_remove
+        && actor_may_remove_member(pool, community_id, channel_id, pubkey, actor_pubkey).await?;
 
     let mut tx = crate::begin_community_write_transaction(
         pool,
@@ -1143,6 +1186,54 @@ pub async fn remove_member(
     // as `add_member`).
     acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
 
+    remove_member_on(
+        &mut tx,
+        channel_id,
+        pubkey,
+        actor_pubkey,
+        actor_may_remove_target,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Whether a member who is neither owner nor admin may still remove `pubkey`:
+/// they own the agent, or the channel is a DM and they are a person removing
+/// an agent. Read before the lock: a channel's type and a target's agent
+/// ownership never change, and an actor who is a person can only later become
+/// an agent, which is the same as this removal landing first.
+async fn actor_may_remove_member(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    pubkey: &[u8],
+    actor_pubkey: &[u8],
+) -> Result<bool> {
+    Ok(
+        crate::user::is_agent_owner(pool, community_id, pubkey, actor_pubkey).await?
+            || crate::user::may_remove_agent_from_dm(
+                pool,
+                community_id,
+                channel_id,
+                pubkey,
+                actor_pubkey,
+            )
+            .await?,
+    )
+}
+
+/// Apply a removal on an admitted transaction holding the membership lock.
+async fn remove_member_on(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+    pubkey: &[u8],
+    actor_pubkey: &[u8],
+    actor_may_remove_target: bool,
+) -> Result<()> {
+    let community_id = tx.community();
+    let is_self_remove = pubkey == actor_pubkey;
+    let target_role = get_active_role_tx(tx.conn(), community_id, channel_id, pubkey).await?;
     if !is_self_remove {
         let actor_role_str = get_active_role_tx(tx.conn(), community_id, channel_id, actor_pubkey)
             .await?
@@ -1150,9 +1241,14 @@ pub async fn remove_member(
         let actor_role: MemberRole = actor_role_str.parse().map_err(|_| {
             DbError::InvalidData(format!("invalid role in database: {actor_role_str}"))
         })?;
-        if !actor_role.is_elevated() && !actor_is_agent_owner {
+        if target_role.as_deref() == Some("owner") && actor_role != MemberRole::Owner {
             return Err(DbError::AccessDenied(
-                "only owners/admins or the agent's owner may remove other members".to_string(),
+                "only owners may remove another owner".to_string(),
+            ));
+        }
+        if !actor_role.is_elevated() && !actor_may_remove_target {
+            return Err(DbError::AccessDenied(
+                "only owners/admins, the agent's owner, or a person removing an agent from a DM may remove other members".to_string(),
             ));
         }
     }
@@ -1160,7 +1256,6 @@ pub async fn remove_member(
     // Defense-in-depth: prevent removing the last owner regardless of caller.
     // Callers (REST handlers, NIP-29 handlers) also check this, but the DB
     // layer enforces it as the final safety net.
-    let target_role = get_active_role_tx(tx.conn(), community_id, channel_id, pubkey).await?;
     if target_role.as_deref() == Some("owner") {
         let row = sqlx::query(
             "SELECT COUNT(*) as cnt FROM channel_members \
@@ -1195,8 +1290,8 @@ pub async fn remove_member(
     if result.rows_affected() == 0 {
         return Err(DbError::MemberNotFound(channel_id));
     }
+    crate::dm::release_dm_identity(tx.conn(), community_id, channel_id, pubkey).await?;
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -1252,6 +1347,50 @@ pub async fn get_active_membership_ids_read_at(
     .bind(i64::from(limit))
     .fetch_all(&mut *connection)
     .await?;
+    Ok(ReadAt { value, read_at })
+}
+
+/// [`get_active_membership_ids_read_at`] for many pubkeys in one statement:
+/// `(pubkey, channel_id)` rows, up to `limit` per pubkey. A pubkey with
+/// `limit` rows may be incomplete; callers must not cache it as a full set.
+pub async fn get_active_membership_ids_bulk_read_at(
+    pool: &PgPool,
+    community_id: CommunityId,
+    pubkeys: &[Vec<u8>],
+    limit: u32,
+) -> Result<ReadAt<PubkeyChannels>> {
+    if pubkeys.is_empty() {
+        return Ok(ReadAt {
+            value: Vec::new(),
+            read_at: std::time::Instant::now(),
+        });
+    }
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let read_at = std::time::Instant::now();
+    // One bounded read per pubkey, as in the single-user query: each user's
+    // scan stops at `limit` rows.
+    let rows = sqlx::query(
+        "SELECT u.pubkey, m.channel_id FROM unnest($2::bytea[]) AS u(pubkey) \
+         CROSS JOIN LATERAL ( \
+           SELECT cm.channel_id FROM channel_members cm \
+           JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
+           WHERE cm.community_id = $1 AND cm.pubkey = u.pubkey AND cm.removed_at IS NULL \
+           LIMIT $3 \
+         ) m",
+    )
+    .bind(community_id.as_uuid())
+    .bind(pubkeys)
+    .bind(i64::from(limit))
+    .fetch_all(&mut *connection)
+    .await?;
+    let value = rows
+        .into_iter()
+        .map(|row| Ok((row.try_get("pubkey")?, row.try_get("channel_id")?)))
+        .collect::<Result<_>>()?;
     Ok(ReadAt { value, read_at })
 }
 
@@ -1335,7 +1474,7 @@ pub struct MembershipRemovalFence {
     pub still_removed: bool,
     // Holds the advisory transaction lock. The caller commits via
     // `commit_disabling_workflows`; on drop without commit the tx rolls back.
-    tx: AdmittedTx,
+    tx: CommunityTx,
 }
 
 impl MembershipRemovalFence {
@@ -1598,6 +1737,31 @@ pub async fn get_accessible_channel_ids(
     Ok(ids)
 }
 
+/// Channel IDs split by how a query reaches them: the legacy-type channels
+/// in its implicit scope, and the named-only channels with their type (see
+/// [`get_readable_named_only_channels`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelSet {
+    /// Channels of legacy types ([`buzz_core::channel::LEGACY_CHANNEL_TYPES`]).
+    pub implicit: Vec<Uuid>,
+    /// Channels of every other type, with the type as text.
+    pub named_only: Vec<(Uuid, String)>,
+}
+
+impl FromIterator<(Uuid, String)> for ChannelSet {
+    fn from_iter<I: IntoIterator<Item = (Uuid, String)>>(rows: I) -> Self {
+        let mut set = Self::default();
+        for (id, channel_type) in rows {
+            if buzz_core::channel::LEGACY_CHANNEL_TYPES.contains(&channel_type.as_str()) {
+                set.implicit.push(id);
+            } else {
+                set.named_only.push((id, channel_type));
+            }
+        }
+        set
+    }
+}
+
 /// The member half of [`get_accessible_channel_ids`]: legacy-type channels
 /// where the pubkey is an active member.
 pub async fn get_member_channel_ids(
@@ -1605,28 +1769,50 @@ pub async fn get_member_channel_ids(
     community_id: CommunityId,
     pubkey: &[u8],
 ) -> Result<Vec<Uuid>> {
+    Ok(get_member_channels_read_at(pool, community_id, pubkey)
+        .await?
+        .value
+        .implicit)
+}
+
+/// Every channel where the pubkey is an active member, split by type, with
+/// when its connection was checked out. Its implicit half is
+/// [`get_member_channel_ids`]; its named-only half is the member part of
+/// [`get_readable_named_only_channels`].
+///
+/// The member ids drive primary-key lookups on `channels`. As a join, a
+/// reader with thousands of memberships got a plan that scanned every live
+/// channel in the community.
+pub async fn get_member_channels_read_at(
+    pool: &PgPool,
+    community_id: CommunityId,
+    pubkey: &[u8],
+) -> Result<ReadAt<ChannelSet>> {
     let mut connection = crate::observability::acquire_writer(
         pool,
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    let sql = format!(
+    let read_at = std::time::Instant::now();
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
         r#"
-        SELECT cm.channel_id
-        FROM channel_members cm
-        JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL
-        WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
-          AND {member_types}
+        SELECT c.id, c.channel_type::text
+        FROM channels c
+        WHERE c.community_id = $1 AND c.deleted_at IS NULL
+          AND c.id = ANY(ARRAY(
+            SELECT cm.channel_id FROM channel_members cm
+            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+          ))
         "#,
-        member_types = crate::store::channel::legacy_channel_type_sql("c.channel_type"),
-    );
-    // Built only from the constant type list.
-    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(community_id.as_uuid())
-        .bind(pubkey)
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(Into::into)
+    )
+    .bind(community_id.as_uuid())
+    .bind(pubkey)
+    .fetch_all(&mut *connection)
+    .await?;
+    Ok(ReadAt {
+        value: rows.into_iter().collect(),
+        read_at,
+    })
 }
 
 /// The open half of [`get_accessible_channel_ids`]: listed open channels of
@@ -1635,37 +1821,39 @@ pub async fn get_listed_open_channel_ids(
     pool: &PgPool,
     community_id: CommunityId,
 ) -> Result<Vec<Uuid>> {
-    Ok(get_listed_open_channel_ids_read_at(pool, community_id)
+    Ok(get_listed_open_channels_read_at(pool, community_id)
         .await?
-        .value)
+        .value
+        .implicit)
 }
 
-/// [`get_listed_open_channel_ids`], with when its connection was checked out.
-pub async fn get_listed_open_channel_ids_read_at(
+/// Every listed open channel, split by type, with when its connection was
+/// checked out. Its implicit half is [`get_listed_open_channel_ids`]; its
+/// named-only half is the listed part of [`get_readable_named_only_channels`].
+pub async fn get_listed_open_channels_read_at(
     pool: &PgPool,
     community_id: CommunityId,
-) -> Result<ReadAt<Vec<Uuid>>> {
+) -> Result<ReadAt<ChannelSet>> {
     let mut connection = crate::observability::acquire_writer(
         pool,
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
     let read_at = std::time::Instant::now();
-    let sql = format!(
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
         r#"
-        SELECT id
+        SELECT id, channel_type::text
         FROM channels
         WHERE community_id = $1 AND visibility = 'open' AND NOT unlisted AND deleted_at IS NULL
-          AND {open_types}
         "#,
-        open_types = crate::store::channel::legacy_channel_type_sql("channel_type"),
-    );
-    // Built only from the constant type list.
-    let value = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(community_id.as_uuid())
-        .fetch_all(&mut *connection)
-        .await?;
-    Ok(ReadAt { value, read_at })
+    )
+    .bind(community_id.as_uuid())
+    .fetch_all(&mut *connection)
+    .await?;
+    Ok(ReadAt {
+        value: rows.into_iter().collect(),
+        read_at,
+    })
 }
 
 /// Appends the channels of `more` that `ids` lacks.
@@ -1681,8 +1869,8 @@ pub struct ReadableNamedOnlyChannel {
     pub id: Uuid,
     /// Its channel type, as text.
     pub channel_type: String,
-    /// Whether the system-channel opt-in (`#t:["system"]` or `#P`) may add
-    /// it. False for an unlisted channel the reader is not a member of: only
+    /// Whether an opt-in for its type (`#t:["system"]` or `#P` for a system
+    /// channel, `#t:["group"]` for a group) may add it. False for an unlisted channel the reader is not a member of: only
     /// a filter that names it reads it.
     pub opt_in: bool,
 }
@@ -1696,12 +1884,32 @@ pub struct ReadableNamedOnlyChannel {
 ///   one also has it through [`get_accessible_channel_ids`]; listing it here
 ///   as well is harmless, since a filter's scope is deduplicated.
 ///
-/// Uncached, so a caller can trust it for a channel the request names. A
+/// Uncached, so a caller can trust it for a channel the request names. With
+/// no names, it is the named-only halves of [`get_member_channels_read_at`] and
+/// [`get_listed_open_channels_read_at`] together, which the relay caches. A
 /// read reaches one only by naming it, or, for system channels, by opting in
 /// to them. The opt-in needs every listed system channel, so those are all
 /// loaded; an unlisted channel is loaded only when named, since a community
 /// can have many, and it is marked so the opt-in never adds it for a
 /// non-member ([`ReadableNamedOnlyChannel::opt_in`]).
+///
+/// This runs on the writer for every strong query that opts in to system
+/// channels. It is the union of three arms, deduplicated by channel id. Each
+/// arm is shaped for one index; the planner still picks the access path, so a
+/// community where most channels are open still has the listed arm read most of
+/// them:
+/// - the non-legacy channels where the pubkey is an active member: the
+///   member ids come from `idx_channel_members_pubkey`, and `channels` is read
+///   by primary key for just those. The ids go in as an array on purpose. Joined
+///   plainly, the planner reads every channel of the community first, since
+///   few are non-legacy and `NOT IN` cannot use an index;
+/// - the non-legacy open listed channels, for
+///   `idx_channels_community_visibility`;
+/// - the unlisted open channels of any type among `named`, by primary key.
+///   Skipped when `named` is empty.
+///
+/// A channel in several arms is one row, and its `opt_in` is true if any arm
+/// says so (`NOT unlisted OR is_member`).
 pub async fn get_readable_named_only_channels(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1713,37 +1921,17 @@ pub async fn get_readable_named_only_channels(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    let sql = format!(
-        r#"
-        SELECT c.id AS channel_id, c.channel_type::text AS channel_type,
-               (NOT c.unlisted OR {is_member}) AS opt_in
-        FROM channels c
-        WHERE c.community_id = $1 AND c.deleted_at IS NULL
-          AND (
-            (
-              NOT {legacy_types}
-              AND (
-                (c.visibility = 'open' AND (NOT c.unlisted OR c.id = ANY($3)))
-                OR {is_member}
-              )
-            )
-            OR ({legacy_types} AND c.visibility = 'open' AND c.unlisted AND c.id = ANY($3))
-          )
-        "#,
-        legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type"),
-        is_member = "EXISTS (
-                  SELECT 1 FROM channel_members cm
-                  WHERE cm.community_id = c.community_id AND cm.channel_id = c.id
-                    AND cm.pubkey = $2 AND cm.removed_at IS NULL
-                )",
-    );
-    // Built only from constants.
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+    // scope-lint: manual: named_only_channels_sql() filters every arm on community_id = $1
+    let sql = named_only_channels_sql(!named.is_empty());
+    let query = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(community_id.as_uuid())
-        .bind(pubkey)
-        .bind(named)
-        .fetch_all(&mut *connection)
-        .await?;
+        .bind(pubkey);
+    let query = if named.is_empty() {
+        query
+    } else {
+        query.bind(named)
+    };
+    let rows = query.fetch_all(&mut *connection).await?;
 
     rows.into_iter()
         .map(|r| {
@@ -1754,6 +1942,50 @@ pub async fn get_readable_named_only_channels(
             })
         })
         .collect()
+}
+
+/// The SQL of [`get_readable_named_only_channels`]. `$1` is the community,
+/// `$2` the pubkey and, with `with_named`, `$3` the named channel ids.
+fn named_only_channels_sql(with_named: bool) -> String {
+    // scope-lint: manual: every channels and channel_members arm binds community_id = $1
+    let legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type");
+    // Built only from constants.
+    let named_arm = if with_named {
+        "
+          UNION ALL
+          SELECT c.id, c.channel_type::text AS channel_type,
+                 EXISTS (
+                   SELECT 1 FROM channel_members cm
+                   WHERE cm.community_id = c.community_id AND cm.channel_id = c.id
+                     AND cm.pubkey = $2 AND cm.removed_at IS NULL
+                 ) AS opt_in
+          FROM channels c
+          WHERE c.community_id = $1 AND c.id = ANY($3)
+            AND c.visibility = 'open' AND c.unlisted AND c.deleted_at IS NULL"
+    } else {
+        ""
+    };
+    format!(
+        r#"
+        SELECT arms.id AS channel_id, arms.channel_type, bool_or(arms.opt_in) AS opt_in
+        FROM (
+          SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
+          FROM channels c
+          WHERE c.community_id = $1
+            AND c.id = ANY(ARRAY(
+              SELECT cm.channel_id FROM channel_members cm
+              WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+            ))
+            AND c.deleted_at IS NULL AND NOT {legacy_types}
+          UNION ALL
+          SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
+          FROM channels c
+          WHERE c.community_id = $1 AND c.visibility = 'open' AND NOT c.unlisted
+            AND c.deleted_at IS NULL AND NOT {legacy_types}{named_arm}
+        ) arms
+        GROUP BY arms.id, arms.channel_type
+        "#,
+    )
 }
 
 /// The type of channel `channel_id`, deleted or not, or `None` when no such
@@ -1794,12 +2026,41 @@ pub async fn named_only_channels_among(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: manual: channels WHERE community_id = $1; the {} predicate has no tables
     let sql = format!(
         "SELECT id, channel_type::text FROM channels \
          WHERE community_id = $1 AND id = ANY($2) AND NOT {}",
         crate::store::channel::legacy_channel_type_sql("channel_type")
     );
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(community_id.as_uuid())
+        .bind(channel_ids)
+        .fetch_all(&mut *connection)
+        .await?)
+}
+
+/// The channels in `channel_ids` the channel directory lists
+/// ([`crate::store::channel::LISTED_CHANNEL_SQL`]). Push lets a non-member's
+/// lease match a mention only in these.
+pub async fn listed_channels_among(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_ids: &[Uuid],
+) -> Result<Vec<Uuid>> {
+    if channel_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    // scope-lint: manual: channels WHERE community_id = $1; the {} predicate has no tables
+    let sql = format!(
+        "SELECT id FROM channels WHERE community_id = $1 AND id = ANY($2) AND {}",
+        crate::store::channel::LISTED_CHANNEL_SQL
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(community_id.as_uuid())
         .bind(channel_ids)
         .fetch_all(&mut *connection)
@@ -1838,6 +2099,7 @@ pub async fn list_large_channel_rosters_needing_reconciliation(
         crate::observability::WriterOperation::Maintenance,
     )
     .await?;
+    // scope-lint: fleet: the roster reconciler finds large rosters in every community
     let rows = sqlx::query(
         r#"
         WITH large_rosters AS (
@@ -1927,7 +2189,7 @@ async fn get_channel_tx(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -2017,6 +2279,7 @@ pub async fn get_accessible_channels(
         "AND ((c.visibility = 'open' AND NOT c.unlisted) OR cm.channel_id IS NOT NULL)"
     };
 
+    // scope-lint: manual: channels WHERE c.community_id = $1; cm joined on community_id
     let base = format!(
         r#"
         SELECT c.id, c.name, c.channel_type::text AS channel_type,
@@ -2026,6 +2289,7 @@ pub async fn get_accessible_channels(
                c.topic, c.topic_set_by, c.topic_set_at,
                c.purpose, c.purpose_set_by, c.purpose_set_at,
                c.ttl_seconds, c.ttl_deadline, c.labels, c.join_role, c.unlisted, c.auto_join,
+               c.admin_adds,
                (cm.channel_id IS NOT NULL) AS is_member
         FROM channels c
         LEFT JOIN channel_members cm
@@ -2142,6 +2406,7 @@ async fn get_users_bulk_with_operation(
     }
     let mut connection = crate::observability::acquire_writer(pool, operation).await?;
 
+    // scope-lint: manual: users filtered by WHERE community_id = $1; only placeholders are formatted
     // Build a parameterised IN clause: ($2, $3, ...); $1 is community_id.
     let placeholders = (2..(pubkeys.len() + 2))
         .map(|i| format!("${i}"))
@@ -2223,6 +2488,7 @@ pub async fn get_member_counts_bulk(
     )
     .await?;
 
+    // scope-lint: manual: channel_members is filtered by WHERE community_id = bound first
     let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(
         "SELECT channel_id, COUNT(*) as cnt FROM channel_members \
          WHERE community_id = ",
@@ -2275,26 +2541,30 @@ pub async fn get_member_role(
 
 impl Db {
     /// Capture the active roster while holding the membership-writer lock.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "lock_member_snapshot", system = "postgresql")]
     pub async fn lock_member_snapshot(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         relay_pubkey: &[u8],
     ) -> Result<LockedMemberSnapshot> {
+        let (community_id, channel_id) = scope.channel_key()?;
         lock_member_snapshot(&self.pool, community_id, channel_id, relay_pubkey).await
     }
 
     /// Adds a member to a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "add_member", system = "postgresql")]
     pub async fn add_member(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         pubkey: &[u8],
         role: MemberRole,
         invited_by: Option<&[u8]>,
     ) -> Result<MemberRecord> {
+        let (community_id, channel_id) = scope.channel_key()?;
         add_member(
             &self.pool,
             community_id,
@@ -2308,15 +2578,17 @@ impl Db {
 
     /// Adds a member or changes a role, deciding the role from the request
     /// and current channel state (see [`put_member`]).
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "put_member", system = "postgresql")]
     pub async fn put_member(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         pubkey: &[u8],
         requested: Option<MemberRole>,
         invited_by: Option<&[u8]>,
     ) -> Result<MemberRecord> {
+        let (community_id, channel_id) = scope.channel_key()?;
         put_member(
             &self.pool,
             community_id,
@@ -2330,41 +2602,48 @@ impl Db {
 
     /// Complete one pending default-channel join, preserving leaves since admission.
     /// A stale token or a removed relay member writes nothing.
+    ///
+    /// Scope: [`Scope::Channel`]. The call also reads the community's relay
+    /// roster, which is outside the channel.
     #[datastore_span(name = "put_pending_default_member", system = "postgresql")]
     pub async fn put_pending_default_member(
         &self,
-        community: CommunityId,
-        channel: Uuid,
+        scope: Scope,
         pubkey: &[u8],
         pending: Uuid,
     ) -> Result<Option<MemberRecord>> {
+        let (community, channel) = scope.channel_key()?;
         put_first_member_with_pending(&self.pool, community, channel, pubkey, Some(pending)).await
     }
 
     /// Self-joins `pubkey` with the channel's `join_role` only if they have
     /// never been a member of the channel (see [`put_first_member`]).
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "put_first_member", system = "postgresql")]
     pub async fn put_first_member(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         pubkey: &[u8],
     ) -> Result<Option<MemberRecord>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         put_first_member(&self.pool, community_id, channel_id, pubkey).await
     }
 
     /// Stores a kind:9000 `event` and applies its [`put_members`] writes,
     /// with the event's author as the actor, in one transaction (see
     /// [`put_members_with_event`]).
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "put_members_with_event", system = "postgresql")]
     pub async fn put_members_with_event(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         event: &nostr::Event,
         targets: &[MemberPut<'_>],
         thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
     ) -> Result<MemberPutEventWrite> {
+        let (community_id, channel_id) = scope.channel_key()?;
         put_members_with_event(
             &self.pool,
             self.push_enqueue.clone(),
@@ -2377,26 +2656,229 @@ impl Db {
         .await
     }
 
+    /// Store a signed Solo role command, its membership change, and both
+    /// relay-signed membership lists in one transaction. A duplicate returns
+    /// the stored command with no new lists.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "change_solo_member_role_with_event", system = "postgresql")]
+    pub async fn change_solo_member_role_with_event(
+        &self,
+        scope: Scope,
+        change: SoloMemberRoleChange,
+        event: &nostr::Event,
+        relay_signer: &nostr::Keys,
+    ) -> Result<(StoredEvent, Vec<StoredEvent>)> {
+        let (community, channel_id) = scope.channel_key()?;
+        let actor = event.pubkey.to_bytes();
+        let target = change.target.to_bytes();
+        let denied = |reason: &str| DbError::AccessDenied(reason.to_owned());
+        if actor == target || change.expected_role == MemberRole::Owner {
+            return Err(denied("cannot change a Solo owner's role"));
+        }
+        let read_agent_owner = match (change.expected_role, change.role) {
+            (MemberRole::Admin | MemberRole::Member | MemberRole::Bot, MemberRole::Guest) => false,
+            (MemberRole::Admin | MemberRole::Guest, MemberRole::Member)
+            | (MemberRole::Member | MemberRole::Bot | MemberRole::Guest, MemberRole::Admin) => true,
+            _ => return Err(denied("unsupported Solo member role transition")),
+        };
+
+        let mut tx = crate::begin_community_event_write_transaction(
+            &self.pool,
+            crate::WriteScope::Channel(community, channel_id),
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        tx.set_push_enqueue(self.push_enqueue.clone());
+        // Roster replacement takes its coordinate lock before the membership
+        // lock. Account cleanup takes both list locks in this same order.
+        let relay_pubkey = relay_signer.public_key().to_bytes();
+        let admins_kind = KIND_NIP29_GROUP_ADMINS as i32;
+        let members_kind = KIND_NIP29_GROUP_MEMBERS as i32;
+        for kind in [admins_kind, members_kind] {
+            crate::replaceable::take_replacement_lock(
+                &mut tx,
+                kind,
+                &relay_pubkey,
+                Some(channel_id),
+            )
+            .await?;
+        }
+        lock_channel_for_member_put(&mut tx, channel_id).await?;
+        let (stored, inserted) = crate::event::insert_event_with_thread_metadata_tx(
+            &mut tx,
+            event,
+            Some(channel_id),
+            None,
+        )
+        .await?;
+        if !inserted {
+            tx.rollback().await?;
+            return Ok((stored, Vec::new()));
+        }
+
+        let channel = get_channel_tx(tx.conn(), community, channel_id).await?;
+        if channel.channel_type != "stream"
+            || channel.visibility != "private"
+            || !channel.labels.iter().any(|label| label == "buzz.solo")
+        {
+            return Err(denied("channel is not a Solo chat"));
+        }
+        if channel.archived_at.is_some() {
+            return Err(denied("channel is archived"));
+        }
+        let actor_role = get_active_role_tx(tx.conn(), community, channel_id, &actor).await?;
+        if actor_role.as_deref() != Some(MemberRole::Owner.as_str()) {
+            return Err(denied("only a Solo chat owner may change member roles"));
+        }
+
+        // Only the relay's verified ownership record establishes agent identity.
+        let agent_owner: Option<Vec<u8>> = if read_agent_owner {
+            sqlx::query_scalar(
+                "SELECT agent_owner_pubkey FROM users \
+                 WHERE community_id = $1 AND pubkey = $2 AND agent_owner_pubkey IS NOT NULL",
+            )
+            .bind(community.as_uuid())
+            .bind(target.as_slice())
+            .fetch_optional(tx.conn())
+            .await?
+        } else {
+            None
+        };
+        let role = match change.role {
+            MemberRole::Admin if agent_owner.as_deref() != Some(actor.as_slice()) => {
+                return Err(denied(
+                    "only an agent's owner may grant it Admin in a Solo chat",
+                ));
+            }
+            MemberRole::Member if agent_owner.is_some() => MemberRole::Bot,
+            MemberRole::Member if change.expected_role == MemberRole::Guest => {
+                return Err(denied(
+                    "only a verified agent may move from Viewing only to Participating",
+                ));
+            }
+            role => role,
+        };
+
+        // Update the active row in place. The same channel lock serializes
+        // removal and role writes, and a mismatch never inserts a membership.
+        let affected = sqlx::query(
+            "UPDATE channel_members SET role = $4::member_role \
+             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 \
+               AND removed_at IS NULL AND role = $5::member_role",
+        )
+        .bind(community.as_uuid())
+        .bind(channel_id)
+        .bind(target.as_slice())
+        .bind(role.as_str())
+        .bind(change.expected_role.as_str())
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+        if affected != 1 {
+            return Err(denied(
+                "membership or role changed; refresh before trying again",
+            ));
+        }
+        crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
+
+        let members = select_active_members(tx.conn(), community, channel_id).await?;
+        let group_id = channel_id.to_string();
+        let identity = channel.identity();
+        let mut group_state = Vec::with_capacity(2);
+        for (kind, tags) in [
+            (
+                admins_kind,
+                crate::channel::group_admins_tags(&group_id, &identity, &members),
+            ),
+            (
+                members_kind,
+                crate::channel::group_members_tags(&group_id, Some(&identity), &members),
+            ),
+        ] {
+            let tags = tags.map_err(|error| DbError::InvalidData(error.to_string()))?;
+            let (snapshot, inserted) = crate::channel::replace_signed_group_state_under_lock(
+                &mut tx,
+                channel_id,
+                kind,
+                tags,
+                relay_signer,
+            )
+            .await?;
+            if !inserted {
+                return Err(DbError::InvalidData(
+                    "Solo group state replacement failed".into(),
+                ));
+            }
+            group_state.push(snapshot);
+        }
+        tx.commit().await?;
+        Ok((stored, group_state))
+    }
+
     /// Removes a member from a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "remove_member", system = "postgresql")]
     pub async fn remove_member(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         pubkey: &[u8],
         actor_pubkey: &[u8],
     ) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         remove_member(&self.pool, community_id, channel_id, pubkey, actor_pubkey).await
     }
 
-    /// Returns `true` if the pubkey is an active member.
-    #[datastore_span(name = "is_member", system = "postgresql")]
-    pub async fn is_member(
+    /// Store a kind:9001 command and its removal together. A locked refusal
+    /// rolls back the event; a duplicate never removes a rejoined member.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "remove_member_with_event", system = "postgresql")]
+    pub async fn remove_member_with_event(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         pubkey: &[u8],
-    ) -> Result<bool> {
+        event: &nostr::Event,
+        thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
+    ) -> Result<(buzz_core::StoredEvent, bool)> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        let actor = event.pubkey.to_bytes();
+        // Immutable authorization lookups, before taking a pooled transaction.
+        let actor_may_remove_target = pubkey != actor.as_slice()
+            && actor_may_remove_member(&self.pool, community_id, channel_id, pubkey, &actor)
+                .await?;
+        let mut tx = crate::begin_community_event_write_transaction(
+            &self.pool,
+            crate::WriteScope::Channel(community_id, channel_id),
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        tx.set_push_enqueue(self.push_enqueue.clone());
+        acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
+        let (stored, inserted) = crate::event::insert_event_with_thread_metadata_tx(
+            &mut tx,
+            event,
+            Some(channel_id),
+            thread_meta,
+        )
+        .await?;
+        if !inserted {
+            tx.rollback().await?;
+            return Ok((stored, false));
+        }
+        crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
+        remove_member_on(&mut tx, channel_id, pubkey, &actor, actor_may_remove_target).await?;
+        tx.commit().await?;
+        Ok((stored, true))
+    }
+
+    /// Returns `true` if the pubkey is an active member.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "is_member", system = "postgresql")]
+    pub async fn is_member(&self, scope: Scope, pubkey: &[u8]) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
         is_member(&self.pool, community_id, channel_id, pubkey).await
     }
 
@@ -2407,13 +2889,11 @@ impl Db {
     /// **Note:** this function releases the lock before returning. Use
     /// [`Db::membership_removal_fence`] when the advisory lock must remain
     /// held through subscription eviction and workflow-disable.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "verify_member_still_removed", system = "postgresql")]
-    pub async fn verify_member_still_removed(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        pubkey: &[u8],
-    ) -> Result<bool> {
+    pub async fn verify_member_still_removed(&self, scope: Scope, pubkey: &[u8]) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
         verify_member_still_removed(&self.pool, community_id, channel_id, pubkey).await
     }
 
@@ -2429,45 +2909,47 @@ impl Db {
     /// lock). When `false`, the member was re-added and effects must be skipped.
     /// Dropping the guard without committing releases the advisory lock (the
     /// transaction is implicitly rolled back).
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "membership_removal_fence", system = "postgresql")]
     pub async fn membership_removal_fence(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         pubkey: &[u8],
     ) -> Result<MembershipRemovalFence> {
+        let (community_id, channel_id) = scope.channel_key()?;
         membership_removal_fence(&self.pool, community_id, channel_id, pubkey).await
     }
 
     /// Return the active (channel, pubkey) membership pairs among the given
     /// sets, in one statement.
+    ///
+    /// Scope: [`Scope::Channels`]; `pubkeys` are the members to look for.
     #[datastore_span(name = "membership_pairs", system = "postgresql")]
     pub async fn membership_pairs(
         &self,
-        community_id: CommunityId,
-        channel_ids: &[Uuid],
+        scope: Scope,
         pubkeys: &[Vec<u8>],
     ) -> Result<Vec<(Uuid, Vec<u8>)>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
         membership_pairs(&self.pool, community_id, channel_ids, pubkeys).await
     }
 
     /// Returns all active members of a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_members", system = "postgresql")]
-    pub async fn get_members(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<Vec<MemberRecord>> {
+    pub async fn get_members(&self, scope: Scope) -> Result<Vec<MemberRecord>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_members(&self.pool, community_id, channel_id).await
     }
 
     /// Return a channel roster used to build or validate an event mutation.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_members_for_event_write", system = "postgresql")]
-    pub async fn get_members_for_event_write(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<Vec<MemberRecord>> {
+    pub async fn get_members_for_event_write(&self, scope: Scope) -> Result<Vec<MemberRecord>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_members_with_operation(
             &self.pool,
             community_id,
@@ -2478,130 +2960,173 @@ impl Db {
     }
 
     /// Returns active members for multiple channels in a single query.
+    ///
+    /// Scope: [`Scope::Channels`].
     #[datastore_span(name = "get_members_bulk", system = "postgresql")]
-    pub async fn get_members_bulk(
-        &self,
-        community_id: CommunityId,
-        channel_ids: &[Uuid],
-    ) -> Result<Vec<MemberRecord>> {
+    pub async fn get_members_bulk(&self, scope: Scope) -> Result<Vec<MemberRecord>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
         get_members_bulk(&self.pool, community_id, channel_ids).await
     }
 
     /// Get all channel IDs accessible to a pubkey.
+    ///
+    /// Scope: [`Scope::User`]. A cross-scope read: besides the user's
+    /// memberships, it reads the community's listed open channels (the
+    /// [`Scope::Home`] directory), so a non-member gets them too.
     #[datastore_span(name = "get_accessible_channel_ids", system = "postgresql")]
-    pub async fn get_accessible_channel_ids(
-        &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
-    ) -> Result<Vec<Uuid>> {
-        get_accessible_channel_ids(&self.pool, community_id, pubkey).await
+    pub async fn get_accessible_channel_ids(&self, scope: Scope) -> Result<Vec<Uuid>> {
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        get_accessible_channel_ids(&self.pool, community_id, &pubkey).await
     }
 
     /// Bounded active memberships across every channel type for authorization.
     /// `limit` rows may be incomplete; request cap + 1 to detect oversized users.
+    ///
+    /// Scope: [`Scope::User`]. A cross-scope read: it reads the user's
+    /// `channel_members` rows in every channel.
     #[datastore_span(name = "get_active_membership_ids", system = "postgresql")]
     pub async fn get_active_membership_ids_read_at(
         &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
+        scope: Scope,
         limit: u32,
     ) -> Result<ReadAt<Vec<Uuid>>> {
-        get_active_membership_ids_read_at(&self.pool, community_id, pubkey, limit).await
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        get_active_membership_ids_read_at(&self.pool, community_id, &pubkey, limit).await
     }
 
-    /// Channel IDs where a pubkey is an active member. See [`get_member_channel_ids`].
+    /// [`Self::get_active_membership_ids_read_at`] for many pubkeys in one
+    /// statement, as `(pubkey, channel_id)` rows, up to `limit` per pubkey.
+    ///
+    /// Scope: [`Scope::Community`]. It reads each pubkey's memberships in
+    /// every channel.
+    #[datastore_span(name = "get_active_membership_ids_bulk", system = "postgresql")]
+    pub async fn get_active_membership_ids_bulk_read_at(
+        &self,
+        scope: Scope,
+        pubkeys: &[Vec<u8>],
+        limit: u32,
+    ) -> Result<ReadAt<PubkeyChannels>> {
+        let community_id = scope.whole_community_key()?;
+        get_active_membership_ids_bulk_read_at(&self.pool, community_id, pubkeys, limit).await
+    }
+
+    /// Every channel where a pubkey is an active member, split by type, with
+    /// when its connection was checked out. See [`get_member_channels_read_at`].
+    /// The span keeps the name of the read it replaced, so dashboards keep
+    /// their history.
+    ///
+    /// Scope: [`Scope::User`]. A cross-scope read: it reads the user's
+    /// `channel_members` rows in every channel.
     #[datastore_span(name = "get_member_channel_ids", system = "postgresql")]
-    pub async fn get_member_channel_ids(
-        &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
-    ) -> Result<Vec<Uuid>> {
-        get_member_channel_ids(&self.pool, community_id, pubkey).await
+    pub async fn get_member_channels_read_at(&self, scope: Scope) -> Result<ReadAt<ChannelSet>> {
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        get_member_channels_read_at(&self.pool, community_id, &pubkey).await
     }
 
-    /// A community's listed open channel IDs. See [`get_listed_open_channel_ids`].
-    pub async fn get_listed_open_channel_ids(
-        &self,
-        community_id: CommunityId,
-    ) -> Result<Vec<Uuid>> {
-        Ok(self
-            .get_listed_open_channel_ids_read_at(community_id)
-            .await?
-            .value)
-    }
-
-    /// [`Self::get_listed_open_channel_ids`], with when its connection was
-    /// checked out, for caches that bound staleness from the read.
+    /// Every listed open channel, split by type, with when its connection
+    /// was checked out, for caches that bound staleness from the read. See
+    /// [`get_listed_open_channels_read_at`]. The span keeps the name of the
+    /// read it replaced, so dashboards keep their history.
+    ///
+    /// Scope: [`Scope::Home`]. It reads the community's channel directory,
+    /// which is keyed by [`Scope::Home`].
     #[datastore_span(name = "get_listed_open_channel_ids", system = "postgresql")]
-    pub async fn get_listed_open_channel_ids_read_at(
+    pub async fn get_listed_open_channels_read_at(
         &self,
-        community_id: CommunityId,
-    ) -> Result<ReadAt<Vec<Uuid>>> {
-        get_listed_open_channel_ids_read_at(&self.pool, community_id).await
+        scope: Scope,
+    ) -> Result<ReadAt<ChannelSet>> {
+        let community_id = scope.home_key()?;
+        get_listed_open_channels_read_at(&self.pool, community_id).await
     }
 
-    /// The channels of non-legacy types a pubkey can read (member, or open
-    /// and listed or among `named`), and the unlisted open channels among
+    /// The channels of non-legacy types the scope's user can read (member, or
+    /// open and listed or among `named`), and the unlisted open channels among
     /// `named`. See [`get_readable_named_only_channels`].
+    ///
+    /// Scope: [`Scope::User`], the reader. A cross-scope read: besides the
+    /// reader's memberships, it reads the community's listed open channels
+    /// whatever `named` holds, and `named` adds unlisted open channels by id.
+    /// No channel list bounds the result, so the call takes no
+    /// [`Scope::Channels`].
     #[datastore_span(name = "get_readable_named_only_channels", system = "postgresql")]
     pub async fn get_readable_named_only_channels(
         &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
+        scope: Scope,
         named: &[Uuid],
     ) -> Result<Vec<ReadableNamedOnlyChannel>> {
-        get_readable_named_only_channels(&self.pool, community_id, pubkey, named).await
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        get_readable_named_only_channels(&self.pool, community_id, &pubkey, named).await
     }
 
     /// The type of channel `channel_id`, deleted or not, or `None` when no
     /// such channel exists.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "channel_type_of", system = "postgresql")]
-    pub async fn channel_type_of(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<Option<String>> {
+    pub async fn channel_type_of(&self, scope: Scope) -> Result<Option<String>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         channel_type_of(&self.pool, community_id, channel_id).await
     }
 
     /// The channels in `channel_ids` whose type is not a legacy type, deleted
     /// or not, each with its type.
+    ///
+    /// Scope: [`Scope::Channels`].
     #[datastore_span(name = "named_only_channels_among", system = "postgresql")]
-    pub async fn named_only_channels_among(
-        &self,
-        community_id: CommunityId,
-        channel_ids: &[Uuid],
-    ) -> Result<Vec<(Uuid, String)>> {
+    pub async fn named_only_channels_among(&self, scope: Scope) -> Result<Vec<(Uuid, String)>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
         named_only_channels_among(&self.pool, community_id, channel_ids).await
     }
 
+    /// The channels in `channel_ids` the channel directory lists.
+    ///
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "listed_channels_among", system = "postgresql")]
+    pub async fn listed_channels_among(&self, scope: Scope) -> Result<Vec<Uuid>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
+        listed_channels_among(&self.pool, community_id, channel_ids).await
+    }
+
     /// Returns large active-channel rosters whose relay-authored snapshots differ.
+    ///
+    /// Scope: [`Scope::Fleet`]: a sweep across communities.
     #[datastore_span(
         name = "list_large_channel_rosters_needing_reconciliation",
         system = "postgresql"
     )]
     pub async fn list_large_channel_rosters_needing_reconciliation(
         &self,
+        scope: Scope,
         minimum_members: i64,
         relay_pubkey: &[u8],
     ) -> Result<Vec<LargeChannelRoster>> {
+        scope.fleet_key()?;
         list_large_channel_rosters_needing_reconciliation(&self.pool, minimum_members, relay_pubkey)
             .await
     }
 
     /// Returns full channel records for all channels a user can access.
+    ///
+    /// Scope: [`Scope::User`]. A cross-scope read: besides the user's
+    /// memberships, it reads the community's listed open channels (the
+    /// [`Scope::Home`] directory).
     #[datastore_span(name = "get_accessible_channels", system = "postgresql")]
     pub async fn get_accessible_channels(
         &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
+        scope: Scope,
         visibility_filter: Option<&str>,
         member_only: Option<bool>,
     ) -> Result<Vec<AccessibleChannel>> {
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
         get_accessible_channels(
             &self.pool,
             community_id,
-            pubkey,
+            &pubkey,
             visibility_filter,
             member_only,
         )
@@ -2609,28 +3134,38 @@ impl Db {
     }
 
     /// Returns all bot-role members with their aggregated channel names in one community.
+    ///
+    /// Scope: [`Scope::Community`]. It reads the bot `channel_members` rows in
+    /// every channel.
     #[datastore_span(name = "get_bot_members", system = "postgresql")]
-    pub async fn get_bot_members(&self, community_id: CommunityId) -> Result<Vec<BotMemberRecord>> {
+    pub async fn get_bot_members(&self, scope: Scope) -> Result<Vec<BotMemberRecord>> {
+        let community_id = scope.whole_community_key()?;
         get_bot_members(&self.pool, community_id).await
     }
 
     /// Bulk-fetch user records by pubkey.
+    ///
+    /// Scope: [`Scope::Home`]: the users are listed together.
     #[datastore_span(name = "get_users_bulk", system = "postgresql")]
     pub async fn get_users_bulk(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkeys: &[Vec<u8>],
     ) -> Result<Vec<UserRecord>> {
+        let community_id = scope.home_key()?;
         get_users_bulk(&self.pool, community_id, pubkeys).await
     }
 
     /// Bulk-fetch user names while constructing an event and its mention tags.
+    ///
+    /// Scope: [`Scope::Home`]: the users are listed together.
     #[datastore_span(name = "get_users_bulk_for_event_write", system = "postgresql")]
     pub async fn get_users_bulk_for_event_write(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkeys: &[Vec<u8>],
     ) -> Result<Vec<UserRecord>> {
+        let community_id = scope.home_key()?;
         get_users_bulk_with_operation(
             &self.pool,
             community_id,
@@ -2641,33 +3176,32 @@ impl Db {
     }
 
     /// Returns the count of active members in a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_member_count", system = "postgresql")]
-    pub async fn get_member_count(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<i64> {
+    pub async fn get_member_count(&self, scope: Scope) -> Result<i64> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_member_count(&self.pool, community_id, channel_id).await
     }
 
     /// Bulk-fetch member counts for a set of channel IDs.
+    ///
+    /// Scope: [`Scope::Channels`].
     #[datastore_span(name = "get_member_counts_bulk", system = "postgresql")]
     pub async fn get_member_counts_bulk(
         &self,
-        community_id: CommunityId,
-        channel_ids: &[Uuid],
+        scope: Scope,
     ) -> Result<std::collections::HashMap<Uuid, i64>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
         get_member_counts_bulk(&self.pool, community_id, channel_ids).await
     }
 
     /// Get the active role of a pubkey in a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_member_role", system = "postgresql")]
-    pub async fn get_member_role(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        pubkey: &[u8],
-    ) -> Result<Option<String>> {
+    pub async fn get_member_role(&self, scope: Scope, pubkey: &[u8]) -> Result<Option<String>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_member_role(&self.pool, community_id, channel_id, pubkey).await
     }
 }
@@ -2679,6 +3213,7 @@ mod postgres_tests {
     use crate::migration;
     use crate::test_support::ScratchDb;
     use crate::user::{ensure_user, set_agent_owner};
+    use crate::Scope;
     use nostr::Keys;
     use sqlx::postgres::PgPoolOptions;
 
@@ -2888,6 +3423,7 @@ mod postgres_tests {
                     join_role: join_role.map(str::to_string),
                     ..Default::default()
                 },
+                &owner,
             )
             .await
             .expect("flag channel");
@@ -3205,7 +3741,7 @@ mod postgres_tests {
         .await
         .expect("insert large roster");
 
-        // Migration 0032's roster guard requires canonical four-field p tags
+        // The roster check requires canonical four-field p tags
         // whose roles exactly match channel_members, including the creator's
         // owner row created by create_test_channel.
         let creator_hex = hex::encode(&creator);
@@ -3249,9 +3785,8 @@ mod postgres_tests {
                 .collect();
 
         // Insert canonical-looking history first, then corrupt the newest row
-        // with UPDATE to model a stale snapshot that predates migration 0032's
-        // INSERT fence. New stale snapshots cannot be inserted once that fence
-        // is deployed.
+        // with UPDATE to model a stale snapshot that predates the roster
+        // fence. Writers cannot insert new stale snapshots.
         sqlx::query(
             r#"
             INSERT INTO events
@@ -4108,6 +4643,7 @@ mod postgres_tests {
                 join_role: Some("guest".into()),
                 ..Default::default()
             },
+            &owner,
         )
         .await
         .expect("make announce channel");
@@ -4259,6 +4795,7 @@ mod postgres_tests {
         let update = tokio::spawn({
             let pool = pool.clone();
             let channel_id = channel.id;
+            let owner = owner.clone();
             async move {
                 crate::channel::update_channel(
                     &pool,
@@ -4268,6 +4805,7 @@ mod postgres_tests {
                         join_role: Some("member".into()),
                         ..Default::default()
                     },
+                    &owner,
                 )
                 .await
             }
@@ -4548,6 +5086,7 @@ mod postgres_tests {
         let update = tokio::spawn({
             let pool = pool.clone();
             let channel_id = channel.id;
+            let owner = owner.clone();
             async move {
                 let updates = crate::channel::ChannelUpdate {
                     join_role: Some("guest".into()),
@@ -4555,7 +5094,10 @@ mod postgres_tests {
                 };
                 match writer {
                     SettingsWriter::UpdateChannel => {
-                        crate::channel::update_channel(&pool, community, channel_id, updates).await
+                        crate::channel::update_channel(
+                            &pool, community, channel_id, updates, &owner,
+                        )
+                        .await
                     }
                     SettingsWriter::Kind9002 => {
                         let edit_event = nostr::EventBuilder::new(nostr::Kind::Custom(9002), "")
@@ -4821,6 +5363,105 @@ mod postgres_tests {
         );
     }
 
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn admins_cannot_change_ownership_or_remove_owners() {
+        let pool = setup_pool().await;
+        let (community, channel_id, owner, co_owner) =
+            channel_with_two_owners(&pool, "owner-precedence").await;
+        let admin = random_pubkey();
+        let member = random_pubkey();
+        let newcomer = random_pubkey();
+        for pk in [&admin, &member, &newcomer] {
+            ensure_user(&pool, community, pk)
+                .await
+                .expect("ensure user");
+        }
+        add_member(
+            &pool,
+            community,
+            channel_id,
+            &admin,
+            MemberRole::Admin,
+            Some(&owner),
+        )
+        .await
+        .expect("owner grants admin");
+        add_member(
+            &pool,
+            community,
+            channel_id,
+            &member,
+            MemberRole::Member,
+            Some(&admin),
+        )
+        .await
+        .expect("admin adds member");
+
+        // Granting owner to self, another member, or a new member must fail.
+        // So must demoting/removing a co-owner even while another owner remains.
+        for (target, requested) in [
+            (&admin, MemberRole::Owner),
+            (&member, MemberRole::Owner),
+            (&newcomer, MemberRole::Owner),
+            (&co_owner, MemberRole::Admin),
+        ] {
+            let err = add_member(
+                &pool,
+                community,
+                channel_id,
+                target,
+                requested,
+                Some(&admin),
+            )
+            .await
+            .expect_err("admin must not change ownership");
+            assert!(matches!(err, DbError::AccessDenied(_)), "{err:?}");
+        }
+        // Owning the agent is not a way around its channel-owner role.
+        set_agent_owner(&pool, community, &co_owner, &admin)
+            .await
+            .expect("set immutable agent ownership");
+        let err = remove_member(&pool, community, channel_id, &co_owner, &admin)
+            .await
+            .expect_err("admin must not remove an owner, even its own agent");
+        assert!(matches!(err, DbError::AccessDenied(_)), "{err:?}");
+        let members = get_members(&pool, community, channel_id)
+            .await
+            .expect("members");
+        for (pk, role) in [
+            (&owner, "owner"),
+            (&co_owner, "owner"),
+            (&admin, "admin"),
+            (&member, "member"),
+        ] {
+            assert!(members.iter().any(|m| &m.pubkey == pk && m.role == role));
+        }
+        assert!(!members.iter().any(|m| m.pubkey == newcomer));
+
+        // Admins keep ordinary role management and removal authority.
+        add_member(
+            &pool,
+            community,
+            channel_id,
+            &member,
+            MemberRole::Admin,
+            Some(&admin),
+        )
+        .await
+        .expect("admin promotes another admin");
+        remove_member(&pool, community, channel_id, &member, &admin)
+            .await
+            .expect("admin removes another admin");
+        // Owners can remove co-owners; the last-owner guard still applies.
+        remove_member(&pool, community, channel_id, &co_owner, &owner)
+            .await
+            .expect("owner removes co-owner");
+        remove_member(&pool, community, channel_id, &owner, &owner)
+            .await
+            .expect_err("last-owner guard remains in force");
+    }
+
     /// Sets up an open channel with exactly two owners, returning
     /// `(community, channel_id, owner_a, owner_b)`.
     async fn channel_with_two_owners(
@@ -4862,39 +5503,6 @@ mod postgres_tests {
         (community, channel.id, owner_a, owner_b)
     }
 
-    /// Commits `DISABLE TRIGGER` on the test database. Safe only under the
-    /// per-test database wrapper; do not run these against a shared database,
-    /// or later trigger-dependent tests there will see no trigger.
-    async fn disable_roster_trigger(pool: &PgPool) {
-        let partitions: Vec<String> = sqlx::query_scalar(
-            "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) \
-             FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE i.inhparent = 'public.events'::regclass",
-        )
-        .fetch_all(pool)
-        .await
-        .expect("list event partitions");
-        for partition in partitions {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "ALTER TABLE {partition} DISABLE TRIGGER trg_events_guard_channel_roster_snapshot"
-            )))
-            .execute(pool)
-            .await
-            .expect("disable only the roster trigger on partition");
-        }
-        sqlx::query(
-            "ALTER TABLE ONLY events DISABLE TRIGGER trg_events_guard_channel_roster_snapshot",
-        )
-        .execute(pool)
-        .await
-        .expect("disable only the roster trigger on parent");
-        assert!(
-            verify_channel_roster_fence_catalog(pool).await.is_err(),
-            "app-only tests must run without the catalog-verified roster fence"
-        );
-    }
-
     fn signed_roster(
         keys: &Keys,
         channel_id: Uuid,
@@ -4916,7 +5524,6 @@ mod postgres_tests {
     #[ignore = "requires Postgres"]
     async fn app_roster_guard_locked_writer_rejects_stale_and_accepts_current_without_trigger() {
         let pool = setup_pool().await;
-        disable_roster_trigger(&pool).await;
         let community_uuid = make_test_community(&pool).await;
         let community = CommunityId::from_uuid(community_uuid);
         let owner = random_pubkey();
@@ -4938,11 +5545,16 @@ mod postgres_tests {
             lock_member_snapshot(&pool, community, channel.id, &keys.public_key().to_bytes())
                 .await
                 .expect("lock snapshot");
+        assert_eq!(
+            snapshot.tx.scope(),
+            crate::WriteScope::Channel(community, channel.id),
+            "the snapshot transaction records the locked channel"
+        );
         let error = snapshot
             .replace_member_event(&stale)
             .await
             .expect_err("app must reject stale roster without trigger");
-        assert!(matches!(error, DbError::Sqlx(sqlx::Error::Database(ref db))
+        assert!(matches!(error.driver(), Some(sqlx::Error::Database(db))
             if db.code().as_deref() == Some("23514")
             && db.message() == "kind 39002 roster does not match canonical channel membership"));
         drop(snapshot);
@@ -4974,14 +5586,11 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn app_roster_guard_matches_trigger_for_roster_input_table() {
+    async fn app_roster_guard_verdicts_for_roster_input_table() {
         use nostr::{EventBuilder, Kind, Tag};
         use serde_json::json;
 
         let pool = setup_pool().await;
-        verify_channel_roster_fence_catalog(&pool)
-            .await
-            .expect("trigger side must start with the real fence enabled");
         let owner = random_pubkey();
         let owner_hex = hex::encode(&owner);
         let extra_hex = hex::encode(random_pubkey());
@@ -5088,10 +5697,7 @@ mod postgres_tests {
             error => panic!("expected a database verdict, got {error:?}"),
         };
         let keys = Keys::generate();
-        let mut measured = Vec::new();
-        // Measure all trigger verdicts first with raw inserts, bypassing every
-        // app guard. Each savepoint and transaction is rolled back so the app
-        // later sees exactly the same canonical membership and no event head.
+        let db = Db::from_pool(pool.clone());
         for (name, tags, role, expected_error) in cases {
             let community_uuid = make_test_community(&pool).await;
             let community = CommunityId::from_uuid(community_uuid);
@@ -5129,52 +5735,19 @@ mod postgres_tests {
                 .tags(tags.iter().map(|tag| Tag::parse(tag).expect("case tag")))
                 .sign_with_keys(&keys)
                 .expect("sign case");
-            let mut tx = pool.begin().await.expect("trigger transaction");
-            sqlx::query("SAVEPOINT roster_case")
-                .execute(&mut *tx)
-                .await
-                .expect("case savepoint");
-            let trigger = sqlx::query(
-                "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) \
-                 VALUES ($1, $2, $3, $4, 39002, $5, '', $6, NOW(), $7, $8)",
-            )
-            .bind(community_uuid)
-            .bind(event.id.as_bytes().as_slice())
-            .bind(event.pubkey.to_bytes().as_slice())
-            .bind(DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp"))
-            .bind(serde_json::to_value(&event.tags).expect("tags"))
-            .bind(event.sig.serialize().as_slice())
-            .bind(channel.id)
-            .bind(channel.id.to_string())
-            .execute(&mut *tx)
-            .await
-            .map(|result| result.rows_affected() == 1)
-            .map_err(database_error);
-            sqlx::query("ROLLBACK TO SAVEPOINT roster_case")
-                .execute(&mut *tx)
-                .await
-                .expect("undo trigger case");
-            tx.rollback().await.expect("undo trigger transaction");
-            let expected =
-                expected_error.map_or(Ok(true), |message| Err(("23514".into(), message.into())));
-            assert_eq!(trigger, expected, "trigger contract: {name}");
-            measured.push((name, community, channel.id, event, trigger));
-        }
-
-        // Only the app side runs with the trigger disabled; this helper also
-        // asserts that the retained catalog check now rejects the database.
-        disable_roster_trigger(&pool).await;
-        let db = Db::from_pool(pool.clone());
-        for (name, community, channel, event, trigger) in measured {
             let app = db
-                .replace_addressable_event(community, &event, Some(channel))
+                .replace_addressable_event(Scope::Channel(community, channel.id), &event)
                 .await
                 .map(|(_, inserted)| inserted)
-                .map_err(|error| match error {
-                    DbError::Sqlx(error) => database_error(error),
-                    error => panic!("expected app database verdict for {name}, got {error:?}"),
+                .map_err(|error| match error.into_driver() {
+                    Ok(error) => database_error(error),
+                    Err(error) => {
+                        panic!("expected app database verdict for {name}, got {error:?}")
+                    }
                 });
-            assert_eq!(app, trigger, "app/trigger parity: {name}");
+            let expected =
+                expected_error.map_or(Ok(true), |message| Err(("23514".into(), message.into())));
+            assert_eq!(app, expected, "app roster check: {name}");
         }
     }
 
@@ -5182,7 +5755,6 @@ mod postgres_tests {
     #[ignore = "requires Postgres"]
     async fn app_roster_guard_covers_generic_and_parameterized_writers_without_trigger() {
         let pool = setup_pool().await;
-        disable_roster_trigger(&pool).await;
         let community_uuid = make_test_community(&pool).await;
         let community = CommunityId::from_uuid(community_uuid);
         let owner = random_pubkey();
@@ -5202,19 +5774,23 @@ mod postgres_tests {
         let db = Db::from_pool(pool.clone());
 
         for result in [
-            db.insert_event(community, &stale, Some(channel.id)).await,
-            db.insert_event_with_thread_metadata(community, &stale, Some(channel.id), None)
+            db.insert_event(Scope::Channel(community, channel.id), &stale)
                 .await,
+            db.insert_event_with_thread_metadata(
+                Scope::Channel(community, channel.id),
+                &stale,
+                None,
+            )
+            .await,
             db.replace_parameterized_event(
-                community,
+                Scope::Channel(community, channel.id),
                 &stale,
                 &channel.id.to_string(),
-                Some(channel.id),
             )
             .await,
         ] {
             let error = result.expect_err("every event writer must reject stale roster");
-            assert!(matches!(error, DbError::Sqlx(sqlx::Error::Database(ref db))
+            assert!(matches!(error.driver(), Some(sqlx::Error::Database(db))
                 if db.code().as_deref() == Some("23514")
                 && db.message() == "kind 39002 roster does not match canonical channel membership"));
         }
@@ -5224,7 +5800,6 @@ mod postgres_tests {
     #[ignore = "requires Postgres"]
     async fn app_roster_guard_rechecks_after_concurrent_membership_commit_without_trigger() {
         let pool = setup_pool().await;
-        disable_roster_trigger(&pool).await;
         let community_uuid = make_test_community(&pool).await;
         let community = CommunityId::from_uuid(community_uuid);
         let owner = random_pubkey();
@@ -5263,7 +5838,7 @@ mod postgres_tests {
         let old_id = old.id.as_bytes().to_vec();
         let writer = tokio::spawn(async move {
             Db::from_pool(writer_pool)
-                .replace_addressable_event(community, &old, Some(channel.id))
+                .replace_addressable_event(Scope::Channel(community, channel.id), &old)
                 .await
         });
         // A waiting advisory lock proves the old publication has reached the
@@ -5292,7 +5867,7 @@ mod postgres_tests {
             .await
             .expect("join old writer")
             .expect_err("old in-flight roster must be rejected");
-        assert!(matches!(error, DbError::Sqlx(sqlx::Error::Database(ref db))
+        assert!(matches!(error.driver(), Some(sqlx::Error::Database(db))
             if db.code().as_deref() == Some("23514")
             && db.message() == "kind 39002 roster does not match canonical channel membership"));
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE id=$1")
@@ -5447,8 +6022,8 @@ mod postgres_tests {
 
         let mut contender = pool.begin().await.expect("begin deletion contender");
         let exclusive_taken: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(community_deletion_lock_key($1))")
-                .bind(community.as_uuid())
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(crate::deletion::community_deletion_lock_key(community))
                 .fetch_one(&mut *contender)
                 .await
                 .expect("try exclusive community deletion lock");
@@ -5700,6 +6275,7 @@ mod postgres_tests {
                 visibility: Some("private".into()),
                 ..Default::default()
             },
+            &other_owner,
         )
         .await
         .expect("make the channel private");
@@ -5815,165 +6391,72 @@ mod postgres_tests {
         .expect("create channel");
     }
 
-    /// The relay must run without the 0032 roster trigger: the app-side check
-    /// in every roster writer is the fence, and a later migration drops the
-    /// trigger. Migrating a database that has no trigger must succeed.
+    /// Migration 0095 retires the 0032 roster trigger. Before it, the trigger
+    /// and its function are installed; after it, both are gone and the
+    /// database accepts a raw kind:39002 insert that disagrees with
+    /// membership, because only the app-side check guards rosters now.
     ///
-    /// Mutation: restore the catalog check after `MIGRATOR.run` in
-    /// `run_migrations_locked` → migrating fails → RED.
+    /// Mutation: remove the DROP statements from 0095 → the trigger refuses
+    /// the insert → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn migrations_run_without_the_roster_trigger() {
-        let (pool, _scratch) =
-            ScratchDb::migrated(&crate::test_support::database_url(), "roster_fence_absent").await;
-        sqlx::raw_sql(
-            "DROP TRIGGER trg_events_guard_channel_roster_snapshot ON events; \
-             DROP FUNCTION guard_channel_roster_snapshot();",
-        )
-        .execute(&pool)
-        .await
-        .expect("drop the roster trigger");
-        assert!(verify_channel_roster_fence_catalog(&pool).await.is_err());
+    async fn migration_0095_retires_the_roster_trigger() {
+        use nostr::{EventBuilder, Keys, Kind, Tag};
 
+        async fn roster_trigger_installed(pool: &PgPool) -> bool {
+            sqlx::query_scalar(
+                "SELECT to_regprocedure('public.guard_channel_roster_snapshot()') IS NOT NULL \
+                 OR EXISTS (SELECT 1 FROM pg_trigger \
+                            WHERE tgname = 'trg_events_guard_channel_roster_snapshot')",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("look up the roster trigger")
+        }
+
+        let (pool, _scratch) = ScratchDb::migrated_through(
+            &crate::test_support::database_url(),
+            "roster_fence_retired",
+            94,
+        )
+        .await;
+        assert!(
+            roster_trigger_installed(&pool).await,
+            "before 0095 the trigger is installed"
+        );
         migration::run_migrations(&pool)
             .await
-            .expect("migrating must not require the roster trigger");
-    }
+            .expect("apply migration 0095");
+        assert!(
+            !roster_trigger_installed(&pool).await,
+            "0095 must drop the roster trigger and its function"
+        );
 
-    #[tokio::test]
-    #[ignore = "requires Postgres"]
-    async fn desired_schema_rejects_stale_legacy_roster_role() {
-        use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
-
-        let scratch =
-            ScratchDb::create(&crate::test_support::database_url(), "schema_roster_role").await;
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(scratch.url())
-            .await
-            .expect("connect desired-schema scratch db");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(
-            crate::test_support::desired_state_schema_sql(),
-        ))
-        .execute(&pool)
-        .await
-        .expect("apply desired-state schema");
-
-        let db = Db::from_pool(pool.clone());
         let community_uuid = Uuid::new_v4();
-        let community = CommunityId::from_uuid(community_uuid);
         let channel = Uuid::new_v4();
-        let relay_keys = Keys::generate();
         let owner_keys = Keys::generate();
-        let owner = owner_keys.public_key().to_bytes();
         seed_community_channel(&pool, community_uuid, channel, &owner_keys).await;
-        let member = Keys::generate().public_key().to_bytes();
+        let stranger = Keys::generate().public_key().to_hex();
+        let event = EventBuilder::new(Kind::Custom(39002), "")
+            .tags(vec![
+                Tag::parse(["d", channel.to_string().as_str()]).expect("d tag"),
+                Tag::parse(["p", stranger.as_str(), "", "owner"]).expect("p tag"),
+            ])
+            .sign_with_keys(&Keys::generate())
+            .expect("sign roster");
         sqlx::query(
-            "INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by) \
-             VALUES ($1, $2, $3, 'admin', $4)",
+            "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) \
+             VALUES ($1, $2, $3, NOW(), 39002, $4, '', $5, NOW(), $6, $7)",
         )
         .bind(community_uuid)
+        .bind(event.id.as_bytes().as_slice())
+        .bind(event.pubkey.to_bytes().as_slice())
+        .bind(serde_json::to_value(&event.tags).expect("tags"))
+        .bind(event.sig.serialize().as_slice())
         .bind(channel)
-        .bind(member.as_slice())
-        .bind(owner.as_slice())
+        .bind(channel.to_string())
         .execute(&pool)
         .await
-        .expect("seed canonical admin");
-
-        let roster = |role: &str, timestamp| {
-            EventBuilder::new(Kind::Custom(39002), "")
-                .tags(vec![
-                    Tag::parse(["d", channel.to_string().as_str()]).expect("d tag"),
-                    Tag::parse(["p", hex::encode(owner).as_str(), "", "owner"])
-                        .expect("owner p tag"),
-                    Tag::parse(["p", hex::encode(member).as_str(), "", role])
-                        .expect("member p tag"),
-                ])
-                .custom_created_at(Timestamp::from(timestamp))
-                .sign_with_keys(&relay_keys)
-                .expect("sign roster")
-        };
-        let base = Timestamp::now().as_secs();
-        let fresh = roster("admin", base);
-        assert!(
-            db.replace_addressable_event(community, &fresh, Some(channel))
-                .await
-                .expect("publish canonical role")
-                .1
-        );
-        let stale = roster("member", base + 1);
-        // Reproduce the old binary on one connection: replacement key ->
-        // old-head UPDATE -> raw INSERT. Do not use the app API, whose guard
-        // rejects before the retained trigger can exercise this legacy fence.
-        let error = async {
-            let mut tx = pool.begin().await.expect("begin legacy replacement");
-            let relay_pubkey = relay_keys.public_key().to_bytes();
-            sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                .bind(crate::store::replaceable::event_replacement_lock_key(
-                    community,
-                    39002,
-                    &relay_pubkey,
-                    Some(channel.as_bytes().as_slice()),
-                ))
-                .execute(&mut *tx)
-                .await
-                .expect("legacy replacement key");
-            let deleted = sqlx::query(
-                "UPDATE events SET deleted_at = NOW() \
-                 WHERE community_id=$1 AND kind=39002 AND pubkey=$2 \
-                 AND channel_id=$3 AND deleted_at IS NULL",
-            )
-            .bind(community_uuid)
-            .bind(relay_pubkey.as_slice())
-            .bind(channel)
-            .execute(&mut *tx)
-            .await
-            .expect("legacy soft-delete of current head");
-            assert_eq!(deleted.rows_affected(), 1, "legacy path must delete the live head");
-            let result = sqlx::query(
-                "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) \
-                 VALUES ($1, $2, $3, $4, 39002, $5, $6, $7, NOW(), $8, $9)",
-            )
-            .bind(community_uuid)
-            .bind(stale.id.as_bytes().as_slice())
-            .bind(relay_pubkey.as_slice())
-            .bind(chrono::DateTime::from_timestamp(stale.created_at.as_secs() as i64, 0).expect("timestamp"))
-            .bind(serde_json::to_value(&stale.tags).expect("tags"))
-            .bind(&stale.content)
-            .bind(stale.sig.serialize().as_slice())
-            .bind(channel)
-            .bind(channel.to_string())
-            .execute(&mut *tx)
-            .await;
-            tx.rollback().await.expect("restore live head after legacy attempt");
-            result
-        }
-        .await
-        .expect_err("desired-state fence must reject stale role");
-        assert!(
-            matches!(error, sqlx::Error::Database(ref db_error)
-                if db_error.code().as_deref() == Some("23514")
-                && db_error.message() == "kind 39002 roster does not match canonical channel membership"),
-            "expected trigger roster fence check violation, got {error:?}"
-        );
-
-        let live_id: Vec<u8> = sqlx::query_scalar(
-            "SELECT id FROM events WHERE community_id=$1 AND channel_id=$2 \
-             AND kind=39002 AND deleted_at IS NULL",
-        )
-        .bind(community_uuid)
-        .bind(channel)
-        .fetch_one(&pool)
-        .await
-        .expect("load desired-state live roster");
-        assert_eq!(live_id, fresh.id.as_bytes().to_vec());
-        let stale_rows: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM events WHERE community_id=$1 AND id=$2")
-                .bind(community_uuid)
-                .bind(stale.id.as_bytes().as_slice())
-                .fetch_one(&pool)
-                .await
-                .expect("count rejected stale roster");
-        assert_eq!(stale_rows, 0, "legacy stale insert must roll back");
+        .expect("without the trigger, a raw roster insert is not checked");
     }
 }

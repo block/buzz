@@ -1,4 +1,5 @@
 use super::*;
+use crate::Scope;
 use buzz_core::channel::{ChannelType, ChannelVisibility};
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
@@ -11,15 +12,14 @@ async fn fixture() -> (Db, CommunityId, Uuid, Keys, nostr::Event) {
     }
     let db = Db::from_pool(pool);
     let community = db
-        .ensure_configured_community(&format!("tw-{}.local", Uuid::new_v4()))
+        .ensure_configured_community(Scope::Fleet, &format!("tw-{}.local", Uuid::new_v4()))
         .await
         .unwrap()
         .id;
     let keys = Keys::generate();
     let channel = Uuid::new_v4();
     db.create_channel_with_id(
-        community,
-        channel,
+        Scope::Channel(community, channel),
         "window",
         ChannelType::Stream,
         ChannelVisibility::Private,
@@ -30,7 +30,7 @@ async fn fixture() -> (Db, CommunityId, Uuid, Keys, nostr::Event) {
     .await
     .unwrap();
     let root = make_event(&keys, channel, 9, "root", None, Timestamp::now().as_secs());
-    db.insert_event(community, &root, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &root)
         .await
         .unwrap();
     (db, community, channel, keys, root)
@@ -84,7 +84,9 @@ async fn replies(
     // Batch fixture writes, preserving real signed events and production table
     // constraints. Production selection is exercised through the Db seam.
     for batch in events.chunks(500) {
-        let mut q = QueryBuilder::new("INSERT INTO events (community_id,id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id) ");
+        let mut q = QueryBuilder::new(
+            "INSERT INTO events (community_id,id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id) ",
+        );
         q.push_values(batch, |mut b, event| {
             b.push_bind(cid.as_uuid())
                 .push_bind(event.id.to_bytes().to_vec())
@@ -98,7 +100,9 @@ async fn replies(
                 .push_bind(channel);
         });
         q.build().execute(&db.pool).await.unwrap();
-        let mut q = QueryBuilder::new("INSERT INTO thread_metadata (community_id,event_created_at,event_id,channel_id,parent_event_id,parent_event_created_at,root_event_id,root_event_created_at,depth,broadcast) ");
+        let mut q = QueryBuilder::new(
+            "INSERT INTO thread_metadata (community_id,event_created_at,event_id,channel_id,parent_event_id,parent_event_created_at,root_event_id,root_event_created_at,depth,broadcast) ",
+        );
         q.push_values(batch, |mut b, event| {
             let root_ts = DateTime::from_timestamp(root.created_at.as_secs() as i64, 0).unwrap();
             b.push_bind(cid.as_uuid())
@@ -126,7 +130,11 @@ async fn assert_pages(db: &Db, cid: CommunityId, mut req: Request, expected: &[n
     let mut delivered = Vec::new();
     loop {
         let (window, _) = db
-            .get_thread_window_with_session(cid, &req, &mut ScanBudget::default())
+            .get_thread_window_with_session(
+                Scope::Channel(cid, req.channel),
+                &req,
+                &mut ScanBudget::default(),
+            )
             .await
             .unwrap();
         assert_eq!(window.has_more, window.next_cursor.is_some());
@@ -169,12 +177,14 @@ async fn cardinalities() {
             None,
             root.created_at.as_secs(),
         );
-        db.insert_event(cid, &root, Some(ch)).await.unwrap();
+        db.insert_event(Scope::Channel(cid, ch), &root)
+            .await
+            .unwrap();
         let expected = replies(&db, cid, ch, &keys, &root, count).await;
         assert_pages(&db, cid, request(ch, &root, 50), &expected).await;
         let (head, _) = db
             .get_thread_window_with_session(
-                cid,
+                Scope::Channel(cid, request(ch, &root, 50).channel),
                 &request(ch, &root, 50),
                 &mut ScanBudget::default(),
             )
@@ -219,7 +229,11 @@ async fn thread_window_predicates_corruption_and_legacy() {
         .unwrap();
     let req = request(ch, &root, 50);
     let (page, _) = db
-        .get_thread_window_with_session(cid, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(cid, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert_eq!(page.rows.len(), 49);
@@ -232,8 +246,7 @@ async fn thread_window_predicates_corruption_and_legacy() {
     // exceeds a page independently; an early metadata LIMIT manufactures EOF.
     let other_channel = Uuid::new_v4();
     db.create_channel_with_id(
-        cid,
-        other_channel,
+        Scope::Channel(cid, other_channel),
         "other",
         ChannelType::Stream,
         ChannelVisibility::Private,
@@ -244,7 +257,9 @@ async fn thread_window_predicates_corruption_and_legacy() {
     .await
     .unwrap();
     let dense_root = make_event(&keys, ch, 9, "dense root", None, root.created_at.as_secs());
-    db.insert_event(cid, &dense_root, Some(ch)).await.unwrap();
+    db.insert_event(Scope::Channel(cid, ch), &dense_root)
+        .await
+        .unwrap();
     let rows = replies(&db, cid, ch, &keys, &dense_root, 651).await;
     for (class, sql) in [
         "UPDATE events SET deleted_at=now() WHERE community_id=$1 AND id=ANY($2)",
@@ -276,7 +291,11 @@ async fn thread_window_predicates_corruption_and_legacy() {
     let mut req = request(ch, &root, 50);
     req.depth = 1;
     let (page, _) = db
-        .get_thread_window_with_session(cid, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(cid, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert_eq!(page.rows.len(), 50);
@@ -291,7 +310,11 @@ async fn thread_window_predicates_corruption_and_legacy() {
         .unwrap();
     let expected = &expected[..50];
     let (page, _) = db
-        .get_thread_window_with_session(cid, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(cid, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert_eq!(page.rows.len(), 50);
@@ -306,12 +329,16 @@ async fn thread_window_predicates_corruption_and_legacy() {
     assert_pages(&db, cid, req.clone(), expected).await;
     req.channel = Uuid::new_v4();
     let (page, _) = db
-        .get_thread_window_with_session(cid, &req, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(cid, req.channel),
+            &req,
+            &mut ScanBudget::default(),
+        )
         .await
         .unwrap();
     assert!(page.rows.is_empty() && !page.has_more && !page.root_in_channel);
     let legacy = db
-        .get_thread_replies(cid, &root.id.to_bytes(), None, 100, None)
+        .get_thread_replies(Scope::Community(cid), &root.id.to_bytes(), None, 100, None)
         .await
         .unwrap();
     assert!(legacy
@@ -340,6 +367,7 @@ async fn thread_aux_tombstone_ids_and_raw_cursor_survive_damaged_payload() {
         kinds: &[40003],
         accessible: &accessible,
         cursor: None,
+        since: None,
     };
     let mut session = ReadSession {
         inner: ReadSessionInner::Writer(db.pool.clone()),
@@ -379,6 +407,7 @@ async fn thread_aux_query_budget_fails_on_65th_real_scan() {
         kinds: &[7],
         accessible: &[channel],
         cursor: None,
+        since: None,
     };
     let mut session = ReadSession {
         inner: ReadSessionInner::Writer(db.pool.clone()),
@@ -416,7 +445,7 @@ async fn thread_aux_byte_budget_stops_consumption_and_survives_retry() {
             Some(&root),
             root.created_at.as_secs() + n,
         );
-        db.insert_event(community, &edit, Some(channel))
+        db.insert_event(Scope::Channel(community, channel), &edit)
             .await
             .unwrap();
     }
@@ -427,6 +456,7 @@ async fn thread_aux_byte_budget_stops_consumption_and_survives_retry() {
         kinds: &[40003],
         accessible: &[channel],
         cursor: None,
+        since: None,
     };
     let mut session = ReadSession {
         inner: ReadSessionInner::Writer(db.pool.clone()),
@@ -470,9 +500,8 @@ async fn thread_reply_byte_budget_stops_before_collecting_page() {
         let ts = DateTime::from_timestamp(reply.created_at.as_secs() as i64, 0).unwrap();
         let root_ts = DateTime::from_timestamp(root.created_at.as_secs() as i64, 0).unwrap();
         db.insert_event_with_thread_metadata(
-            community,
+            Scope::Channel(community, channel),
             &reply,
-            Some(channel),
             Some(crate::event::ThreadMetadataParams {
                 event_id: &reply.id.to_bytes(),
                 event_created_at: ts,
@@ -492,7 +521,7 @@ async fn thread_reply_byte_budget_stops_before_collecting_page() {
     req.include_aux = false;
     let mut budget = ScanBudget::default();
     let result = db
-        .get_thread_window_with_session(community, &req, &mut budget)
+        .get_thread_window_with_session(Scope::Channel(community, req.channel), &req, &mut budget)
         .await;
     assert!(matches!(
         result,
@@ -504,7 +533,7 @@ async fn thread_reply_byte_budget_stops_before_collecting_page() {
     );
     assert!(budget.bytes > 8 * 1024 * 1024);
     let result = db
-        .get_thread_window_with_session(community, &req, &mut budget)
+        .get_thread_window_with_session(Scope::Channel(community, req.channel), &req, &mut budget)
         .await;
     assert!(matches!(
         result,
@@ -517,7 +546,7 @@ async fn thread_reply_byte_budget_stops_before_collecting_page() {
     req.limit = 20;
     let mut budget = ScanBudget::default();
     let (page, mut session) = db
-        .get_thread_window_with_session(community, &req, &mut budget)
+        .get_thread_window_with_session(Scope::Channel(community, req.channel), &req, &mut budget)
         .await
         .unwrap();
     assert_eq!(budget.rows, 21);
@@ -538,6 +567,7 @@ async fn thread_reply_byte_budget_stops_before_collecting_page() {
                 kinds: &[7],
                 accessible: &[channel],
                 cursor: None,
+                since: None,
             },
             &mut budget,
         )
@@ -546,7 +576,7 @@ async fn thread_reply_byte_budget_stops_before_collecting_page() {
     assert_eq!(budget.bytes, first_bytes);
     drop(session);
     let result = db
-        .get_thread_window_with_session(community, &req, &mut budget)
+        .get_thread_window_with_session(Scope::Channel(community, req.channel), &req, &mut budget)
         .await;
     assert!(matches!(
         result,
@@ -561,7 +591,7 @@ async fn thread_reply_byte_budget_stops_before_collecting_page() {
     req.limit = 31;
     let mut budget = ScanBudget::default();
     let result = db
-        .get_thread_window_with_session(community, &req, &mut budget)
+        .get_thread_window_with_session(Scope::Channel(community, req.channel), &req, &mut budget)
         .await;
     assert!(matches!(
         result,

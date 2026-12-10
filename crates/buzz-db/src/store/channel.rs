@@ -9,7 +9,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{DbError, Result};
-use crate::Db;
+use crate::{Db, Scope};
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 
@@ -93,6 +93,10 @@ pub struct ChannelRecord {
     /// effective while the channel is open and unarchived; see
     /// [`group_metadata_tags`] and [`list_auto_join_channels`].
     pub auto_join: bool,
+    /// Whether only owners and admins may add people. While it is on, nobody
+    /// joins on their own, so `auto_join` has no effect. See
+    /// [`buzz_core::channel::decide_member_put`].
+    pub admin_adds: bool,
 }
 
 impl ChannelRecord {
@@ -188,7 +192,7 @@ pub async fn create_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -238,6 +242,7 @@ pub async fn create_channel_with_id(
             ttl_seconds,
             labels,
             unlisted: false,
+            admin_adds: false,
             members: &[],
         },
     )
@@ -251,7 +256,7 @@ pub async fn create_channel_with_id(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -283,6 +288,8 @@ pub struct NewChannel<'a> {
     pub labels: &'a [String],
     /// Leave the channel out of listings for non-members from the start.
     pub unlisted: bool,
+    /// Let only owners and admins add people from the start.
+    pub admin_adds: bool,
     /// 32-byte pubkeys added as ordinary members invited by the creator. The
     /// caller has authorized each addition.
     pub members: &'a [Vec<u8>],
@@ -312,7 +319,7 @@ pub(crate) async fn create_channel_with_event(
 ) -> Result<ChannelCreate> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -352,7 +359,7 @@ pub(crate) async fn create_channel_with_event(
 /// Inserts the channel row, its owner and its initial members on `tx`.
 /// Returns `false`, having written nothing, when `channel_id` already exists.
 async fn insert_channel_rows(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     channel: NewChannel<'_>,
 ) -> Result<bool> {
@@ -365,6 +372,7 @@ async fn insert_channel_rows(
         ttl_seconds,
         labels,
         unlisted,
+        admin_adds,
         members,
     } = channel;
     let community_id = tx.community();
@@ -375,9 +383,9 @@ async fn insert_channel_rows(
         )));
     }
 
-    if channel_id.is_nil() {
+    if channel_id == crate::HOME_CHANNEL_ID {
         return Err(DbError::InvalidData(
-            "channel_id must not be nil (reserved for global fan-out)".into(),
+            "channel_id must not be the all-zero UUID (reserved for the community home)".into(),
         ));
     }
 
@@ -385,12 +393,21 @@ async fn insert_channel_rows(
     if name.trim().is_empty() {
         return Err(DbError::InvalidData("channel name is required".into()));
     }
+    if let Some(refusal) = admin_adds_refusal(
+        admin_adds,
+        name,
+        channel_type.as_str(),
+        visibility.as_str(),
+        false,
+    ) {
+        return Err(DbError::AccessDenied(refusal.into()));
+    }
 
     let rows_affected = sqlx::query(
         r#"
-        INSERT INTO channels (id, community_id, name, channel_type, visibility, description, created_by, ttl_seconds, ttl_deadline, labels, unlisted)
+        INSERT INTO channels (id, community_id, name, channel_type, visibility, description, created_by, ttl_seconds, ttl_deadline, labels, unlisted, admin_adds)
         VALUES ($1, $2, $3, $4::channel_type, $5::channel_visibility, $6, $7, $8,
-                CASE WHEN $8 IS NOT NULL THEN NOW() + ($8 || ' seconds')::interval ELSE NULL END, $9, $10)
+                CASE WHEN $8 IS NOT NULL THEN NOW() + ($8 || ' seconds')::interval ELSE NULL END, $9, $10, $11)
         ON CONFLICT (community_id, id) DO NOTHING
         "#,
     )
@@ -404,6 +421,7 @@ async fn insert_channel_rows(
     .bind(ttl_seconds)
     .bind(labels)
     .bind(unlisted)
+    .bind(admin_adds)
     .execute(tx.conn())
     .await
     .map_err(|e| listed_name_taken(e, Some(name)))?
@@ -470,20 +488,97 @@ async fn insert_channel_rows(
 /// that name to finish, then fails if it committed.
 const LISTED_NAME_INDEX: &str = "idx_channels_listed_name";
 
+/// The unique index on a group's name, ignoring case (migration 0122). A
+/// group may share a listed channel's name, since a group is mentioned with
+/// `@` and a channel with `#`.
+const GROUP_NAME_INDEX: &str = "idx_channels_group_name";
+
 /// SQL that is true for a channel the channel directory lists: the predicate
 /// of [`LISTED_NAME_INDEX`]. An archived channel is still listed.
 pub(crate) const LISTED_CHANNEL_SQL: &str =
     "visibility = 'open' AND NOT unlisted AND channel_type IN ('stream', 'forum') \
      AND deleted_at IS NULL";
 
+/// Names of the starter channels that released desktop and mobile apps join
+/// every invitee into by kind:9021, matching by name.
+const STARTER_CHANNEL_NAMES: [&str; 2] = ["general", "welcome-everyone"];
+
+/// The channel types that may turn `admin_adds` on. Other types admit people
+/// on paths that never read it: a DM grows by kind:41011, for one. A group
+/// always has it on.
+const ADMIN_ADDS_CHANNEL_TYPES: [ChannelType; 3] =
+    [ChannelType::Stream, ChannelType::Forum, ChannelType::Group];
+
+/// The refusal for [`admin_adds_strands_starter`].
+const ADMIN_ADDS_STARTER_REFUSAL: &str =
+    "admin_adds is not available on the general and welcome-everyone channels";
+
+/// The refusal for a channel type outside [`ADMIN_ADDS_CHANNEL_TYPES`].
+const ADMIN_ADDS_TYPE_REFUSAL: &str =
+    "admin_adds is only available on stream, forum and group channels";
+
+/// Whether a channel of `channel_type` may carry an `admin_adds` setting.
+fn admin_adds_type_allowed(channel_type: &str) -> bool {
+    ADMIN_ADDS_CHANNEL_TYPES
+        .iter()
+        .any(|allowed| allowed.as_str() == channel_type)
+}
+
+/// Why a channel left in this state may not have `admin_adds` on, if it may
+/// not: its type is not in [`ADMIN_ADDS_CHANNEL_TYPES`], or it is a starter
+/// (see [`admin_adds_strands_starter`]).
+fn admin_adds_refusal(
+    admin_adds: bool,
+    name: &str,
+    channel_type: &str,
+    visibility: &str,
+    archived: bool,
+) -> Option<&'static str> {
+    if !admin_adds {
+        None
+    } else if !admin_adds_type_allowed(channel_type) {
+        Some(ADMIN_ADDS_TYPE_REFUSAL)
+    } else if admin_adds_strands_starter(admin_adds, name, channel_type, visibility, archived) {
+        Some(ADMIN_ADDS_STARTER_REFUSAL)
+    } else {
+        None
+    }
+}
+
+/// Whether `admin_adds` would leave a channel that released apps treat as a
+/// starter (an open, unarchived stream named `general` or
+/// `welcome-everyone`, matched as they match it: trimmed, ignoring case)
+/// refusing their kind:9021. They retry a refused starter join forever, so
+/// every invitee would be stuck in setup.
+fn admin_adds_strands_starter(
+    admin_adds: bool,
+    name: &str,
+    channel_type: &str,
+    visibility: &str,
+    archived: bool,
+) -> bool {
+    let name = buzz_core::channel::canonical_channel_name(name)
+        .trim()
+        .to_lowercase();
+    admin_adds
+        && !archived
+        && visibility == ChannelVisibility::Open.as_str()
+        && channel_type == ChannelType::Stream.as_str()
+        && STARTER_CHANNEL_NAMES.contains(&name.as_str())
+}
+
 /// Reports a channel write that [`LISTED_NAME_INDEX`] refused as
-/// [`DbError::ChannelNameTaken`] for `name`, the name the channel would have
-/// had.
+/// [`DbError::ChannelNameTaken`], and one that [`GROUP_NAME_INDEX`] refused
+/// as [`DbError::GroupNameTaken`], for `name`, the name the channel would
+/// have had.
 fn listed_name_taken(error: sqlx::Error, name: Option<&str>) -> DbError {
-    match (&error, name) {
-        (sqlx::Error::Database(db), Some(name)) if db.constraint() == Some(LISTED_NAME_INDEX) => {
-            DbError::ChannelNameTaken(name.to_owned())
-        }
+    let constraint = match &error {
+        sqlx::Error::Database(db) => db.constraint(),
+        _ => None,
+    };
+    match (constraint, name) {
+        (Some(LISTED_NAME_INDEX), Some(name)) => DbError::ChannelNameTaken(name.to_owned()),
+        (Some(GROUP_NAME_INDEX), Some(name)) => DbError::GroupNameTaken(name.to_owned()),
         _ => error.into(),
     }
 }
@@ -528,7 +623,7 @@ async fn get_channel_with_operation(
 }
 
 /// Read a live channel on `conn`.
-async fn select_channel(
+pub(crate) async fn select_channel(
     conn: &mut sqlx::PgConnection,
     community_id: CommunityId,
     channel_id: Uuid,
@@ -541,7 +636,7 @@ async fn select_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -630,7 +725,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL AND visibility::text = $2
             ORDER BY created_at DESC
@@ -650,7 +745,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL
             ORDER BY created_at DESC
@@ -691,9 +786,9 @@ pub async fn list_auto_join_channels(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels
-        WHERE community_id = $1 AND auto_join AND channel_type = 'stream'
+        WHERE community_id = $1 AND auto_join AND NOT admin_adds AND channel_type = 'stream'
           AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL
         ORDER BY created_at ASC
         "#,
@@ -710,7 +805,9 @@ pub async fn list_auto_join_channels(
 /// A kind:9022 leave or a kind:9001 removal keeps the row with `removed_at`
 /// set, so a channel the person left is not listed. Read without the
 /// membership lock: [`crate::channel_members::put_first_member`] decides
-/// again under it.
+/// again under it. Runs on every admitted AUTH to a community that does not
+/// require relay membership; `idx_channels_auto_join` (migration 20261209192103) serves
+/// the outer scan, so keep its predicate and this `WHERE` in step.
 pub async fn list_never_joined_auto_join_channels(
     pool: &PgPool,
     community_id: CommunityId,
@@ -725,7 +822,8 @@ pub async fn list_never_joined_auto_join_channels(
         r#"
         SELECT c.id
         FROM channels c
-        WHERE c.community_id = $1 AND c.auto_join AND c.channel_type = 'stream'
+        WHERE c.community_id = $1 AND c.auto_join AND NOT c.admin_adds
+          AND c.channel_type = 'stream'
           AND c.visibility = 'open' AND c.archived_at IS NULL AND c.deleted_at IS NULL
           AND NOT EXISTS (
               SELECT 1 FROM channel_members m
@@ -798,6 +896,7 @@ pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<Channe
         // Selected by every channel-record query, like `join_role`.
         unlisted: row.try_get("unlisted")?,
         auto_join: row.try_get("auto_join")?,
+        admin_adds: row.try_get("admin_adds")?,
     })
 }
 
@@ -812,6 +911,100 @@ pub fn group_metadata_uses_members(channel: &ChannelRecord) -> bool {
 /// The locked snapshot that feeds it reads only these members.
 pub const GROUP_ADMIN_ROLES: [MemberRole; 2] = [MemberRole::Owner, MemberRole::Admin];
 
+/// The tags of a channel's relay-signed NIP-29 kind:39001 admins event.
+/// Shared by the relay, account cleanup and admin reconciliation. Only owners
+/// and admins are listed, even when the supplied roster contains other roles.
+pub fn group_admins_tags(
+    group_id: &str,
+    identity: &ChannelIdentity,
+    members: &[MemberRecord],
+) -> std::result::Result<Vec<nostr::Tag>, nostr::event::tag::Error> {
+    let mut tags = group_list_identity_tags(group_id, Some(identity))?;
+    for member in members.iter().filter(|member| {
+        GROUP_ADMIN_ROLES
+            .iter()
+            .any(|role| role.as_str() == member.role)
+    }) {
+        tags.push(nostr::Tag::parse([
+            "p",
+            &hex::encode(&member.pubkey),
+            &member.role,
+        ])?);
+    }
+    Ok(tags)
+}
+
+/// The tags of a channel's relay-signed NIP-29 kind:39002 members event.
+/// Shared by the relay, account cleanup and admin reconciliation. A missing
+/// channel identity still permits publishing the captured member roster.
+pub fn group_members_tags(
+    group_id: &str,
+    identity: Option<&ChannelIdentity>,
+    members: &[MemberRecord],
+) -> std::result::Result<Vec<nostr::Tag>, nostr::event::tag::Error> {
+    let mut tags = group_list_identity_tags(group_id, identity)?;
+    for member in members {
+        // NIP-29: ["p", pubkey, relay_url, role]. The canonical relay is
+        // implicit because it signs the event, so relay_url stays empty.
+        tags.push(nostr::Tag::parse([
+            "p",
+            &hex::encode(&member.pubkey),
+            "",
+            &member.role,
+        ])?);
+    }
+    Ok(tags)
+}
+
+/// Sign and replace one group-state event while the caller holds its
+/// replacement lock. The caller commits or rolls back the replacement.
+pub(crate) async fn replace_signed_group_state_under_lock(
+    tx: &mut crate::CommunityTx,
+    channel_id: Uuid,
+    kind: i32,
+    tags: Vec<nostr::Tag>,
+    signer: &nostr::Keys,
+) -> Result<(StoredEvent, bool)> {
+    let relay_pubkey = signer.public_key().to_bytes();
+    let latest: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT created_at FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
+         AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(kind)
+    .bind(relay_pubkey.as_slice())
+    .bind(channel_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    let now = nostr::Timestamp::now().as_secs();
+    let timestamp = latest
+        .map(|timestamp| (timestamp.timestamp() as u64).saturating_add(1))
+        .unwrap_or(now)
+        .max(now);
+    let event = nostr::EventBuilder::new(nostr::Kind::Custom(kind as u16), "")
+        .tags(tags)
+        .allow_self_tagging()
+        .custom_created_at(nostr::Timestamp::from(timestamp))
+        .sign_with_keys(signer)
+        .map_err(|error| DbError::InvalidData(error.to_string()))?;
+    crate::replaceable::replace_addressable_event_under_lock(tx, &event, Some(channel_id)).await
+}
+
+fn group_list_identity_tags(
+    group_id: &str,
+    identity: Option<&ChannelIdentity>,
+) -> std::result::Result<Vec<nostr::Tag>, nostr::event::tag::Error> {
+    let mut tags = vec![nostr::Tag::identifier(group_id)];
+    if let Some(identity) = identity {
+        tags.extend(buzz_core::channel::group_state_identity_tags(
+            &identity.channel_type,
+            &identity.labels,
+            &identity.created_by,
+        )?);
+    }
+    Ok(tags)
+}
+
 /// The tags of a channel's relay-signed NIP-29 kind:39000 metadata event.
 ///
 /// This is the single builder for kind:39000: the relay's discovery emitter
@@ -824,19 +1017,20 @@ pub const GROUP_ADMIN_ROLES: [MemberRole; 2] = [MemberRole::Owner, MemberRole::A
 /// - `restricted` (only a writing role may write) for private channels and
 ///   for open channels with `join_role = guest`; an unknown `join_role` fails
 ///   closed to `guest`;
-/// - `closed` (join requests ignored) only when kind:9021 cannot self-join,
-///   which is every non-open channel.
+/// - `closed` (join requests ignored) only when kind:9021 cannot self-join:
+///   every non-open channel, and every channel with `admin_adds` on.
 ///
 /// Buzz also publishes the explicit `["join_role", ...]` value, so clients
 /// can tell what joining gives (show Join or Follow) without inferring it
 /// from the flags, a bare `["unlisted"]` flag when the channel is
-/// unlisted, and a bare `auto_join` tag while the relay joins new
+/// unlisted, a bare `admin_adds` flag while only owners and admins may add
+/// people, and a bare `auto_join` tag while the relay joins new
 /// community members into the channel. The `unlisted` flag is published as
 /// stored, whatever the visibility, so clients see the setting; it only
 /// changes listings while the channel is open. `auto_join` is published only
-/// while the column is set and the channel is open and unarchived: a stale
-/// `true` on a private or archived channel is not published, so what
-/// kind:39000 says is what the relay does.
+/// while the column is set and the channel is open, unarchived and without
+/// `admin_adds`: a stale `true` on any other channel is not published, so
+/// what kind:39000 says is what the relay does.
 pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) -> Vec<Vec<String>> {
     let tag = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
     let mut tags = vec![
@@ -857,8 +1051,13 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     if channel.unlisted {
         tags.push(tag(&["unlisted"]));
     }
+    if channel.admin_adds {
+        tags.push(tag(&["admin_adds"]));
+    }
     let join_role = ChannelJoinRole::parse_fail_closed(&channel.join_role);
-    if !open || join_role == ChannelJoinRole::Guest {
+    // `restricted`: a non-member cannot write here, because joining would
+    // give a guest or, with `admin_adds`, is not possible at all.
+    if !open || join_role == ChannelJoinRole::Guest || channel.admin_adds {
         tags.push(tag(&["restricted"]));
     }
     // NIP-29 hidden tag: hide metadata from non-members. Set for DMs and
@@ -875,7 +1074,7 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
             tags.push(tag(&["p", &hex::encode(&m.pubkey)]));
         }
     }
-    if !open {
+    if !open || channel.admin_adds {
         tags.push(tag(&["closed"]));
     }
     // Channel type tag so clients can distinguish stream/forum/dm without
@@ -893,7 +1092,7 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
         &channel.created_at.timestamp().to_string(),
     ]));
     tags.push(tag(&["join_role", join_role.as_str()]));
-    if channel.auto_join && open && channel.archived_at.is_none() {
+    if channel.auto_join && open && channel.archived_at.is_none() && !channel.admin_adds {
         tags.push(tag(&["auto_join"]));
     }
     // Optional topic / purpose for richer client UX
@@ -939,7 +1138,7 @@ pub struct LockedGroupStateSnapshot {
     pub latest_created_at: Option<u64>,
     kind: i32,
     relay_pubkey: Vec<u8>,
-    tx: crate::AdmittedTx,
+    tx: crate::CommunityTx,
     /// Times lock, reads and replacement as one `replace_addressable_event`
     /// transaction, which is where these writes were timed before.
     timer: crate::observability::TransactionTimer,
@@ -1006,7 +1205,7 @@ pub async fn lock_group_state_snapshot(
     // `Db::replace_addressable_event`, which stored these events before.
     let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
         pool,
-        community_id,
+        crate::WriteScope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -1076,6 +1275,9 @@ pub struct ChannelUpdate {
     /// `None` to leave unchanged. `Some(true)` needs an open, unarchived
     /// channel; `apply_channel_metadata_event` refuses it otherwise.
     pub auto_join: Option<bool>,
+    /// Whether only owners and admins may add people, or `None` to leave
+    /// unchanged. It decides admission, so it takes the membership lock.
+    pub admin_adds: Option<bool>,
 }
 
 impl ChannelUpdate {
@@ -1089,12 +1291,13 @@ impl ChannelUpdate {
             && self.join_role.is_none()
             && self.unlisted.is_none()
             && self.auto_join.is_none()
+            && self.admin_adds.is_none()
     }
 
     /// True when the update changes a setting that decides admission:
-    /// visibility or `join_role`.
+    /// visibility, `join_role` or `admin_adds`.
     pub fn changes_admission(&self) -> bool {
-        self.visibility.is_some() || self.join_role.is_some()
+        self.visibility.is_some() || self.join_role.is_some() || self.admin_adds.is_some()
     }
 }
 
@@ -1102,11 +1305,15 @@ impl ChannelUpdate {
 ///
 /// At least one field must be provided; returns `InvalidData` otherwise.
 /// Returns the updated `ChannelRecord` on success.
+///
+/// `sender` must be the authenticated pubkey making the change. It decides
+/// the private-to-open rule, as for kind:9002 (see [`update_channel_on`]).
 pub async fn update_channel(
     pool: &PgPool,
     community_id: CommunityId,
     channel_id: Uuid,
     updates: ChannelUpdate,
+    sender: &[u8],
 ) -> Result<ChannelRecord> {
     if updates.is_empty() {
         return Err(DbError::InvalidData(
@@ -1121,7 +1328,7 @@ pub async fn update_channel(
     )
     .await?;
     let mut locked = lock_channel_for_settings_write(&mut tx, channel_id, &updates).await?;
-    update_channel_on(&mut locked, updates).await?;
+    update_channel_on(&mut locked, updates, sender).await?;
     tx.commit().await?;
 
     get_channel_with_operation(
@@ -1141,7 +1348,7 @@ enum TtlLock {
 
 /// Takes the per-channel TTL advisory lock (see [`channel_ttl_lock_key`]) on `tx`.
 async fn lock_channel_ttl(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     mode: TtlLock,
 ) -> Result<()> {
@@ -1163,13 +1370,16 @@ async fn lock_channel_ttl(
 /// them with another transaction or after its commit, skip a lock, or take
 /// the locks in a different order.
 pub(crate) struct ChannelSettingsWriter<'tx> {
-    tx: &'tx mut crate::AdmittedTx,
+    tx: &'tx mut crate::CommunityTx,
     channel_id: Uuid,
     admission: bool,
     ttl: TtlLock,
     previous_visibility: String,
     archived: bool,
     listed: bool,
+    admin_adds: bool,
+    name: String,
+    channel_type: String,
 }
 
 impl ChannelSettingsWriter<'_> {
@@ -1190,9 +1400,21 @@ impl ChannelSettingsWriter<'_> {
         self.listed
     }
 
+    /// Whether the channel had `admin_adds` on when the lock was taken. The
+    /// row lock keeps this current until the transaction ends.
+    pub(crate) fn admin_adds(&self) -> bool {
+        self.admin_adds
+    }
+
+    /// The channel's name and type when the lock was taken. The row lock
+    /// keeps them current until the transaction ends.
+    pub(crate) fn name_and_type(&self) -> (&str, &str) {
+        (&self.name, &self.channel_type)
+    }
+
     /// The locked transaction, for writes that are not channel settings
     /// (for example, storing the event that requested the change).
-    pub(crate) fn tx(&mut self) -> &mut crate::AdmittedTx {
+    pub(crate) fn tx(&mut self) -> &mut crate::CommunityTx {
         self.tx
     }
 
@@ -1215,8 +1437,8 @@ impl ChannelSettingsWriter<'_> {
 /// Takes, on `tx`, every lock a write to `channel_id`'s settings needs, in
 /// the one order that all channel writers use:
 ///
-/// 1. the channel's membership lock, when `updates` changes visibility or
-///    `join_role`. Those two settings decide admission, and `put_member` and
+/// 1. the channel's membership lock, when `updates` changes visibility,
+///    `join_role` or `admin_adds`. Those settings decide admission, and `put_member` and
 ///    a huddle join decide admission under this lock. So an admission either
 ///    sees the old setting and commits first, or sees the new one.
 /// 2. the channel's TTL lock: EXCLUSIVE for a TTL change, SHARED otherwise.
@@ -1235,7 +1457,7 @@ impl ChannelSettingsWriter<'_> {
 ///
 /// Returns `ChannelNotFound` when the channel is missing or deleted.
 pub(crate) async fn lock_channel_for_settings_write<'tx>(
-    tx: &'tx mut crate::AdmittedTx,
+    tx: &'tx mut crate::CommunityTx,
     channel_id: Uuid,
     updates: &ChannelUpdate,
 ) -> Result<ChannelSettingsWriter<'tx>> {
@@ -1253,18 +1475,19 @@ pub(crate) async fn lock_channel_for_settings_write<'tx>(
 /// first or, under the lock, finds the channel deleted. A delete does not
 /// change the TTL, so the TTL lock is SHARED.
 async fn lock_channel_for_delete(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     channel_id: Uuid,
 ) -> Result<ChannelSettingsWriter<'_>> {
     lock_channel_row(tx, channel_id, true, TtlLock::Shared).await
 }
 
 async fn lock_channel_row(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     admission: bool,
     ttl: TtlLock,
 ) -> Result<ChannelSettingsWriter<'_>> {
+    // scope-lint: manual: channels WHERE community_id = $1 AND id = $2; {} is a column predicate
     let community_id = tx.community();
     if admission {
         crate::channel_members::acquire_channel_membership_lock(
@@ -1276,18 +1499,28 @@ async fn lock_channel_row(
     }
     lock_channel_ttl(tx, channel_id, ttl).await?;
     // `FOR NO KEY UPDATE`, like a huddle join: it orders this write against
-    // every other settings write and a huddle join, but not against the
-    // `KEY SHARE` lock that a membership INSERT takes for its foreign key.
-    let (previous_visibility, archived, listed): (String, bool, bool) =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL} FROM channels \
+    // every other settings write and a huddle join, but not against a
+    // `KEY SHARE` lock on the channel (`insert_auto_membership`'s channel
+    // check).
+    #[allow(clippy::type_complexity)]
+    let (previous_visibility, archived, listed, admin_adds, name, channel_type): (
+        String,
+        bool,
+        bool,
+        bool,
+        String,
+        String,
+    ) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL}, admin_adds, \
+             name, channel_type::text \
+             FROM channels \
              WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE"
-        )))
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .fetch_optional(tx.conn())
-        .await?
-        .ok_or(DbError::ChannelNotFound(channel_id))?;
+    )))
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or(DbError::ChannelNotFound(channel_id))?;
     Ok(ChannelSettingsWriter {
         tx,
         channel_id,
@@ -1296,16 +1529,34 @@ async fn lock_channel_row(
         previous_visibility,
         archived,
         listed,
+        admin_adds,
+        name,
+        channel_type,
     })
 }
 
 /// Writes the set fields of `updates` to the locked channel row on `tx`.
 /// The caller owns the commit.
+///
+/// Opening a private channel publishes its existing history to new readers.
+/// So a private channel may be opened only when it has never held anyone but
+/// `sender` and `sender`'s own agents (NIP-OA), for example a Solo chat;
+/// removed members count, because their posts stay. A visibility change
+/// holds the membership lock (`lock_channel_for_settings_write`), so the
+/// member set read here stays the same until commit.
 async fn update_channel_on(
     w: &mut ChannelSettingsWriter<'_>,
     mut updates: ChannelUpdate,
+    sender: &[u8],
 ) -> Result<()> {
+    // scope-lint: manual: UPDATE channels WHERE community_id = $n; SET list is columns only
     w.check_covers(&updates)?;
+    if updates.visibility.as_deref() == Some(ChannelVisibility::Open.as_str())
+        && w.previous_visibility() == ChannelVisibility::Private.as_str()
+        && has_member_besides_sender_and_agents(w, sender).await?
+    {
+        return Err(DbError::AccessDenied(PRIVATE_TO_OPEN_REFUSAL.to_string()));
+    }
     let channel_id = w.channel_id;
     let tx = &mut *w.tx;
     let community_id = tx.community();
@@ -1342,6 +1593,10 @@ async fn update_channel_on(
     }
     if updates.auto_join.is_some() {
         set_parts.push(format!("auto_join = ${param_idx}"));
+        param_idx += 1;
+    }
+    if updates.admin_adds.is_some() {
+        set_parts.push(format!("admin_adds = ${param_idx}"));
         param_idx += 1;
     }
     if let Some(ref ttl) = updates.ttl_seconds {
@@ -1385,6 +1640,9 @@ async fn update_channel_on(
     if let Some(auto_join) = updates.auto_join {
         q = q.bind(auto_join);
     }
+    if let Some(admin_adds) = updates.admin_adds {
+        q = q.bind(admin_adds);
+    }
     if let Some(ref ttl) = updates.ttl_seconds {
         q = q.bind(*ttl);
     }
@@ -1417,7 +1675,8 @@ async fn update_channel_on(
     }
     if policy_changed {
         sqlx::query(
-            "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() WHERE id=$1",
+            "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() \
+             WHERE id=$1 AND deletion_state = 'active'",
         )
         .bind(community_id.as_uuid())
         .execute(tx.conn())
@@ -1636,6 +1895,34 @@ pub struct ChannelMetadataWrite {
     pub previous_visibility: String,
 }
 
+/// The refusal of a private-to-open change on a channel that holds, or once
+/// held, someone besides the sender and the sender's own agents.
+const PRIVATE_TO_OPEN_REFUSAL: &str =
+    "a private channel with other members cannot be made open; create a new open channel instead";
+
+/// Whether the locked channel has a member, current or removed, that is neither
+/// `sender` nor an agent whose NIP-OA owner is `sender`. Removed members count:
+/// their posts stay in the history that opening would publish.
+async fn has_member_besides_sender_and_agents(
+    w: &mut ChannelSettingsWriter<'_>,
+    sender: &[u8],
+) -> Result<bool> {
+    let channel_id = w.channel_id;
+    let tx = w.tx();
+    let community_id = tx.community();
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM channel_members m \
+         LEFT JOIN users u ON u.community_id = m.community_id AND u.pubkey = m.pubkey \
+         WHERE m.community_id = $1 AND m.channel_id = $2 \
+         AND m.pubkey <> $3 AND u.agent_owner_pubkey IS DISTINCT FROM $3)",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(sender)
+    .fetch_one(tx.conn())
+    .await?)
+}
+
 pub(crate) async fn apply_channel_metadata_event(
     pool: &PgPool,
     push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
@@ -1647,7 +1934,7 @@ pub(crate) async fn apply_channel_metadata_event(
 ) -> Result<ChannelMetadataWrite> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -1715,6 +2002,36 @@ pub(crate) async fn apply_channel_metadata_event(
                 "auto_join requires an open, unarchived channel".to_string(),
             ));
         }
+        // Nobody joins a channel with `admin_adds` on by themselves, so it
+        // cannot be a default channel either.
+        let admin_adds = edit.columns.admin_adds.unwrap_or(locked.admin_adds());
+        if auto_join && admin_adds {
+            return Err(DbError::AccessDenied(
+                "auto_join is not available while only owners and admins can add people"
+                    .to_string(),
+            ));
+        }
+    }
+    let (locked_name, channel_type) = locked.name_and_type();
+    // Any `admin_adds` tag, `false` too, is refused on a type that can never
+    // have the setting, as `auto_join` is: a no-op write would still post an
+    // `admin_adds_changed` notice there.
+    if edit.columns.admin_adds.is_some() && !admin_adds_type_allowed(channel_type) {
+        return Err(DbError::AccessDenied(ADMIN_ADDS_TYPE_REFUSAL.into()));
+    }
+    // Decided on the state this event leaves behind, so renaming, opening or
+    // unarchiving a starter with `admin_adds` on is refused too.
+    if let Some(refusal) = admin_adds_refusal(
+        edit.columns.admin_adds.unwrap_or(locked.admin_adds()),
+        edit.columns.name.as_deref().unwrap_or(locked_name),
+        channel_type,
+        edit.columns
+            .visibility
+            .as_deref()
+            .unwrap_or(locked.previous_visibility()),
+        edit.archived.unwrap_or(locked.archived()),
+    ) {
+        return Err(DbError::AccessDenied(refusal.into()));
     }
     crate::insert_mentions_in_transaction(locked.tx(), event, Some(channel_id)).await?;
 
@@ -1728,7 +2045,7 @@ pub(crate) async fn apply_channel_metadata_event(
     } = edit;
     let actor = event.pubkey.to_bytes();
     if !columns.is_empty() {
-        update_channel_on(&mut locked, columns).await?;
+        update_channel_on(&mut locked, columns, &actor).await?;
     }
     if let Some(topic) = topic {
         set_topic_on(&mut locked, &topic, &actor).await?;
@@ -1783,8 +2100,9 @@ pub struct DeletedChannel {
 
 /// [`soft_delete_channel`], also returning who was a member at the deletion's
 /// serialization point: read under the same membership lock, so a join either
-/// commits first and is included, or waits and is then refused. `None` when the
-/// channel was already deleted or never existed.
+/// commits first and is included, or waits and is then refused. Cancels any
+/// pending NIP-SL scheduled sends for `channel_id` in the same transaction.
+/// `None` when the channel was already deleted or never existed.
 pub async fn soft_delete_channel_capturing_members(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1818,6 +2136,14 @@ pub async fn soft_delete_channel_capturing_members(
     .fetch_all(writer.tx.conn())
     .await?;
     soft_delete_on(&mut writer).await?;
+    drop(writer);
+    crate::scheduled_send::cancel_schedules_in_transaction(
+        &mut tx,
+        crate::scheduled_send::CancelTarget::Channel(channel_id),
+        "channel_deleted",
+        chrono::Utc::now().timestamp(),
+    )
+    .await?;
     tx.commit().await?;
     Ok(Some(DeletedChannel {
         channel_type,
@@ -1838,10 +2164,13 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
         .bind(channel_id)
         .execute(w.tx.conn())
         .await?;
-    sqlx::query("UPDATE communities SET artifact_policy_modified_at=clock_timestamp() WHERE id=$1")
-        .bind(community_id.as_uuid())
-        .execute(w.tx.conn())
-        .await?;
+    sqlx::query(
+        "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() \
+         WHERE id=$1 AND deletion_state = 'active'",
+    )
+    .bind(community_id.as_uuid())
+    .execute(w.tx.conn())
+    .await?;
     Ok(())
 }
 
@@ -1856,6 +2185,7 @@ pub async fn reap_expired_ephemeral_channels(pool: &PgPool) -> Result<Vec<Reaped
         crate::observability::WriterOperation::Maintenance,
     )
     .await?;
+    // scope-lint: fleet: the TTL reaper finds expired channels in every community
     let communities: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT ch.community_id FROM channels AS ch \
          JOIN communities AS c ON ch.community_id = c.id \
@@ -1917,11 +2247,14 @@ pub async fn reap_expired_ephemeral_channels(pool: &PgPool) -> Result<Vec<Reaped
 
 impl Db {
     /// Creates a new channel, bootstraps the creator as owner, and returns the record.
+    ///
+    /// The channel id is made here, so the call names the community's home.
+    /// Scope: [`Scope::Home`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "create_channel", system = "postgresql")]
     pub async fn create_channel(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         name: &str,
         channel_type: ChannelType,
         visibility: ChannelVisibility,
@@ -1929,6 +2262,7 @@ impl Db {
         created_by: &[u8],
         ttl_seconds: Option<i32>,
     ) -> Result<ChannelRecord> {
+        let community_id = scope.home_key()?;
         create_channel(
             &self.pool,
             community_id,
@@ -1947,12 +2281,12 @@ impl Db {
     /// Creates a channel with a client-supplied UUID.
     ///
     /// Returns `(record, true)` if newly created, `(record, false)` if already exists.
+    /// Scope: [`Scope::Channel`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "create_channel_with_id", system = "postgresql")]
     pub async fn create_channel_with_id(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         name: &str,
         channel_type: ChannelType,
         visibility: ChannelVisibility,
@@ -1960,6 +2294,7 @@ impl Db {
         created_by: &[u8],
         ttl_seconds: Option<i32>,
     ) -> Result<(ChannelRecord, bool)> {
+        let (community_id, channel_id) = scope.channel_key()?;
         create_channel_with_id(
             &self.pool,
             community_id,
@@ -1982,14 +2317,16 @@ impl Db {
     /// A concurrent copy of the same create waits on the first one's channel
     /// insert, then sees either the committed event (`Exists { resent: true }`)
     /// or, if the first rolled back, an untaken UUID.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "create_channel_with_event", system = "postgresql")]
     pub async fn create_channel_with_event(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         channel: NewChannel<'_>,
         event: &nostr::Event,
     ) -> Result<ChannelCreate> {
+        let (community_id, channel_id) = scope.channel_key()?;
         create_channel_with_event(
             &self.pool,
             self.push_enqueue.clone(),
@@ -2006,15 +2343,17 @@ impl Db {
     /// transaction. If any write fails, nothing is stored, so a client can
     /// resend the same event. A resend of a stored event changes nothing and
     /// returns `inserted: false`.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "apply_channel_metadata_event", system = "postgresql")]
     pub async fn apply_channel_metadata_event(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         event: &nostr::Event,
         edit: ChannelMetadataEdit,
         system_messages: &[nostr::Event],
     ) -> Result<ChannelMetadataWrite> {
+        let (community_id, channel_id) = scope.channel_key()?;
         apply_channel_metadata_event(
             &self.pool,
             self.push_enqueue.clone(),
@@ -2029,11 +2368,13 @@ impl Db {
 
     /// Creates a channel with a relay-chosen UUID, an initial label set and
     /// an initial unlisted flag.
+    ///
+    /// Scope: [`Scope::Home`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "create_labeled_channel", system = "postgresql")]
     pub async fn create_labeled_channel(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         name: &str,
         channel_type: ChannelType,
         visibility: ChannelVisibility,
@@ -2043,6 +2384,7 @@ impl Db {
         labels: &[String],
         unlisted: bool,
     ) -> Result<ChannelRecord> {
+        let community_id = scope.home_key()?;
         create_channel(
             &self.pool,
             community_id,
@@ -2059,23 +2401,21 @@ impl Db {
     }
 
     /// Fetches a channel record by ID.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_channel", system = "postgresql")]
-    pub async fn get_channel(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<ChannelRecord> {
+    pub async fn get_channel(&self, scope: Scope) -> Result<ChannelRecord> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_channel(&self.pool, community_id, channel_id).await
     }
 
     /// Fetch a channel whose result directly gates an event mutation or
     /// post-commit event side effect.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_channel_for_event_write", system = "postgresql")]
-    pub async fn get_channel_for_event_write(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<ChannelRecord> {
+    pub async fn get_channel_for_event_write(&self, scope: Scope) -> Result<ChannelRecord> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_channel_with_operation(
             &self.pool,
             community_id,
@@ -2087,77 +2427,86 @@ impl Db {
 
     /// Read a channel's kind:39000 or kind:39001 inputs behind that event's
     /// replacement lock. See [`LockedGroupStateSnapshot`].
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "lock_group_state_snapshot", system = "postgresql")]
     pub async fn lock_group_state_snapshot(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         kind: i32,
         relay_pubkey: &[u8],
     ) -> Result<LockedGroupStateSnapshot> {
+        let (community_id, channel_id) = scope.channel_key()?;
         lock_group_state_snapshot(&self.pool, community_id, channel_id, kind, relay_pubkey).await
     }
 
     /// Returns the canvas content for a channel, if any.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_canvas", system = "postgresql")]
-    pub async fn get_canvas(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<Option<String>> {
+    pub async fn get_canvas(&self, scope: Scope) -> Result<Option<String>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         get_canvas(&self.pool, community_id, channel_id).await
     }
 
     /// Sets or clears the canvas content for a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "set_canvas", system = "postgresql")]
-    pub async fn set_canvas(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        canvas: Option<&str>,
-    ) -> Result<()> {
+    pub async fn set_canvas(&self, scope: Scope, canvas: Option<&str>) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         set_canvas(&self.pool, community_id, channel_id, canvas).await
     }
 
     /// Lists channels, optionally filtered by visibility.
+    ///
+    /// Scope: [`Scope::Home`]. It reads the community's channel directory,
+    /// which is keyed by [`Scope::Home`].
     #[datastore_span(name = "list_channels", system = "postgresql")]
     pub async fn list_channels(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         visibility: Option<&str>,
     ) -> Result<Vec<ChannelRecord>> {
+        let community_id = scope.home_key()?;
         list_channels(&self.pool, community_id, visibility).await
     }
 
     /// Lists the channels the relay joins new community members into:
     /// `auto_join` set, open, unarchived and not deleted; oldest first.
+    ///
+    /// Scope: [`Scope::Home`]. It reads the community's channel directory,
+    /// which is keyed by [`Scope::Home`].
     #[datastore_span(name = "list_auto_join_channels", system = "postgresql")]
-    pub async fn list_auto_join_channels(
-        &self,
-        community_id: CommunityId,
-    ) -> Result<Vec<ChannelRecord>> {
+    pub async fn list_auto_join_channels(&self, scope: Scope) -> Result<Vec<ChannelRecord>> {
+        let community_id = scope.home_key()?;
         list_auto_join_channels(&self.pool, community_id).await
     }
 
-    /// Lists the effective `auto_join` channels `pubkey` has never been a
-    /// member of, active or removed (see
+    /// Lists the effective `auto_join` channels the scope's user has never
+    /// been a member of, active or removed (see
     /// [`list_never_joined_auto_join_channels`]).
+    ///
+    /// Scope: [`Scope::User`]. A cross-scope read: the auto-join channels come
+    /// from the community's directory (the [`Scope::Home`] keys), filtered by
+    /// the user's memberships.
     #[datastore_span(name = "list_never_joined_auto_join_channels", system = "postgresql")]
-    pub async fn list_never_joined_auto_join_channels(
-        &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
-    ) -> Result<Vec<Uuid>> {
-        list_never_joined_auto_join_channels(&self.pool, community_id, pubkey).await
+    pub async fn list_never_joined_auto_join_channels(&self, scope: Scope) -> Result<Vec<Uuid>> {
+        let (community_id, pubkey) = scope.user_key()?;
+        list_never_joined_auto_join_channels(&self.pool, community_id, &pubkey.to_bytes()).await
     }
 
     /// Lists channels during startup reconciliation.
+    ///
+    /// Scope: [`Scope::Home`]. It reads the community's channel directory,
+    /// which is keyed by [`Scope::Home`].
     #[datastore_span(name = "list_channels_for_bootstrap", system = "postgresql")]
     pub async fn list_channels_for_bootstrap(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         visibility: Option<&str>,
     ) -> Result<Vec<ChannelRecord>> {
+        let community_id = scope.home_key()?;
         list_channels_with_operation(
             &self.pool,
             community_id,
@@ -2167,80 +2516,125 @@ impl Db {
         .await
     }
 
-    /// Updates a channel's name and/or description.
+    /// Applies every field set in `updates`, visibility included. `sender`
+    /// must be the authenticated pubkey making the change; it decides the
+    /// private-to-open rule.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "update_channel", system = "postgresql")]
     pub async fn update_channel(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         updates: ChannelUpdate,
+        sender: &[u8],
     ) -> Result<ChannelRecord> {
-        update_channel(&self.pool, community_id, channel_id, updates).await
+        let (community_id, channel_id) = scope.channel_key()?;
+        update_channel(&self.pool, community_id, channel_id, updates, sender).await
     }
 
     /// Sets the topic for a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "set_topic", system = "postgresql")]
-    pub async fn set_topic(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        topic: &str,
-        set_by: &[u8],
-    ) -> Result<()> {
+    pub async fn set_topic(&self, scope: Scope, topic: &str, set_by: &[u8]) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         set_topic(&self.pool, community_id, channel_id, topic, set_by).await
     }
 
     /// Sets the purpose for a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "set_purpose", system = "postgresql")]
-    pub async fn set_purpose(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        purpose: &str,
-        set_by: &[u8],
-    ) -> Result<()> {
+    pub async fn set_purpose(&self, scope: Scope, purpose: &str, set_by: &[u8]) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         set_purpose(&self.pool, community_id, channel_id, purpose, set_by).await
     }
 
     /// Archives a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "archive_channel", system = "postgresql")]
-    pub async fn archive_channel(&self, community_id: CommunityId, channel_id: Uuid) -> Result<()> {
+    pub async fn archive_channel(&self, scope: Scope) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         archive_channel(&self.pool, community_id, channel_id).await
     }
 
-    /// Unarchives a channel.
-    #[datastore_span(name = "unarchive_channel", system = "postgresql")]
-    pub async fn unarchive_channel(
+    /// Archive only while the caller still owns the lifecycle decision.
+    /// Recheck after acquiring channel locks and before commit, so a queued
+    /// write cannot act on authority retired while it waited. False means
+    /// nothing was written: authority was lost (rolled back), or the channel
+    /// was already archived. Admission uses the same row lock and cannot
+    /// interleave.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "archive_channel_if", system = "postgresql")]
+    pub async fn archive_channel_if<Fut>(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<()> {
+        scope: Scope,
+        authorized: impl Fn() -> Fut + Send,
+    ) -> Result<bool>
+    where
+        Fut: std::future::Future<Output = Result<bool>> + Send,
+    {
+        let (community_id, channel_id) = scope.channel_key()?;
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Channel(community_id, channel_id))
+            .await?;
+        let mut locked =
+            lock_channel_for_settings_write(&mut tx, channel_id, &ChannelUpdate::default()).await?;
+        if locked.archived {
+            return Ok(false);
+        }
+        if !authorized().await? {
+            return Ok(false);
+        }
+        set_archived_on(&mut locked, true).await?;
+        if !authorized().await? {
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Unarchives a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "unarchive_channel", system = "postgresql")]
+    pub async fn unarchive_channel(&self, scope: Scope) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         unarchive_channel(&self.pool, community_id, channel_id).await
     }
 
     /// Soft-delete a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "soft_delete_channel", system = "postgresql")]
-    pub async fn soft_delete_channel(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<bool> {
+    pub async fn soft_delete_channel(&self, scope: Scope) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
         soft_delete_channel(&self.pool, community_id, channel_id).await
     }
 
     /// See [`soft_delete_channel_capturing_members`].
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "soft_delete_channel_capturing_members", system = "postgresql")]
     pub async fn soft_delete_channel_capturing_members(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
     ) -> Result<Option<DeletedChannel>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         soft_delete_channel_capturing_members(&self.pool, community_id, channel_id).await
     }
 
     /// Archive ephemeral channels whose TTL deadline has passed.
+    ///
+    /// Scope: [`Scope::Fleet`]: a sweep across communities.
     #[datastore_span(name = "reap_expired_ephemeral_channels", system = "postgresql")]
-    pub async fn reap_expired_ephemeral_channels(&self) -> Result<Vec<ReapedEphemeralChannel>> {
+    pub async fn reap_expired_ephemeral_channels(
+        &self,
+        scope: Scope,
+    ) -> Result<Vec<ReapedEphemeralChannel>> {
+        scope.fleet_key()?;
         reap_expired_ephemeral_channels(&self.pool).await
     }
 }
@@ -2251,6 +2645,92 @@ impl Db {
 /// cannot drift.
 pub(crate) fn channel_ttl_lock_key(community: CommunityId, channel: Uuid) -> String {
     format!("buzz_channel_ttl:{}:{channel}", community.as_uuid())
+}
+
+#[cfg(test)]
+mod group_list_tag_tests {
+    use super::*;
+
+    #[test]
+    fn group_lists_preserve_identity_role_positions_and_roster_order() {
+        let identity = ChannelIdentity {
+            channel_type: "forum".into(),
+            labels: vec!["news".into(), "team".into()],
+            created_by: vec![0xab; 32],
+        };
+        let roles = ["member", "owner", "guest", "admin", "bot", "unknown"];
+        let members: Vec<_> = roles
+            .iter()
+            .enumerate()
+            .map(|(index, role)| MemberRecord {
+                channel_id: Uuid::nil(),
+                pubkey: vec![index as u8; 32],
+                role: (*role).into(),
+                joined_at: Utc::now(),
+                invited_by: None,
+                removed_at: None,
+            })
+            .collect();
+        let tag = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|part| (*part).to_string())
+                .collect::<Vec<_>>()
+        };
+        let prefix = vec![
+            tag(&["d", "group"]),
+            tag(&["t", "forum"]),
+            tag(&["t", "news"]),
+            tag(&["t", "team"]),
+            tag(&["P", &"ab".repeat(32)]),
+        ];
+        let raw = |tags: Vec<nostr::Tag>| {
+            tags.into_iter()
+                .map(|tag| tag.as_slice().to_vec())
+                .collect::<Vec<_>>()
+        };
+        let mut admins = prefix.clone();
+        admins.extend([
+            tag(&["p", &"01".repeat(32), "owner"]),
+            tag(&["p", &"03".repeat(32), "admin"]),
+        ]);
+        assert_eq!(
+            raw(group_admins_tags("group", &identity, &members).unwrap()),
+            admins
+        );
+        let mut roster = prefix.clone();
+        roster.extend([
+            tag(&["p", &"00".repeat(32), "", "member"]),
+            tag(&["p", &"01".repeat(32), "", "owner"]),
+            tag(&["p", &"02".repeat(32), "", "guest"]),
+            tag(&["p", &"03".repeat(32), "", "admin"]),
+            tag(&["p", &"04".repeat(32), "", "bot"]),
+            tag(&["p", &"05".repeat(32), "", "unknown"]),
+        ]);
+        assert_eq!(
+            raw(group_members_tags("group", Some(&identity), &members).unwrap()),
+            roster
+        );
+        assert_eq!(
+            raw(group_admins_tags("group", &identity, &[]).unwrap()),
+            prefix
+        );
+        assert_eq!(
+            raw(group_members_tags("group", Some(&identity), &[]).unwrap()),
+            prefix
+        );
+        let without_identity = std::iter::once(tag(&["d", "group"]))
+            .chain(roster.into_iter().skip(prefix.len()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            raw(group_members_tags("group", None, &members).unwrap()),
+            without_identity
+        );
+        assert_eq!(
+            raw(group_members_tags("group", None, &[]).unwrap()),
+            vec![tag(&["d", "group"])]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2285,6 +2765,7 @@ mod group_metadata_tag_tests {
             labels: Vec::new(),
             join_role: join_role.into(),
             unlisted: false,
+            admin_adds: false,
             auto_join: false,
         }
     }
@@ -2404,6 +2885,32 @@ mod group_metadata_tag_tests {
             assert!(tags.contains(&unlisted), "{visibility}");
             assert!(!tags.contains(&hidden), "{visibility}");
         }
+    }
+
+    /// `admin_adds` is a bare flag that also adds NIP-29 `closed` and
+    /// `restricted` to an open channel, since nobody joins or writes there on
+    /// their own, and withholds `auto_join`.
+    #[test]
+    fn publishes_admin_adds_as_closed_and_not_auto_join() {
+        let flag = |name: &str| vec![name.to_string()];
+        let mut open = channel("open", "member");
+        open.auto_join = true;
+        let tags = group_metadata_tags(&open, &[]);
+        assert!(!tags.contains(&flag("admin_adds")));
+        assert!(!tags.contains(&flag("closed")));
+        assert!(!tags.contains(&flag("restricted")));
+        open.admin_adds = true;
+        let tags = group_metadata_tags(&open, &[]);
+        assert!(tags.contains(&flag("admin_adds")));
+        assert!(tags.contains(&flag("closed")));
+        assert!(tags.contains(&flag("restricted")));
+        assert!(!tags.contains(&flag("auto_join")));
+        let mut private = channel("private", "member");
+        private.admin_adds = true;
+        let tags = group_metadata_tags(&private, &[]);
+        assert!(tags.contains(&flag("admin_adds")));
+        assert_eq!(tags.iter().filter(|t| t[0] == "closed").count(), 1);
+        assert_eq!(tags.iter().filter(|t| t[0] == "restricted").count(), 1);
     }
 
     /// Private system channels are hidden, like DMs; open ones are not.
@@ -2601,6 +3108,7 @@ mod postgres_tests {
                 join_role: Some("guest".into()),
                 ..Default::default()
             },
+            &owner_pk,
         )
         .await
         .expect("set join_role");
@@ -2622,9 +3130,187 @@ mod postgres_tests {
                 join_role: Some("admin".into()),
                 ..Default::default()
             },
+            &owner_pk,
         )
         .await
         .is_err());
+    }
+
+    /// `update_channel` applies the kind:9002 private-to-open rule to its
+    /// `sender`: opening fails while anyone else is, or was, a member, and the
+    /// channel stays private. A channel holding only the sender opens.
+    ///
+    /// Mutation: drop the check from `update_channel_on` → the shared
+    /// channel opens (RED).
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn update_channel_refuses_opening_a_private_channel_with_other_members() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let (owner, other) = (random_pubkey(), random_pubkey());
+        let open = || ChannelUpdate {
+            visibility: Some("open".into()),
+            ..Default::default()
+        };
+        let add = |channel: Uuid, pubkey: Vec<u8>, removed: bool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO channel_members (community_id, channel_id, pubkey, removed_at) \
+                     VALUES ($1, $2, $3, CASE WHEN $4 THEN now() END)",
+                )
+                .bind(community_id)
+                .bind(channel)
+                .bind(pubkey)
+                .bind(removed)
+                .execute(&pool)
+                .await
+                .expect("insert member");
+            }
+        };
+
+        for removed in [false, true] {
+            let shared = create_test_channel(
+                &pool,
+                community_id,
+                "shared",
+                ChannelType::Stream,
+                ChannelVisibility::Private,
+                None,
+                &owner,
+                None,
+            )
+            .await
+            .expect("create shared channel");
+            add(shared.id, other.clone(), removed).await;
+            for sender in [&owner, &other] {
+                let err = update_channel(&pool, community, shared.id, open(), sender)
+                    .await
+                    .expect_err("opening a shared private channel must fail");
+                assert!(
+                    matches!(&err, DbError::AccessDenied(m) if m == PRIVATE_TO_OPEN_REFUSAL),
+                    "removed={removed}: {err:?}"
+                );
+            }
+            assert_eq!(
+                get_channel(&pool, community, shared.id)
+                    .await
+                    .expect("reload shared")
+                    .visibility,
+                "private",
+                "removed={removed}"
+            );
+        }
+
+        let solo = create_test_channel(
+            &pool,
+            community_id,
+            "solo",
+            ChannelType::Stream,
+            ChannelVisibility::Private,
+            None,
+            &owner,
+            None,
+        )
+        .await
+        .expect("create solo channel");
+        let opened = update_channel(&pool, community, solo.id, open(), &owner)
+            .await
+            .expect("the only member may open the channel");
+        assert_eq!(opened.visibility, "open");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn conditional_archive_rechecks_authority_before_committing() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let owner = random_pubkey();
+        ensure_user(&pool, community, &owner).await.unwrap();
+        let channel = create_test_channel(
+            &pool,
+            community_uuid,
+            "conditional-archive",
+            ChannelType::Stream,
+            ChannelVisibility::Private,
+            None,
+            &owner,
+            None,
+        )
+        .await
+        .unwrap();
+        let db = Db::from_pool(pool.clone());
+        // An old owner's archive queues behind a channel writer; ownership
+        // retires before the lock becomes available.
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT id FROM channels WHERE community_id = $1 AND id = $2 FOR NO KEY UPDATE",
+        )
+        .bind(community.as_uuid())
+        .bind(channel.id)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+        let authorized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let authorization = authorized.clone();
+        let queued_db = Db::from_pool(pool.clone());
+        let queued = tokio::spawn(async move {
+            queued_db
+                .archive_channel_if(Scope::Channel(community, channel.id), || async {
+                    Ok(authorization.load(std::sync::atomic::Ordering::SeqCst))
+                })
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()",
+                ).fetch_one(&pool).await.unwrap();
+                if waiting > 0 { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        authorized.store(false, std::sync::atomic::Ordering::SeqCst);
+        blocker.rollback().await.unwrap();
+        assert!(!queued.await.unwrap().unwrap());
+        assert!(db
+            .get_channel(Scope::Channel(community, channel.id))
+            .await
+            .unwrap()
+            .archived_at
+            .is_none());
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        // Authority is lost after the update, before commit: it must roll back.
+        assert!(!db
+            .archive_channel_if(Scope::Channel(community, channel.id), || async {
+                Ok(checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
+            })
+            .await
+            .unwrap());
+        assert!(db
+            .get_channel(Scope::Channel(community, channel.id))
+            .await
+            .unwrap()
+            .archived_at
+            .is_none());
+        assert!(db
+            .archive_channel_if(Scope::Channel(community, channel.id), || async { Ok(true) })
+            .await
+            .unwrap());
+        assert!(db
+            .get_channel(Scope::Channel(community, channel.id))
+            .await
+            .unwrap()
+            .archived_at
+            .is_some());
+        // Already archived (the creator ended the Huddle first) is terminal:
+        // nothing to write, not an error.
+        assert!(!db
+            .archive_channel_if(Scope::Channel(community, channel.id), || async { Ok(true) })
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -2758,6 +3444,7 @@ mod postgres_tests {
             ttl_seconds: None,
             labels: &[],
             unlisted: false,
+            admin_adds: false,
             members,
         }
     }
@@ -3327,8 +4014,9 @@ mod postgres_tests {
     /// A group-state write takes its replacement lock once: the snapshot
     /// takes it and the replacement runs under it, so the lock metrics see
     /// one acquisition per write, as they do for
-    /// `Db::replace_addressable_event`. Mutation: take the lock again in
-    /// `replace_addressable_event_under_lock` → RED.
+    /// `Db::replace_addressable_event`, each labelled with the written kind.
+    /// Mutation: take the lock again in `replace_addressable_event_under_lock`,
+    /// or drop the kind from `take_replacement_lock` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn group_state_replacement_takes_its_lock_once() {
@@ -3356,7 +4044,7 @@ mod postgres_tests {
         let _guard = metrics::set_default_local_recorder(&recorder);
         // A debugging snapshot drains what it reads, so each call returns the
         // acquisitions since the previous one.
-        let replacement_acquisitions_since_last = || {
+        let replacement_acquisitions_since_last = |kind: &str| {
             snapshotter
                 .snapshot()
                 .into_vec()
@@ -3368,6 +4056,10 @@ mod postgres_tests {
                                 && label.value()
                                     == crate::observability::LockType::Replacement.as_str()
                         })
+                        && key
+                            .key()
+                            .labels()
+                            .any(|label| label.key() == "kind" && label.value() == kind)
                 })
                 .map(|(_, _, _, value)| match value {
                     DebugValue::Counter(count) => count,
@@ -3390,7 +4082,7 @@ mod postgres_tests {
             .expect("sign 39000");
         assert!(snapshot.replace(&event).await.expect("store").1);
         assert_eq!(
-            replacement_acquisitions_since_last(),
+            replacement_acquisitions_since_last("39000"),
             1,
             "one lock per group-state write"
         );
@@ -3400,15 +4092,102 @@ mod postgres_tests {
             .expect("sign kind:0");
         assert!(
             Db::from_pool(pool.clone())
-                .replace_addressable_event(community, &profile, None)
+                .replace_addressable_event(crate::Scope::Home(community), &profile)
                 .await
                 .expect("store kind:0")
                 .1
         );
         assert_eq!(
-            replacement_acquisitions_since_last(),
+            replacement_acquisitions_since_last("0"),
             1,
             "one lock per addressable replace"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn channel_create_rejects_the_home_channel_id() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let creator = random_pubkey();
+
+        let result = create_channel_with_id(
+            &pool,
+            community,
+            crate::HOME_CHANNEL_ID,
+            "home",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &creator,
+            None,
+            &[],
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(DbError::InvalidData(_))),
+            "the home channel id is reserved: {result:?}"
+        );
+        let rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM channels WHERE community_id = $1 AND id = $2")
+                .bind(community.as_uuid())
+                .bind(crate::HOME_CHANNEL_ID)
+                .fetch_one(&pool)
+                .await
+                .expect("count channels");
+        assert_eq!(rows, 0);
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use crate::channel_members::MemberRole;
+
+    /// A store call that gets a scope of the wrong kind fails before any
+    /// statement runs, so a pool that never connects is enough.
+    #[tokio::test]
+    async fn channel_and_membership_calls_reject_a_scope_of_the_wrong_kind() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://scope:scope@127.0.0.1:1/scope") // sadscan:disable np.postgres.1 -- unreachable test fixture
+            .expect("lazy pool");
+        pool.close().await;
+        let db = Db::from_pool(pool);
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let channel = Uuid::new_v4();
+        let pubkey = nostr::Keys::generate().public_key();
+        let invalid = |result: Result<_>| {
+            assert!(matches!(result, Err(DbError::InvalidData(_))));
+        };
+
+        for wrong in [
+            Scope::Home(community),
+            Scope::User(community, pubkey),
+            Scope::Channels(community, vec![channel]),
+            Scope::Fleet,
+        ] {
+            invalid(db.get_channel(wrong.clone()).await.map(drop));
+            invalid(
+                db.add_member(wrong.clone(), &[1; 32], MemberRole::Member, None)
+                    .await
+                    .map(drop),
+            );
+            invalid(db.get_members(wrong).await.map(drop));
+        }
+        // A channel scope is wrong for a call that lists the community.
+        let in_channel = Scope::Channel(community, channel);
+        invalid(db.list_channels(in_channel.clone(), None).await.map(drop));
+        invalid(
+            db.get_accessible_channel_ids(in_channel.clone())
+                .await
+                .map(drop),
+        );
+        invalid(db.get_members_bulk(in_channel.clone()).await.map(drop));
+        invalid(
+            db.reap_expired_ephemeral_channels(in_channel)
+                .await
+                .map(drop),
         );
     }
 }

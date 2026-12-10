@@ -9,11 +9,12 @@ description = "Integration test client and E2E test suite for Buzz"
 
 [dependencies]
 anyhow = { workspace = true }
-buzz-core = { workspace = true }
+buzz-core = { workspace = true, features = ["http-client"] }
 buzz-ws-client = { workspace = true }
 nostr = { workspace = true }
 tokio = { workspace = true }
-tokio-tungstenite = { workspace = true }
+# Native roots let tests reach a relay whose certificate the OS trusts.
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -24,7 +25,7 @@ uuid = { workspace = true }
 url = { workspace = true }
 rustls = "0.23"
 base64 = { workspace = true }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 hex = { workspace = true }
 reqwest = { workspace = true }
 sha2 = { workspace = true }
@@ -53,3 +54,7 @@ path = "src/main.rs"
 [[bin]]
 name = "buzz-loadgen"
 path = "src/bin/loadgen.rs"
+
+[[bin]]
+name = "buzz-acceptance"
+path = "src/bin/acceptance.rs"

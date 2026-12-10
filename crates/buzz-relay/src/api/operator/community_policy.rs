@@ -2,6 +2,7 @@
 
 use super::*;
 use buzz_db::community_auth::{PolicyOutcome, PolicyRecord, PolicyRequest, UpgradeRequest};
+use buzz_db::Scope;
 
 const PATH: &str = "/operator/communities/nip-fi-policy";
 
@@ -48,12 +49,13 @@ fn unavailable(error: buzz_db::DbError) -> Error {
     )
 }
 
-fn mode_fields(state: &AppState, required: Option<bool>) -> Value {
+fn mode_fields(state: &AppState, id: uuid::Uuid, required: Option<bool>) -> Value {
     let mode = state.config.nip_fi.mode;
     let name = crate::nip_fi_config::mode_name(mode);
     serde_json::json!({
         "mode": name,
-        "effective_required": required.map(|r| mode.with_requirement(r).restricts()),
+        "effective_required": required
+            .map(|r| state.config.nip_fi.effective_mode(id, r).restricts()),
     })
 }
 
@@ -69,7 +71,11 @@ fn response(state: &AppState, mut record: PolicyRecord) -> Json<Value> {
     {
         record.acceptance.state = "unavailable".into();
     }
-    let fields = mode_fields(state, record.current_requires_nip_fi);
+    let fields = mode_fields(
+        state,
+        record.acceptance.community_id,
+        record.current_requires_nip_fi,
+    );
     Json(serde_json::json!({
         "receipt": record,
         "mode": fields["mode"],
@@ -127,7 +133,11 @@ pub async fn set_community_nip_fi_policy(
     };
     match state
         .db
-        .set_community_nip_fi_policy(&intent, preflight)
+        .set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(intent.tuple.community_id)),
+            &intent,
+            preflight,
+        )
         .await
         .map_err(unavailable)?
     {
@@ -167,7 +177,7 @@ pub async fn community_nip_fi_policy_status(
         (Some(id), None, None) if !id.is_nil() => {
             let record = state
                 .db
-                .community_auth_policy_status(id, &operator.to_hex())
+                .community_auth_policy_status(Scope::Fleet, id, &operator.to_hex())
                 .await
                 .map_err(unavailable)?
                 .ok_or_else(|| {
@@ -185,7 +195,7 @@ pub async fn community_nip_fi_policy_status(
             }
             let policy = state
                 .db
-                .community_auth_policy_for_host(&host)
+                .community_auth_policy_for_host(Scope::Fleet, &host)
                 .await
                 .map_err(unavailable)?
                 .filter(|p| p.community_id == id)
@@ -196,7 +206,7 @@ pub async fn community_nip_fi_policy_status(
                         "community not found",
                     )
                 })?;
-            let fields = mode_fields(&state, Some(policy.requires_nip_fi));
+            let fields = mode_fields(&state, id, Some(policy.requires_nip_fi));
             Ok(Json(serde_json::json!({
                 "community_id": id, "expected_host": host,
                 "expected_policy_generation": policy.policy_generation,

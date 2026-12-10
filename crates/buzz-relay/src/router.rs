@@ -72,8 +72,9 @@ use crate::state::AppState;
 //
 // ## Relationship to Off and Shadow
 //
-// Off skips FI policy reads and enforcement. Shadow preserves optional-community
-// admission and enforces stored requirements. Enforce requires FI everywhere.
+// Off skips FI policy reads and enforcement. Shadow preserves admission for
+// communities whose effective policy is optional and enforces those stored
+// Required or inside the enforce-percent cohort. Enforce requires FI everywhere.
 //
 // ## What this guard checks (and does NOT check)
 //
@@ -146,6 +147,8 @@ const NIP_FI_EXEMPT_PREFIXES: &[&str] = &[
     "/favicon.svg",
     // Invite landing page (SPA) — subtree
     "/invite/",
+    // HTTPS front for buzz:// navigation links (SPA) — subtree
+    "/open/",
     // Git web GUI (SPA) — exact + subtree
     "/repos",
     // Internal HMAC/localhost control-plane endpoint for the pre-receive hook.
@@ -207,7 +210,7 @@ async fn nip_fi_assertion_guard(
                 community_id: uuid::Uuid::nil(),
                 mode,
                 required: mode.enforces(),
-                stored_required: false,
+                policy_required: false,
 
                 mapped: false,
             };
@@ -238,7 +241,7 @@ async fn nip_fi_assertion_guard(
             return response;
         }
     };
-    if policy.stored_required && state.nip_fi_deny_map.is_none() {
+    if policy.policy_required && state.nip_fi_deny_map.is_none() {
         return nip_fi_unavailable(&slot);
     }
     crate::nip_fi_policy::with_policy(
@@ -519,11 +522,28 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .post(api::operator::set_community_nip_fi_policy),
         )
         .route(
+            "/operator/communities/membership-policy",
+            get(api::operator::community_membership_policy)
+                .post(api::operator::set_community_membership_policy),
+        )
+        .route(
             "/operator/communities/transfer",
             post(api::operator::transfer_community),
         )
-        // Relay invites: mint (owner/admin) + claim (membership-gate exempt)
-        .route("/api/invites", post(api::invites::mint_invite))
+        .route(
+            "/operator/communities/invites",
+            post(api::operator::mint_community_invite),
+        )
+        .route(
+            "/operator/communities/members",
+            get(api::operator::list_community_members).post(api::operator::write_community_member),
+        )
+        // Relay invites: mint/list (owner/admin), revoke (admin or creator) + claim (membership-gate exempt)
+        .route(
+            "/api/invites",
+            post(api::invites::mint_invite).get(api::invites::list_invites),
+        )
+        .route("/api/invites/revoke", post(api::invites::revoke_invite))
         .route("/api/join-policy", get(api::invites::join_policy))
         // Policy documents as standalone pages — desktop opens these in the
         // system browser instead of rendering the Markdown in-app.
@@ -612,6 +632,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                     if path.starts_with("/assets/") {
                         return files.oneshot(req).await.map(IntoResponse::into_response);
                     }
+                    if is_invite_landing_path(path) {
+                        return Ok(crate::invite_preview::response(
+                            &index,
+                            &state.config.relay_url,
+                            state.as_ref(),
+                            req.headers()
+                                .get(axum::http::header::HOST)
+                                .and_then(|host| host.to_str().ok())
+                                .unwrap_or(""),
+                        )
+                        .await);
+                    }
                     if should_serve_spa(path, serve_git_web_gui) {
                         return Ok(read_spa_index(&index).await);
                     }
@@ -626,6 +658,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             nip_fi_assertion_guard,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::single_community::admit_request,
         ))
         .layer(middleware::from_fn(track_metrics))
         .layer(middleware::from_fn_with_state(
@@ -704,7 +740,7 @@ pub(crate) fn is_document_request(state: &AppState, req: &Request<Body>) -> bool
         && (path.starts_with("/assets/") || should_serve_spa(path, state.config.serve_git_web_gui))
 }
 
-fn is_admin_spa_path(path: &str) -> bool {
+pub(crate) fn is_admin_spa_path(path: &str) -> bool {
     path == "/"
         || path == "/reports"
         || path.starts_with("/reports/")
@@ -716,7 +752,7 @@ fn is_admin_spa_path(path: &str) -> bool {
 /// hashed Vite output; `/favicon.svg` is the one root-level file the bundle
 /// emits and the document links. Everything else on the admin host is a 404 —
 /// the directory is not browsable.
-fn is_admin_static_path(path: &str) -> bool {
+pub(crate) fn is_admin_static_path(path: &str) -> bool {
     path.starts_with("/assets/") || path == "/favicon.svg"
 }
 
@@ -725,8 +761,17 @@ fn is_invite_landing_path(path: &str) -> bool {
         .is_some_and(|code| !code.is_empty() && !code.contains('/'))
 }
 
+/// `/open/<rest>` is the HTTPS front for `buzz://<rest>`; the page decides
+/// which link forms it opens.
+fn is_open_link_path(path: &str) -> bool {
+    path.strip_prefix("/open/")
+        .is_some_and(|rest| !rest.is_empty())
+}
+
 fn should_serve_spa(path: &str, serve_git_web_gui: bool) -> bool {
-    is_invite_landing_path(path) || (serve_git_web_gui && is_git_web_gui_path(path))
+    is_invite_landing_path(path)
+        || is_open_link_path(path)
+        || (serve_git_web_gui && is_git_web_gui_path(path))
 }
 
 fn is_git_web_gui_path(path: &str) -> bool {
@@ -920,13 +965,15 @@ async fn nip11_or_ws_handler(
     // [FI-TRACE-DENY-SET]
     if let Some(assertion) = &nip_fi_assertion {
         if let Some(deny_map) = state.nip_fi_deny_map.as_deref() {
-            if crate::nip_fi_core::assertion_denied(deny_map, assertion, chrono::Utc::now()) {
+            if let Some(refusal) =
+                crate::nip_fi_core::assertion_denied(deny_map, assertion, chrono::Utc::now())
+            {
                 crate::nip_fi_shadow::record_denial(
                     "ws",
                     crate::nip_fi_shadow::enforce_label(&state, raw_host),
-                    crate::nip_fi_shadow::DENY_SET.by(assertion.asserted_key()),
+                    refusal,
                 );
-                return http_denial(buzz_auth::DenialClass::AuthorizationDenied).into_response();
+                return http_denial(refusal.class).into_response();
             }
         }
     }
@@ -1270,6 +1317,10 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
 
 #[cfg(test)]
 mod tests {
+    mod single_community_tests {
+        include!("single_community_tests.rs");
+    }
+
     use std::collections::VecDeque;
     use std::sync::{Mutex, PoisonError};
     use std::time::Duration;
@@ -1372,9 +1423,20 @@ mod tests {
     }
 
     #[test]
+    fn open_link_path_requires_a_nonempty_link() {
+        assert!(is_open_link_path("/open/message"));
+        assert!(is_open_link_path("/open/channel/general/abc"));
+        assert!(!is_open_link_path("/open/"));
+        assert!(!is_open_link_path("/open"));
+        assert!(!is_open_link_path("/opener/message"));
+    }
+
+    #[test]
     fn invite_is_always_served_but_git_gui_requires_opt_in() {
         assert!(should_serve_spa("/invite/payload.mac", false));
         assert!(should_serve_spa("/invite/payload.mac", true));
+        assert!(should_serve_spa("/open/message", false));
+        assert!(should_serve_spa("/open/message", true));
         assert!(!should_serve_spa("/", false));
         assert!(!should_serve_spa("/repos/example", false));
         assert!(should_serve_spa("/", true));
@@ -1402,9 +1464,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -1448,9 +1510,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -2127,6 +2189,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invite_preview_is_public_and_media_supports_range_requests() {
+        let admin_dir = tempfile::tempdir().unwrap();
+        let web_dir = tempfile::tempdir().unwrap();
+        write_admin_bundle(admin_dir.path());
+        write_bundle(web_dir.path());
+        std::fs::write(
+            web_dir.path().join("index.html"),
+            "<html><head></head><body>invite app</body></html>",
+        )
+        .unwrap();
+        let media_dir = web_dir.path().join("assets/invite-preview");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        for (name, bytes) in [
+            (
+                "buzz-invite-loop-v1.mp4",
+                include_bytes!("../../../previews/invite-video/buzz-invite-loop.mp4").as_slice(),
+            ),
+            (
+                "buzz-invite-poster-v1.png",
+                include_bytes!("../../../previews/invite-video/buzz-invite-poster.png").as_slice(),
+            ),
+        ] {
+            std::fs::write(media_dir.join(name), bytes).unwrap();
+        }
+        let state = spa_state(admin_dir.path(), web_dir.path()).await;
+        for (host, id) in [("alpha.example", 1), ("beta.example", 2)] {
+            state.tenant_host_cache.insert(
+                host.into(),
+                (
+                    buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::from_u128(id)),
+                    std::time::Instant::now(),
+                ),
+            );
+        }
+        // Also exercise the production router over a real HTTP connection.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = build_router(state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let fetched = client
+            .get(format!("http://{address}/invite/unused-token"))
+            .header("host", "alpha.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fetched.status(), StatusCode::OK);
+        assert!(fetched.text().await.unwrap().contains("og:video"));
+        let fetched = client
+            .get(format!(
+                "http://{address}/assets/invite-preview/buzz-invite-loop-v1.mp4"
+            ))
+            .header("range", "bytes=0-31")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fetched.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(fetched.bytes().await.unwrap().len(), 32);
+        server.abort();
+        for host in ["alpha.example", "beta.example", ""] {
+            let response = spa_response(state.clone(), host, "/invite/unused-token").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let html = std::str::from_utf8(&html).unwrap();
+            if host.is_empty() {
+                assert!(!html.contains("og:video"));
+                assert!(!html.contains("og:image"));
+                continue;
+            }
+            assert!(html.contains(&format!("http://{host}/assets/invite-preview/")));
+            assert!(!html.contains(if host == "alpha.example" {
+                "beta.example"
+            } else {
+                "alpha.example"
+            }));
+            assert!(html.contains("og:video"));
+            assert!(html.contains("og:image"));
+            assert!(!html.contains("untrusted.example"));
+            assert!(!html.contains("unused-token"));
+        }
+        for path in ["/repos", "/invite/"] {
+            let response = spa_response(state.clone(), "public.example", path).await;
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains("og:video"));
+        }
+        let response = spa_response(state.clone(), "admin.example", "/invite/unused-token").await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("og:video"));
+        for (name, mime) in [
+            ("buzz-invite-loop-v1.mp4", "video/mp4"),
+            ("buzz-invite-poster-v1.png", "image/png"),
+        ] {
+            let path = format!("/assets/invite-preview/{name}");
+            for method in ["GET", "HEAD"] {
+                let response = build_router(state.clone())
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(&path)
+                            .header("host", "public.example")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()["content-type"], mime);
+                assert!(
+                    response.headers()["content-length"]
+                        .to_str()
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap()
+                        > 1000
+                );
+            }
+            let response = build_router(state.clone())
+                .oneshot(
+                    Request::get(&path)
+                        .header("host", "public.example")
+                        .header("range", "bytes=0-31")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(bytes.len(), 32);
+        }
+    }
+
+    #[tokio::test]
     async fn admin_spa_documents_and_assets_carry_the_admin_csp() {
         let admin_dir = tempfile::tempdir().expect("admin bundle dir");
         let web_dir = tempfile::tempdir().expect("public bundle dir");
@@ -2492,7 +2702,9 @@ mod tests {
         // Enforce that is the startup-race condition that must return 503 for
         // a token-carrying request.
         config.nip_fi = NipFiRelayConfig {
+            enforce_percent: 0,
             profile_policies: Vec::new(),
+            accept_shadow_disconnects: false,
             source: Default::default(),
             mode,
             registry: IssuerRegistry::new(),
@@ -2500,6 +2712,8 @@ mod tests {
             max_connection_lifetime_secs: 3600,
             command_configs: Vec::new(),
             communities: crate::nip_fi_core::test_support::any_host("https://relay.example"),
+            max_retained_disconnect_records_per_issuer:
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         // Unreachable database: port 1 refuses every connection, so each
@@ -2518,9 +2732,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -2878,6 +3092,9 @@ mod tests {
 
     #[path = "policy_sweep_postgres_tests.rs"]
     mod policy_sweep;
+
+    #[path = "members_only_postgres_tests.rs"]
+    mod members_only;
 
     // ── F6: document fallback (postgres-only) ───────────────────────────────────
     //
@@ -3296,8 +3513,9 @@ mod tests {
                     .expect("pubsub manager"),
             );
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let audit = buzz_audit::AuditService::new(pool.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -3704,6 +3922,8 @@ mod tests {
         // SPA / assets
         assert!(is_exempt("/assets/main.js"));
         assert!(is_exempt("/invite/abc"));
+        assert!(is_exempt("/open/message"));
+        assert!(!is_exempt("/opener"), "/opener must not match /open/");
         assert!(is_exempt("/repos"));
         assert!(is_exempt("/repos/owner/name"));
     }
@@ -3768,6 +3988,10 @@ mod tests {
             !is_exempt("/api/new-feature/data"),
             "newly added unclassified path must default to NOT exempt; \
              if this fails, NIP_FI_EXEMPT_PREFIXES has an overly broad entry"
+        );
+        assert!(
+            !is_exempt("/api/invites/revoke"),
+            "POST /api/invites/revoke must be protected"
         );
         assert!(
             !is_exempt("/api/invites/new-endpoint"),
@@ -3878,9 +4102,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3977,9 +4201,10 @@ mod tests {
                     .await
                     .expect("pubsub manager"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -4352,7 +4577,9 @@ mod tests {
         };
 
         config.nip_fi = NipFiRelayConfig {
+            enforce_percent: 0,
             profile_policies: Vec::new(),
+            accept_shadow_disconnects: false,
             source: Default::default(),
             mode: NipFiMode::Enforce,
             registry: {
@@ -4364,6 +4591,8 @@ mod tests {
             command_configs: vec![],
             communities: crate::nip_fi_core::test_support::any_host(DENY_TEST_AUD),
             max_connection_lifetime_secs: 3600,
+            max_retained_disconnect_records_per_issuer:
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         // 100ms acquire timeout: the port-1 stub must fail fast instead of
@@ -4379,9 +4608,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -4439,7 +4668,7 @@ mod tests {
         ));
         let until = chrono::Utc::now() + chrono::Duration::seconds(3600);
         let merge_result =
-            deny_map.merge_cross_pod_deny(DENY_TEST_ISS, denied_key, until, chrono::Utc::now());
+            deny_map.merge_cross_pod_deny(DENY_TEST_ISS, denied_key, until, chrono::Utc::now);
         assert!(
             matches!(merge_result, buzz_auth::CrossPodMergeResult::Merged),
             "deny entry must be inserted for test setup"
@@ -4518,6 +4747,30 @@ mod tests {
             status, expected,
             "WS admission for a key NOT in the deny map must reach the no-map downstream outcome"
         );
+    }
+
+    /// While the deny map restores, the upgrade is refused
+    /// 503 `authorization unavailable`, for a revoked key and an unknown one.
+    #[tokio::test]
+    async fn restoring_deny_map_refuses_ws_admission_as_unavailable() {
+        let denied_key = nostr::Keys::generate().public_key();
+        for key in [denied_key, nostr::Keys::generate().public_key()] {
+            let state = nip_fi_deny_state(&denied_key).await;
+            state
+                .nip_fi_deny_map
+                .as_deref()
+                .expect("deny map")
+                .begin_restore();
+            let bearer = format!("Bearer {}", mint_deny_test_token(&key.to_hex()));
+            let resp =
+                nip_fi_gate_response(state, "/", Some("Nostr-Federated-Identity"), Some(&bearer))
+                    .await;
+            assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(resp.into_body(), 64)
+                .await
+                .expect("body");
+            assert_eq!(body.as_ref(), b"authorization unavailable\n");
+        }
     }
 
     #[tokio::test]
@@ -4937,6 +5190,38 @@ mod tests {
         );
         let resp = nip_fi_gate_response(state, "/health", None, None).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(verifier.calls(), 0);
+    }
+
+    // Pins: the `/open/` link front is public. With a web bundle, a request
+    // carrying no assertion gets the SPA document; a bare `/open/` does not.
+    // Mutation: dropping `/open/` from `NIP_FI_EXEMPT_PREFIXES` turns the 200
+    // into 401; dropping it from `should_serve_spa` turns it into 404.
+    #[tokio::test]
+    async fn open_link_front_is_public_under_enforce() {
+        let web_dir = tempfile::tempdir().unwrap();
+        write_bundle(web_dir.path());
+        let (state, verifier) = guard_state_with(Ok(None)).await;
+        let mut state = (*state).clone();
+        let mut config = (*state.config).clone();
+        config.web_dir = Some(web_dir.path().to_path_buf());
+        state.config = Arc::new(config);
+        let state = Arc::new(state);
+        for (path, status) in [
+            (
+                "/open/message?channel=general&id=abc",
+                axum::http::StatusCode::OK,
+            ),
+            ("/open/channel/general", axum::http::StatusCode::OK),
+            ("/open/", axum::http::StatusCode::NOT_FOUND),
+        ] {
+            let resp = nip_fi_gate_response(state.clone(), path, None, None).await;
+            let (actual, body) = status_and_body(resp).await;
+            assert_eq!(actual, status, "{path}");
+            if status == axum::http::StatusCode::OK {
+                assert_eq!(body, b"<!doctype html>", "{path}");
+            }
+        }
         assert_eq!(verifier.calls(), 0);
     }
 

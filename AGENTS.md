@@ -75,7 +75,7 @@ confirmation, not app runs.
 
 ## Open-source boundary
 
-This repository is public and contains the relay, NIP specifications, legacy desktop app, and mobile clients. Never commit values that only make sense inside Block: the employee-only bb-block community and its hosts (`block.builderlab.xyz`, `buzz.block.builderlab.xyz`, `*.communities.block.xyz`), private GitHub organizations or repositories, organization-specific SSH users, internal hosts, cloud accounts, IAM roles or buckets, internal ticket keys, `go/` links, internal Slack channels, or real employees' names and personal setups. Public Builderlab (`app.builderlab.xyz`, `*.communities.builderlab.xyz`) is supported and fine.
+This repository is public. Never commit values that only make sense inside Block: the employee-only bb-block community and its hosts (`block.builderlab.xyz`, `buzz.block.builderlab.xyz`, `*.communities.block.xyz`), private GitHub organizations or repositories, organization-specific SSH users, internal hosts, cloud accounts, IAM roles or buckets, internal ticket keys, `go/` links, internal Slack channels, or real employees' names and personal setups. Public Builderlab (`app.builderlab.xyz`, `*.communities.builderlab.xyz`) is supported and fine.
 
 Distributor-specific values belong in the relevant release configuration: build-time settings for clients and deployment configuration for the relay. If a setting is missing, add a generic one; never hardcode a Block-only value or special-case a host or organization.
 
@@ -83,20 +83,22 @@ The rule covers functionality, not only identifiers. Every feature here must be 
 
 Tests, fixtures, docs, and examples use example values (`example.org`, `example-org`, fictional names).
 
+The same goes for issues, PR text, commit messages and reviews: no quotes, links or attributions from internal discussions.
+
 Reviewers treat a violation as a blocking finding.
 
-## Ecosystem
+## Where Buzz lives
 
-This repository (`block/buzz`) is the OSS source for the relay, mobile, CLI, and the deprecated Buzz 0.X desktop app. [block/buzz-app](https://github.com/block/buzz-app) is the OSS source for the Buzz 1.0 desktop and web app. Block's internal builds and deployments live in private repositories.
+This repository (`block/buzz`) holds the relay and the web pages it serves (invite links, repositories, admin), NIP specifications, shared Rust crates and the `buzz` CLI. Buzz's open-source code is split across these repositories:
 
-| Repo | Purpose |
-|------|---------|
-| [block/buzz](https://github.com/block/buzz) | OSS source — relay, mobile app, CLI, agent harness, deprecated Buzz 0.X desktop app |
-| [block/buzz-app](https://github.com/block/buzz-app) | OSS source — Buzz 1.0 desktop and web app; all new desktop feature work |
+| Repo | Holds |
+|------|-------|
+| [block/buzz](https://github.com/block/buzz) | Relay and the web pages it serves (invite links, repositories, admin), NIP specifications, shared Rust crates and the `buzz` CLI |
+| [block/buzz-app](https://github.com/block/buzz-app) | Desktop and web app |
+| [block/buzz-mobile](https://github.com/block/buzz-mobile) | iOS and Android app |
+| [block/buzz-plugins](https://github.com/block/buzz-plugins) | Directory of publicly installable Buzz plugins |
 
-See [RELEASING.md](RELEASING.md) for the desktop release flow and
-[CONTRIBUTING.md § Ecosystem](CONTRIBUTING.md#ecosystem) for contributor
-access information.
+See [RELEASING.md](RELEASING.md) for the relay release flow. Protocol changes (event kinds, NIPs) start in block/buzz; the apps follow its specs. File issues in the repo that holds the code.
 
 ---
 
@@ -110,7 +112,7 @@ crates/
   buzz-db             # Postgres event store and data access layer
   buzz-auth           # Authentication and authorization
   buzz-pubsub         # Redis pub/sub fan-out, presence, typing indicators
-  buzz-search         # Postgres FTS full-text search
+  buzz-search         # Postgres FTS and OpenSearch message search + indexer
   buzz-audit          # Hash-chain audit log
   buzz-media          # Blossom/S3 media storage
   # Agent surface
@@ -132,9 +134,7 @@ crates/
   buzz-test-client    # Integration test client and E2E test suite
   sprig               # All-in-one harness bundling ACP, agent, and dev MCP
 
-desktop/              # Buzz 0.X Tauri desktop app (deprecated: new desktop work goes to block/buzz-app)
 web/                  # Browser web client (repo browser, served by the relay)
-mobile/               # Flutter mobile app
 migrations/           # SQL migrations (run at relay startup when BUZZ_AUTO_MIGRATE is on: binary default off, Helm default on; deployments at scale apply them out of band — see docs/database.md)
 schema/               # Desired-state schema (schema/tables/public/ is the declarative schema source)
 scripts/              # Dev tooling
@@ -160,23 +160,28 @@ See CONTRIBUTING.md for full setup details and dependency requirements.
 ## Quality Gates
 
 Run `just ci` before every PR — it runs repository-wide formatting, lint,
-and static checks; Rust, Tauri, desktop, and mobile tests; and desktop and web
-builds. Clippy passing does not mean fmt passes; run both.
-For changes limited to Flutter/Dart code in the mobile app, run
-`just mobile-install mobile-check mobile-test` instead of `just ci`.
+and static checks; Rust tests; and the web build. Clippy passing
+does not mean fmt passes; run both.
 Native code and build-configuration changes also require the corresponding
 platform checks.
+
+`clippy.toml` bans raw calls that review has caught before, and each error
+names the replacement. When you fix a class of bug, or a reviewer asks how to
+keep it from happening again, add a ban there or a check in the same PR, plus a
+line in `crates/buzz-relay/src/clippy_ban_witness.rs`. To keep a banned call in
+production code, use `#[expect(clippy::disallowed_methods, reason = "...")]`,
+not `#[allow]`. Test code may use banned calls, but a new file under `tests/`
+needs the `#![allow(...)]` line the other test files start with.
 
 Run `just test` for integration tests if you touched `buzz-relay`,
 `buzz-db`, or `buzz-auth` — these require a running Postgres and Redis.
 
 **Pre-commit hooks** are installed automatically by `just setup` and auto-fix
 formatting via `stage_fixed`. Pre-commit runs fix variants in parallel (Rust
-fmt, Tauri Rust fmt, desktop biome fix, web biome fix, mobile dart format).
+fmt, web biome fix).
 Auto-fixable issues are fixed and re-staged; unfixable lint issues block the
-commit. **Pre-push hooks** run the repository-wide differential file-size gate,
-clippy (workspace + Tauri), desktop TypeScript typechecking (`tsc --noEmit`),
-and fast unit tests in parallel (Rust, desktop JS, Tauri Rust, mobile Flutter)
+commit. **Pre-push hooks** run the repository-wide differential file-size gate
+and fast checks in parallel (Rust unit tests)
 — no overlap with pre-commit. Builds are CI-only. Run `just fix-all` to auto-fix
 all formatting in one shot. Run `just ci` for the full local gate. Run `just
 hooks` to re-install hooks after env changes. Each globbed pre-push lane is
@@ -188,11 +193,11 @@ refspec, `--all`) gets a non-fatal `push-head-scope` warning and relies on CI fo
 its path-scoped checks.
 Before agents run Git or hooks, activate the repo's Hermit environment
 (`. ./bin/activate-hermit`) so `./bin` leads `PATH` and the pinned toolchain
-(flutter, dart, lefthook) wins over any Homebrew version; do not
+(such as lefthook) wins over any Homebrew version; do not
 rewrite hook commands to compensate for an unconfigured shell `PATH`. The
 pre-push hook self-pins regardless: `bin/.lefthookrc` (sourced by the generated
 `.git/hooks/*`) prepends the Hermit `bin/` to `PATH` and pins `LEFTHOOK_BIN`, so
-lane subprocesses resolve the pinned flutter/dart/lefthook even when an
+lane subprocesses resolve the pinned lefthook even when an
 unactivated shell has Homebrew first. Activating Hermit remains recommended for
 non-hook commands.
 
@@ -425,10 +430,6 @@ E2E tests live in `crates/buzz-test-client/tests/`:
 - `e2e_media_extended.rs` — extended media scenarios
 - `e2e_nostr_interop.rs` — Nostr interop (NIP-50 search, NIP-10 threads, NIP-17 gift wraps)
 
-Desktop E2E: `cd desktop && pnpm test:e2e:smoke` for mock-bridge smoke
-coverage, or `pnpm test:e2e:integration` for relay-backed coverage. These
-scripts build the required E2E bridge before running Playwright.
-
 See [TESTING.md](TESTING.md) for the full multi-agent E2E guide.
 
 ### PR Screenshots
@@ -439,77 +440,9 @@ See [TESTING.md](TESTING.md) for the full multi-agent E2E guide.
 > from a PR body/comment. If you hand-edit PR markdown, run
 > `scripts/check-pr-image-urls.sh <markdown-file>` first to catch relay URLs.
 
-For mobile simulator screenshots, save the PNGs in a local directory and run
+Save the PNGs in a local directory and run
 `./scripts/post-screenshots.sh <PR-number> <png-dir>` or use the third argument
 with a markdown template containing `{{filename}}` placeholders.
-
-The desktop app requires the E2E mock bridge to render — it cannot run in a plain
-browser. Use `just desktop-screenshot` to capture screenshots (builds frontend,
-starts preview server, runs Playwright automatically):
-
-```bash
-just desktop-screenshot --name home
-just desktop-screenshot --name channel --route /channels/general
-just desktop-screenshot --name search --click open-search
-just desktop-screenshot --name settings --click open-settings
-```
-
-Options: `--name` (filename), `--route` (client route), `--active-channel`
-(channel to view), `--click` (left-click data-testid or CSS selector),
-`--right-click` (right-click for context menus), `--hover` (hover before
-capture), `--clip` (crop region as `x,y,w,h` — e.g. `0,0,256,720` for sidebar
-only), `--wait` (ms, default 2000), `--viewport` (WxH, default 1280x720),
-`--outdir` (default `test-results/screenshots`), `--messages` (JSON file path).
-Output is a PNG path on stdout.
-
-Use `--messages` to inject content into a channel before capture. The JSON file
-is an array of objects — `channelName` and `content` are required, all other
-fields are optional and passed through to `__BUZZ_E2E_EMIT_MOCK_MESSAGE__`:
-
-```json
-[
-  {
-    "channelName": "random",
-    "content": "Hey @tyler check this out",
-    "pubkey": "953d...",
-    "kind": 40002,
-    "mentionPubkeys": ["deadbeef..."],
-    "extraTags": [["broadcast", "1"], ["e", "some-root-id"]],
-    "parentEventId": "abc123"
-  }
-]
-```
-
-Without `--active-channel`, all messages must target the same channel and the
-helper navigates to that channel (useful for showing message content). With
-`--active-channel`, messages can target multiple channels while the "camera"
-stays on the specified channel (useful for unread indicators, badges, etc.).
-
-```bash
-# Messages in the channel you're viewing (code blocks, formatting, etc.)
-just desktop-screenshot --name code-blocks --messages /tmp/msgs.json
-
-# Messages in OTHER channels to trigger unread state
-just desktop-screenshot --name unread-dot \
-  --active-channel general --messages /tmp/badge-msgs.json
-
-# Cropped to sidebar only (256px wide)
-just desktop-screenshot --name sidebar-unread \
-  --active-channel general --messages /tmp/badge-msgs.json \
-  --clip 0,0,256,720
-
-# Context menu on an unread channel (wider crop to include popup)
-just desktop-screenshot --name ctx-mark-read \
-  --active-channel general --messages /tmp/badge-msgs.json \
-  --right-click channel-random --clip 0,200,320,300
-
-# Hover state (e.g. copy button reveal)
-just desktop-screenshot --name copy-hover \
-  --messages /tmp/code-msgs.json --hover "[data-testid='copy-code']"
-```
-
-Available mock channels: `general`, `random`, `design`, `sales`, `engineering`,
-`agents`, `watercooler`, `announcements`, `alice-tyler`, `bob-tyler`.
 
 `scripts/post-screenshots.sh` hosts PNGs on a per-developer branch
 (`agent-screenshots/<github-username>`) and posts a PR comment with
@@ -551,87 +484,6 @@ gh api -X DELETE repos/block/buzz/issues/comments/<stale-comment-id>
 
 Branch cleanup when fully done: `git push origin --delete agent-screenshots/<username>`.
 
-### Writing E2E Screenshot Specs
-
-When screenshots need seeded state, live messages, or UI interaction before
-capture, write a Playwright spec instead of using `just desktop-screenshot`.
-Add specs to `desktop/tests/e2e/` and register them in `playwright.config.ts`
-(`smoke` project `testMatch`). Every test calls `installMockBridge(page)` for
-mock Tauri IPC. Mock pubkey, channel names, and UUIDs live in `e2eBridge.ts`.
-
-**Always build with `pnpm build:e2e`, never `pnpm run build`.** The mock Tauri
-bridge is compiled in only for `--mode e2e` (see `installE2eBridgeIfConfigured`
-in `desktop/src/main.tsx`). A plain `pnpm run build` strips it, so
-`window.__TAURI_INTERNALS__` is never defined and **every** mock-mode spec fails
-with `Cannot read properties of undefined (reading 'invoke')` — the app renders
-"Community connection failed" instead of the UI under test. That looks exactly
-like a product bug rather than a build mistake, so it burns real time.
-`pnpm test:e2e:smoke` and `pnpm test:e2e:integration` run the right build for
-you; prefer them over a manual build plus `playwright test`.
-
-**Stale server:** `reuseExistingServer: true` means a previous build's server
-serves old code. Kill port 4173 and re-run `pnpm build:e2e` before re-running
-tests after code changes.
-
-**`addInitScript` before bridge:** `page.addInitScript` (localStorage seeding)
-must run BEFORE `installMockBridge(page)` — React reads state on mount, the
-bridge triggers mount.
-
-**Live messages:** Call `waitForMockLiveSubscription(page, channelName)` before
-`__BUZZ_E2E_EMIT_MOCK_MESSAGE__` — messages are silently dropped without a
-subscription. Navigate to the channel first (triggers subscription), then away
-(so unread indicators appear), then inject.
-
-**Animation timing:** Radix components animate in via CSS. `toBeVisible()`
-resolves mid-animation — wait for completion before screenshotting. Use the
-shared helper (mandatory before any `page.screenshot()` or
-`locator.screenshot()` in specs):
-
-```ts
-import { waitForAnimations } from "../helpers/animations";
-
-// ... after the element is visible but before capturing:
-await waitForAnimations(page);
-await page.screenshot({ path: "...", clip: { ... } });
-```
-
-The `just desktop-screenshot` path (`screenshot.mjs`) calls
-`waitForAnimations` automatically — no manual step needed there.
-
-For per-element waits (rare — prefer the page-level helper above):
-
-```ts
-await menuItem.evaluate((el) =>
-  Promise.all(
-    el.closest("[data-state]")?.getAnimations().map((a) => a.finished) ?? [],
-  ),
-);
-```
-
-**Cropping:** Use `clip` — full-window (1280x720) screenshots are unreadable
-for sidebar features. Sidebar = 256px; context menus ~450px.
-
-**Distinct states — verify before posting:** when one view renders many
-elements at once (e.g. all team cards in a single grid), an unscoped
-full-page `page.screenshot()` captures the *same* pixels for every shot, so
-multiple PNGs come out byte-identical. Scope each shot to its subject with
-`locator.screenshot()` (full-page `clip` only when an overlay like an open
-dropdown must be included). Then gate on hash distinctness before posting:
-
-```bash
-shasum -a 256 test-results/<dir>/*.png   # every hash must be unique
-```
-
-Identical hashes mean two shots captured the same state — fix the spec, do
-not post. This catches the most common screenshot regression.
-
-**`general` has pre-seeded messages** making `hasUnread` always true. Use
-`engineering` for "muted + no unread" visual states.
-
-**PR comments:** Use a body template (3rd arg to `post-screenshots.sh`) with
-`{{filename}}` placeholders. Each screenshot gets a `###` heading + one-line
-description. See [PR #803](https://github.com/block/buzz/pull/803).
-
 ---
 
 ## Common Gotchas
@@ -640,219 +492,15 @@ description. See [PR #803](https://github.com/block/buzz/pull/803).
 2. **Relay queries must specify `kinds`** — omitting `kinds` triggers the p-gate (403). Always include explicit kind filters.
 3. **`messages search` chooses its own supported kinds** — do not add a `--kinds` option; the current command does not accept one. This differs from raw relay filters, which still need explicit kinds.
 4. **Worktrees: `cd` in the same command** — shell CWD doesn't persist between tool calls. Use `cd /path && cargo build` as one command.
-5. **Desktop crate excluded from root workspace** — `cargo test` at repo root does NOT run desktop tests. Use `cargo test --manifest-path desktop/src-tauri/Cargo.toml` explicitly.
-6. **React render perf: `React.memo` is all-or-nothing** — it only skips a re-render when *every* prop is reference-stable; one unstable prop (inline arrow/JSX, or a hook returning a fresh `{}`/`[]`/`Map` each render) defeats it. Two repeat offenders: (a) React Query results (`useMutation`/`useQuery`) are a **new object each render** — depend on the stable method (`mutation.mutateAsync`), not the object; (b) derived `Map`/array state that recomputes on a version bump — wrap in a content-equality ref cache (`shared/hooks/useStableReference.ts`). When chasing interaction lag, **measure with DevTools closed and no perf probes** (an open Web Inspector + per-keystroke `console.log` inflate the numbers), and isolate by removing one suspect at a time rather than guessing.
-7. **`pgschema` omits seed DML and some storage parameters** — `schema/schema.sql` is an ordered `\i` manifest: `schema/tables/public/<table>.sql` holds only that table's `CREATE TABLE` and `CREATE INDEX` statements (one table per file, the shape out-of-band schema tools read), and types, functions, partitions, triggers, and seed rows live in the sibling `schema/` directories. Fresh desired-state bootstraps use `./bin/pgschema apply`, which does not execute `INSERT` statements or preserve every table storage parameter from `schema/schema.sql`. Put each unsupported invariant in `scripts/reconcile-schema-after-pgschema.sql` as an idempotent convergence statement plus a live catalog or data assertion. Every `pgschema apply` caller must run that script, and must run pgschema from the repository root so it reads `.pgschemaignore`; from any other directory a re-apply plans to drop the partitions the relay created at runtime. A string assertion against `schema.sql` alone does not prove the pgschema-created database has the intended state.
+5. **`pgschema` omits seed DML and some storage parameters** — `schema/schema.sql` is an ordered `\i` manifest: `schema/tables/public/<table>.sql` holds only that table's `CREATE TABLE` and `CREATE INDEX` statements (one table per file, the shape out-of-band schema tools read), and types, functions, partitions, triggers, and seed rows live in the sibling `schema/` directories. Fresh desired-state bootstraps use `./bin/pgschema apply`, which does not execute `INSERT` statements or preserve every table storage parameter from `schema/schema.sql`. Put each unsupported invariant in `scripts/reconcile-schema-after-pgschema.sql` as an idempotent convergence statement plus a live catalog or data assertion. Every `pgschema apply` caller must run that script, and must run pgschema from the repository root so it reads `.pgschemaignore`; from any other directory a re-apply plans to drop the partitions the relay created at runtime. A string assertion against `schema.sql` alone does not prove the pgschema-created database has the intended state.
 
 ---
 
 ## Desktop App
 
-> **`desktop/` is deprecated.** It is the Buzz 0.X desktop app. The Buzz 1.0
-> desktop app lives in [block/buzz-app](https://github.com/block/buzz-app).
-> Do not open block/buzz PRs that add features to `desktop/`; build desktop
-> features in block/buzz-app (or as a Buzz plugin) instead. Change `desktop/`
-> here only to fix a 0.X bug, or to keep it compiling when a shared crate it
-> depends on changes. This includes agent guidance bundled with the 0.X app,
-> such as `desktop/src-tauri/src/managed_agents/nest_skill.md`: CLI PRs do not
-> need to update it. Never use it as an implementation or design reference for
-> the mobile app, which is current.
-
-The desktop app is Tauri 2 + React 19 + Vite + Tailwind CSS. Features are
-organized under `desktop/src/features/`. Biome handles linting and formatting.
-
-```bash
-just desktop-dev   # web-only dev server (faster iteration)
-just dev           # full Tauri app with native shell
-```
-
-### Text sizing & zoom (use rem, never px)
-
-The desktop app implements Cmd +/- zoom by scaling the root `<html>`
-font-size (`desktop/src/app/useWebviewZoomShortcuts.ts`) and pinning the native
-webview zoom. **Only rem-based text scales with zoom — hardcoded px text sizes
-are frozen.**
-
-So for any readable text, reach for rem-based Tailwind tokens, never arbitrary
-px:
-
-- ✅ Stock rem tokens (`text-base`, `text-sm`, `text-xs`, …) for general
-  interface text. All of these derive from the virtual typography rem and
-  therefore follow the user's font-size preference and Cmd +/- zoom.
-- ✅ Conversation text uses the named `text-message` token. Its
-  **Smaller / Default / Larger contract is 13 / 14 / 15px** before keyboard
-  zoom. Author names use the same conversation-size step; timestamps, system
-  rows, code, and reactions are deliberate neighboring steps on the shared
-  virtual-rem ramp. Keep those relationships tokenized rather than restoring a
-  fixed 16px chat baseline or hardcoding preference-specific values in
-  components.
-- ✅ The `text-2xs` (0.6875rem / 11px at a 16px virtual rem) and `text-3xs`
-  (0.5rem / 8px at a 16px virtual rem) meta-text
-  tokens (in `desktop/tailwind.config.js` under `theme.extend.fontSize`) for the
-  sub-`text-xs` ramp — timestamps, count badges, tracking labels, tiny glyphs.
-  These replaced the dozens of arbitrary `text-[…rem]` literals that had drifted
-  apart pixel-by-pixel; keep meta text on these two tokens, not new arbitrary
-  values.
-- ❌ `text-[15px]`, `text-[13px]`, CSS `font-size: 15px` — px froze against zoom
-  and caused the message-timeline regression (PR #891).
-- ❌ Arbitrary rem literals too: `text-[0.6875rem]`, `text-[0.9rem]`, etc. They
-  zoom fine but re-fragment the scale we consolidated. Use a named token.
-
-Prefer stock tokens — they're rem and zoom-safe. Only if a design genuinely
-needs a size the stock/`2xs`/`3xs` scale can't express should you **add a
-rem-based token** (in `desktop/tailwind.config.js` under `theme.extend.fontSize`)
-rather than an arbitrary literal. A CI guard (`pnpm check:px-text`, in
-`desktop/scripts/check-px-text.mjs`) scans all of `desktop/src` and fails on any
-new arbitrary text-size literal — px **or** rem/em. Genuinely decorative glyphs
-(e.g. the `text-[6rem]` avatar emoji) are allowlisted by `path:line` in that
-script.
-
-### Community Switching
-
-The desktop app supports multiple communities (each backed by a different relay).
-Switching communities does **not** reload the page — it uses React key-based
-remounting. `<AppReady key={communityKey} />` in `App.tsx` forces the entire
-community-scoped subtree to unmount and remount with fresh state.
-
-**Module-level singletons must be explicitly reset.** React remounting only
-clears React state (useState, useRef, context). Module-level variables (Maps,
-class instances, cached promises) survive across remounts. Every community-scoped
-singleton needs a reset function wired into `resetCommunityState()` in
-`desktop/src/features/communities/useCommunityInit.ts`.
-
-`resetCommunityState()` is the canonical inventory of community-scoped
-singletons. **If you add a new module-level cache, Map, or class instance that
-holds community-scoped data, add its reset there in the same change.** Failure
-to do so causes data from the old community to leak into the new one. Avoid
-duplicating its complete reset list here; the implementation is the source of
-truth.
-
-Key files:
-- `desktop/src/app/App.tsx` — community key, init gate, remount boundary
-- `desktop/src/features/communities/useCommunityInit.ts` — `resetCommunityState()`, applies config to Tauri backend
-- `desktop/src/main.tsx` — provider hierarchy (`QueryClientProvider` > `App`)
-
----
-
-## Mobile App (Flutter)
-
-The mobile app lives in `mobile/` — a Flutter app using Riverpod + Hooks.
-
-The mobile app is current. Do not use the legacy `desktop/` app as an
-implementation or design reference for it: `desktop/` will soon be superseded
-by [block/buzz-app](https://github.com/block/buzz-app). This does not relax
-cross-client wire compatibility: mobile must keep reading and writing the same
-event payloads as other clients (for example the `channel-sort` NIP-78 payload,
-which buzz-app also uses), even where a payload is documented only in code.
-
-### Architecture
-
-- **State management:** Riverpod + `flutter_hooks` (`HookConsumerWidget`)
-- **Theme:** Catppuccin Latte (light) / Macchiato (dark)
-- **Features:** Isolated under `lib/features/`, shared code in `lib/shared/`
-- **Nostr models:** `lib/shared/relay/nostr_models.dart` — event kinds must
-  stay in sync with `crates/buzz-core/src/kind.rs`
-
-### Rules
-
-- **NEVER use `StatefulWidget`** — favor Riverpod for state and always use
-  `HookConsumerWidget` or `ConsumerWidget` with `flutter_hooks` for local state.
-- Agents may build and run the Flutter app when it materially helps implement,
-  debug, or validate mobile changes. Prefer the smallest relevant command and
-  reuse an already-running simulator/emulator and the app's configured staging
-  or production community when that is sufficient. Do not start or rebuild
-  local relay services unless the task specifically requires relay-side or
-  isolated integration behavior.
-- For iOS runtime validation, prefer `just mobile-dev`; it applies the
-  worktree-specific debug identity and runs `flutter run`. Direct `flutter run`
-  or IDE workflows are also allowed. Use `just mobile-build-android` only when
-  an APK build is relevant to the task.
-- Do not rebuild, reinstall, or relaunch merely for ceremony. Preserve Flutter's
-  incremental build cache and use hot reload/restart where appropriate. Use
-  `flutter clean` only when stale build artifacts are a credible cause. Run
-  `flutter upgrade` only when the task explicitly requires a toolchain change.
-- For user-visible or integration changes, exercise the affected workflow in a
-  real app when practical and report the device/simulator, connected community,
-  and workflow actually tested.
-- **Do NOT use `print()`** — use `debugPrint()` or structured logging.
-- Prefer `context.colors` and `context.textTheme` (via theme extensions)
-  over raw `Theme.of(context)` calls.
-- **Keep widgets small and composable.** One public widget per file; push
-  private sub-widgets (`_Foo`) into sibling `part` files under a
-  `<page>/` folder rather than growing the page file. Mobile's hard ceiling is
-  **1200 lines/file**, enforced with the other surface-specific limits by the
-  repository-level `just file-size-check` gate (`just check`, CI, and every
-  pre-push). If an individual file trips the guard, **split the file — never
-  bump a surface limit or add an override merely to admit that file.**
-  Deliberate repository-wide policy revisions must update the enforced rules,
-  tests, and guidance together.
-- Feature modules must not import from other feature modules — only from
-  `shared/`.
-- Use `Grid` tokens for spacing, `Radii` for border radius.
-
-### Quality Checks
-
-```bash
-cd mobile
-dart format --output=none --set-exit-if-changed .
-flutter analyze
-flutter test --dart-define=BUZZ_PUSH_GATEWAY_URL=https://push.example
-```
-
-Or from repo root: `just mobile-fmt` (auto-fix), `just mobile-check` (lint + fmt check), `just mobile-test` (tests).
-
-To run the app locally with a worktree-specific debug identity and a
-started or reused iOS Simulator:
-
-```bash
-just mobile-dev
-```
-
-This runs `flutter run` against the app's configured community; it does not
-start Docker or local relay services.
-
-When run from a git worktree, `just mobile-dev` (and `just
-mobile-build-android`) give the debug build a per-worktree app identifier
-(keyed to the worktree directory name) and a branch-labelled app name via
-`scripts/mobile-worktree-overrides.sh`, so builds from multiple worktrees
-install side by side. Release builds are unaffected. `just mobile-clean`
-removes stale worktree-suffixed installs from simulators/emulators. See
-[mobile/README.md](mobile/README.md) for direct Xcode / Android Studio
-usage.
-
-### Testing Conventions
-
-Favor a few functional tests over many small ones. Every test is code we
-maintain, so each one must protect a distinct user outcome or invariant.
-
-- **Start with journeys.** For each user-visible flow, write one widget test
-  that drives it through real widgets, notifiers and coordinators. Assert what
-  the user sees and what is durably saved, not internal stages or call counts.
-  Where Flutter can observe it, include semantics and non-primary input in the
-  journey: screen-reader labels and actions, keyboard, alternate gestures, text
-  scale and reduced motion.
-- **Put failure paths inside the journey.** Retry, cancel, resume and a second
-  request arriving midway are steps of a journey, not separate tests.
-- **Fake only external boundaries:** network, relay, OS, browser and storage.
-  Keep the flow's own notifiers and coordinators real. Override boundary
-  providers with `ProviderScope(overrides: [...])`, using
-  `WidgetHelpers.testable()` or a custom `ProviderScope` + `MaterialApp`.
-- **Use focused tests only for what a journey can't enumerate or observe.**
-  That means security and data-loss invariants, protocol or crypto vectors,
-  pure functions with many input combinations, and accessibility or platform
-  behavior owned by native code that a widget journey can't observe, such as
-  VoiceOver stops and traits, Dynamic Type layout and reduced motion in native
-  views. Make them table-driven where cases repeat.
-- **Extend before adding.** When a review finds a defect, add a step to an
-  existing journey or a row to an existing table. Don't add a new test per
-  finding. When a Review-Proven Rule says to test each path, cover the paths
-  as journey steps or table rows.
-- **Delete what a journey covers.** Remove a lower-level test once a journey
-  demonstrably catches the same failures; passing through the same path is not
-  enough. Keep distinct safety, interop, accessibility and native-platform
-  invariants.
-- **Prove it can fail.** Break the production code a test guards once and
-  confirm the test fails. A test that only exercises a fake protects nothing.
+The desktop app is not in this repository. It lives in
+[block/buzz-app](https://github.com/block/buzz-app): build, run, and change
+it there.
 
 ---
 
@@ -861,18 +509,5 @@ maintain, so each one must protect a distinct user outcome or invariant.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — setup, code style, PR process, how to add event kinds / CLI subcommands / HTTP endpoints
 - [TESTING.md](TESTING.md) — multi-agent E2E test guide
 - [ARCHITECTURE.md](ARCHITECTURE.md) — system design and component relationships
-- [RELEASING.md](RELEASING.md) — release process: `release-desktop`, `release-relay`, `scripts/mobile-release.sh`, candidate tags, internal builds
+- [RELEASING.md](RELEASING.md) — release process: `release-relay`
 - [README.md](README.md) — project overview and quick start
-
-### Mention editor contract
-
-Autocomplete inserts a literal full label and a separator, including multi-word
-names. Only autocomplete settlement may move the caret past that separator;
-internal label spaces and deliberate ArrowLeft/click movement must be respected.
-See `docs/mention-editor.md` and `desktop/tests/e2e/mention-spacing.spec.ts`.
-
-Selected mention labels bind exact keys, including same-name teammates and
-persistent automatic addresses. Use the returned label from registration for
-insert/restore/remove. Ambiguous manually typed names must fail visibly without
-clearing the draft in chat, edit, and standalone forum consumers; never fan out
-silently to all identities sharing a name. See `docs/mention-editor.md`.

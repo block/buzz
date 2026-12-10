@@ -1,0 +1,68 @@
+name: Setup pinned tools
+description: Activate Hermit with a package cache; optionally install pnpm dependencies.
+inputs:
+  pnpm:
+    description: Install the pnpm workspace with a frozen lockfile and a cached store
+    default: "false"
+  cache-key:
+    description: Extra Hermit cache key part, for a matrix job whose legs provision different tools
+    default: ""
+runs:
+  using: composite
+  steps:
+    # The bin/.*.pkg pins are symlinks to bin/hermit, so hashFiles() sees no
+    # version change. Key on their names instead.
+    - name: Hash Hermit pins
+      id: pins
+      shell: bash
+      run: |
+        echo "hermit=$(ls bin/.*.pkg | shasum -a 256 | cut -c1-64)" >> "$GITHUB_OUTPUT"
+        echo "pnpm=$(cd bin && ls .pnpm-*.pkg)" >> "$GITHUB_OUTPUT"
+    # Only pushes save caches; pull requests restore them. Per-PR copies would
+    # evict main's caches.
+    - name: Cache Hermit packages
+      if: github.event_name == 'push'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.os == 'macOS' && '~/Library/Caches/hermit/pkg' || '~/.cache/hermit/pkg' }}
+        # Contents depend on which tools the job provisions, so a job never
+        # saves an incomplete cache for another.
+        key: hermit-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ inputs.cache-key }}-${{ steps.pins.outputs.hermit }}
+    - name: Restore Hermit packages
+      if: github.event_name != 'push'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.os == 'macOS' && '~/Library/Caches/hermit/pkg' || '~/.cache/hermit/pkg' }}
+        key: hermit-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ inputs.cache-key }}-${{ steps.pins.outputs.hermit }}
+        restore-keys: hermit-${{ runner.os }}-${{ runner.arch }}-
+    # cashapp/activate-hermit's step, inlined: it nests an unpinned actions/cache.
+    - name: Activate Hermit
+      shell: bash
+      run: ./bin/hermit env --raw >> "$GITHUB_ENV" # zizmor: ignore[github-env] the same write activate-hermit made; the output comes from the checked-in bin/hermit
+    - name: Fetch Node and pnpm
+      if: inputs.pnpm == 'true'
+      shell: bash
+      run: scripts/ci-hermit-retry.sh sh -c './bin/node --version && ./bin/pnpm --version'
+    - name: Resolve pnpm store
+      if: inputs.pnpm == 'true'
+      id: pnpm
+      shell: bash
+      run: echo "path=$(./bin/pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+    - name: Cache pnpm store
+      if: inputs.pnpm == 'true' && github.event_name == 'push'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.pnpm.outputs.path }}
+        key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.pins.outputs.pnpm }}-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: pnpm-${{ runner.os }}-${{ runner.arch }}-
+    - name: Restore pnpm store
+      if: inputs.pnpm == 'true' && github.event_name != 'push'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.pnpm.outputs.path }}
+        key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.pins.outputs.pnpm }}-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: pnpm-${{ runner.os }}-${{ runner.arch }}-
+    - name: Install locked dependencies
+      if: inputs.pnpm == 'true'
+      shell: bash
+      run: ./bin/pnpm install --frozen-lockfile

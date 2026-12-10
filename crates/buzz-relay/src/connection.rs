@@ -37,8 +37,8 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const WS_TERMINAL_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Shared mutable subscription map for a single WebSocket connection: sub ID →
-/// owner token of the request that currently holds it (see `close::next_owner`).
-pub(crate) type ConnectionSubscriptions = Arc<Mutex<HashMap<String, u64>>>;
+/// the newest admitted request for it (see `close::SubOwner`).
+pub(crate) type ConnectionSubscriptions = Arc<Mutex<HashMap<String, handlers::close::SubOwner>>>;
 
 /// Pre-built NIP-FI session components created before the `is_community_active`
 /// bootstrap await. Passed from the HTTP-layer wrapper into the active handler so
@@ -365,6 +365,26 @@ pub(crate) fn compute_session_deadline(
     }
 }
 
+fn build_nip_fi_gate(
+    state: &AppState,
+    deadline: Option<chrono::DateTime<chrono::Utc>>,
+    cancel: &CancellationToken,
+) -> Arc<crate::nip_fi_gate::SessionAdmissionGate> {
+    let Some(deadline) = deadline else {
+        return crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone());
+    };
+    // Capture `Instant::now()` unconditionally so WebSocket cancels remain
+    // accepted even when Send Later is disabled for a community.
+    let adm_mono = Some(std::time::Instant::now());
+    let adm_storage = adm_mono.and_then(|mono| state.project_storage_admission_time(mono));
+    crate::nip_fi_gate::SessionAdmissionGate::new_with_admitted_times(
+        deadline,
+        adm_mono,
+        adm_storage,
+        cancel.clone(),
+    )
+}
+
 /// Acquires a connection semaphore permit, sends the NIP-42 AUTH challenge,
 /// then drives the send, heartbeat, and receive loops until the connection closes.
 #[allow(clippy::too_many_arguments)]
@@ -411,11 +431,7 @@ pub(crate) async fn handle_connection(
             state.config.nip_fi.max_connection_lifetime(),
         )
     });
-    let pre_gate = if let Some(deadline) = pre_session_deadline {
-        crate::nip_fi_gate::SessionAdmissionGate::new(deadline, cancel.clone())
-    } else {
-        crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone())
-    };
+    let pre_gate = build_nip_fi_gate(&state, pre_session_deadline, &cancel);
     let (pre_terminal_ctrl_tx, pre_terminal_ctrl_rx) = mpsc::channel::<WsMessage>(1);
     let control = CommunityConnectionControl::new(cancel).with_client_ip(client_ip);
     if let Some(assertion) = &nip_fi_assertion {
@@ -611,13 +627,8 @@ async fn handle_active_connection(
     // Fix 3: when pre_built, use the already-armed pre_nip_fi_gate (created
     // before bootstrap in `handle_connection`) so the deadline is enforced
     // across the full session lifecycle.
-    let nip_fi_gate = pre_nip_fi_gate.unwrap_or_else(|| {
-        if let Some(deadline) = session_deadline {
-            crate::nip_fi_gate::SessionAdmissionGate::new(deadline, cancel.clone())
-        } else {
-            crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone())
-        }
-    });
+    let nip_fi_gate =
+        pre_nip_fi_gate.unwrap_or_else(|| build_nip_fi_gate(&state, session_deadline, &cancel));
 
     let conn = Arc::new(ConnectionState {
         refusal_budget: Arc::clone(&close.refusals),
@@ -1409,11 +1420,25 @@ async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Ar
         }
     };
 
-    match &msg {
-        ClientMessage::Req { .. } => crate::metrics::record_ws_read("req"),
-        ClientMessage::Count { .. } => crate::metrics::record_ws_read("count"),
-        ClientMessage::ArtifactSync { .. } => crate::metrics::record_ws_read("sync"),
-        _ => {}
+    use crate::metrics::ReadShape;
+    let read = match &msg {
+        ClientMessage::Req { filters, .. } => Some(("req", Some(ReadShape::of_filters(filters)))),
+        ClientMessage::Count { filters, .. } => {
+            Some(("count", Some(ReadShape::of_filters(filters))))
+        }
+        // An invalid sync is answered with CLOSED and is not counted as a
+        // read, like a REQ whose filters fail to parse.
+        ClientMessage::ArtifactSync { filter, .. } => {
+            Some(("sync", filter.as_ref().ok().map(ReadShape::of_sync)))
+        }
+        _ => None,
+    };
+    if let Some((kind, shape)) = read {
+        crate::metrics::record_ws_read(kind);
+        if let Some(shape) = shape {
+            let actor = crate::metrics::actor_type(state.conn_manager.admitted_agent(conn.conn_id));
+            crate::metrics::record_read("ws", actor, shape);
+        }
     }
 
     if let Err(reason) = enforce_ws_admission(&msg, &conn, &state).await {
@@ -1489,10 +1514,31 @@ async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Ar
                     return;
                 }
             };
+            // Admit before spawning: arrival order decides which request owns
+            // the ID, so a later same-ID REQ or a CLOSE fences this one even
+            // while its handler is still in access checks.
+            let owner = match handlers::close::admit(&sub_id, &conn).await {
+                Ok(owner) => owner,
+                Err(not_admitted) => {
+                    if not_admitted == handlers::close::NotAdmitted::TooManySubscriptions {
+                        crate::access::ReadLog::refused_read(
+                            "req",
+                            &conn,
+                            &sub_id,
+                            &filters,
+                            "too_many_subscriptions",
+                        );
+                    }
+                    return;
+                }
+            };
             let span = tracing::info_span!("ws.req", conn_id = %conn.conn_id, sub_id = %sub_id);
             tokio::spawn(
                 async move {
-                    handlers::req::handle_req(sub_id, filters, before_ids, conn, state).await;
+                    handlers::req::handle_admitted_req(
+                        sub_id, owner, filters, before_ids, conn, state,
+                    )
+                    .await;
                     drop(permit);
                 }
                 .instrument(span),
@@ -1521,11 +1567,29 @@ async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Ar
                     return;
                 }
             };
+            // Admitted before spawning, like a REQ.
+            let owner = match handlers::close::admit(&sub_id, &conn).await {
+                Ok(owner) => owner,
+                Err(not_admitted) => {
+                    if not_admitted == handlers::close::NotAdmitted::TooManySubscriptions {
+                        crate::access::ReadLog::refused_sync(
+                            &conn,
+                            &sub_id,
+                            filter.as_ref().ok(),
+                            "too_many_subscriptions",
+                        );
+                    }
+                    return;
+                }
+            };
             let span =
                 tracing::info_span!("ws.artifact_sync", conn_id = %conn.conn_id, sub_id = %sub_id);
             tokio::spawn(
                 async move {
-                    handlers::artifact_sync::handle_sync(sub_id, filter, conn, state, permit).await;
+                    handlers::artifact_sync::handle_sync(
+                        sub_id, owner, filter, conn, state, permit,
+                    )
+                    .await;
                 }
                 .instrument(span),
             );
@@ -1623,8 +1687,9 @@ fn log_aborted_auth(conn: &ConnectionState, claimed: nostr::PublicKey) {
 pub(crate) mod test_seam {
     use super::*;
 
-    pub(crate) type Hold =
-        tokio::sync::oneshot::Sender<tokio::sync::OwnedMutexGuard<HashMap<String, u64>>>;
+    pub(crate) type Hold = tokio::sync::oneshot::Sender<
+        tokio::sync::OwnedMutexGuard<HashMap<String, handlers::close::SubOwner>>,
+    >;
 
     tokio::task_local! {
         /// Hands the test this connection's subscription lock, already held,
@@ -2839,6 +2904,90 @@ pub(crate) mod tests {
         }
     }
 
+    /// Let every spawned REQ handler finish: each holds a handler permit
+    /// until it returns.
+    async fn wait_for_handlers(state: &AppState, permits: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.handler_semaphore.available_permits() < permits {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("spawned handlers finish");
+    }
+
+    fn frames(rx: &mut mpsc::Receiver<WsMessage>) -> Vec<serde_json::Value> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|message| match message {
+                WsMessage::Text(text) => serde_json::from_str(&text).expect("valid JSON frame"),
+                other => panic!("unexpected websocket message: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// `REQ x` whose handler has not run yet, then `CLOSE x`: the request is
+    /// retired with the ID. When its handler runs, it sends nothing after the
+    /// acknowledgement and registers nothing. The read loop admits before it
+    /// spawns, so this holds however the handler is scheduled.
+    /// Mutation: admit inside the spawned handler instead → the handler's
+    /// refusal follows `CLOSED` → RED.
+    #[tokio::test]
+    async fn close_fences_a_req_whose_handler_has_not_run() {
+        for sync in [false, true] {
+            let state = crate::state::tests::test_state().await;
+            let permits = state.handler_semaphore.available_permits();
+            // Unauthenticated: admission quotas do not apply, and the handler
+            // refuses without a database.
+            let (conn, mut rx) = test_conn_with_auth(AuthState::Failed);
+            let filter = if sync {
+                serde_json::json!({"artifact": "current", "#h": [uuid::Uuid::new_v4().to_string()]})
+            } else {
+                serde_json::json!({"kinds": [1]})
+            };
+            let req = serde_json::json!(["REQ", "x", filter]).to_string();
+            handle_text_message(req, Arc::clone(&conn), Arc::clone(&state)).await;
+            let close = serde_json::json!(["CLOSE", "x"]).to_string();
+            handle_text_message(close, Arc::clone(&conn), Arc::clone(&state)).await;
+            wait_for_handlers(&state, permits).await;
+
+            assert_eq!(
+                frames(&mut rx),
+                vec![serde_json::json!(["CLOSED", "x", ""])],
+                "sync: {sync}"
+            );
+            assert!(conn.subscriptions.lock().await.is_empty(), "sync: {sync}");
+            assert!(
+                state.sub_registry.get_filters(conn.conn_id, "x").is_none(),
+                "sync: {sync}"
+            );
+        }
+    }
+
+    /// Two same-ID REQs whose handlers have not run: only the newer one may
+    /// answer. The older one's refusal must not close the ID the newer one
+    /// owns. Mutation: refuse in-handler with an unconditional retire → two
+    /// NOTICE/CLOSED pairs → RED.
+    #[tokio::test]
+    async fn only_the_newest_same_id_req_answers() {
+        let state = crate::state::tests::test_state().await;
+        let permits = state.handler_semaphore.available_permits();
+        let (conn, mut rx) = test_conn_with_auth(AuthState::Failed);
+        for kind in [1, 7] {
+            let req = serde_json::json!(["REQ", "x", {"kinds": [kind]}]).to_string();
+            handle_text_message(req, Arc::clone(&conn), Arc::clone(&state)).await;
+        }
+        wait_for_handlers(&state, permits).await;
+
+        assert_eq!(
+            frames(&mut rx),
+            vec![
+                serde_json::json!(["NOTICE", "auth-required: authenticate before subscribing"]),
+                serde_json::json!(["CLOSED", "x", "auth-required: not authenticated"]),
+            ]
+        );
+        assert!(conn.subscriptions.lock().await.is_empty());
+    }
+
     /// An ordinary REQ that `handle_req` itself refuses, before it claims its
     /// ID, still replaces the old holder (NIP-01): a live subscription or an
     /// artifact sync must not keep using an ID the client was told is closed.
@@ -2942,7 +3091,13 @@ pub(crate) mod tests {
         {
             let mut subs = conn.subscriptions.lock().await;
             for index in 0..handlers::req::MAX_SUBSCRIPTIONS {
-                subs.insert(format!("held-{index}"), 0);
+                subs.insert(
+                    format!("held-{index}"),
+                    handlers::close::SubOwner {
+                        owner: 0,
+                        claimed: true,
+                    },
+                );
             }
         }
         while conn
@@ -3043,6 +3198,105 @@ pub(crate) mod tests {
                 "{scrape}"
             );
         }
+    }
+
+    /// Each WebSocket read counts in `buzz_reads_total` by the socket's
+    /// admission (`agent` with an admitted owner, `human` without one,
+    /// `unknown` before AUTH) and by its filter shape, `#p` first. A NIP-AR
+    /// sync is shaped by its predicates like any other filter; an invalid
+    /// sync is not counted.
+    /// Mutations: drop the `admitted` check or the owner check in
+    /// `admitted_agent`, drop the `record_read` call, or shape every sync as
+    /// `channel` → RED.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_reads_are_counted_by_actor_and_shape() {
+        let (recorder, handle) = crate::metrics::readiness_test_recorder();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let state = crate::state::tests::test_state().await;
+        let permits = state.handler_semaphore.available_permits();
+        let _held = Arc::clone(&state.handler_semaphore)
+            .acquire_many_owned(permits as u32)
+            .await
+            .expect("hold every handler permit");
+        let register = |conn: &ConnectionState| {
+            state.conn_manager.register(
+                conn.conn_id,
+                conn.send_tx.clone(),
+                conn.ctrl_tx.clone(),
+                conn.terminal_ctrl_tx.clone(),
+                None,
+                conn.cancel.clone(),
+                conn.tenant.community(),
+                Arc::clone(&conn.backpressure_count),
+                Arc::clone(&conn.subscriptions),
+                conn.grace_limit,
+                conn.community_control.clone(),
+            );
+        };
+
+        // Registered but never admitted, as during AUTH.
+        let (pending, _pending_rx) = test_conn_with_auth(pending_state());
+        register(&pending);
+        let (human, _human_rx) = test_conn_with_auth(authenticated_state());
+        register(&human);
+        state.conn_manager.mark_admitted(human.conn_id);
+        let (agent, _agent_rx) = test_conn_with_auth(authenticated_state());
+        register(&agent);
+        state
+            .conn_manager
+            .set_admitted_owner(agent.conn_id, Keys::generate().public_key().to_bytes());
+        state.conn_manager.mark_admitted(agent.conn_id);
+
+        let channel = uuid::Uuid::new_v4().to_string();
+        let mention = serde_json::json!(["REQ", "m", {"kinds": [9], "#h": [channel]}, {"kinds": [9], "#p": ["abababababababababababababababababababababababababababababababab"]}]);
+        let frames = [
+            (&pending, serde_json::json!(["REQ", "r", {"kinds": [1]}]), 1),
+            (
+                &human,
+                serde_json::json!(["REQ", "d", {"kinds": [39000], "#d": [channel]}]),
+                2,
+            ),
+            (&agent, mention, 3),
+            (
+                &agent,
+                serde_json::json!(["COUNT", "c", {"kinds": [7], "#e": ["abababababababababababababababababababababababababababababababab"]}]),
+                1,
+            ),
+            (
+                &agent,
+                serde_json::json!(["REQ", "s", {"artifact": "current", "#h": [channel], "#d": [channel]}]),
+                1,
+            ),
+            (
+                &agent,
+                serde_json::json!(["REQ", "x", {"artifact": "current", "#d": [channel]}]),
+                1,
+            ),
+        ];
+        for (conn, frame, n) in frames {
+            for _ in 0..n {
+                handle_text_message(frame.to_string(), Arc::clone(conn), Arc::clone(&state)).await;
+            }
+        }
+
+        let scrape = handle.render();
+        let mut counted: Vec<&str> = scrape
+            .lines()
+            .filter(|line| {
+                line.starts_with(r#"buzz_reads_total{transport="ws""#) && !line.ends_with(" 0")
+            })
+            .collect();
+        counted.sort_unstable();
+        assert_eq!(
+            counted,
+            [
+                r#"buzz_reads_total{transport="ws",actor_type="agent",shape="dtag"} 1"#,
+                r#"buzz_reads_total{transport="ws",actor_type="agent",shape="etag_atag"} 1"#,
+                r#"buzz_reads_total{transport="ws",actor_type="agent",shape="mentions"} 3"#,
+                r#"buzz_reads_total{transport="ws",actor_type="human",shape="dtag"} 2"#,
+                r#"buzz_reads_total{transport="ws",actor_type="unknown",shape="other"} 1"#,
+            ]
+        );
     }
 
     #[derive(Debug, Default)]
@@ -5758,7 +6012,13 @@ pub(crate) mod terminal_close_delivery_tests {
         });
         drop(effect_rx.await.expect("effect permit"));
         let mut subscriptions = subs_rx.await.expect("subscription lock");
-        subscriptions.insert("s".to_owned(), 1);
+        subscriptions.insert(
+            "s".to_owned(),
+            handlers::close::SubOwner {
+                owner: 1,
+                claimed: true,
+            },
+        );
         let mut socket = connected.await.expect("raw client");
 
         let elapsed = time_to_eof(&mut socket, std::time::Instant::now()).await;

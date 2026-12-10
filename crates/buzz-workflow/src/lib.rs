@@ -30,15 +30,22 @@
 //! tokio::spawn(async move { engine.run().await });
 //! ```
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 pub mod action_sink;
 pub mod error;
 pub mod executor;
 pub mod schema;
 
-pub use action_sink::{ActionSink, ActionSinkError};
+pub use action_sink::{ActionSink, ActionSinkError, SentMessage};
 pub use error::{PartialProgress, WorkflowError};
 pub use executor::ExecutionResult;
 pub use schema::{ActionDef, Step, TriggerDef, WorkflowDef};
+
+/// Tracing target for withheld agent mentions. It sits under `buzz_relay` so
+/// the relay's default log filter shows it without enabling other workflow logs.
+pub const AGENT_MENTIONS_LOG_TARGET: &str = "buzz_relay::workflow_agent_mentions";
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,7 +54,7 @@ use std::sync::OnceLock;
 use buzz_core::kind::{event_kind_u32, is_workflow_execution_kind, KIND_REACTION};
 use buzz_core::tenant::CommunityId;
 use buzz_db::workflow::RunStatus;
-use buzz_db::Db;
+use buzz_db::{Db, Scope};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use tokio::sync::Semaphore;
@@ -60,6 +67,35 @@ pub struct WorkflowConfig {
     pub max_concurrent: usize,
     /// Default per-step timeout in seconds. Default: 300 (5 minutes).
     pub default_timeout_secs: u64,
+    /// Which workflow runs may direct agents. Default: [`AgentMentions::Any`].
+    pub agent_mentions: AgentMentions,
+    /// Permit plain HTTP for outbound workflow webhooks. Defaults to false.
+    pub allow_http_webhooks: bool,
+}
+
+/// Which workflow runs' messages carry agent-directing `buzz:workflow-mention`
+/// tags. Set relay-wide by `BUZZ_WORKFLOW_AGENT_MENTIONS`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentMentions {
+    /// Every run may direct the agents its owner's step text names.
+    #[default]
+    Any,
+    /// Owner-only agent mentions: only runs the owner or a timer started, on a
+    /// definition of only `send_message` and `delay` steps, may direct agents.
+    Owner,
+}
+
+impl std::str::FromStr for AgentMentions {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "any" => Ok(Self::Any),
+            "owner" => Ok(Self::Owner),
+            other => Err(format!("expected `any` or `owner`, got `{other}`")),
+        }
+    }
 }
 
 impl Default for WorkflowConfig {
@@ -67,6 +103,8 @@ impl Default for WorkflowConfig {
         Self {
             max_concurrent: 100,
             default_timeout_secs: 300,
+            agent_mentions: AgentMentions::Any,
+            allow_http_webhooks: false,
         }
     }
 }
@@ -151,7 +189,7 @@ impl WorkflowEngine {
     /// - the owner must still be an active member of the workflow's channel,
     ///   in a role that can write (a guest cannot);
     /// - if the definition contains an exfiltration-capable action
-    ///   (`call_webhook`), the owner must currently hold the `owner` or
+    ///   (`call_webhook` or `send_dm`), the owner must currently hold the `owner` or
     ///   `admin` role;
     /// - the owner, or the human owner of an agent owner, must not be banned
     ///   from the community. Bans leave channel membership in place, so the
@@ -170,7 +208,7 @@ impl WorkflowEngine {
     ) -> Result<(), WorkflowError> {
         let role = self
             .db
-            .get_member_role(community_id, channel_id, owner_pubkey)
+            .get_member_role(Scope::Channel(community_id, channel_id), owner_pubkey)
             .await
             .map_err(|e| {
                 WorkflowError::Unauthorized(format!(
@@ -184,7 +222,7 @@ impl WorkflowEngine {
         }
         let restrictions = self
             .db
-            .moderation_restriction_state(community_id, owner_pubkey)
+            .moderation_restriction_state(Scope::Home(community_id), owner_pubkey)
             .await
             .map_err(|e| {
                 WorkflowError::Unauthorized(format!(
@@ -290,7 +328,7 @@ impl WorkflowEngine {
                     if let Err(e) = self
                         .db
                         .update_workflow_run(
-                            community_id,
+                            Scope::Community(community_id),
                             run_id,
                             RunStatus::Failed,
                             step_count,
@@ -312,7 +350,7 @@ impl WorkflowEngine {
                     if let Err(e) = self
                         .db
                         .update_workflow_run(
-                            community_id,
+                            Scope::Community(community_id),
                             run_id,
                             RunStatus::Completed,
                             step_count,
@@ -336,7 +374,7 @@ impl WorkflowEngine {
                 if let Err(db_err) = self
                     .db
                     .update_workflow_run(
-                        community_id,
+                        Scope::Community(community_id),
                         run_id,
                         RunStatus::Failed,
                         progress.step_index as i32,
@@ -397,7 +435,7 @@ impl WorkflowEngine {
             None => {
                 let fresh = Arc::new(
                     self.db
-                        .list_enabled_channel_workflows(community_id, channel_id)
+                        .list_enabled_channel_workflows(Scope::Channel(community_id, channel_id))
                         .await
                         .map_err(WorkflowError::from)?,
                 );
@@ -455,10 +493,13 @@ impl WorkflowEngine {
             let run_id = match self
                 .db
                 .create_workflow_run(
-                    community_id,
+                    Scope::Channel(community_id, channel_id),
                     workflow.id,
                     Some(&trigger_event_id_bytes),
                     Some(&trigger_ctx_json),
+                    // The signer of the triggering event: for a reaction, the
+                    // reactor, never the author of the reacted-to message.
+                    &buzz_db::workflow::RunCause::Event(event.event.pubkey.to_bytes().to_vec()),
                 )
                 .await
             {
@@ -549,7 +590,7 @@ impl WorkflowEngine {
     /// One pass of the cron loop at `now`: fire every enabled schedule
     /// workflow that is due, then prune the interval clock.
     pub(crate) async fn cron_tick(self: &Arc<Self>, now: DateTime<Utc>) {
-        let workflows = match self.db.list_all_enabled_workflows().await {
+        let workflows = match self.db.list_all_enabled_workflows(Scope::Fleet).await {
             Ok(wf) => wf,
             Err(e) => {
                 tracing::error!("Cron tick: failed to load workflows: {e}");
@@ -615,7 +656,7 @@ impl WorkflowEngine {
                         Some(t) => Some(*t),
                         None => match self
                             .db
-                            .latest_scheduled_workflow_fire(community_id, workflow.id)
+                            .latest_scheduled_workflow_fire(workflow.scope(), workflow.id)
                             .await
                         {
                             Ok(anchor) => anchor,
@@ -675,7 +716,7 @@ impl WorkflowEngine {
             // community claims independently.
             match self
                 .db
-                .claim_scheduled_workflow_fire(community_id, workflow.id, scheduled_for)
+                .claim_scheduled_workflow_fire(workflow.scope(), workflow.id, scheduled_for)
                 .await
             {
                 Ok(Some(_)) => {}
@@ -719,10 +760,11 @@ impl WorkflowEngine {
             let run_id = match self
                 .db
                 .create_workflow_run(
-                    community_id,
+                    workflow.scope(),
                     workflow.id,
                     None, // no trigger event for cron
                     trigger_ctx_json.as_ref(),
+                    &buzz_db::workflow::RunCause::Schedule,
                 )
                 .await
             {
@@ -745,7 +787,7 @@ impl WorkflowEngine {
             // claim row already guarantees dedupe; this is best-effort.
             if let Err(e) = self
                 .db
-                .attach_scheduled_workflow_run(community_id, workflow.id, scheduled_for, run_id)
+                .attach_scheduled_workflow_run(workflow.scope(), workflow.id, scheduled_for, run_id)
                 .await
             {
                 tracing::warn!(
@@ -1405,6 +1447,7 @@ mod postgres_tests {
         let cfg = WorkflowConfig::default();
         assert_eq!(cfg.max_concurrent, 100);
         assert_eq!(cfg.default_timeout_secs, 300);
+        assert_eq!(cfg.agent_mentions, AgentMentions::Any);
     }
 
     #[test]
@@ -1627,13 +1670,25 @@ steps:
     }
 
     #[test]
+    fn agent_mentions_parses_only_any_and_owner() {
+        assert_eq!("any".parse(), Ok(AgentMentions::Any));
+        assert_eq!("owner".parse(), Ok(AgentMentions::Owner));
+        for invalid in ["", "true", "Owner", "all"] {
+            assert!(invalid.parse::<AgentMentions>().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn workflow_config_custom_values() {
         let cfg = WorkflowConfig {
             max_concurrent: 50,
             default_timeout_secs: 600,
+            agent_mentions: AgentMentions::Owner,
+            allow_http_webhooks: true,
         };
         assert_eq!(cfg.max_concurrent, 50);
         assert_eq!(cfg.default_timeout_secs, 600);
+        assert_eq!(cfg.agent_mentions, AgentMentions::Owner);
     }
 
     fn make_message_event() -> buzz_core::StoredEvent {
@@ -1978,6 +2033,45 @@ steps:
         assert!(hook.requires_elevated_authority());
     }
 
+    #[test]
+    fn send_dm_requires_elevated_authority_and_validates_recipients() {
+        let pubkey = nostr::Keys::generate().public_key().to_hex();
+        for (to, valid) in [
+            (pubkey.as_str(), true),
+            ("{{trigger.author}}", true),
+            ("{{trigger.text}}", false),
+            ("{{steps.previous.output.pubkey}}", false),
+            ("prefix{{trigger.author}}", false),
+            ("not-a-key", false),
+            ("", false),
+        ] {
+            let definition = serde_json::json!({
+                "name": "dm", "trigger": {"on": "message_posted"},
+                "steps": [{"id": "send", "action": "send_dm", "to": to, "text": "hi"}],
+            });
+            let def: WorkflowDef = serde_json::from_value(definition).expect("definition");
+            assert_eq!(def.validate().is_ok(), valid, "recipient: {to}");
+            let trigger = executor::TriggerContext {
+                author: pubkey.clone(),
+                ..Default::default()
+            };
+            assert_eq!(
+                executor::resolve_step_templates(&def.steps[0], &trigger, &HashMap::new()).is_ok(),
+                valid,
+                "stored recipient: {to}"
+            );
+            assert!(def.requires_elevated_authority());
+            assert!(!owner_authority_allows(
+                Some("member"),
+                def.requires_elevated_authority()
+            ));
+            assert!(owner_authority_allows(
+                Some("admin"),
+                def.requires_elevated_authority()
+            ));
+        }
+    }
+
     // -- SEC-006: event-path regression (requires Postgres) ----------------
 
     fn test_database_url() -> String {
@@ -2004,7 +2098,12 @@ steps:
     async fn setup_channel(db: &buzz_db::Db, creator: &[u8], member: &[u8]) -> (CommunityId, Uuid) {
         let host = format!("sec006-{}.example", Uuid::new_v4().simple());
         let community = match db
-            .create_community_with_owner(&host, &hex::encode(creator), &nostr::Keys::generate())
+            .create_community_with_owner(
+                Scope::Fleet,
+                &host,
+                &hex::encode(creator),
+                &nostr::Keys::generate(),
+            )
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -2012,16 +2111,15 @@ steps:
             buzz_db::CreateCommunityWithOwnerResult::Created(rec) => rec.id,
             other => panic!("unexpected community create result: {other:?}"),
         };
-        db.ensure_user(community, creator)
+        db.ensure_user(Scope::Home(community), creator)
             .await
             .expect("creator user");
-        db.ensure_user(community, member)
+        db.ensure_user(Scope::Home(community), member)
             .await
             .expect("member user");
         let channel_id = Uuid::new_v4();
         db.create_channel_with_id(
-            community,
-            channel_id,
+            Scope::Channel(community, channel_id),
             &format!("ch-{}", channel_id.simple()),
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Open,
@@ -2032,8 +2130,7 @@ steps:
         .await
         .expect("create channel");
         db.add_member(
-            community,
-            channel_id,
+            Scope::Channel(community, channel_id),
             member,
             buzz_db::channel::MemberRole::Member,
             Some(creator),
@@ -2072,8 +2169,7 @@ steps:
         .to_string();
         let workflow_id = db
             .create_workflow(
-                community,
-                Some(channel_id),
+                Scope::Channel(community, channel_id),
                 &member,
                 "sec006-event",
                 &def_json,
@@ -2090,13 +2186,13 @@ steps:
             .await
             .expect("on_event while member");
         let runs = db
-            .list_workflow_runs(community, workflow_id, 10)
+            .list_workflow_runs(Scope::Community(community), workflow_id, 10)
             .await
             .expect("list runs");
         assert_eq!(runs.len(), 1, "member owner's workflow must fire");
 
         // Remove the owner (actor = channel creator, an owner-role member).
-        db.remove_member(community, channel_id, &member, &creator)
+        db.remove_member(Scope::Channel(community, channel_id), &member, &creator)
             .await
             .expect("remove member");
 
@@ -2106,7 +2202,7 @@ steps:
             .await
             .expect("on_event after removal");
         let runs = db
-            .list_workflow_runs(community, workflow_id, 10)
+            .list_workflow_runs(Scope::Community(community), workflow_id, 10)
             .await
             .expect("list runs after removal");
         assert_eq!(
@@ -2137,8 +2233,7 @@ steps:
         .to_string();
         let workflow_id = db
             .create_workflow(
-                community,
-                Some(channel_id),
+                Scope::Channel(community, channel_id),
                 &member,
                 "ban-event",
                 &def_json,
@@ -2148,13 +2243,13 @@ steps:
             .expect("create workflow");
         let engine = Arc::new(WorkflowEngine::new(db.clone(), WorkflowConfig::default()));
         let run_count = || async {
-            db.list_workflow_runs(community, workflow_id, 10)
+            db.list_workflow_runs(Scope::Community(community), workflow_id, 10)
                 .await
                 .expect("list runs")
                 .len()
         };
 
-        db.ban_community_member(community, &member, &creator, None, None)
+        db.ban_community_member(Scope::Home(community), &member, &creator, None, None)
             .await
             .expect("ban owner");
         engine
@@ -2168,7 +2263,7 @@ steps:
         );
 
         assert!(db
-            .unban_community_member(community, &member, &creator)
+            .unban_community_member(Scope::Home(community), &member, &creator)
             .await
             .expect("unban owner"));
         engine
@@ -2204,8 +2299,7 @@ steps:
         // Same definition, two owners: plain member vs channel owner.
         let wf_member = db
             .create_workflow(
-                community,
-                Some(channel_id),
+                Scope::Channel(community, channel_id),
                 &member,
                 "hook-member",
                 &def_json,
@@ -2215,8 +2309,7 @@ steps:
             .expect("create member workflow");
         let wf_owner = db
             .create_workflow(
-                community,
-                Some(channel_id),
+                Scope::Channel(community, channel_id),
                 &creator,
                 "hook-owner",
                 &def_json,
@@ -2232,7 +2325,7 @@ steps:
             .expect("on_event");
 
         let member_runs = db
-            .list_workflow_runs(community, wf_member, 10)
+            .list_workflow_runs(Scope::Community(community), wf_member, 10)
             .await
             .expect("member runs");
         assert!(
@@ -2240,7 +2333,7 @@ steps:
             "plain member's call_webhook workflow must not fire"
         );
         let owner_runs = db
-            .list_workflow_runs(community, wf_owner, 10)
+            .list_workflow_runs(Scope::Community(community), wf_owner, 10)
             .await
             .expect("owner runs");
         assert_eq!(
@@ -2319,15 +2412,18 @@ steps:
 
         let human = nostr::Keys::generate().public_key().to_bytes().to_vec();
         let agent = nostr::Keys::generate().public_key().to_bytes().to_vec();
-        db.ensure_user(community, &human).await.expect("human user");
-        db.ensure_user(community, &agent).await.expect("agent user");
+        db.ensure_user(Scope::Home(community), &human)
+            .await
+            .expect("human user");
+        db.ensure_user(Scope::Home(community), &agent)
+            .await
+            .expect("agent user");
         assert!(db
-            .set_agent_owner(community, &agent, &human)
+            .set_agent_owner(Scope::Home(community), &agent, &human)
             .await
             .expect("set agent owner"));
         db.add_member(
-            community,
-            channel_id,
+            Scope::Channel(community, channel_id),
             &agent,
             buzz_db::channel::MemberRole::Member,
             Some(&creator),
@@ -2343,8 +2439,7 @@ steps:
         ] {
             let id = db
                 .create_workflow(
-                    community,
-                    Some(channel_id),
+                    Scope::Channel(community, channel_id),
                     owner,
                     name,
                     &schedule_def(name),
@@ -2360,17 +2455,17 @@ steps:
         let run_count = |workflow_id| {
             let db = db.clone();
             async move {
-                db.list_workflow_runs(community, workflow_id, 10)
+                db.list_workflow_runs(Scope::Community(community), workflow_id, 10)
                     .await
                     .expect("list runs")
                     .len()
             }
         };
 
-        db.ban_community_member(community, &member, &creator, None, None)
+        db.ban_community_member(Scope::Home(community), &member, &creator, None, None)
             .await
             .expect("ban owner");
-        db.ban_community_member(community, &human, &creator, None, None)
+        db.ban_community_member(Scope::Home(community), &human, &creator, None, None)
             .await
             .expect("ban agent's human owner");
         let now = Utc::now();
@@ -2389,7 +2484,7 @@ steps:
 
         for pubkey in [&member, &human] {
             assert!(db
-                .unban_community_member(community, pubkey, &creator)
+                .unban_community_member(Scope::Home(community), pubkey, &creator)
                 .await
                 .expect("unban"));
         }
@@ -2431,8 +2526,7 @@ steps:
         .to_string();
         let workflow_id = db
             .create_workflow(
-                community,
-                Some(channel_id),
+                Scope::Channel(community, channel_id),
                 &member,
                 "lookup-fails",
                 &def_json,
@@ -2464,7 +2558,7 @@ steps:
             WorkflowConfig::default(),
         ));
         let run_count = || async {
-            db.list_workflow_runs(community, workflow_id, 10)
+            db.list_workflow_runs(Scope::Community(community), workflow_id, 10)
                 .await
                 .expect("list runs")
                 .len()
@@ -2538,7 +2632,13 @@ steps:
             .to_string();
             let hash = [workflow_ids.len() as u8; 32];
             let id = db
-                .create_workflow(community, Some(channel_id), &member, name, &def, &hash)
+                .create_workflow(
+                    Scope::Channel(community, channel_id),
+                    &member,
+                    name,
+                    &def,
+                    &hash,
+                )
                 .await
                 .expect("create workflow");
             workflow_ids.push(id);
@@ -2566,7 +2666,7 @@ steps:
         let run = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let runs = db
-                    .list_workflow_runs(community, step_wf, 10)
+                    .list_workflow_runs(Scope::Community(community), step_wf, 10)
                     .await
                     .expect("list runs");
                 if let Some(run) = runs.into_iter().find(|r| r.status == RunStatus::Failed) {
@@ -2578,7 +2678,7 @@ steps:
         .await
         .expect("the step-condition run must fail");
         let filter_runs = db
-            .list_workflow_runs(community, filter_wf, 10)
+            .list_workflow_runs(Scope::Community(community), filter_wf, 10)
             .await
             .expect("list filter runs");
         assert!(
@@ -2617,5 +2717,127 @@ steps:
             "the stored run error keeps the diagnostic: {:?}",
             run.error_message
         );
+    }
+
+    /// Every run records what caused it: the signer of the triggering message,
+    /// reaction or diff (for a reaction, the reactor, not the author of the
+    /// message reacted to), or the timer for cron and interval schedules.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn runs_record_their_cause() {
+        use buzz_core::kind::{KIND_REACTION, KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_DIFF};
+        use buzz_db::workflow::RunCause;
+
+        let db = setup_db().await;
+        let creator = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let owner = nostr::Keys::generate();
+        let outsider = nostr::Keys::generate();
+        let owner_bytes = owner.public_key().to_bytes().to_vec();
+        let outsider_bytes = outsider.public_key().to_bytes().to_vec();
+        let (community, channel_id) = setup_channel(&db, &creator, &owner_bytes).await;
+
+        let mut workflows = Vec::new();
+        for (name, trigger) in [
+            ("cause-message", serde_json::json!({"on": "message_posted"})),
+            (
+                "cause-reaction",
+                serde_json::json!({"on": "reaction_added"}),
+            ),
+            ("cause-diff", serde_json::json!({"on": "diff_posted"})),
+            (
+                "cause-cron",
+                serde_json::json!({"on": "schedule", "cron": "* * * * *"}),
+            ),
+            (
+                "cause-interval",
+                serde_json::json!({"on": "schedule", "interval": "1m"}),
+            ),
+        ] {
+            let def = serde_json::json!({
+                "name": name,
+                "trigger": trigger,
+                "steps": [{"id": "s1", "action": "send_message", "text": "hi"}],
+                "enabled": true,
+            });
+            let id = db
+                .create_workflow(
+                    Scope::Channel(community, channel_id),
+                    &owner_bytes,
+                    name,
+                    &def.to_string(),
+                    &[workflows.len() as u8; 32],
+                )
+                .await
+                .expect("create workflow");
+            workflows.push(id);
+        }
+        let [message_wf, reaction_wf, diff_wf, cron_wf, interval_wf] =
+            <[Uuid; 5]>::try_from(workflows).expect("five workflows created");
+        let engine = Arc::new(WorkflowEngine::new(db.clone(), WorkflowConfig::default()));
+
+        let event = |keys: &nostr::Keys, kind: u32, tags: Vec<nostr::Tag>| {
+            let event = nostr::EventBuilder::new(nostr::Kind::Custom(kind as u16), "+")
+                .tags(tags)
+                .sign_with_keys(keys)
+                .expect("sign");
+            buzz_core::StoredEvent::new(event, Some(channel_id))
+        };
+        let latest_cause = |workflow_id| {
+            let db = db.clone();
+            async move {
+                db.list_workflow_runs(Scope::Community(community), workflow_id, 10)
+                    .await
+                    .expect("list runs")
+                    .into_iter()
+                    .max_by_key(|run| run.created_at)
+                    .expect("a run was created")
+                    .cause
+            }
+        };
+
+        let owner_message = event(&owner, KIND_STREAM_MESSAGE, vec![]);
+        let outsider_message = event(&outsider, KIND_STREAM_MESSAGE, vec![]);
+        for (message, signer) in [
+            (&owner_message, &owner_bytes),
+            (&outsider_message, &outsider_bytes),
+        ] {
+            engine.on_event(community, message).await.expect("message");
+            assert_eq!(
+                latest_cause(message_wf).await,
+                Some(RunCause::Event(signer.clone()))
+            );
+        }
+
+        for (reactor, target, signer) in [
+            (&owner, &outsider_message, &owner_bytes),
+            (&outsider, &owner_message, &outsider_bytes),
+        ] {
+            let target_tag = nostr::Tag::parse(["e", &target.event.id.to_hex()]).expect("e tag");
+            let reaction = event(reactor, KIND_REACTION, vec![target_tag]);
+            engine
+                .on_event(community, &reaction)
+                .await
+                .expect("reaction");
+            assert_eq!(
+                latest_cause(reaction_wf).await,
+                Some(RunCause::Event(signer.clone())),
+                "a reaction's cause is its signer, not the reacted-to author"
+            );
+        }
+
+        let diff = event(&outsider, KIND_STREAM_MESSAGE_DIFF, vec![]);
+        engine.on_event(community, &diff).await.expect("diff");
+        assert_eq!(
+            latest_cause(diff_wf).await,
+            Some(RunCause::Event(outsider_bytes.clone()))
+        );
+
+        // The first tick fires the cron and seeds the interval anchor; the
+        // interval fires once a full interval has elapsed.
+        let now = Utc::now();
+        engine.cron_tick(now).await;
+        assert_eq!(latest_cause(cron_wf).await, Some(RunCause::Schedule));
+        engine.cron_tick(now + chrono::Duration::seconds(61)).await;
+        assert_eq!(latest_cause(interval_wf).await, Some(RunCause::Schedule));
     }
 }

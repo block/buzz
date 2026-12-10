@@ -415,13 +415,29 @@ async fn assert_admission_column(pool: &PgPool) {
         revoked,
         Some(("timestamp with time zone".into(), "YES".into(), None))
     );
+    let expires: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT data_type, is_nullable, column_default \
+         FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name = 'relay_invites' \
+           AND column_name = 'expires_at'",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        expires,
+        Some(("timestamp with time zone".into(), "YES".into(), None)),
+        "a NULL expires_at is a never-expiring invite"
+    );
 }
 
 async fn apply_pgschema_to_existing_database(pool: &PgPool) {
-    // The pinned migration history has retired triggers on the partitioned
-    // events parent and auto-named deletion-request checks that the desired
-    // schema replaces. pgschema orders child-trigger drops before their parent
-    // and schedules a replacement check before dropping its same-named copy.
+    // The pinned migration history has retired triggers on partitioned
+    // parents (events, delivery_log), including the floor trigger 0089 and
+    // the roster trigger 0095 drop, and auto-named deletion-request checks
+    // that the desired schema replaces. pgschema orders child-trigger drops
+    // before their parent (Postgres refuses with 2BP01) and schedules a
+    // replacement check before dropping its same-named copy.
     // Remove only those stale objects in this disposable fixture; pgschema
     // still applies desired state; historical repair is a separate reviewed
     // operation after deployment.
@@ -430,6 +446,10 @@ async fn apply_pgschema_to_existing_database(pool: &PgPool) {
          DROP TRIGGER IF EXISTS trg_events_nip_rs_watermark ON events; \
          DROP TRIGGER IF EXISTS trg_events_purge_soft_deleted_nip_rs ON events; \
          DROP TRIGGER IF EXISTS trg_events_purge_soft_deleted_buzz_mesh_status ON events; \
+         DROP TRIGGER IF EXISTS events_created_at_floor ON events; \
+         DROP TRIGGER IF EXISTS community_write_fence_events ON events; \
+         DROP TRIGGER IF EXISTS trg_events_guard_channel_roster_snapshot ON events; \
+         DROP TRIGGER IF EXISTS community_write_fence_delivery_log ON delivery_log; \
          ALTER TABLE community_deletion_requests \
              DROP CONSTRAINT IF EXISTS community_deletion_requests_check1; \
          ALTER TABLE community_deletion_requests \
@@ -640,6 +660,13 @@ async fn migration_schema_desired_pgschema_reconcile_matches_populated_upgrade()
     // Existing partitioned tables require the operator prebuild before pgschema,
     // which otherwise tries unsupported CREATE INDEX CONCURRENTLY on the parent.
     crate::test_support::prebuild_media_edit_index(&pool).await;
+    // pgschema cannot drop the partitioned tables' foreign keys itself.
+    sqlx::raw_sql(include_str!(
+        "../../../../../scripts/drop-partitioned-foreign-keys.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
     apply_pgschema_to_existing_database(&pool).await;
     assert_admission_column(&pool).await;
     assert_join_role_preserved(&pool, cases[0].community).await;
@@ -672,4 +699,123 @@ async fn migration_schema_desired_pgschema_reconcile_matches_populated_upgrade()
         0,
         "pgschema preserves the legacy default for populated rows"
     );
+}
+
+/// Version of `0112_relay_invites_optional_expiry.sql`.
+const OPTIONAL_EXPIRY_MIGRATION: i64 = 112;
+
+async fn invite_rows(
+    pool: &PgPool,
+) -> Vec<(
+    Uuid,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    i32,
+    Option<i32>,
+)> {
+    sqlx::query_as(
+        "SELECT id, expires_at, revoked_at, use_count, max_uses \
+         FROM relay_invites ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn claim_outcome(pool: &PgPool, community: CommunityId, code: &str) -> ClaimOutcome {
+    claim_relay_invite(
+        pool,
+        community,
+        &hash_v2_code(code),
+        &hex::encode(rand::random::<[u8; 32]>()),
+        None,
+        &nostr::Keys::generate(),
+    )
+    .await
+    .unwrap()
+    .outcome
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn migration_schema_optional_expiry_keeps_populated_invites_and_admits_permanent_ones() {
+    let (pool, _scratch) = crate::test_support::ScratchDb::migrated_through(
+        &crate::test_support::database_url(),
+        "invite_optional_expiry",
+        OPTIONAL_EXPIRY_MIGRATION - 1,
+    )
+    .await;
+    let community = Uuid::new_v4();
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(community)
+        .bind(format!("optional-expiry-{community}.example"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let community = CommunityId::from_uuid(community);
+    let issuer = hex::encode([1u8; 32]);
+    let mint = |max_uses| {
+        crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &issuer,
+            InviteExpiry::After(3600),
+            max_uses,
+        )
+    };
+    let finite = mint(Some(5)).await.unwrap();
+    let revoked = mint(None).await.unwrap();
+    let exhausted = mint(Some(1)).await.unwrap();
+    sqlx::query("UPDATE relay_invites SET revoked_at = now() WHERE id = $1")
+        .bind(revoked.invite_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        claim_outcome(&pool, community, &exhausted.code).await,
+        ClaimOutcome::Joined { .. }
+    ));
+    let before = invite_rows(&pool).await;
+
+    crate::migration::run_migrations(&pool).await.unwrap();
+    assert_admission_column(&pool).await;
+    assert_eq!(
+        invite_rows(&pool).await,
+        before,
+        "the migration rewrites no rows"
+    );
+
+    assert!(matches!(
+        claim_outcome(&pool, community, &finite.code).await,
+        ClaimOutcome::Joined { .. }
+    ));
+    assert_eq!(
+        claim_outcome(&pool, community, &revoked.code).await,
+        ClaimOutcome::Revoked
+    );
+    assert_eq!(
+        claim_outcome(&pool, community, &exhausted.code).await,
+        ClaimOutcome::Exhausted
+    );
+
+    let permanent = crate::test_support::mint_issued_invite(
+        &pool,
+        community,
+        &issuer,
+        InviteExpiry::Never,
+        None,
+    )
+    .await
+    .unwrap();
+    let stored: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT expires_at FROM relay_invites WHERE id = $1")
+            .bind(permanent.invite_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, None);
+    assert!(matches!(
+        claim_outcome(&pool, community, &permanent.code).await,
+        ClaimOutcome::Joined { .. }
+    ));
 }

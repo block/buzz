@@ -1,5 +1,7 @@
 /// NIP-42 authentication handler.
 pub mod admin_action_worker;
+#[cfg(test)]
+mod admin_adds_postgres_tests;
 pub mod admin_outbox_worker;
 /// NIP-AR Sync subscriptions.
 pub mod artifact_sync;
@@ -22,12 +24,29 @@ pub mod count;
 mod create_with_members_postgres_tests;
 #[cfg(test)]
 mod deletion_postgres_tests;
+/// Republishing channel discovery events a failed emission left missing.
+pub mod discovery_repair;
+#[cfg(test)]
+mod discovery_repair_postgres_tests;
+#[cfg(test)]
+mod dm_growth_postgres_tests;
 #[cfg(test)]
 mod edit_metadata_postgres_tests;
 /// EVENT handler — WS dispatcher → ingest pipeline → fan-out.
 pub mod event;
 #[cfg(test)]
+mod git_grant_postgres_tests;
+mod governance;
+#[cfg(test)]
+mod governance_postgres_tests;
+#[cfg(test)]
+mod group_gates_postgres_tests;
+#[cfg(test)]
 pub(crate) mod group_state_postgres_tests;
+/// Rules for groups (`channel_type = group`).
+pub(crate) mod groups;
+#[cfg(test)]
+mod groups_postgres_tests;
 /// NIP-IA identity archive request handler (kinds 9035–9036).
 pub mod identity_archive;
 /// imeta tag validation helpers.
@@ -46,6 +65,13 @@ pub mod moderation_commands;
 pub mod moderation_notices;
 /// Multi-node fan-out: Redis events to local subscribers, with lossless lag handling.
 pub mod multinode_fanout;
+#[cfg(test)]
+mod nip34_visibility_postgres_tests;
+#[cfg(test)]
+mod observer_postgres_tests;
+mod pins;
+#[cfg(test)]
+mod pins_postgres_tests;
 /// Product-feedback validation + deployment sidecar persistence.
 pub mod product_feedback;
 #[allow(dead_code, missing_docs)]
@@ -54,18 +80,37 @@ pub mod push_lease;
 mod put_user_postgres_tests;
 /// NIP-43 relay membership admin command handler (kinds 9030–9032).
 pub mod relay_admin;
+#[cfg(test)]
+mod remove_user_postgres_tests;
 /// NIP-56 report (kind:1984) validation + moderation queue persistence.
 pub mod report;
 /// HTTP report-resolution orchestrations for the deployment admin API (Phase 2).
 pub mod report_resolution;
 /// REQ handler — subscribe, deliver historical events, then EOSE.
 pub mod req;
+#[cfg(test)]
+mod schedule_privacy_postgres_tests;
+/// NIP-SL release of due schedules.
+pub mod scheduled_release;
+#[cfg(test)]
+mod scheduled_release_postgres_tests;
+/// NIP-SL scheduled sends.
+pub(crate) mod scheduled_send;
+#[cfg(test)]
+mod scheduled_send_postgres_tests;
+#[cfg(test)]
+mod search_backend_postgres_tests;
 /// NIP-29 and NIP-25 side-effect handlers.
 pub mod side_effects;
+mod solo_member_role;
+#[cfg(test)]
+mod solo_member_role_postgres_tests;
 #[cfg(test)]
 mod system_channel_postgres_tests;
 /// Per-filter query scope for system channels.
 pub(crate) mod system_channels;
+#[cfg(test)]
+mod tag_pushdown_postgres_tests;
 
 /// Extract an optional TTL (in seconds) from a Nostr event's `ttl` tag,
 /// applying the server-side override when configured.
