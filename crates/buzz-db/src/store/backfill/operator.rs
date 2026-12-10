@@ -651,7 +651,9 @@ impl BackfillStore {
     /// under the request lock. A control that reuses the ID while the
     /// callback runs is then refused. The request lock is released before
     /// the callback, so a retry still answers at once. `Some` when the ID is
-    /// already settled or bound to another use.
+    /// already settled or bound to another use. The second connection waits
+    /// at most the pool's acquire timeout; an exhausted pool fails the
+    /// request as unavailable.
     async fn reserve(
         &self,
         request: &OperatorRequest,
