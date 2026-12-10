@@ -602,8 +602,9 @@ struct Searched<'a> {
 }
 
 /// [`search_profiles`] with kind:0 `display_name`s as signed. With
-/// `shorten`, profile search drops the query's short trailing words (see
-/// [`search_words`]); NIP-50 always searches the whole query.
+/// `shorten`, for a name lookup, profile search drops the query's short
+/// trailing words (see [`search_words`]), and a relay with verified profiles
+/// it can't search refuses; NIP-50 always searches the whole query.
 async fn find_profiles<'a>(
     client: &BuzzClient,
     query: &'a str,
@@ -630,6 +631,13 @@ async fn find_profiles<'a>(
             verified_names: true,
         };
         return Ok((profiles, searched));
+    }
+    // NIP-50 finds kind:0 names only, so a lookup could miss a verified holder.
+    if shorten && authority.is_some() {
+        return Err(CliError::Usage(format!(
+            "this relay can't search verified names for '{}'; pass their pubkey instead",
+            query.trim()
+        )));
     }
     let filter = serde_json::json!({
         "kinds": [0],
@@ -1710,8 +1718,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stale_kind0_display_name_still_resolves_on_every_relay_shape() {
-        for shape in ["searchable", "not searchable", "not advertised"] {
+    async fn a_stale_kind0_display_name_resolves_unless_verified_names_are_unsearchable() {
+        for shape in ["searchable", "not advertised", "not searchable"] {
             let (client, relay) = setup().await;
             let authority = Keys::generate();
             let mut info = advertising(&authority);
@@ -1729,7 +1737,13 @@ mod tests {
             let events = relay.lock().unwrap().events.clone();
             relay.lock().unwrap().profile_search = Some(json!(events));
 
-            let found = people_named(&client, "emma why").await.unwrap();
+            let found = people_named(&client, "emma why").await;
+            if shape == "not searchable" {
+                let error = found.unwrap_err().to_string();
+                assert!(error.contains("pass their pubkey"), "{error}");
+                continue;
+            }
+            let found = found.unwrap();
             assert_eq!(found.len(), 1, "{shape}: {found:?}");
             assert_eq!(found[0].0, emma.public_key().to_hex(), "{shape}");
         }
