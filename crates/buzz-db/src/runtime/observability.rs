@@ -1680,6 +1680,47 @@ mod tests {
         let deletion_store = writer_db.deletion_store();
         let _ = deletion_store.reap_expired_serving_write_leases(1).await;
         let _ = deletion_store.serving_lease_stats().await;
+        let indexer_pool = crate::SearchIndexerPool::connect(
+            &crate::DbConfig {
+                database_url: database_url.clone(),
+                acquire_timeout_secs: 5,
+                ..crate::DbConfig::default()
+            },
+            1,
+        )
+        .expect("connect production-method search indexer pool");
+        // A claim opens its transaction only when a row is queued.
+        crate::search_outbox::enable(&writer_pool)
+            .await
+            .expect("enable the search outbox");
+        let indexed = Uuid::new_v4();
+        sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+            .bind(indexed)
+            .bind(format!(
+                "pool-operation-indexed-{}.invalid",
+                indexed.simple()
+            ))
+            .execute(&writer_pool)
+            .await
+            .expect("create the indexed community");
+        writer_db
+            .insert_event(
+                Scope::Home(CommunityId::from_uuid(indexed)),
+                &nostr::EventBuilder::new(nostr::Kind::Custom(9), "pool operation matrix")
+                    .sign_with_keys(&nostr::Keys::generate())
+                    .expect("sign event"),
+            )
+            .await
+            .expect("queue an outbox row");
+        indexer_pool
+            .search_outbox_store()
+            .claim_batch_share(1, &[], 1)
+            .await
+            .expect("claim through the search indexer pool")
+            .expect("a claimed batch")
+            .complete()
+            .await
+            .expect("complete the claim");
         let _ = routed_db
             .is_relay_member(Scope::Home(test_scope), &"a".repeat(64))
             .await;
