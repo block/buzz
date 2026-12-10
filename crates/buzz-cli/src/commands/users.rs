@@ -675,8 +675,8 @@ pub(crate) async fn people_named(
     let (matches, verified) = exact_name_matches(&profiles, name);
     // Profile search skips verified names for a last word this short, so a
     // verified holder may be missing beside an unverified match.
-    let last_word = searched.query.rsplit(|c: char| !c.is_alphanumeric()).next();
-    if searched.verified_names && !verified && last_word.is_some_and(|w| w.chars().count() < 3) {
+    let last_word = searched.query.split_whitespace().next_back();
+    if searched.verified_names && !verified && last_word.is_some_and(has_short_part) {
         return Err(CliError::Usage(format!(
             "'{name}' is too short to search verified names; pass their pubkey instead"
         )));
@@ -684,15 +684,29 @@ pub(crate) async fn people_named(
     Ok(matches)
 }
 
+/// Whether a whitespace-separated word has an alphanumeric part, as
+/// Postgres `simple` splits it, under 3 characters (`PREFIX_MIN_CHARS`).
+fn has_short_part(word: &str) -> bool {
+    word.split(|c: char| !c.is_alphanumeric())
+        .any(|part| !part.is_empty() && part.chars().count() < 3)
+}
+
 /// What to search for to find everyone named `name`. Relay profile search
-/// matches a verified name only when the query's last word has at least 3
-/// characters (`PREFIX_MIN_CHARS` in buzz-db), so trailing shorter words,
-/// split on non-alphanumerics as Postgres `simple` does, are dropped while a
-/// word remains: "Emma Y" searches "Emma", and the exact
+/// matches a verified name only when no part of the query's last
+/// whitespace-separated word is under 3 characters (`PREFIX_MIN_CHARS` in
+/// buzz-db), so such trailing words are dropped while a word remains:
+/// "Emma Y" and "Ann O'Neil" search "Emma" and "Ann". A lone word sheds
+/// short trailing parts the same way ("Ada-Li" searches "Ada"). The exact
 /// match then filters the hits.
 fn search_words(name: &str) -> &str {
-    let separator = |c: char| !c.is_alphanumeric();
     let mut query = name.trim();
+    while let Some((head, last)) = query.rsplit_once(char::is_whitespace) {
+        if !has_short_part(last) {
+            return query;
+        }
+        query = head.trim_end();
+    }
+    let separator = |c: char| !c.is_alphanumeric();
     while let Some((head, last)) = query.rsplit_once(separator) {
         if last.chars().count() >= 3 || head.trim_end_matches(separator).is_empty() {
             break;
@@ -2209,6 +2223,61 @@ mod tests {
         assert_eq!(found[0].0, jd.public_key().to_hex());
     }
 
+    #[tokio::test]
+    async fn a_name_with_a_short_part_searches_only_its_long_words() {
+        for (name, query) in [("Ann O'Neil", "Ann"), ("Mary Li-Smith", "Mary")] {
+            let (client, relay) = setup().await;
+            let authority = Keys::generate();
+            relay.lock().unwrap().info = advertising(&authority);
+            seed_profile(
+                &relay,
+                &Keys::generate(),
+                &json!({ "name": name }).to_string(),
+            );
+            let events = relay.lock().unwrap().events.clone();
+            relay.lock().unwrap().profile_search = Some(json!(events));
+            // Only the self-named namesake holds it: they are the match.
+            assert_eq!(people_named(&client, name).await.unwrap().len(), 1);
+            let searches = relay.lock().unwrap().profile_searches.clone();
+            assert_eq!(searches, vec![json!({"query": query, "limit": 100})]);
+            // A verified holder found by the long words outranks them.
+            let holder = Keys::generate();
+            let subject = holder.public_key().to_hex();
+            seed(
+                &relay,
+                &authority,
+                30382,
+                "",
+                vec![
+                    vec!["d", &subject],
+                    vec!["p", &subject],
+                    vec!["active", "true"],
+                    vec!["display_name", name],
+                    vec!["username", "holder"],
+                    vec!["issuer_label", "Example"],
+                    vec!["verified_at", "100"],
+                ],
+                100,
+            );
+            let events = relay.lock().unwrap().events.clone();
+            relay.lock().unwrap().profile_search = Some(json!(events));
+            let found = people_named(&client, name).await.unwrap();
+            assert_eq!(found.len(), 1, "{name}: {found:?}");
+            assert_eq!(found[0].0, subject, "{name}");
+        }
+        // A lone word with a short part can't reach verified names at all.
+        let (client, relay) = setup().await;
+        relay.lock().unwrap().info = advertising(&Keys::generate());
+        seed_profile(&relay, &Keys::generate(), r#"{"name":"O'Neil"}"#);
+        let events = relay.lock().unwrap().events.clone();
+        relay.lock().unwrap().profile_search = Some(json!(events));
+        let error = people_named(&client, "O'Neil")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pass their pubkey"), "{error}");
+    }
+
     #[test]
     fn search_words_drop_short_trailing_words_while_one_remains() {
         assert_eq!(search_words(" Emma Y "), "Emma");
@@ -2218,6 +2287,9 @@ mod tests {
         assert_eq!(search_words("Zoë Ån"), "Zoë");
         assert_eq!(search_words("Ada-Li"), "Ada");
         assert_eq!(search_words("Ada Q."), "Ada");
+        assert_eq!(search_words("Ann O'Neil"), "Ann");
+        assert_eq!(search_words("Mary Li-Smith"), "Mary");
+        assert_eq!(search_words("Ann Lee."), "Ann Lee.");
     }
 
     #[tokio::test]
