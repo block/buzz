@@ -69,7 +69,7 @@ pub(super) struct Index<'a> {
     handles_by_first: HashMap<char, Vec<usize>>,
 }
 
-fn first_folded(text: &str) -> Option<char> {
+pub(super) fn first_folded(text: &str) -> Option<char> {
     text.chars().next()?.to_lowercase().next()
 }
 
@@ -239,7 +239,15 @@ impl<'a> Index<'a> {
                         && text[at..].starts_with(name.text)
                         && fits(at + name.text.len(), name.text)
                 }) {
-                    Some(name) => (at + name.text.len(), binding(keys(name)), lost(h)),
+                    Some(name) => {
+                        // Only the name's verified holders outrank the handle.
+                        let holders = name.keys.iter().filter(|k| verified.contains(*k));
+                        (
+                            at + name.text.len(),
+                            binding(holders.map(|k| k.to_string()).collect()),
+                            lost(h),
+                        )
+                    }
                     _ => (longer_end, Read::Literal { qualifier: None }, lost(h)),
                 },
                 (None, Some((h, end))) => (end, binding(keys(h)), Vec::new()),

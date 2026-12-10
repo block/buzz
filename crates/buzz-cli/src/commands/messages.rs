@@ -225,6 +225,7 @@ fn content_tags(
     let member = |pubkey: &str| members.iter().find(|m| m.pubkey == pubkey);
     let mut found = ContentTags::default();
     let mut fixes: Vec<String> = Vec::new();
+    let hints = std::cell::OnceCell::new();
     for mention in index.read(content) {
         let at = mention.start + 1;
         let hidden = content[at..].len() - attempt(&content[at..]).len();
@@ -261,7 +262,7 @@ fn content_tags(
                 Read::Tag(pk) => member(pk).into_iter().collect(),
                 Read::Shared(pubkeys) => pubkeys.iter().filter_map(|p| member(p)).collect(),
                 Read::Literal { qualifier: Some(hex) } => member(hex).into_iter().collect(),
-                Read::Literal { .. } | Read::Unknown => suggestions(content, at, members).0,
+                Read::Literal { .. } | Read::Unknown => suggestions(content, at, hints.get_or_init(|| Hints::new(members))).0,
             }
             .into_iter()
             .filter(|m| !owners.contains(m))
@@ -293,7 +294,7 @@ fn content_tags(
             } => fixes.extend(member(&hex).map(|m| {
                 format!("'{written}' would not show as a tag; write {}", m.tagging_name(&index))
             })),
-            Read::Literal { .. } | Read::Unknown => match suggestions(content, at, members) {
+            Read::Literal { .. } | Read::Unknown => match suggestions(content, at, hints.get_or_init(|| Hints::new(members))) {
                 // Hidden characters after the `@` still make an attempted mention.
                 (named, _) if named.is_empty() && !attempt(&content[at..]).starts_with(mention_render::word) => {}
                 // A self-asserted name never outweighs the recipients given.
@@ -329,24 +330,53 @@ fn content_tags(
 /// verified name, then every holder of the longest name of any kind. A
 /// verified member's kind:0 name is self-asserted, so it counts only where
 /// no verified name reads.
-fn suggestions<'m>(content: &str, at: usize, members: &'m [Member]) -> (Vec<&'m Member>, bool) {
-    let mut reads: Vec<(&Member, usize, bool)> = members
-        .iter()
-        .flat_map(|m| {
+/// Every member's names bucketed by first folded character, and the folded
+/// verified usernames, built once per send for the refusal hints.
+struct Hints<'m> {
+    names_by_first: HashMap<char, Vec<(&'m Member, &'m str, bool)>>,
+    usernames: HashSet<String>,
+}
+
+fn fold(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+impl<'m> Hints<'m> {
+    fn new(members: &'m [Member]) -> Self {
+        let mut names_by_first: HashMap<char, Vec<_>> = HashMap::new();
+        for m in members {
             let verified = m.verified.is_some();
-            m.rendered_names()
-                .into_iter()
-                .map(move |name| (m, name, verified))
-                .chain(m.kind0_name.as_deref().map(|name| (m, name, false)))
-        })
-        .filter_map(|(m, name, verified)| {
+            let names = m.rendered_names().into_iter().map(|name| (name, verified));
+            for (name, verified) in names.chain(m.kind0_name.as_deref().map(|name| (name, false))) {
+                if let Some(first) = mention_render::first_folded(name) {
+                    names_by_first
+                        .entry(first)
+                        .or_default()
+                        .push((m, name, verified));
+                }
+            }
+        }
+        let usernames = members
+            .iter()
+            .filter_map(|m| Some(fold(&m.verified.as_ref()?.username)))
+            .collect();
+        Self {
+            names_by_first,
+            usernames,
+        }
+    }
+}
+
+fn suggestions<'m>(content: &str, at: usize, hints: &Hints<'m>) -> (Vec<&'m Member>, bool) {
+    let bucket = mention_render::first_folded(&content[at..])
+        .and_then(|first| hints.names_by_first.get(&first))
+        .map_or(&[][..], Vec::as_slice);
+    let mut reads: Vec<(&Member, usize, bool)> = bucket
+        .iter()
+        .filter_map(|&(m, name, verified)| {
             let end = at + mention_render::ci_len(&content[at..], name)?;
-            let username = members.iter().any(|m| {
-                m.verified.as_ref().is_some_and(|v| {
-                    mention_render::ci_len(&v.username, name) == Some(v.username.len())
-                })
-            });
-            (!name.is_empty() && mention_render::ends_cleanly(&content[end..], username))
+            let username = hints.usernames.contains(&fold(name));
+            mention_render::ends_cleanly(&content[end..], username)
                 .then(|| (m, name.chars().count(), verified))
         })
         .collect();
@@ -2876,20 +2906,28 @@ mod tests {
         username: &str,
         name: &str,
     ) -> serde_json::Value {
-        signed(
-            authority,
-            30382,
-            "",
-            vec![
-                vec!["d", subject],
-                vec!["p", subject],
-                vec!["active", "true"],
-                vec!["display_name", name],
-                vec!["username", username],
-                vec!["issuer_label", "Example"],
-                vec!["verified_at", "100"],
-            ],
-        )
+        verified_profile_with(authority, subject, username, name, None)
+    }
+
+    /// A verified profile that also carries a full name.
+    fn verified_profile_with(
+        authority: &Keys,
+        subject: &str,
+        username: &str,
+        name: &str,
+        full_name: Option<&str>,
+    ) -> serde_json::Value {
+        let mut tags = vec![
+            vec!["d", subject],
+            vec!["p", subject],
+            vec!["active", "true"],
+            vec!["display_name", name],
+            vec!["username", username],
+            vec!["issuer_label", "Example"],
+            vec!["verified_at", "100"],
+        ];
+        tags.extend(full_name.map(|full_name| vec!["full_name", full_name]));
+        signed(authority, 30382, "", tags)
     }
 
     fn advertising(authority: &Keys) -> serde_json::Value {
@@ -2917,7 +2955,7 @@ mod tests {
         let authority = Keys::generate();
         let keys: Vec<(&str, Keys)> = [
             "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R",
-            "S", "T", "U", "V", "W", "X",
+            "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE",
         ]
         .into_iter()
         .map(|k| (k, Keys::generate()))
@@ -2944,7 +2982,7 @@ mod tests {
         };
         let members: Vec<String> = [
             "A", "B", "C", "D", "E", "F", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R", "S",
-            "T", "U", "V", "W", "X",
+            "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE",
         ]
         .map(hex)
         .to_vec();
@@ -2968,6 +3006,10 @@ mod tests {
             kind0("V", "Lu Park\u{200b}"),
             kind0("W", "Ada Quill now"),
             kind0("X", "Ada Quill now"),
+            kind0("Y", "Asmith Kerr"),
+            kind0("Z", "Yara Fox Two"),
+            kind0("AA", "Yara Fox"),
+            kind0("AD", &format!("Kim Lo ({})", &hex("AB")[..10])),
             verified_profile(&authority, &hex("A"), "aquill", "Ada Quill"),
             verified_profile(&authority, &hex("E"), "emile", "Émile Ñuñez"),
             verified_profile(&authority, &hex("L"), "lpark", "Lu Park"),
@@ -2976,6 +3018,10 @@ mod tests {
             verified_profile(&authority, &hex("Q"), "qjones", "Asmith Jones"),
             verified_profile(&authority, &hex("T"), "alex", "Alex Smith"),
             verified_profile(&authority, &hex("U"), "alexsmith", "Alex Smith"),
+            verified_profile(&authority, &hex("Z"), "yfox", "Yara Fox"),
+            verified_profile(&authority, &hex("AB"), "klo", "Kim Lo"),
+            verified_profile_with(&authority, &hex("AE"), "quin", "Quin", Some("Asmith Kerr")),
+            verified_profile(&authority, &hex("AC"), "klo", "Kim Park"),
         ];
         let (url, published) = members_relay(advertising(&authority), events).await;
         let client = BuzzClient::new(
@@ -3068,6 +3114,13 @@ mod tests {
                 &[],
                 Err("to tag Alex Smith, write @alexsmith"),
             ),
+            // Past a handle, only the longer name's verified holder binds.
+            ("@Asmith Kerr hi", &[], Ok(&["AE"])),
+            // A verified name at the same `@` drops the member's own kind:0 name.
+            ("hi @YARA FOX TWO", &[], Err("write one of @yfox, @Yara Fox ({10 AA})")),
+            // Verified members sharing a username show their names with a
+            // suffix, so a kind:0 copying that label doesn't take it over.
+            ("hi @Kim Lo ({10 AB})", &[], Err("names several members")),
             (
                 "@asmith jones hi",
                 &[],
