@@ -226,7 +226,8 @@ fn content_tags(
     let mut fixes: Vec<String> = Vec::new();
     for mention in index.read(content) {
         let at = mention.start + 1;
-        let written = &content[mention.start..at + written_len(&content[at..])];
+        let hidden = content[at..].len() - attempt(&content[at..]).len();
+        let written = &content[mention.start..at + hidden + written_len(&content[at + hidden..])];
         let owners: Vec<&Member> = mention.outranked.iter().filter_map(|p| member(p)).collect();
         let meant = match &mention.read {
             Read::Tag(pk) => member(pk).is_some_and(Member::reads_over_verified),
@@ -2798,6 +2799,10 @@ mod tests {
             ("~~~\nnostr:{npub C}\n~~~", &[], Ok(&[])),
             ("see ``nostr:{npub C}``", &[], Ok(&[])),
             ("see [it](nostr:{npub C})", &[], Ok(&["C"])),
+            ("Plan:\n- step one\n    - [Ada](nostr:{npub C}) to review", &[], Ok(&["C"])),
+            ("Hey team,\n    [Ada](nostr:{npub C}) please look", &[], Ok(&["C"])),
+            ("1. Review\n\t- cc [Ada](nostr:{npub C})", &[], Ok(&["C"])),
+            ("it's 5` long, cc [Ada](nostr:{npub C})", &[], Ok(&["C"])),
             (
                 "thanks @Ada",
                 &[],
@@ -2846,6 +2851,7 @@ mod tests {
             ),
             ("@aquill check @types/node", &["A"], Ok(&["A"])),
             ("hi @\u{200b}aquill", &["A"], Err("--mention {A} has no tag")),
+            ("hi @\u{200b}aquill", &[], Err("mention '@\u{200b}aquill' does not match")),
             (
                 "@Alex Smith hi",
                 &[],
