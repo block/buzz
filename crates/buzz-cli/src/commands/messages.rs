@@ -125,8 +125,11 @@ async fn resolve_channel_id(client: &BuzzClient, event_id: &str) -> Result<Uuid,
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Member {
     pubkey: String,
-    /// Their self-signed kind:0 `display_name`, else `name`.
+    /// Their newest kind:0's clean `display_name`, else `name`.
     kind0_name: Option<String>,
+    /// The name the desktop shows an unverified member by: their kind:0
+    /// name, with a 10-hex pubkey suffix when a verified member shows by it.
+    shown_name: Option<String>,
     verified: Option<VerifiedProfile>,
 }
 
@@ -145,7 +148,7 @@ impl Member {
             .flatten()
             .map(String::as_str)
             .collect(),
-            None => self.kind0_name.iter().map(String::as_str).collect(),
+            None => self.shown_name.iter().map(String::as_str).collect(),
         }
     }
 
@@ -154,36 +157,33 @@ impl Member {
             pubkey: &self.pubkey,
             names: self.rendered_names(),
             handle: self.verified.as_ref().map(|v| v.username.as_str()),
+            verified: self.verified.is_some(),
         }
     }
 
     /// What to write so the desktop renders this member's tag among
-    /// `others`: their verified username, else their name, with the pubkey
-    /// qualifier when someone else has that name, else a `nostr:` URI.
-    fn tagging_name(&self, others: &[Member]) -> String {
-        let same = |a: &str, b: &str| mention_render::ci_len(a, b) == Some(a.len());
-        let shared = |name: &str| {
-            others.iter().any(|other| {
-                other.pubkey != self.pubkey && other.rendered_names().iter().any(|n| same(n, name))
+    /// `members`: their verified username or shown name, else that name
+    /// with their pubkey qualifier, else a `nostr:` URI.
+    fn tagging_name(&self, members: &[Member]) -> String {
+        let people: Vec<_> = members.iter().map(Member::person).collect();
+        let tags = |text: &str| {
+            mention_render::read_mentions(text, &people)
+                .first()
+                .is_some_and(|m| m.read == Read::Tag(self.pubkey.clone()))
+        };
+        let name = match &self.verified {
+            Some(v) => Some(v.username.as_str()),
+            None => self.shown_name.as_deref(),
+        };
+        name.into_iter()
+            .flat_map(|name| [format!("@{name}"), format!("@{name} ({})", self.pubkey)])
+            .find(|text| tags(text))
+            .unwrap_or_else(|| {
+                PublicKey::from_hex(&self.pubkey)
+                    .ok()
+                    .and_then(|pk| nostr::ToBech32::to_bech32(&pk).ok())
+                    .map_or_else(|| self.pubkey.clone(), |npub| format!("nostr:{npub}"))
             })
-        };
-        let (name, fallback) = match &self.verified {
-            Some(v) => (v.username.as_str(), v.display_name.as_str()),
-            None => match self.kind0_name.as_deref() {
-                Some(name) => (name, name),
-                None => {
-                    return PublicKey::from_hex(&self.pubkey)
-                        .ok()
-                        .and_then(|pk| nostr::ToBech32::to_bech32(&pk).ok())
-                        .map_or_else(|| self.pubkey.clone(), |npub| format!("nostr:{npub}"))
-                }
-            },
-        };
-        if shared(name) {
-            format!("@{fallback} ({})", self.pubkey)
-        } else {
-            format!("@{name}")
-        }
     }
 }
 
@@ -198,9 +198,9 @@ struct ContentTags {
 
 /// The members a message's `@name`s tag, read with the desktop renderer's
 /// rules over every member. Refuses mention text that would show as plain
-/// text where it names a member, a qualifier for a non-member, and a kind:0
-/// name that takes a verified member's username; each error says what to
-/// write. Without explicit recipients, an `@word` that names no one or
+/// text where it names a member, a qualifier for a non-member, and a
+/// verified username that loses its tag to a longer name; each error says
+/// what to write. Without explicit recipients, an `@word` that names no one or
 /// several people is refused too.
 fn content_tags(
     content: &str,
@@ -214,18 +214,17 @@ fn content_tags(
     for mention in mention_render::read_mentions(content, &people) {
         let at = mention.start + 1;
         let written = &content[mention.start..at + written_len(&content[at..])];
-        let captor = |pubkey: &str| member(pubkey).is_some_and(|m| m.verified.is_none());
+        let owner = mention.lost_handle.as_deref().and_then(member);
         match mention.read {
-            Read::Tag(pubkey) if captor(&pubkey) && mention.lost_handle.is_some() => {
-                let owner = mention.lost_handle.as_deref().and_then(member);
-                let handle = owner.and_then(|m| m.verified.as_ref()).map(|v| &v.username);
+            Read::Tag(pubkey) => found.tags.push((mention.start, pubkey)),
+            _ if owner.is_some() => {
+                let owner = owner.expect("checked");
+                let handle = owner.verified.as_ref().map_or("", |v| v.username.as_str());
                 fixes.push(format!(
-                    "'{written}' would show as {pubkey}'s self-asserted kind:0 name; to tag the verified @{} write @{0} ({})",
-                    handle.map_or("", |h| h.as_str()),
-                    owner.map_or("", |m| m.pubkey.as_str()),
+                    "'{written}' would not show as @{handle}'s tag; write @{handle} ({})",
+                    owner.pubkey
                 ));
             }
-            Read::Tag(pubkey) => found.tags.push((mention.start, pubkey)),
             Read::Shared(_) if has_explicit_mentions => found.guessed = true,
             Read::Shared(pubkeys) => fixes.push(format!(
                 "'{written}' names several members; write one of {}, or pass --mention <pubkey>",
@@ -270,7 +269,12 @@ fn suggestion<'m>(content: &str, at: usize, members: &'m [Member]) -> Option<&'m
         })
         .filter_map(|(m, name)| {
             let end = at + mention_render::ci_len(&content[at..], name)?;
-            (!name.is_empty() && !content[end..].starts_with(mention_render::word))
+            let username = members.iter().any(|m| {
+                m.verified.as_ref().is_some_and(|v| {
+                    mention_render::ci_len(&v.username, name) == Some(v.username.len())
+                })
+            });
+            (!name.is_empty() && mention_render::ends_cleanly(&content[end..], username))
                 .then(|| (m, name.chars().count()))
         })
         .max_by_key(|(_, chars)| *chars)
@@ -410,42 +414,112 @@ async fn resolve_content_mentions(
 }
 
 /// Each member with their newest kind:0's name (highest `created_at`, the
-/// lower id on a tie) and their verified profile.
+/// lower id on a tie) and their verified profile. An unverified member whose
+/// name a verified member shows by is shown with a 10-hex pubkey suffix, as
+/// the desktop's profile directory does.
 fn members_from(
     member_pubkeys: &[String],
     profile_events: &[serde_json::Value],
     verified: &mut HashMap<String, VerifiedProfile>,
 ) -> Vec<Member> {
-    member_pubkeys
+    let key = |e: &serde_json::Value| {
+        (
+            e.get("created_at").and_then(|v| v.as_u64()),
+            std::cmp::Reverse(e.get("id").and_then(|v| v.as_str()).map(str::to_owned)),
+        )
+    };
+    let mut newest: HashMap<&str, &serde_json::Value> = HashMap::new();
+    for event in profile_events {
+        let Some(pubkey) = event.get("pubkey").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let entry = newest.entry(pubkey).or_insert(event);
+        if key(event) > key(entry) {
+            *entry = event;
+        }
+    }
+    let mut members: Vec<Member> = member_pubkeys
         .iter()
         .map(|pubkey| {
-            let newest = profile_events
-                .iter()
-                .filter(|e| e.get("pubkey").and_then(|v| v.as_str()) == Some(pubkey.as_str()))
-                .max_by_key(|e| {
-                    (
-                        e.get("created_at").and_then(|v| v.as_u64()),
-                        std::cmp::Reverse(e.get("id").and_then(|v| v.as_str())),
-                    )
-                });
-            let kind0_name = newest.and_then(|e| {
+            let kind0_name = newest.get(pubkey.as_str()).and_then(|e| {
                 let content: serde_json::Value =
                     serde_json::from_str(e.get("content")?.as_str()?).ok()?;
-                ["display_name", "name"].iter().find_map(|field| {
-                    content
-                        .get(*field)
-                        .and_then(|n| n.as_str())
-                        .filter(|n| !n.is_empty())
-                        .map(str::to_owned)
-                })
+                ["display_name", "name"]
+                    .iter()
+                    .find_map(|field| profile_name(content.get(*field)?.as_str()?))
             });
             Member {
                 pubkey: pubkey.clone(),
+                shown_name: None,
                 kind0_name,
                 verified: verified.remove(pubkey),
             }
         })
-        .collect()
+        .collect();
+    let verified_names: std::collections::HashSet<String> = members
+        .iter()
+        .filter_map(|m| Some(collision_name(&m.verified.as_ref()?.display_name)))
+        .collect();
+    for member in members.iter_mut().filter(|m| m.verified.is_none()) {
+        member.shown_name = member.kind0_name.as_ref().map(|name| {
+            if verified_names.contains(&collision_name(name)) {
+                format!("{name} ({})", &member.pubkey[..10])
+            } else {
+                name.clone()
+            }
+        });
+    }
+    members
+}
+
+/// A kind:0 name as the desktop shows it: trimmed, and none when empty or
+/// holding a control, line or paragraph separator, or bidi control.
+fn profile_name(value: &str) -> Option<String> {
+    let name = value.trim();
+    let unsafe_char = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{2028}' | '\u{2029}' | '\u{061c}' | '\u{200e}' | '\u{200f}'
+            )
+            || ('\u{202a}'..='\u{202e}').contains(&c)
+            || ('\u{2066}'..='\u{2069}').contains(&c)
+            || ('\u{fff9}'..='\u{fffb}').contains(&c)
+    };
+    (!name.is_empty() && !name.contains(unsafe_char)).then(|| name.to_owned())
+}
+
+/// A name as the desktop compares namesakes: without default-ignorable code
+/// points, trimmed.
+fn collision_name(name: &str) -> String {
+    let ignorable = |c: char| {
+        matches!(
+            c,
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{3164}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+        ) || ('\u{180b}'..='\u{180f}').contains(&c)
+            || ('\u{200b}'..='\u{200f}').contains(&c)
+            || ('\u{202a}'..='\u{202e}').contains(&c)
+            || ('\u{2060}'..='\u{206f}').contains(&c)
+            || ('\u{fe00}'..='\u{fe0f}').contains(&c)
+            || ('\u{fff0}'..='\u{fff8}').contains(&c)
+            || ('\u{1bca0}'..='\u{1bca3}').contains(&c)
+            || ('\u{1d173}'..='\u{1d17a}').contains(&c)
+            || ('\u{e0000}'..='\u{e0fff}').contains(&c)
+    };
+    name.chars()
+        .filter(|&c| !ignorable(c))
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 fn normalize_explicit_mentions(values: &[String]) -> Result<Vec<String>, CliError> {
@@ -2461,12 +2535,13 @@ mod tests {
     /// What `messages send` publishes for each text, or why it refuses, in
     /// a channel where Ada is verified as "Ada Quill" / `aquill` (kind:0
     /// "Ada"), Bea's kind:0 also says "Ada Quill", two people say "Sam",
-    /// Émile is verified as "Émile Ñuñez" / `emile`, and Finn's kind:0 says
-    /// "aquill jr". `{X}` stands for X's hex pubkey; Gil is not a member.
+    /// Émile is verified as "Émile Ñuñez" / `emile`, Finn's kind:0 says
+    /// "aquill jr" and Hal's says " " then "Hal". `{X}` stands for X's hex
+    /// pubkey and `{10 X}` for its first 10 characters; Gil is not a member.
     #[tokio::test]
     async fn send_tags_what_the_desktop_shows_and_refuses_the_rest() {
         let authority = Keys::generate();
-        let keys: Vec<(&str, Keys)> = ["A", "B", "C", "D", "E", "F", "G"]
+        let keys: Vec<(&str, Keys)> = ["A", "B", "C", "D", "E", "F", "G", "H"]
             .into_iter()
             .map(|k| (k, Keys::generate()))
             .collect();
@@ -2482,13 +2557,15 @@ mod tests {
             keys.iter().fold(text.to_string(), |text, (k, _)| {
                 text.replace(&format!("{{{k}}}"), &hex(k))
                     .replace(&format!("{{npub {k}}}"), &npub(&hex(k)))
+                    .replace(&format!("{{10 {k}}}"), &hex(k)[..10])
             })
         };
         let kind0 = |k: &str, name: &str| {
             let keys = &keys.iter().find(|(n, _)| *n == k).unwrap().1;
-            signed(keys, 0, &json!({ "name": name }).to_string(), vec![])
+            let content = json!({ "display_name": " ", "name": name }).to_string();
+            signed(keys, 0, &content, vec![])
         };
-        let members: Vec<String> = ["A", "B", "C", "D", "E", "F"].map(hex).to_vec();
+        let members: Vec<String> = ["A", "B", "C", "D", "E", "F", "H"].map(hex).to_vec();
         let mut member_tags = vec![vec!["d", SEND_TEST_CHANNEL]];
         member_tags.extend(members.iter().map(|pk| vec!["p", pk.as_str()]));
         let events = vec![
@@ -2498,6 +2575,7 @@ mod tests {
             kind0("C", "Sam"),
             kind0("D", "Sam"),
             kind0("F", "aquill jr"),
+            kind0("H", "Hal"),
             verified_profile(&authority, &hex("A"), "aquill", "Ada Quill"),
             verified_profile(&authority, &hex("E"), "emile", "Émile Ñuñez"),
         ];
@@ -2514,22 +2592,60 @@ mod tests {
             ("hi @aquill", &[], Ok(&["A"])),
             ("hi @AQUILL.", &[], Ok(&["A"])),
             ("hi @Émile Ñuñez!", &[], Ok(&["E"])),
-            ("hi @ÉMILE ÑUÑEZ", &[], Err("'@ÉMILE' would not show as a tag; write @emile")),
+            (
+                "hi @ÉMILE ÑUÑEZ",
+                &[],
+                Err("'@ÉMILE' would not show as a tag; write @emile"),
+            ),
             ("plain text, a@b.test", &[], Ok(&[])),
             ("@Sam hi", &["C"], Ok(&["C"])),
             ("@Sam ({C}) and @sam ({D})", &[], Ok(&["C", "D"])),
             ("@aquill see @types/node", &["A"], Ok(&["A"])),
             ("no at-names here", &["A"], Ok(&["A"])),
             ("hey @Bill nostr:{npub A}", &["A"], Ok(&["A"])),
-            ("thanks @Ada", &[], Err("'@Ada' would not show as a tag; write @aquill")),
+            (
+                "thanks @Ada",
+                &[],
+                Err("'@Ada' would not show as a tag; write @aquill"),
+            ),
             ("@Ada and @aquill", &[], Err("'@Ada' would not show")),
-            ("hi @Ada Quill", &[], Err("names several members")),
-            ("@Sam hi", &[], Err("names several members; write one of @Sam (")),
-            ("@Sam ({G})", &[], Err("'@Sam ({G})' names a pubkey that is not a channel member")),
+            ("hi @Ada Quill", &[], Ok(&["A"])),
+            ("hi @Ada Quill ({10 B})", &[], Ok(&["B"])),
+            ("@aquill jr", &[], Ok(&["A"])),
+            ("@AQUILL JR", &[], Ok(&["A"])),
+            ("@Hal hi", &[], Ok(&["H"])),
+            ("see @aquill.dev nostr:{npub C}", &["C"], Ok(&["C"])),
+            (
+                "@aquill-bot hi",
+                &[],
+                Err("mention '@aquill' does not match"),
+            ),
+            (
+                "hi @Ada Quill ({B})",
+                &[],
+                Err("would not show as a tag; write @Ada Quill ({10 B})"),
+            ),
+            (
+                "@Sam hi",
+                &[],
+                Err("names several members; write one of @Sam ("),
+            ),
+            (
+                "@Sam ({G})",
+                &[],
+                Err("'@Sam ({G})' names a pubkey that is not a channel member"),
+            ),
             ("@Sam ({A})", &[], Err("'@Sam' would not show as a tag")),
-            ("@aquill jr", &[], Err("{F}'s self-asserted kind:0 name; to tag the verified @aquill write @aquill ({A})")),
-            ("hey @Bill", &[], Err("'@Bill' does not match a current channel member")),
-            ("hey @Bill", &["A"], Err("--mention {A} has no tag in the text; to tag them write @aquill")),
+            (
+                "hey @Bill",
+                &[],
+                Err("'@Bill' does not match a current channel member"),
+            ),
+            (
+                "hey @Bill",
+                &["A"],
+                Err("--mention {A} has no tag in the text; to tag them write @aquill"),
+            ),
             ("hey (@Bill)", &["A"], Err("--mention {A} has no tag")),
         ];
         for (text, explicit, expected) in cases {

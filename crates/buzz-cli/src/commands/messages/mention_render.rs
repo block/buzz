@@ -18,6 +18,8 @@ pub(super) struct Person<'a> {
     pub names: Vec<&'a str>,
     /// Their checked verified username.
     pub handle: Option<&'a str>,
+    /// Whether `names` are relay-verified, not self-asserted.
+    pub verified: bool,
 }
 
 /// One `@` the renderer could read as a mention.
@@ -90,15 +92,15 @@ pub(super) fn read_mentions(text: &str, people: &[Person<'_>]) -> Vec<Mention> {
             .iter()
             .any(|h| ci_len(h.text, name) == Some(h.text.len()))
     };
-    let fits = |end: usize, name: &str| {
-        let mut chars = text[end..].chars();
-        let next = chars.next();
-        let continues = match next {
-            Some('-') => true,
-            Some('.') => chars.next().is_some_and(|c| word(c) || c == '-'),
-            _ => false,
-        };
-        !next.is_some_and(word) && !(continues && is_username(name))
+    let fits = |end: usize, name: &str| ends_cleanly(&text[end..], is_username(name));
+    let verified: BTreeSet<&str> = people
+        .iter()
+        .filter(|p| p.verified)
+        .map(|p| p.pubkey)
+        .collect();
+    // Only a longer name a verified person holds outranks a verified handle.
+    let outranks = |name: &Name<'_>, h: &Name<'_>| {
+        name.chars > h.chars && name.keys.iter().any(|k| verified.contains(k))
     };
     // The byte end of `name` read in any case at `at`, where it fits.
     let reads = |at: usize, name: &str| {
@@ -143,16 +145,16 @@ pub(super) fn read_mentions(text: &str, people: &[Person<'_>]) -> Vec<Mention> {
         let named = names.iter().find(|name| {
             text[at..].starts_with(name.text) && fits(at + name.text.len(), name.text)
         });
-        // A verified handle, in any case, outranks a namesake's other name;
-        // only a longer name outranks it.
+        // A verified handle that ends cleanly, in any case, outranks a
+        // namesake's other name; only a longer verified name outranks it.
         let handle = handles
             .iter()
             .filter_map(|h| Some((h, reads(at, h.text)?)))
             .max_by_key(|(h, _)| h.chars);
         let longer = handle.and_then(|(h, _)| {
-            names.iter().find_map(|name| {
-                Some((name, reads(at, name.text).filter(|_| name.chars > h.chars)?))
-            })
+            names
+                .iter()
+                .find_map(|name| Some((name, reads(at, name.text).filter(|_| outranks(name, h))?)))
         });
         let lost = |h: &Name<'_>| match h.keys.iter().collect::<Vec<_>>().as_slice() {
             [key] => Some(key.to_string()),
@@ -160,7 +162,7 @@ pub(super) fn read_mentions(text: &str, people: &[Person<'_>]) -> Vec<Mention> {
         };
         let (end, read, lost_handle) = match (longer, handle) {
             (Some((_, longer_end)), Some((h, _))) => match named {
-                Some(name) if name.chars > h.chars => {
+                Some(name) if outranks(name, h) => {
                     (at + name.text.len(), binding(keys(name)), lost(h))
                 }
                 _ => (longer_end, Read::Literal { qualifier: None }, lost(h)),
@@ -217,6 +219,19 @@ pub(super) fn ci_len(text: &str, name: &str) -> Option<usize> {
         }
     }
     Some(chars.next().map_or(text.len(), |(at, _)| at))
+}
+
+/// Whether a name ends cleanly before `rest`: not before a word character,
+/// and for a username not before a hyphen or `.word` either.
+pub(super) fn ends_cleanly(rest: &str, username: bool) -> bool {
+    let mut chars = rest.chars();
+    let next = chars.next();
+    let continues = match next {
+        Some('-') => true,
+        Some('.') => chars.next().is_some_and(|c| word(c) || c == '-'),
+        _ => false,
+    };
+    !next.is_some_and(word) && !(continues && username)
 }
 
 fn mention_start(text: &str, i: usize) -> bool {
@@ -408,6 +423,7 @@ mod tests {
             pubkey: A,
             names: vec!["Ada Quill", "aquill"],
             handle: Some("aquill"),
+            verified: true,
         }
     }
 
@@ -467,6 +483,7 @@ mod tests {
             pubkey: A,
             names: vec!["Émile Ñuñez", "émile"],
             handle: Some("émile"),
+            verified: true,
         }];
         assert_eq!(tags("@ÉMILE!", &people), vec![A]);
         assert_eq!(tags("@Émile Ñuñez", &people), vec![A]);
@@ -484,6 +501,7 @@ mod tests {
             pubkey,
             names: vec!["Sam"],
             handle: None,
+            verified: false,
         };
         let people = [sam(A), sam(B)];
         assert_eq!(
@@ -509,20 +527,24 @@ mod tests {
     }
 
     #[test]
-    fn a_handle_outranks_a_namesakes_name_but_not_a_longer_one() {
-        let people = [
-            ada(),
-            Person {
-                pubkey: B,
-                names: vec!["aquill", "aquill jr"],
-                handle: None,
-            },
-        ];
-        assert_eq!(tags("@aquill", &people), vec![A]);
+    fn a_handle_outranks_longer_unverified_names_but_not_verified_ones() {
+        let namesake = |verified| Person {
+            pubkey: B,
+            names: vec!["aquill", "aquill jr"],
+            handle: None,
+            verified,
+        };
+        let people = [ada(), namesake(false)];
+        for text in ["@aquill", "@aquill jr", "@AQUILL JR"] {
+            assert_eq!(tags(text, &people), vec![A], "{text}");
+        }
+        let people = [ada(), namesake(true)];
         let longer = read_mentions("@aquill jr", &people);
         assert_eq!(longer[0].read, Read::Tag(B.into()));
         assert_eq!(longer[0].lost_handle.as_deref(), Some(A));
-        assert!(tags("@AQUILL JR", &people).is_empty());
+        let literal = read_mentions("@AQUILL JR", &people);
+        assert_eq!(literal[0].read, Read::Literal { qualifier: None });
+        assert_eq!(literal[0].lost_handle.as_deref(), Some(A));
     }
 
     #[test]
