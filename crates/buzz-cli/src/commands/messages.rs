@@ -227,7 +227,11 @@ fn content_tags(
         let at = mention.start + 1;
         let written = &content[mention.start..at + written_len(&content[at..])];
         let owners: Vec<&Member> = mention.outranked.iter().filter_map(|p| member(p)).collect();
-        let meant = matches!(&mention.read, Read::Tag(pk) if member(pk).is_some_and(Member::reads_over_verified));
+        let meant = match &mention.read {
+            Read::Tag(pk) => member(pk).is_some_and(Member::reads_over_verified),
+            Read::Shared(_) => has_explicit_mentions,
+            _ => false,
+        };
         match mention.read {
             _ if !owners.is_empty() && !meant => fixes.push(format!("{}{}", match owners.as_slice() {
                 [owner] => {
@@ -246,11 +250,18 @@ fn content_tags(
                         .join(", "),
                 ),
             }, match &mention.read {
-                Read::Tag(pk) => member(pk).map_or(String::new(), |m| {
-                    format!("; to tag {}, write {}", m.shown_name.as_deref().unwrap_or(pk), m.tagging_name(members))
-                }),
-                _ => String::new(),
-            })),
+                Read::Tag(pk) => member(pk).into_iter().collect(),
+                Read::Shared(pubkeys) => pubkeys.iter().filter_map(|p| member(p)).collect(),
+                Read::Literal { .. } | Read::Unknown => suggestions(content, at, members),
+            }
+            .into_iter()
+            .filter(|m| !owners.contains(m))
+            .map(|m| {
+                let name = m.verified.as_ref().map(|v| v.display_name.as_str());
+                let name = name.or(m.shown_name.as_deref()).unwrap_or(&m.pubkey);
+                format!("; to tag {name}, write {}", m.tagging_name(members))
+            })
+            .collect::<String>())),
             Read::Tag(pubkey) => found.tags.push((mention.start, pubkey)),
             Read::Shared(_) if has_explicit_mentions => found.guessed.push(written[1..].to_owned()),
             Read::Shared(pubkeys) => fixes.push(format!(
@@ -267,34 +278,39 @@ fn content_tags(
             } if member(&hex).is_none() => fixes.push(format!(
                 "'{written} ({hex})' names a pubkey that is not a channel member"
             )),
-            Read::Literal { .. } | Read::Unknown => match suggestion(content, at, members) {
-                Some(m) => fixes.push(format!(
-                    "'{written}' would not show as a tag; write {}",
-                    m.tagging_name(members)
-                )),
-                None if !content[at..].starts_with(mention_render::word) => {}
-                None if has_explicit_mentions => found.guessed.push(written[1..].to_owned()),
-                None => fixes.push(format!(
+            Read::Literal { .. } | Read::Unknown => match suggestions(content, at, members).as_slice() {
+                [] if !content[at..].starts_with(mention_render::word) => {}
+                [] if has_explicit_mentions => found.guessed.push(written[1..].to_owned()),
+                [] => fixes.push(format!(
                     "mention '{written}' does not match a current channel member; write the person's @username, or nostr:npub… for anyone else"
+                )),
+                found_members => fixes.push(format!(
+                    "'{written}' would not show as a tag; write {}",
+                    found_members
+                        .iter()
+                        .map(|m| m.tagging_name(members))
+                        .collect::<Vec<_>>()
+                        .join(" or ")
                 )),
             },
         }
     }
     refuse(fixes).map(|()| found)
 }
-
-/// The member whose longest name, kind:0 or verified, reads in any case at
-/// `at` up to a word boundary.
-fn suggestion<'m>(content: &str, at: usize, members: &'m [Member]) -> Option<&'m Member> {
-    members
+/// The members whose names read in any case at `at` up to a word boundary:
+/// whoever holds the longest verified name there, then whoever holds the
+/// longest name of any kind, kind:0 or verified.
+fn suggestions<'m>(content: &str, at: usize, members: &'m [Member]) -> Vec<&'m Member> {
+    let reads: Vec<(&Member, usize, bool)> = members
         .iter()
         .flat_map(|m| {
+            let verified = m.verified.is_some();
             m.rendered_names()
                 .into_iter()
-                .chain(m.kind0_name.as_deref())
-                .map(move |name| (m, name))
+                .map(move |name| (m, name, verified))
+                .chain(m.kind0_name.as_deref().map(|name| (m, name, false)))
         })
-        .filter_map(|(m, name)| {
+        .filter_map(|(m, name, verified)| {
             let end = at + mention_render::ci_len(&content[at..], name)?;
             let username = members.iter().any(|m| {
                 m.verified.as_ref().is_some_and(|v| {
@@ -302,10 +318,19 @@ fn suggestion<'m>(content: &str, at: usize, members: &'m [Member]) -> Option<&'m
                 })
             });
             (!name.is_empty() && mention_render::ends_cleanly(&content[end..], username))
-                .then(|| (m, name.chars().count()))
+                .then(|| (m, name.chars().count(), verified))
         })
-        .max_by_key(|(_, chars)| *chars)
-        .map(|(m, _)| m)
+        .collect();
+    let longest = |verified_only: bool| {
+        reads
+            .iter()
+            .filter(|(_, _, verified)| *verified || !verified_only)
+            .max_by_key(|(_, chars, _)| *chars)
+            .map(|(m, _, _)| *m)
+    };
+    let mut found: Vec<&Member> = longest(true).into_iter().chain(longest(false)).collect();
+    found.dedup_by_key(|m| m.pubkey.clone());
+    found
 }
 
 /// The first word's length, for quoting what was written.
@@ -2592,14 +2617,15 @@ mod tests {
     /// "Ada Quill," and "Ada Quill please", and Kit's says "aquill please". Lu and Max are both verified as "Lu
     /// Park" beside Ned's kind:0 "Lu Park,"; Pia is verified as `asmith` and Quin
     /// as "Asmith Jones" beside Rae's and Sol's kind:0
-    /// "Asmith Jones please" and "Asmith Jones,". `{X}` stands for X's hex
+    /// "Asmith Jones please" and "Asmith Jones,"; Tam and Uma are both verified
+    /// as "Alex Smith", as `alex` and `alexsmith`. `{X}` stands for X's hex
     /// pubkey and `{10 X}` for its first 10 characters; Gil is not a member.
     #[tokio::test]
     async fn send_tags_what_the_desktop_shows_and_refuses_the_rest() {
         let authority = Keys::generate();
         let keys: Vec<(&str, Keys)> = [
             "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R",
-            "S",
+            "S", "T", "U",
         ]
         .into_iter()
         .map(|k| (k, Keys::generate()))
@@ -2626,6 +2652,7 @@ mod tests {
         };
         let members: Vec<String> = [
             "A", "B", "C", "D", "E", "F", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R", "S",
+            "T", "U",
         ]
         .map(hex)
         .to_vec();
@@ -2651,6 +2678,8 @@ mod tests {
             verified_profile(&authority, &hex("M"), "mpark", "Lu Park"),
             verified_profile(&authority, &hex("P"), "asmith", "Pia Smith"),
             verified_profile(&authority, &hex("Q"), "qjones", "Asmith Jones"),
+            verified_profile(&authority, &hex("T"), "alex", "Alex Smith"),
+            verified_profile(&authority, &hex("U"), "alexsmith", "Alex Smith"),
         ];
         let (url, published) = members_relay(advertising(&authority), events).await;
         let client = BuzzClient::new(
@@ -2709,7 +2738,18 @@ mod tests {
             (
                 "@ada quill please review",
                 &[],
-                Err("write @Ada Quill please ({J})"),
+                Err("write @aquill or @Ada Quill please ({J})"),
+            ),
+            ("@Alex Smith hi", &["U"], Ok(&["U"])),
+            (
+                "@Alex Smith hi",
+                &[],
+                Err("to tag Alex Smith, write @alexsmith"),
+            ),
+            (
+                "@asmith jones hi",
+                &[],
+                Err("write @Pia Smith ({P}); to tag Asmith Jones, write @qjones"),
             ),
             ("@Ada Quill please ({J}) review", &[], Ok(&["J"])),
             ("@AQUILL JR", &[], Ok(&["A"])),
@@ -2723,7 +2763,7 @@ mod tests {
             (
                 "hi @Ada Quill ({B})",
                 &[],
-                Err("would not show as a tag; write @Ada Quill ({10 B})"),
+                Err("would not show as a tag; write @aquill or @Ada Quill ({10 B})"),
             ),
             (
                 "@Sam hi",
