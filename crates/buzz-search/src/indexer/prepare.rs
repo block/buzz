@@ -83,7 +83,7 @@ impl Indexer {
 
     /// `generation` with a client aimed at it, if this relay writes its
     /// mapping version.
-    fn checked(&self, generation: IndexGeneration) -> Result<Target, IndexerError> {
+    pub(super) fn checked(&self, generation: IndexGeneration) -> Result<Target, IndexerError> {
         self.index.check_prefix(&generation.index_name)?;
         if !supports_mapping_version(generation.mapping_version) {
             return Err(SearchError::Engine(format!(

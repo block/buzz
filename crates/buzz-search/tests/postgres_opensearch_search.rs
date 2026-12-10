@@ -2486,3 +2486,276 @@ async fn an_unreachable_index_registry_fails_only_opensearch_served_searches() {
     );
     index.delete().await.expect("delete index");
 }
+
+/// A series' value in `scrape`, zero while it is unrecorded.
+fn series(scrape: &metrics_exporter_prometheus::PrometheusHandle, series: &str) -> u64 {
+    scrape
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+        .map_or(0, |value| {
+            value.parse::<f64>().expect("metric value") as u64
+        })
+}
+
+/// Wait until `series` reaches `value`.
+async fn wait_for_series(
+    scrape: &metrics_exporter_prometheus::PrometheusHandle,
+    name: &str,
+    value: u64,
+) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while series(scrape, name) < value {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{name} reaches {value}"));
+}
+
+const CHECKS_COMPLETED: &str = "buzz_search_consistency_runs_total{outcome=\"completed\"}";
+const MISSING: &str = "buzz_search_consistency_mismatches_total{direction=\"missing\"}";
+const LEFT_BEHIND: &str = "buzz_search_consistency_mismatches_total{direction=\"left_behind\"}";
+
+/// An indexer that checks the index against Postgres between every pass.
+fn checking_indexer(db: &Db, index: &SearchIndex) -> Indexer {
+    Indexer::new(db.clone(), index.clone())
+        .with_new_index_settle(Duration::ZERO)
+        .with_consistency_check_interval(Duration::from_millis(1))
+}
+
+/// Wait until every community's backfill of the active generation is
+/// complete, so the check samples them.
+async fn wait_until_backfill_complete(db: &Db) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(active) = buzz_db::search_index::active(db.pool())
+                .await
+                .expect("read generations")
+            {
+                if buzz_db::search_backfill::remaining(db.pool(), active.generation)
+                    .await
+                    .expect("remaining")
+                    == 0
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("every backfill completes");
+}
+
+/// Make `community`'s events look stored an hour ago, past the check's
+/// grace period, without queueing anything.
+async fn backdate(db: &Db, community: CommunityId) {
+    sqlx::query(
+        "UPDATE events SET received_at = received_at - interval '1 hour' WHERE community_id = $1",
+    )
+    .bind(community.as_uuid())
+    .execute(db.pool())
+    .await
+    .expect("backdate events");
+}
+
+/// Remove `event`'s document from the active index behind the indexer's
+/// back, as a lost write would.
+async fn remove_document(db: &Db, community: CommunityId, event: &Event) {
+    let active = buzz_db::search_index::active(db.pool())
+        .await
+        .expect("read generations")
+        .expect("a generation is recorded");
+    let response = raw_client()
+        .delete(opensearch::DeleteParts::IndexId(
+            &active.index_name,
+            &format!("{}:{}", community.as_uuid(), event.id.to_hex()),
+        ))
+        .send()
+        .await
+        .expect("delete document");
+    assert_eq!(response.status_code().as_u16(), 200, "the document existed");
+}
+
+/// Wait until whether the index holds `event`'s document is `held`.
+async fn wait_until_held(prefix: &str, community: CommunityId, event: &Event, held: bool) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while indexed(prefix, community, event).await != held {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the index holds the document: {held}"));
+}
+
+/// A document removed from the index behind the indexer's back is found by
+/// the consistency check, counted as missing once, and queued again, so the
+/// message is searchable after the next drain. Later checks count nothing.
+/// Mutation: queue nothing in `search_consistency::queue_repairs` → RED (the
+/// message never becomes searchable again).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_consistency_check_restores_a_missing_document() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    let community = search_suite::mk_community(db.pool(), "missing.example").await;
+    let keys = Keys::generate();
+    let lost = message(&keys, "checkword lost");
+    let kept = message(&keys, "checkword kept");
+    for event in [&lost, &kept] {
+        db.insert_event(Scope::Home(community), event)
+            .await
+            .expect("insert");
+    }
+    let task = tokio::spawn(checking_indexer(&db, &index).run());
+    wait_until_indexed(&db, &index).await;
+    wait_until_backfill_complete(&db).await;
+    backdate(&db, community).await;
+    remove_document(&db, community, &lost).await;
+
+    wait_for_series(&scrape, MISSING, 1).await;
+    wait_until_held(&prefix, community, &lost, true).await;
+    index.refresh().await.expect("refresh");
+    let service = SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        index.clone(),
+    )
+    .with_index_registry(db.search_index_store());
+    let mut found = find(&service, community, "checkword").await;
+    found.sort();
+    let mut expected = vec![*lost.id.as_bytes(), *kept.id.as_bytes()];
+    expected.sort();
+    assert_eq!(found, expected, "the lost message is searchable again");
+
+    // A check after the repair finds nothing more.
+    let completed = series(&scrape, CHECKS_COMPLETED);
+    wait_for_series(&scrape, CHECKS_COMPLETED, completed + 1).await;
+    assert_eq!(series(&scrape, MISSING), 1, "the mismatch is counted once");
+    assert_eq!(series(&scrape, LEFT_BEHIND), 0);
+    assert!(series(&scrape, "buzz_search_consistency_checked_documents_total") >= 4);
+
+    task.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// A document left in the index after its message was deleted in Postgres,
+/// with no change queued, is found by the consistency check, counted as
+/// left behind once, and removed by the next drain.
+/// Mutation: never call `check_consistency` in `Indexer::run` → RED (nothing
+/// is counted and the document stays).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_consistency_check_removes_a_document_left_behind() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    let community = search_suite::mk_community(db.pool(), "left-behind.example").await;
+    let keys = Keys::generate();
+    let doomed = message(&keys, "checkword doomed");
+    let kept = message(&keys, "checkword kept");
+    for event in [&doomed, &kept] {
+        db.insert_event(Scope::Home(community), event)
+            .await
+            .expect("insert");
+    }
+    let task = tokio::spawn(checking_indexer(&db, &index).run());
+    wait_until_indexed(&db, &index).await;
+    wait_until_backfill_complete(&db).await;
+    backdate(&db, community).await;
+    // Deleted half an hour ago, as if its outbox row had been lost.
+    sqlx::query(
+        "UPDATE events SET deleted_at = now() - interval '30 minutes' \
+         WHERE community_id = $1 AND id = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(doomed.id.as_bytes().as_slice())
+    .execute(db.pool())
+    .await
+    .expect("delete behind the indexer's back");
+    assert!(indexed(&prefix, community, &doomed).await);
+
+    wait_for_series(&scrape, LEFT_BEHIND, 1).await;
+    wait_until_held(&prefix, community, &doomed, false).await;
+    assert!(indexed(&prefix, community, &kept).await);
+
+    let completed = series(&scrape, CHECKS_COMPLETED);
+    wait_for_series(&scrape, CHECKS_COMPLETED, completed + 1).await;
+    assert_eq!(
+        series(&scrape, LEFT_BEHIND),
+        1,
+        "the mismatch is counted once"
+    );
+    assert_eq!(series(&scrape, MISSING), 0);
+
+    task.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// A community whose backfill of the active generation is incomplete is not
+/// checked: its stored messages may not be queued yet, so a document it
+/// lacks is not reported missing or queued. A complete community is.
+/// Mutation: drop the backfill check in `search_consistency::sample` → RED
+/// (the incomplete community's document is counted and queued).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_consistency_check_skips_a_community_still_backfilling() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    let complete = search_suite::mk_community(db.pool(), "complete.example").await;
+    let backfilling = search_suite::mk_community(db.pool(), "backfilling.example").await;
+    let keys = Keys::generate();
+    let complete_lost = message(&keys, "checkword complete");
+    let backfilling_lost = message(&keys, "checkword backfilling");
+    db.insert_event(Scope::Home(complete), &complete_lost)
+        .await
+        .expect("insert");
+    db.insert_event(Scope::Home(backfilling), &backfilling_lost)
+        .await
+        .expect("insert");
+    // No backfill runs, so neither community's completes on its own.
+    let flags = LiveIndexerFlags::new();
+    flags.backfill.store(false, Ordering::SeqCst);
+    let task = tokio::spawn(checking_indexer(&db, &index).with_flags(flags).run());
+    wait_until_indexed(&db, &index).await;
+    sqlx::query(
+        "INSERT INTO search_backfill (community_id, completed_at, generation) \
+         VALUES ($1, now(), $2)",
+    )
+    .bind(complete.as_uuid())
+    .bind(active_generation(&db).await)
+    .execute(db.pool())
+    .await
+    .expect("complete one backfill");
+    for (community, event) in [(complete, &complete_lost), (backfilling, &backfilling_lost)] {
+        backdate(&db, community).await;
+        remove_document(&db, community, event).await;
+    }
+
+    wait_for_series(&scrape, MISSING, 1).await;
+    wait_until_held(&prefix, complete, &complete_lost, true).await;
+    // Two more checks, each sampling both communities.
+    let completed = series(&scrape, CHECKS_COMPLETED);
+    wait_for_series(&scrape, CHECKS_COMPLETED, completed + 2).await;
+    assert_eq!(
+        series(&scrape, MISSING),
+        1,
+        "the community still backfilling was reported"
+    );
+    assert!(!indexed(&prefix, backfilling, &backfilling_lost).await);
+    assert!(queued_events(&db).await.is_empty());
+
+    task.abort();
+    index.delete().await.expect("delete index");
+}

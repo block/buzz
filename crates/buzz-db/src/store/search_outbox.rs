@@ -1175,8 +1175,9 @@ async fn claim_batch_inner(
 }
 
 /// Read the current state of each live, searchable queued event, with the
-/// text of its latest live edit in place of its own.
-async fn read_documents(
+/// text of its latest live edit in place of its own. An event it leaves out
+/// is one the index must not hold.
+pub(crate) async fn read_documents(
     tx: &mut CommunityTx,
     queued: &std::collections::BTreeMap<[u8; 32], DateTime<Utc>>,
 ) -> Result<Vec<SearchDocument>> {
@@ -1321,7 +1322,7 @@ pub struct PromoteOutboxStatus {
 /// writer pool. Clone is cheap.
 #[derive(Debug, Clone)]
 pub struct SearchOutboxStore {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
 }
 
 impl crate::Db {
@@ -1341,9 +1342,9 @@ impl crate::Db {
 /// floor (`min_connections` 0), so idle connections close once the pool's
 /// reaper finds them past their max lifetime or idle timeout, and allows
 /// `workers + 2`: one per drain worker, one for the lease holder's queries
-/// between drains (generation reads, backfill, parked retries and gauges),
-/// and one for the outbox depth sampler. Only the lease holder uses it, so
-/// on every other relay it stays empty.
+/// between drains (generation reads, backfill, parked retries, consistency
+/// checks and gauges), and one for the outbox depth sampler. Only the lease
+/// holder uses it, so on every other relay it stays empty.
 #[derive(Debug, Clone)]
 pub struct SearchIndexerPool {
     pub(crate) pool: PgPool,
