@@ -2332,6 +2332,7 @@ async fn a_diagnostic_validation_answers_with_the_row_as_it_is_now() {
         .run_batch(&*definition, &claim, &limits())
         .await
         .expect("batch");
+    let evaluated = row(&store, &definition).await.generation;
 
     let (entered, release) = definition.hold_next_validation();
     let request = op();
@@ -2350,14 +2351,16 @@ async fn a_diagnostic_validation_answers_with_the_row_as_it_is_now() {
 
     let checked = running.await.expect("join").expect("check");
     assert!(
-        matches!(&checked, Audited::Fresh(Checked::Success(current)) if current.state == BackfillState::Paused),
+        matches!(&checked, Audited::Fresh(Checked::Success(current))
+            if current.state == BackfillState::Paused && current.generation != evaluated),
         "{checked:?}"
     );
-    // The audit keeps the state the callback evaluated.
+    // The audit keeps the state and generation the callback evaluated.
     let rows = audit(&pool, &request).await;
+    assert_eq!(rows.len(), 1);
     assert_eq!(
-        (rows[0].2.as_deref(), rows[0].3.as_deref()),
-        (Some("validating"), Some("paused"))
+        (rows[0].2.as_deref(), rows[0].3.as_deref(), rows[0].4),
+        (Some("validating"), Some("validating"), Some(evaluated))
     );
 
     // An inconclusive check is the latest one shown.
@@ -2387,6 +2390,60 @@ async fn a_diagnostic_validation_answers_with_the_row_as_it_is_now() {
             Some("another validation of this backfill is running")
         ))
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_retry_of_a_running_validation_answers_without_waiting() {
+    let (store, pool) = setup(5).await;
+    let definition = Arc::new(Items::new("test.items", 10));
+    let claim = started(&store, &definition, "w1").await;
+    store
+        .run_batch(&*definition, &claim, &limits())
+        .await
+        .expect("batch");
+
+    let (entered, release) = definition.hold_next_validation();
+    let request = op();
+    let running = {
+        let store = store.clone();
+        let definition = Arc::clone(&definition);
+        tokio::spawn(async move { store.check(&*definition, &limits(), &request).await })
+    };
+    entered.await.expect("validation entered");
+
+    // The retry answers while the first callback still runs, well inside
+    // the writer's lock timeout, and does not run the callback again.
+    let retry = tokio::time::timeout(
+        Duration::from_secs(2),
+        store.check(&*definition, &limits(), &request),
+    )
+    .await
+    .expect("retry answers without waiting")
+    .expect("check");
+    assert!(
+        matches!(&retry, Audited::Fresh(Checked::CurrentState { reason, .. }) if reason.contains("another validation")),
+        "{retry:?}"
+    );
+    assert_eq!(definition.validations(), 1);
+
+    release.send(()).expect("release");
+    assert!(matches!(
+        running.await.expect("join").expect("check"),
+        Audited::Fresh(Checked::Success(_))
+    ));
+    // A later retry replays the settled outcome.
+    assert!(matches!(
+        store
+            .check(&*definition, &limits(), &request)
+            .await
+            .expect("check"),
+        Audited::Replayed(Checked::Success(_))
+    ));
+    assert_eq!(definition.validations(), 1);
+    let rows = audit(&pool, &request).await;
+    let outcomes: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
+    assert_eq!(outcomes, ["current_state", "success"]);
 }
 
 #[tokio::test]

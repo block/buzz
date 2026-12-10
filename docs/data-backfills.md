@@ -561,8 +561,11 @@ recorded outcome with `replayed: true` and writes nothing. Any other use
 answers `reused`, with the requested row, and is audited as a `reused` row. A
 `current_state` validation does not settle its request, so a retry runs
 validation again. Uses of one request ID are serial: each takes a per-request
-advisory lock before any other lock and holds it until it commits, so the
-first use records its identity before a concurrent one can read it.
+advisory lock before it reads the ID's owner and holds it until it commits, so
+the first use records its identity before a concurrent one can read it. The
+lock is held only briefly. A validation takes it after its callback, to write
+its audit row, so a retry of a running validation answers `current_state` at
+once instead of waiting for the callback.
 
 Validation, diagnostic or the worker's, holds a per-ID advisory lock from
 before the definition's callback until its result commits, and runs the
@@ -571,8 +574,9 @@ busy, a row that never started, an error, or the step timeout answers
 `current_state`. A worker whose validation finds the lock busy leaves that
 backfill for one idle interval and keeps working on the others. A diagnostic
 result writes only its audit row; the row's `validation_*` columns belong to
-the worker's completing validation. Its audit row keeps the state the callback
-evaluated, and its answer carries the row as it is when the result commits.
+the worker's completing validation. Its audit row keeps the state and
+generation the callback evaluated, and its answer carries the row as it is
+when the result commits.
 
 Requests that fail operator authorization are recorded by the access log, not
 in `backfill_audit`: an unauthenticated caller must not be able to write rows.

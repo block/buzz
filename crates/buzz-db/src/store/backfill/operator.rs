@@ -108,13 +108,12 @@ pub enum Checked {
     Missing,
 }
 
-/// The latest diagnostic validation of one backfill that produced a result,
-/// from its audit row.
+/// The latest diagnostic validation of one backfill, from its audit row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LatestCheck {
-    /// `success` or `failure`.
+    /// `success`, `failure`, or an inconclusive `current_state`.
     pub outcome: String,
-    /// Bounded diagnostic of a failure.
+    /// Bounded diagnostic of a failure, or why there is no result.
     pub detail: Option<String>,
     /// When it was recorded.
     pub at: DateTime<Utc>,
@@ -182,6 +181,24 @@ impl Rebuild for Control {
                 )))
             }
         })
+    }
+}
+
+impl Checked {
+    /// The same outcome over `row`.
+    fn with_row(self, row: BackfillRecord) -> Self {
+        match self {
+            Self::Success(_) => Self::Success(row),
+            Self::Failure { diagnostic, .. } => Self::Failure {
+                current: row,
+                diagnostic,
+            },
+            Self::CurrentState { reason, .. } => Self::CurrentState {
+                current: row,
+                reason,
+            },
+            Self::Missing => Self::Missing,
+        }
     }
 }
 
@@ -305,6 +322,16 @@ async fn append(
     }
 }
 
+/// Take the advisory lock for `request`'s ID until the current transaction
+/// ends.
+async fn lock_request(conn: &mut PgConnection, request: &OperatorRequest) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("buzz.backfill.request:{}", request.request_id))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// The advisory lock key that serializes validation of one backfill.
 fn validation_lock_key(id: &BackfillId) -> String {
     format!("buzz.backfill.validation:{}", id.as_str())
@@ -347,17 +374,15 @@ impl BackfillStore {
     /// request first takes the advisory lock for its request ID until the
     /// transaction ends. Uses of one ID are then serial: the first commits its
     /// audit row before any other reads the ID's owner. Every operator
-    /// transaction takes this lock before any row or validation lock.
+    /// transaction takes this lock before any row lock and holds it only
+    /// briefly; a validation takes it after its callback (see `check`).
     pub(super) async fn begin(
         &self,
         request: Option<&OperatorRequest>,
     ) -> Result<Transaction<'static, Postgres>> {
         let mut tx = self.pool.begin().await?;
         if let Some(request) = request {
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(format!("buzz.backfill.request:{}", request.request_id))
-                .execute(&mut *tx)
-                .await?;
+            lock_request(&mut tx, request).await?;
         }
         Ok(tx)
     }
@@ -520,11 +545,14 @@ impl BackfillStore {
     ///
     /// The backfill's validation lock is held from before the callback until
     /// the audit row commits, so no two validations of one backfill overlap,
-    /// diagnostic or the worker's. It never claims the row and writes nothing
-    /// but the audit row. A row that never started, another validation in
+    /// diagnostic or the worker's. The callback runs without the request
+    /// lock: a retry of a running validation fails the validation lock and
+    /// answers at once. The request lock is taken only to audit the outcome.
+    /// It never claims the row and writes nothing but the audit row. A row that never started, another validation in
     /// progress, a step error or a timeout returns [`Checked::CurrentState`],
     /// which does not settle the request. A settled request replays its
-    /// outcome.
+    /// outcome. The audit records the state and generation the callback
+    /// evaluated; the answer shows the row as it is now.
     pub async fn check<B: Backfill>(
         &self,
         definition: &B,
@@ -533,7 +561,11 @@ impl BackfillStore {
     ) -> Result<Audited<Checked>> {
         let id = definition.id();
         let action = OperatorAction::Validate;
-        let mut tx = self.begin(Some(request)).await?;
+        // No request lock until the outcome is audited, so a retry of this
+        // request answers while the callback runs. Admission comes after the
+        // validation lock: an outcome that an earlier holder committed
+        // replays instead of running the callback again.
+        let mut tx = self.pool.begin().await?;
         set_statement_timeout(&mut tx, limits.validation_timeout).await?;
         let locked = try_validation_lock(&mut tx, id).await?;
         let mut tx = match self.admit(tx, request, action, id).await? {
@@ -542,7 +574,7 @@ impl BackfillStore {
         };
         let Some(current) = read_row(&mut tx, id).await? else {
             return self
-                .settle(tx, Some(request), action, id, None, Checked::Missing)
+                .record_check(tx, request, id, None, Checked::Missing)
                 .await;
         };
         let prior = Some(current.state);
@@ -552,24 +584,18 @@ impl BackfillStore {
         };
         if !locked {
             let checked = no_result(current, "another validation of this backfill is running");
-            return self
-                .settle(tx, Some(request), action, id, prior, checked)
-                .await;
+            return self.record_check(tx, request, id, prior, checked).await;
         }
         if current.started_at.is_none() {
             let checked = no_result(current, "not started: no bound to validate");
-            return self
-                .settle(tx, Some(request), action, id, prior, checked)
-                .await;
+            return self.record_check(tx, request, id, prior, checked).await;
         }
         let bound: Option<B::Position> = match decode(current.upper_bound.as_ref(), "bound") {
             Ok(bound) => bound,
             Err(error) => {
                 let reason = format!("validation did not finish: {}", error.diagnostic);
                 let checked = no_result(current, &reason);
-                return self
-                    .settle(tx, Some(request), action, id, prior, checked)
-                    .await;
+                return self.record_check(tx, request, id, prior, checked).await;
             }
         };
         let mut tx = BackfillTx { tx };
@@ -578,42 +604,60 @@ impl BackfillStore {
             validate_read_only(&mut tx, definition, bound.as_ref()),
         )
         .await;
-        let verdict = match verdict {
-            Ok(verdict) => verdict?,
+        let (tx, checked) = match verdict {
+            Ok(verdict) => {
+                let checked = match verdict? {
+                    Ok(Validation::Holds) => Checked::Success(current),
+                    Ok(Validation::Violated(why)) => Checked::Failure {
+                        current,
+                        diagnostic: bounded(why),
+                    },
+                    Err(error) => no_result(
+                        current,
+                        &format!("validation did not finish: {}", error.diagnostic),
+                    ),
+                };
+                (tx.tx, checked)
+            }
             Err(_) => {
                 // The interrupted transaction cannot continue. Record the
                 // timeout on a new one: it settles nothing, so it needs no
-                // validation lock. A use of this request ID that committed
-                // meanwhile answers instead.
+                // validation lock.
                 drop(tx);
-                let tx = self.begin(Some(request)).await?;
-                let mut tx = match self.admit(tx, request, action, id).await? {
-                    Admission::Proceed(tx) => tx,
-                    Admission::Done(done) => return Ok(*done),
-                };
-                let latest = read_row(&mut tx, id).await?.unwrap_or(current);
-                let checked = no_result(latest, "validation exceeded its time bound");
-                return self
-                    .settle(tx, Some(request), action, id, prior, checked)
-                    .await;
+                let checked = no_result(current, "validation exceeded its time bound");
+                (self.pool.begin().await?, checked)
             }
         };
-        // The audit keeps the state the callback evaluated; the answer shows
-        // the row as it is now, after any control that ran meanwhile.
-        let latest = read_row(&mut tx.tx, id).await?.unwrap_or(current);
-        let checked = match verdict {
-            Ok(Validation::Holds) => Checked::Success(latest),
-            Ok(Validation::Violated(why)) => Checked::Failure {
-                current: latest,
-                diagnostic: bounded(why),
-            },
-            Err(error) => no_result(
-                latest,
-                &format!("validation did not finish: {}", error.diagnostic),
-            ),
+        self.record_check(tx, request, id, prior, checked).await
+    }
+
+    /// Audit a validation's outcome for `request` and commit. It takes the
+    /// request lock now, after the validation lock; nothing waits for a
+    /// validation lock, so the order cannot deadlock. The audit row records
+    /// the row the callback evaluated; the answer shows the row as it is now,
+    /// after any control that ran meanwhile.
+    async fn record_check(
+        &self,
+        mut tx: Transaction<'static, Postgres>,
+        request: &OperatorRequest,
+        id: &BackfillId,
+        prior: Option<BackfillState>,
+        checked: Checked,
+    ) -> Result<Audited<Checked>> {
+        let action = OperatorAction::Validate;
+        lock_request(&mut tx, request).await?;
+        let mut tx = match self.admit(tx, request, action, id).await? {
+            Admission::Proceed(tx) => tx,
+            Admission::Done(done) => return Ok(*done),
         };
-        self.settle(tx.tx, Some(request), action, id, prior, checked)
-            .await
+        let latest = read_row(&mut tx, id).await?;
+        let audited = self
+            .settle(tx, Some(request), action, id, prior, checked)
+            .await?;
+        Ok(match (audited, latest) {
+            (Audited::Fresh(checked), Some(latest)) => Audited::Fresh(checked.with_row(latest)),
+            (audited, _) => audited,
+        })
     }
 
     /// The latest diagnostic validation for each of `ids` that has one:
