@@ -634,10 +634,11 @@ async fn the_subject_limit_counts_judged_objects() {
 async fn decision_reads_current_runs_by_bound_subject() {
     let (state, tenant, keys, subject) = fixture().await;
     let merge = "d".repeat(40);
-    let at = |seq: i64, detail: serde_json::Value| {
+    let stranger = Keys::generate();
+    let by = |signer: &Keys, seq: i64, detail: serde_json::Value| {
         let state = state.clone();
         let community = *tenant.community().as_uuid();
-        let actor = keys.public_key().to_bytes().to_vec();
+        let actor = signer.public_key().to_bytes().to_vec();
         async move {
             sqlx::query(
                 "INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,detail)
@@ -652,6 +653,7 @@ async fn decision_reads_current_runs_by_bound_subject() {
             .unwrap();
         }
     };
+    let at = |seq, detail| by(&keys, seq, detail);
     let run = |context, run, status| {
         let mut e = Evidence {
             context,
@@ -683,6 +685,14 @@ async fn decision_reads_current_runs_by_bound_subject() {
     }
     at(6, run(CheckContext::Merge, 1, Passed)).await;
     at(7, run(CheckContext::Merge, 2, Failed)).await;
+    // A newer run at a stale base is another subject's run, so it cannot
+    // outrank the current run at this base.
+    at(8, run(CheckContext::Target, 2, Passed)).await;
+    let mut stale = run(CheckContext::Target, 3, Passed);
+    stale["base"] = "e".repeat(40).into();
+    at(9, stale).await;
+    // A key outside the trusted producers is not read at all.
+    by(&stranger, 10, run(CheckContext::Commit, 9, Passed)).await;
     let mut tx = state
         .db
         .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
@@ -721,9 +731,9 @@ async fn decision_reads_current_runs_by_bound_subject() {
                 .unwrap();
         seqs.push(rows.iter().map(|r| r.seq - 200000).collect::<Vec<_>>());
     }
-    assert_eq!(seqs, [vec![4], vec![7], vec![]]);
+    assert_eq!(seqs, [vec![4], vec![7], vec![8]]);
     // Without signed runs the stored version 1 row is read verbatim.
-    sqlx::query("DELETE FROM audit_log WHERE community_id=$1 AND seq BETWEEN 200002 AND 200007")
+    sqlx::query("DELETE FROM audit_log WHERE community_id=$1 AND seq BETWEEN 200002 AND 200010")
         .bind(tenant.community().as_uuid())
         .execute(state.db.pool())
         .await

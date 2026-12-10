@@ -72,6 +72,17 @@ pub enum CheckStatus {
     Failed,
 }
 
+impl CheckStatus {
+    /// The wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// Largest signed run: the largest integer every JSON reader holds exactly.
 pub const MAX_CHECK_RUN: u64 = (1 << 53) - 1;
 
@@ -370,6 +381,9 @@ mod tests {
                 CheckStatus::Passed,
                 CheckStatus::Failed,
             ] {
+                // The SQL compares wire names, so they track serde.
+                assert_eq!(serde_json::json!(status), status.as_str());
+                assert_eq!(serde_json::json!(context), context.as_str());
                 subjects.push(run(context, 1, status));
             }
         }

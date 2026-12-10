@@ -198,16 +198,14 @@ pub async fn prepare(
     if replay {
         return Ok((evidence, None));
     }
-    {
-        let now: i64 =
-            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
-                .fetch_one(tx.conn())
-                .await?;
-        let timestamp = i64::try_from(event.created_at.as_secs())
-            .map_err(|_| DbError::InvalidData("invalid evidence time".into()))?;
-        if now.abs_diff(timestamp) > 120 {
-            return Err(DbError::InvalidData("invalid: stale evidence".into()));
-        }
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(tx.conn())
+            .await?;
+    let timestamp = i64::try_from(event.created_at.as_secs())
+        .map_err(|_| DbError::InvalidData("invalid evidence time".into()))?;
+    if now.abs_diff(timestamp) > 120 {
+        return Err(DbError::InvalidData("invalid: stale evidence".into()));
     }
     if let EvidenceBody::CheckRun { name, run, status } = &evidence.body {
         // The statuses this producer already recorded for this run of the
@@ -240,13 +238,8 @@ pub async fn prepare(
         .bind(run.to_string())
         .fetch_all(tx.conn())
         .await?;
-        let wire = |s: CheckStatus| match s {
-            CheckStatus::Pending => "pending",
-            CheckStatus::Passed => "passed",
-            CheckStatus::Failed => "failed",
-        };
         let terminal = recorded.iter().find(|s| *s != "pending");
-        if recorded.iter().any(|s| s == wire(*status))
+        if recorded.iter().any(|s| s == status.as_str())
             || (*status == CheckStatus::Pending && terminal.is_some())
         {
             return Ok((evidence, None));
