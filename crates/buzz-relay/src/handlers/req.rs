@@ -2540,6 +2540,19 @@ mod tests {
         filter_to_query_params(filter, channel_id, community, &test_relay())
     }
 
+    /// A live mention read is served by a proved replica with no writer
+    /// recheck (`Db::query_events_live_history`). That is sound only while no
+    /// mention kind can return repository rows, so none may get a reader.
+    #[test]
+    fn mention_kinds_get_no_repository_reader() {
+        for kind in crate::subscription::ADDRESSED_KINDS {
+            assert!(
+                git_metadata_reader(Some(&[i32::from(kind)]), &[0; 32], None).is_none(),
+                "mention kind {kind} can return repository rows"
+            );
+        }
+    }
+
     /// Each channel pin on a history query maps to the scope that names it.
     #[test]
     fn channel_scoped_query_names_every_key_it_reads() {
