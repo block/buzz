@@ -168,7 +168,10 @@ when you'd want it to.
 Land steps use their own `schema_version` (**4**,
 `LAND_SCHEMA_VERSION` in `src/git_land.rs`). The signature facts cover
 each ref's gained commits (`new ^old`), including all reachable commits
-when a ref is created. The signature walk budget is 10,000 entries per ref.
+when a ref is created. The relay budgets 10,000 commit entries per ref
+and 50,000 across the push's per-ref walks. A later ref whose gained
+history exceeds the remaining allowance has `walk_complete: false`.
+Earlier completed walks keep their coverage.
 
 - `commits_verified { push, git_ref, commits }` carries one object
   outcome for each observed commit. Each value is tagged by `type` and

@@ -389,7 +389,12 @@ documented as unsupported:
 - Imported history and history from before the upgrade have no receipts, so
   their committers are not excluded from review
   ([Receipts](#receipts)). Reviewer checks walk the commits gained by each
-  updated ref. Signature coverage has a 10,000-entry walk budget per ref.
+  updated ref. The walk budget is 10,000 commit entries per ref and
+  50,000 across a push's per-ref walks. Each ref gets the smaller of its
+  own limit and the push budget remaining when it is processed. A walk
+  that exceeds its allowance is incomplete and consumes that allowance.
+  Later refs that gain commits are incomplete if the remaining budget
+  cannot cover them. Earlier completed walks retain their coverage.
   An incomplete walk or unreadable object withholds independent approval
   credit for that ref and denies when signed commits are required. A newly
   created ref brings its whole reachable history into scope. A large
