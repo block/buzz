@@ -95,7 +95,7 @@ The owner is the key in the agent's `auth` tag, which the relay records the firs
 Delegation does not change the owner; the relay records a binding and signs a receipt.
 
 There are two roles: `admin` and `use`.
-An agent has at most one live binding per role in a community.
+An agent has one non-retired (active or suspended) binding per role in a community.
 One group MAY hold both roles, and one group MAY hold roles on many agents.
 The relay only stores the role; what each role allows is for the agent's host to enforce.
 
@@ -152,7 +152,7 @@ Refusals carry an `error` code:
 | Status | Code | Meaning |
 |---|---|---|
 | 403 | `not_agent_owner` | The signer is not the agent's recorded owner |
-| 403 | `group_unavailable` | The group is missing, archived or deleted, or the binding is suspended |
+| 403 | `group_unavailable` | The group is missing, archived or deleted |
 | 404 | `binding_not_found` | No binding of this agent, role and group has the named id |
 | 409 | `binding_conflict` | The role is bound to another group |
 
@@ -176,12 +176,19 @@ Only the relay may publish kind `39011`.
     ["rev", "1"],
     ["creator", "<owner pubkey>"],
     ["e", "<request id>"],
+    ["ref", "<opaque reference>"],
     ["-"]
   ]
 }
 ```
 
+`creator` is the signer of the kind `24246` request, which is the agent's recorded owner.
+For a personal agent, that is the person who runs it.
+For an agent run by a hosting service, it is the host's owner key, not the person who asked the host for the agent.
+`e` is the request that created the binding, and `ref` is that request's `ref`, present only when it had one.
+
 Community members read one role with `{"kinds":[39011],"#d":["<agent pubkey>:<role>"]}`, an agent's roles with `#p`, and a group's bindings with `{"kinds":[39011],"#a":["39000:<relay pubkey>:<group id>"]}`.
+A `#a` read also returns retired receipts until their role is refilled, so readers MUST check `state`.
 Verifiers SHOULD check the signature against the relay's NIP-11 `self` key.
 
 ### Lifecycle

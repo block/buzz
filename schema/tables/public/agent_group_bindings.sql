@@ -1,7 +1,9 @@
 -- ── Agent group bindings ──────────────────────────────────────────────────────
 -- The relay's record of a role (`admin` or `use`) that an agent's NIP-OA owner
 -- (`users.agent_owner_pubkey`) delegated to a group (NIP-OA, "Delegation").
--- `creator_pubkey` is the owner that signed the request. `state` moves to
+-- `creator_pubkey` signed the kind:24246 request, so it is the agent's recorded
+-- owner: the person who runs a personal agent, or an agent host's owner key,
+-- not the person who asked the host for the agent. `state` moves to
 -- `suspended` when the group is archived, back to `active` when it is
 -- restored, and to `retired` when the group is deleted or the owner retires
 -- the binding. Each change increments `rev` and replaces the kind:39011
@@ -20,7 +22,6 @@ CREATE TABLE agent_group_bindings (
     creator_pubkey   BYTEA       NOT NULL CHECK (length(creator_pubkey) = 32),
     request_event_id BYTEA       NOT NULL CHECK (length(request_event_id) = 32),
     ref              TEXT        CHECK (length(ref) BETWEEN 1 AND 256),
-    workload_subject TEXT,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (community_id, binding_id)

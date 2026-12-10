@@ -605,7 +605,7 @@ fn receipt_tags(
     let binding_id = binding.binding_id.to_string();
     let creator = hex::encode(&binding.creator_pubkey);
     let request = hex::encode(&binding.request_event_id);
-    [
+    let mut tags = vec![
         vec!["d", address],
         vec!["p", agent.as_str()],
         vec!["a", group.as_str()],
@@ -615,14 +615,17 @@ fn receipt_tags(
         vec!["rev", rev.as_str()],
         vec!["creator", creator.as_str()],
         vec!["e", request.as_str()],
-        vec!["-"],
-    ]
-    .into_iter()
-    .map(|parts| {
-        Tag::parse(parts)
-            .map_err(|e| DbError::InvalidData(format!("failed to build kind:39011 tag: {e}")))
-    })
-    .collect()
+    ];
+    if let Some(reference) = &binding.reference {
+        tags.push(vec!["ref", reference.as_str()]);
+    }
+    tags.push(vec!["-"]);
+    tags.into_iter()
+        .map(|parts| {
+            Tag::parse(parts)
+                .map_err(|e| DbError::InvalidData(format!("failed to build kind:39011 tag: {e}")))
+        })
+        .collect()
 }
 
 impl crate::Db {

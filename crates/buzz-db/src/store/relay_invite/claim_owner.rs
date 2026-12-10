@@ -81,7 +81,7 @@ pub(super) async fn persist_claim_owner(
         .rows_affected();
     }
     let link_created =
-        crate::user::write_personal_owner_in_transaction(tx, &claimant_bytes, &owner_bytes).await?;
+        crate::user::write_agent_owner_in_transaction(tx, &claimant_bytes, &owner_bytes).await?;
     Ok(OwnerPersistence {
         link_created,
         users_created,

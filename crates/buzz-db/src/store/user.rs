@@ -415,14 +415,14 @@ async fn set_agent_owner_with_operation(
         "agent owner user",
     )
     .await?;
-    let linked = write_personal_owner_in_transaction(&mut tx, agent_pubkey, owner_pubkey).await?;
+    let linked = write_agent_owner_in_transaction(&mut tx, agent_pubkey, owner_pubkey).await?;
     tx.commit().await?;
     Ok(linked)
 }
 
-/// Record the first personal owner and its side effects under the admission lock.
+/// Record an agent's first owner and its side effects under the admission lock.
 /// Callers validate the claim and ensure both users exist before writing.
-pub(super) async fn write_personal_owner_in_transaction(
+pub(super) async fn write_agent_owner_in_transaction(
     tx: &mut CommunityTx,
     agent_pubkey: &[u8],
     owner_pubkey: &[u8],

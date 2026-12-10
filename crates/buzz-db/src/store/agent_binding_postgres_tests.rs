@@ -233,6 +233,7 @@ fn assert_receipt_of(f: &Fixture, receipt: &nostr::Event, binding: &AgentGroupBi
     ] {
         assert_eq!(tag(receipt, name), Some(value), "{name}");
     }
+    assert_eq!(tag(receipt, "ref"), binding.reference.as_deref());
     assert!(receipt.tags.iter().any(|t| t.kind().to_string() == "-"));
 }
 
@@ -474,6 +475,22 @@ async fn archive_restore_and_delete_move_the_groups_bindings() {
         bystander_receipt
     );
     assert!(applied(f.bind(&agent, BindingRole::Admin, other).await).2);
+}
+
+/// The owner retires a binding while its group is archived, and restoring the
+/// group leaves it retired.
+/// Mutation: retire only active bindings in `retire_agent_binding` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_owner_retires_a_suspended_binding() {
+    let f = fixture().await;
+    let agent = f.owned_agent().await;
+    let (bound, _, _) = applied(f.bind(&agent, BindingRole::Admin, f.group).await);
+    f.set_archived(true).await;
+    let (retired, receipt, changed) = applied(f.retire(&bound).await);
+    assert_eq!((retired.state, changed), (BindingState::Retired, true));
+    assert_receipt_of(&f, &receipt, &retired);
+    assert!(f.set_archived(false).await.is_empty());
 }
 
 /// A bind waits for an archive that holds the group row, then sees it.

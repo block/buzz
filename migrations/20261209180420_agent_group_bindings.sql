@@ -17,7 +17,6 @@ CREATE TABLE agent_group_bindings (
     creator_pubkey   BYTEA       NOT NULL CHECK (length(creator_pubkey) = 32),
     request_event_id BYTEA       NOT NULL CHECK (length(request_event_id) = 32),
     ref              TEXT        CHECK (length(ref) BETWEEN 1 AND 256),
-    workload_subject TEXT,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (community_id, binding_id)
