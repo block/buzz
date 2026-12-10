@@ -669,6 +669,19 @@ async fn actor_owns_any_owner_agent(
 /// (for a person) any agent, are refused on a DM.
 const DM_MEMBERSHIP_REFUSAL: &str = "DM members change only through kind:41011";
 
+/// Kinds the pre-storage archive gate does not decide.
+/// 9002 (and Solo 9050) persist through row-lock paths that re-read the
+/// channel after this gate, so a resend racing the first commit is a
+/// duplicate, not a refusal. 9008 is the owner-only destructive lifecycle
+/// end-state: deleting must be possible while archived, or an archived
+/// listed channel can never release its name.
+///
+/// `9050` is inert at Gate A (`is_admin_kind` is `9000..=9022`); it is listed
+/// so this set and Gate B's cannot drift.
+pub(crate) fn archive_gate_exempt(kind: u32) -> bool {
+    matches!(kind, 9002 | 9050 | 9008)
+}
+
 /// Validate an admin kind event BEFORE storage.
 pub async fn validate_admin_event(
     tenant: &TenantContext,
@@ -722,16 +735,16 @@ pub async fn validate_admin_event(
     let actor_bytes = event.pubkey.to_bytes().to_vec();
 
     // Reject mutations on archived channels, except a member leaving by
-    // themselves (still subject to the last-owner rule). kind:9002 is not
-    // checked here: its atomic write decides the archive state under the
-    // channel row lock, after its duplicate check, so a resend that races
-    // the first commit is a duplicate and not a refusal.
+    // themselves (still subject to the last-owner rule). Kinds in
+    // `archive_gate_exempt` are not checked here: 9002/9050 decide the archive
+    // state under the channel row lock after their duplicate check, and 9008
+    // must reach its owner check so an archived channel can be deleted.
     let channel = state
         .db
         .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|_| anyhow::anyhow!("channel not found"))?;
-    if kind != 9002 && channel.archived_at.is_some() && !is_self_departure(event) {
+    if !archive_gate_exempt(kind) && channel.archived_at.is_some() && !is_self_departure(event) {
         return Err(anyhow::anyhow!("channel is archived"));
     }
     // A DM is identified by its people, so people join it only through

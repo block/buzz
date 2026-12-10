@@ -9,7 +9,7 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
 
 use crate::handlers::group_state_postgres_tests::{community, create_channel, http_auth, state};
-use crate::handlers::ingest::ingest_event;
+use crate::handlers::ingest::{ingest_event, IngestError};
 use crate::state::AppState;
 
 /// Ingest a kind 9 message from `keys` in `channel_id`.
@@ -55,6 +55,219 @@ async fn row_state(state: &AppState, tenant: &TenantContext, id: &Event) -> (boo
         None => (false, false),
         Some(deleted_at) => (true, deleted_at.is_some()),
     }
+}
+
+/// A kind:9008 DELETE_GROUP for `channel_id`, signed by `keys`.
+fn delete_group(keys: &Keys, channel_id: Uuid) -> Event {
+    EventBuilder::new(Kind::Custom(9008), "")
+        .tags([Tag::parse(["h", &channel_id.to_string()]).unwrap()])
+        .sign_with_keys(keys)
+        .expect("sign delete group")
+}
+
+/// The channel row's `deleted_at`, or `None` when the row is absent.
+async fn channel_deleted_at(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel_id: Uuid,
+) -> Option<Option<chrono::DateTime<chrono::Utc>>> {
+    sqlx::query_scalar("SELECT deleted_at FROM channels WHERE community_id = $1 AND id = $2")
+        .bind(tenant.community().as_uuid())
+        .bind(channel_id)
+        .fetch_optional(state.db.pool())
+        .await
+        .expect("read channel row")
+}
+
+/// How many live NIP-29 discovery events (39000-39002) still point at the
+/// channel.
+async fn live_discovery_events(state: &AppState, tenant: &TenantContext, channel_id: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE community_id = $1 \
+         AND kind IN (39000, 39001, 39002) AND d_tag = $2 AND deleted_at IS NULL",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel_id.to_string())
+    .fetch_one(state.db.pool())
+    .await
+    .expect("count discovery events")
+}
+
+// R1: an owner's kind:9008 is accepted on an archived channel, and the channel
+// leaves reads exactly as an active-channel delete does. Before the fix both
+// archive gates refused it with `channel is archived`.
+// Mutation: leave 9008 on either archive gate -> RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn owner_delete_of_an_archived_channel_is_accepted_and_soft_deletes() {
+    let state = state().await;
+    let tenant = community(&state, "archived-delete-owner").await;
+    let owner = Keys::generate();
+    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    state
+        .db
+        .archive_channel(buzz_db::Scope::Channel(tenant.community(), channel_id))
+        .await
+        .expect("archive");
+    assert!(
+        state
+            .db
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), channel_id))
+            .await
+            .expect("channel")
+            .archived_at
+            .is_some(),
+        "the fixture channel is archived"
+    );
+    assert!(live_discovery_events(&state, &tenant, channel_id).await > 0);
+
+    let result = ingest_event(
+        &state,
+        &tenant,
+        delete_group(&owner, channel_id),
+        http_auth(&owner),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("owner delete of an archived channel: {error:?}"));
+    assert!(result.accepted, "{}", result.message);
+
+    assert!(
+        matches!(
+            channel_deleted_at(&state, &tenant, channel_id).await,
+            Some(Some(_))
+        ),
+        "the channel row is soft-deleted"
+    );
+    assert!(
+        state
+            .db
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), channel_id))
+            .await
+            .is_err(),
+        "a soft-deleted channel is no longer readable"
+    );
+    assert_eq!(
+        live_discovery_events(&state, &tenant, channel_id).await,
+        0,
+        "the delete soft-deletes the discovery events"
+    );
+}
+
+// R2: a non-owner's kind:9008 on an archived channel is refused by the owner
+// check, not by the archive gate. The two-sided reason assertion is the pin: it
+// fails while the archive gate still pre-empts, and it fails if the owner check
+// is skipped or weakened.
+// Mutation: drop 9008 from either gate -> RED; skip the owner check -> RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn non_owner_delete_of_an_archived_channel_is_refused_by_the_owner_check() {
+    let state = state().await;
+    let tenant = community(&state, "archived-delete-non-owner").await;
+    let owner = Keys::generate();
+    let non_owner = Keys::generate();
+    let channel_id = create_channel(
+        &state,
+        &tenant,
+        &owner,
+        &[&["p", &non_owner.public_key().to_hex()]],
+    )
+    .await;
+    state
+        .db
+        .archive_channel(buzz_db::Scope::Channel(tenant.community(), channel_id))
+        .await
+        .expect("archive");
+
+    match ingest_event(
+        &state,
+        &tenant,
+        delete_group(&non_owner, channel_id),
+        http_auth(&non_owner),
+    )
+    .await
+    {
+        Err(IngestError::Rejected(message)) => {
+            assert!(
+                message.contains("only owner can delete group"),
+                "the owner check refuses a non-owner: {message}"
+            );
+            assert!(
+                !message.contains("archived"),
+                "the archive gate no longer decides: {message}"
+            );
+        }
+        Err(other) => panic!("expected the owner-check refusal, got {other:?}"),
+        Ok(result) => panic!("expected a refusal, got {:?}", result.message),
+    }
+
+    assert!(
+        matches!(
+            channel_deleted_at(&state, &tenant, channel_id).await,
+            Some(None)
+        ),
+        "the refused delete leaves the channel live"
+    );
+    assert!(
+        state
+            .db
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), channel_id))
+            .await
+            .expect("channel")
+            .archived_at
+            .is_some(),
+        "the refused delete leaves the channel archived"
+    );
+}
+
+// R2: the owning human of an owner-role agent may delete the archived channel
+// even though the human is not a channel member.
+// Mutation: drop the `actor_owns_any_owner_agent` branch -> RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn owner_agent_human_delete_of_an_archived_channel_is_accepted() {
+    let state = state().await;
+    let tenant = community(&state, "archived-delete-agent-human").await;
+    let agent = Keys::generate();
+    let human = Keys::generate();
+    for keys in [&agent, &human] {
+        state
+            .db
+            .ensure_user(buzz_db::Scope::Home(tenant.community()), &keys.public_key().to_bytes())
+            .await
+            .expect("user");
+    }
+    assert!(state
+        .db
+        .set_agent_owner(
+            buzz_db::Scope::Home(tenant.community()),
+            &agent.public_key().to_bytes(),
+            &human.public_key().to_bytes(),
+        )
+        .await
+        .expect("agent owner link"));
+    let channel_id = create_channel(&state, &tenant, &agent, &[]).await;
+    state
+        .db
+        .archive_channel(buzz_db::Scope::Channel(tenant.community(), channel_id))
+        .await
+        .expect("archive");
+
+    let result = ingest_event(
+        &state,
+        &tenant,
+        delete_group(&human, channel_id),
+        http_auth(&human),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("owning human delete of an archived channel: {error:?}"));
+    assert!(result.accepted, "{}", result.message);
+    assert!(
+        matches!(
+            channel_deleted_at(&state, &tenant, channel_id).await,
+            Some(Some(_))
+        ),
+        "the channel row is soft-deleted"
+    );
 }
 
 /// A target soft-delete that fails inside the write stores nothing: the
