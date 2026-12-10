@@ -75,6 +75,23 @@ impl RefSignatures {
         }
     }
 
+    /// `status`, unless these outcomes are not exactly the commits the walk
+    /// listed (`walked`; `None` when it stopped): then a signer may be
+    /// missing, and it is incomplete.
+    pub(crate) fn status_of(&self, walked: Option<&[String]>) -> gate::Signatures {
+        let listed = walked.is_some() == self.walk_complete
+            && self
+                .commits
+                .iter()
+                .map(|(oid, _)| oid)
+                .eq(walked.into_iter().flatten());
+        if listed {
+            self.status()
+        } else {
+            gate::Signatures::Incomplete
+        }
+    }
+
     /// The keys whose signatures verified.
     pub(crate) fn keys(&self) -> BTreeSet<String> {
         self.commits

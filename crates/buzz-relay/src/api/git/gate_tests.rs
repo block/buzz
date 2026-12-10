@@ -167,6 +167,8 @@ struct Case {
     approvers: HashMap<String, git_land::KeyFacts>,
     attested: bool,
     signed: Vec<RefSignatures>,
+    /// The walk's lists, when they differ from the commits read.
+    brought: Option<Vec<Option<Vec<String>>>>,
     owners: BTreeMap<String, Option<String>>,
 }
 
@@ -186,6 +188,7 @@ impl Case {
                 .collect(),
             attested: false,
             signed: vec![walked()],
+            brought: None,
             owners: BTreeMap::new(),
         }
     }
@@ -193,6 +196,17 @@ impl Case {
         let n = self.updates.len();
         let mut signed = self.signed.clone();
         signed.resize(n, walked());
+        // The walk listed exactly the commits read, unless a test says not.
+        let brought: Vec<Option<Vec<String>>> = match &self.brought {
+            Some(brought) => brought.clone(),
+            None => signed
+                .iter()
+                .map(|s| {
+                    s.walk_complete
+                        .then(|| s.commits.iter().map(|(oid, _)| oid.clone()).collect())
+                })
+                .collect(),
+        };
         let pusher = Principal {
             controller: &self.controller,
             key: PUSHER.into(),
@@ -204,6 +218,7 @@ impl Case {
             &repo(),
             &pusher,
             &self.updates,
+            &brought,
             &vec![Vec::new(); self.updates.len()],
             &signed,
             &self.owners,
@@ -838,4 +853,24 @@ fn signed_commits_needs_every_gained_commit_verified() {
             .unwrap()
             .requires_signed
     );
+}
+
+/// A commit the walk listed but the read did not return may hide a signer:
+/// the ref is incomplete, whatever the read says of the rest.
+#[test]
+fn a_walked_commit_missing_from_the_read_is_incomplete() {
+    let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], vec![review(1)])]));
+    c.rows = vec![approve(1, BOB)];
+    c.signed = vec![RefSignatures {
+        walk_complete: true,
+        commits: vec![(C1.into(), verified(ALICE))],
+    }];
+    assert!(c.lands(), "the read covers the walk");
+    c.brought = Some(vec![Some(vec![C1.into(), C2.into()])]);
+    assert!(!c.lands(), "C2 was never read");
+    let d = c.decide();
+    let facts = d.counted[MAIN].signatures.as_ref().unwrap();
+    assert_eq!(facts.status, gate::Signatures::Incomplete);
+    assert!(d.counted[MAIN].evidence.is_empty());
+    assert_eq!(facts.walked, Some(vec![C1.to_string(), C2.to_string()]));
 }

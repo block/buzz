@@ -1149,14 +1149,16 @@ fn signature_decision(
             (OpaqueId(oid.clone()), verification)
         })
         .collect();
+    // What the ref gained comes from the walk, not from what was read, so
+    // a commit the read dropped shows as unverified coverage.
     let decision = trace::SignatureDecision::Read {
         introduced: facts
-            .read
-            .commits
+            .walked
             .iter()
-            .map(|(oid, _)| OpaqueId(oid.clone()))
+            .flatten()
+            .map(|oid| OpaqueId(oid.clone()))
             .collect(),
-        walk_complete: facts.read.walk_complete,
+        walk_complete: facts.walked.is_some(),
         requires_signed: facts.requires_signed,
         status: match facts.status {
             buzz_git_gate::Signatures::AllSigned => trace::SignatureStatus::AllSigned,
@@ -1318,5 +1320,94 @@ mod tests {
         .await
         .expect("the ancestry check ends by its deadline");
         assert_eq!(stalled[0].kind, UpdateKind::NonFastForward);
+    }
+    /// The trace's gained commits come from the walk, not the read: a
+    /// commit the read dropped stays in `introduced`, has no verification,
+    /// and replay refuses the decision.
+    #[test]
+    fn a_walked_commit_the_read_dropped_fails_replay() {
+        use super::super::gate::SignatureFacts;
+        use super::super::signers::{Outcome, RefSignatures};
+        use buzz_conformance::OpaqueId;
+        let (c1, c2) = ("c1".repeat(20), "c2".repeat(20));
+        let key = "aa".repeat(32);
+        let facts = |read: Vec<(String, Outcome)>, status| SignatureFacts {
+            walked: Some(vec![c1.clone(), c2.clone()]),
+            read: RefSignatures {
+                walk_complete: true,
+                commits: read,
+            },
+            requires_signed: true,
+            status,
+            principals: [key.clone()].into(),
+            approval_actors: Default::default(),
+            owners: [(key.clone(), None)].into(),
+        };
+        let replay = |facts: &SignatureFacts| {
+            let (commits, signatures) = signature_decision(facts);
+            let push = OpaqueId("p".into());
+            let steps = [
+                LandAction::CommitsVerified {
+                    push: push.clone(),
+                    git_ref: "refs/heads/main".into(),
+                    commits,
+                },
+                LandAction::Decide {
+                    push: push.clone(),
+                    repo: OpaqueId("r".into()),
+                    git_ref: "refs/heads/main".into(),
+                    new_tip: OpaqueId(c1.clone()),
+                    actor: buzz_conformance::ActorLabel("b".into()),
+                    read_version: 1,
+                    verdict: trace::LandVerdict::Deny,
+                    valid_until: None,
+                    evidence: Default::default(),
+                    checks: Default::default(),
+                    signatures: signatures.clone(),
+                },
+                LandAction::Receipt {
+                    push: OpaqueId("p".into()),
+                    git_ref: "refs/heads/main".into(),
+                    verdict: trace::LandVerdict::Deny,
+                    evidence: Default::default(),
+                    checks: Default::default(),
+                    signers: [buzz_conformance::ActorLabel(key.clone())].into(),
+                    signatures_complete: true,
+                },
+            ]
+            .map(LandStep::new);
+            (
+                signatures,
+                trace::check_land_trace(&steps, &["decide", "receipt"]),
+            )
+        };
+        let both = facts(
+            vec![
+                (c1.clone(), Outcome::Verified(key.clone())),
+                (c2.clone(), Outcome::Verified(key.clone())),
+            ],
+            buzz_git_gate::Signatures::AllSigned,
+        );
+        assert!(replay(&both).1.is_ok(), "{:?}", replay(&both).1);
+
+        let dropped = facts(
+            vec![(c1.clone(), Outcome::Verified(key.clone()))],
+            buzz_git_gate::Signatures::Incomplete,
+        );
+        let (signatures, replayed) = replay(&dropped);
+        let trace::SignatureDecision::Read { introduced, .. } = signatures else {
+            panic!("read facts project as Read");
+        };
+        assert_eq!(
+            introduced,
+            [OpaqueId(c1.clone()), OpaqueId(c2.clone())].into()
+        );
+        assert_eq!(signature_decision(&dropped).0.len(), 1, "only c1 was read");
+        let err = replayed.expect_err("replay refuses the uncovered commit");
+        assert!(
+            err.to_string()
+                .contains("verification does not cover the gained commits"),
+            "{err}"
+        );
     }
 }

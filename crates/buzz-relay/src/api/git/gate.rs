@@ -143,7 +143,11 @@ pub(super) struct Counted {
 /// snapshot it came from, for the receipt and the conformance trace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SignatureFacts {
-    /// The walk and each commit's outcome (`super::signers`).
+    /// The ref's gained commits as the walk listed them; `None` when it
+    /// stopped at its budget. Kept apart from `read` so a commit the read
+    /// dropped still shows as gained.
+    pub walked: Option<Vec<String>>,
+    /// Each commit's outcome as read (`super::signers`).
     pub read: RefSignatures,
     /// A rule in force for the ref requires signed commits.
     pub requires_signed: bool,
@@ -356,8 +360,8 @@ pub(super) async fn decide(
         .collect();
     let owners = git_land::owner_edges(tx, &keys.into_iter().collect::<Vec<_>>()).await?;
     assemble(
-        &policy, repo, &pusher, updates, &authors, signed, &owners, scan, &rows, &approvers, open,
-        attested,
+        &policy, repo, &pusher, updates, brought, &authors, signed, &owners, scan, &rows,
+        &approvers, open, attested,
     )
 }
 
@@ -395,6 +399,7 @@ fn assemble(
     repo: &RepoCoordinate,
     pusher: &Principal<'_>,
     updates: &[RefUpdate],
+    brought: &[Option<Vec<String>>],
     authors: &[Vec<String>],
     signed: &[RefSignatures],
     owners: &BTreeMap<String, Option<String>>,
@@ -405,7 +410,7 @@ fn assemble(
     attested: bool,
 ) -> Result<Decision, DbError> {
     // The commands are zipped from these; a short one would drop a ref.
-    if [authors.len(), signed.len()] != [updates.len(); 2] {
+    if [brought.len(), authors.len(), signed.len()] != [updates.len(); 3] {
         return Err(DbError::InvalidData("missing ref attribution".into()));
     }
     let mut ids = Interner::default();
@@ -435,9 +440,9 @@ fn assemble(
         .collect();
     let cmds: Vec<gate::Cmd> = updates
         .iter()
-        .zip(authors)
+        .zip(authors.iter().zip(brought))
         .zip(signed.iter().zip(&principals))
-        .map(|((u, authors), (s, signers))| gate::Cmd {
+        .map(|((u, (authors, walked)), (s, signers))| gate::Cmd {
             git_ref: ids.git_ref(&u.ref_name),
             is_branch: u.ref_name.starts_with("refs/heads/"),
             old: ids.oid(&u.old_oid),
@@ -452,7 +457,7 @@ fn assemble(
             // the pusher never approves its own push.
             brings: u.new_oid != ZERO_OID,
             authors: authors.iter().map(|p| ids.key(p)).collect(),
-            signatures: s.status(),
+            signatures: s.status_of(walked.as_deref()),
             signers: signers.iter().map(|p| ids.key(p)).collect(),
             // Not resolved yet: a codeowners requirement denies instead.
             owners: Vec::new(),
@@ -534,10 +539,11 @@ fn assemble(
     };
     let facts = updates
         .iter()
-        .zip(signed)
+        .zip(brought.iter().zip(signed))
         .zip(principals)
         .zip(&input.cmds)
-        .map(|(((u, read), principals), c)| SignatureFacts {
+        .map(|(((u, (walked, read)), principals), c)| SignatureFacts {
+            walked: walked.clone(),
             read: read.clone(),
             requires_signed: applicable(policy, u)
                 .flat_map(|r| &r.require)
