@@ -455,7 +455,8 @@ async fn reaction_writer_holds_no_target_lock_while_it_waits_for_its_reaction_ro
 }
 
 /// `lock_event` names the partition key, so Postgres locks one monthly
-/// partition even when the plan cache is forced generic, and `live_only` refuses a soft-deleted row.
+/// partition and is never a cached statement, and `live_only` refuses a
+/// soft-deleted row.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn lock_event_locks_one_partition_and_honors_live_only() {
@@ -476,25 +477,30 @@ async fn lock_event_locks_one_partition_and_honors_live_only() {
     )
     .await
     .unwrap();
-    // Force a generic plan: a cached statement would take a relation lock on
-    // every `events` partition before pruning on PostgreSQL 16. The helper's
-    // unnamed statement is planned with its parameters, so only the target
-    // partition is locked. Removing `.persistent(false)` fails this test.
-    sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
-        .execute(tx.conn())
-        .await
-        .unwrap();
     let created = timestamp(&january);
-    let locked = crate::store::reference_check::lock_event(
-        tx.conn(),
-        c,
-        january.id.as_bytes(),
-        created,
-        false,
+    // Past the five-execution custom-plan window of a cached statement, which
+    // PostgreSQL 16 may then move to a generic plan that locks every `events`
+    // partition before pruning. The helper must never be a cached statement.
+    // (`plan_cache_mode = force_generic_plan` cannot stand in: it makes the
+    // unnamed statement generic too.)
+    for _ in 0..7 {
+        assert!(crate::store::reference_check::lock_event(
+            tx.conn(),
+            c,
+            january.id.as_bytes(),
+            created,
+            false,
+        )
+        .await
+        .unwrap());
+    }
+    let cached: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE '%FOR KEY SHARE%'",
     )
+    .fetch_one(tx.conn())
     .await
     .unwrap();
-    assert!(locked);
+    assert_eq!(cached, 0, "lock_event must not be a cached statement");
     assert_eq!(
         crate::test_support::locked_event_partitions(&mut tx).await,
         ["events_p2026_01"]
