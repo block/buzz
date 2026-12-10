@@ -137,6 +137,16 @@ the omission observable. Older runs stay in storage and are pruned
 from the decision read, so a bounded snapshot does not bound growth of
 the evidence log.
 
+The land checker detects a repository version change between the decision
+read and a successful pointer swap. The swap trace records the version at
+the swap, and the receipt is emitted after commit. Neither gives replay a
+reservation release observation ordered against evidence admission. An
+admission emitted between the swap and receipt can therefore represent
+either an admission during a faulty reservation or a legal admission after
+release that emitted before the receipt. The `check-admission-unfenced`
+TLC seed covers the reservation rule. Replay covers the observed version
+and snapshot mismatches.
+
 The checker takes effective requirements and the update's original inputs
 from the deciding snapshot. It does not re-derive those requirements from
 the policy documents or verify the signed event, Git graph, database
