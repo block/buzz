@@ -88,26 +88,32 @@ Clients SHOULD display provenance only when the `auth` tag verifies successfully
 Clients SHOULD ignore an invalid `auth` tag for protocol purposes.
 Clients MUST NOT display owner provenance when the `auth` tag is invalid.
 
-## Group Ownership
+## Delegation
 
-A relay MAY let a group, rather than one person, own an agent key.
-Group ownership does not use the `auth` tag; the relay records a binding and signs a receipt.
-A key has at most one owner: a personal owner or a group, never both.
+A relay MAY let an agent's recorded owner delegate a role on the agent to a group.
+The owner is the key in the agent's `auth` tag, which the relay records the first time the agent authenticates with it.
+Delegation does not change the owner; the relay records a binding and signs a receipt.
+
+There are two roles: `admin` and `use`.
+An agent has at most one live binding per role in a community.
+One group MAY hold both roles, and one group MAY hold roles on many agents.
+The relay only stores the role; what each role allows is for the agent's host to enforce.
 
 ### Binding Request
 
-A person with the `owner`, `admin` or `member` role on a group signs a kind `24246` request.
+The agent's recorded owner signs a kind `24246` request.
 It is ephemeral: the relay never stores or fans it out.
 
 ```json
 {
   "kind": 24246,
-  "pubkey": "<creator pubkey>",
+  "pubkey": "<owner pubkey>",
   "content": "",
   "tags": [
     ["op", "bind"],
     ["p", "<agent pubkey>"],
     ["a", "39000:<relay pubkey>:<group id>"],
+    ["role", "admin"],
     ["u", "https://<community host>/agent-bindings"],
     ["ref", "<opaque reference>"]
   ]
@@ -115,38 +121,40 @@ It is ephemeral: the relay never stores or fans it out.
 ```
 
 `a` names the group by the address of its relay-signed kind `39000` event.
+`role` is `admin` or `use`.
 `u` names the endpoint, which ties the request to one community.
-`ref` is optional, at most 256 bytes, and stored without interpretation.
+`ref` is optional, 1 to 256 bytes, and stored without interpretation.
 Each tag appears at most once, and `created_at` MUST be within 300 seconds of the relay's clock.
 
-The agent's host submits `{"request": <request>}` to `POST /agent-bindings` on the community host.
-The agent key signs the NIP-98 header, which proves possession of it.
-The header MUST carry a `payload` tag with the SHA-256 of the body, and the relay checks it against its replay set.
-The request's `p` MUST equal the NIP-98 signer.
-The route is exempt from community membership, since the agent key has none yet.
+To retire a binding, the owner signs the same kind with `["op", "retire"]` and `["binding", "<binding id>"]` in place of `ref`.
+Naming the binding means a delayed retire cannot retire a later binding of the same role.
+
+The request is submitted as `{"request": <request>}` to `POST /agent-bindings` on the community host.
+The NIP-98 header MUST carry a `payload` tag with the SHA-256 of the body, and the relay checks it against its replay set.
+The route uses the community's normal HTTP admission.
+A bind is proven by the agent key: its `p` MUST equal the NIP-98 signer.
+The agent MAY send its `auth` tag in the `x-auth-tag` header, which records its owner during admission, before the bind runs.
+A retire is proven by the owner key: the request's signer MUST equal the NIP-98 signer.
 
 ### Relay Checks
 
 The relay checks, in one transaction:
 
-1. The group is a live group in this community: not archived and not deleted.
-2. The creator currently holds `owner`, `admin` or `member` on it.
-3. The agent key is fresh: no personal owner, no community or channel membership, not archived, and not banned or timed out.
+1. The request's signer is the agent's recorded owner.
+2. The group is a live group in this community: not archived and not deleted.
+3. The role is free, or already bound to the same group.
 
 A new binding returns `201`.
-Binding the same key to the same group again returns `200` with the same binding and receipt, even for a new request.
+Binding the same role to the same group again returns `200` with the same binding and receipt, even for a new request.
+Retiring returns `200` with the retired binding, and so does retrying the retire.
 Refusals carry an `error` code:
 
 | Status | Code | Meaning |
 |---|---|---|
-| 403 | `not_group_member` | The creator holds no qualifying role on the group |
+| 403 | `not_agent_owner` | The signer is not the agent's recorded owner |
 | 403 | `group_unavailable` | The group is missing, archived or deleted, or the binding is suspended |
-| 403 | `agent_key_not_fresh` | The key already has an owner, membership or restriction |
-| 409 | `binding_conflict` | The key is bound to another group |
-| 409 | `binding_retired` | The key's binding is retired |
-
-Once a key is bound, the relay refuses to record a personal owner for it with `agent_key_group_bound`.
-A bound key is an agent, so a group roster refuses it in any role, the group that owns it included.
+| 404 | `binding_not_found` | No binding of this agent, role and group has the named id |
+| 409 | `binding_conflict` | The role is bound to another group |
 
 ### Receipt
 
@@ -159,30 +167,31 @@ Only the relay may publish kind `39011`.
   "pubkey": "<relay pubkey>",
   "content": "",
   "tags": [
-    ["d", "<agent pubkey>"],
+    ["d", "<agent pubkey>:admin"],
     ["p", "<agent pubkey>"],
-    ["owner", "group"],
     ["a", "39000:<relay pubkey>:<group id>"],
+    ["role", "admin"],
     ["state", "active"],
     ["binding", "<binding id>"],
     ["rev", "1"],
-    ["creator", "<creator pubkey>"],
+    ["creator", "<owner pubkey>"],
     ["e", "<request id>"],
     ["-"]
   ]
 }
 ```
 
-Community members read one agent's receipt with `{"kinds":[39011],"#d":["<agent pubkey>"]}` and a group's agents with `{"kinds":[39011],"#a":["39000:<relay pubkey>:<group id>"]}`.
+Community members read one role with `{"kinds":[39011],"#d":["<agent pubkey>:<role>"]}`, an agent's roles with `#p`, and a group's bindings with `{"kinds":[39011],"#a":["39000:<relay pubkey>:<group id>"]}`.
 Verifiers SHOULD check the signature against the relay's NIP-11 `self` key.
 
 ### Lifecycle
 
 `state` is `active`, `suspended` or `retired`.
 Archiving the group suspends its bindings, and restoring it makes them active again.
-Deleting the group suspends them permanently.
-Each change increments `rev`, replaces the receipt and closes a suspended agent's live sessions.
-`binding` stays the same for the life of the key.
+Deleting the group, or the owner retiring a binding, retires it and frees the role for a new binding.
+Each change increments `rev` and replaces the receipt.
+`binding` stays the same for the life of a binding; a new binding of the role gets a new id.
+A binding's state never changes the agent's owner or its sessions.
 
 ## Security Properties
 

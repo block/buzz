@@ -482,13 +482,6 @@ pub mod relay_members {
                         token_owner.map(|_| "not_stored_owner"),
                     ))
                 }
-                OwnerLink::GroupBound => {
-                    return Err((
-                        AuthReason::Restricted,
-                        super::api_error(StatusCode::FORBIDDEN, AGENT_KEY_GROUP_BOUND),
-                        token_owner.map(|_| AGENT_KEY_GROUP_BOUND),
-                    ))
-                }
                 OwnerLink::Unavailable => {
                     return Err((
                         AuthReason::NipOaOwnerUnlinked,
@@ -607,9 +600,6 @@ pub mod relay_members {
     /// one already stored for the agent (NIP-FI agent keys).
     pub(crate) const OWNER_MISMATCH: &str = "restricted: agent owner mismatch";
 
-    /// Refusal when a personal owner is claimed for a group-bound key (NIP-OA).
-    pub(crate) const AGENT_KEY_GROUP_BOUND: &str = "agent_key_group_bound";
-
     /// Result of recording an agent's owner.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum OwnerLink {
@@ -617,8 +607,6 @@ pub mod relay_members {
         Linked,
         /// The agent already has a different stored owner.
         Conflict,
-        /// A group owns the key, so it takes no personal owner.
-        GroupBound,
         /// The link could not be read or written.
         Unavailable,
     }
@@ -728,7 +716,6 @@ pub mod relay_members {
             Ok(false) => stored_owner_link(state, tenant.community(), agent, owner)
                 .await
                 .unwrap_or(OwnerLink::Unavailable),
-            Err(buzz_db::DbError::AgentKeyGroupBound) => OwnerLink::GroupBound,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to backfill agent_owner_pubkey");
                 OwnerLink::Unavailable

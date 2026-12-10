@@ -952,22 +952,6 @@ fn check_distinct_targets(targets: &[MemberPut<'_>]) -> Result<()> {
     }
 }
 
-/// The targets of a group roster write that have a group binding (see
-/// [`crate::agent_binding::locked_bound_keys`]). Other channel types read
-/// nothing.
-async fn group_bound_targets(
-    tx: &mut CommunityTx,
-    channel_type: &str,
-    targets: &[MemberPut<'_>],
-) -> Result<std::collections::HashSet<Vec<u8>>> {
-    if channel_type != "group" {
-        return Ok(std::collections::HashSet::new());
-    }
-    let community = tx.community();
-    let keys: Vec<&[u8]> = targets.iter().map(|target| target.pubkey).collect();
-    crate::agent_binding::locked_bound_keys(tx.conn(), community, &keys).await
-}
-
 /// The decisions and upsert of [`put_members`], on a transaction that holds
 /// `channel_id`'s [`lock_channel_for_member_put`] locks. The caller owns the
 /// commit.
@@ -983,7 +967,6 @@ async fn put_members_on(
     let private = channel.visibility == "private";
     let join_role = buzz_core::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
     let admin_adds = channel.admin_adds;
-    let bound = group_bound_targets(tx, &channel.channel_type, targets).await?;
 
     // Active roles of everyone the decisions read: the targets and the actor.
     let mut involved: Vec<Vec<u8>> = targets.iter().map(|t| t.pubkey.to_vec()).collect();
@@ -1015,12 +998,6 @@ async fn put_members_on(
                 "pubkey must be 32 bytes, got {}",
                 target.pubkey.len()
             ))));
-            continue;
-        }
-        if bound.contains(target.pubkey) {
-            decided.push(Err(DbError::AccessDenied(
-                crate::agent_binding::GROUP_PEOPLE_ONLY.to_string(),
-            )));
             continue;
         }
         let actor = invited_by.unwrap_or(target.pubkey);

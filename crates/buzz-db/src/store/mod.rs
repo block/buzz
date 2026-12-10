@@ -4,7 +4,7 @@
 pub mod activity;
 /// Explicit deployment-global admin report reads.
 pub mod admin_moderation;
-/// Group ownership of agent keys (NIP-OA).
+/// Agent roles an owner delegates to groups (NIP-OA).
 pub mod agent_binding;
 /// Community-scoped authentication allowlist persistence.
 pub mod allowlist;

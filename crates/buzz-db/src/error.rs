@@ -115,10 +115,6 @@ pub enum DbError {
     #[error("invitation owner does not match the recorded owner")]
     InviteOwnerMismatch,
 
-    /// The agent key is owned by a group, so it cannot take a personal owner.
-    #[error("agent key is bound to a group")]
-    AgentKeyGroupBound,
-
     /// JSON serialization or deserialization failed.
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
@@ -450,7 +446,6 @@ impl DatastoreSpanError for DbError {
             E::InviteRestricted => "invite_restricted",
             E::InviteIssuerNotAdmin => "invite_issuer_not_admin",
             E::InviteOwnerMismatch => "invite_owner_mismatch",
-            E::AgentKeyGroupBound => "agent_key_group_bound",
             E::InviteRevokeForbidden => "invite_revoke_forbidden",
             E::Serde(_) => "serde",
             E::InvalidData(_) => "invalid_data",

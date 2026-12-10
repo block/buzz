@@ -431,7 +431,6 @@ async fn insert_channel_rows(
     let was_created = rows_affected > 0;
 
     if was_created {
-        refuse_bound_founders(tx, channel_type, created_by, members).await?;
         // Bootstrap the creator as owner.
         sqlx::query(
             r#"
@@ -478,32 +477,6 @@ async fn insert_channel_rows(
     }
 
     Ok(was_created)
-}
-
-/// Refuses a new group whose creator or initial members include a group-bound
-/// key: a group's members are people. Reads under the keys' binding locks, so a concurrent
-/// bind commits first or waits. Other channel types read nothing.
-async fn refuse_bound_founders(
-    tx: &mut crate::CommunityTx,
-    channel_type: ChannelType,
-    created_by: &[u8],
-    members: &[Vec<u8>],
-) -> Result<()> {
-    if channel_type != ChannelType::Group {
-        return Ok(());
-    }
-    let community = tx.community();
-    let mut keys: Vec<&[u8]> = members.iter().map(Vec::as_slice).collect();
-    keys.push(created_by);
-    if crate::agent_binding::locked_bound_keys(tx.conn(), community, &keys)
-        .await?
-        .is_empty()
-    {
-        return Ok(());
-    }
-    Err(DbError::AccessDenied(
-        crate::agent_binding::GROUP_PEOPLE_ONLY.to_string(),
-    ))
 }
 
 /// The unique index (migration 0083) that keeps two channels the channel
@@ -2153,7 +2126,7 @@ pub struct DeletedChannel {
     pub channel_type: String,
     /// The pubkeys of its active members, oldest first.
     pub members: Vec<Vec<u8>>,
-    /// Agent bindings suspended because the deleted channel was their group.
+    /// Agent bindings retired because the deleted channel was their group.
     pub binding_changes: Vec<crate::agent_binding::BindingChange>,
 }
 
@@ -2197,7 +2170,7 @@ pub async fn soft_delete_channel_capturing_members(
     .await?;
     soft_delete_on(&mut writer).await?;
     let binding_changes =
-        change_group_bindings(writer.tx, channel_id, BindingMove::Suspend, relay_keys).await?;
+        change_group_bindings(writer.tx, channel_id, BindingMove::Retire, relay_keys).await?;
     drop(writer);
     crate::scheduled_send::cancel_schedules_in_transaction(
         &mut tx,

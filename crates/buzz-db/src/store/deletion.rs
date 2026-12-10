@@ -11022,6 +11022,20 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         )
         .await
         .expect("group");
+        let (agent, late_agent) = (
+            nostr::Keys::generate().public_key().to_bytes(),
+            nostr::Keys::generate().public_key().to_bytes(),
+        );
+        for user in [owner, agent, late_agent] {
+            crate::user::ensure_user(&db.pool, community, &user)
+                .await
+                .expect("user");
+        }
+        for agent in [agent, late_agent] {
+            crate::user::set_agent_owner(&db.pool, community, &agent, &owner)
+                .await
+                .expect("owner");
+        }
         let bind = |agent: [u8; 32]| {
             let (pool, relay) = (db.pool.clone(), relay.clone());
             async move {
@@ -11030,6 +11044,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                     community,
                     crate::agent_binding::BindRequest {
                         agent_pubkey: &agent,
+                        role: crate::agent_binding::BindingRole::Use,
                         group_channel_id: group,
                         creator_pubkey: &owner,
                         request_event_id: &[7; 32],
@@ -11041,14 +11056,12 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             }
         };
         assert!(matches!(
-            bind(nostr::Keys::generate().public_key().to_bytes())
-                .await
-                .expect("bind"),
-            crate::agent_binding::BindOutcome::Bound { .. }
+            bind(agent).await.expect("bind"),
+            crate::agent_binding::BindingOutcome::Applied { changed: true, .. }
         ));
 
         let token = fence_and_drain(&store, &request, &inventory).await;
-        bind(nostr::Keys::generate().public_key().to_bytes())
+        bind(late_agent)
             .await
             .expect_err("a fenced community admits no binding");
         let deleted = store.purge_postgres(&token).await.expect("purge postgres");

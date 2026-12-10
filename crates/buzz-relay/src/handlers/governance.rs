@@ -35,11 +35,6 @@ async fn link_nip_oa_owner(
         match link_agent_owner(state, tenant, &event.pubkey, &owner).await {
             OwnerLink::Linked => {}
             OwnerLink::Conflict => return Err(IngestError::AuthFailed(OWNER_MISMATCH.into())),
-            OwnerLink::GroupBound => {
-                return Err(IngestError::AuthFailed(
-                    "restricted: agent_key_group_bound".into(),
-                ))
-            }
             OwnerLink::Unavailable => {
                 return Err(IngestError::Internal(
                     "error: owner link unavailable".into(),

@@ -422,16 +422,12 @@ async fn set_agent_owner_with_operation(
 
 /// Record the first personal owner and its side effects under the admission lock.
 /// Callers validate the claim and ensure both users exist before writing.
-/// Returns `DbError::AgentKeyGroupBound` when a group owns the key.
 pub(super) async fn write_personal_owner_in_transaction(
     tx: &mut CommunityTx,
     agent_pubkey: &[u8],
     owner_pubkey: &[u8],
 ) -> Result<bool> {
     let community = tx.community();
-    if crate::agent_binding::is_bound(tx.conn(), community, agent_pubkey).await? {
-        return Err(crate::error::DbError::AgentKeyGroupBound);
-    }
     let updated = sqlx::query(
         "UPDATE users SET agent_owner_pubkey = $3 \
          WHERE community_id = $1 AND pubkey = $2 AND agent_owner_pubkey IS NULL",
@@ -485,17 +481,8 @@ pub async fn get_agent_channel_policy(
     .transpose()
 }
 
-/// What a channel add reads about a user.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentChannelPolicy {
-    /// Their `channel_add_policy`.
-    pub channel_add_policy: String,
-    /// Their `agent_owner_pubkey`, if any.
-    pub agent_owner: Option<Vec<u8>>,
-    /// Whether a group owns the key, in any binding state. Read on the
-    /// primary with the rest, so a bind that committed is seen.
-    pub group_bound: bool,
-}
+/// A user's `channel_add_policy`, and their `agent_owner_pubkey` if any.
+pub type AgentChannelPolicy = (String, Option<Vec<u8>>);
 
 /// [`get_agent_channel_policy`] for several pubkeys in one query. A pubkey
 /// missing from the map is not in the users table.
@@ -512,12 +499,8 @@ pub async fn get_agent_channel_policies(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    // A bind writes the key's users row, so every bound key has one.
     let rows = sqlx::query(
-        r#"SELECT u.pubkey, u.channel_add_policy::text AS channel_add_policy, u.agent_owner_pubkey,
-                  EXISTS (SELECT 1 FROM agent_group_bindings b
-                          WHERE b.community_id = u.community_id AND b.agent_pubkey = u.pubkey) AS group_bound
-           FROM users u WHERE u.community_id = $1 AND u.pubkey = ANY($2)"#,
+        r#"SELECT pubkey, channel_add_policy::text AS channel_add_policy, agent_owner_pubkey FROM users WHERE community_id = $1 AND pubkey = ANY($2)"#,
     )
     .bind(community_id.as_uuid())
     .bind(pubkeys)
@@ -526,12 +509,10 @@ pub async fn get_agent_channel_policies(
 
     rows.into_iter()
         .map(|r| -> Result<(Vec<u8>, AgentChannelPolicy)> {
-            let policy = AgentChannelPolicy {
-                channel_add_policy: r.try_get("channel_add_policy")?,
-                agent_owner: r.try_get("agent_owner_pubkey").unwrap_or(None),
-                group_bound: r.try_get("group_bound")?,
-            };
-            Ok((r.try_get("pubkey")?, policy))
+            let pubkey: Vec<u8> = r.try_get("pubkey")?;
+            let policy: String = r.try_get("channel_add_policy")?;
+            let owner: Option<Vec<u8>> = r.try_get("agent_owner_pubkey").unwrap_or(None);
+            Ok((pubkey, (policy, owner)))
         })
         .collect()
 }

@@ -338,11 +338,9 @@ relay always keeps three rules for it:
   tag, and refuses each person a kind:9000 names who is an agent or asks for
   the `bot` role, with `a group's members must be people, not agents`. An
   agent here is a pubkey whose owner the relay has recorded from a NIP-OA
-  owner attestation or a NIP-FI agent token, or a pubkey bound to a group
-  ([NIP-OA group ownership](docs/nips/NIP-OA.md#group-ownership)), which the
-  roster write rechecks. The check runs when someone is added, so a key added
-  before its owner is first recorded counts as a person and stays in the
-  group.
+  owner attestation or a NIP-FI agent token. The check runs when someone is
+  added, so a key added before its owner is first recorded counts as a
+  person and stays in the group.
 
 Anyone can create a group and becomes its owner. A group takes only the
 kinds that manage it: kind:5, 9000, 9001, 9002, 9005, 9007, 9008 and 9022,

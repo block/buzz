@@ -124,8 +124,6 @@ const NIP_FI_EXEMPT_PREFIXES: &[&str] = &[
     "/api/invites/claim",
     // Pre-membership policy gate — no NIP-98 principal yet
     "/api/invites/accept-policy",
-    // Group binding of a pending agent key — identity not yet issued
-    "/agent-bindings",
     // Public policy documents — exact path + subtree
     "/api/join-policy",
     // Webhook trigger — secret-header auth; subtree for /hooks/{id}
@@ -3911,8 +3909,6 @@ mod tests {
         // Pre-membership
         assert!(is_exempt("/api/invites/claim"));
         assert!(is_exempt("/api/invites/accept-policy"));
-        assert!(is_exempt("/agent-bindings"));
-        assert!(!is_exempt("/agent-bindings-extra"));
 
         // Public docs
         assert!(is_exempt("/api/join-policy"));

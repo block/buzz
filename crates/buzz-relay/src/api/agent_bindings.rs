@@ -1,22 +1,23 @@
-//! `POST /agent-bindings`: bind a pending agent key to a group (NIP-OA,
-//! "Group ownership").
+//! `POST /agent-bindings`: delegate one of an agent's roles to a group, or
+//! retire that delegation (NIP-OA, "Delegation").
 //!
-//! The NIP-98 signer is the agent key, which proves possession of it. The body
-//! carries a kind:24246 request signed by a member of the group. The
-//! community comes from Host, and the route is exempt from community
-//! membership because a fresh key is not a member yet.
+//! The body carries a kind:24246 request signed by the agent's recorded
+//! NIP-OA owner. A bind's NIP-98 proof is signed by the agent key, which
+//! proves possession of it; a retire's by the owner, since the agent may
+//! already be gone. Either signer is admitted like any community member.
 
 use std::sync::Arc;
 
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
-    response::Json,
+    response::{IntoResponse, Json, Response},
 };
-use buzz_core::kind::{KIND_AGENT_BINDING_REQUEST, KIND_AGENT_OWNERSHIP};
+use buzz_core::kind::{KIND_AGENT_BINDING_REQUEST, KIND_AGENT_DELEGATION};
 use buzz_core::TenantContext;
 use buzz_db::agent_binding::{
-    group_address, AgentGroupBinding, BindOutcome, BindRefusal, BindRequest,
+    group_address, AgentGroupBinding, BindRequest, BindingOutcome, BindingRefusal, BindingRole,
+    RetireRequest,
 };
 use nostr::{Event, PublicKey};
 use serde::Deserialize;
@@ -31,7 +32,7 @@ use crate::AppState;
 pub(crate) const PATH: &str = "/agent-bindings";
 
 /// How far a request's `created_at` may be from the relay's clock. Longer than
-/// NIP-98's window because a person signs the request before the agent's
+/// NIP-98's window because the owner signs the request before the agent's
 /// service submits it.
 const REQUEST_WINDOW_SECS: u64 = 300;
 
@@ -42,88 +43,127 @@ struct BindBody {
     request: Event,
 }
 
-/// The agent key that signed the NIP-98 proof, and the endpoint URL it signed.
-struct Submitter {
-    agent: PublicKey,
-    url: String,
+/// What a request asks for, after every check that needs no database.
+#[derive(Debug, PartialEq, Eq)]
+enum Operation {
+    Bind { reference: Option<String> },
+    Retire { binding_id: Uuid },
 }
 
 /// A request that passed every check that needs no database.
 #[derive(Debug, PartialEq, Eq)]
 struct CheckedRequest {
+    agent: PublicKey,
     group: Uuid,
-    reference: Option<String>,
+    role: BindingRole,
+    operation: Operation,
 }
 
-/// Bind the NIP-98 signer's key to the group named by the body's request.
+/// Bind or retire the role named by the body's request.
+#[allow(clippy::result_large_err)] // Response is the natural error type for axum handlers
 pub async fn bind_agent(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
     headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+) -> Result<(StatusCode, Json<Value>), Response> {
     if !state.config.agent_bindings {
         return Err(api_error(
             StatusCode::NOT_FOUND,
             "agent bindings are not enabled on this relay",
-        ));
-    }
-    let (tenant, submitter) = authenticate(&state, &slot, &headers, &body).await?;
-    let BindBody { request } = serde_json::from_slice(&body)
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid body: {e}")))?;
-    let checked = check_request(
-        &request,
-        &submitter,
-        &state.relay_keypair.public_key(),
-        nostr::Timestamp::now().as_secs(),
-    )
-    .map_err(|reason| api_error(StatusCode::BAD_REQUEST, &reason))?;
-    let outcome = state
-        .db
-        .bind_agent_to_group(
-            buzz_db::Scope::Home(tenant.community()),
-            BindRequest {
-                agent_pubkey: &submitter.agent.to_bytes(),
-                group_channel_id: checked.group,
-                creator_pubkey: &request.pubkey.to_bytes(),
-                request_event_id: request.id.as_bytes(),
-                reference: checked.reference.as_deref(),
-            },
-            &state.relay_keypair,
         )
+        .into_response());
+    }
+    let (tenant, signer) =
+        bridge::authenticate_member_post(&state, &slot, &headers, PATH, &body).await?;
+    let bad_request = |reason: String| api_error(StatusCode::BAD_REQUEST, &reason).into_response();
+    let BindBody { request } =
+        serde_json::from_slice(&body).map_err(|e| bad_request(format!("invalid body: {e}")))?;
+    let url = bridge::nip98_expected_url(&state.config.relay_url, &tenant, PATH);
+    let endpoint = Endpoint {
+        url: &url,
+        relay: &state.relay_keypair.public_key(),
+        now: nostr::Timestamp::now().as_secs(),
+    };
+    let checked = check_request(&request, &signer, &endpoint).map_err(bad_request)?;
+    let outcome = apply(&state, &tenant, &request, &checked)
         .await
-        .map_err(|e| internal_error(&format!("agent binding: {e}")))?;
-    answer(&state, &tenant, outcome).await
+        .map_err(|e| internal_error(&format!("agent binding: {e}")).into_response())?;
+    answer(&state, &tenant, outcome, &checked.operation)
+        .await
+        .map_err(IntoResponse::into_response)
 }
 
-/// Answer a refusal with its status, or a binding with 201 when it is new and
-/// 200 when it existed, after fanning out a new receipt.
+async fn apply(
+    state: &AppState,
+    tenant: &TenantContext,
+    request: &Event,
+    checked: &CheckedRequest,
+) -> buzz_db::Result<BindingOutcome> {
+    let scope = buzz_db::Scope::Home(tenant.community());
+    let agent = checked.agent.to_bytes();
+    let signer = request.pubkey.to_bytes();
+    match &checked.operation {
+        Operation::Bind { reference } => {
+            let bind = BindRequest {
+                agent_pubkey: &agent,
+                role: checked.role,
+                group_channel_id: checked.group,
+                creator_pubkey: &signer,
+                request_event_id: request.id.as_bytes(),
+                reference: reference.as_deref(),
+            };
+            state
+                .db
+                .bind_agent_to_group(scope, bind, &state.relay_keypair)
+                .await
+        }
+        Operation::Retire { binding_id } => {
+            let retire = RetireRequest {
+                agent_pubkey: &agent,
+                role: checked.role,
+                group_channel_id: checked.group,
+                binding_id: *binding_id,
+                owner_pubkey: &signer,
+            };
+            state
+                .db
+                .retire_agent_binding(scope, retire, &state.relay_keypair)
+                .await
+        }
+    }
+}
+
+/// Answer a refusal with its status, or the binding after fanning out a new
+/// receipt: 201 for a new binding, 200 otherwise.
 async fn answer(
     state: &Arc<AppState>,
     tenant: &TenantContext,
-    outcome: BindOutcome,
+    outcome: BindingOutcome,
+    operation: &Operation,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    let (binding, receipt, created) = match outcome {
-        BindOutcome::Refused(refusal) => {
+    let (binding, receipt, changed) = match outcome {
+        BindingOutcome::Refused(refusal) => {
             return Err(api_error(refusal_status(refusal), refusal.code()))
         }
-        BindOutcome::Bound {
+        BindingOutcome::Applied {
             binding,
             receipt,
-            created,
-        } => (binding, receipt, created),
+            changed,
+        } => (binding, receipt, changed),
     };
-    if created {
+    if changed {
         crate::handlers::event::dispatch_persistent_event(
             tenant,
             state,
             &receipt,
-            KIND_AGENT_OWNERSHIP,
+            KIND_AGENT_DELEGATION,
             &state.relay_keypair.public_key().to_hex(),
             None,
         )
         .await;
     }
+    let created = changed && matches!(operation, Operation::Bind { .. });
     let status = if created {
         StatusCode::CREATED
     } else {
@@ -133,49 +173,20 @@ async fn answer(
     Ok((status, Json(body)))
 }
 
-/// Verify the agent key's NIP-98 proof for this community and record its
-/// event id in the shared replay set. Returns the community and the
-/// submitter.
-async fn authenticate(
-    state: &Arc<AppState>,
-    slot: &AccessSlot,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<(buzz_core::TenantContext, Submitter), (StatusCode, Json<Value>)> {
-    let raw_host = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let tenant = crate::tenant::bind_community(&**state, raw_host)
-        .await
-        .map_err(|_| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "relay: no community is configured for this host",
-            )
-        })?;
-    let url = bridge::nip98_expected_url(&state.config.relay_url, &tenant, PATH);
-    let bridge::VerifiedBridgeAuth {
-        pubkey,
-        event_id_bytes,
-        ..
-    } = bridge::verify_nip98_exempt_agent_binding(slot, headers, &url, body)?;
-    slot.attempt(crate::access::AuthMethod::Nip98, Some(pubkey), true);
-    slot.in_community(tenant.community());
-    slot.gate(
-        bridge::check_nip98_replay(state, &tenant, event_id_bytes).await,
-        bridge::ReplayRejection::auth_result,
-    )?;
-    slot.finish(crate::access::AuthResult::Success);
-    Ok((tenant, Submitter { agent: pubkey, url }))
+/// Check a kind:24246 request against the NIP-98 signer that submitted it to
+/// `url`: the agent for a bind, the request's own signer for a retire.
+/// Where and when a request is checked: this endpoint's URL, the relay whose
+/// groups it may name, and the relay's clock.
+struct Endpoint<'a> {
+    url: &'a str,
+    relay: &'a PublicKey,
+    now: u64,
 }
 
-/// Check a kind:24246 request against the agent key that submitted it.
 fn check_request(
     request: &Event,
-    submitter: &Submitter,
-    relay: &PublicKey,
-    now: u64,
+    signer: &PublicKey,
+    endpoint: &Endpoint<'_>,
 ) -> Result<CheckedRequest, String> {
     if request.kind.as_u16() as u32 != KIND_AGENT_BINDING_REQUEST {
         return Err("request must be kind 24246".into());
@@ -183,32 +194,53 @@ fn check_request(
     request
         .verify()
         .map_err(|_| "request signature is invalid".to_string())?;
-    if request.created_at.as_secs().abs_diff(now) > REQUEST_WINDOW_SECS {
+    if request.created_at.as_secs().abs_diff(endpoint.now) > REQUEST_WINDOW_SECS {
         return Err("request created_at is outside the allowed window".into());
     }
-    if single_tag(request, "op")? != Some("bind") {
-        return Err("request op must be bind".into());
-    }
-    if single_tag(request, "u")? != Some(submitter.url.as_str()) {
+    if single_tag(request, "u")? != Some(endpoint.url) {
         return Err("request u tag must name this endpoint".into());
     }
-    if single_tag(request, "p")? != Some(submitter.agent.to_hex().as_str()) {
-        return Err("request p tag must name the agent key that signs the HTTP request".into());
-    }
+    let agent = single_tag(request, "p")?
+        .and_then(|p| PublicKey::from_hex(p).ok())
+        .ok_or("request p tag must name the agent key")?;
     let address = single_tag(request, "a")?.ok_or("request needs an a tag")?;
     let group = address
         .rsplit_once(':')
         .and_then(|(_, id)| Uuid::parse_str(id).ok())
-        .filter(|group| group_address(relay, *group) == address)
+        .filter(|group| group_address(endpoint.relay, *group) == address)
         .ok_or("request a tag must name a group on this relay")?;
+    let role = single_tag(request, "role")?
+        .and_then(BindingRole::parse)
+        .ok_or("request role must be admin or use")?;
+    let operation = match single_tag(request, "op")? {
+        Some("bind") if *signer == agent => Operation::Bind {
+            reference: reference(request)?,
+        },
+        Some("bind") => return Err("a bind's HTTP request must be signed by the agent key".into()),
+        Some("retire") if *signer == request.pubkey => Operation::Retire {
+            binding_id: single_tag(request, "binding")?
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .ok_or("a retire needs a binding tag naming the binding id")?,
+        },
+        Some("retire") => {
+            return Err("a retire's HTTP request must be signed by the request's signer".into())
+        }
+        _ => return Err("request op must be bind or retire".into()),
+    };
+    Ok(CheckedRequest {
+        agent,
+        group,
+        role,
+        operation,
+    })
+}
+
+fn reference(request: &Event) -> Result<Option<String>, String> {
     let reference = single_tag(request, "ref")?;
     if reference.is_some_and(|r| r.is_empty() || r.len() > MAX_REF_LEN) {
         return Err(format!("request ref must be 1 to {MAX_REF_LEN} bytes"));
     }
-    Ok(CheckedRequest {
-        group,
-        reference: reference.map(str::to_owned),
-    })
+    Ok(reference.map(str::to_owned))
 }
 
 /// The value of the request's only `name` tag; an error when it repeats.
@@ -225,18 +257,18 @@ fn single_tag<'a>(event: &'a Event, name: &str) -> Result<Option<&'a str>, Strin
     Ok(first)
 }
 
-fn refusal_status(refusal: BindRefusal) -> StatusCode {
+fn refusal_status(refusal: BindingRefusal) -> StatusCode {
     match refusal {
-        BindRefusal::BindingConflict | BindRefusal::BindingRetired => StatusCode::CONFLICT,
-        BindRefusal::NotGroupMember
-        | BindRefusal::GroupUnavailable
-        | BindRefusal::AgentKeyNotFresh => StatusCode::FORBIDDEN,
+        BindingRefusal::NotAgentOwner | BindingRefusal::GroupUnavailable => StatusCode::FORBIDDEN,
+        BindingRefusal::BindingConflict => StatusCode::CONFLICT,
+        BindingRefusal::BindingNotFound => StatusCode::NOT_FOUND,
     }
 }
 
 fn binding_json(binding: &AgentGroupBinding) -> Value {
     json!({
         "agent": hex::encode(&binding.agent_pubkey),
+        "role": binding.role.as_str(),
         "group": binding.group_channel_id,
         "state": binding.state.as_str(),
         "binding_id": binding.binding_id,
@@ -272,69 +304,158 @@ mod tests {
         tags
     }
 
-    /// Mutation: drop any one check in `check_request` → RED.
-    #[test]
-    fn a_request_must_name_this_endpoint_agent_and_relay_group() {
-        let (creator, agent, relay) = (Keys::generate(), Keys::generate(), Keys::generate());
-        let group = Uuid::new_v4();
-        let address = group_address(&relay.public_key(), group);
-        let other_relay = group_address(&Keys::generate().public_key(), group);
-        let agent_hex = agent.public_key().to_hex();
-        let stranger = Keys::generate().public_key().to_hex();
-        let long_ref = "x".repeat(MAX_REF_LEN + 1);
-        let now = 1_000_000;
-        let kind = KIND_AGENT_BINDING_REQUEST as u16;
-        let submitter = Submitter {
-            agent: agent.public_key(),
-            url: URL.to_owned(),
-        };
-        let check = |event: &Event| check_request(event, &submitter, &relay.public_key(), now);
-        let good = vec![
-            ("op", "bind"),
-            ("u", URL),
-            ("p", agent_hex.as_str()),
-            ("a", address.as_str()),
-        ];
+    const NOW: u64 = 1_000_000;
+    const KIND: u16 = KIND_AGENT_BINDING_REQUEST as u16;
 
-        assert_eq!(
-            check(&request(&creator, kind, now - REQUEST_WINDOW_SECS, &good)),
-            Ok(CheckedRequest {
+    /// An owner, its agent, and a group on the relay.
+    struct Fixture {
+        owner: Keys,
+        agent: Keys,
+        relay: Keys,
+        group: Uuid,
+        agent_hex: String,
+        address: String,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let (agent, relay, group) = (Keys::generate(), Keys::generate(), Uuid::new_v4());
+            Self {
+                owner: Keys::generate(),
+                agent_hex: agent.public_key().to_hex(),
+                address: group_address(&relay.public_key(), group),
+                agent,
+                relay,
                 group,
-                reference: None
+            }
+        }
+
+        /// A well-formed request's tags for `op`, without its optional tags.
+        fn tags(&self, op: &'static str) -> Vec<(&str, &str)> {
+            vec![
+                ("op", op),
+                ("u", URL),
+                ("p", self.agent_hex.as_str()),
+                ("a", self.address.as_str()),
+                ("role", "admin"),
+            ]
+        }
+
+        /// The owner's kind:24246 request with `tags`, signed at `created_at`.
+        fn signed(&self, created_at: u64, tags: &[(&str, &str)]) -> Event {
+            request(&self.owner, KIND, created_at, tags)
+        }
+
+        /// Checks `event` as proven by `signer`.
+        fn check(&self, event: &Event, signer: &Keys) -> Result<CheckedRequest, String> {
+            let endpoint = Endpoint {
+                url: URL,
+                relay: &self.relay.public_key(),
+                now: NOW,
+            };
+            check_request(event, &signer.public_key(), &endpoint)
+        }
+    }
+
+    /// A bind proven by the agent names the agent, role and group, with an
+    /// optional reference, within the request window.
+    /// Mutation: take the role or reference from the wrong tag, or narrow the
+    /// window → RED.
+    #[test]
+    fn a_bind_names_the_agent_role_and_group() {
+        let f = Fixture::new();
+        let good = f.tags("bind");
+        assert_eq!(
+            f.check(&f.signed(NOW - REQUEST_WINDOW_SECS, &good), &f.agent),
+            Ok(CheckedRequest {
+                agent: f.agent.public_key(),
+                group: f.group,
+                role: BindingRole::Admin,
+                operation: Operation::Bind { reference: None },
             })
         );
-        let mut referenced = good.clone();
+        let mut referenced = replaced(&good, 4, "use");
         referenced.push(("ref", "pending-1"));
         assert_eq!(
-            check(&request(&creator, kind, now, &referenced)).map(|c| c.reference),
-            Ok(Some("pending-1".into()))
+            f.check(&f.signed(NOW, &referenced), &f.agent)
+                .map(|c| (c.role, c.operation)),
+            Ok((
+                BindingRole::Use,
+                Operation::Bind {
+                    reference: Some("pending-1".into())
+                }
+            ))
         );
+        assert!(
+            f.check(&f.signed(NOW, &good), &f.owner).is_err(),
+            "a bind proven by another key"
+        );
+    }
 
+    /// Mutation: drop any one check in `check_request` → RED.
+    #[test]
+    fn a_request_must_name_this_endpoint_agent_role_and_relay_group() {
+        let f = Fixture::new();
+        let good = f.tags("bind");
+        let other_relay = group_address(&Keys::generate().public_key(), f.group);
+        let long_ref = "x".repeat(MAX_REF_LEN + 1);
         let mut repeated = good.clone();
-        repeated.push(("op", "bind"));
+        repeated.push(("role", "admin"));
         let mut long = good.clone();
         long.push(("ref", long_ref.as_str()));
         let refused = [
-            (kind, now - REQUEST_WINDOW_SECS - 1, good.clone()),
-            (kind, now + REQUEST_WINDOW_SECS + 1, good.clone()),
-            (24245, now, good.clone()),
-            (kind, now, replaced(&good, 0, "retire")),
+            (KIND, NOW - REQUEST_WINDOW_SECS - 1, good.clone()),
+            (KIND, NOW + REQUEST_WINDOW_SECS + 1, good.clone()),
+            (24245, NOW, good.clone()),
+            (KIND, NOW, replaced(&good, 0, "unbind")),
             (
-                kind,
-                now,
+                KIND,
+                NOW,
                 replaced(&good, 1, "https://other.example.org/agent-bindings"),
             ),
-            (kind, now, replaced(&good, 2, &stranger)),
-            (kind, now, replaced(&good, 3, &other_relay)),
-            (kind, now, good[..3].to_vec()),
-            (kind, now, repeated),
-            (kind, now, long),
+            (KIND, NOW, replaced(&good, 2, "not-a-key")),
+            (KIND, NOW, replaced(&good, 3, &other_relay)),
+            (KIND, NOW, replaced(&good, 4, "owner")),
+            (KIND, NOW, good[..4].to_vec()),
+            (KIND, NOW, repeated),
+            (KIND, NOW, long),
         ];
         for (kind, created_at, tags) in refused {
             assert!(
-                check(&request(&creator, kind, created_at, &tags)).is_err(),
+                f.check(&request(&f.owner, kind, created_at, &tags), &f.agent)
+                    .is_err(),
                 "{kind} {created_at} {tags:?}"
             );
         }
+    }
+
+    /// A retire is proven by the request's own signer and names a binding id.
+    /// Mutation: drop the retire signer check or the binding tag → RED.
+    #[test]
+    fn a_retire_is_proven_by_its_signer_and_names_a_binding() {
+        let f = Fixture::new();
+        let binding_id = Uuid::new_v4();
+        let binding_hex = binding_id.to_string();
+        let mut good = f.tags("retire");
+        good.push(("binding", binding_hex.as_str()));
+
+        assert_eq!(
+            f.check(&f.signed(NOW, &good), &f.owner)
+                .map(|c| c.operation),
+            Ok(Operation::Retire { binding_id })
+        );
+        assert!(
+            f.check(&f.signed(NOW, &good), &f.agent).is_err(),
+            "proven by the agent"
+        );
+        assert!(
+            f.check(&f.signed(NOW, &good[..5]), &f.owner).is_err(),
+            "no binding tag"
+        );
+        assert!(
+            f.check(&f.signed(NOW, &replaced(&good, 5, "7")), &f.owner)
+                .is_err(),
+            "bad binding id"
+        );
     }
 }

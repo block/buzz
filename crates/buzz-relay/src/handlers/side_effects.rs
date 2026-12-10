@@ -696,22 +696,21 @@ pub async fn validate_admin_event(
             return Ok(());
         }
         let actor_bytes = event.pubkey.to_bytes().to_vec();
-        // The creator becomes a group's owner, so they must be a person too.
-        let mut keys = members.clone();
-        keys.push(actor_bytes.clone());
-        let users = state
-            .db
-            .get_agent_channel_policies(Scope::Home(tenant.community()), &keys)
-            .await?;
         if group {
-            super::groups::require_people(&users)?;
+            // The creator becomes the group's owner, so they must be a
+            // person too.
+            let mut people = members.clone();
+            people.push(actor_bytes.clone());
+            super::groups::require_people(state, tenant.community(), &people).await?;
         }
-        for user in members.iter().filter_map(|member| users.get(member)) {
-            channel_authz::decide_channel_add_policy(
-                &user.channel_add_policy,
-                user.agent_owner.as_deref(),
-                &actor_bytes,
-            )?;
+        for member in members {
+            if let Some((policy, owner)) = state
+                .db
+                .get_agent_channel_policy(Scope::Home(tenant.community()), &member)
+                .await?
+            {
+                channel_authz::decide_channel_add_policy(&policy, owner.as_deref(), &actor_bytes)?;
+            }
         }
         return Ok(());
     }
@@ -2085,10 +2084,11 @@ pub(crate) async fn validate_put_user(
     // elevated role.
     let mut checked = Vec::with_capacity(targets.len());
     for target in targets {
-        let policy = policies.get(&target.pubkey);
         if group {
-            let is_agent = policy.is_some_and(super::groups::is_agent);
-            if let Some(error) = super::groups::put_error(target.role, is_agent) {
+            let owner = policies
+                .get(&target.pubkey)
+                .and_then(|(_, owner)| owner.as_deref());
+            if let Some(error) = super::groups::put_error(target.role, owner) {
                 checked.push((target, Some(error.to_owned())));
                 continue;
             }
@@ -2111,14 +2111,12 @@ pub(crate) async fn validate_put_user(
             Err(denied) => Err(denied.to_string()),
             // Self-add: always allowed regardless of policy.
             Ok((PutUserDecision::Allow, role)) => Ok(role),
-            Ok((PutUserDecision::CheckAddPolicy, role)) => match policy {
-                Some(user) => channel_authz::decide_channel_add_policy(
-                    &user.channel_add_policy,
-                    user.agent_owner.as_deref(),
-                    &actor_bytes,
-                )
-                .map(|()| role)
-                .map_err(|denied| denied.to_string()),
+            Ok((PutUserDecision::CheckAddPolicy, role)) => match policies.get(&target.pubkey) {
+                Some((policy, owner)) => {
+                    channel_authz::decide_channel_add_policy(policy, owner.as_deref(), &actor_bytes)
+                        .map(|()| role)
+                        .map_err(|denied| denied.to_string())
+                }
                 None => Ok(role),
             },
         };
