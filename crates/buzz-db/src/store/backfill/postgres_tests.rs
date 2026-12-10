@@ -446,7 +446,11 @@ async fn one_claim_over_several_claimable_rows_takes_exactly_one() {
     for definition in [&a, &b] {
         let id = Backfill::id(definition).clone();
         store.register(&id, "test").await.expect("register");
-        store.start(definition, &limits()).await.expect("start");
+        store
+            .start(definition, &limits(), &op())
+            .await
+            .map(fresh)
+            .expect("start");
     }
     let ids = [Backfill::id(&a).clone(), Backfill::id(&b).clone()];
 
