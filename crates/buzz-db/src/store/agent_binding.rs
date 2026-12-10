@@ -216,6 +216,35 @@ pub struct BindingChange {
     pub receipt: StoredEvent,
 }
 
+/// Hold the admin grants and roster memberships that authorize membership changes
+/// until the destination membership write commits.
+pub(super) async fn lock_agent_admin_grants(
+    tx: &mut CommunityTx,
+    actor: &[u8],
+    agents: &[Vec<u8>],
+) -> Result<std::collections::HashSet<Vec<u8>>> {
+    if agents.is_empty() {
+        return Ok(Default::default());
+    }
+    let community = tx.community();
+    // scope-lint: manual: multi-table FOR SHARE; binding.community_id = $1 and roster.community_id = binding.community_id
+    let authorized = sqlx::query_scalar(
+        "SELECT binding.agent_pubkey FROM agent_group_bindings binding \
+         JOIN channel_members roster ON roster.community_id = binding.community_id \
+           AND roster.channel_id = binding.group_channel_id \
+         WHERE binding.community_id = $1 AND binding.agent_pubkey = ANY($2) \
+           AND binding.role = 'admin' AND binding.state = 'active' \
+           AND roster.pubkey = $3 AND roster.removed_at IS NULL \
+         ORDER BY binding.binding_id FOR SHARE OF binding, roster",
+    )
+    .bind(community.as_uuid())
+    .bind(agents)
+    .bind(actor)
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(authorized.into_iter().collect())
+}
+
 /// Bind `request.role` of `request.agent_pubkey` to `request.group_channel_id`.
 ///
 /// The owner check runs before any lock: the recorded owner is written once
@@ -629,6 +658,29 @@ fn receipt_tags(
 }
 
 impl crate::Db {
+    /// Preview whether the actor is on the agent's active admin roster.
+    /// Scope: [`crate::Scope::Home`].
+    #[buzz_datastore_tracing::datastore_span(
+        name = "is_agent_admin_delegate",
+        system = "postgresql"
+    )]
+    pub async fn is_agent_admin_delegate(
+        &self,
+        scope: crate::Scope,
+        agent: &[u8],
+        actor: &[u8],
+    ) -> Result<bool> {
+        let mut tx = crate::begin_community_write_transaction(
+            &self.pool,
+            scope.home_key()?,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let grants = lock_agent_admin_grants(&mut tx, actor, &[agent.to_vec()]).await?;
+        tx.commit().await?;
+        Ok(grants.contains(agent))
+    }
+
     /// Bind one of an agent's roles to a group and return the binding with
     /// its relay-signed kind:39011.
     ///

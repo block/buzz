@@ -217,8 +217,8 @@ pub fn decide_channel_add_policy(
 pub enum RemoveOtherDecision {
     /// Channel owner, or an admin removing a non-owner.
     Allow,
-    /// An active non-elevated member. Authorized only if they own the target
-    /// agent, which the caller must confirm with a database read.
+    /// An active non-elevated member. The caller checks whether they own the
+    /// target agent or have an active admin delegation.
     CheckAgentOwner,
     /// Not an active member, or a non-owner removing an owner. Denied even
     /// when the actor owns the target agent.
