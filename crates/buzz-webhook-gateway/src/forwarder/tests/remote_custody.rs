@@ -360,3 +360,32 @@ async fn default_custody_receives_original_origin() {
     peer.await.unwrap();
     server.abort();
 }
+
+/// A custodian that offers several encodings picks one from `Accept`.
+#[tokio::test]
+async fn custody_requests_ask_for_json() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let accepted = Arc::new(Mutex::new(None));
+    let seen = accepted.clone();
+    let api = Router::new().route(
+        "/relay-assertion",
+        post(move |headers: axum::http::HeaderMap| async move {
+            *seen.lock().unwrap() = headers.get(axum::http::header::ACCEPT).cloned();
+            StatusCode::SERVICE_UNAVAILABLE
+        }),
+    );
+    let custody = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+
+    let session = RemoteSigner::new(base, true)
+        .unwrap()
+        .session("wss://example.org", Keys::generate().public_key())
+        .await;
+
+    assert!(session.is_err());
+    assert_eq!(
+        accepted.lock().unwrap().as_ref().unwrap(),
+        "application/json"
+    );
+    custody.abort();
+}
