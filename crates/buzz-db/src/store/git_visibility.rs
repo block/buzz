@@ -55,6 +55,7 @@ pub(crate) fn scope_kinds() -> Vec<i32> {
 
 /// A replica can serve non-scope kinds and rows stamped ordinary at insert.
 /// Any other stamp needs current audience resolution on the writer.
+// scope-lint: manual: tests kind and stamp on the caller's community-filtered event row; reads no tables
 pub(crate) fn push_replica_probe(q: &mut QueryBuilder<Postgres>, event: &str) {
     q.push(format!("{event}.kind = ANY("))
         .push_bind(scope_kinds())
@@ -63,6 +64,7 @@ pub(crate) fn push_replica_probe(q: &mut QueryBuilder<Postgres>, event: &str) {
         ));
 }
 
+// scope-lint: manual: projects the probe on the caller's community-filtered event row; reads no tables
 pub(crate) fn push_replica_projection(q: &mut QueryBuilder<Postgres>, event: &str) {
     q.push(", ");
     push_replica_probe(q, event);
