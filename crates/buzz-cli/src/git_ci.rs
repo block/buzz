@@ -5,14 +5,13 @@
 
 use base64::{engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use nostr::{JsonUtil, Keys, PublicKey};
-use reqwest::header::HeaderValue;
 use serde::Deserialize;
 
-use crate::client::sensitive;
 use crate::error::CliError;
 use crate::federated_identity::{
     canonical_relay_url, nip98_event, AdapterSession, FEDERATED_IDENTITY_ADAPTER_ENV,
 };
+use crate::git_carrier::{self, Headers, Proxy, Scope, Signer};
 
 const AGENT_ASSERTION_PATH: &str = "/v1/nip-fi/agent-assertion";
 const GRANT_ENV: &str = "BUZZ_FEDERATED_IDENTITY_AGENT_GRANT";
@@ -23,8 +22,20 @@ const KEY_ENV: &str = "BUZZ_PRIVATE_KEY";
 /// Agent enrollment settings to remove before launching any Git subprocess.
 pub(crate) const ENROLLMENT_ENV: &[&str] = &[GRANT_ENV, OWNER_ENV, ISSUER_ENV];
 
+/// Start the shared carrier in the launcher when a CI enrollment is configured.
+pub(crate) async fn start(repo_url: &str, service: &str) -> Result<Option<Proxy>, CliError> {
+    let Some(signer) = CiGitSigner::from_env(repo_url)? else {
+        return Ok(None);
+    };
+    let scope = Scope::parse(repo_url, service).map_err(CliError::Usage)?;
+    git_carrier::start(scope, signer)
+        .await
+        .map(Some)
+        .map_err(CliError::Other)
+}
+
 /// An enrolled CI agent bound to the tenant selected by this Git invocation.
-pub(crate) struct CiGitSigner {
+struct CiGitSigner {
     keys: Keys,
     assertion: AdapterSession,
     owner: String,
@@ -35,7 +46,7 @@ pub(crate) struct CiGitSigner {
 impl CiGitSigner {
     /// An enrolled grant selects CI explicitly. Partial enrollment settings
     /// fail closed instead of falling through to a different identity.
-    pub(crate) fn from_env(repo_url: &str) -> Result<Option<Self>, CliError> {
+    fn from_env(repo_url: &str) -> Result<Option<Self>, CliError> {
         if !ENROLLMENT_ENV
             .iter()
             .any(|name| std::env::var_os(name).is_some())
@@ -76,6 +87,19 @@ impl CiGitSigner {
                 "CI Git needs the distinct owner key and issuer from the agent enrollment".into(),
             ));
         }
+        let url = url::Url::parse(repo_url)
+            .map_err(|_| CliError::Usage("invalid CI Git repository URL".into()))?;
+        let loopback = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(name)) => name == "localhost",
+            None => false,
+        };
+        if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+            return Err(CliError::Usage(
+                "CI Git requires an HTTPS repository URL".into(),
+            ));
+        }
         let relay = canonical_relay_url(repo_url)?;
         let audience = relay.replacen("wss://", "https://", 1);
         Ok(Self {
@@ -88,7 +112,7 @@ impl CiGitSigner {
     }
 
     /// Sign one request after the carrier has checked its repo and service.
-    pub(crate) async fn authorize(&self, method: &str, url: &str) -> Result<GitProof, CliError> {
+    async fn authorize(&self, method: &str, url: &str) -> Result<Headers, CliError> {
         let agent = self.keys.public_key().to_hex();
         let assertion = self
             .assertion
@@ -100,19 +124,19 @@ impl CiGitSigner {
         let proof = nip98_event(method, url, None)?
             .sign_with_keys(&self.keys)
             .map_err(|_| CliError::Auth("the CI agent could not sign the Git request".into()))?;
-        Ok(GitProof {
-            event_id: proof.id.to_hex(),
-            authorization: sensitive(format!("Nostr {}", STANDARD.encode(proof.as_json())))?,
-            federated_identity: sensitive(format!("Bearer {assertion}"))?,
+        Ok(Headers {
+            authorization: format!("Nostr {}", STANDARD.encode(proof.as_json())),
+            federated_identity: format!("Bearer {assertion}"),
         })
     }
 }
 
-/// The carrier's two HTTP headers and the public ID for a trace receipt.
-pub(crate) struct GitProof {
-    pub(crate) event_id: String,
-    pub(crate) authorization: HeaderValue,
-    pub(crate) federated_identity: HeaderValue,
+impl Signer for CiGitSigner {
+    async fn sign(&self, method: &str, url: &str) -> Result<Headers, String> {
+        self.authorize(method, url)
+            .await
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[derive(Deserialize)]
@@ -167,7 +191,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    const REPO: &str = "https://tenant.example:8443/git/owner/repo.git";
     const AUDIENCE: &str = "https://tenant.example:8443";
     const ISSUER: &str = "https://issuer.example";
     const GRANT: &str = "test-agent-grant";
@@ -212,14 +235,29 @@ mod tests {
     async fn ci_mints_for_its_agent_and_tenant_and_refreshes_between_git_requests() {
         test_clock::freeze(1_800_000_000);
         let keys = Keys::generate();
-        let agent = keys.public_key().to_hex();
+        let pubkey = keys.public_key();
+        let agent = pubkey.to_hex();
         let owner = Keys::generate().public_key();
+        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let repo = format!("http://{relay_addr}/git/owner/repo");
+        let (seen, mut proofs) = tokio::sync::mpsc::channel(3);
+        let relay = Router::new().fallback(move |headers: HeaderMap| {
+            let seen = seen.clone();
+            async move {
+                assert!(!headers.contains_key(git_carrier::SECRET_HEADER));
+                seen.try_send(headers).unwrap();
+                "ok"
+            }
+        });
+        let relay_server =
+            tokio::spawn(async move { axum::serve(relay_listener, relay).await.unwrap() });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let endpoint = format!("{base}{AGENT_ASSERTION_PATH}");
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let signer = CiGitSigner::new(keys, &base, GRANT, owner, ISSUER, REPO).unwrap();
+        let signer = CiGitSigner::new(keys, &base, GRANT, owner, ISSUER, &repo).unwrap();
         let handler = move |headers: HeaderMap, body: axum::body::Bytes| {
             let (agent, endpoint, calls) = (agent.clone(), endpoint.clone(), calls.clone());
             async move {
@@ -233,10 +271,11 @@ mod tests {
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(
                     request,
-                    json!({"relay_url":"wss://tenant.example:8443", "nostr_pubkey":agent})
+                    json!({"relay_url": format!("wss://{relay_addr}"), "nostr_pubkey":agent})
                 );
                 calls.fetch_add(1, Ordering::Relaxed);
-                let claims = claims(&agent, &owner.to_hex());
+                let mut claims = claims(&agent, &owner.to_hex());
+                claims["aud"] = json!(format!("https://{relay_addr}"));
                 Json(json!({
                     "assertion": assertion("nip-fi-agent+jwt", &claims),
                     "nostr_pubkey": agent,
@@ -247,29 +286,65 @@ mod tests {
         let app = Router::new().route(AGENT_ASSERTION_PATH, post(handler));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let discovery = format!("{REPO}/info/refs?service=git-upload-pack");
-        let rpc = format!("{REPO}/git-upload-pack");
-        let get = signer.authorize("GET", &discovery).await.unwrap();
-        let repeated = signer.authorize("GET", &discovery).await.unwrap();
+        let proxy = git_carrier::start(Scope::parse(&repo, "git-upload-pack").unwrap(), signer)
+            .await
+            .unwrap();
+        let client = buzz_core::http::client_builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let discovery = "/info/refs?service=git-upload-pack";
+        let rpc = "/git-upload-pack";
+        let round_trip = |method, path| {
+            client
+                .request(method, format!("{}{path}", proxy.local_url()))
+                .header(git_carrier::SECRET_HEADER, &proxy.secret)
+                .send()
+        };
+        let get = reqwest::Method::GET;
+        let post = reqwest::Method::POST;
+        round_trip(get.clone(), discovery)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let initial = proofs.try_recv().unwrap();
+        round_trip(get, discovery)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let repeated = proofs.try_recv().unwrap();
         assert_eq!(observed.load(Ordering::Relaxed), 1);
-        assert!(get.federated_identity == repeated.federated_identity);
-        assert_ne!(get.event_id, repeated.event_id);
+        assert!(initial["nostr-federated-identity"] == repeated["nostr-federated-identity"]);
+        let get_id = decode_proof(initial["authorization"].to_str().unwrap()).id;
+        assert_ne!(
+            get_id,
+            decode_proof(repeated["authorization"].to_str().unwrap()).id
+        );
         test_clock::advance(21);
-        let post = signer.authorize("POST", &rpc).await.unwrap();
+        round_trip(post, rpc)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let refreshed = proofs.try_recv().unwrap();
         assert_eq!(observed.load(Ordering::Relaxed), 2);
-        assert!(get.federated_identity != post.federated_identity);
-        assert_ne!(get.event_id, post.event_id);
-        for (headers, method, url) in [(get, "GET", discovery), (post, "POST", rpc)] {
-            assert!(headers.authorization.is_sensitive());
-            assert!(headers.federated_identity.is_sensitive());
-            let proof = decode_proof(headers.authorization.to_str().unwrap());
-            assert_eq!(proof.id.to_hex(), headers.event_id);
-            assert_eq!(proof.pubkey, signer.keys.public_key());
+        assert!(initial["nostr-federated-identity"] != refreshed["nostr-federated-identity"]);
+        assert_ne!(
+            get_id,
+            decode_proof(refreshed["authorization"].to_str().unwrap()).id
+        );
+        for (headers, method, path) in [(initial, "GET", discovery), (refreshed, "POST", rpc)] {
+            let proof = decode_proof(headers["authorization"].to_str().unwrap());
+            let url = format!("{repo}{path}");
+            assert_eq!(proof.pubkey, pubkey);
             assert_eq!(event_tag(&proof, "u"), Some(url.as_str()));
             assert_eq!(event_tag(&proof, "method"), Some(method));
             assert_eq!(event_tag(&proof, "payload"), None);
         }
         server.abort();
+        relay_server.abort();
     }
 
     #[test]

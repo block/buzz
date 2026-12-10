@@ -63,11 +63,8 @@ pub struct Headers {
 
 /// Signs one Git HTTP request: the HTTP method and the exact upstream URL.
 pub trait Signer: Send + Sync + 'static {
-    fn sign(
-        &self,
-        method: &str,
-        url: &str,
-    ) -> impl Future<Output = Result<Headers, String>> + Send;
+    fn sign(&self, method: &str, url: &str)
+        -> impl Future<Output = Result<Headers, String>> + Send;
 }
 
 /// What the proxy carries: one repository on one origin, for one service.
@@ -225,10 +222,7 @@ async fn handle<S: Signer>(state: &State<S>, req: Request<Incoming>) -> Response
         return refuse(StatusCode::FORBIDDEN, "Buzz Git proxy: wrong secret");
     }
     let uri = req.uri();
-    let Some(url) = state
-        .scope
-        .upstream(req.method(), uri.path(), uri.query())
-    else {
+    let Some(url) = state.scope.upstream(req.method(), uri.path(), uri.query()) else {
         return refuse(
             StatusCode::FORBIDDEN,
             "Buzz Git proxy: request is outside this Git scope",
@@ -239,13 +233,25 @@ async fn handle<S: Signer>(state: &State<S>, req: Request<Incoming>) -> Response
         Err(why) => return refuse(StatusCode::FORBIDDEN, format!("Buzz Git proxy: {why}")),
     };
 
+    let Ok(authorization) = crate::client::sensitive(headers.authorization) else {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "Buzz Git proxy: invalid authorization header",
+        );
+    };
     let (parts, body) = req.into_parts();
     let mut upstream = state
         .client
         .request(parts.method, &url)
-        .header(header::AUTHORIZATION, headers.authorization);
+        .header(header::AUTHORIZATION, authorization);
     if !headers.federated_identity.is_empty() {
-        upstream = upstream.header(FEDERATED_IDENTITY_HEADER, headers.federated_identity);
+        let Ok(evidence) = crate::client::sensitive(headers.federated_identity) else {
+            return refuse(
+                StatusCode::FORBIDDEN,
+                "Buzz Git proxy: invalid identity header",
+            );
+        };
+        upstream = upstream.header(FEDERATED_IDENTITY_HEADER, evidence);
     }
     for name in FORWARDED_REQUEST
         .iter()
