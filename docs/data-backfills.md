@@ -542,28 +542,34 @@ Workers run started work in both modes.
 
 ### Relay admin API
 
-The relay serves the admin contract on the NIP-98 operator surface, beside the
-other `/operator/*` endpoints. Only relay operators pass: keys in
-`RELAY_OPERATOR_PUBKEYS` and keys granted Operator in the `relay_operators`
-roster (see `docs/admin/README.md`). Moderators and community roles never do.
+The relay serves the admin contract on the deployment admin API,
+`/api/admin/v1` on `BUZZ_ADMIN_HOST`, beside the moderation and staffing
+routes (see `docs/admin/README.md`). A relay without `BUZZ_ADMIN_HOST` does
+not serve it. Every route needs a NIP-98 signature from a relay operator:
+a key in `RELAY_OPERATOR_PUBKEYS` or a key granted Operator in the
+`relay_operators` roster. Moderators and community roles never pass, and
+`BUZZ_ADMIN_AUTH=disabled` refuses every route. JSON fields are camelCase,
+and errors use the admin envelope `{"error": {"code", "message",
+"requestId"}}`, whose `requestId` is the relay's own correlation ID.
 
-- `GET /operator/backfills` lists every row. `?id=<stable ID>` reads one, or
+- `GET /backfills` lists every row. `GET /backfills/{id}` reads one, or
   answers `404 backfill_not_found`. Each row carries its PostgreSQL state,
-  `retry_eligible`, `validation` (the worker's completing validation, from
-  the row), `diagnostic_validation` (the latest diagnostic validation from
+  `retryEligible`, `validation` (the worker's completing validation, from
+  the row), `diagnosticValidation` (the latest diagnostic validation from
   the audit: `success`, `failure`, or an inconclusive `current_state` with
-  its reason), and two fields from the serving
-  relay's own build and configuration: `in_build` (the build has the
-  definition) and `gates_readiness` (the definition is automatic and
-  automatic mode is on). Pods in a mixed rollout can disagree on these two.
-- `POST /operator/backfills` takes `{"id", "action", "request_id"}`, where
-  `action` is `start`, `pause`, `resume`, `retry`, or `validate` and
-  `request_id` is a client-generated UUID. The answer always carries
-  `outcome` (`applied`, `unchanged`, `conflict`, `missing`, `failed`,
-  `success`, `failure`, `current_state`, or `reused`), `replayed`, a bounded
-  `detail`, and the current row. `conflict` answers `409 backfill_conflict`,
-  `reused` answers `409 request_id_reused`, and `missing` answers
-  `404 backfill_not_found`; the rest answer `200`. `start` on a `running`,
+  its reason), and two fields from the serving relay's own build and
+  configuration: `inBuild` (the build has the definition) and
+  `gatesReadiness` (the definition is automatic and automatic mode is on).
+  Pods in a mixed rollout can disagree on these two.
+- `POST /backfills/{id}/{action}` takes `{"requestId"}`, where `action` is
+  `start`, `pause`, `resume`, `retry`, or `validate` and `requestId` is a
+  client-generated UUID. The answer always carries `id`, `action`,
+  `requestId`, `outcome` (`applied`, `unchanged`, `conflict`, `missing`,
+  `failed`, `success`, `failure`, `current_state`, or `reused`), `replayed`,
+  a bounded `detail`, and the current row as `backfill`. `conflict` answers
+  `409 backfill_conflict`, `reused` answers `409 request_id_reused`, and
+  `missing` answers `404 backfill_not_found`, each with the error envelope
+  beside those fields; the rest answer `200`. `start` on a `running`,
   `validating` or `completed` row is `unchanged`; on a `paused`, `blocked` or
   `failed` row it is `conflict`, since those need `resume` or `retry`.
   For a row whose definition this build lacks, `start` answers `conflict`
@@ -599,14 +605,14 @@ when the result commits.
 
 Requests that fail operator authorization are recorded by the access log, not
 in `backfill_audit`: an unauthenticated caller must not be able to write rows.
-The access line carries the backfill ID and request ID the body names, when
-they are valid, as `backfill_id` and `backfill_request_id`. On a refused line
-they are the caller's unverified claims; `pubkey_verified` says whether the
-signer was verified.
+The access line carries the backfill ID the path names and the request ID the
+body names, when they are valid, as `backfill_id` and `backfill_request_id`.
+On a refused line they are the caller's unverified claims; `pubkey_verified`
+says whether the signer was verified.
 
-`buzz-admin backfills` signs these calls: `list`, `show <id>`, and
-`start|pause|resume|retry|validate <id> [--request-id <uuid>]`. It prints the
-request ID before sending; after a lost response, run the same command with
+`buzz-admin backfills --origin <admin origin>` signs these calls: `list`,
+`show <id>`, and `start|pause|resume|retry|validate <id> [--request-id
+<uuid>]`. It prints the request ID before sending; after a lost response, run the same command with
 that `--request-id` to recover the outcome.
 
 ### Writing a definition

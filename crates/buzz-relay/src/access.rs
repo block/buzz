@@ -1205,8 +1205,9 @@ pub(crate) struct Detail {
     /// An admin feedback attachment read.
     pub(crate) feedback_id: Option<Uuid>,
     pub(crate) attachment_sha256: Option<String>,
-    /// A backfill control: the backfill and request ID its body names. On a
-    /// refused request they are the caller's unverified claims.
+    /// A backfill control: the backfill its path names and the request ID
+    /// its body names. On a refused request they are the caller's unverified
+    /// claims.
     pub(crate) backfill_id: Option<String>,
     pub(crate) backfill_request_id: Option<Uuid>,
 }

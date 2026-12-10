@@ -3,8 +3,8 @@
 //! See `docs/data-backfills.md`. PostgreSQL is the only authority: the
 //! durable lifecycle, claims, fencing, and checkpoints live in
 //! [`buzz_db::backfill`]. This module composes them with relay startup.
-//! [`Catalog`] holds this build's definitions; the worker and the operator
-//! API (`api/operator/backfills.rs`) share it.
+//! [`Catalog`] holds this build's definitions; the worker and the admin API
+//! (`api/admin/backfills.rs`) share it.
 //!
 //! 1. [`Backfills::prepare`] registers every definition this build knows. In
 //!    automatic mode it also closes the serving gate until PostgreSQL shows
@@ -61,7 +61,7 @@ pub fn registrations() -> Vec<Registration> {
 }
 
 /// Every definition this build runs and the startup mode: the registry the
-/// worker and the operator API share.
+/// worker and the admin API share.
 pub struct Catalog {
     registrations: Vec<Registration>,
     automatic_mode: bool,
