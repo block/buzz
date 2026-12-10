@@ -853,6 +853,56 @@ impl SearchIndex {
             })
             .collect()
     }
+
+    /// Whether a search of this index returns `community`'s `event`: one
+    /// `_count`-sized `_search` (`size: 0`) filtering on the community and
+    /// the document id, bounded by `timeout`. Unlike [`SearchIndex::holds`]
+    /// it is not real time, so it sees the document only once the index has
+    /// refreshed since the write, as a user's search would. A search that
+    /// timed out or failed on any shard is an error, not an answer.
+    pub(crate) async fn searchable(
+        &self,
+        community: CommunityId,
+        event: &[u8; 32],
+        timeout: Duration,
+    ) -> Result<bool, SearchError> {
+        let body = json!({
+            "size": 0,
+            "track_total_hits": true,
+            "query": { "bool": { "filter": [
+                { "term": { "community": community.as_uuid().to_string() } },
+                { "ids": { "values": [document_id(community, event)] } },
+            ] } }
+        });
+        let exchange = async {
+            let response = self
+                .client
+                .search(SearchParts::Index(&[&self.index]))
+                .request_timeout(timeout)
+                .body(body)
+                .send()
+                .await
+                .map_err(transport_error)?;
+            checked(response).await
+        };
+        let body = tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| SearchError::Timeout("visibility search timed out"))??;
+        // Serverless reports `_shards` as all zeros, so there only
+        // `timed_out` can catch a partial answer.
+        if body["timed_out"] == true {
+            return Err(SearchError::Timeout("visibility search timed out"));
+        }
+        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+            return Err(SearchError::Engine(
+                "visibility search shards failed".into(),
+            ));
+        }
+        body["hits"]["total"]["value"]
+            .as_u64()
+            .map(|hits| hits > 0)
+            .ok_or_else(|| SearchError::Engine("missing hit total in visibility search".into()))
+    }
 }
 
 fn document_id(community: CommunityId, event_id: &[u8; 32]) -> String {

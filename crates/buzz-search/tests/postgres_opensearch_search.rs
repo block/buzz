@@ -2759,3 +2759,231 @@ async fn the_consistency_check_skips_a_community_still_backfilling() {
     task.abort();
     index.delete().await.expect("delete index");
 }
+
+const VISIBLE: &str = "buzz_search_visibility_probes_total{outcome=\"visible\"}";
+const TIMED_OUT: &str = "buzz_search_visibility_probes_total{outcome=\"timed_out\"}";
+/// Samples recorded; the test recorder renders the histogram as a summary.
+const VISIBILITY_SAMPLES: &str = "buzz_search_visibility_seconds_count";
+const VISIBILITY_SUM: &str = "buzz_search_visibility_seconds_sum";
+
+/// A series' value in `scrape`, unrounded.
+fn series_value(scrape: &metrics_exporter_prometheus::PrometheusHandle, series: &str) -> f64 {
+    scrape
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+        .map_or(0.0, |value| value.parse().expect("metric value"))
+}
+
+/// Stop `index` refreshing on its own, so only an explicit refresh makes a
+/// write visible to search.
+async fn stop_refreshing(index: &SearchIndex) {
+    let response = raw_client()
+        .indices()
+        .put_settings(opensearch::indices::IndicesPutSettingsParts::Index(&[
+            index.index_name(),
+        ]))
+        .body(serde_json::json!({ "index": { "refresh_interval": "-1" } }))
+        .send()
+        .await
+        .expect("update index settings");
+    assert_eq!(response.status_code().as_u16(), 200);
+}
+
+/// A new message counts as visible only once a search returns it: written
+/// and held (real time) is not enough while the index has not refreshed. A
+/// message written while that probe runs is not sampled, and a probe still
+/// running when the indexer stops records nothing.
+/// Mutations: probe with the real-time `holds` instead of `searchable` → RED
+/// (counted before the refresh); drop the running check in
+/// `ProbeSlot::offer` → RED (the second message is counted too); drop
+/// `impl Drop for ProbeSlot` → RED (the third message is counted after the
+/// indexer stopped).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_new_message_counts_as_visible_only_once_a_search_returns_it() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    stop_refreshing(&index).await;
+    let community = search_suite::mk_community(db.pool(), "visible.example").await;
+    let keys = Keys::generate();
+    let service = SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        index.clone(),
+    );
+    let task = tokio::spawn(
+        Indexer::new(db.clone(), index.clone())
+            .with_new_index_settle(Duration::ZERO)
+            .run(),
+    );
+
+    let first = message(&keys, "visibleword first");
+    db.insert_event(Scope::Home(community), &first)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &first, true).await;
+    let held = std::time::Instant::now();
+    let second = message(&keys, "visibleword second");
+    db.insert_event(Scope::Home(community), &second)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &second, true).await;
+    // The probe searches several times meanwhile.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(find(&service, community, "visibleword").await.is_empty());
+    assert_eq!(
+        series(&scrape, VISIBILITY_SAMPLES),
+        0,
+        "counted before a search could return it"
+    );
+
+    let waited = held.elapsed().as_secs_f64();
+    index.refresh().await.expect("refresh");
+    wait_for_series(&scrape, VISIBLE, 1).await;
+    assert!(
+        series_value(&scrape, VISIBILITY_SUM) >= waited,
+        "the sample covers the wait for the refresh"
+    );
+    // Longer than the probe's longest wait between searches.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        series(&scrape, VISIBILITY_SAMPLES),
+        1,
+        "the second message was sampled while the first one's probe ran"
+    );
+
+    let third = message(&keys, "visibleword third");
+    db.insert_event(Scope::Home(community), &third)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &third, true).await;
+    task.abort();
+    let _ = task.await;
+    index.refresh().await.expect("refresh");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        series(&scrape, VISIBILITY_SAMPLES),
+        1,
+        "a probe outlived the indexer"
+    );
+    assert_eq!(series(&scrape, TIMED_OUT), 0);
+
+    index.delete().await.expect("delete index");
+}
+
+/// A message stored while `buzz.relay.search.indexer-enabled` pauses the
+/// indexer reports a visibility time that covers the pause: the time starts
+/// when Postgres stored it, not when the indexer claimed it.
+/// Mutation: start the age at the claim (`age_at_claim` zero in
+/// `search_outbox::new_messages`) → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn visibility_covers_a_paused_indexer() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = sync_db().await;
+    let (index, _) = sync_index().await;
+    let community = search_suite::mk_community(db.pool(), "visible-paused.example").await;
+    let keys = Keys::generate();
+    let flags = LiveIndexerFlags::new();
+    flags.indexing.store(false, Ordering::SeqCst);
+    let indexer = Indexer::new(db.clone(), index.clone())
+        .with_new_index_settle(Duration::ZERO)
+        .with_flags(flags.clone());
+    let leading = indexer.leading();
+    let task = tokio::spawn(indexer.run());
+    wait_until_leading(&leading).await;
+
+    db.insert_event(Scope::Home(community), &message(&keys, "pausedword"))
+        .await
+        .expect("insert");
+    let stored = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    flags.indexing.store(true, Ordering::SeqCst);
+    let paused = stored.elapsed().as_secs_f64();
+    wait_until_indexed(&db, &index).await;
+    wait_for_series(&scrape, VISIBLE, 1).await;
+    let recorded = series_value(&scrape, VISIBILITY_SUM);
+    assert!(
+        recorded >= paused,
+        "recorded {recorded}s, paused for {paused}s"
+    );
+    assert_eq!(series(&scrape, VISIBILITY_SAMPLES), 1);
+
+    task.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// Only a message's first write is sampled: neither a backfilled message nor
+/// an edit of an indexed one starts a probe. A new message that no search
+/// returns before the probe gives up is counted as timed out, and its age is
+/// still recorded.
+/// Mutations: compare nothing in `search_outbox::new_messages` (every row
+/// counts as new) → RED (the backfilled and edited messages are sampled);
+/// record nothing for a probe that gave up → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn only_new_messages_are_sampled_and_a_probe_that_gives_up_still_records() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = unsynced_db().await;
+    let (index, prefix) = sync_index().await;
+    let community = search_suite::mk_community(db.pool(), "visible-sampled.example").await;
+    let keys = Keys::generate();
+    let channel = channel(&db, community, &keys).await;
+    let stored = channel_message(&keys, channel, 9, "sampleword stored", &[], -10);
+    db.insert_event(Scope::Channel(community, channel), &stored)
+        .await
+        .expect("insert");
+    db.enable_search_outbox().await.expect("enable outbox");
+    let deadline = Duration::from_secs(1);
+    let task = tokio::spawn(
+        Indexer::new(db.clone(), index.clone())
+            .with_new_index_settle(Duration::ZERO)
+            .with_visibility_probe_deadline(deadline)
+            .run(),
+    );
+    wait_until_backfill_complete(&db).await;
+    wait_until_indexed(&db, &index).await;
+    let edit = channel_message(
+        &keys,
+        channel,
+        40003,
+        "sampleword edited",
+        &[&["e", &stored.id.to_hex()]],
+        1,
+    );
+    db.insert_event(Scope::Channel(community, channel), &edit)
+        .await
+        .expect("insert edit");
+    wait_until_indexed(&db, &index).await;
+    // Longer than a probe of either would take to end, found or not.
+    tokio::time::sleep(deadline + Duration::from_secs(2)).await;
+    assert_eq!(
+        series(&scrape, VISIBLE) + series(&scrape, TIMED_OUT),
+        0,
+        "a backfilled or edited message was sampled"
+    );
+
+    stop_refreshing(&index).await;
+    let fresh = channel_message(&keys, channel, 9, "sampleword fresh", &[], 0);
+    db.insert_event(Scope::Channel(community, channel), &fresh)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &fresh, true).await;
+    wait_for_series(&scrape, TIMED_OUT, 1).await;
+    assert_eq!(series(&scrape, VISIBLE), 0);
+    assert_eq!(series(&scrape, VISIBILITY_SAMPLES), 1);
+    assert!(series_value(&scrape, VISIBILITY_SUM) >= deadline.as_secs_f64());
+
+    task.abort();
+    index.delete().await.expect("delete index");
+}

@@ -421,6 +421,8 @@ Alert on, for example:
 | Metric | Act when |
 | --- | --- |
 | `buzz_search_index_lag_seconds` | It keeps growing: the indexer is failing or too slow. Measures active (`parked_at IS NULL`) rows only. After an outage it stays up for up to a minute. |
+| `buzz_search_visibility_seconds` | Its p95 stays above 2 minutes: new messages take too long to show up in search. A sampled histogram of the time from a message's commit until a search returns it, refresh included ([below](#time-to-searchable)). |
+| `buzz_search_visibility_probes_total` | `outcome="timed_out"` rises: a sampled message was not searchable 5 minutes after it was written. `outcome="visible"` counts the probes that succeeded. |
 | `buzz_search_outbox_depth` | It keeps growing, as with the lag. Active (`parked_at IS NULL`) rows counted up to 100,000. |
 | `buzz_search_building_outbox_depth` | It keeps growing while a blue/green build is not progressing: unparked `search_outbox` rows tagged for the `building` generation accumulate while `building` is skipped (not created, settling, backing off, or broken). A steady non-zero value up to the 2,000-row backfill bound is normal during an active backfill because backfill rows carry the same tag. If it keeps growing while the build stalls, fix the `building` index or run `buzz-admin search-index abort --generation <B>`, which retires the generation so claims drop its rows. `0` when no build exists; only the indexer lease holder sets it. |
 | `buzz_search_outbox_parked` | Above `0` for a community: OpenSearch refused those documents for good and the indexer parked their outbox rows. |
@@ -464,6 +466,57 @@ psql -c "SELECT c.id, b.cursor_created_at, b.enqueued FROM communities c LEFT JO
 ```
 
 A community with no `search_backfill` row has not started.
+
+### Time to searchable
+
+`buzz_search_index_lag_seconds` stops when the bulk write succeeds, but
+OpenSearch returns a written document in searches only after the index
+refreshes. `buzz_search_visibility_seconds` measures what a user waits for:
+the time from the message's commit in Postgres until a search returns it.
+It includes time spent queued, a paused or failing indexer, the bulk write
+and the refresh.
+
+The relay that holds the indexer lease samples it:
+
+- After a drain pass writes a batch, the first new message the batch indexed
+  is offered to a probe. While a probe is running, further offers are
+  dropped, not queued, so at most one probe runs per relay.
+- The probe runs the same kind of search users run, a non-real-time
+  `_search` for that message's id within its community, every 250 ms at
+  first, then up to every 2 seconds. It holds no Postgres connection, and its
+  failures never fail a drain pass.
+- It gives up after 5 minutes. A probe that gives up counts as
+  `outcome="timed_out"` and still records the message's age in the
+  histogram, so an index that never refreshes raises the p95 instead of
+  leaving it without samples.
+- The probe stops, unrecorded, when the relay loses the lease.
+- Only new messages are sampled: the message and its outbox row were written
+  by the same transaction and neither has changed since. Backfill, edits,
+  deletions, consistency repairs and retried or parked rows are not sampled.
+- The start time is the outbox row's `created_at`, taken from the Postgres
+  clock when the writing transaction began, not the event's signed
+  `created_at`. The age is measured against the Postgres clock, so clock skew
+  between relays and Postgres does not distort it.
+
+The histogram has its own buckets, from 0.5 seconds to 10 minutes (0.5, 1, 2,
+5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 600), and no community
+label. With refresh every 30 seconds, a healthy index records most samples
+between 1 and 30 seconds.
+
+Suggested alerts:
+
+- `histogram_quantile(0.95, sum by (le) (rate(buzz_search_visibility_seconds_bucket[15m]))) > 120`:
+  new messages take more than 2 minutes to become searchable.
+- `sum(increase(buzz_search_visibility_probes_total{outcome="timed_out"}[15m])) > 0`:
+  a sampled message was not searchable after 5 minutes. The warning log
+  `a sampled message did not become searchable before the probe gave up`
+  names the community, event, index and the last search error. A message
+  deleted before it became searchable also counts here.
+- `sum(increase(buzz_search_visibility_seconds_count[30m])) == 0` while
+  `sum(increase(buzz_search_indexed_documents_total{op="write"}[30m])) > 0`:
+  the indexer writes documents but nothing is sampled, so the other two
+  alerts cannot fire. Backfill and edits write documents that are not
+  sampled, so this can also fire during a backfill while nobody posts.
 
 Only the relay that holds the indexer lease samples the lag and depth, every 15 seconds. The exporter drops a gauge that stops updating after `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`, so a relay that lost the lease stops reporting them, and so does the lease holder while its sample query fails. A missing series is not an empty queue.
 
