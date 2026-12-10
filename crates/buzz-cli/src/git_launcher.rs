@@ -315,7 +315,7 @@ pub async fn run(args: Vec<String>) -> Result<i32, CliError> {
     let mut cmd = git(&dir);
     cmd.args(&args);
     // Held until Git exits: the CI proxy, or the helper's PATH entry.
-    let mut _carrier: Option<(Option<crate::git_carrier::Proxy>, Option<HelperDir>)> = None;
+    let mut _carrier: Option<(Option<buzz_git_carrier::Proxy>, Option<HelperDir>)> = None;
     if let Some(target) = resolve(&dir, &args)? {
         let relay = url::Url::parse(&target.url)
             .map_err(|_| CliError::Usage(format!("invalid repository URL {}", target.url)))?;

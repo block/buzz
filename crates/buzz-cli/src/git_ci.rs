@@ -11,7 +11,7 @@ use crate::error::CliError;
 use crate::federated_identity::{
     canonical_relay_url, nip98_event, AdapterSession, FEDERATED_IDENTITY_ADAPTER_ENV,
 };
-use crate::git_carrier::{self, Headers, Proxy, Scope, Signer};
+use buzz_git_carrier::{self as git_carrier, Headers, Proxy, Scope, Signer};
 
 const AGENT_ASSERTION_PATH: &str = "/v1/nip-fi/agent-assertion";
 const GRANT_ENV: &str = "BUZZ_FEDERATED_IDENTITY_AGENT_GRANT";

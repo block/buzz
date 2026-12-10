@@ -1547,6 +1547,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "buzz-core",
+ "buzz-git-carrier",
  "buzz-persona",
  "buzz-sdk",
  "buzz-ws-client",
@@ -1557,26 +1558,20 @@ dependencies = [
  "dirs",
  "futures-util",
  "hex",
- "http-body-util",
  "httpdate",
- "hyper",
- "hyper-util",
  "infer",
  "keyring 3.6.3",
  "libc",
  "nostr 0.44.7",
  "rand 0.10.1",
- "rcgen",
  "reqwest 0.13.4",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "subtle",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
- "tokio-rustls",
  "tokio-tungstenite 0.29.0",
  "url",
  "uuid",
@@ -1729,6 +1724,27 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
+]
+
+[[package]]
+name = "buzz-git-carrier"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "buzz-core",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rand 0.10.1",
+ "rcgen",
+ "reqwest 0.13.4",
+ "rustls",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "url",
 ]
 
 [[package]]

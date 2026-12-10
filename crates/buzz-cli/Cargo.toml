@@ -85,10 +85,7 @@ buzz-ws-client = { path = "../buzz-ws-client" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 # Git carrier: per-invocation loopback proxy (`git_carrier`)
-hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http-body-util = "0.1"
-subtle = { workspace = true }
+buzz-git-carrier = { workspace = true }
 
 # Random number generation — full jitter for exponential backoff in with_retry
 rand = { workspace = true }
@@ -114,6 +111,3 @@ tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 # `test-util` enables paused-time control for deterministic timeout tests
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
-# A self-signed HTTPS upstream for the Git carrier's extra-root test
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

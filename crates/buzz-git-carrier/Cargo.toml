@@ -1,0 +1,28 @@
+[package]
+name = "buzz-git-carrier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Stock-Git carrier: a loopback proxy that signs every Git smart-HTTP request"
+
+[dependencies]
+buzz-core = { workspace = true, features = ["http-client"] }
+hex = { workspace = true }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rand = { workspace = true }
+reqwest = { workspace = true }
+subtle = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+# A self-signed HTTPS upstream for the extra-root test
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
