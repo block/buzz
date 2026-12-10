@@ -654,7 +654,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         merged = merged.fallback_service(spa_fallback);
     }
 
-    merged
+    let merged = merged
         .layer(middleware::from_fn_with_state(
             state.clone(),
             nip_fi_assertion_guard,
@@ -671,7 +671,73 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(http_trace_layer())
         .layer(build_cors_layer(&state.config.cors_origins))
         // Outside all rejection-producing layers, including the API body limit.
-        .layer(middleware::from_fn(api::operator::no_store_policy_response))
+        .layer(middleware::from_fn(api::operator::no_store_policy_response));
+
+    // `Router::layer` runs after routing, so a URI rewrite cannot ride on
+    // `merged`. A router whose only service is `merged` as its fallback applies
+    // the rewrite before the inner router matches the request, and the return
+    // type stays a `Router`.
+    Router::new()
+        .fallback_service(merged)
+        .layer(middleware::from_fn(normalize_request_path_layer))
+}
+
+/// Collapse runs of `/` into one and drop one trailing `/` from a path longer
+/// than `/`, so `//upload`, `/upload/`, `//media/upload`, `/media//upload` and
+/// `/media/upload/` all reach the same route as their canonical form. Returns
+/// `None` when the path is already canonical. The query string is not part of
+/// `path` and is preserved by the caller.
+fn normalize_request_path(path: &str) -> Option<String> {
+    let mut out = String::with_capacity(path.len());
+    let mut previous_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if previous_slash {
+                continue;
+            }
+            previous_slash = true;
+        } else {
+            previous_slash = false;
+        }
+        out.push(ch);
+    }
+    if out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    // `/open/` is the public link-front: it must stay a 404, not rewrite to
+    // `/open` which enters the NIP-FI-gated open-link handler. The near-miss
+    // normalization is meant for concrete handler routes (upload, media), not
+    // for route prefixes that intentionally have no bare segment.
+    if out == "/open" {
+        return None;
+    }
+    (out != path).then_some(out)
+}
+
+/// Middleware: rewrite the request URI to its normalized path ahead of routing,
+/// the access log, and the metrics layer, so a near-miss path answers like its
+/// canonical form and the line records the route it actually reached. Query
+/// string and every other URI part are preserved; a WebSocket upgrade path is
+/// unchanged when it is already canonical.
+async fn normalize_request_path_layer(
+    mut req: Request<Body>,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let Some(normalized) = normalize_request_path(req.uri().path()) else {
+        return next.run(req).await;
+    };
+    let mut parts = req.uri().clone().into_parts();
+    let path_and_query = match parts.path_and_query.as_ref().and_then(|pq| pq.query()) {
+        Some(query) => format!("{normalized}?{query}"),
+        None => normalized,
+    };
+    if let Ok(path_and_query) = path_and_query.parse::<axum::http::uri::PathAndQuery>() {
+        parts.path_and_query = Some(path_and_query);
+        if let Ok(uri) = axum::http::Uri::from_parts(parts) {
+            *req.uri_mut() = uri;
+        }
+    }
+    next.run(req).await
 }
 
 type MakeHttpSpan = fn(&Request<Body>) -> tracing::Span;
@@ -1429,6 +1495,64 @@ mod tests {
         assert!(!is_open_link_path("/open/"));
         assert!(!is_open_link_path("/open"));
         assert!(!is_open_link_path("/opener/message"));
+    }
+
+    #[test]
+    fn normalize_request_path_collapses_slashes_and_one_trailing_slash() {
+        assert_eq!(normalize_request_path("/upload"), None);
+        assert_eq!(normalize_request_path("/"), None);
+        assert_eq!(normalize_request_path("//upload").as_deref(), Some("/upload"));
+        assert_eq!(normalize_request_path("/upload/").as_deref(), Some("/upload"));
+        assert_eq!(
+            normalize_request_path("//media//upload/").as_deref(),
+            Some("/media/upload")
+        );
+        assert_eq!(normalize_request_path("//").as_deref(), Some("/"));
+    }
+
+    /// BUZZ-053: a path that differs from a route only by duplicated or
+    /// trailing slashes reaches the same handler. The upload route answers 401
+    /// without auth (the route exists); every non-canonical form used to fall
+    /// through to a bare 404, and a caller that retried the 404 turned it into
+    /// a burst.
+    #[tokio::test(flavor = "current_thread")]
+    async fn non_canonical_slashes_reach_the_upload_route() {
+        let mut state = (*crate::state::tests::test_state().await).clone();
+        let mut config = (*state.config).clone();
+        config.multi_community_relay = true;
+        state.config = Arc::new(config);
+        state.tenant_host_cache.insert(
+            "relay.test".into(),
+            (
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(1)),
+                std::time::Instant::now(),
+            ),
+        );
+        let router = build_router(Arc::new(state));
+        for path in [
+            "/upload",
+            "//upload",
+            "/upload/",
+            "//media/upload",
+            "/media//upload",
+            "/media/upload/",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::put(format!("http://relay.test{path}"))
+                        .header("host", "relay.test")
+                        .body(Body::empty())
+                        .expect("upload request"),
+                )
+                .await
+                .expect("upload response");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} must reach the upload handler, not the 404 fallback"
+            );
+        }
     }
 
     #[test]
