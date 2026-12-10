@@ -61,6 +61,7 @@ pub async fn sync_index() -> (SearchIndex, String) {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix.clone(),
+        index_settings: Default::default(),
     })
     .expect("OpenSearch client");
     index.ensure().await.unwrap_or_else(|err| {
@@ -347,6 +348,7 @@ impl Proxy {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: prefix.into(),
+            index_settings: Default::default(),
         })
         .expect("proxied client")
     }

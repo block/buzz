@@ -33,7 +33,7 @@ mod index;
 mod mapping;
 mod relevance;
 
-pub use config::{AwsSigV4, OpenSearchConfig};
+pub use config::{AwsSigV4, IndexSettings, OpenSearchConfig};
 pub use index::WriteAlias;
 pub(crate) use mapping::supported_versions_text;
 use mapping::Mapping;
@@ -167,6 +167,8 @@ pub struct SearchIndex {
     /// Every other request works on an index of any version (see
     /// [`mapping`]).
     mapping_version: Option<i32>,
+    /// Settings of the index when this client creates it.
+    index_settings: IndexSettings,
 }
 
 impl std::fmt::Debug for SearchIndex {
@@ -223,6 +225,7 @@ impl SearchIndex {
             is_serverless,
             unrecorded: false,
             mapping_version: Some(MAPPING_VERSION as i32),
+            index_settings: config.index_settings.clone(),
         })
     }
 
@@ -899,6 +902,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let documents = [large_document(1), large_document(2), large_document(3)];
@@ -988,6 +992,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let outcome = index
@@ -1105,6 +1110,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         // The name the canned response acknowledges.

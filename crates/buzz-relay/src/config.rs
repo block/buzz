@@ -325,7 +325,9 @@ pub struct Config {
 
     /// OpenSearch cluster for message search (`BUZZ_OPENSEARCH_URL`, with
     /// optional `BUZZ_OPENSEARCH_USERNAME` and `BUZZ_OPENSEARCH_PASSWORD`, or
-    /// `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` and `BUZZ_OPENSEARCH_AWS_REGION`).
+    /// `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` and `BUZZ_OPENSEARCH_AWS_REGION`,
+    /// and the settings of new indexes: `BUZZ_OPENSEARCH_INDEX_SHARDS`,
+    /// `BUZZ_OPENSEARCH_INDEX_REPLICAS`, `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL`).
     /// When set, admitted messages are queued in the search outbox and the
     /// indexer keeps the index up to date; searches still use Postgres.
     pub opensearch: Option<buzz_search::opensearch::OpenSearchConfig>,
@@ -1159,6 +1161,13 @@ impl Config {
             aws_region,
         )
         .map_err(ConfigError::InvalidValue)?;
+        let opensearch = buzz_search::opensearch::OpenSearchConfig::with_index_settings(
+            opensearch,
+            optional_utf8_env("BUZZ_OPENSEARCH_INDEX_SHARDS")?,
+            optional_utf8_env("BUZZ_OPENSEARCH_INDEX_REPLICAS")?,
+            optional_utf8_env("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL")?,
+        )
+        .map_err(ConfigError::InvalidValue)?;
         let search_indexer_workers =
             parse_search_indexer_workers(optional_utf8_env("BUZZ_SEARCH_INDEXER_WORKERS")?)
                 .map_err(ConfigError::InvalidValue)?;
@@ -1838,6 +1847,9 @@ mod tests {
             "BUZZ_OPENSEARCH_PASSWORD",
             "BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE",
             "BUZZ_OPENSEARCH_AWS_REGION",
+            "BUZZ_OPENSEARCH_INDEX_SHARDS",
+            "BUZZ_OPENSEARCH_INDEX_REPLICAS",
+            "BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL",
             "BUZZ_DB_POOL_SIZE",
             "BUZZ_SEARCH_INDEXER_WORKERS",
         ];
@@ -1857,6 +1869,12 @@ mod tests {
         std::env::set_var("BUZZ_DB_POOL_SIZE", "4");
         std::env::set_var("BUZZ_SEARCH_INDEXER_WORKERS", "32");
         let many_workers = Config::from_env();
+        std::env::set_var("BUZZ_OPENSEARCH_INDEX_SHARDS", "3");
+        std::env::set_var("BUZZ_OPENSEARCH_INDEX_REPLICAS", "1");
+        std::env::set_var("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL", "5s");
+        let with_index_settings = Config::from_env();
+        std::env::set_var("BUZZ_OPENSEARCH_INDEX_SHARDS", "0");
+        let zero_shards = Config::from_env();
 
         for (name, value) in saved {
             match value {
@@ -1873,6 +1891,24 @@ mod tests {
         assert_eq!(opensearch.url, "http://localhost:9200/");
         assert!(opensearch.basic_auth.is_none());
         assert!(opensearch.aws_sigv4.is_none());
+        assert_eq!(
+            opensearch.index_settings,
+            buzz_search::opensearch::IndexSettings::default()
+        );
+        let index_settings = with_index_settings
+            .expect("config with index settings")
+            .opensearch
+            .expect("opensearch enabled")
+            .index_settings;
+        assert_eq!(
+            index_settings,
+            buzz_search::opensearch::IndexSettings {
+                shards: Some(3),
+                replicas: Some(1),
+                refresh_interval: "5s".into(),
+            }
+        );
+        assert!(zero_shards.is_err(), "zero shards is a startup error");
         let many_workers = many_workers.expect("config with more workers than the serving pool");
         assert_eq!(many_workers.search_indexer_workers, 32);
         assert_eq!(many_workers.db_pool_size, 4);

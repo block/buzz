@@ -1432,6 +1432,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: "test-".into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let pool = SearchIndexerPool::connect(

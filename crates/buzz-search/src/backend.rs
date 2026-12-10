@@ -844,6 +844,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: "test-".into(),
+            index_settings: Default::default(),
         };
         let index = SearchIndex::new(&config).expect("index client");
         let mut backend = OpenSearchBackend::new(index, Selection::Fixed(BackendSetting::Shadow));
@@ -909,6 +910,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: "test-".into(),
+            index_settings: Default::default(),
         };
         let index = SearchIndex::new(&config).expect("index client");
         let query = SearchQuery {

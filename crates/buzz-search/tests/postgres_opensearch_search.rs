@@ -296,6 +296,7 @@ async fn admission_queues_while_opensearch_is_unreachable() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: "unreachable-".into(),
+        index_settings: Default::default(),
     })
     .expect("client");
     db.insert_event(
@@ -354,6 +355,7 @@ async fn a_rejected_bulk_item_is_parked_without_blocking_its_community() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix.clone(),
+        index_settings: Default::default(),
     })
     .expect("client");
 
@@ -1736,6 +1738,7 @@ async fn parked_rows_recover_after_cluster_fix_or_message_change() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix.clone(),
+        index_settings: Default::default(),
     })
     .expect("client");
 
