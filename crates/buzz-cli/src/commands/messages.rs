@@ -1,4 +1,5 @@
 mod edit;
+mod mention_render;
 
 use buzz_sdk::{DeleteMessageOptions, DiffMeta, ThreadRef, VoteDirection};
 use nostr::PublicKey;
@@ -12,6 +13,9 @@ use crate::validate::{
     infer_language, parse_event_id, parse_uuid, read_or_stdin, truncate_diff,
     validate_content_size, validate_hex64, validate_uuid, MAX_DIFF_BYTES,
 };
+use std::collections::HashMap;
+
+use super::verified_profiles::{discover_authority, fetch_verified_profiles, VerifiedProfile};
 use buzz_sdk::mentions::{
     extract_at_mentions_with_known, extract_nostr_uris, strip_code_regions, MENTION_CAP,
 };
@@ -118,26 +122,132 @@ async fn resolve_channel_id(client: &BuzzClient, event_id: &str) -> Result<Uuid,
     channel_id_from_event(event_id, &event)
 }
 
+/// A channel member's names, as `messages send` resolves them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Member {
+    pubkey: String,
+    /// Their self-signed kind:0 `display_name`, else `name`.
+    kind0_name: Option<String>,
+    verified: Option<VerifiedProfile>,
+}
+
+impl Member {
+    /// The names the desktop renders this member's tag by: a verified
+    /// person's verified names, else their kind:0 name.
+    fn rendered_names(&self) -> Vec<&str> {
+        match &self.verified {
+            Some(v) => [
+                Some(&v.display_name),
+                v.full_name.as_ref(),
+                Some(&v.username),
+            ]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect(),
+            None => self.kind0_name.iter().map(String::as_str).collect(),
+        }
+    }
+
+    /// What to write so the desktop renders this member's tag: their
+    /// verified username, else their name, with the pubkey qualifier when
+    /// another tagged person shares it, else a `nostr:` URI.
+    fn tagging_name(&self, tagged: &[&Member]) -> String {
+        let shared = |name: &str| {
+            tagged.iter().any(|other| {
+                other.pubkey != self.pubkey
+                    && other
+                        .rendered_names()
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(name))
+            })
+        };
+        let (name, fallback) = match &self.verified {
+            Some(v) => (v.username.as_str(), v.display_name.as_str()),
+            None => match self.kind0_name.as_deref() {
+                Some(name) => (name, name),
+                None => {
+                    return PublicKey::from_hex(&self.pubkey)
+                        .ok()
+                        .and_then(|pk| nostr::ToBech32::to_bech32(&pk).ok())
+                        .map_or_else(|| self.pubkey.clone(), |npub| format!("nostr:{npub}"))
+                }
+            },
+        };
+        if shared(name) {
+            format!("@{fallback} ({})", self.pubkey)
+        } else {
+            format!("@{name}")
+        }
+    }
+}
+
+/// Lowercase name → the members it resolves to. A verified display name,
+/// username or full name outranks anyone's kind:0 name.
+fn name_index(members: &[Member]) -> HashMap<String, Vec<String>> {
+    let mut verified: HashMap<String, Vec<String>> = HashMap::new();
+    let mut kind0: HashMap<String, Vec<String>> = HashMap::new();
+    for member in members {
+        if let Some(v) = &member.verified {
+            for name in [
+                Some(&v.display_name),
+                v.full_name.as_ref(),
+                Some(&v.username),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                verified
+                    .entry(name.to_lowercase())
+                    .or_default()
+                    .push(member.pubkey.clone());
+            }
+        }
+        if let Some(name) = &member.kind0_name {
+            kind0
+                .entry(name.to_lowercase())
+                .or_default()
+                .push(member.pubkey.clone());
+        }
+    }
+    for (name, pubkeys) in kind0 {
+        verified.entry(name).or_insert(pubkeys);
+    }
+    for pubkeys in verified.values_mut() {
+        pubkeys.sort();
+        pubkeys.dedup();
+    }
+    verified
+}
+
+/// `@name`s resolved to one member each, and whether any resolved to no one
+/// or to several (allowed only alongside explicit mentions).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ResolvedNames {
+    resolved: Vec<(String, String)>,
+    guessed: bool,
+}
+
 fn resolve_names_to_pubkeys(
     names: &[String],
-    name_to_pubkeys: &std::collections::HashMap<String, Vec<String>>,
+    name_to_pubkeys: &HashMap<String, Vec<String>>,
     has_explicit_mentions: bool,
-) -> Result<Vec<String>, CliError> {
-    let mut resolved = Vec::new();
+) -> Result<ResolvedNames, CliError> {
+    let mut out = ResolvedNames::default();
     for name in names {
         match name_to_pubkeys
             .get(name)
             .map(Vec::as_slice)
             .unwrap_or_default()
         {
-            [pubkey] => resolved.push(pubkey.clone()),
-            [] if has_explicit_mentions => {}
+            [pubkey] => out.resolved.push((name.clone(), pubkey.clone())),
+            [] if has_explicit_mentions => out.guessed = true,
             [] => {
                 return Err(CliError::Usage(format!(
                     "mention '@{name}' does not match a current channel member; retry with --mention <pubkey>"
                 )))
             }
-            _ if has_explicit_mentions => {}
+            _ if has_explicit_mentions => out.guessed = true,
             candidates => {
                 return Err(CliError::Usage(format!(
                     "mention '@{name}' is ambiguous; candidates: {}. Retry with --mention <pubkey>",
@@ -146,12 +256,79 @@ fn resolve_names_to_pubkeys(
             }
         }
     }
-    Ok(resolved)
+    Ok(out)
 }
 
-/// Resolve mention text against the channel membership snapshot.
+/// Refuse a message whose mention text the desktop would not render as the
+/// tags it carries: an `@name` resolved to someone it would not show as their
+/// tag, or an explicit recipient left untagged beside an `@name` that names
+/// no one or several people. Each error says what to write instead.
+fn check_rendered_tags(
+    content: &str,
+    members: &[Member],
+    mentions: &[String],
+    names: &ResolvedNames,
+    explicit: &[String],
+) -> Result<(), CliError> {
+    let recipients: Vec<&Member> = members
+        .iter()
+        .filter(|m| mentions.contains(&m.pubkey))
+        .collect();
+    let people: Vec<mention_render::Person<'_>> = recipients
+        .iter()
+        .map(|m| mention_render::Person {
+            pubkey: &m.pubkey,
+            names: m.rendered_names(),
+            handle: m.verified.as_ref().map(|v| v.username.as_str()),
+        })
+        .collect();
+    let tagged = mention_render::tagged_pubkeys(content, &people);
+    let member = |pubkey: &str| members.iter().find(|m| m.pubkey == pubkey);
+    let mut fixes: Vec<String> = Vec::new();
+    for (name, pubkey) in &names.resolved {
+        if let (false, Some(m)) = (tagged.contains(pubkey), member(pubkey)) {
+            fixes.push(format!(
+                "'@{name}' would not show as a tag; write {}",
+                m.tagging_name(&recipients)
+            ));
+        }
+    }
+    if names.guessed {
+        let uris = extract_nostr_uris(&strip_code_regions(content));
+        for pubkey in explicit {
+            if let (false, false, Some(m)) = (
+                tagged.contains(pubkey),
+                uris.contains(pubkey),
+                member(pubkey),
+            ) {
+                fixes.push(format!(
+                    "--mention {pubkey} has no tag in the text; to tag them write {}",
+                    m.tagging_name(&recipients)
+                ));
+            }
+        }
+    }
+    if fixes.is_empty() {
+        return Ok(());
+    }
+    fixes.dedup();
+    Err(CliError::Usage(format!(
+        "mention text would not show as tags: {}",
+        fixes.join("; ")
+    )))
+}
+
+/// Channel members and what the message's `@name`s resolve to.
+#[derive(Default)]
+struct ContentMentions {
+    member_pubkeys: Vec<String>,
+    members: Vec<Member>,
+    names: ResolvedNames,
+}
+
+/// Resolve mention text against the channel membership snapshot, with each
+/// member's kind:0 name and verified profile.
 ///
-/// Returns both the current member set and uniquely name-resolved pubkeys.
 /// Lookup failures are fatal when mention processing is requested: publishing
 /// visible mention text without its intended `p` tag is worse than not sending.
 async fn resolve_content_mentions(
@@ -159,10 +336,10 @@ async fn resolve_content_mentions(
     channel_id: &str,
     content: &str,
     has_explicit_mentions: bool,
-) -> Result<(Vec<String>, Vec<String>), CliError> {
+) -> Result<ContentMentions, CliError> {
     let stripped = strip_code_regions(content);
     if !stripped.contains('@') && !has_explicit_mentions {
-        return Ok((vec![], vec![]));
+        return Ok(ContentMentions::default());
     }
 
     let members_filter = serde_json::json!({
@@ -177,7 +354,10 @@ async fn resolve_content_mentions(
         })?;
 
     if !stripped.contains('@') {
-        return Ok((member_pubkeys, vec![]));
+        return Ok(ContentMentions {
+            member_pubkeys,
+            ..ContentMentions::default()
+        });
     }
 
     let profiles_filter = serde_json::json!({
@@ -190,39 +370,54 @@ async fn resolve_content_mentions(
         .ok_or_else(|| {
             CliError::Other("could not load member profiles for mention resolution".into())
         })?;
+    let mut verified = match discover_authority(client).await? {
+        Some(authority) => {
+            fetch_verified_profiles(client, &authority.pubkey, &member_pubkeys).await?
+        }
+        None => HashMap::new(),
+    };
+    let members = members_from(&member_pubkeys, &profile_events, &mut verified);
 
-    let mut name_to_pubkeys: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    let mut display_names = Vec::new();
-    for e in &profile_events {
-        let Some(pubkey) = e.get("pubkey").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(content_json) = e.get("content").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(content_json) else {
-            continue;
-        };
-        let Some(name) = v
-            .get("display_name")
-            .or_else(|| v.get("name"))
-            .and_then(|n| n.as_str())
-            .filter(|n| !n.is_empty())
-        else {
-            continue;
-        };
-        name_to_pubkeys
-            .entry(name.to_ascii_lowercase())
-            .or_default()
-            .push(pubkey.to_string());
-        display_names.push(name.to_string());
-    }
-
-    let known_refs: Vec<&str> = display_names.iter().map(String::as_str).collect();
+    let index = name_index(&members);
+    let known_refs: Vec<&str> = index.keys().map(String::as_str).collect();
     let names = extract_at_mentions_with_known(&stripped, &known_refs);
-    let resolved = resolve_names_to_pubkeys(&names, &name_to_pubkeys, has_explicit_mentions)?;
-    Ok((member_pubkeys, resolved))
+    let names = resolve_names_to_pubkeys(&names, &index, has_explicit_mentions)?;
+    Ok(ContentMentions {
+        member_pubkeys,
+        members,
+        names,
+    })
+}
+
+/// Each member with their kind:0 name and verified profile.
+fn members_from(
+    member_pubkeys: &[String],
+    profile_events: &[serde_json::Value],
+    verified: &mut HashMap<String, VerifiedProfile>,
+) -> Vec<Member> {
+    member_pubkeys
+        .iter()
+        .map(|pubkey| {
+            let kind0_name = profile_events
+                .iter()
+                .filter(|e| e.get("pubkey").and_then(|v| v.as_str()) == Some(pubkey.as_str()))
+                .find_map(|e| {
+                    let content: serde_json::Value =
+                        serde_json::from_str(e.get("content")?.as_str()?).ok()?;
+                    content
+                        .get("display_name")
+                        .or_else(|| content.get("name"))
+                        .and_then(|n| n.as_str())
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_owned)
+                });
+            Member {
+                pubkey: pubkey.clone(),
+                kind0_name,
+                verified: verified.remove(pubkey),
+            }
+        })
+        .collect()
 }
 
 fn normalize_explicit_mentions(values: &[String]) -> Result<Vec<String>, CliError> {
@@ -534,10 +729,9 @@ fn search_filter(
 /// Resolve an `--author` value to a 64-char hex pubkey.
 ///
 /// Accepts, in order of precedence: 64-char hex (validated), an `npub1…`
-/// bech32 key, or a display name resolved via NIP-50 profile search. A name
-/// must match exactly one user (case-insensitive, on `display_name` or
-/// `name`) — ambiguity is an error listing the candidates rather than a
-/// silent mix of authors.
+/// bech32 key, or a name resolved by [`crate::commands::users::people_named`]
+/// (verified names first). A name must match exactly one user — ambiguity is
+/// an error listing the candidates rather than a silent mix of authors.
 pub(crate) async fn resolve_author(client: &BuzzClient, author: &str) -> Result<String, CliError> {
     let author = author.trim();
     if author.len() == 64 && author.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -549,15 +743,7 @@ pub(crate) async fn resolve_author(client: &BuzzClient, author: &str) -> Result<
             .map_err(|_| CliError::Usage(format!("invalid npub: {author}")));
     }
 
-    // Display name → NIP-50 search on kind:0, exact case-insensitive match.
-    let filter = serde_json::json!({
-        "kinds": [0],
-        "search": author,
-        "limit": 100
-    });
-    let raw = client.query(&filter).await?;
-    let events: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
-    let mut matches = match_profiles_by_name(&events, author);
+    let mut matches = crate::commands::users::people_named(client, author).await?;
     match matches.len() {
         0 => Err(CliError::Usage(format!(
             "no user found with name '{author}' — pass a hex pubkey or npub instead"
@@ -580,42 +766,6 @@ pub(crate) async fn resolve_author(client: &BuzzClient, author: &str) -> Result<
             )))
         }
     }
-}
-
-/// Exact case-insensitive profile match on `display_name` or `name` across
-/// kind:0 events. Returns deduped `(pubkey, shown name)` pairs. Pure so the
-/// name-resolution semantics are unit-testable without a relay.
-fn match_profiles_by_name(events: &[serde_json::Value], name: &str) -> Vec<(String, String)> {
-    let lower = name.to_ascii_lowercase();
-    let mut matches: Vec<(String, String)> = Vec::new();
-    for e in events {
-        let Some(pubkey) = e.get("pubkey").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(content) = e
-            .get("content")
-            .and_then(|v| v.as_str())
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        else {
-            continue;
-        };
-        let display_name = content
-            .get("display_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let plain_name = content.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if display_name.to_ascii_lowercase() == lower || plain_name.to_ascii_lowercase() == lower {
-            let shown = if display_name.is_empty() {
-                plain_name
-            } else {
-                display_name
-            };
-            matches.push((pubkey.to_string(), shown.to_string()));
-        }
-    }
-    matches.sort();
-    matches.dedup();
-    matches
 }
 
 pub struct SendMessageParams {
@@ -695,16 +845,21 @@ pub async fn cmd_send_message(
     let explicit_mentions = normalize_explicit_mentions(&p.mentions)?;
     let stripped = strip_code_regions(&p.content);
     let uri_pubkeys = extract_nostr_uris(&stripped);
-    // Supplying any identity explicitly authorizes unresolved or ambiguous @Name text
-    // as presentation-only, matching Desktop's separate visible-label and p-tag model.
-    // Uniquely resolvable member names still add their own p-tags; callers must supply
-    // every intended identity whose visible label cannot be resolved uniquely.
+    // With an explicit identity, unresolved or ambiguous @Name text is allowed
+    // as long as every explicit recipient still renders as a tag
+    // (`check_rendered_tags`). Uniquely resolvable member names add their own p-tags.
     let has_explicit_mentions = !explicit_mentions.is_empty() || !uri_pubkeys.is_empty();
-    let (member_pubkeys, auto_resolved) =
+    let content_mentions =
         resolve_content_mentions(client, &p.channel_id, &p.content, has_explicit_mentions).await?;
+    let auto_resolved: Vec<String> = content_mentions
+        .names
+        .resolved
+        .iter()
+        .map(|(_, pubkey)| pubkey.clone())
+        .collect();
     let mention_pubkeys = merge_message_mentions(&explicit_mentions, &uri_pubkeys, &auto_resolved)?;
 
-    let missing = missing_members(&mention_pubkeys, &member_pubkeys);
+    let missing = missing_members(&mention_pubkeys, &content_mentions.member_pubkeys);
     if !missing.is_empty() {
         return Err(CliError::Usage(
             serde_json::json!({
@@ -715,6 +870,13 @@ pub async fn cmd_send_message(
             .to_string(),
         ));
     }
+    check_rendered_tags(
+        &p.content,
+        &content_mentions.members,
+        &mention_pubkeys,
+        &content_mentions.names,
+        &explicit_mentions,
+    )?;
 
     // Upload files and build imeta tags
     let mut media_tags: Vec<Vec<String>> = Vec::new();
@@ -1280,15 +1442,18 @@ mod tests {
 
     use super::{
         channel_id_from_event, cmd_get_thread, cmd_send_message, event_mention_pubkeys,
-        find_root_from_tags, match_profiles_by_name, merge_message_mentions, missing_members,
-        normalize_explicit_mentions, parse_member_pubkeys, resolve_names_to_pubkeys,
-        resolve_thread_target, sent_from_thread_tag_for_root, thread_ref_from_event,
-        thread_ref_from_parent_tags, BuzzClient, CliError, Uuid,
+        find_root_from_tags, merge_message_mentions, missing_members, normalize_explicit_mentions,
+        parse_member_pubkeys, resolve_names_to_pubkeys, resolve_thread_target,
+        sent_from_thread_tag_for_root, thread_ref_from_event, thread_ref_from_parent_tags,
+        BuzzClient, CliError, Uuid,
     };
+    use super::{check_rendered_tags, name_index, Member, VerifiedProfile};
+    use buzz_sdk::mentions::strip_code_regions;
     use buzz_sdk::mentions::{
         extract_at_mentions_with_known, extract_at_names, match_names_to_profiles, MentionProfile,
     };
     use nostr::Keys;
+    use nostr::PublicKey;
     use serde_json::json;
 
     const ID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1666,7 +1831,10 @@ mod tests {
         let profiles = std::collections::HashMap::new();
         assert_eq!(
             resolve_names_to_pubkeys(&names, &profiles, true).unwrap(),
-            Vec::<String>::new()
+            super::ResolvedNames {
+                resolved: vec![],
+                guessed: true
+            }
         );
         assert!(resolve_names_to_pubkeys(&names, &profiles, false).is_err());
     }
@@ -1680,7 +1848,10 @@ mod tests {
         )]);
         assert_eq!(
             resolve_names_to_pubkeys(&names, &profiles, true).unwrap(),
-            Vec::<String>::new()
+            super::ResolvedNames {
+                resolved: vec![],
+                guessed: true
+            }
         );
         let error = resolve_names_to_pubkeys(&names, &profiles, false).unwrap_err();
         assert!(error.to_string().contains(PK_VALID_A));
@@ -1693,9 +1864,153 @@ mod tests {
         let profiles = std::collections::HashMap::from([("alice".into(), vec![PK_VALID_A.into()])]);
         assert_eq!(
             resolve_names_to_pubkeys(&names, &profiles, true).unwrap(),
-            vec![PK_VALID_A]
+            super::ResolvedNames {
+                resolved: vec![("alice".into(), PK_VALID_A.into())],
+                guessed: true
+            }
         );
         assert!(resolve_names_to_pubkeys(&names, &profiles, false).is_err());
+    }
+
+    fn verified(username: &str, display_name: &str) -> VerifiedProfile {
+        VerifiedProfile {
+            display_name: display_name.into(),
+            username: username.into(),
+            full_name: None,
+            issuer_label: "Example".into(),
+            verified_at: 100,
+        }
+    }
+
+    fn member(pubkey: &str, kind0: Option<&str>, v: Option<VerifiedProfile>) -> Member {
+        Member {
+            pubkey: pubkey.into(),
+            kind0_name: kind0.map(str::to_owned),
+            verified: v,
+        }
+    }
+
+    /// Will is verified as "Will Pfleger" / `wpfleger`; his kind:0 says "Will".
+    fn will_and_a_namesake() -> Vec<Member> {
+        vec![
+            member(
+                PK_VALID_A,
+                Some("Will"),
+                Some(verified("wpfleger", "Will Pfleger")),
+            ),
+            member(PK_VALID_B, Some("Will Pfleger"), None),
+        ]
+    }
+
+    /// What `messages send` makes of `content`: resolution, then the render check.
+    fn send_check(
+        content: &str,
+        members: &[Member],
+        explicit: &[&str],
+    ) -> Result<Vec<String>, CliError> {
+        let explicit: Vec<String> = explicit.iter().map(|p| p.to_string()).collect();
+        let index = name_index(members);
+        let known: Vec<&str> = index.keys().map(String::as_str).collect();
+        let names = extract_at_mentions_with_known(&strip_code_regions(content), &known);
+        let names = resolve_names_to_pubkeys(&names, &index, !explicit.is_empty())?;
+        let resolved: Vec<String> = names.resolved.iter().map(|(_, p)| p.clone()).collect();
+        let mentions = merge_message_mentions(&explicit, &[], &resolved)?;
+        check_rendered_tags(content, members, &mentions, &names, &explicit)?;
+        Ok(mentions)
+    }
+
+    #[test]
+    fn a_verified_name_outranks_a_kind0_namesake() {
+        let members = will_and_a_namesake();
+        for text in ["hi @Will Pfleger", "hi @wpfleger", "hi @WPFLEGER"] {
+            assert_eq!(
+                send_check(text, &members, &[]).unwrap(),
+                vec![PK_VALID_A],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_verified_member_without_kind0_is_mentionable() {
+        let members = vec![member(PK_VALID_A, None, Some(verified("emma", "Emma Y")))];
+        assert_eq!(
+            send_check("@Emma Y hi", &members, &[]).unwrap(),
+            vec![PK_VALID_A]
+        );
+    }
+
+    #[test]
+    fn a_name_that_resolves_but_would_not_tag_is_refused() {
+        let members = will_and_a_namesake();
+        let error = send_check("thanks @Will", &members, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("'@will' would not show as a tag; write @wpfleger"),
+            "{error}"
+        );
+        // Case matters for names: the renderer binds "Will Pfleger" only as written.
+        let members = vec![will_and_a_namesake().remove(0)];
+        let error = send_check("@will pfleger", &members, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("write @wpfleger"), "{error}");
+    }
+
+    #[test]
+    fn an_untagged_explicit_recipient_beside_a_guessed_name_is_refused() {
+        let members = will_and_a_namesake();
+        let error = send_check("hey @Bill", &members, &[PK_VALID_A])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!(
+                "--mention {PK_VALID_A} has no tag in the text; to tag them write @wpfleger"
+            )),
+            "{error}"
+        );
+        // A tagged recipient makes other @text fine, and silent mentions stay allowed.
+        send_check("@wpfleger see @types/node", &members, &[PK_VALID_A]).unwrap();
+        send_check("no at-names here", &members, &[PK_VALID_A]).unwrap();
+        send_check(
+            &format!("hey @Bill nostr:{}", npub(PK_VALID_A)),
+            &members,
+            &[PK_VALID_A],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_shared_name_suggests_the_pubkey_qualifier() {
+        let members = vec![
+            member(PK_VALID_A, Some("Sam"), None),
+            member(PK_VALID_B, Some("Sam"), None),
+        ];
+        let both = [PK_VALID_A, PK_VALID_B];
+        let error = send_check("@Sam hi", &members, &both)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("write @Sam ({PK_VALID_A})")),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("write @Sam ({PK_VALID_B})")),
+            "{error}"
+        );
+        send_check(
+            &format!("@Sam ({PK_VALID_A}) and @Sam ({PK_VALID_B})"),
+            &members,
+            &both,
+        )
+        .unwrap();
+        // Only tagged people count: one tagged Sam binds plainly.
+        send_check("@Sam hi", &members, &[PK_VALID_A]).unwrap();
+    }
+
+    fn npub(hex: &str) -> String {
+        nostr::ToBech32::to_bech32(&PublicKey::from_hex(hex).unwrap()).unwrap()
     }
 
     #[test]
@@ -1732,68 +2047,6 @@ mod tests {
             .sign_with_keys(&Keys::generate())
             .unwrap();
         assert_eq!(event_mention_pubkeys(&event), vec![PK_VALID_A]);
-    }
-
-    // ---- match_profiles_by_name (author resolution for `messages search --author`) ----
-
-    fn profile_event(
-        pubkey: &str,
-        display_name: Option<&str>,
-        name: Option<&str>,
-    ) -> serde_json::Value {
-        let mut content = serde_json::Map::new();
-        if let Some(d) = display_name {
-            content.insert("display_name".into(), json!(d));
-        }
-        if let Some(n) = name {
-            content.insert("name".into(), json!(n));
-        }
-        json!({
-            "pubkey": pubkey,
-            "content": serde_json::Value::Object(content).to_string(),
-        })
-    }
-
-    #[test]
-    fn author_name_match_is_exact_case_insensitive() {
-        let events = vec![
-            profile_event(PK_VALID_A, Some("Aaron"), Some("aaron")),
-            // Substring only — NIP-50 may return it, but it must not match.
-            profile_event(PK_VALID_B, Some("Aaronson"), None),
-        ];
-        let matches = match_profiles_by_name(&events, "aArOn");
-        assert_eq!(matches, vec![(PK_VALID_A.to_string(), "Aaron".to_string())]);
-    }
-
-    #[test]
-    fn author_name_ambiguity_returns_all_candidates() {
-        let events = vec![
-            profile_event(PK_VALID_A, Some("Sam"), None),
-            profile_event(PK_VALID_B, None, Some("sam")),
-        ];
-        let matches = match_profiles_by_name(&events, "sam");
-        assert_eq!(matches.len(), 2);
-    }
-
-    #[test]
-    fn author_name_no_match_and_malformed_content() {
-        let events = vec![
-            profile_event(PK_VALID_A, Some("Aaron"), None),
-            json!({"pubkey": PK_VALID_B, "content": "not-json"}),
-            json!({"content": "{}"}), // missing pubkey
-        ];
-        assert!(match_profiles_by_name(&events, "Zoe").is_empty());
-    }
-
-    #[test]
-    fn author_name_dedups_replaceable_event_copies() {
-        // Same (pubkey, name) appearing twice (e.g. duplicate kind:0 rows)
-        // must resolve unambiguously.
-        let events = vec![
-            profile_event(PK_VALID_A, Some("Aaron"), None),
-            profile_event(PK_VALID_A, Some("Aaron"), None),
-        ];
-        assert_eq!(match_profiles_by_name(&events, "Aaron").len(), 1);
     }
 
     // ── cmd_send_message — emoji-tag binding seam ─────────────────────────
