@@ -667,6 +667,23 @@ async fn migration_schema_desired_pgschema_reconcile_matches_populated_upgrade()
     .execute(&pool)
     .await
     .unwrap();
+    // Nor can it add a column to one. A rerun, as on a reused launcher
+    // database, leaves the check as the first run added it.
+    let add_columns = include_str!("../../../../../scripts/add-partitioned-columns.sql");
+    let shape = "SELECT oid::bigint, convalidated FROM pg_constraint \
+                 WHERE conrelid = 'events'::regclass \
+                   AND conname = 'events_repo_coordinate_shape'";
+    sqlx::raw_sql(add_columns).execute(&pool).await.unwrap();
+    let added: (i64, bool) = sqlx::query_as(shape).fetch_one(&pool).await.unwrap();
+    assert!(!added.1, "the check is added NOT VALID");
+    sqlx::raw_sql(add_columns).execute(&pool).await.unwrap();
+    assert_eq!(
+        sqlx::query_as::<_, (i64, bool)>(shape)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        added
+    );
     apply_pgschema_to_existing_database(&pool).await;
     assert_admission_column(&pool).await;
     assert_join_role_preserved(&pool, cases[0].community).await;
@@ -771,10 +788,13 @@ async fn migration_schema_optional_expiry_keeps_populated_invites_and_admits_per
         .execute(&pool)
         .await
         .unwrap();
-    assert!(matches!(
-        claim_outcome(&pool, community, &exhausted.code).await,
-        ClaimOutcome::Joined { .. }
-    ));
+    // Spend it directly: a claim at this schema would run the current event
+    // writer against an `events` table that predates its columns.
+    sqlx::query("UPDATE relay_invites SET use_count = 1 WHERE id = $1")
+        .bind(exhausted.invite_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let before = invite_rows(&pool).await;
 
     crate::migration::run_migrations(&pool).await.unwrap();

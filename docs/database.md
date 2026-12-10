@@ -485,6 +485,12 @@ migration's lock budgets, then runs pgschema. For the trigger drops see
 [trigger-retirement-deployment.md](trigger-retirement-deployment.md); for the
 foreign keys on `events` and `delivery_log`, apply `0104`.
 
+Nor can pgschema add a column to a partitioned table: it plans an `ADD COLUMN`
+for each partition as well, which PostgreSQL refuses (`42809`). Apply the
+column's migration first; for `events.repo_coordinate`, apply `20261209215727`
+and `20261209224433` (the test launchers run
+`scripts/add-partitioned-columns.sql`).
+
 ### 6. Bound every lock and statement
 
 - Every migration MUST start with `SET LOCAL lock_timeout` (enforced by
