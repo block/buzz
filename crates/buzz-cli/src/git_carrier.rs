@@ -682,4 +682,70 @@ mod tests {
         .expect("the open connection survived its Proxy");
         assert!(matches!(n, Ok(0) | Err(_)));
     }
+
+    /// Holds a token for as long as anything keeps the signer alive, and
+    /// never answers, so a request stays in flight inside `sign`.
+    struct Stalled {
+        _token: Arc<()>,
+        signing: tokio::sync::mpsc::Sender<()>,
+    }
+
+    impl Signer for Stalled {
+        async fn sign(&self, _: &str, _: &str) -> Result<Headers, String> {
+            let _ = self.signing.send(()).await;
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_proxy_mid_request_cancels_it_and_releases_the_signer() {
+        let (origin, _) = upstream(None, None).await;
+        let scope = Scope::parse(&format!("{origin}/git/o/r"), "git-upload-pack").unwrap();
+        let token = Arc::new(());
+        let (signing, mut signed) = tokio::sync::mpsc::channel(1);
+        let proxy = start(
+            scope,
+            Stalled {
+                _token: token.clone(),
+                signing,
+            },
+        )
+        .await
+        .unwrap();
+        let (port, url) = (proxy.port, proxy.local_url());
+        let request = tokio::spawn(
+            buzz_core::http::client_builder()
+                .build()
+                .unwrap()
+                .get(format!("{url}/info/refs?service=git-upload-pack"))
+                .header(SECRET_HEADER, proxy.secret.clone())
+                .send(),
+        );
+        // The request is inside the signer when the job ends.
+        signed.recv().await.unwrap();
+        assert_eq!(Arc::strong_count(&token), 2);
+        drop(proxy);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("the in-flight request survived its Proxy")
+            .unwrap();
+        assert!(outcome.is_err(), "the cancelled request got a response");
+        for _ in 0..50 {
+            if Arc::strong_count(&token) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&token),
+            1,
+            "the signer outlived its Proxy"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err(),
+            "the listener survived its Proxy"
+        );
+    }
 }
