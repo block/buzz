@@ -332,6 +332,22 @@ fn enrich_channel_member_display_names(
     members
 }
 
+/// Profiles only add `display_name`; the membership list is the answer. If the
+/// kind:0 lookup fails, warn on `warn_sink` (production: stderr) and leave every
+/// `display_name` null instead of failing `channels members`.
+fn member_profiles_or_warn(
+    profiles: Result<Vec<serde_json::Value>, CliError>,
+    warn_sink: &mut dyn std::io::Write,
+) -> Vec<serde_json::Value> {
+    profiles.unwrap_or_else(|e| {
+        let _ = writeln!(
+            warn_sink,
+            "warning: member profile lookup failed ({e}); display_name is null for every member"
+        );
+        Vec::new()
+    })
+}
+
 pub async fn cmd_list_channel_members(
     client: &BuzzClient,
     channel_id: &str,
@@ -345,10 +361,11 @@ pub async fn cmd_list_channel_members(
     let resp = client.query(&filter).await?;
     let events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
     let members = events.first().map(extract_p_tags).unwrap_or_default();
-    let profiles = if let Some(filter) = channel_member_profile_filter(&members) {
-        client.query_all(filter).await?
-    } else {
-        Vec::new()
+    let profiles = match channel_member_profile_filter(&members) {
+        Some(filter) => {
+            member_profiles_or_warn(client.query_all(filter).await, &mut std::io::stderr())
+        }
+        None => Vec::new(),
     };
     let members = enrich_channel_member_display_names(members, &profiles);
     let output = serde_json::to_string(&members).unwrap_or_default();
@@ -2528,9 +2545,10 @@ mod tests {
         apply_cardinality_rule, assemble_roster_resolution, build_hint_map, build_template_report,
         channel_member_profile_filter, cmd_set_add_policy, enrich_channel_member_display_names,
         fetch_candidate_hints, finalize_roster_resolution, format_candidate, hints_from_results,
-        is_listed, join_bounded_queries, name_matches, resolve_roster_with_archive_filter,
-        search_matches, validate_ttl_seconds, validate_update_channel_fields, ArchivedExclusion,
-        CandidateHint, ChannelSummary, ResolvedAgent, RosterResolution, SkippedSlug,
+        is_listed, join_bounded_queries, member_profiles_or_warn, name_matches,
+        resolve_roster_with_archive_filter, search_matches, validate_ttl_seconds,
+        validate_update_channel_fields, ArchivedExclusion, CandidateHint, ChannelSummary,
+        ResolvedAgent, RosterResolution, SkippedSlug,
     };
     use crate::client::BuzzClient;
     use crate::CliError;
@@ -2591,6 +2609,39 @@ mod tests {
                 json!({"pubkey": "bbbb", "role": "bot", "display_name": "Fallback Bob"}),
                 json!({"pubkey": "cccc", "role": "member", "display_name": null}),
             ]
+        );
+    }
+
+    #[test]
+    fn channel_members_keep_null_display_names_when_profile_lookup_fails() {
+        let found = vec![json!({"pubkey": "aaaa", "content": r#"{"name":"Alice"}"#})];
+        let mut quiet = Vec::new();
+        assert_eq!(
+            member_profiles_or_warn(Ok(found.clone()), &mut quiet),
+            found
+        );
+        assert!(quiet.is_empty());
+
+        let members = vec![
+            json!({"pubkey": "aaaa", "role": "owner"}),
+            json!({"pubkey": "bbbb", "role": "member"}),
+        ];
+        let mut warnings = Vec::new();
+        let profiles = member_profiles_or_warn(
+            Err(CliError::Other("relay unavailable".into())),
+            &mut warnings,
+        );
+
+        assert_eq!(
+            enrich_channel_member_display_names(members, &profiles),
+            vec![
+                json!({"pubkey": "aaaa", "role": "owner", "display_name": null}),
+                json!({"pubkey": "bbbb", "role": "member", "display_name": null}),
+            ]
+        );
+        assert_eq!(
+            String::from_utf8(warnings).unwrap(),
+            "warning: member profile lookup failed (relay unavailable); display_name is null for every member\n"
         );
     }
 
