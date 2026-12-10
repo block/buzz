@@ -438,8 +438,9 @@ The relay that holds the indexer lease samples it:
   message's age in the histogram, so an index that never refreshes raises
   the p95 instead of leaving it without samples.
 - The probe stops, unrecorded, when the relay finds it has lost the lease,
-  when indexing is paused, or when its index is deleted, as when its
-  generation is aborted or retired.
+  when indexing is paused, at the first pass after a promote or replace
+  makes another generation active, or when its index is deleted, as when
+  its generation is aborted or retired.
 - Only new messages are sampled: the message and its outbox row were written
   by the same transaction and neither has changed since. Backfill, edits,
   deletions and rows the indexer parked or re-queued are not sampled. A row left untouched for a retry, as after a failed bulk

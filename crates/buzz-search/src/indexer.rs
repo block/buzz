@@ -1218,7 +1218,7 @@ impl Indexer {
                         sample = targets
                             .iter()
                             .find(|t| t.generation.generation == item.generation)
-                            .map(|t| (t.index.clone(), message));
+                            .map(|t| (t.index.clone(), item.generation, message));
                     }
                     if outcome.throttled {
                         any_throttled = true;
@@ -1292,8 +1292,8 @@ impl Indexer {
         }
 
         batch.complete_for_generations(&gen_outcomes).await?;
-        if let (Some(probe), Some((index, message))) = (probe, sample) {
-            probe.offer(index, community, message);
+        if let (Some(probe), Some((index, generation, message))) = (probe, sample) {
+            probe.offer(index, generation, community, message);
         }
         // Count the active generation only so throughput metrics do not double
         // while a building generation is dual-written.
@@ -1483,6 +1483,9 @@ impl Indexer {
             .ok_or_else(|| {
                 SearchError::Engine("no active search index generation prepared".into())
             })?;
+        // After a promote or replace, a probe of the old index measures an
+        // index searches no longer read.
+        lease.probe.keep_generation(active_generation);
         // Backfill the settled `building` generation when present; otherwise
         // `active`. If a `building` generation exists in Postgres but is still
         // settling (omitted from `targets`), `search_backfill::step`'s

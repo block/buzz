@@ -29,9 +29,10 @@
 //! become searchable. It polls at [`FIRST_POLL`], doubling to
 //! [`MAX_POLL`], gives up after the probe deadline ([`PROBE_DEADLINE`] by
 //! default; no search starts past it), and ends unrecorded if the index is
-//! gone. It also ends unrecorded when indexing is paused, and with the
-//! lease: the slot belongs to the lease, is closed as soon as any worker
-//! finds the lease lost, and dropping it aborts the probe.
+//! gone. It also ends unrecorded when indexing is paused, when its
+//! generation is no longer the active one (after a promote or replace), and
+//! with the lease: the slot belongs to the lease, is closed as soon as any
+//! worker finds the lease lost, and dropping it aborts the probe.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -100,8 +101,8 @@ pub(super) struct ProbeSlot {
 
 #[derive(Default)]
 struct SlotState {
-    /// The last probe started.
-    running: Option<tokio::task::AbortHandle>,
+    /// The last probe started, and the generation whose index it searches.
+    running: Option<(tokio::task::AbortHandle, i64)>,
     /// The earliest the next probe may start.
     next_start: Option<Instant>,
     /// Set once the lease is found lost: no probe starts again.
@@ -110,7 +111,7 @@ struct SlotState {
 
 impl SlotState {
     fn abort(&mut self) {
-        if let Some(probe) = self.running.take() {
+        if let Some((probe, _)) = self.running.take() {
             probe.abort();
         }
     }
@@ -127,29 +128,49 @@ impl ProbeSlot {
         }
     }
 
-    /// Start a probe for `message`, which `index` holds for `community`,
-    /// unless the slot is closed, one is running or the last one started
-    /// within the spacing: then drop it.
-    pub(super) fn offer(&self, index: SearchIndex, community: CommunityId, message: NewMessage) {
+    /// Start a probe for `message`, which `index`, generation `generation`'s,
+    /// holds for `community`, unless the slot is closed, one is running or
+    /// the last one started within the spacing: then drop it.
+    pub(super) fn offer(
+        &self,
+        index: SearchIndex,
+        generation: i64,
+        community: CommunityId,
+        message: NewMessage,
+    ) {
         let mut state = self.lock();
         let now = Instant::now();
         if state.closed
             || state
                 .running
                 .as_ref()
-                .is_some_and(|probe| !probe.is_finished())
+                .is_some_and(|(probe, _)| !probe.is_finished())
             || state.next_start.is_some_and(|next| now < next)
         {
             return;
         }
         state.next_start = Some(now + self.spacing.mul_f64(1.0 + rand::random::<f64>()));
         let probe = tokio::spawn(probe(index, community, message, self.deadline));
-        state.running = Some(probe.abort_handle());
+        state.running = Some((probe.abort_handle(), generation));
     }
 
     /// Abort a running probe, unrecorded, as when indexing is paused.
     pub(super) fn abort(&self) {
         self.lock().abort();
+    }
+
+    /// Abort a running probe unless it searches generation `active`'s
+    /// index: once another generation is active, its answer would describe
+    /// an index searches no longer use.
+    pub(super) fn keep_generation(&self, active: i64) {
+        let mut state = self.lock();
+        if state
+            .running
+            .as_ref()
+            .is_some_and(|(_, generation)| *generation != active)
+        {
+            state.abort();
+        }
     }
 
     /// Abort a running probe and start none again: the lease is lost.
@@ -239,7 +260,7 @@ mod tests {
             self.lock()
                 .running
                 .as_ref()
-                .is_some_and(|probe| !probe.is_finished())
+                .is_some_and(|(probe, _)| !probe.is_finished())
         }
     }
 
@@ -264,12 +285,12 @@ mod tests {
             claimed: Instant::now(),
         };
         let slot = ProbeSlot::new(Duration::from_secs(60), Duration::ZERO);
-        slot.offer(index.clone(), community, message);
+        slot.offer(index.clone(), 1, community, message);
         assert!(slot.probing());
 
         slot.close();
         assert!(!slot.probing(), "the probe outlived the lease");
-        slot.offer(index, community, message);
+        slot.offer(index, 1, community, message);
         assert!(!slot.probing(), "a probe started after the lease was lost");
     }
 }

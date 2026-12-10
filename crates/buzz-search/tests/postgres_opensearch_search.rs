@@ -2914,3 +2914,55 @@ async fn only_new_messages_are_sampled_and_a_probe_that_gives_up_still_records()
 
     task.abort();
 }
+
+/// After an operator replaces the index, a probe still searching the old
+/// one, which the cluster keeps until it is retired, records nothing, even
+/// once the old index returns the message.
+/// Mutation: keep the probe in `Indexer::pass` whatever generation is
+/// active → RED (the message is counted from the replaced index).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_probe_of_a_replaced_index_records_nothing() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    stop_refreshing(&index).await;
+    let community = search_suite::mk_community(db.pool(), "visible-replaced.example").await;
+    let task = tokio::spawn(
+        Indexer::new(db.clone(), index.clone())
+            .with_new_index_settle(Duration::ZERO)
+            .with_visibility_probe_spacing(Duration::ZERO)
+            .run(),
+    );
+
+    let probed = message(&Keys::generate(), "replacedword");
+    db.insert_event_with_thread_metadata(Scope::Home(community), &probed, None)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &probed, true).await;
+    wait_until_searched(&index, 0).await;
+    generations::replace(&db, &index, active_generation(&db).await)
+        .await
+        .expect("replace");
+    // Passes on the new generation have run once its backfill completes.
+    wait_until_backfill_complete(&db).await;
+    index.refresh().await.expect("refresh the replaced index");
+    // Longer than a probe's longest wait between searches.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        series(&scrape, VISIBILITY_SAMPLES),
+        0,
+        "a probe recorded from the replaced index"
+    );
+
+    task.abort();
+    active_index(&db, &index)
+        .await
+        .delete()
+        .await
+        .expect("delete index");
+    index.delete().await.expect("delete index");
+}
