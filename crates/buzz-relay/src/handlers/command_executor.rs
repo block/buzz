@@ -1890,6 +1890,9 @@ mod postgres_tests {
             }
             Err(IngestError::AuthFailed(message)) => panic!("unexpected auth failure: {message}"),
             Err(IngestError::Internal(message)) => panic!("unexpected internal failure: {message}"),
+            Err(IngestError::Migration(refusal)) => {
+                panic!("unexpected migration refusal: {refusal:?}")
+            }
             Err(error @ (IngestError::Ban { .. } | IngestError::NipFiDenied(_))) => {
                 panic!("unexpected ban/nip-fi refusal: {error:?}")
             }

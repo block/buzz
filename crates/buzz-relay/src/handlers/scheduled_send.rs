@@ -477,6 +477,7 @@ fn scheduled_message_refusal(error: IngestError) -> IngestError {
         }
         IngestError::AuthFailed(message) => IngestError::AuthFailed(reword(message)),
         error @ (IngestError::Internal(_)
+        | IngestError::Migration(_)
         | IngestError::Ban { .. }
         | IngestError::NipFiDenied(_)) => error,
     }
