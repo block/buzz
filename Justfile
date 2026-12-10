@@ -488,6 +488,10 @@ clean:
 check-compile:
     cargo check --workspace --all-targets
 
+# Regenerate docs/relay-settings.md from crates/buzz-relay/src/settings.rs
+relay-settings-doc:
+    BUZZ_WRITE_SETTINGS_DOC=1 cargo test -p buzz-relay --lib -- --exact settings::tests::relay_settings_doc_is_current
+
 # ─── Release ─────────────────────────────────────────────────────────────────
 
 # Read the current relay version from its crate manifest
