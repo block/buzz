@@ -544,17 +544,19 @@ impl BackfillStore {
         lease: Duration,
     ) -> Result<Option<Claim>> {
         let known: Vec<&str> = known.iter().map(BackfillId::as_str).collect();
+        // The pick runs once as a materialized CTE. As a FROM subquery the
+        // planner may rescan it per joined row, and each rescan can lock and
+        // claim another row that this call never returns.
         // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
-            "UPDATE backfills b SET generation = b.generation + 1, claim_owner = $2, \
+            "WITH picked AS MATERIALIZED (SELECT c.id FROM backfills c WHERE c.id = ANY($1) AND ",
+            claimable!("c"),
+            " ORDER BY c.updated_at, c.id LIMIT 1 FOR UPDATE SKIP LOCKED) \
+             UPDATE backfills b SET generation = b.generation + 1, claim_owner = $2, \
                  claim_until = clock_timestamp() + make_interval(secs => $3), \
                  updated_at = clock_timestamp() \
-             FROM (SELECT c.id FROM backfills c WHERE c.id = ANY($1) AND ",
-            claimable!("c"),
-            " ORDER BY c.updated_at, c.id LIMIT 1 FOR UPDATE SKIP LOCKED) picked \
-             WHERE b.id = picked.id AND ",
-            claimable!("b"),
-            " RETURNING b.id, b.generation, b.state"
+             FROM picked WHERE b.id = picked.id \
+             RETURNING b.id, b.generation, b.state"
         ))
         .bind(&known)
         .bind(owner)

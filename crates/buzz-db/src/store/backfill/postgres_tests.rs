@@ -407,6 +407,43 @@ async fn registration_is_idempotent_and_unknown_ids_are_never_claimed() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn one_claim_over_several_claimable_rows_takes_exactly_one() {
+    let (store, _pool) = setup(25).await;
+    let a = Items::new("test.a", 10);
+    let b = Items::new("test.b", 10);
+    for definition in [&a, &b] {
+        let id = Backfill::id(definition).clone();
+        store.register(&id, "test").await.expect("register");
+        store.start(definition, &limits()).await.expect("start");
+    }
+    let ids = [Backfill::id(&a).clone(), Backfill::id(&b).clone()];
+
+    let first = store
+        .claim(&ids, "w1", limits().lease)
+        .await
+        .expect("claim")
+        .expect("a row is claimable");
+    let claimed: Vec<BackfillRecord> = store
+        .list()
+        .await
+        .expect("list")
+        .into_iter()
+        .filter(|record| record.claim_owner.is_some())
+        .collect();
+    assert_eq!(claimed.len(), 1, "one claim leases one row: {claimed:?}");
+    assert_eq!(claimed[0].id, first.id);
+
+    // The row the first claim did not return is still free for another worker.
+    let second = store
+        .claim(&ids, "w2", limits().lease)
+        .await
+        .expect("claim")
+        .expect("the other row is still claimable");
+    assert_ne!(second.id, first.id);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn concurrent_claims_have_one_winner_and_takeover_keeps_the_checkpoint() {
     let (store, pool) = setup(25).await;
     let definition = Items::new("test.items", 10);
