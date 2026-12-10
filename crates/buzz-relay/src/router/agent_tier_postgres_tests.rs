@@ -65,7 +65,10 @@ async fn an_operator_sets_an_agents_rate_tier_for_every_relay_instance() {
     let app_b = super::build_router(Arc::clone(&state_b));
     let path = format!("/api/admin/v1/agents/{}/rate-tier", agent.to_hex());
     let elevated = Some(json!({"tier": "elevated"}));
-    let limits = state_a.auth.config().rate_limits.clone();
+    let flags = &state_a.feature_flags;
+    let standard = flags.deployment_default(&crate::settings::AGENT_STANDARD_MESSAGES_PER_MIN);
+    let elevated = flags.deployment_default(&crate::settings::AGENT_ELEVATED_MESSAGES_PER_MIN);
+    let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4());
 
     assert_eq!(
         tier(&app_a, Method::GET, None, &path, None).await.0,
@@ -128,7 +131,7 @@ async fn an_operator_sets_an_agents_rate_tier_for_every_relay_instance() {
             json!({
                 "pubkey": agent.to_hex(),
                 "tier": "standard",
-                "messagesPerMinute": limits.agent_standard_messages_per_min,
+                "messagesPerMinute": standard,
             })
         )
     );
@@ -136,7 +139,7 @@ async fn an_operator_sets_an_agents_rate_tier_for_every_relay_instance() {
     let set = json!({
         "pubkey": agent.to_hex(),
         "tier": "elevated",
-        "messagesPerMinute": limits.agent_elevated_messages_per_min,
+        "messagesPerMinute": elevated,
     });
     assert_eq!(
         tier(&app_a, Method::PUT, Some(&operator), &path, elevated).await,
@@ -147,8 +150,8 @@ async fn an_operator_sets_an_agents_rate_tier_for_every_relay_instance() {
         (StatusCode::OK, set)
     );
     assert_eq!(
-        agent_tier::agent_messages_per_min(&state_b, &agent).await,
-        Ok(limits.agent_elevated_messages_per_min)
+        agent_tier::agent_messages_per_min(&state_b, community, &agent).await,
+        Ok(elevated)
     );
 
     let reset = Some(json!({"tier": "standard"}));
@@ -159,7 +162,7 @@ async fn an_operator_sets_an_agents_rate_tier_for_every_relay_instance() {
         StatusCode::OK
     );
     assert_eq!(
-        agent_tier::agent_messages_per_min(&state_a, &agent).await,
-        Ok(limits.agent_standard_messages_per_min)
+        agent_tier::agent_messages_per_min(&state_a, community, &agent).await,
+        Ok(standard)
     );
 }

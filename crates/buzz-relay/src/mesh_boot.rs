@@ -22,6 +22,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use buzz_feature_flags::EnvSnapshot;
+
 use buzz_relay_mesh::endpoint::MeshEndpoint;
 use buzz_relay_mesh::gossip::GossipRecord;
 use buzz_relay_mesh::registry::{ReadyRecord, ReadyRegistry};
@@ -502,12 +504,14 @@ pub(crate) fn capabilities() -> Vec<String> {
 /// `BUZZ_MESH_ADVERTISE_ADDR` (explicit, classic-LB shapes) →
 /// `POD_IP` + actual bound port (k8s Downward API, zero RBAC) →
 /// every IP transport addr the endpoint reports (dev/local).
-fn advertise_addrs(endpoint: &MeshEndpoint) -> Vec<String> {
+fn advertise_addrs(endpoint: &MeshEndpoint, env: &EnvSnapshot) -> Vec<String> {
     let ip_addrs = endpoint.ip_addrs();
     let bound_port = ip_addrs.first().map(|sock| sock.port()).unwrap_or(0);
     if let Some(addr) = crate::process_env::mesh_advertise_addr(
-        std::env::var("BUZZ_MESH_ADVERTISE_ADDR").ok().as_deref(),
-        std::env::var("POD_IP").ok().as_deref(),
+        env.var(crate::settings::MESH_ADVERTISE_ADDR.name)
+            .ok()
+            .as_deref(),
+        env.var(crate::settings::POD_IP.name).ok().as_deref(),
         bound_port,
     ) {
         return vec![addr];
@@ -525,6 +529,7 @@ fn advertise_addrs(endpoint: &MeshEndpoint) -> Vec<String> {
 /// default tenant.
 pub async fn boot_mesh(
     config: &Config,
+    env: &EnvSnapshot,
     redis_pool: buzz_pubsub::RedisConnection,
     db: buzz_db::Db,
     relay_keypair: &nostr::Keys,
@@ -548,7 +553,7 @@ pub async fn boot_mesh(
         })?;
     step.finish();
     let runtime_id = endpoint.runtime_id();
-    let addrs = advertise_addrs(&endpoint);
+    let addrs = advertise_addrs(&endpoint, env);
     tracing::info!(
         runtime_id = %runtime_id,
         bind_addr = %config.mesh.bind_addr,
@@ -649,6 +654,10 @@ pub async fn boot_mesh(
 mod tests {
     use super::*;
 
+    fn test_env() -> EnvSnapshot {
+        EnvSnapshot::from_pairs(&crate::settings::RELAY_SETTINGS, []).expect("empty env")
+    }
+
     /// BUZZ_MESH=off must be a hard no-op: no endpoint bind, no Redis write,
     /// no background task — `boot_mesh` returns `None` before touching
     /// anything. The Redis pool here points nowhere routable; if the off path
@@ -666,9 +675,16 @@ mod tests {
                 .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused") // sadscan:disable np.postgres.1
                 .expect("lazy database pool"),
         );
-        let handle = boot_mesh(&config, pool, db, &keys, Arc::new(AtomicBool::new(false)))
-            .await
-            .expect("off path is never an error");
+        let handle = boot_mesh(
+            &config,
+            &test_env(),
+            pool,
+            db,
+            &keys,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("off path is never an error");
         assert!(handle.is_none());
     }
 
@@ -705,7 +721,15 @@ mod tests {
                             .expect("lazy database pool"),
                     );
                     let keys = nostr::Keys::generate();
-                    boot_mesh(&config, pool, db, &keys, Arc::new(AtomicBool::new(false))).await
+                    boot_mesh(
+                        &config,
+                        &test_env(),
+                        pool,
+                        db,
+                        &keys,
+                        Arc::new(AtomicBool::new(false)),
+                    )
+                    .await
                 })
         });
         let Err(err) = result else {

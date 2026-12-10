@@ -563,9 +563,10 @@ async fn public_memberships_share_requester_quota_across_subjects_and_fail_close
     let (base, host, _, requester) = setup().await;
     let mut quota = (*base).clone();
     Arc::make_mut(&mut quota.config).membership_public_enabled = true;
-    let mut config = quota.config.auth.clone();
-    config.rate_limits.human_api_calls_per_min = 1;
-    quota.auth = Arc::new(buzz_auth::AuthService::new(config));
+    quota.feature_flags = Arc::new(crate::feature_flags::FeatureFlags::fixed([(
+        crate::settings::HUMAN_API_CALLS_PER_MIN.key,
+        buzz_feature_flags::Value::Int(1),
+    )]));
     let state = Arc::new(quota);
     let body = |subject: &Keys| json!([{"kinds":[39009],"#p":[subject.public_key().to_hex()],"#t":["stream"],"membership_public":1}]);
     for (subject, expected) in [

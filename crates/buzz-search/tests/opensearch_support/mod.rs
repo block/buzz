@@ -544,27 +544,7 @@ pub async fn raw_exists(name: &str) -> bool {
     }
 }
 
-/// `buzz.relay.search.backend` fixed at one value, for every relay.
-pub struct BackendFlag(pub i64);
-
-impl buzz_feature_flags::FlagEvaluator for BackendFlag {
-    fn evaluate_bool(
-        &self,
-        flag: buzz_feature_flags::BooleanFlag,
-        _context: &buzz_feature_flags::EvaluationContext,
-    ) -> bool {
-        flag.default()
-    }
-
-    fn evaluate_int(
-        &self,
-        flag: buzz_feature_flags::IntegerFlag,
-        _context: &buzz_feature_flags::EvaluationContext,
-    ) -> i64 {
-        if flag == buzz_search::SEARCH_BACKEND_FLAG {
-            self.0
-        } else {
-            flag.default()
-        }
-    }
+/// The search backend fixed at one setting, shadowing every search.
+pub fn fixed_backend(setting: buzz_search::BackendSetting) -> buzz_search::BackendGetter {
+    std::sync::Arc::new(move || (setting, 100))
 }

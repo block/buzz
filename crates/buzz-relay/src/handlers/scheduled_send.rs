@@ -9,7 +9,7 @@ use buzz_core::{CommunityId, StoredEvent, TenantContext};
 use buzz_db::scheduled_send::{
     ActiveSchedule, InstructionOutcome, NipFiAdmissionContext, OwnerProvenance, ScheduleInstruction,
 };
-use buzz_feature_flags::{BooleanFlag, EvaluationContext};
+use buzz_feature_flags::{EvaluationContext, Live};
 use buzz_pubsub::EventTopic;
 use nostr::{Event, EventBuilder, Keys, Kind, PublicKey, Tag, Timestamp};
 use serde::Deserialize;
@@ -56,12 +56,11 @@ pub const SCHEDULABLE_KINDS: &[u32] = &[buzz_core::kind::KIND_STREAM_MESSAGE];
 /// Per-community switch enabling scheduled sends (releasing and cancelling).
 /// Turning [`ACCEPTING_FLAG`] on implies this switch; turning [`ACCEPTING_FLAG`]
 /// off while this switch stays on drains pending sends (`accepting: false`).
-pub const ENABLED_FLAG: BooleanFlag = BooleanFlag::new("buzz.relay.scheduled-sends.enabled", false);
+pub const ENABLED_FLAG: &Live<bool> = &crate::settings::SCHEDULED_SENDS_ENABLED;
 
 /// Per-community switch for accepting active schedules (new sends and edits).
 /// Implies [`ENABLED_FLAG`]; while it is off, cancels are still accepted.
-pub const ACCEPTING_FLAG: BooleanFlag =
-    BooleanFlag::new("buzz.relay.scheduled-sends.accepting", false);
+pub const ACCEPTING_FLAG: &Live<bool> = &crate::settings::SCHEDULED_SENDS_ACCEPTING;
 
 /// The NIP-11 `supported_extensions` entry that goes with the descriptor.
 pub(crate) const EXTENSION: &str = "nip-sl";
@@ -418,11 +417,11 @@ pub(crate) fn status_event(
         .sign_with_keys(executor)
 }
 
-pub(crate) fn enabled(state: &AppState, flag: BooleanFlag, community: CommunityId) -> bool {
+pub(crate) fn enabled(state: &AppState, flag: &Live<bool>, community: CommunityId) -> bool {
     state
         .feature_flags
-        .evaluator()
-        .evaluate_bool(flag, &EvaluationContext::for_community(community))
+        .settings()
+        .get(flag, &EvaluationContext::for_community(community))
 }
 
 fn internal(error: buzz_db::DbError) -> IngestError {

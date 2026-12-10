@@ -72,10 +72,12 @@ use opensearch::indices::{IndicesCreateParts, IndicesExistsParts};
 use opensearch::GetParts;
 use uuid::Uuid;
 
+use buzz_search::BackendSetting;
 use opensearch_support::{
-    active_index, channel, channel_message, delete, document_of, find, generation_states, message,
-    message_at, next_version, opensearch_url, raw_client, search, signed_at, sync_db, sync_index,
-    unsynced_db, wait_until_backfilled, wait_until_found, BackendFlag, Bulk, Create, Proxy,
+    active_index, channel, channel_message, delete, document_of, find, fixed_backend,
+    generation_states, message, message_at, next_version, opensearch_url, raw_client, search,
+    signed_at, sync_db, sync_index, unsynced_db, wait_until_backfilled, wait_until_found, Bulk,
+    Create, Proxy,
 };
 
 fn test_database_url() -> String {
@@ -2491,26 +2493,30 @@ async fn an_unreachable_index_registry_fails_only_opensearch_served_searches() {
         .acquire_timeout(Duration::from_millis(500))
         .connect_lazy("postgres://buzz@127.0.0.1:1/none")
         .expect("lazy pool");
-    let service = |value: i64| {
+    let service = |setting: BackendSetting| {
         SearchService::with_opensearch_switch(
             buzz_db::SearchStore::from_pool(db.pool().clone()),
             index.clone(),
-            std::sync::Arc::new(BackendFlag(value)),
+            fixed_backend(setting),
         )
         .with_index_registry(buzz_db::search_index::SearchIndexStore::from_pool(
             unreachable.clone(),
         ))
     };
-    for value in [0, 1] {
+    for setting in [BackendSetting::Postgres, BackendSetting::Shadow] {
         assert_eq!(
-            find(&service(value), community, "registryword").await,
+            find(&service(setting), community, "registryword").await,
             vec![*stored.id.as_bytes()],
-            "buzz.relay.search.backend {value}"
+            "{setting:?}"
         );
     }
-    search(&service(2), community, "registryword")
-        .await
-        .expect_err("OpenSearch cannot be served without the registry");
+    search(
+        &service(BackendSetting::OpenSearch),
+        community,
+        "registryword",
+    )
+    .await
+    .expect_err("OpenSearch cannot be served without the registry");
 
     // A registry whose connections hang: concurrent searches share one wait
     // and all fail within the read timeout, not one timeout after another.
@@ -2521,7 +2527,7 @@ async fn an_unreachable_index_registry_fails_only_opensearch_served_searches() {
     let shared = SearchService::with_opensearch_switch(
         buzz_db::SearchStore::from_pool(db.pool().clone()),
         index.clone(),
-        std::sync::Arc::new(BackendFlag(2)),
+        fixed_backend(buzz_search::BackendSetting::OpenSearch),
     )
     .with_index_registry(buzz_db::search_index::SearchIndexStore::from_pool(hanging));
     let started = std::time::Instant::now();
