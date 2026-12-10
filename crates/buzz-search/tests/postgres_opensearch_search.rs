@@ -58,15 +58,14 @@ use buzz_db::search_outbox::SearchDocument;
 use buzz_db::user_deletion::content_batches::ContentBatchOptions;
 use buzz_db::user_deletion::ExecutionMode;
 use buzz_db::{search_outbox, Db, DbConfig, Scope, SearchIndexerPool};
-use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
 use buzz_search::generations::{self, Retired};
-use buzz_search::indexer::{Indexer, IndexerError, INDEXER_ENABLED_GAUGE, WORKERS_GAUGE};
+use buzz_search::indexer::{
+    Indexer, IndexerError, IndexerFlags, IndexerFlagsGetter, INDEXER_ENABLED_GAUGE, WORKERS_GAUGE,
+};
 use buzz_search::opensearch::{
     OpenSearchConfig, SearchIndex, MAPPING_VERSION, PRE_GENERATIONS_MAPPING_VERSION,
 };
-use buzz_search::{
-    SearchService, BACKFILL_ENABLED_FLAG, INDEXER_ENABLED_FLAG, INDEXER_WORKERS_FLAG,
-};
+use buzz_search::SearchService;
 use nostr::{Event, Keys};
 use opensearch::indices::{IndicesCreateParts, IndicesExistsParts};
 use opensearch::GetParts;
@@ -310,9 +309,8 @@ async fn the_lease_holder_indexes_while_the_serving_pool_is_full() {
 }
 
 /// The relay's indexer flags, changeable while the indexer runs, like a
-/// LaunchDarkly flag. They answer only the process context. Until `ready`,
-/// they answer every flag with its default, as LaunchDarkly does before its
-/// first data arrives; with `panics`, every evaluation panics.
+/// LaunchDarkly flag. Until `ready` they read as nothing, as LaunchDarkly
+/// does before its first data arrives; with `panics`, every read panics.
 struct LiveIndexerFlags {
     ready: AtomicBool,
     panics: AtomicBool,
@@ -334,33 +332,18 @@ impl LiveIndexerFlags {
     }
 }
 
-impl FlagEvaluator for LiveIndexerFlags {
-    fn evaluate_bool(&self, flag: BooleanFlag, context: &EvaluationContext) -> bool {
-        assert_eq!(*context, EvaluationContext::for_process());
-        assert!(!self.panics.load(Ordering::SeqCst), "injected flag panic");
-        if !self.ready.load(Ordering::SeqCst) {
-            flag.default()
-        } else if flag == INDEXER_ENABLED_FLAG {
-            self.indexing.load(Ordering::SeqCst)
-        } else if flag == BACKFILL_ENABLED_FLAG {
-            self.backfill.load(Ordering::SeqCst)
-        } else {
-            flag.default()
-        }
-    }
-
-    fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64 {
-        assert_eq!(*context, EvaluationContext::for_process());
-        assert!(!self.panics.load(Ordering::SeqCst), "injected flag panic");
-        if self.ready.load(Ordering::SeqCst) && flag == INDEXER_WORKERS_FLAG {
-            self.workers.load(Ordering::SeqCst)
-        } else {
-            flag.default()
-        }
-    }
-
-    fn initialized(&self) -> bool {
-        self.ready.load(Ordering::SeqCst)
+impl LiveIndexerFlags {
+    /// A reader over these flags, for `Indexer::with_flags`.
+    fn getter(self: &Arc<Self>) -> IndexerFlagsGetter {
+        let flags = Arc::clone(self);
+        Arc::new(move || {
+            assert!(!flags.panics.load(Ordering::SeqCst), "injected flag panic");
+            flags.ready.load(Ordering::SeqCst).then(|| IndexerFlags {
+                indexing: flags.indexing.load(Ordering::SeqCst),
+                backfill: flags.backfill.load(Ordering::SeqCst),
+                workers: flags.workers.load(Ordering::SeqCst),
+            })
+        })
     }
 }
 
@@ -426,7 +409,7 @@ async fn a_paused_indexer_keeps_the_lease_and_the_queue() {
     flags.indexing.store(false, Ordering::SeqCst);
     let indexer = Indexer::new(db.clone(), index.clone())
         .with_new_index_settle(Duration::ZERO)
-        .with_flags(flags.clone());
+        .with_flags(flags.getter());
     let leading = indexer.leading();
     let task = tokio::spawn(indexer.run());
     wait_until_leading(&leading).await;
@@ -480,7 +463,7 @@ async fn a_paused_backfill_still_indexes_new_messages() {
     flags.backfill.store(false, Ordering::SeqCst);
     let indexer = Indexer::new(db.clone(), index.clone())
         .with_new_index_settle(Duration::ZERO)
-        .with_flags(flags.clone());
+        .with_flags(flags.getter());
     let leading = indexer.leading();
     let task = tokio::spawn(indexer.run());
     wait_until_leading(&leading).await;
@@ -568,7 +551,7 @@ async fn the_workers_flag_lowers_the_drain_workers() {
             .with_workers(4)
             .with_batch_size(1)
             .with_new_index_settle(Duration::ZERO)
-            .with_flags(flags.clone())
+            .with_flags(flags.getter())
             .run(),
     );
     tokio::time::timeout(Duration::from_secs(30), held)
@@ -2716,7 +2699,7 @@ async fn a_new_message_counts_as_visible_only_once_a_search_returns_it() {
         Indexer::new(db.clone(), index.clone())
             .with_new_index_settle(Duration::ZERO)
             .with_visibility_probe_spacing(Duration::ZERO)
-            .with_flags(flags.clone())
+            .with_flags(flags.getter())
             .run(),
     );
 
@@ -2819,7 +2802,7 @@ async fn visibility_covers_a_paused_indexer() {
     let indexer = Indexer::new(db.clone(), index.clone())
         .with_new_index_settle(Duration::ZERO)
         .with_visibility_probe_spacing(Duration::from_secs(60 * 60))
-        .with_flags(flags.clone());
+        .with_flags(flags.getter());
     let leading = indexer.leading();
     let task = tokio::spawn(indexer.run());
     wait_until_leading(&leading).await;
