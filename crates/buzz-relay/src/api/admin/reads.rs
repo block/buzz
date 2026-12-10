@@ -6,6 +6,7 @@
 //! community-scoped route binds `communityHost` through the tenant binder and
 //! reads nothing outside that community.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -60,12 +61,13 @@ fn decode_community_cursor(token: &str) -> Result<String, ApiError> {
 /// `limit` is 1–100, default 50.
 pub(super) async fn communities(
     State(state): AppStateRef,
+    slot: crate::access::AccessSlot,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     Query(query): Query<CommunitiesQuery>,
 ) -> Result<Json<CommunitiesPage>, ApiError> {
-    authorize_read(&state, &headers, &method, &uri).await?;
+    authorize_read(&state, &slot, &headers, &method, &uri).await?;
     let limit = limit(query.limit, 50, 100)?;
     let after = query
         .cursor
@@ -81,7 +83,7 @@ pub(super) async fn communities(
     }
     let items = state
         .db
-        .admin_list_communities(prefix, after.as_deref(), limit)
+        .admin_list_communities(Scope::Fleet, prefix, after.as_deref(), limit)
         .await?;
     let next_cursor = (items.len() as i64 == limit)
         .then(|| items.last().map(encode_community_cursor))
@@ -116,12 +118,13 @@ pub(super) struct MemberSearchPage {
 /// `limit` is 1–50, default 20.
 pub(super) async fn search_members(
     State(state): AppStateRef,
+    slot: crate::access::AccessSlot,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     Query(query): Query<MemberSearchQuery>,
 ) -> Result<Json<MemberSearchPage>, ApiError> {
-    authorize_read(&state, &headers, &method, &uri).await?;
+    authorize_read(&state, &slot, &headers, &method, &uri).await?;
     let q = query.q.trim();
     if q.is_empty() || q.chars().count() > 100 {
         return Err(ApiError::bad_request(
@@ -133,7 +136,7 @@ pub(super) async fn search_members(
     let community = community_for_host(&state, &query.community_host).await?;
     let items = state
         .db
-        .search_users(community, q, limit)
+        .search_users(Scope::Home(community), q, limit)
         .await?
         .into_iter()
         .map(|user| MemberSearchItem {
@@ -180,21 +183,25 @@ async fn is_staff(state: &AppState, pubkey: &[u8]) -> Result<bool, ApiError> {
 /// community.
 pub(super) async fn lookup_member(
     State(state): AppStateRef,
+    slot: crate::access::AccessSlot,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     Path(pubkey_hex): Path<String>,
     Query(query): Query<CommunityQuery>,
 ) -> Result<Json<MemberLookup>, ApiError> {
-    let access = authorize_read(&state, &headers, &method, &uri).await?;
+    let access = authorize_read(&state, &slot, &headers, &method, &uri).await?;
     let pubkey = decode_hex_pubkey(&pubkey_hex)?;
     let pubkey_hex = hex::encode(&pubkey);
     let community = community_for_host(&state, &query.community_host).await?;
-    let profile = state.db.get_user(community, &pubkey).await?;
-    let role = state.db.get_relay_member(community, &pubkey_hex).await?;
+    let profile = state.db.get_user(Scope::Home(community), &pubkey).await?;
+    let role = state
+        .db
+        .get_relay_member(Scope::Home(community), &pubkey_hex)
+        .await?;
     let restriction = state
         .db
-        .moderation_restriction_state(community, &pubkey)
+        .moderation_restriction_state(Scope::Home(community), &pubkey)
         .await?;
     let is_staff = match access {
         AdminAccess::Staff(_) => Some(is_staff(&state, &pubkey).await?),
@@ -230,13 +237,14 @@ fn event_not_found() -> ApiError {
 /// delete preview. Anything else is [`event_not_found`].
 pub(super) async fn event_preview(
     State(state): AppStateRef,
+    slot: crate::access::AccessSlot,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     Path(id_hex): Path<String>,
     Query(query): Query<CommunityQuery>,
 ) -> Result<Json<AdminEventPreview>, ApiError> {
-    authorize_read(&state, &headers, &method, &uri).await?;
+    authorize_read(&state, &slot, &headers, &method, &uri).await?;
     let id = hex::decode(&id_hex)
         .ok()
         .filter(|id| id.len() == 32)
@@ -244,7 +252,7 @@ pub(super) async fn event_preview(
     let community = community_for_host(&state, &query.community_host).await?;
     state
         .db
-        .admin_get_event_preview(*community.as_uuid(), &id)
+        .admin_get_event_preview(Scope::Fleet, *community.as_uuid(), &id)
         .await?
         .map(Json)
         .ok_or_else(event_not_found)

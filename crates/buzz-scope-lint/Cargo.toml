@@ -1,0 +1,17 @@
+[package]
+name = "buzz-scope-lint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Lint: every buzz-db tenant statement filters on its community key"
+
+[dependencies]
+# span-locations gives each literal its source line for error messages.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+regex = "1"
+sqlparser = { version = "0.59", features = ["visitor"] }
+syn = { version = "2", features = ["full", "visit"] }

@@ -1,10 +1,10 @@
 //! Cross-pod cache-key invalidation over Redis pub/sub.
 //!
 //! Each relay pod keeps in-memory (moka) membership / accessible-channels /
-//! visibility caches. A membership or visibility change is applied to the local
-//! caches only on the pod that processed the write; other pods would otherwise
-//! rely on the 10s TTL to expire stale entries. This module carries the same
-//! key drops to every pod immediately.
+//! visibility / restriction caches. A change is applied to the local caches
+//! only on the pod that processed the write; other pods would otherwise rely
+//! on each cache's max age to expire stale entries. This module carries the
+//! same key drops to every pod immediately.
 //!
 //! The message is a pure cache-key drop — never an "evict these subscriptions"
 //! payload. The per-event access gate (`filter_fanout_by_access`) is the
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::keepalive::Keepalive;
 use crate::topic::BUZZ_PREFIX;
 
 /// Tenant-local Redis pub/sub channel suffix for cache-invalidation messages.
@@ -56,6 +57,11 @@ pub fn parse_cache_invalidation_channel(channel: &str) -> Option<CommunityId> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op")]
 pub enum CacheInvalidation {
+    /// Drop a serving-host snapshot after policy or binding/lifecycle changes.
+    CommunityHost {
+        /// Normalized host whose routing and policy snapshot changed.
+        host: String,
+    },
     /// Drop the `(channel_id, pubkey)` membership entry and the user's
     /// accessible-channels entry. Mirrors `invalidate_membership`.
     Membership {
@@ -76,6 +82,10 @@ pub enum CacheInvalidation {
     /// Drop all membership / accessible / visibility caches. Mirrors
     /// `invalidate_channel_deleted`.
     ChannelDeleted,
+    /// Drop every cached ban/timeout row in the community after a
+    /// restriction write. Mirrors `invalidate_restrictions`. A pod that
+    /// predates this variant skips it and serves its rows until they age out.
+    Restrictions,
 }
 
 /// A cache invalidation received from a community-scoped Redis channel.
@@ -104,7 +114,7 @@ pub async fn run_cache_invalidation_subscriber(
     let mut backoff_secs = BACKOFF_INITIAL_SECS;
 
     loop {
-        match connect_and_subscribe(&redis_url, &broadcast_tx).await {
+        match connect_and_subscribe(&redis_url, &broadcast_tx, Keepalive::DEFAULT).await {
             Ok(()) => {
                 backoff_secs = BACKOFF_INITIAL_SECS;
                 tracing::warn!(
@@ -128,18 +138,27 @@ pub async fn run_cache_invalidation_subscriber(
 async fn connect_and_subscribe(
     redis_url: &str,
     broadcast_tx: &broadcast::Sender<ScopedCacheInvalidation>,
+    keepalive: Keepalive,
 ) -> Result<(), redis::RedisError> {
-    let client = redis::Client::open(redis_url)?;
-    let mut conn = client.get_async_pubsub().await?;
-
-    conn.psubscribe(CACHE_INVALIDATION_PATTERN).await?;
+    let (mut sink, mut stream) = keepalive.connect(redis_url).await?;
+    keepalive
+        .bounded(sink.psubscribe(CACHE_INVALIDATION_PATTERN))
+        .await?;
 
     tracing::info!(
         "Redis cache-invalidation subscriber connected — listening on {CACHE_INVALIDATION_PATTERN}"
     );
 
-    let mut stream = conn.on_message();
-    while let Some(msg) = stream.next().await {
+    let heartbeat = keepalive.heartbeat(sink);
+    tokio::pin!(heartbeat);
+    loop {
+        let msg = tokio::select! {
+            msg = stream.next() => match msg {
+                Some(msg) => msg,
+                None => return Ok(()),
+            },
+            err = &mut heartbeat => return Err(err),
+        };
         let channel = msg.get_channel_name();
         let Some(community_id) = parse_cache_invalidation_channel(channel) else {
             tracing::warn!("Received cache-invalidation message on unexpected channel: {channel}");
@@ -171,8 +190,6 @@ async fn connect_and_subscribe(
             tracing::trace!("No cache-invalidation receivers — message dropped");
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -235,8 +252,12 @@ mod tests {
     #[test]
     fn unit_variants_roundtrip_through_json() {
         for msg in [
+            CacheInvalidation::CommunityHost {
+                host: "a.example".into(),
+            },
             CacheInvalidation::AccessibleAll,
             CacheInvalidation::ChannelDeleted,
+            CacheInvalidation::Restrictions,
             CacheInvalidation::Visibility {
                 channel_id: Uuid::from_u128(0xabcd),
             },
@@ -247,5 +268,28 @@ mod tests {
                 msg
             );
         }
+    }
+
+    #[tokio::test]
+    async fn subscriber_drops_socket_when_pong_withheld() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use crate::keepalive::fake_redis::{FakeRedis, FAST};
+
+        let fake = FakeRedis::start().await;
+        fake.hold_pong.store(true, Ordering::SeqCst);
+        let (tx, _rx) = broadcast::channel(8);
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_and_subscribe(&fake.url, &tx, FAST),
+        )
+        .await
+        .expect("withheld PONG must end the connection")
+        .unwrap_err();
+        assert_eq!(err.kind(), redis::ErrorKind::Io);
+        tokio::time::timeout(Duration::from_secs(2), fake.closed.notified())
+            .await
+            .expect("old socket must be closed");
     }
 }

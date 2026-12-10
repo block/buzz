@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 mod agent;
 pub mod auth;
 mod auth_http;
@@ -21,6 +24,20 @@ pub use catalog::{
 };
 pub use config::Provider;
 pub use types::AgentError;
+
+/// Outbound HTTP client builder for `buzz-agent` with safe defaults (10s
+/// connect timeout, 30s request timeout, `Policy::none()`). Kept local because
+/// `buzz-agent` intentionally has no dependency on `buzz-core`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "buzz-agent has no buzz-core dependency; applies the same safe defaults"
+)]
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+}
 
 /// Environment keys the Windows Git Bash resolver may inspect. `spawn_one()`
 /// forwards every key in this list into its otherwise-cleared MCP child; Doctor
@@ -980,6 +997,10 @@ async fn acquire_session(
     // clients target *this* turn (rejecting steers aimed at a turn that already
     // ended); the channel carries mid-turn injections to the run loop.
     s.active_run_id = Some(run_id.clone());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "steer messages come from one client during one turn"
+    )]
     let (steer_tx, steer_rx) = mpsc::unbounded_channel();
     s.steer_tx = Some(steer_tx);
     let effective_model = s.effective_model.clone();

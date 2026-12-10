@@ -7,6 +7,12 @@ license.workspace = true
 repository.workspace = true
 description = "Postgres event store and data access layer for Buzz"
 
+[features]
+# Exposes the raw-pool constructors and `Db::pool()` that tests use to seed
+# and inspect rows. Turn it on only from `[dev-dependencies]`, so production
+# code outside this crate cannot reach the pool.
+test-support = []
+
 [dependencies]
 buzz-core = { workspace = true }
 buzz-datastore-tracing = { workspace = true }
@@ -27,5 +33,8 @@ rand        = { workspace = true }
 metrics     = { workspace = true }
 
 [dev-dependencies]
+# Shared SQL text helpers for the migration tests; the crate has no dependencies.
+buzz-migration-lint = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }
 metrics-util = { workspace = true }

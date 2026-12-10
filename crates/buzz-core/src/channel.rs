@@ -17,16 +17,38 @@ pub fn canonical_channel_name(name: &str) -> &str {
         .trim_end()
 }
 
+/// Maximum length of a canonical channel name, in characters. Matches
+/// `channels.name VARCHAR(255)`, so the relay can refuse a longer name before
+/// it stores the command event instead of failing when it applies it.
+pub const MAX_CHANNEL_NAME_CHARS: usize = 255;
+
+/// Whether `name` is a storable channel name: nonempty and at most
+/// [`MAX_CHANNEL_NAME_CHARS`] characters after [`canonical_channel_name`].
+pub fn channel_name_error(name: &str) -> Option<&'static str> {
+    let name = canonical_channel_name(name);
+    if name.is_empty() {
+        Some("channel name is required")
+    } else if name.chars().count() > MAX_CHANNEL_NAME_CHARS {
+        Some("channel name is longer than 255 characters")
+    } else {
+        None
+    }
+}
+
 /// Maximum number of labels on one channel.
 pub const MAX_CHANNEL_LABELS: usize = 8;
 
 /// Maximum length of one channel label, in bytes.
 pub const MAX_CHANNEL_LABEL_LEN: usize = 64;
 
+/// Maximum number of messages one channel can pin (NIP-PM).
+pub const MAX_CHANNEL_PINS: usize = 250;
+
 /// Names a label may not take, because the channel type uses the same `t`
 /// tag. A label equal to one of these could make a channel look like
 /// another type. The list includes types that a later relay may add.
-pub const RESERVED_CHANNEL_LABELS: &[&str] = &["stream", "forum", "dm", "workflow", "system"];
+pub const RESERVED_CHANNEL_LABELS: &[&str] =
+    &["stream", "forum", "dm", "workflow", "system", "group"];
 
 /// Why a set of channel labels was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -171,6 +193,213 @@ impl FromStr for ChannelVisibility {
     }
 }
 
+/// The role a person gets in a channel when nobody picks one
+/// (`channels.join_role`): a self-join (kind:9021, or a kind:9000 self-add),
+/// or a kind:9000 add with no `role` tag.
+///
+/// This never changes what a role can do. [`MemberRole`] permissions are the
+/// same in every channel; this setting only decides admission. An open channel
+/// with `Guest` is an **announce channel**: anyone can follow and read it, but
+/// only people a member, admin or owner makes a member can write. In NIP-29
+/// terms, `Guest` on an open channel is the `restricted` flag of kind:39000.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelJoinRole {
+    /// New people become members. The default, and today's behavior.
+    Member,
+    /// New people become guests: they can read and leave, not write.
+    Guest,
+}
+
+impl ChannelJoinRole {
+    /// Canonical string representation (matches the DB column and Nostr tags).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Guest => "guest",
+        }
+    }
+
+    /// Parse a stored value for an authorization decision. An unknown value
+    /// is treated as [`ChannelJoinRole::Guest`], so it can never widen access.
+    pub fn parse_fail_closed(value: &str) -> Self {
+        value.parse().unwrap_or(Self::Guest)
+    }
+
+    /// The [`MemberRole`] this setting gives a new person.
+    pub fn member_role(&self) -> MemberRole {
+        match self {
+            Self::Member => MemberRole::Member,
+            Self::Guest => MemberRole::Guest,
+        }
+    }
+
+    /// Whether a non-member who adds themselves may ask for `requested`.
+    /// A joiner may ask for `join_role` or a lower role, never a higher one.
+    /// `Bot` has member permissions, so it counts as `Member` here.
+    pub fn allows_self_join_as(&self, requested: MemberRole) -> bool {
+        match requested {
+            MemberRole::Guest => true,
+            MemberRole::Member | MemberRole::Bot => *self == Self::Member,
+            MemberRole::Owner | MemberRole::Admin => false,
+        }
+    }
+}
+
+impl fmt::Display for ChannelJoinRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ChannelJoinRole {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "member" => Ok(Self::Member),
+            "guest" => Ok(Self::Guest),
+            other => Err(format!("unknown channel join role: {other:?}")),
+        }
+    }
+}
+
+/// The facts a kind:9000 add or role change is decided on, for
+/// [`decide_member_put`]. Every field must come from one consistent read: the
+/// relay validator reads them for a fast, client-visible answer, and
+/// `add_member` reads them again under the channel's membership lock, so the
+/// stored role is always decided on current state.
+#[derive(Debug, Clone, Copy)]
+pub struct MemberPut<'a> {
+    /// Whether the channel is private.
+    pub private: bool,
+    /// The channel's `join_role`.
+    pub join_role: ChannelJoinRole,
+    /// The channel's `admin_adds` setting: only owners and admins may add
+    /// people or change roles, and nobody may join on their own.
+    pub admin_adds: bool,
+    /// The actor's active role, or `None` when the actor is not a member.
+    pub actor_role: Option<MemberRole>,
+    /// Whether the actor is adding themselves.
+    pub target_is_actor: bool,
+    /// The target's active stored role, or `None` when the target is not an
+    /// active member. A soft-removed row is not an active role.
+    pub target_role: Option<&'a str>,
+    /// The role the event asks for, or `None` when it has no `role` tag.
+    pub requested: Option<MemberRole>,
+}
+
+/// Why [`decide_member_put`] refused an add or role change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberPutDenial {
+    /// A non-member tried to add someone to a private channel.
+    NotAMember,
+    /// A non-elevated actor asked for owner or admin.
+    ElevatedRoleGrant,
+    /// Only an owner may grant ownership or change an owner's role.
+    OwnershipChange,
+    /// A guest, or a non-member where joining does not give `member`, tried
+    /// to add someone else. Adding people is a write.
+    GuestCannotAdd,
+    /// A non-member adding themselves asked for a role above `join_role`.
+    SelfJoinAboveJoinRole,
+    /// The actor may not change the target's active role.
+    RoleChange,
+    /// The channel has `admin_adds` on and the actor is not an owner or
+    /// admin: they may not admit anyone, themselves included, or change a
+    /// role.
+    AdminOnlyAdds,
+}
+
+/// Decide a kind:9000 add or role change, and the role to store.
+///
+/// This is the one definition of the admission rules: a guest never adds
+/// anyone; a non-member adds others only where joining gives `member`; a
+/// joiner gets `join_role` or a lower role it asks for; only owners and admins
+/// grant admin, only owners grant ownership or change an owner's role;
+/// and an active role changes only as
+/// [`MemberRole::may_change_role`] allows. With no `role` tag, an active member
+/// keeps their role and a new member gets `join_role`. With `admin_adds` on,
+/// only owners and admins admit anyone or change a role; anyone else may only
+/// repeat an active member's current role, which changes nothing.
+///
+/// Returns the role to store. The last-owner rule needs the owner count and
+/// the target agent's `channel_add_policy` needs its own read; callers check
+/// both separately.
+pub fn decide_member_put(put: MemberPut<'_>) -> Result<MemberRole, MemberPutDenial> {
+    let actor_elevated = put.actor_role.is_some_and(|role| role.is_elevated());
+    if put.private && put.actor_role.is_none() {
+        return Err(MemberPutDenial::NotAMember);
+    }
+    if put.admin_adds && !actor_elevated {
+        // A member's put that leaves an active member's role as it is stays
+        // idempotent; anything else is an admission or a role change. A
+        // non-member writes nothing here, as `non_member_may_post` says.
+        let unchanged = put.actor_role.is_some()
+            && put.target_role.is_some_and(|current| {
+                put.requested
+                    .is_none_or(|requested| requested.as_str() == current)
+            });
+        if !unchanged {
+            return Err(MemberPutDenial::AdminOnlyAdds);
+        }
+    }
+    if put.target_is_actor && put.actor_role.is_none() {
+        // A joiner (open channels only; private ones are refused above).
+        if put
+            .requested
+            .is_some_and(|role| !put.join_role.allows_self_join_as(role))
+        {
+            return Err(MemberPutDenial::SelfJoinAboveJoinRole);
+        }
+    } else if put.target_role.is_none()
+        && put.requested.is_some_and(|role| role.is_elevated())
+        && !actor_elevated
+    {
+        // Granting an elevated role to a new member. An active member's role
+        // change is decided by `may_change_role` below.
+        return Err(MemberPutDenial::ElevatedRoleGrant);
+    }
+    if !put.target_is_actor {
+        let may_add = match put.actor_role {
+            Some(role) => role.can_post(),
+            None => !put.admin_adds && put.join_role == ChannelJoinRole::Member,
+        };
+        if !may_add {
+            return Err(MemberPutDenial::GuestCannotAdd);
+        }
+    }
+
+    if put.actor_role != Some(MemberRole::Owner)
+        && put.requested.is_some_and(|requested| {
+            put.target_role != Some(requested.as_str())
+                && (put.target_role == Some("owner") || requested == MemberRole::Owner)
+        })
+    {
+        return Err(MemberPutDenial::OwnershipChange);
+    }
+
+    let Some(current) = put.target_role else {
+        return Ok(put.requested.unwrap_or(put.join_role.member_role()));
+    };
+    let Some(requested) = put.requested else {
+        // No role tag: an active member keeps their role.
+        return current.parse().map_err(|_| MemberPutDenial::RoleChange);
+    };
+    if current == requested.as_str() {
+        return Ok(requested);
+    }
+    // A stored role this build does not know is changed only by an elevated
+    // actor.
+    match current.parse::<MemberRole>() {
+        Ok(current) if MemberRole::may_change_role(put.actor_role, current, requested) => {
+            Ok(requested)
+        }
+        Ok(_) => Err(MemberPutDenial::RoleChange),
+        Err(_) if actor_elevated => Ok(requested),
+        Err(_) => Err(MemberPutDenial::RoleChange),
+    }
+}
+
 /// The functional type of a channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelType {
@@ -186,7 +415,27 @@ pub enum ChannelType {
     /// filter names it, or asks for system channels with `#t:["system"]` on
     /// kinds 39000-39003.
     System,
+    /// A named list of people (a Buzz group). Always open, so anyone in the
+    /// community reads its name, description and members; only owners and
+    /// admins add people (`admin_adds` is always on); and only people, never
+    /// agents, are members. Like a system channel it is named-only: the relay
+    /// leaves it out of queries unless a filter names it, or asks for groups
+    /// with `#t:["group"]` on kinds 39000-39003.
+    Group,
 }
+
+/// The channel types that every client knew before NIP-CL added new ones.
+///
+/// A client sees a channel only if it knows the channel's type. Queries that
+/// do not ask for a type therefore return only these types. Every other type,
+/// including any type added later, stays hidden unless a filter asks for it.
+///
+/// It is also the rule for membership notices (kind 44100/44101): a filter
+/// without `#t` sees notices only about these types.
+///
+/// Frozen. Do not add a type here: a new type must stay hidden from clients
+/// that do not know it, so it needs its own opt-in.
+pub const LEGACY_CHANNEL_TYPES: [&str; 4] = ["stream", "forum", "dm", "workflow"];
 
 impl ChannelType {
     /// Canonical string representation (matches DB enum and Nostr tags).
@@ -197,6 +446,7 @@ impl ChannelType {
             Self::Dm => "dm",
             Self::Workflow => "workflow",
             Self::System => "system",
+            Self::Group => "group",
         }
     }
 
@@ -206,7 +456,9 @@ impl ChannelType {
     pub fn default_visibility(&self) -> ChannelVisibility {
         match self {
             Self::System => ChannelVisibility::Private,
-            Self::Stream | Self::Forum | Self::Dm | Self::Workflow => ChannelVisibility::Open,
+            Self::Stream | Self::Forum | Self::Dm | Self::Workflow | Self::Group => {
+                ChannelVisibility::Open
+            }
         }
     }
 }
@@ -227,6 +479,7 @@ impl FromStr for ChannelType {
             "dm" => Ok(Self::Dm),
             "workflow" => Ok(Self::Workflow),
             "system" => Ok(Self::System),
+            "group" => Ok(Self::Group),
             other => Err(format!("unknown channel type: {other:?}")),
         }
     }
@@ -266,6 +519,38 @@ impl MemberRole {
     /// Elevated roles that only existing owners/admins may grant.
     pub fn is_elevated(&self) -> bool {
         matches!(self, Self::Owner | Self::Admin)
+    }
+
+    /// Whether this role may write in a channel: post, react, edit, change
+    /// topic, add people, push to git. The same in every channel: every role
+    /// except [`MemberRole::Guest`] may, and a bot counts as a member.
+    pub fn can_post(&self) -> bool {
+        !matches!(self, Self::Guest)
+    }
+
+    /// Whether an actor whose active role is `actor` may change another
+    /// active member's role from `current` to `requested`.
+    ///
+    /// Owners may make any change (the last-owner rule is checked separately).
+    /// Admins may change roles other than owner, but cannot grant ownership.
+    /// Any other active member who may post may make a guest a
+    /// member: the same authority they have to add a new member. This holds
+    /// for agents too; a later restricted-agent level may limit it. Nobody
+    /// else may change a role; a guest cannot promote anyone, including
+    /// themselves.
+    pub fn may_change_role(
+        actor: Option<MemberRole>,
+        current: MemberRole,
+        requested: MemberRole,
+    ) -> bool {
+        let Some(actor) = actor else {
+            return false;
+        };
+        actor == Self::Owner
+            || (actor == Self::Admin && current != Self::Owner && requested != Self::Owner)
+            || (actor.can_post()
+                && current == Self::Guest
+                && matches!(requested, Self::Member | Self::Bot))
     }
 
     /// Numeric permission level for authorization comparisons.
@@ -314,10 +599,31 @@ impl FromStr for MemberRole {
 #[cfg(test)]
 mod tests {
     use super::{
-        canonical_channel_name, channel_type_from_group_state_tags, group_state_identity_tags,
-        parse_channel_labels, ChannelLabelError, ChannelType, MAX_CHANNEL_LABELS,
-        RESERVED_CHANNEL_LABELS,
+        canonical_channel_name, channel_name_error, channel_type_from_group_state_tags,
+        decide_member_put, group_state_identity_tags, parse_channel_labels, ChannelJoinRole,
+        ChannelLabelError, ChannelType, MemberPut, MemberPutDenial, MemberRole,
+        LEGACY_CHANNEL_TYPES, MAX_CHANNEL_LABELS, RESERVED_CHANNEL_LABELS,
     };
+
+    #[test]
+    fn channel_name_error_matches_the_column_limit() {
+        assert_eq!(
+            channel_name_error("  ## "),
+            Some("channel name is required")
+        );
+        assert_eq!(channel_name_error(&"é".repeat(255)), None);
+        assert_eq!(channel_name_error(&format!("# {}", "a".repeat(255))), None);
+        assert!(channel_name_error(&"a".repeat(256)).is_some());
+    }
+
+    #[test]
+    fn only_the_types_from_before_nip_cl_are_legacy() {
+        for name in LEGACY_CHANNEL_TYPES {
+            let _: ChannelType = name.parse().expect("legacy type parses");
+        }
+        assert!(!LEGACY_CHANNEL_TYPES.contains(&ChannelType::System.as_str()));
+        assert!(!LEGACY_CHANNEL_TYPES.contains(&ChannelType::Group.as_str()));
+    }
 
     /// Every channel type name is reserved, so a label cannot pose as a type.
     /// The `match` has no wildcard: a new `ChannelType` variant does not
@@ -325,12 +631,13 @@ mod tests {
     /// until its name is in `RESERVED_CHANNEL_LABELS`.
     #[test]
     fn every_channel_type_name_is_a_reserved_label() {
-        const ALL: [ChannelType; 5] = [
+        const ALL: [ChannelType; 6] = [
             ChannelType::Stream,
             ChannelType::Forum,
             ChannelType::Dm,
             ChannelType::Workflow,
             ChannelType::System,
+            ChannelType::Group,
         ];
         for channel_type in ALL {
             match channel_type {
@@ -338,13 +645,45 @@ mod tests {
                 | ChannelType::Forum
                 | ChannelType::Dm
                 | ChannelType::Workflow
-                | ChannelType::System => {}
+                | ChannelType::System
+                | ChannelType::Group => {}
             }
             assert!(
                 RESERVED_CHANNEL_LABELS.contains(&channel_type.as_str()),
                 "{channel_type:?} is not a reserved label"
             );
         }
+    }
+
+    #[test]
+    fn desktop_solo_creation_preserves_mobile_identity_contract() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../test-fixtures/solo-creation.json"))
+                .expect("Solo creation fixture");
+        let tags: Vec<Vec<String>> = serde_json::from_value(fixture["creation"]["tags"].clone())
+            .expect("captured production command tags");
+        let labels = super::parse_channel_labels(
+            tags.iter()
+                .filter(|tag| tag[0] == "t")
+                .map(|tag| tag[1].as_str()),
+        )
+        .expect("valid creation labels");
+        let channel_type = tags
+            .iter()
+            .find(|tag| tag[0] == "channel_type")
+            .expect("creation type")[1]
+            .as_str();
+        let creator =
+            hex::decode(fixture["creator"].as_str().expect("creator")).expect("creator hex");
+        let actual: Vec<Vec<String>> = group_state_identity_tags(channel_type, &labels, &creator)
+            .expect("relay identity tags")
+            .into_iter()
+            .map(|tag| tag.to_vec())
+            .collect();
+        assert_eq!(
+            serde_json::to_value(actual).expect("identity JSON"),
+            fixture["identity_tags"]
+        );
     }
 
     #[test]
@@ -390,7 +729,7 @@ mod tests {
             parse_channel_labels([long.as_str()]),
             Err(ChannelLabelError::Invalid(long.clone()))
         );
-        for reserved in ["stream", "forum", "dm", "workflow", "system"] {
+        for reserved in ["stream", "forum", "dm", "workflow", "system", "group"] {
             assert_eq!(
                 parse_channel_labels([reserved]),
                 Err(ChannelLabelError::Reserved(reserved.to_string()))
@@ -430,6 +769,262 @@ mod tests {
             parse_channel_labels(["", "workspace"]),
             Err(ChannelLabelError::ClearWithOthers)
         );
+    }
+
+    #[test]
+    fn join_role_parses_known_values_and_fails_closed() {
+        assert_eq!("member".parse(), Ok(ChannelJoinRole::Member));
+        assert_eq!("guest".parse(), Ok(ChannelJoinRole::Guest));
+        assert!("announce".parse::<ChannelJoinRole>().is_err());
+        assert_eq!(
+            ChannelJoinRole::parse_fail_closed("member"),
+            ChannelJoinRole::Member
+        );
+        for unknown in ["", "Member", "everyone", "bot", "member "] {
+            assert_eq!(
+                ChannelJoinRole::parse_fail_closed(unknown),
+                ChannelJoinRole::Guest,
+                "{unknown:?}"
+            );
+        }
+        assert_eq!(ChannelJoinRole::Member.member_role(), MemberRole::Member);
+        assert_eq!(ChannelJoinRole::Guest.member_role(), MemberRole::Guest);
+    }
+
+    #[test]
+    fn a_joiner_may_ask_for_join_role_or_lower() {
+        use MemberRole::*;
+        for (join_role, requested, allowed) in [
+            (ChannelJoinRole::Member, Guest, true),
+            (ChannelJoinRole::Member, Member, true),
+            (ChannelJoinRole::Member, Bot, true),
+            (ChannelJoinRole::Member, Admin, false),
+            (ChannelJoinRole::Member, Owner, false),
+            (ChannelJoinRole::Guest, Guest, true),
+            (ChannelJoinRole::Guest, Member, false),
+            (ChannelJoinRole::Guest, Bot, false),
+            (ChannelJoinRole::Guest, Admin, false),
+            (ChannelJoinRole::Guest, Owner, false),
+        ] {
+            assert_eq!(
+                join_role.allows_self_join_as(requested),
+                allowed,
+                "{join_role} {requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_guests_cannot_post() {
+        for role in [
+            MemberRole::Owner,
+            MemberRole::Admin,
+            MemberRole::Member,
+            MemberRole::Bot,
+        ] {
+            assert!(role.can_post(), "{role}");
+        }
+        assert!(!MemberRole::Guest.can_post());
+    }
+
+    #[test]
+    fn role_changes_respect_owner_precedence_and_guest_promotion() {
+        use MemberRole::*;
+        const ALL: [MemberRole; 5] = [Owner, Admin, Member, Guest, Bot];
+        for actor in [Owner, Admin] {
+            for current in ALL {
+                for requested in ALL {
+                    assert_eq!(
+                        MemberRole::may_change_role(Some(actor), current, requested),
+                        actor == Owner || (current != Owner && requested != Owner),
+                        "{actor}: {current} -> {requested}"
+                    );
+                }
+            }
+        }
+        for actor in [Member, Bot] {
+            for current in ALL {
+                for requested in ALL {
+                    let promotes_guest = current == Guest && matches!(requested, Member | Bot);
+                    assert_eq!(
+                        MemberRole::may_change_role(Some(actor), current, requested),
+                        promotes_guest,
+                        "{actor}: {current} -> {requested}"
+                    );
+                }
+            }
+        }
+        for actor in [None, Some(Guest)] {
+            for current in ALL {
+                for requested in ALL {
+                    assert!(!MemberRole::may_change_role(actor, current, requested));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn admins_cannot_acquire_or_change_ownership_through_member_put() {
+        use MemberRole::*;
+        // New members, existing members (including self), and unknown stored
+        // roles must all use the same ownership boundary. Unchanged roles are
+        // still idempotent, and omitting the role still preserves it.
+        for target_role in [None, Some("member"), Some("admin"), Some("future_role")] {
+            for target_is_actor in [false, true] {
+                let put = MemberPut {
+                    private: true,
+                    join_role: ChannelJoinRole::Member,
+                    admin_adds: false,
+                    actor_role: Some(Admin),
+                    target_is_actor,
+                    target_role,
+                    requested: Some(Owner),
+                };
+                assert_eq!(
+                    decide_member_put(put),
+                    Err(MemberPutDenial::OwnershipChange)
+                );
+                assert_eq!(
+                    decide_member_put(MemberPut {
+                        actor_role: Some(Owner),
+                        ..put
+                    }),
+                    Ok(Owner)
+                );
+            }
+        }
+        for requested in [
+            Some(Admin),
+            Some(Member),
+            Some(Bot),
+            Some(Guest),
+            Some(Owner),
+            None,
+        ] {
+            let result = decide_member_put(MemberPut {
+                private: true,
+                join_role: ChannelJoinRole::Member,
+                admin_adds: false,
+                actor_role: Some(Admin),
+                target_is_actor: false,
+                target_role: Some("owner"),
+                requested,
+            });
+            let expected = if requested.is_none() || requested == Some(Owner) {
+                Ok(Owner)
+            } else {
+                Err(MemberPutDenial::OwnershipChange)
+            };
+            assert_eq!(result, expected, "requested {requested:?}");
+        }
+    }
+
+    /// With `admin_adds` on, only owners and admins admit anyone or change a
+    /// role, in open and private channels alike; anyone else may only repeat
+    /// an active member's current role. Off, the same puts follow the usual
+    /// rules.
+    #[test]
+    fn admin_adds_leaves_admission_to_owners_and_admins() {
+        use MemberRole::*;
+        let denied = Err(MemberPutDenial::AdminOnlyAdds);
+        // (private, actor_role, target_is_actor, target_role, requested, expected with admin_adds)
+        type Case<'a> = (
+            bool,
+            Option<MemberRole>,
+            bool,
+            Option<&'a str>,
+            Option<MemberRole>,
+            Result<MemberRole, MemberPutDenial>,
+        );
+        let cases: &[Case] = &[
+            // A non-member joining an open channel, with or without a role tag.
+            (false, None, true, None, None, denied),
+            (false, None, true, None, Some(Guest), denied),
+            // A non-member adding someone else to an open channel, or naming
+            // an active member with or without their current role.
+            (false, None, false, None, None, denied),
+            (false, None, false, Some("member"), None, denied),
+            (false, None, false, Some("member"), Some(Member), denied),
+            // Members, bots and guests adding someone new.
+            (false, Some(Member), false, None, None, denied),
+            (true, Some(Member), false, None, Some(Guest), denied),
+            (false, Some(Bot), false, None, None, denied),
+            (false, Some(Guest), false, None, None, denied),
+            // A member promoting a guest: a role change.
+            (
+                false,
+                Some(Member),
+                false,
+                Some("guest"),
+                Some(Member),
+                denied,
+            ),
+            // Repeating an active member's role, or no role tag, changes nothing.
+            (
+                false,
+                Some(Member),
+                false,
+                Some("member"),
+                Some(Member),
+                Ok(Member),
+            ),
+            (false, Some(Member), false, Some("guest"), None, Ok(Guest)),
+            (
+                false,
+                Some(Guest),
+                true,
+                Some("guest"),
+                Some(Guest),
+                Ok(Guest),
+            ),
+            // A private channel still answers a non-member first.
+            (
+                true,
+                None,
+                true,
+                None,
+                None,
+                Err(MemberPutDenial::NotAMember),
+            ),
+            // Owners and admins admit and change roles as before.
+            (false, Some(Admin), false, None, None, Ok(Member)),
+            (true, Some(Admin), false, None, Some(Guest), Ok(Guest)),
+            (
+                false,
+                Some(Admin),
+                false,
+                Some("guest"),
+                Some(Member),
+                Ok(Member),
+            ),
+            (true, Some(Owner), false, None, Some(Admin), Ok(Admin)),
+        ];
+        for &(private, actor_role, target_is_actor, target_role, requested, expected) in cases {
+            let put = MemberPut {
+                private,
+                join_role: ChannelJoinRole::Member,
+                admin_adds: true,
+                actor_role,
+                target_is_actor,
+                target_role,
+                requested,
+            };
+            let case = format!(
+                "private {private} actor {actor_role:?} self {target_is_actor} \
+                 target {target_role:?} requested {requested:?}"
+            );
+            assert_eq!(decide_member_put(put), expected, "{case}");
+            if expected == denied {
+                assert_ne!(
+                    decide_member_put(MemberPut {
+                        admin_adds: false,
+                        ..put
+                    }),
+                    denied,
+                    "off: {case}"
+                );
+            }
+        }
     }
 
     #[test]

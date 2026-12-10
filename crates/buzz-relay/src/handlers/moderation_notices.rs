@@ -19,17 +19,21 @@
 //!
 //! Lane ownership: L5 (Sami).
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use nostr::{EventBuilder, Kind, Tag};
 use tracing::warn;
 use uuid::Uuid;
 
-use buzz_core::kind::{event_kind_u32, KIND_STREAM_MESSAGE};
+use buzz_core::kind::{event_kind_u32, KIND_MEMBER_ADDED_NOTIFICATION, KIND_STREAM_MESSAGE};
 use buzz_core::tenant::TenantContext;
 
 use super::event::dispatch_persistent_event;
-use super::side_effects::emit_group_discovery_events;
+use super::side_effects::{
+    emit_group_discovery_events, emit_membership_notification_tagged,
+    publish_dm_visibility_snapshot,
+};
 use crate::state::AppState;
 
 /// Tag naming the moderation source row (report/action) a notice was derived
@@ -109,12 +113,22 @@ pub async fn send_moderation_notice(
     let (dm_channel, was_created) = state
         .db
         .open_dm(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &[recipient_pubkey],
             relay_pubkey_bytes.as_slice(),
+            false,
+            // Two-party: no agent needs permission.
+            &|_: &str, _: &[u8]| Ok(()),
         )
         .await?;
     let dm_channel_id = dm_channel.id;
+    // Drop both participants' cached channel sets on every pod, as opening a
+    // DM does (`command_executor::handle_dm_open`), so the read the notice
+    // below prompts includes this DM. Done on every delivery, not just on
+    // creation, so a retry after a failed first delivery still drops them.
+    for participant in [recipient_pubkey, relay_pubkey_bytes.as_slice()] {
+        state.invalidate_membership(tenant, dm_channel_id, participant);
+    }
 
     // Count new DM creation; side-effect gates below intentionally do not
     // gate on was_created (see comment at step 2).
@@ -133,8 +147,14 @@ pub async fn send_moderation_notice(
     // The closed-loop trust requirement needs the notice to reappear.
     state
         .db
-        .unhide_dm(tenant.community(), dm_channel_id, recipient_pubkey)
+        .unhide_dm(
+            Scope::Channel(tenant.community(), dm_channel_id),
+            recipient_pubkey,
+        )
         .await?;
+    // Clients filter the sidebar on the NIP-DV snapshot, not `hidden_at`, so
+    // republish it before the notice that makes them re-read.
+    publish_dm_visibility_snapshot(tenant, state, recipient_pubkey).await?;
 
     // 2. Ensure the relay's "{host} Moderation" kind:0 profile exists, and 3.
     //    the DM's kind:39000 discovery (with `hidden` / `t=dm` / `p`). Both are
@@ -149,6 +169,25 @@ pub async fn send_moderation_notice(
     }
     emit_group_discovery_events(tenant, state, dm_channel_id).await?;
 
+    // The DM is now readable in the recipient's channel list: tell them, as
+    // opening a DM does. Sent on every delivery so a new, existing or hidden
+    // DM resurfaces live; a repeated notice is a harmless hint. The source tag
+    // keeps two deliveries in the same second from sharing one notice.
+    let source_id = notice.source_id();
+    if let Err(e) = emit_membership_notification_tagged(
+        tenant,
+        state,
+        dm_channel_id,
+        recipient_pubkey,
+        relay_pubkey_bytes.as_slice(),
+        KIND_MEMBER_ADDED_NOTIFICATION,
+        &[Tag::parse([MODERATION_SOURCE_TAG, &source_id.to_string()])?],
+    )
+    .await
+    {
+        warn!(channel = %dm_channel_id, error = %e, "membership notification emission failed");
+    }
+
     // 4. Insert the relay-signed kind:9 notice with `h=<dm_channel_id>` and a
     //    `moderation_source` tag naming the source row id (idempotency +
     //    client linking).
@@ -159,7 +198,11 @@ pub async fn send_moderation_notice(
     //    (same pubkey + created_at + kind + tags + content = same SHA256 event ID).
     //    `insert_event`'s ON CONFLICT DO NOTHING ensures exactly one row is
     //    durably persisted regardless of how many workers reach this point.
-    let source_id = notice.source_id();
+    //
+    //    So a notice can be stored more than ingest's 15 minutes after its
+    //    signed time. It is the one message that can, and activity repair
+    //    misses it only when its hand-off to the writer was lost too
+    //    (`LATE_ARRIVAL` in buzz-db's activity fill).
     let tags = vec![
         Tag::parse(["h", &dm_channel_id.to_string()])?,
         Tag::parse([MODERATION_SOURCE_TAG, &source_id.to_string()])?,
@@ -176,7 +219,7 @@ pub async fn send_moderation_notice(
 
     let (stored, _inserted) = state
         .db
-        .insert_event(tenant.community(), &event, Some(dm_channel_id))
+        .insert_event(Scope::Channel(tenant.community(), dm_channel_id), &event)
         .await?;
 
     let kind_u32 = event_kind_u32(&stored.event);
@@ -208,8 +251,9 @@ async fn publish_moderation_profile(
     // every other user profile so it is resolvable by any client.
     let (stored, was_inserted) = state
         .db
-        .replace_addressable_event(tenant.community(), &event, None)
-        .await?;
+        .replace_addressable_event(Scope::Home(tenant.community()), &event)
+        .await
+        .map_err(|e| anyhow::anyhow!("moderation notice write failed: {}", e.kind()))?;
     if was_inserted {
         let kind_u32 = event_kind_u32(&stored.event);
         dispatch_persistent_event(tenant, state, &stored, kind_u32, relay_pubkey_hex, None).await;

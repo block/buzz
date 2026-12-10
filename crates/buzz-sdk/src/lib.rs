@@ -12,6 +12,9 @@
 //! The caller signs with their own keys: `builder.sign_with_keys(&keys)?`.
 //! No keys are held here. No network calls are made.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 pub mod broker;
 pub mod builders;
 pub mod mentions;
@@ -77,6 +80,8 @@ pub struct CustomEmoji {
 
 /// Return a channel name without client-rendered leading hash prefixes.
 pub use buzz_core::channel::canonical_channel_name;
+/// The role a new person gets in a channel (kind:9002/39000 `join_role`).
+pub use buzz_core::channel::ChannelJoinRole;
 /// Channel type.
 pub use buzz_core::channel::ChannelType as ChannelKind;
 /// Channel visibility.

@@ -1,4 +1,8 @@
 //! Exercise the actual executable's parsed configuration and verifier constructor.
+
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::{
     process::{Command, Stdio},

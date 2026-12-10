@@ -42,11 +42,43 @@ RELAY_OPERATOR_PUBKEYS=<64-char hex pubkey>[,<64-char hex pubkey>...]
 - A malformed `RELAY_OWNER_PUBKEY` alongside `nip98` is a startup error (see
   owner fallback below).
 - `RELAY_OPERATOR_API_ORIGIN` is **not** required to run the admin console.
-  That origin is only used by the community-provisioning endpoints
-  (`POST /operator/communities`), which share the `RELAY_OPERATOR_PUBKEYS`
-  allowlist. When the pubkeys are set but the origin is not, the relay boots
-  with a `WARN` and provisioning requests fail closed at request time until the
-  origin is set — the admin console is unaffected.
+  Set this origin for signed operator management requests. These routes accept
+  a key in `RELAY_OPERATOR_PUBKEYS` or an explicit Operator grant in the Staff
+  roster. Granting Operator in Staff gives deployment-wide authority, including
+  community creation, transfer, archive, and deletion requests. Revoking a
+  roster-only grant takes effect on the next request. The implicit relay-owner
+  fallback applies to the admin console. Listener registration uses its own
+  configured listener identity.
+
+`GET /operator/communities/joined?member_pubkey=<64-char hex pubkey>` returns
+active memberships for an operator-selected identity, excluding archived and
+deleting communities. Like the provisioning routes, it requires the configured
+operator origin and an authorized operator’s NIP-98 signature over the full request URL.
+The relay authenticates the operator, not a Builderlab end-user session; the
+operator is responsible for choosing the appropriate member pubkey.
+
+`POST /operator/communities/members` with
+`{"community_id": "<uuid>", "pubkey": "<64-char hex>", "action": "add" | "remove"}`
+adds a member or removes one, with the effect of a NIP-43 kind 9030 or 9031
+command. Both are idempotent and return `{community_id, pubkey, changed}`, where
+`changed` is false when the member was already present or already gone. Removing
+the owner returns `409 is_owner`. A removal that deleted the row but could not
+finish closing the member's live sessions returns `503 revoke_incomplete`; the
+caller retries the removal until it returns 200.
+`GET /operator/communities/members?community_id=<uuid>&after=<pubkey>&limit=<1-500>`
+returns `{members: [{pubkey, role}], next_after}`, ordered by pubkey; pass
+`next_after` as `after` for the next page, and it is null on the last one.
+Both use the same operator origin and NIP-98 signature as the `joined` route.
+
+`POST /operator/communities/membership-policy` with body
+`{"community_id": "<uuid>", "expected_host": "<host>", "require_relay_membership": true}`
+closes a community to non-members (`false` reopens it) and drops this pod's
+live non-member sessions; other pods drop theirs on their next sweep.
+`GET /operator/communities/membership-policy?community_id=<uuid>&expected_host=<host>`
+returns the stored and effective setting. `buzz-admin membership-policy` wraps
+both (`close`, `open`, `status`). Open communities do not add users to
+`relay_members`, so closing one drops everyone not on the roster: add members
+first.
 
 #### Auto-discovery via NIP-11
 
@@ -269,7 +301,7 @@ Choose the mode that fits your deployment:
   `BUZZ_ADMIN_AUTH=nip98` and add the operator pubkey(s) — never split these
   across separate rollouts, as a mode-flip without operators configured leaves
   no-one able to authenticate.
-- **Network-layer mode (e.g. Block's `bb-public` behind WARP+Okta):** set
+- **Network-layer mode (e.g. a relay behind an authenticating proxy or VPN):** set
   `BUZZ_ADMIN_AUTH=disabled` in your deploy config, then roll the new version.
 
 **Upgrading from a token-mode release:** token authentication was removed.
@@ -326,8 +358,9 @@ the delete preview. It prints the member npubs and message `note`/`nevent` ids
 to paste. Rerunning it restores the seeded state, including deleted messages,
 restrictions, kicked message authors and feedback status. It refuses, writing
 nothing, while a seeded report or admin action is still in progress; finish or
-cancel it first. To use it from the desktop admin console with `just dev`, add
-these to `.env` and restart `just dev`:
+cancel it first. To use it from the desktop admin console (the desktop app
+lives in [block/buzz-app](https://github.com/block/buzz-app)), add these to
+`.env` and restart the relay:
 
 ```bash
 BUZZ_ADMIN_HOST=admin.localhost:3000
@@ -386,7 +419,11 @@ not the JSON error envelope, before authentication). All four accept a signed
   owner's.
 - `GET /api/admin/v1/events/{id}?communityHost=`
   Reads a single event scoped to that community, including soft-deleted
-  ones. Response: `{"id", "authorPubkey", "kind", "content", "createdAt",
+  ones. A relay-signed list (kinds 13534, 13535, and 39000–39002) that a
+  newer list replaced is deleted, so its ID returns `404 event_not_found`.
+  A list retired another way (channel deletion, NIP-09, or a replacement
+  written before this behavior) stays soft-deleted and is returned with
+  `deletedAt` set. Response: `{"id", "authorPubkey", "kind", "content", "createdAt",
   "deletedAt"|null, "channelId"|null}`. Never returns author-only kinds
   (event reminders, push leases, private managed agents) or result-gated
   kinds (DM visibility, agent turn metrics). Absent, other-community,

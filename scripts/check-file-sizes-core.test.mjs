@@ -5,14 +5,13 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
-import { policy as desktopPolicy } from "../desktop/scripts/check-file-sizes.mjs";
-import { policy as mobilePolicy } from "../mobile/scripts/check-file-sizes.mjs";
+import test, { after } from "node:test";
 import { policy as webPolicy } from "../web/scripts/check-file-sizes.mjs";
 import {
   allowedLineCount,
@@ -24,18 +23,35 @@ import {
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 
+const fixtureRepos = [];
+after(() => {
+  for (const repo of fixtureRepos)
+    rmSync(repo, { recursive: true, force: true });
+});
+
+function createFixtureRepo(prefix) {
+  const repo = realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
+  fixtureRepos.push(repo);
+  return repo;
+}
+
 function git(repo, ...args) {
   // These fixture repositories inherit both hook configuration and Git's
   // repository-local environment when this test runs from pre-push. Isolate
   // them completely so fixture commits cannot recurse into the real checkout.
+  // A global core.fsmonitor would also leave a daemon running per fixture.
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
   );
-  return execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], {
-    cwd: repo,
-    encoding: "utf8",
-    env,
-  }).trim();
+  return execFileSync(
+    "git",
+    ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
+    {
+      cwd: repo,
+      encoding: "utf8",
+      env,
+    },
+  ).trim();
 }
 
 function createEntrypointFixture({
@@ -44,9 +60,7 @@ function createEntrypointFixture({
   lineDelta = 1,
   symlinkEntrypoint = false,
 }) {
-  const repo = realpathSync(
-    mkdtempSync(path.join(tmpdir(), `file-size-${surface}-`)),
-  );
+  const repo = createFixtureRepo(`file-size-${surface}-`);
   const scriptsDir = path.join(repo, "scripts");
   const surfaceScriptsDir = path.join(repo, surface, "scripts");
   mkdirSync(scriptsDir, { recursive: true });
@@ -95,7 +109,7 @@ function createEntrypointFixture({
 }
 
 test("local base resolution uses the branch merge-base and fails without origin/main", () => {
-  const repo = mkdtempSync(path.join(tmpdir(), "file-size-base-"));
+  const repo = createFixtureRepo("file-size-base-");
   git(repo, "init", "-b", "main");
   git(repo, "config", "user.name", "Test");
   git(repo, "config", "user.email", "test@example.com");
@@ -116,24 +130,6 @@ test("local base resolution uses the branch merge-base and fails without origin/
 });
 
 const entrypointCases = [
-  {
-    surface: "desktop",
-    files: [
-      { relativeFile: "src-tauri/src/oversized.rs", maxLines: 1500 },
-      { relativeFile: "src-tauri/crates/oversized.rs", maxLines: 1500 },
-      { relativeFile: "src/app/oversized.ts", maxLines: 1200 },
-      { relativeFile: "src/features/oversized.tsx", maxLines: 1200 },
-      { relativeFile: "src/shared/api/oversized.ts", maxLines: 1200 },
-      { relativeFile: "src/shared/context/oversized.tsx", maxLines: 1200 },
-      { relativeFile: "src/shared/lib/oversized.ts", maxLines: 1200 },
-      { relativeFile: "src/shared/ui/oversized.tsx", maxLines: 1200 },
-      { relativeFile: "src/shared/styles/oversized.css", maxLines: 1200 },
-    ],
-  },
-  {
-    surface: "mobile",
-    files: [{ relativeFile: "lib/oversized.dart", maxLines: 1200 }],
-  },
   {
     surface: "web",
     files: [
@@ -200,21 +196,6 @@ test("counts empty, LF, and CRLF content with the existing semantics", () => {
 
 test("surface entrypoints expose the exact ordered production policies", () => {
   const policies = [
-    [
-      desktopPolicy,
-      [
-        ["src-tauri/src", [".rs"], 1500],
-        ["src-tauri/crates", [".rs"], 1500],
-        ["src/app", [".ts", ".tsx"], 1200],
-        ["src/features", [".ts", ".tsx"], 1200],
-        ["src/shared/api", [".ts", ".tsx"], 1200],
-        ["src/shared/context", [".ts", ".tsx"], 1200],
-        ["src/shared/lib", [".ts", ".tsx"], 1200],
-        ["src/shared/ui", [".ts", ".tsx"], 1200],
-        ["src/shared/styles", [".css"], 1200],
-      ],
-    ],
-    [mobilePolicy, [["lib", [".dart"], 1200]]],
     [
       webPolicy,
       [
@@ -292,15 +273,15 @@ test("a compliant file may not cross the ceiling", () => {
 test("parses modifications, deletions, and renames from Git's NUL format", () => {
   assert.deepEqual(
     parseChangedFiles(
-      "M\0desktop/src/a.ts\0D\0desktop/src/b.ts\0R100\0desktop/src/old.ts\0desktop/src/new.ts\0",
+      "M\0web/src/a.ts\0D\0web/src/b.ts\0R100\0web/src/old.ts\0web/src/new.ts\0",
     ),
     [
-      { status: "M", path: "desktop/src/a.ts" },
-      { status: "D", path: "desktop/src/b.ts" },
+      { status: "M", path: "web/src/a.ts" },
+      { status: "D", path: "web/src/b.ts" },
       {
         status: "R",
-        oldPath: "desktop/src/old.ts",
-        path: "desktop/src/new.ts",
+        oldPath: "web/src/old.ts",
+        path: "web/src/new.ts",
       },
     ],
   );

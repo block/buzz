@@ -10,14 +10,15 @@ use sqlx::{PgPool, QueryBuilder, Row};
 use uuid::Uuid;
 
 use buzz_core::kind::{
-    event_kind_i32, is_ephemeral, is_parameterized_replaceable, KIND_AUTH, KIND_CANVAS,
-    KIND_EVENT_REMINDER, KIND_HUDDLE_STARTED, SHARED_GATED_KINDS,
+    event_kind_i32, is_ephemeral, is_parameterized_replaceable, AUTHOR_ONLY_KINDS, KIND_AUTH,
+    KIND_CANVAS, KIND_DELETION, KIND_EVENT_REMINDER, KIND_HUDDLE_STARTED, SHARED_GATED_KINDS,
 };
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 
 use crate::error::{DbError, Result};
-use crate::{AdmittedTx, Db};
+use crate::store::recent_pass::Range;
+use crate::{CommunityTx, Db, Scope};
 
 // Compatibility exports preserve the pre-extraction public event-store paths.
 pub use crate::reminder::{
@@ -84,6 +85,12 @@ pub struct EventQuery {
     /// Restrict results to events with an `e` tag referencing any of these event IDs (hex).
     /// Matched positionally, with JSONB containment as the index prefilter.
     pub e_tags: Option<Vec<String>>,
+    /// Restrict results to events with an `a` tag referencing any of these
+    /// NIP-01 addresses (`<kind>:<pubkey>:<d>`), so references to an
+    /// addressable event can be read across its revisions. Matched
+    /// positionally, with JSONB containment as the index prefilter, like
+    /// [`EventQuery::e_tags`].
+    pub a_tags: Option<Vec<String>>,
     /// Restrict artifact rows ([`ARTIFACT_KINDS`]) to those with a `d` tag
     /// matching any of these values, matched positionally. Their `d_tag`
     /// column is NULL (not NIP-33), so this lets identity lookups match before
@@ -113,18 +120,29 @@ pub struct EventQuery {
     /// the COUNT fallback path, which needs to fetch all matching events for
     /// post-filter counting. When None, the default clamp applies.
     pub max_limit: Option<i64>,
-    /// Shared-gated visibility reader: when set, append an SQL visibility
-    /// clause for every kind in [`SHARED_GATED_KINDS`] before ORDER/LIMIT so
-    /// private events are excluded from the candidate page rather than
-    /// discarded after it.
-    ///
-    /// The clause is: `AND (kind NOT IN (...) OR pubkey = $reader OR <shared>)`,
-    /// where the `IN` list is [`SHARED_GATED_KINDS`] and `<shared>` requires a
-    /// tag whose element 0 is `shared` and element 1 is `true`. Containment on
-    /// the GIN index (migration 0004, jsonb_path_ops) is the fast first pass;
-    /// containment alone would also admit decoys like `["x","shared","true"]`.
+    /// The reading user, for the two SQL visibility clauses applied before
+    /// ORDER/LIMIT, so a hidden row can neither take a page slot nor reveal
+    /// its existence or `created_at` through an empty page.
     /// `event_visible_to_reader` remains the post-filter.
-    pub shared_gated_reader: Option<Vec<u8>>,
+    ///
+    /// - [`SHARED_GATED_KINDS`]: only rows this reader wrote or that carry an
+    ///   exact `["shared","true"]` tag. `None` leaves them unfiltered.
+    /// - [`AUTHOR_ONLY_KINDS`], and NIP-09 deletions whose `k` tag names one:
+    ///   only rows this reader wrote. `None` hides them all.
+    pub reader: Option<Vec<u8>>,
+    /// Check current repository visibility before paging or counting.
+    pub git_reader: Option<crate::git_visibility::Reader>,
+    /// The channel types whose membership notices (44100/44101) the query may
+    /// return: the filter's `#t` values
+    /// ([`buzz_core::filter::notice_channel_types`]). `None` means the legacy
+    /// types only, so a read path that does not set it never returns a notice
+    /// about a type added later, such as a system channel (NIP-CL).
+    pub notice_channel_types: Option<Vec<String>>,
+    /// Match every event NIP-01 would, never through the narrowed
+    /// thread-reply route (see `docs/nips/NIP-CW.md`). Set by reads whose rows
+    /// feed an exact COUNT, which must agree with the SQL COUNT path, and by
+    /// filters with any `#p` value, which NIP-CW keeps on NIP-01 results.
+    pub exact_match: bool,
 }
 
 impl EventQuery {
@@ -151,13 +169,48 @@ impl EventQuery {
             authors: None,
             ids: None,
             e_tags: None,
+            a_tags: None,
             d_tag_values: None,
             custom_tag: None,
             tag_values: Vec::new(),
             channel_ids: None,
             channel_ids_include_global: true,
             max_limit: None,
-            shared_gated_reader: None,
+            reader: None,
+            git_reader: None,
+            notice_channel_types: None,
+            exact_match: false,
+        }
+    }
+
+    /// The keys this query reads:
+    ///
+    /// - [`Scope::Channel`] when it names one channel.
+    /// - [`Scope::Home`] when it reads only channel-less events
+    ///   ([`EventQuery::global_only`]).
+    /// - [`Scope::Channels`] when it names a channel list. The list gains
+    ///   [`HOME_CHANNEL_ID`](crate::HOME_CHANNEL_ID) when the query keeps
+    ///   channel-less events.
+    /// - [`Scope::Community`] otherwise: the query reads every channel.
+    ///
+    /// The `Db` query methods require this scope.
+    pub fn scope(&self) -> Scope {
+        let community = self.community_id;
+        if let Some(channel) = self.channel_id {
+            return Scope::Channel(community, channel);
+        }
+        if self.global_only {
+            return Scope::Home(community);
+        }
+        match &self.channel_ids {
+            Some(channels) => {
+                let mut keys = channels.clone();
+                if self.channel_ids_include_global && !keys.contains(&crate::HOME_CHANNEL_ID) {
+                    keys.push(crate::HOME_CHANNEL_ID);
+                }
+                Scope::Channels(community, keys)
+            }
+            None => Scope::Community(community),
         }
     }
 }
@@ -248,6 +301,7 @@ pub async fn huddle_started_links(
     parent_channel_ids: &[Uuid],
     ephemeral_channel_ids: &[Uuid],
 ) -> Result<Vec<(Uuid, Uuid, Vec<u8>)>> {
+    // scope-lint: manual: start.community_id = $1; channels joined on community_id
     if parent_channel_ids.is_empty() || ephemeral_channel_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -375,7 +429,7 @@ async fn huddle_started_link_exists_with_operation(
 /// A `false` return means the link was deleted or was never inserted, and the
 /// caller should abort the surrounding transaction.
 pub async fn huddle_started_link_exists_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     parent_channel_id: Uuid,
     ephemeral_channel_id: Uuid,
     creator_pubkey: &[u8],
@@ -427,7 +481,7 @@ pub async fn insert_event(
 ) -> Result<(StoredEvent, bool)> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::channel_or_home(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -441,9 +495,10 @@ pub async fn insert_event(
 ///
 /// This is the transaction-composition seam for callers that must keep the
 /// event insert open while performing related work. The caller owns commit or
-/// rollback.
+/// rollback. On error, roll back or drop the transaction: the event row may
+/// already have been inserted before the app floor check rejected it.
 pub async fn insert_event_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
     channel_id: Option<Uuid>,
 ) -> Result<(StoredEvent, bool)> {
@@ -455,7 +510,7 @@ pub async fn insert_event_in_transaction(
 }
 
 async fn insert_event_on(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
     channel_id: Option<Uuid>,
 ) -> Result<(StoredEvent, bool)> {
@@ -482,6 +537,8 @@ async fn insert_event_on(
     let received_at = Utc::now();
     let d_tag = extract_d_tag(event);
     let not_before = extract_not_before(event);
+    crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
+        .await?;
     let result = sqlx::query(
         r#"
         INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
@@ -506,13 +563,16 @@ async fn insert_event_on(
 
     let was_inserted = result.rows_affected() > 0;
     if was_inserted {
+        crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel_id).await?;
         crate::store::event_follow_up::after_admitted_insert(
             tx,
             id_bytes.as_slice(),
+            created_at,
             kind_i32,
             channel_id,
         )
         .await?;
+        crate::store::activity::stage(tx, event, created_at, received_at, channel_id, None);
     }
 
     Ok((
@@ -539,8 +599,11 @@ pub(crate) async fn query_events_with_operation(
     q: &EventQuery,
     operation: crate::observability::WriterOperation,
 ) -> Result<Vec<StoredEvent>> {
+    if let Some(answer) = answer_without_db(q) {
+        return answer;
+    }
     let mut conn = crate::observability::acquire_writer(pool, operation).await?;
-    query_events_on(&mut conn, q).await
+    query_events_on(&mut conn, q, ReadDeadline::PerRead).await
 }
 
 /// [`query_events`] on a specific session — the replica-routing path runs
@@ -549,43 +612,46 @@ pub(crate) async fn query_events_with_operation(
 pub(crate) async fn query_events_on(
     conn: &mut sqlx::PgConnection,
     q: &EventQuery,
+    deadline: ReadDeadline,
 ) -> Result<Vec<StoredEvent>> {
-    // Composite cursor requires both halves.
-    if q.before_id.is_some() && q.until.is_none() {
-        return Err(DbError::InvalidData(
-            "before_id requires until to be set".to_string(),
-        ));
+    if let Some(answer) = answer_without_db(q) {
+        return answer;
     }
 
-    // global_only and channel_id are mutually exclusive.
-    if q.global_only && q.channel_id.is_some() {
-        return Err(DbError::InvalidData(
-            "global_only and channel_id are mutually exclusive".to_string(),
-        ));
-    }
-
-    // Empty list means "match nothing" — return empty immediately.
-    if q.kinds.as_deref().is_some_and(|k| k.is_empty()) {
-        return Ok(vec![]);
-    }
-    if q.authors.as_deref().is_some_and(|a| a.is_empty()) {
-        return Ok(vec![]);
-    }
-    if q.ids.as_deref().is_some_and(|i| i.is_empty()) {
-        return Ok(vec![]);
-    }
-    if q.e_tags.as_deref().is_some_and(|e| e.is_empty()) {
-        return Ok(vec![]);
-    }
-
-    let mut qb = build_query_events_sql(q);
-    let rows = if q.e_tags.is_some() {
-        fetch_with_e_tag_deadline(conn, &mut qb).await?
-    } else {
-        qb.build()
-            .persistent(!has_tag_values(q))
-            .fetch_all(&mut *conn)
-            .await?
+    // A nested parent's replies are recorded under the thread's root, so only
+    // a top-level target takes the thread route.
+    let root = match thread_reply_root(q) {
+        Some(root) if !is_recorded_reply(conn, q, &root, deadline).await? => Some(root),
+        _ => None,
+    };
+    // Thread-reply reads must be planned with their root: a cached generic
+    // plan sorts every reply of a large thread. Tag and `#d` matches likewise.
+    let persistent = !plans_with_bound_values(q) && root.is_none();
+    let limit = page_limit(q);
+    // Recent-first (see `recent_pass`): the newest partitions answer a page
+    // that fills there; older rows are read only for what is still missing.
+    // A thread-reply read is a `#e` lookup, which is never split.
+    let rows = match (root, recent_pass_split(q, Utc::now())) {
+        (Some(root), _) => {
+            let mut qb = build_thread_reply_sql(q, root);
+            fetch_with_read_deadline(conn, qb.build().persistent(persistent), deadline).await?
+        }
+        (None, None) => {
+            let mut qb = build_query_events_sql(q, Range::All, limit);
+            fetch_with_read_deadline(conn, qb.build().persistent(persistent), deadline).await?
+        }
+        (None, Some(split)) => {
+            let mut read = ReadTransaction::begin(conn, deadline).await?;
+            let mut rows = Vec::new();
+            let mut pass = Some((Range::Recent(split), limit));
+            while let Some((range, pass_limit)) = pass {
+                let mut qb = build_query_events_sql(q, range, pass_limit);
+                rows.extend(read.fetch(qb.build().persistent(persistent)).await?);
+                pass = crate::store::recent_pass::next(range, rows.len(), limit);
+            }
+            read.finish().await?;
+            rows
+        }
     };
 
     let mut out = Vec::with_capacity(rows.len());
@@ -597,21 +663,90 @@ pub(crate) async fn query_events_on(
     Ok(out)
 }
 
-/// SQL for [`query_events_on`], after its match-nothing early returns.
-fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
-    let clamp = q.max_limit.unwrap_or(DEFAULT_MAX_PAGE_LIMIT);
-    let limit_val = q.limit.unwrap_or(100).min(clamp);
+/// The result of `q` when its shape alone decides it: an invalid query, or one
+/// that matches nothing. Every entry point checks this before it takes a
+/// connection, so a match-nothing read (a NIP-01 `limit: 0` live REQ, say)
+/// costs no pool acquire.
+pub(crate) fn answer_without_db(q: &EventQuery) -> Option<Result<Vec<StoredEvent>>> {
+    // Composite cursor requires both halves.
+    if q.before_id.is_some() && q.until.is_none() {
+        return Some(Err(DbError::InvalidData(
+            "before_id requires until to be set".to_string(),
+        )));
+    }
+
+    // global_only and channel_id are mutually exclusive.
+    if q.global_only && q.channel_id.is_some() {
+        return Some(Err(DbError::InvalidData(
+            "global_only and channel_id are mutually exclusive".to_string(),
+        )));
+    }
+
+    // A zero page, or an empty list, means "match nothing".
+    let matches_nothing = page_limit(q) == 0
+        || q.kinds.as_deref().is_some_and(|k| k.is_empty())
+        || q.authors.as_deref().is_some_and(|a| a.is_empty())
+        || q.ids.as_deref().is_some_and(|i| i.is_empty())
+        || q.e_tags.as_deref().is_some_and(|e| e.is_empty())
+        || q.a_tags.as_deref().is_some_and(|a| a.is_empty());
+    matches_nothing.then(|| Ok(vec![]))
+}
+
+/// Where to split `q` ([`crate::store::recent_pass`]), or `None` to read it
+/// whole. Lookups by id, `e`, `a` or `d` tag, and fetch-everything
+/// reads (`max_limit`, the COUNT fallback) match a fixed set of rows wherever
+/// they sit, so a recent pass rarely fills their page. An `OFFSET` skips rows
+/// on both sides of the floor, so its split point is unknown.
+fn recent_pass_split(
+    q: &EventQuery,
+    now: DateTime<Utc>,
+) -> Option<crate::store::recent_pass::Split> {
+    let lookup = q.offset.is_some_and(|o| o > 0)
+        || q.ids.is_some()
+        || q.e_tags.is_some()
+        || q.a_tags.is_some()
+        || q.d_tag.is_some()
+        || q.d_tags.is_some()
+        || q.d_tag_values.is_some()
+        || q.max_limit.is_some();
+    if lookup {
+        return None;
+    }
+    crate::store::recent_pass::split_for(now, q.kinds.as_deref(), q.since, q.until)
+}
+
+/// The `LIMIT` [`query_events_on`] applies: the requested page, clamped.
+fn page_limit(q: &EventQuery) -> i64 {
+    q.limit
+        .unwrap_or(100)
+        .min(q.max_limit.unwrap_or(DEFAULT_MAX_PAGE_LIMIT))
+}
+
+/// Whether `q` filters inside a MATERIALIZED CTE and sorts/limits outside it:
+/// any `#e` or `#a` read. With `ORDER BY created_at LIMIT n` in the same
+/// scope, the planner overestimates matches and walks each partition's pkey
+/// backward, testing every community row against the reference set; the
+/// fence keeps it on the GIN tags index.
+fn reference_tag_fence(q: &EventQuery) -> bool {
+    q.e_tags.is_some() || q.a_tags.is_some()
+}
+
+/// Generic SQL for [`query_events_on`], after [`answer_without_db`]: the rows
+/// of `q` inside `range` (see [`crate::store::recent_pass`]), at most
+/// `limit_val`.
+fn build_query_events_sql(
+    q: &EventQuery,
+    range: Range,
+    limit_val: i64,
+) -> QueryBuilder<sqlx::Postgres> {
+    // scope-lint: manual: both branches bind e.community_id; helpers add only correlated filters
     let offset_val = q.offset.unwrap_or(0);
 
-    // e-tag reads filter inside a MATERIALIZED CTE and sort/limit outside it.
-    // With `ORDER BY created_at LIMIT n` in the same scope, the planner
-    // overestimates matches and walks each partition's pkey backward, testing
-    // every community row against the id set; the fence keeps it on the GIN
-    // tags index.
-    let e_tag_fence = q.e_tags.is_some();
+    let reference_tag_fence = reference_tag_fence(q);
+    let per_channel = per_channel_scope(q);
     let mut qb: QueryBuilder<sqlx::Postgres> = if let Some(ref p_hex) = q.p_tag_hex {
         // Join against event_mentions for #p-filtered queries (indexed).
-        let mut b = QueryBuilder::new(if e_tag_fence {
+        let mut b = QueryBuilder::new(if reference_tag_fence {
             "WITH m AS MATERIALIZED ("
         } else {
             ""
@@ -620,22 +755,22 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
             "SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, \
              e.sig, e.received_at, e.channel_id \
              FROM events e \
-             INNER JOIN event_mentions m \
-                ON e.community_id = m.community_id AND e.id = m.event_id \
-             WHERE e.community_id = ",
+             INNER JOIN event_mentions m ON ",
         );
-        b.push_bind(q.community_id.as_uuid());
-        b.push(" AND m.community_id = ");
-        b.push_bind(q.community_id.as_uuid());
-        b.push(" AND e.deleted_at IS NULL AND m.pubkey_hex = ");
-        b.push_bind(p_hex.to_ascii_lowercase());
+        push_mention_join(&mut b, q, p_hex);
         b
     } else {
-        let mut b = QueryBuilder::new(if e_tag_fence {
+        // scope-lint: manual: binds community_id on events; the per-channel lateral reads only unnest
+        let mut b = QueryBuilder::new(if reference_tag_fence {
             "WITH m AS MATERIALIZED ("
         } else {
             ""
         });
+        if let Some(ids) = per_channel {
+            b.push("SELECT e.* FROM (SELECT DISTINCT unnest(")
+                .push_bind(ids.to_vec())
+                .push("::uuid[]) AS ch) c CROSS JOIN LATERAL (");
+        }
         b.push(
             "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
              FROM events WHERE community_id = ",
@@ -647,44 +782,76 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
 
     // Use unqualified column names when no join, qualified when joined.
     let col_prefix = if q.p_tag_hex.is_some() { "e." } else { "" };
+    push_event_filters(&mut qb, col_prefix, q);
+    if let Some(reader) = q.git_reader.as_ref() {
+        let table = col_prefix.strip_suffix('.').unwrap_or("events");
+        crate::git_visibility::push_filter(&mut qb, table, reader);
+    }
+    // A per-channel read scopes each lateral to one channel of the set.
+    if per_channel.is_some() {
+        qb.push(" AND channel_id = c.ch");
+    } else {
+        push_channel_scope(&mut qb, col_prefix, q);
+    }
+    // A `#p` read binds its time bounds on the mention row only, and repeats
+    // the recent pass's literal range on `e` (see `push_mention_join`).
+    let (created, id) = if q.p_tag_hex.is_some() {
+        ("m.event_created_at", "m.event_id")
+    } else {
+        ("created_at", "id")
+    };
+    push_time_bounds(&mut qb, created, id, q);
+    if let Some(bound) = range.predicate(created) {
+        qb.push(bound);
+    }
+    if let Some(bound) = range
+        .predicate("e.created_at")
+        .filter(|_| q.p_tag_hex.is_some())
+    {
+        qb.push(bound);
+    }
+
+    // Composite ordering for deterministic pagination across ALL callers of
+    // query_events (WebSocket REQ, REST endpoints, canvas, notes, etc.).
+    // The `id ASC` tiebreaker ensures stable results when events share the
+    // same second.  No existing index covers this trailing column — Postgres
+    // sorts in memory, which is fine at current scale.  If query performance
+    // degrades, add a composite index like `(pubkey, kind, created_at DESC, id ASC)`.
+    if reference_tag_fence {
+        qb.push(") SELECT * FROM m ORDER BY created_at DESC, id ASC LIMIT ");
+    } else if per_channel.is_some() {
+        qb.push(" ORDER BY created_at DESC, id ASC LIMIT ")
+            .push_bind(limit_val)
+            .push(") e ORDER BY e.created_at DESC, e.id ASC LIMIT ");
+    } else {
+        qb.push(format!(
+            " ORDER BY {col_prefix}created_at DESC, {col_prefix}id ASC LIMIT "
+        ));
+    }
+    qb.push_bind(limit_val);
+    qb.push(" OFFSET ").push_bind(offset_val);
+    qb
+}
+
+// scope-lint: manual: pushes tests on the caller's events row; the artifact_heads subquery joins on community_id
+/// AND every [`EventQuery`] predicate except the community, the `deleted_at`
+/// test, the channel scope (`push_channel_scope`), the time bounds
+/// (`push_time_bounds`) and the `#p` join, on columns qualified by
+/// `col_prefix` (`""` or `"e."`).
+fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
     // Generic reads return only current artifact revisions, including delete
     // tombstones; explicit revision IDs also read earlier revisions.
     if q.ids.is_none() {
-        let table = if q.p_tag_hex.is_some() { "e" } else { "events" };
+        let table = col_prefix.strip_suffix('.').unwrap_or("events");
         qb.push(format!(" AND NOT ({table}.kind = 45010 AND NOT EXISTS (SELECT 1 FROM artifact_heads ah WHERE ah.community_id={table}.community_id AND ah.event_id={table}.id))"));
     }
+    push_notice_visibility(qb, col_prefix, q);
 
     if let Some(ch) = q.channel_id {
         qb.push(format!(" AND {col_prefix}channel_id = "))
             .push_bind(ch);
     } else if q.global_only {
         qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
-    }
-
-    // Multi-channel IN pushdown. Access-scope queries retain global events;
-    // explicit multi-value #h filters do not.
-    //
-    // SECURITY: Some(empty vec) means "match no channels". Access-scope
-    // queries still retain globals; explicit #h queries match nothing.
-    if let Some(ref ch_ids) = q.channel_ids {
-        if ch_ids.is_empty() {
-            if q.channel_ids_include_global {
-                qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
-            } else {
-                qb.push(" AND FALSE");
-            }
-        } else {
-            qb.push(" AND (");
-            if q.channel_ids_include_global {
-                qb.push(format!("{col_prefix}channel_id IS NULL OR "));
-            }
-            qb.push(format!("{col_prefix}channel_id IN ("));
-            let mut sep = qb.separated(", ");
-            for ch in ch_ids {
-                sep.push_bind(*ch);
-            }
-            qb.push("))");
-        }
     }
 
     if let Some(ks) = q.kinds.as_deref().filter(|k| !k.is_empty()) {
@@ -733,56 +900,30 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     if let Some(ref e_tags) = q.e_tags {
         if !e_tags.is_empty() {
             qb.push(" AND ");
-            push_exact_tag_match(&mut qb, col_prefix, "e", e_tags);
+            push_exact_tag_match(qb, col_prefix, "e", e_tags);
+        }
+    }
+
+    // a-tag pushdown: the same exact match and GIN prefilter as `#e`.
+    if let Some(ref a_tags) = q.a_tags {
+        if !a_tags.is_empty() {
+            qb.push(" AND ");
+            push_exact_tag_match(qb, col_prefix, "a", a_tags);
         }
     }
 
     if let Some(ref values) = q.d_tag_values {
-        push_artifact_d_tag_predicate(&mut qb, col_prefix, values);
+        push_artifact_d_tag_predicate(qb, col_prefix, values);
     }
 
     if let Some((ref name, ref value)) = q.custom_tag {
         qb.push(" AND ");
-        push_exact_tag_match(&mut qb, col_prefix, name, std::slice::from_ref(value));
+        push_exact_tag_match(qb, col_prefix, name, std::slice::from_ref(value));
     }
 
-    push_tag_value_filters(&mut qb, col_prefix, &q.tag_values);
+    push_tag_value_filters(qb, col_prefix, &q.tag_values);
 
-    if let Some(s) = q.since {
-        qb.push(format!(" AND {col_prefix}created_at >= "))
-            .push_bind(s);
-    }
-    if let Some(u) = q.until {
-        if let Some(ref bid) = q.before_id {
-            // Composite keyset cursor for stable pagination.
-            // With ORDER BY created_at DESC, id ASC, "next page" means:
-            //   created_at < cursor_ts OR (created_at = cursor_ts AND id > cursor_id)
-            qb.push(format!(" AND ({col_prefix}created_at < "));
-            qb.push_bind(u);
-            qb.push(format!(" OR ({col_prefix}created_at = "));
-            qb.push_bind(u);
-            qb.push(format!(" AND {col_prefix}id > "));
-            qb.push_bind(bid.clone());
-            qb.push("))");
-        } else {
-            qb.push(format!(" AND {col_prefix}created_at <= "))
-                .push_bind(u);
-        }
-    }
-
-    if let Some(ref d) = q.d_tag {
-        qb.push(format!(" AND {col_prefix}d_tag = "))
-            .push_bind(d.clone());
-    } else if let Some(ref ds) = q.d_tags {
-        if !ds.is_empty() {
-            qb.push(format!(" AND {col_prefix}d_tag IN ("));
-            let mut sep = qb.separated(", ");
-            for d in ds {
-                sep.push_bind(d.clone());
-            }
-            qb.push(")");
-        }
-    }
+    push_d_tag_filter(qb, col_prefix, q);
 
     // Shared-gated visibility pushdown: exclude SHARED_GATED_KINDS events that
     // are neither authored by the reader nor explicitly shared.  Applied BEFORE
@@ -795,7 +936,12 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     // The shared match is positional, like the other tag pushdowns: plain
     // containment would admit a private event carrying ["x","shared","true"],
     // which then wastes a page slot before the post-filter drops it.
-    if let Some(ref reader_bytes) = q.shared_gated_reader {
+    if let Some(reader_bytes) = q.reader.as_ref().filter(|_| {
+        q.kinds.as_deref().is_none_or(|ks| {
+            ks.iter()
+                .any(|k| SHARED_GATED_KINDS.iter().any(|s| *s as i32 == *k))
+        })
+    }) {
         qb.push(format!(" AND ({col_prefix}kind NOT IN ("));
         let mut sep = qb.separated(", ");
         for kind in SHARED_GATED_KINDS {
@@ -804,57 +950,423 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
         qb.push(format!(") OR {col_prefix}pubkey = "));
         qb.push_bind(reader_bytes.clone());
         qb.push(" OR ");
-        push_exact_tag_match(&mut qb, col_prefix, "shared", &["true".to_owned()]);
+        push_exact_tag_match(qb, col_prefix, "shared", &["true".to_owned()]);
         qb.push(")");
     }
+    push_author_only_visibility(qb, col_prefix, q);
+}
 
-    // Composite ordering for deterministic pagination across ALL callers of
-    // query_events (WebSocket REQ, REST endpoints, canvas, notes, etc.).
-    // The `id ASC` tiebreaker ensures stable results when events share the
-    // same second.  No existing index covers this trailing column — Postgres
-    // sorts in memory, which is fine at current scale.  If query performance
-    // degrades, add a composite index like `(pubkey, kind, created_at DESC, id ASC)`.
-    if e_tag_fence {
-        qb.push(") SELECT * FROM m ORDER BY created_at DESC, id ASC LIMIT ");
-    } else {
-        qb.push(format!(
-            " ORDER BY {col_prefix}created_at DESC, {col_prefix}id ASC LIMIT "
-        ));
+/// Kinds whose single-root `#e` history read is answered from
+/// `thread_metadata`: channel messages, whose clients always mark the root
+/// with NIP-10 `root`/`reply` tags.
+const THREAD_REPLY_KINDS: [i32; 2] = [
+    buzz_core::kind::KIND_STREAM_MESSAGE as i32,
+    buzz_core::kind::KIND_STREAM_MESSAGE_V2 as i32,
+];
+
+/// The candidate thread root of a "replies to this message" read: one channel,
+/// one lowercase-hex `#e` value, only [`THREAD_REPLY_KINDS`], no `#p` join, no
+/// author or id selector, and not an [`EventQuery::exact_match`] read.
+/// [`query_events_on`] takes the thread route only when the target is not
+/// itself a recorded reply (see [`is_recorded_reply`]).
+///
+/// Author and id selectors stay generic: the route tests them per reply, so an
+/// author with no reply in a hot thread walks the whole thread, while the
+/// generic read narrows by author first.
+///
+/// The generic `#e` read gathers every event that tags the root before it can
+/// sort and keep a page, so a root with hundreds of thousands of replies cost
+/// seconds per page. `thread_metadata` lists a root's replies newest-first in
+/// `idx_thread_metadata_window`, so the page costs the same at any thread size.
+///
+/// The relay writes a `thread_metadata` row only for an event whose NIP-10
+/// `reply` marker resolves to a valid ancestry. A message that names the root
+/// only in a bare, `mention` or lone `root` `e` tag still matches NIP-01 `#e`,
+/// but this read omits it (see `docs/nips/NIP-CW.md`).
+fn thread_reply_root(q: &EventQuery) -> Option<Vec<u8>> {
+    let [root] = q.e_tags.as_deref()? else {
+        return None;
+    };
+    let kinds = q.kinds.as_deref()?;
+    let routable = q.channel_id.is_some()
+        && !q.exact_match
+        && q.p_tag_hex.is_none()
+        && q.pubkey.is_none()
+        && q.authors.is_none()
+        && q.ids.is_none()
+        && !kinds.is_empty()
+        && kinds.iter().all(|k| THREAD_REPLY_KINDS.contains(k))
+        && root.len() == 64
+        && root.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    routable.then(|| hex::decode(root).ok()).flatten()
+}
+
+/// Whether `id` is itself a reply. Its own replies are recorded under the
+/// thread's root, so a read for them must take the generic path.
+///
+/// A message gains a `thread_metadata` row when it is recorded as a reply, or
+/// as a depth-0 stub (no root) once something replies to it. A stub usually
+/// marks a root, but ingest also stubs a reply that has no row of its own and
+/// recovers its ancestry from its NIP-10 tags, so a stub is a root only when
+/// the message's own markers do not resolve to a reply. No row means nothing
+/// has replied to it. One probe of `idx_thread_metadata_event_id`.
+async fn is_recorded_reply(
+    conn: &mut sqlx::PgConnection,
+    q: &EventQuery,
+    id: &[u8],
+    deadline: ReadDeadline,
+) -> Result<bool> {
+    // scope-lint: manual: tm.community_id = bind; events joined on community_id
+    let mut qb = QueryBuilder::new(
+        "SELECT tm.root_event_id IS NOT NULL AS has_root, e.tags FROM thread_metadata tm \
+         LEFT JOIN events e ON e.community_id = tm.community_id \
+         AND e.created_at = tm.event_created_at AND e.id = tm.event_id \
+         WHERE tm.community_id = ",
+    );
+    qb.push_bind(q.community_id.as_uuid())
+        .push(" AND tm.event_id = ")
+        .push_bind(id.to_vec())
+        // One id can carry a reply row and a stub with a fallback timestamp;
+        // prefer the row that answers the question.
+        .push(" ORDER BY (tm.root_event_id IS NOT NULL) DESC, (e.id IS NOT NULL) DESC LIMIT 1");
+    let rows = fetch_with_read_deadline(conn, qb.build().persistent(true), deadline).await?;
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    if row.try_get::<bool, _>("has_root")? {
+        return Ok(true);
     }
-    qb.push_bind(limit_val);
-    qb.push(" OFFSET ").push_bind(offset_val);
+    let tags: Option<serde_json::Value> = row.try_get("tags")?;
+    let tags: Vec<Vec<String>> = tags
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| DbError::InvalidData("invalid message tags".into()))?
+        .unwrap_or_default();
+    let markers = buzz_core::nip10::parse_thread_markers_from_parts(tags.iter().map(Vec::as_slice));
+    Ok(markers.resolve().is_some())
+}
+
+/// SQL for thread-route reads: walk the root's replies newest-first
+/// in `idx_thread_metadata_window`, fetch each event by primary key, and apply
+/// every query predicate (the `#e` match included) before `LIMIT`. The page
+/// is a subset of the generic read's, in the same order.
+fn build_thread_reply_sql(q: &EventQuery, root: Vec<u8>) -> QueryBuilder<sqlx::Postgres> {
+    // scope-lint: manual: tm.community_id = bind; events lateral joined on community_id
+    let mut qb = QueryBuilder::new(
+        "SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig, e.received_at, \
+         e.channel_id FROM thread_metadata tm \
+         JOIN LATERAL (SELECT e.community_id, e.id, e.pubkey, e.created_at, e.kind, e.tags, \
+         e.content, e.sig, e.received_at, e.channel_id, e.d_tag, e.deleted_at FROM events e \
+         WHERE e.community_id = tm.community_id AND e.created_at = tm.event_created_at \
+         AND e.id = tm.event_id LIMIT 1) e ON true WHERE tm.community_id = ",
+    );
+    qb.push_bind(q.community_id.as_uuid());
+    qb.push(" AND tm.root_event_id = ").push_bind(root);
+    // Bind the time window and keyset cursor on `tm` so the index scan is a
+    // range; the lateral join copies them to `e`.
+    push_time_bounds(&mut qb, "tm.event_created_at", "tm.event_id", q);
+    qb.push(" AND e.deleted_at IS NULL");
+    push_event_filters(&mut qb, "e.", q);
+    push_channel_scope(&mut qb, "e.", q);
+    qb.push(" ORDER BY tm.event_created_at DESC, tm.event_id ASC LIMIT ");
+    qb.push_bind(page_limit(q));
+    qb.push(" OFFSET ").push_bind(q.offset.unwrap_or(0));
     qb
 }
 
-/// Server-side deadline for e-tag (aux-closure / `#e`) reads, kept under the
-/// desktop's 30 s request timeout so a runaway query is cancelled once no
-/// client can still be waiting for it. It only ever tightens the effective
-/// `statement_timeout`: a shorter operator cap (`BUZZ_DB_STATEMENT_TIMEOUT_MS`)
-/// is kept, and a disabled (`0`) or longer one is lowered to 20 s. The limit is
-/// per statement, not per request.
-const E_TAG_STATEMENT_TIMEOUT_SQL: &str = "SELECT set_config('statement_timeout', \
-     CASE WHEN current_setting('statement_timeout')::interval = interval '0' \
-            OR current_setting('statement_timeout')::interval > interval '20s' \
-          THEN '20s' ELSE current_setting('statement_timeout') END, true)";
+/// Most candidate rows a per-channel read ([`per_channel_scope`]) may fetch:
+/// channels in the set × page limit.
+///
+/// A per-channel read fetches up to `n` rows from every channel, where the set
+/// read stops once the page fills. 128 busy channels at `limit 500` fetched
+/// 64,000 rows (114 ms) where the set read fetched 500 (2.3 ms), and the
+/// larger plan cost turned on JIT (about 0.9 s). At 7,500 candidates the
+/// per-channel read was still faster than the set read and stayed under the
+/// JIT threshold. Above the budget the set read runs as before.
+const PER_CHANNEL_CANDIDATE_BUDGET: usize = 8_192;
 
-/// Run an e-tag read under [`E_TAG_STATEMENT_TIMEOUT_SQL`] without changing the
-/// deadline for anything else on `conn`. `begin()` opens a transaction on an
-/// autocommit writer connection or a savepoint inside the replica's read
-/// transaction; rolling it back (the read has no writes to keep) reverts the
-/// transaction-local `set_config` in both cases.
-async fn fetch_with_e_tag_deadline(
-    conn: &mut sqlx::PgConnection,
+/// The channels of a read that takes them one at a time: an explicit `#h` set
+/// (no global events), without a `#p` join, reference-tag fence
+/// ([`reference_tag_fence`]) or offset, whose
+/// channels × page limit fit [`PER_CHANNEL_CANDIDATE_BUDGET`].
+///
+/// `channel_id = ANY($set) ORDER BY created_at DESC LIMIT n` leaves the
+/// planner to guess how many rows the set matches. With the ids as literals
+/// (the custom plans a prepared statement runs first) it overestimates a quiet
+/// set, walks each partition's pkey backward and tests every community row
+/// until the page fills or the partition ends; the inflated cost adds JIT too.
+/// The cold unread repair (every joined channel, no `since`) is that read.
+/// Reading each channel through `idx_events_community_channel_created` up to
+/// `n` rows, then keeping the newest `n` of those, returns the same page,
+/// since every row of the overall top `n` is in its own channel's top `n`.
+/// At most distinct channels × `n` candidates reach the outer sort, whatever
+/// the statistics say; how many index entries each channel scans for them
+/// still depends on the other predicates.
+fn per_channel_scope(q: &EventQuery) -> Option<&[Uuid]> {
+    let ids = q.channel_ids.as_deref().filter(|ids| !ids.is_empty())?;
+    let eligible = !q.channel_ids_include_global
+        && q.channel_id.is_none()
+        && !q.global_only
+        && q.p_tag_hex.is_none()
+        && !reference_tag_fence(q)
+        && q.offset.unwrap_or(0) == 0
+        && usize::try_from(page_limit(q))
+            .is_ok_and(|n| ids.len().saturating_mul(n) <= PER_CHANNEL_CANDIDATE_BUDGET);
+    eligible.then_some(ids)
+}
+
+// scope-lint: manual: pushes time tests on the caller's row; the caller binds community_id
+/// AND `q`'s `since` and `until`, and its `(until, before_id)` keyset cursor,
+/// on the `created` and `id` columns.
+fn push_time_bounds(
     qb: &mut QueryBuilder<sqlx::Postgres>,
-) -> Result<Vec<sqlx::postgres::PgRow>> {
-    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    sqlx::query(E_TAG_STATEMENT_TIMEOUT_SQL)
-        .execute(&mut *tx)
+    created: &str,
+    id: &str,
+    q: &EventQuery,
+) {
+    if let Some(s) = q.since {
+        qb.push(format!(" AND {created} >= ")).push_bind(s);
+    }
+    if let Some(u) = q.until {
+        qb.push(format!(" AND {created} <= ")).push_bind(u);
+        if let Some(ref bid) = q.before_id {
+            // Composite keyset cursor for stable pagination.
+            // With ORDER BY created_at DESC, id ASC, "next page" means:
+            //   created_at < cursor_ts OR (created_at = cursor_ts AND id > cursor_id)
+            // The redundant upper bound above gives PostgreSQL an index range
+            // start instead of filtering every newer row at a deep cursor.
+            qb.push(format!(" AND ({created} < "));
+            qb.push_bind(u);
+            qb.push(format!(" OR ({created} = "));
+            qb.push_bind(u);
+            qb.push(format!(" AND {id} > "));
+            qb.push_bind(bid.clone());
+            qb.push("))");
+        }
+    }
+}
+
+// scope-lint: manual: pushes e.community_id = and m.community_id = the bound community
+/// `#p` reads join `event_mentions` by the full event key, including
+/// `created_at`: mention rows copy the event's `created_at` at insert, so the
+/// equality is exact and turns each joined row into one primary-key probe on
+/// the right partition instead of a channel-index range scan.
+///
+/// The caller binds `since`, `until` and the keyset cursor on the mention row
+/// only (`m.event_created_at`, `m.event_id`), so the outer scan of
+/// `idx_event_mentions_pubkey_created` is a range, not every mention of the
+/// pubkey ever. Without a mention-side bound a busy agent reconnecting with
+/// an old `since` produced (all of its mentions) × (channel rows since
+/// `since`) work; one such REQ ran for over 45 minutes. The join copies the
+/// bounds to `e`. Binding them on `e.created_at` as well let the planner
+/// range-scan the community's events in a short window once per mention row,
+/// even for a poll that matched nothing, instead of probing each row by its
+/// key. The recent pass's literal range (whole months) stays on both sides:
+/// on `e` it prunes `events` partitions at plan time.
+fn push_mention_join(b: &mut QueryBuilder<sqlx::Postgres>, q: &EventQuery, p_hex: &str) {
+    b.push(
+        "e.community_id = m.community_id AND e.id = m.event_id \
+         AND e.created_at = m.event_created_at \
+         WHERE e.community_id = ",
+    );
+    b.push_bind(q.community_id.as_uuid());
+    b.push(" AND m.community_id = ");
+    b.push_bind(q.community_id.as_uuid());
+    b.push(" AND e.deleted_at IS NULL AND m.pubkey_hex = ");
+    b.push_bind(p_hex.to_ascii_lowercase());
+    // Every mention insert copies the event's kind, so repeating the `kinds`
+    // filter on `m` drops no rows and lets the planner range-scan
+    // `idx_event_mentions_pubkey_kind_created`.
+    if let Some(ks) = q.kinds.as_deref().filter(|k| !k.is_empty()) {
+        b.push(" AND m.event_kind IN (");
+        let mut sep = b.separated(", ");
+        for k in ks {
+            sep.push_bind(*k);
+        }
+        b.push(")");
+    }
+}
+
+/// [`READ_STATEMENT_TIMEOUT`] in seconds, as a literal, so
+/// [`BEGIN_WITH_READ_DEADLINE_SQL`] can splice it into a static statement.
+macro_rules! read_statement_timeout_secs {
+    () => {
+        20
+    };
+}
+
+/// Server-side deadline for every generic event read ([`query_events_on`] and
+/// [`count_events_on`]: REQ history, `/query`, `/count`, aux closures), kept
+/// under the desktop's 30 s request timeout so a runaway query is cancelled
+/// once no client can still be waiting for it. It only ever tightens the
+/// effective `statement_timeout`: a shorter operator or caller cap is kept,
+/// and a disabled (`0`) or longer one is lowered to 20 s. The limit is per
+/// read, not per request: the passes of a split read share one (see
+/// [`ReadTransaction`]).
+pub const READ_STATEMENT_TIMEOUT: &str = concat!(read_statement_timeout_secs!(), "s");
+
+/// [`READ_STATEMENT_TIMEOUT`] as a duration, for the budget a split read's
+/// later passes run under.
+pub(crate) const READ_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(read_statement_timeout_secs!());
+
+/// Lower `statement_timeout` to `$1` unless it is already tighter; `$2`
+/// selects transaction-local (`true`) or session (`false`) scope.
+pub(crate) const TIGHTEN_STATEMENT_TIMEOUT_SQL: &str = "SELECT set_config('statement_timeout', \
+     CASE WHEN current_setting('statement_timeout')::interval = interval '0' \
+            OR current_setting('statement_timeout')::interval > $1::text::interval \
+          THEN $1::text ELSE current_setting('statement_timeout') END, $2)";
+
+/// Opens a [`ReadTransaction`]: `REPEATABLE READ, READ ONLY`, so every
+/// statement in it reads one snapshot.
+const BEGIN_READ_SQL: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+
+/// [`BEGIN_READ_SQL`] plus the [`TIGHTEN_STATEMENT_TIMEOUT_SQL`] tighten to
+/// [`READ_STATEMENT_TIMEOUT`], transaction-local, as one simple-query message:
+/// one round trip instead of two.
+const BEGIN_WITH_READ_DEADLINE_SQL: &str = concat!(
+    "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; \
+     SELECT set_config('statement_timeout', \
+     CASE WHEN current_setting('statement_timeout')::interval = interval '0' \
+            OR current_setting('statement_timeout')::interval > interval '",
+    read_statement_timeout_secs!(),
+    "s' THEN '",
+    read_statement_timeout_secs!(),
+    "s' ELSE current_setting('statement_timeout') END, true)"
+);
+
+/// How an event read runs under [`READ_STATEMENT_TIMEOUT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadDeadline {
+    /// The session already runs under it: every reader-pool connection
+    /// tightens its session `statement_timeout` once, at connect (see
+    /// `Db::read_pool_options_with`), so the read skips the tighten.
+    Session,
+    /// Tighten it for this read only, as writer sessions run under a longer
+    /// timeout of their own.
+    PerRead,
+}
+
+/// Lower `conn`'s session `statement_timeout` to [`READ_STATEMENT_TIMEOUT`]
+/// unless it is already tighter. For pools whose every statement is a read:
+/// run it once per new connection (`after_connect`), so no statement on that
+/// pool is unbounded.
+pub async fn tighten_session_read_statement_timeout(
+    conn: &mut sqlx::PgConnection,
+) -> sqlx::Result<()> {
+    sqlx::query(TIGHTEN_STATEMENT_TIMEOUT_SQL)
+        .bind(READ_STATEMENT_TIMEOUT)
+        .bind(false)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// The statements of one event read, in one transaction that reads one
+/// snapshot under one deadline.
+///
+/// A read split at the recent-pass floor (see `recent_pass`) runs its passes
+/// as separate statements, and they must see the same rows: under
+/// `READ COMMITTED` a replacement that commits between them (a replaceable
+/// event, an artifact head) can move a live row from below the floor to
+/// above it, out of both passes. Outside a transaction this opens
+/// `REPEATABLE READ, READ ONLY`, whose snapshot every statement reads. Inside
+/// one it takes a savepoint, so a failed or cancelled statement leaves the
+/// transaction usable and its locks are released when the read ends; the
+/// callers that read inside a transaction are routed replica reads, already
+/// `REPEATABLE READ`.
+///
+/// The read runs under [`READ_STATEMENT_TIMEOUT`] without changing the
+/// deadline for anything else on the connection, and its statements share
+/// it: each after the first runs under what the earlier ones left.
+/// [`ReadDeadline::PerRead`] tightens the deadline in the transaction or
+/// savepoint. Rolling it back (the read has no writes to keep) reverts every
+/// tighten.
+pub(crate) struct ReadTransaction<'c> {
+    tx: sqlx::Transaction<'c, sqlx::Postgres>,
+    started: std::time::Instant,
+    statements: usize,
+}
+
+impl<'c> ReadTransaction<'c> {
+    /// Open the read on `conn`.
+    pub(crate) async fn begin(
+        conn: &'c mut sqlx::PgConnection,
+        deadline: ReadDeadline,
+    ) -> Result<Self> {
+        use sqlx::Connection as _;
+        let per_read = deadline == ReadDeadline::PerRead;
+        let tx = if conn.is_in_transaction() {
+            let mut tx = conn.begin().await?;
+            if per_read {
+                tighten_read_deadline(&mut tx, READ_STATEMENT_TIMEOUT).await?;
+            }
+            tx
+        } else if per_read {
+            conn.begin_with(BEGIN_WITH_READ_DEADLINE_SQL).await?
+        } else {
+            conn.begin_with(BEGIN_READ_SQL).await?
+        };
+        Ok(Self {
+            tx,
+            started: std::time::Instant::now(),
+            statements: 0,
+        })
+    }
+
+    /// Run one statement of the read.
+    pub(crate) async fn fetch(
+        &mut self,
+        query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    ) -> Result<Vec<sqlx::postgres::PgRow>> {
+        if self.statements > 0 {
+            let left = READ_DEADLINE
+                .saturating_sub(self.started.elapsed())
+                .max(std::time::Duration::from_millis(1));
+            tighten_read_deadline(&mut self.tx, &format!("{}ms", left.as_millis())).await?;
+        }
+        self.statements += 1;
+        Ok(query.fetch_all(&mut *self.tx).await?)
+    }
+
+    /// End the read, rolling back everything it set.
+    pub(crate) async fn finish(self) -> Result<()> {
+        Ok(self.tx.rollback().await?)
+    }
+}
+
+/// Lower the transaction-local `statement_timeout` to `timeout`.
+async fn tighten_read_deadline(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    timeout: &str,
+) -> Result<()> {
+    sqlx::query(TIGHTEN_STATEMENT_TIMEOUT_SQL)
+        .bind(timeout)
+        .bind(true)
+        .execute(&mut **tx)
         .await?;
-    let rows = qb.build().fetch_all(&mut *tx).await?;
-    tx.rollback().await?;
+    Ok(())
+}
+
+/// Run a single-statement event read as a [`ReadTransaction`], except on an
+/// autocommit session already under the deadline, where the statement alone
+/// is the read.
+pub(crate) async fn fetch_with_read_deadline(
+    conn: &mut sqlx::PgConnection,
+    query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    deadline: ReadDeadline,
+) -> Result<Vec<sqlx::postgres::PgRow>> {
+    use sqlx::Connection as _;
+    if !conn.is_in_transaction() && deadline == ReadDeadline::Session {
+        return Ok(query.fetch_all(conn).await?);
+    }
+    let mut read = ReadTransaction::begin(conn, deadline).await?;
+    let rows = read.fetch(query).await?;
+    read.finish().await?;
     Ok(rows)
 }
 
+// scope-lint: manual: pushes tag tests on the caller's row; reads no table
 /// Match a tag whose first element is `name` and whose second is any of
 /// `values` (NIP-01), as one parenthesized predicate.
 ///
@@ -886,14 +1398,74 @@ fn push_exact_tag_match(
         .push(")))");
 }
 
-/// Whether `q` carries a [`EventQuery::tag_values`] match. Such a query runs
-/// as an unnamed statement, so Postgres plans it with the bound values. After
-/// a few runs, a cached generic plan ignores the value and can scan every
-/// group-state row in the community instead of using the `tags` GIN index.
-fn has_tag_values(q: &EventQuery) -> bool {
+/// Whether `q` must run as an unnamed statement, so Postgres plans it with the
+/// bound values. After a few runs on a connection, Postgres can switch a named
+/// statement to a cached generic plan that ignores the values:
+/// - a [`EventQuery::tag_values`] match then scans every group-state row in
+///   the community instead of using the `tags` GIN index;
+/// - a multi-value `#d` ([`EventQuery::d_tags`]) match walks the author's
+///   `created_at` index and filters `d_tag` row by row. Its `LIMIT` is never
+///   reached when it asks for one row per value, so it reads every stored
+///   version of the kind (relay-signed channel metadata, say) instead of
+///   probing `idx_events_parameterized` once per value.
+fn plans_with_bound_values(q: &EventQuery) -> bool {
     q.tag_values.iter().any(|(_, values)| !values.is_empty())
+        || q.d_tags.as_ref().is_some_and(|ds| !ds.is_empty())
 }
 
+// scope-lint: manual: pushes kind/pubkey/tag tests on the caller's row; reads no table
+/// AND hide [`AUTHOR_ONLY_KINDS`] events, and NIP-09 deletions whose `k` tag
+/// names one (`is_author_only_event_kind`), unless
+/// [`EventQuery::reader`] wrote them. With no reader they are all
+/// hidden. Skipped when the requested kinds can match neither.
+fn push_author_only_visibility(
+    qb: &mut QueryBuilder<sqlx::Postgres>,
+    col_prefix: &str,
+    q: &EventQuery,
+) {
+    if q.kinds.as_deref().is_some_and(|ks| {
+        !ks.is_empty()
+            && !ks.iter().any(|k| {
+                *k == KIND_DELETION as i32 || AUTHOR_ONLY_KINDS.iter().any(|a| *a as i32 == *k)
+            })
+    }) {
+        return;
+    }
+    qb.push(format!(" AND (NOT ({col_prefix}kind IN ("));
+    let mut sep = qb.separated(", ");
+    for kind in AUTHOR_ONLY_KINDS {
+        sep.push_bind(*kind as i32);
+    }
+    qb.push(format!(") OR ({col_prefix}kind = "));
+    qb.push_bind(KIND_DELETION as i32);
+    qb.push(" AND ");
+    let kinds: Vec<String> = AUTHOR_ONLY_KINDS.iter().map(u32::to_string).collect();
+    push_exact_tag_match(qb, col_prefix, "k", &kinds);
+    qb.push("))");
+    if let Some(ref reader) = q.reader {
+        qb.push(format!(" OR {col_prefix}pubkey = "));
+        qb.push_bind(reader.clone());
+    }
+    qb.push(")");
+}
+
+// scope-lint: manual: pushes a d_tag test only; reads no table
+/// AND the NIP-33 `d` match: one value, or any of [`EventQuery::d_tags`] as
+/// one array bind, so the number of values does not change the SQL text.
+fn push_d_tag_filter(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
+    if let Some(ref d) = q.d_tag {
+        qb.push(format!(" AND {col_prefix}d_tag = "))
+            .push_bind(d.clone());
+    } else if let Some(ref ds) = q.d_tags {
+        if !ds.is_empty() {
+            qb.push(format!(" AND {col_prefix}d_tag = ANY("))
+                .push_bind(ds.clone())
+                .push(")");
+        }
+    }
+}
+
+// scope-lint: manual: pushes tag tests through push_exact_tag_match; reads no table
 /// AND one [`push_exact_tag_match`] per non-empty [`EventQuery::tag_values`]
 /// entry, so entries are ANDed and values within an entry are ORed.
 fn push_tag_value_filters(
@@ -910,6 +1482,89 @@ fn push_tag_value_filters(
     }
 }
 
+// scope-lint: manual: pushes a channel_id test only; reads no table
+/// AND the [`EventQuery::channel_ids`] scope, before `LIMIT`. Access-scope
+/// queries retain channel-less global events; explicit multi-value `#h`
+/// filters do not.
+///
+/// SECURITY: `Some(empty vec)` means "match no channels": access-scope queries
+/// still retain globals, explicit `#h` queries match nothing.
+///
+/// The set is one array bind, so a viewer's channel count does not change the
+/// SQL text. One `IN ($n, …)` bind per channel made a new statement for every
+/// arity, so a read rarely reused its cached plan and was planned again on
+/// each call, over every `events` partition when it has no `since`.
+fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
+    let Some(ref ch_ids) = q.channel_ids else {
+        return;
+    };
+    if ch_ids.is_empty() {
+        if q.channel_ids_include_global {
+            qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
+        } else {
+            qb.push(" AND FALSE");
+        }
+        return;
+    }
+    qb.push(" AND (");
+    if q.channel_ids_include_global {
+        qb.push(format!("{col_prefix}channel_id IS NULL OR "));
+    }
+    qb.push(format!("{col_prefix}channel_id = ANY("))
+        .push_bind(ch_ids.clone())
+        .push("))");
+}
+
+// scope-lint: manual: pushes kind and tag tests on the caller's row; reads no table
+/// Return only membership notices whose channel type the query may see
+/// (NIP-CL), as [`buzz_core::filter::notice_visible`] does in `filters_match`:
+/// `AND (kind NOT IN (44100, 44101) OR <type tag in visible types>
+/// [OR <no type tag>])`. An untagged notice is a legacy type, so it is kept
+/// only when a legacy type is visible. Pushed before `LIMIT` so hidden rows
+/// cannot take page slots. Skipped when the query's kinds cannot match a
+/// notice.
+fn push_notice_visibility(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
+    use buzz_core::channel::LEGACY_CHANNEL_TYPES;
+    use buzz_core::filter::{MEMBERSHIP_NOTICE_KINDS, NOTICE_CHANNEL_TYPE_TAG};
+    if let Some(kinds) = q.kinds.as_deref() {
+        if !kinds
+            .iter()
+            .any(|kind| MEMBERSHIP_NOTICE_KINDS.contains(&(*kind as u32)))
+        {
+            return;
+        }
+    }
+    let visible: Vec<String> = match &q.notice_channel_types {
+        Some(types) => types.clone(),
+        None => LEGACY_CHANNEL_TYPES
+            .iter()
+            .map(|t| (*t).to_owned())
+            .collect(),
+    };
+    let untagged_visible = visible
+        .iter()
+        .any(|t| LEGACY_CHANNEL_TYPES.contains(&t.as_str()));
+    let [added, removed] = MEMBERSHIP_NOTICE_KINDS;
+    qb.push(format!(
+        " AND ({col_prefix}kind NOT IN ({added}, {removed}) OR "
+    ));
+    if visible.is_empty() {
+        qb.push("FALSE");
+    } else {
+        push_exact_tag_match(qb, col_prefix, NOTICE_CHANNEL_TYPE_TAG, &visible);
+    }
+    if untagged_visible {
+        qb.push(format!(
+            " OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements({col_prefix}tags) AS tag \
+             WHERE tag->>0 = "
+        ))
+        .push_bind(NOTICE_CHANNEL_TYPE_TAG.to_owned())
+        .push(")");
+    }
+    qb.push(")");
+}
+
+// scope-lint: manual: pushes kind and tag tests on the caller's row; reads no table
 /// Match `#d` on artifact rows before `LIMIT` while leaving other kinds to the
 /// caller's post-filter: `(kind NOT IN (artifact kinds) OR <exact d match>)`.
 fn push_artifact_d_tag_predicate(
@@ -931,6 +1586,11 @@ fn push_artifact_d_tag_predicate(
 pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<StoredEvent>> {
     let id_bytes: Vec<u8> = row.try_get("id")?;
     let pubkey_bytes: Vec<u8> = row.try_get("pubkey")?;
+    // Bulk erasure retains an unsigned, hidden structural row. Never reconstruct
+    // or expose it as a signed event, even through including-deleted lookups.
+    if pubkey_bytes.is_empty() {
+        return Ok(None);
+    }
     let created_at: DateTime<Utc> = row.try_get("created_at")?;
     let kind_i32: i32 = row.try_get("kind")?;
     let tags_json: serde_json::Value = row.try_get("tags")?;
@@ -958,7 +1618,8 @@ pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<S
     let event: nostr::Event = match serde_json::from_value(event_json) {
         Ok(e) => e,
         Err(e) => {
-            tracing::warn!("failed to reconstruct event from DB row: {e}");
+            // serde messages can quote the offending value; keep only its class.
+            tracing::warn!(category = ?e.classify(), "failed to reconstruct event from DB row");
             return Ok(None);
         }
     };
@@ -980,46 +1641,85 @@ pub async fn count_events(pool: &PgPool, q: &EventQuery) -> Result<i64> {
         crate::observability::WriterOperation::SubscriptionHistory,
     )
     .await?;
-    count_events_on(&mut conn, q).await
+    count_events_on(&mut conn, q, ReadDeadline::PerRead).await
 }
 
 /// [`count_events`] on a specific session — the replica-routing path runs
 /// the count on the exact reader connection whose heartbeat observation
 /// proved its predicate.
-pub(crate) async fn count_events_on(conn: &mut sqlx::PgConnection, q: &EventQuery) -> Result<i64> {
+pub(crate) async fn count_events_on(
+    conn: &mut sqlx::PgConnection,
+    q: &EventQuery,
+    deadline: ReadDeadline,
+) -> Result<i64> {
+    Ok(count_events_with_probe(conn, q, deadline, false).await?.0)
+}
+
+// For kindless replica COUNT, detect Git candidates in the same statement and
+// snapshot as the count. The caller discards the count if any candidate exists.
+async fn count_events_with_probe(
+    conn: &mut sqlx::PgConnection,
+    q: &EventQuery,
+    deadline: ReadDeadline,
+    probe_git: bool,
+) -> Result<(i64, bool)> {
     // Empty list means "match nothing" — return 0 immediately.
     if q.kinds.as_deref().is_some_and(|k| k.is_empty()) {
-        return Ok(0);
+        return Ok((0, false));
     }
     if q.authors.as_deref().is_some_and(|a| a.is_empty()) {
-        return Ok(0);
+        return Ok((0, false));
     }
     if q.ids.as_deref().is_some_and(|i| i.is_empty()) {
-        return Ok(0);
+        return Ok((0, false));
     }
     if q.e_tags.as_deref().is_some_and(|e| e.is_empty()) {
-        return Ok(0);
+        return Ok((0, false));
+    }
+    if q.a_tags.as_deref().is_some_and(|a| a.is_empty()) {
+        return Ok((0, false));
     }
 
-    let mut qb: QueryBuilder<sqlx::Postgres> = if let Some(ref p_hex) = q.p_tag_hex {
-        let mut b = QueryBuilder::new(
-            "SELECT COUNT(*) as cnt FROM events e \
-             INNER JOIN event_mentions m \
-                ON e.community_id = m.community_id AND e.id = m.event_id \
-             WHERE e.community_id = ",
-        );
-        b.push_bind(q.community_id.as_uuid());
-        b.push(" AND m.community_id = ");
-        b.push_bind(q.community_id.as_uuid());
-        b.push(" AND e.deleted_at IS NULL AND m.pubkey_hex = ");
-        b.push_bind(p_hex.to_ascii_lowercase());
-        b
+    let mut qb = count_events_sql(q, probe_git);
+    // Same transaction-local deadline as `query_events_on`, so a COUNT cannot
+    // stall indefinitely either.
+    let row = fetch_with_read_deadline(
+        conn,
+        qb.build().persistent(!plans_with_bound_values(q)),
+        deadline,
+    )
+    .await?
+    .into_iter()
+    .next()
+    .ok_or_else(|| DbError::InvalidData("COUNT returned no rows".to_string()))?;
+    let cnt: i64 = row.try_get("cnt")?;
+
+    let has_git = probe_git && row.try_get::<bool, _>("has_git")?;
+    Ok((cnt, has_git))
+}
+
+/// SQL for [`count_events_on`], after its match-nothing early returns.
+fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postgres> {
+    // scope-lint: manual: both FROM branches bind events.community_id; mention join binds it too
+    let mut qb = QueryBuilder::new("SELECT COUNT(*) as cnt");
+    if probe_git {
+        let kind = if q.p_tag_hex.is_some() {
+            "e.kind"
+        } else {
+            "kind"
+        };
+        qb.push(format!(", COALESCE(bool_or({kind} = ANY("))
+            .push_bind(crate::git_visibility::KINDS.to_vec())
+            .push(")), FALSE) AS has_git");
+    }
+    if let Some(ref p_hex) = q.p_tag_hex {
+        qb.push(" FROM events e INNER JOIN event_mentions m ON ");
+        push_mention_join(&mut qb, q, p_hex);
     } else {
-        let mut b = QueryBuilder::new("SELECT COUNT(*) as cnt FROM events WHERE community_id = ");
-        b.push_bind(q.community_id.as_uuid());
-        b.push(" AND deleted_at IS NULL");
-        b
-    };
+        qb.push(" FROM events WHERE community_id = ")
+            .push_bind(q.community_id.as_uuid())
+            .push(" AND deleted_at IS NULL");
+    }
 
     let col_prefix = if q.p_tag_hex.is_some() { "e." } else { "" };
     // Generic reads return only current artifact revisions, including delete
@@ -1028,6 +1728,7 @@ pub(crate) async fn count_events_on(conn: &mut sqlx::PgConnection, q: &EventQuer
         let table = if q.p_tag_hex.is_some() { "e" } else { "events" };
         qb.push(format!(" AND NOT ({table}.kind = 45010 AND NOT EXISTS (SELECT 1 FROM artifact_heads ah WHERE ah.community_id={table}.community_id AND ah.event_id={table}.id))"));
     }
+    push_notice_visibility(&mut qb, col_prefix, q);
 
     if let Some(ch) = q.channel_id {
         qb.push(format!(" AND {col_prefix}channel_id = "))
@@ -1036,28 +1737,7 @@ pub(crate) async fn count_events_on(conn: &mut sqlx::PgConnection, q: &EventQuer
         qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
     }
 
-    // Multi-channel IN pushdown for COUNT. Access-scope queries retain global
-    // events; explicit multi-value #h filters do not.
-    if let Some(ref ch_ids) = q.channel_ids {
-        if ch_ids.is_empty() {
-            if q.channel_ids_include_global {
-                qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
-            } else {
-                qb.push(" AND FALSE");
-            }
-        } else {
-            qb.push(" AND (");
-            if q.channel_ids_include_global {
-                qb.push(format!("{col_prefix}channel_id IS NULL OR "));
-            }
-            qb.push(format!("{col_prefix}channel_id IN ("));
-            let mut sep = qb.separated(", ");
-            for ch in ch_ids {
-                sep.push_bind(*ch);
-            }
-            qb.push("))");
-        }
-    }
+    push_channel_scope(&mut qb, col_prefix, q);
 
     if let Some(ks) = q.kinds.as_deref().filter(|k| !k.is_empty()) {
         qb.push(format!(" AND {col_prefix}kind IN ("));
@@ -1102,6 +1782,13 @@ pub(crate) async fn count_events_on(conn: &mut sqlx::PgConnection, q: &EventQuer
         }
     }
 
+    if let Some(ref a_tags) = q.a_tags {
+        if !a_tags.is_empty() {
+            qb.push(" AND ");
+            push_exact_tag_match(&mut qb, col_prefix, "a", a_tags);
+        }
+    }
+
     if let Some(ref values) = q.d_tag_values {
         push_artifact_d_tag_predicate(&mut qb, col_prefix, values);
     }
@@ -1113,371 +1800,56 @@ pub(crate) async fn count_events_on(conn: &mut sqlx::PgConnection, q: &EventQuer
 
     push_tag_value_filters(&mut qb, col_prefix, &q.tag_values);
 
+    // A `#p` count bounds time on the mention row only (see `push_mention_join`).
+    let created = if q.p_tag_hex.is_some() {
+        "m.event_created_at"
+    } else {
+        "created_at"
+    };
     if let Some(s) = q.since {
-        qb.push(format!(" AND {col_prefix}created_at >= "))
-            .push_bind(s);
+        qb.push(format!(" AND {created} >= ")).push_bind(s);
     }
     if let Some(u) = q.until {
-        qb.push(format!(" AND {col_prefix}created_at <= "))
-            .push_bind(u);
+        qb.push(format!(" AND {created} <= ")).push_bind(u);
     }
-
-    if let Some(ref d) = q.d_tag {
-        qb.push(format!(" AND {col_prefix}d_tag = "))
-            .push_bind(d.clone());
-    } else if let Some(ref ds) = q.d_tags {
-        if !ds.is_empty() {
-            qb.push(format!(" AND {col_prefix}d_tag IN ("));
-            let mut sep = qb.separated(", ");
-            for d in ds {
-                sep.push_bind(d.clone());
-            }
-            qb.push(")");
+    // A `since` at or above the recent-pass floor already excludes every row
+    // below it, so the recent pass's literal range drops no row. The literal
+    // lets Postgres prune `events` partitions while it plans; a bound `since`
+    // prunes only at execution, after a cached generic plan has locked every
+    // partition. A `#p` count repeats it on `e`, as the page read does.
+    let pruning =
+        crate::store::recent_pass::split_for(Utc::now(), q.kinds.as_deref(), q.since, q.until)
+            .filter(|split| !split.older)
+            .map(Range::Recent);
+    if let Some(range) = pruning {
+        let columns: &[&str] = if q.p_tag_hex.is_some() {
+            &["m.event_created_at", "e.created_at"]
+        } else {
+            &["created_at"]
+        };
+        for column in columns {
+            qb.push(range.predicate(column).unwrap_or_default());
         }
     }
 
-    let row = if q.e_tags.as_deref().is_some_and(|e| !e.is_empty()) {
-        // Run under the same transaction-local deadline as `query_events_on`
-        // so a COUNT over a long thread cannot stall indefinitely either.
-        let rows = fetch_with_e_tag_deadline(conn, &mut qb).await?;
-        rows.into_iter()
-            .next()
-            .ok_or_else(|| DbError::InvalidData("COUNT returned no rows".to_string()))?
-    } else {
-        qb.build()
-            .persistent(!has_tag_values(q))
-            .fetch_one(&mut *conn)
-            .await?
-    };
-    let cnt: i64 = row.try_get("cnt")?;
-
-    Ok(cnt)
-}
-
-/// SQL predicate over an `events` row for coordinates that carry no
-/// historical value: NIP-RS read state and Buzz mesh heartbeats. Their
-/// deletion is physical, including the mention index, so soft-deleted payloads
-/// never accumulate. This is exactly the classification used by the migration
-/// 0011 / 0019 purge triggers this path replaces.
-macro_rules! retention_free_event_predicate {
-    () => {
-        "((kind = 30078 \
-           AND d_tag ~ '^read-state:[0-9a-f]{32}$' \
-           AND (SELECT count(*) \
-                FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) tag \
-                WHERE jsonb_typeof(tag) = 'array' AND tag->0 = '\"d\"'::jsonb) = 1 \
-           AND EXISTS (SELECT 1 \
-                FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) tag \
-                WHERE jsonb_typeof(tag) = 'array' AND jsonb_array_length(tag) >= 2 \
-                  AND jsonb_typeof(tag->1) = 'string' AND tag->>0 = 'd' AND tag->>1 = d_tag) \
-           AND (SELECT count(*) \
-                FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END) tag \
-                WHERE tag = '[\"t\", \"read-state\"]'::jsonb) = 1) \
-          OR (kind = 30003 \
-              AND d_tag LIKE 'buzz-mesh-member-status:%' \
-              AND tags @> '[[\"k\", \"buzz-mesh-status\"]]'::jsonb))"
-    };
-}
-
-/// Kinds that can hold a retention-free coordinate. Cheap Rust gate so
-/// ordinary deletions skip the purge statement entirely.
-fn may_be_retention_free(kind: i32) -> bool {
-    kind == 30078 || kind == 30003
-}
-
-/// Soft-delete the live row for an addressable coordinate
-/// `(kind, pubkey, d_tag)` — the NIP-33 replacement key — provided it is not
-/// newer than the deletion request.
-///
-/// Used by `handle_a_tag_deletion` to honour NIP-09 a-tag deletions for any
-/// parameterized-replaceable kind. The WHERE clause mirrors
-/// `replace_parameterized_event` so the coordinate semantics stay consistent:
-/// `channel_id` is intentionally NOT in the key (NIP-33 replacement is global
-/// per the spec — `channel_id` is stored for query scoping, not identity).
-///
-/// `deletion_created_at_secs` is the deletion event's own `created_at`. NIP-09
-/// scopes an `a`-tag deletion to versions at or before that instant, so a
-/// delayed or replayed tombstone signed between two versions must not erase the
-/// newer replacement. `events.created_at` is immutable per row, so the predicate
-/// guarantees a tombstone can never erase a version newer than itself — the UPDATE
-/// re-evaluates its WHERE clause after any lock wait, so a replacement that races
-/// the deletion and lands with a later `created_at` is always spared.
-///
-/// This does NOT guarantee deletion completeness when a same-coordinate
-/// replacement races the deletion: the deletion may evaluate its predicate before
-/// the replacement arrives, miss the incoming head, and return `Ok(false)`. That
-/// outcome is state-identical to the deletion having arrived first (old head
-/// gone, new head present), which is a valid Nostr ordering — Nostr never fixes
-/// the order of concurrent writes from different signers, and even same-signer
-/// ordering is advisory. The return value feeds only a debug log, not a
-/// correctness gate.
-///
-/// Returns `Ok(true)` if a row was deleted, `Ok(false)` if no live row matched
-/// (already deleted, never existed, or strictly newer than the deletion).
-pub async fn soft_delete_by_coordinate(
-    pool: &PgPool,
-    community_id: CommunityId,
-    kind: i32,
-    pubkey: &[u8],
-    d_tag: &str,
-    deletion_created_at_secs: i64,
-) -> Result<bool> {
-    let deletion_created_at = DateTime::from_timestamp(deletion_created_at_secs, 0)
-        .ok_or(DbError::InvalidTimestamp(deletion_created_at_secs))?;
-    let mut tx = crate::begin_community_event_write_transaction(
-        pool,
-        community_id,
-        crate::observability::WriterOperation::EventWrite,
-    )
-    .await?;
-    let purged = if may_be_retention_free(kind) {
-        purge_retention_free_events(
-            &mut tx,
-            RetentionFreeTarget::Coordinate {
-                kind,
-                pubkey,
-                d_tag,
-                created_at_or_before: deletion_created_at,
-            },
-        )
-        .await?
-    } else {
-        0
-    };
-    // `AND NOT COALESCE(<predicate>, false)` holds the invariant in SQL rather than through
-    // statement order: under READ COMMITTED this UPDATE takes a fresh snapshot,
-    // so a retention-free head committed by a racing replacement after the
-    // purge ran is spared instead of soft-deleted (the "deletion arrived
-    // first" outcome documented above). COALESCE keeps a NULL predicate
-    // (e.g. NULL `d_tag`) on the ordinary soft-delete path, as the triggers do.
-    let result = sqlx::query(concat!(
-        "UPDATE events SET deleted_at = NOW() \
-         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL \
-         AND created_at <= $5 AND NOT COALESCE(",
-        retention_free_event_predicate!(),
-        ", false)"
-    ))
-    .bind(community_id.as_uuid())
-    .bind(kind)
-    .bind(pubkey)
-    .bind(d_tag)
-    .bind(deletion_created_at)
-    .execute(tx.conn())
-    .await?;
-
-    tx.commit().await?;
-
-    Ok(purged > 0 || result.rows_affected() > 0)
-}
-
-/// Purge live retention-free rows matching `$target`, plus their mention rows,
-/// and return the number of events removed.
-macro_rules! purge_retention_free_sql {
-    ($target:literal) => {
-        concat!(
-            "WITH purged AS ( \
-                 DELETE FROM events \
-                 WHERE community_id = $1 AND ",
-            $target,
-            " AND deleted_at IS NULL AND ",
-            retention_free_event_predicate!(),
-            " RETURNING id \
-             ), purged_mentions AS ( \
-                 DELETE FROM event_mentions mention USING purged \
-                 WHERE mention.community_id = $1 AND mention.event_id = purged.id \
-             ) \
-             SELECT count(*) FROM purged"
-        )
-    };
-}
-
-/// Which live rows a deletion targets.
-enum RetentionFreeTarget<'a> {
-    Id(&'a [u8]),
-    Coordinate {
-        kind: i32,
-        pubkey: &'a [u8],
-        d_tag: &'a str,
-        created_at_or_before: DateTime<Utc>,
-    },
-}
-
-/// Physically delete live retention-free rows matched by `target`, plus their
-/// mention rows, in the caller's transaction. The generic soft delete that
-/// follows excludes the same predicate, so a retention-free row is either
-/// purged here or left live, never soft-deleted. Returns the number of events
-/// removed.
-async fn purge_retention_free_events(
-    tx: &mut AdmittedTx,
-    target: RetentionFreeTarget<'_>,
-) -> Result<u64> {
-    let community_id = tx.community();
-    // Migration 0011 fences NIP-RS hard deletes behind a transaction-local
-    // opt-in. The fence and this opt-in are removed together once the
-    // migration-only triggers are dropped.
-    sqlx::query("SELECT set_config('buzz.nip_rs_hard_delete', 'on', true)")
-        .execute(tx.conn())
-        .await?;
-
-    let purged: i64 = match target {
-        RetentionFreeTarget::Id(event_id) => {
-            sqlx::query_scalar(purge_retention_free_sql!("id = $2"))
-                .bind(community_id.as_uuid())
-                .bind(event_id)
-                .fetch_one(tx.conn())
-                .await?
-        }
-        RetentionFreeTarget::Coordinate {
-            kind,
-            pubkey,
-            d_tag,
-            created_at_or_before,
-        } => {
-            sqlx::query_scalar(purge_retention_free_sql!(
-                "kind = $2 AND pubkey = $3 AND d_tag = $4 AND created_at <= $5"
-            ))
-            .bind(community_id.as_uuid())
-            .bind(kind)
-            .bind(pubkey)
-            .bind(d_tag)
-            .bind(created_at_or_before)
-            .fetch_one(tx.conn())
-            .await?
-        }
-    };
-
-    Ok(purged as u64)
-}
-
-/// Atomically soft-delete an event and decrement thread reply counters.
-///
-/// Wraps the delete + counter update in a single transaction so a crash between
-/// them cannot leave counters permanently inflated. Returns `Ok(true)` if the
-/// event was deleted this call.
-///
-/// When the target event is a kind-40100 (canvas) event, this function derives
-/// the target's `kind` and `channel_id` from the database inside the same
-/// transaction and acquires the same `(community, kind, channel)` advisory lock
-/// used by [`insert_canvas_head_checked`] before the UPDATE. This prevents a
-/// concurrent tagged write from observing a head that is simultaneously being
-/// removed. The serialization invariant is owned entirely by this function;
-/// callers do not classify the target kind.
-pub async fn soft_delete_event_and_update_thread(
-    pool: &PgPool,
-    community_id: CommunityId,
-    event_id: &[u8],
-    parent_event_id: Option<&[u8]>,
-    root_event_id: Option<&[u8]>,
-) -> Result<bool> {
-    let mut tx = crate::begin_community_event_write_transaction(
-        pool,
-        community_id,
-        crate::observability::WriterOperation::EventWrite,
-    )
-    .await?;
-    let deleted = soft_delete_event_and_update_thread_in_tx(
-        &mut tx,
-        event_id,
-        parent_event_id,
-        root_event_id,
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(deleted)
-}
-
-/// Transaction-scoped body of [`soft_delete_event_and_update_thread`].
-///
-/// Callers that must fence the delete with their own writes (e.g. the admin
-/// action lease/marker) run this inside their transaction; the caller commits.
-pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
-    tx: &mut AdmittedTx,
-    event_id: &[u8],
-    parent_event_id: Option<&[u8]>,
-    root_event_id: Option<&[u8]>,
-) -> Result<bool> {
-    let community_id = tx.community();
-    use crate::store::replaceable::event_replacement_lock_key;
-
-    // Derive the target event's kind and channel_id inside the transaction so
-    // that the serialization decision cannot be bypassed by any caller.
-    let target: Option<(i32, Option<Uuid>)> = sqlx::query_as(
-        "SELECT kind, channel_id FROM events \
-         WHERE community_id = $1 AND id = $2",
-    )
-    .bind(community_id.as_uuid())
-    .bind(event_id)
-    .fetch_optional(tx.conn())
-    .await?;
-
-    // Relay-signed move removals are the source channel's only replay record.
-    if target.is_some_and(|(kind, _)| kind == 45011) {
-        return Err(DbError::InvalidData(
-            "artifact removal markers cannot be deleted".into(),
-        ));
+    push_d_tag_filter(&mut qb, col_prefix, q);
+    push_author_only_visibility(&mut qb, col_prefix, q);
+    if let Some(reader) = q.git_reader.as_ref() {
+        let table = col_prefix.strip_suffix('.').unwrap_or("events");
+        crate::git_visibility::push_filter(&mut qb, table, reader);
     }
 
-    if let Some((kind, Some(channel_id))) = target {
-        if kind == KIND_CANVAS as i32 {
-            let lock_key = event_replacement_lock_key(
-                community_id,
-                kind,
-                &[],
-                Some(channel_id.as_bytes().as_slice()),
-            );
-            sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                .bind(lock_key)
-                .execute(tx.conn())
-                .await?;
-        }
-    }
-
-    let purged = if target.is_some_and(|(kind, _)| may_be_retention_free(kind)) {
-        purge_retention_free_events(tx, RetentionFreeTarget::Id(event_id)).await?
-    } else {
-        0
-    };
-    let result = sqlx::query(concat!(
-        "UPDATE events SET deleted_at = NOW() \
-         WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL AND NOT COALESCE(",
-        retention_free_event_predicate!(),
-        ", false)"
-    ))
-    .bind(community_id.as_uuid())
-    .bind(event_id)
-    .execute(tx.conn())
-    .await?;
-
-    let deleted = purged > 0 || result.rows_affected() > 0;
-
-    if deleted {
-        if let Some(pid) = parent_event_id {
-            sqlx::query(
-                "UPDATE thread_metadata \
-                 SET reply_count = GREATEST(reply_count - 1, 0) \
-                 WHERE community_id = $1 AND event_id = $2",
-            )
-            .bind(community_id.as_uuid())
-            .bind(pid)
-            .execute(tx.conn())
-            .await?;
-
-            if let Some(root_id) = root_event_id {
-                sqlx::query(
-                    "UPDATE thread_metadata \
-                     SET descendant_count = GREATEST(descendant_count - 1, 0) \
-                     WHERE community_id = $1 AND event_id = $2",
-                )
-                .bind(community_id.as_uuid())
-                .bind(root_id)
-                .execute(tx.conn())
-                .await?;
-            }
-        }
-    }
-
-    Ok(deleted)
+    qb
 }
+
+// Preserve the public event-store deletion API after the focused extraction.
+pub(crate) use super::event_deletion::{
+    is_nip_rs_event, remove_coordinate_versions_in_tx, soft_delete_event_and_update_thread_in_tx,
+    CoordinateRemoval,
+};
+pub use super::event_deletion::{
+    soft_delete_by_coordinate, soft_delete_event_and_update_thread, DeletionTarget,
+};
 
 /// Returns the `created_at` timestamp of the most recent non-deleted event in a channel.
 pub async fn get_last_message_at(
@@ -1515,6 +1887,7 @@ pub async fn get_last_message_at_bulk(
     community_id: CommunityId,
     channel_ids: &[uuid::Uuid],
 ) -> Result<std::collections::HashMap<uuid::Uuid, DateTime<Utc>>> {
+    // scope-lint: manual: events WHERE community_id = bind
     if channel_ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
@@ -1578,6 +1951,35 @@ pub(crate) async fn get_event_by_id_with_operation(
          FROM events WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
     )
     .bind(community_id.as_uuid())
+    .bind(id_bytes)
+    .fetch_optional(&mut *connection)
+    .await?;
+
+    match row {
+        Some(r) => row_to_stored_event(r),
+        None => Ok(None),
+    }
+}
+
+/// Partition-pruned event lookup by `(community_id, created_at, id)` on the
+/// writer pool. Avoids scanning every monthly `events` partition when the
+/// caller already knows the row's `created_at` timestamp (e.g., NIP-SL release).
+pub(crate) async fn get_event_by_id_and_created_at_with_operation(
+    pool: &PgPool,
+    community_id: CommunityId,
+    id_bytes: &[u8],
+    created_at_secs: i64,
+    operation: crate::observability::WriterOperation,
+) -> Result<Option<StoredEvent>> {
+    let created_at = chrono::DateTime::from_timestamp(created_at_secs, 0)
+        .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
+    let mut connection = crate::observability::acquire_writer(pool, operation).await?;
+    let row = sqlx::query(
+        "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
+         FROM events WHERE community_id = $1 AND created_at = $2 AND id = $3 AND deleted_at IS NULL",
+    )
+    .bind(community_id.as_uuid())
+    .bind(created_at)
     .bind(id_bytes)
     .fetch_optional(&mut *connection)
     .await?;
@@ -1696,14 +2098,13 @@ pub(crate) async fn get_events_by_ids_with_operation(
     get_events_by_ids_on(&mut conn, community_id, ids).await
 }
 
-/// [`get_events_by_ids`] on a specific session — the replica-routing path
-/// runs the query on the exact reader connection whose heartbeat
-/// observation proved its predicate.
+/// [`get_events_by_ids`] on a specific session.
 pub(crate) async fn get_events_by_ids_on(
     conn: &mut sqlx::PgConnection,
     community_id: CommunityId,
     ids: &[&[u8]],
 ) -> Result<Vec<StoredEvent>> {
+    // scope-lint: manual: events WHERE community_id = bind
     if ids.is_empty() {
         return Ok(vec![]);
     }
@@ -1756,7 +2157,7 @@ pub struct ThreadMetadataParams<'a> {
 }
 
 pub(crate) async fn insert_event_with_thread_metadata_tx(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
     channel_id: Option<Uuid>,
     thread_meta: Option<ThreadMetadataParams<'_>>,
@@ -1784,6 +2185,28 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     let d_tag = extract_d_tag(event);
     let not_before = extract_not_before(event);
 
+    crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
+        .await?;
+
+    // The relay resolves ancestry before opening this transaction. A bulk
+    // deletion may commit while that write waits for community admission.
+    // Recheck the resolved parent under the shared deletion lock so a stale
+    // resolution cannot insert a reply after its parent was physically erased.
+    if let Some(meta) = &thread_meta {
+        if let (Some(parent), Some(created)) = (meta.parent_event_id, meta.parent_event_created_at)
+        {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2 AND created_at=$3)")
+                .bind(community_id.as_uuid()).bind(parent).bind(created)
+                .fetch_one(tx.conn()).await?;
+            if !exists {
+                return Err(DbError::InvalidData(
+                    "reply parent disappeared before persistence".into(),
+                ));
+            }
+        }
+    }
+
     let result = sqlx::query(
         r#"
         INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
@@ -1809,15 +2232,34 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     let was_inserted = result.rows_affected() > 0;
 
     if was_inserted {
+        crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel_id).await?;
         crate::store::event_follow_up::after_admitted_insert(
             tx,
             id_bytes.as_slice(),
+            created_at,
             kind_i32,
             channel_id,
         )
         .await?;
+        crate::store::activity::stage(
+            tx,
+            event,
+            created_at,
+            received_at,
+            channel_id,
+            thread_meta.as_ref(),
+        );
 
         if let Some(ref meta) = thread_meta {
+            // The metadata rows below (the reply's and the parent and root
+            // stubs) all name this channel. The check runs first, so a missing
+            // channel fails the whole transaction, event insert included.
+            crate::store::reference_check::require_channel(
+                tx.conn(),
+                community_id,
+                meta.channel_id,
+            )
+            .await?;
             let broadcast_val: bool = meta.broadcast;
 
             let tm_result = sqlx::query(
@@ -1935,7 +2377,7 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
 }
 
 pub(crate) async fn acquire_canvas_event_write_lock_if_needed(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
     channel_id: Option<Uuid>,
 ) -> Result<()> {
@@ -1952,7 +2394,7 @@ pub(crate) async fn acquire_canvas_event_write_lock_if_needed(
 
 /// Take the per-`(community, canvas kind, channel)` advisory lock that
 /// serializes canvas writes on one channel head, author excluded.
-async fn acquire_canvas_coordinate_lock(tx: &mut AdmittedTx, channel_id: Uuid) -> Result<()> {
+async fn acquire_canvas_coordinate_lock(tx: &mut CommunityTx, channel_id: Uuid) -> Result<()> {
     let community_id = tx.community();
     use crate::store::replaceable::event_replacement_lock_key;
 
@@ -1992,7 +2434,7 @@ pub async fn insert_event_with_thread_metadata(
 ) -> Result<(StoredEvent, bool)> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::channel_or_home(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2000,6 +2442,58 @@ pub async fn insert_event_with_thread_metadata(
     let result =
         insert_event_with_thread_metadata_tx(&mut tx, event, channel_id, thread_meta).await?;
     tx.commit().await?;
+    Ok(result)
+}
+
+/// The body of [`Db::insert_event_with_thread_metadata`] on a caller-owned
+/// transaction, for callers that commit related writes with the event. The
+/// caller owns commit or rollback.
+pub async fn insert_event_with_thread_metadata_in_transaction(
+    tx: &mut CommunityTx,
+    event: &Event,
+    channel_id: Option<Uuid>,
+    thread_meta: Option<ThreadMetadataParams<'_>>,
+) -> Result<(StoredEvent, bool)> {
+    acquire_canvas_event_write_lock_if_needed(tx, event, channel_id).await?;
+    let result = insert_event_with_thread_metadata_tx(tx, event, channel_id, thread_meta).await?;
+    if result.1 {
+        crate::insert_mentions_in_transaction(tx, event, channel_id).await?;
+    }
+    Ok(result)
+}
+
+/// The body of [`Db::insert_event_with_serving_write_guard`] on a caller-owned
+/// transaction, for a serving write that commits the event with related
+/// changes (a Git land and its kind:30618). The caller owns commit or rollback.
+///
+/// Mentions are indexed in the event's own transaction so a concurrent
+/// deletion cannot strand an orphan row. A savepoint keeps the best-effort
+/// contract: an indexing failure never rejects an otherwise valid event.
+pub async fn insert_event_in_serving_transaction(
+    tx: &mut CommunityTx,
+    event: &Event,
+    channel_id: Option<Uuid>,
+) -> Result<(StoredEvent, bool)> {
+    acquire_canvas_event_write_lock_if_needed(tx, event, channel_id).await?;
+    let result = insert_event_with_thread_metadata_tx(tx, event, channel_id, None).await?;
+    if result.1 {
+        sqlx::query("SAVEPOINT serving_write_mentions")
+            .execute(tx.conn())
+            .await?;
+        match crate::insert_mentions_in_transaction(tx, event, channel_id).await {
+            Ok(()) => {
+                sqlx::query("RELEASE SAVEPOINT serving_write_mentions")
+                    .execute(tx.conn())
+                    .await?;
+            }
+            Err(e) => {
+                sqlx::query("ROLLBACK TO SAVEPOINT serving_write_mentions")
+                    .execute(tx.conn())
+                    .await?;
+                tracing::warn!(event_id = %event.id, error_kind = %e.kind(), "Failed to insert mentions");
+            }
+        }
+    }
     Ok(result)
 }
 
@@ -2082,7 +2576,7 @@ pub async fn insert_canvas_head_checked(
 
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -2157,18 +2651,55 @@ pub async fn insert_canvas_head_checked(
     Ok((stored, ChannelHeadWriteStatus::Inserted))
 }
 
+/// Reject a query whose scope is not [`EventQuery::scope`], so the scope a
+/// router reads names the same keys the query's `WHERE` clause filters.
+fn check_query_scope(scope: &Scope, q: &EventQuery) -> Result<()> {
+    let expected = q.scope();
+    if *scope != expected {
+        return Err(DbError::InvalidData(format!(
+            "query reads {expected:?}, but its scope is {scope:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `q` names NIP-SL schedule instructions (`kind:30360`)
+/// or statuses (`kind:30361`) and therefore must read from the writer rather
+/// than a lagging read replica (NIP-SL complete-read guarantee).
+pub(crate) fn requires_writer_for_schedule_kinds(q: &EventQuery) -> bool {
+    q.kinds.as_ref().is_some_and(|kinds| {
+        kinds.iter().any(|&k| {
+            k == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION as i32
+                || k == buzz_core::kind::KIND_SCHEDULE_STATUS as i32
+        })
+    })
+}
+
+/// The replica may identify whether authorization is needed. It never
+/// decides Git visibility: discard any affected page or COUNT entirely.
+fn git_replica_probe(query: &EventQuery) -> Option<EventQuery> {
+    query.git_reader.as_ref()?;
+    let mut probe = query.clone();
+    probe.git_reader = None;
+    Some(probe)
+}
+
 impl Db {
     /// Inserts an event. Returns `(StoredEvent, was_inserted)` — `false` on duplicate.
+    ///
+    /// Scope: [`Scope::Channel`] for a channel event, [`Scope::Home`] for an
+    /// event with no channel. A cross-scope write: it also writes one
+    /// mention row per p-tagged user ([`Scope::User`]).
     #[datastore_span(name = "insert_event", system = "postgresql")]
     pub async fn insert_event(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event: &nostr::Event,
-        channel_id: Option<Uuid>,
     ) -> Result<(StoredEvent, bool)> {
+        let (community, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community_id,
+            crate::WriteScope::channel_or_home(community, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2188,8 +2719,12 @@ impl Db {
     /// callers that tolerate bounded staleness should use
     /// [`Db::query_events_routed`] instead — converting a caller is an
     /// explicit, per-callsite decision, never a change to this method.
+    ///
+    /// Scope: [`EventQuery::scope`]. Any other scope is rejected, so the
+    /// scope names the same channels the query filters on.
     #[datastore_span(name = "query_events", system = "postgresql")]
-    pub async fn query_events(&self, q: &EventQuery) -> Result<Vec<StoredEvent>> {
+    pub async fn query_events(&self, scope: Scope, q: &EventQuery) -> Result<Vec<StoredEvent>> {
+        check_query_scope(&scope, q)?;
         crate::event::query_events_with_operation(
             &self.pool,
             q,
@@ -2200,8 +2735,15 @@ impl Db {
 
     /// Query authoritative event state that directly controls a durable event
     /// mutation or its post-commit side effects.
+    ///
+    /// Scope: as [`Db::query_events`].
     #[datastore_span(name = "query_events_for_event_write", system = "postgresql")]
-    pub async fn query_events_for_event_write(&self, q: &EventQuery) -> Result<Vec<StoredEvent>> {
+    pub async fn query_events_for_event_write(
+        &self,
+        scope: Scope,
+        q: &EventQuery,
+    ) -> Result<Vec<StoredEvent>> {
+        check_query_scope(&scope, q)?;
         crate::event::query_events_with_operation(
             &self.pool,
             q,
@@ -2210,26 +2752,32 @@ impl Db {
         .await
     }
 
-    /// Query authoritative event state for startup reconciliation.
-    #[datastore_span(name = "query_events_for_bootstrap", system = "postgresql")]
-    pub async fn query_events_for_bootstrap(&self, q: &EventQuery) -> Result<Vec<StoredEvent>> {
-        crate::event::query_events_with_operation(
-            &self.pool,
-            q,
-            crate::observability::WriterOperation::Bootstrap,
-        )
-        .await
-    }
-
     /// Query authoritative event state for background reconciliation or repair.
+    ///
+    /// Scope: as [`Db::query_events`].
     #[datastore_span(name = "query_events_for_maintenance", system = "postgresql")]
-    pub async fn query_events_for_maintenance(&self, q: &EventQuery) -> Result<Vec<StoredEvent>> {
+    pub async fn query_events_for_maintenance(
+        &self,
+        scope: Scope,
+        q: &EventQuery,
+    ) -> Result<Vec<StoredEvent>> {
+        check_query_scope(&scope, q)?;
         crate::event::query_events_with_operation(
             &self.pool,
             q,
             crate::observability::WriterOperation::Maintenance,
         )
         .await
+    }
+
+    // An explicit Git filter always uses current visibility on the primary.
+    // A kindless page with no offset can use the replica if no Git row makes
+    // its candidate page. An offset could hide Git candidates in earlier pages.
+    fn git_read_needs_primary(&self, query: &EventQuery) -> bool {
+        query.git_reader.is_some()
+            && (query.kinds.is_some() || query.offset.is_some_and(|offset| offset > 0))
+            && self.read_pool.is_some()
+            && self.replica_read_max_age.is_some()
     }
 
     /// [`Db::query_events`] with replica routing — the opt-in fast path for
@@ -2248,57 +2796,20 @@ impl Db {
     /// unset, even covered-eligible queries stay on the writer, so merging
     /// this seam is a true no-op until the budget is configured. Every
     /// failure fails closed to the writer, except a statement-timeout cancel
-    /// (57014), which is surfaced rather than re-run.
+    /// (57014), which is surfaced rather than re-run, and a busy reader,
+    /// which rejects the read as retryable (see [`Db::route_read`]).
+    ///
+    /// Scope: as [`Db::query_events`].
     #[datastore_span(name = "query_events_routed", system = "postgresql")]
     pub async fn query_events_routed(
         &self,
+        scope: Scope,
         path: &'static str,
         q: &EventQuery,
     ) -> Result<Vec<StoredEvent>> {
         let predicate = crate::RoutePredicate::for_query(q, self.replica_read_max_age.is_some());
-        match self
-            .route_read(
-                path,
-                predicate,
-                crate::observability::ReaderOperation::SubscriptionHistory,
-            )
+        self.query_events_with_route(scope, path, q, predicate)
             .await
-        {
-            crate::RouteDecision::Replica(mut tx, _entry, reason) => {
-                match crate::event::query_events_on(&mut tx, q).await {
-                    Ok(events) => {
-                        Self::record_route(path, "replica", reason);
-                        Ok(events)
-                    }
-                    // A cancelled statement (timeout) would be just as slow on the
-                    // writer; surface it instead of doubling the cost.
-                    Err(e) if e.is_statement_cancelled() => {
-                        Self::record_route(path, "replica", "statement_cancelled");
-                        Err(e)
-                    }
-                    Err(e) => {
-                        // Mid-query replica failure: fail closed to the
-                        // writer rather than surfacing a routed error.
-                        tracing::warn!(path, "replica read failed; re-running on writer: {e}");
-                        Self::record_route(path, "writer", "replica_error");
-                        crate::event::query_events_with_operation(
-                            &self.pool,
-                            q,
-                            crate::observability::WriterOperation::SubscriptionHistory,
-                        )
-                        .await
-                    }
-                }
-            }
-            crate::RouteDecision::Writer => {
-                crate::event::query_events_with_operation(
-                    &self.pool,
-                    q,
-                    crate::observability::WriterOperation::SubscriptionHistory,
-                )
-                .await
-            }
-        }
     }
 
     /// [`Db::query_events_routed`] restricted to the BOUNDED arm — for
@@ -2309,35 +2820,91 @@ impl Db {
     /// display page absorbs that per-row; a number derived from the rows
     /// does not. Same classification-table requirement as
     /// [`Db::query_events_routed`].
+    ///
+    /// Scope: as [`Db::query_events`].
     #[datastore_span(name = "query_events_routed_bounded", system = "postgresql")]
     pub async fn query_events_routed_bounded(
         &self,
+        scope: Scope,
         path: &'static str,
         q: &EventQuery,
     ) -> Result<Vec<StoredEvent>> {
+        self.query_events_with_route(scope, path, q, crate::RoutePredicate::Bounded)
+            .await
+    }
+
+    async fn query_events_with_route(
+        &self,
+        scope: Scope,
+        path: &'static str,
+        q: &EventQuery,
+        predicate: crate::RoutePredicate,
+    ) -> Result<Vec<StoredEvent>> {
+        check_query_scope(&scope, q)?;
+        if let Some(answer) = crate::event::answer_without_db(q) {
+            return answer;
+        }
+        if crate::event::requires_writer_for_schedule_kinds(q) {
+            return crate::event::query_events_with_operation(
+                &self.pool,
+                q,
+                crate::observability::WriterOperation::SubscriptionHistory,
+            )
+            .await;
+        }
+        if self.git_read_needs_primary(q) {
+            Self::record_route(path, "writer", "git_visibility");
+            return self.query_events(scope, q).await;
+        }
         match self
             .route_read(
                 path,
-                crate::RoutePredicate::Bounded,
+                predicate,
                 crate::observability::ReaderOperation::SubscriptionHistory,
             )
-            .await
+            .await?
         {
             crate::RouteDecision::Replica(mut tx, _entry, reason) => {
-                match crate::event::query_events_on(&mut tx, q).await {
+                let probe = git_replica_probe(q);
+                match crate::event::query_events_on(
+                    &mut tx,
+                    probe.as_ref().unwrap_or(q),
+                    crate::event::ReadDeadline::Session,
+                )
+                .await
+                {
+                    Ok(events)
+                        if probe.is_some()
+                            && events.iter().any(|event| {
+                                crate::git_visibility::KINDS
+                                    .contains(&i32::from(event.event.kind.as_u16()))
+                            }) =>
+                    {
+                        // None of the replica's Git candidates can cross the
+                        // authorization boundary. Re-run the full page so
+                        // visibility is applied before the limit on primary.
+                        drop(tx);
+                        Self::record_route(path, "writer", "git_visibility");
+                        self.query_events(scope, q).await
+                    }
                     Ok(events) => {
                         Self::record_route(path, "replica", reason);
                         Ok(events)
                     }
-                    // A cancelled statement (timeout) would be just as slow on the
-                    // writer; surface it instead of doubling the cost.
+                    // Surface a cancel instead of re-running it on the writer; see
+                    // `DbError::is_statement_cancelled` for the trade-off.
                     Err(e) if e.is_statement_cancelled() => {
                         Self::record_route(path, "replica", "statement_cancelled");
                         Err(e)
                     }
                     Err(e) => {
-                        tracing::warn!(path, "replica read failed; re-running on writer: {e}");
+                        // Mid-query replica failure: fail closed to the
+                        // writer rather than surfacing a routed error.
+                        tracing::warn!(path, error_kind = %e.kind(), "replica read failed; re-running on writer");
                         Self::record_route(path, "writer", "replica_error");
+                        // Release the reader and its history permit before the
+                        // writer re-run, so a replica-error burst can't fill the cap.
+                        drop(tx);
                         crate::event::query_events_with_operation(
                             &self.pool,
                             q,
@@ -2362,8 +2929,11 @@ impl Db {
     ///
     /// Always reads from the WRITER pool — see [`Db::query_events`] for the
     /// writer-vs-routed rule.
+    ///
+    /// Scope: as [`Db::query_events`].
     #[datastore_span(name = "count_events", system = "postgresql")]
-    pub async fn count_events(&self, q: &EventQuery) -> Result<i64> {
+    pub async fn count_events(&self, scope: Scope, q: &EventQuery) -> Result<i64> {
+        check_query_scope(&scope, q)?;
         crate::event::count_events(&self.pool, q).await
     }
 
@@ -2372,36 +2942,67 @@ impl Db {
     ///
     /// Counts route on the BOUNDED arm only, never covered: the covered
     /// arm bounds insert-completeness but not deletion visibility (soft
-    /// deletes are UPDATEs outside the floor guard), and a count has no
+    /// deletes are UPDATEs outside the floor check), and a count has no
     /// downstream per-row re-filter to absorb extra rows — a silently
     /// inflated number for up to `FENCE_STALENESS` is a different product
     /// statement than a page briefly showing a deleted row. `Bounded` ties
     /// the error to the accepted budget `B`.
+    ///
+    /// Scope: as [`Db::query_events`].
     #[datastore_span(name = "count_events_routed", system = "postgresql")]
-    pub async fn count_events_routed(&self, path: &'static str, q: &EventQuery) -> Result<i64> {
+    pub async fn count_events_routed(
+        &self,
+        scope: Scope,
+        path: &'static str,
+        q: &EventQuery,
+    ) -> Result<i64> {
+        check_query_scope(&scope, q)?;
+        if crate::event::requires_writer_for_schedule_kinds(q) {
+            return crate::event::count_events(&self.pool, q).await;
+        }
+        if self.git_read_needs_primary(q) {
+            Self::record_route(path, "writer", "git_visibility");
+            return self.count_events(scope, q).await;
+        }
         match self
             .route_read(
                 path,
                 crate::RoutePredicate::Bounded,
                 crate::observability::ReaderOperation::SubscriptionHistory,
             )
-            .await
+            .await?
         {
             crate::RouteDecision::Replica(mut tx, _entry, reason) => {
-                match crate::event::count_events_on(&mut tx, q).await {
-                    Ok(count) => {
+                let probe = git_replica_probe(q);
+                match count_events_with_probe(
+                    &mut tx,
+                    probe.as_ref().unwrap_or(q),
+                    crate::event::ReadDeadline::Session,
+                    probe.is_some(),
+                )
+                .await
+                {
+                    Ok((_, true)) => {
+                        drop(tx);
+                        Self::record_route(path, "writer", "git_visibility");
+                        self.count_events(scope, q).await
+                    }
+                    Ok((count, false)) => {
                         Self::record_route(path, "replica", reason);
                         Ok(count)
                     }
-                    // A cancelled statement (timeout) would be just as slow on the
-                    // writer; surface it instead of doubling the cost.
+                    // Surface a cancel instead of re-running it on the writer; see
+                    // `DbError::is_statement_cancelled` for the trade-off.
                     Err(e) if e.is_statement_cancelled() => {
                         Self::record_route(path, "replica", "statement_cancelled");
                         Err(e)
                     }
                     Err(e) => {
-                        tracing::warn!(path, "replica count failed; re-running on writer: {e}");
+                        tracing::warn!(path, error_kind = %e.kind(), "replica count failed; re-running on writer");
                         Self::record_route(path, "writer", "replica_error");
+                        // Release the reader and its history permit before the
+                        // writer re-run, so a replica-error burst can't fill the cap.
+                        drop(tx);
                         crate::event::count_events(&self.pool, q).await
                     }
                 }
@@ -2411,13 +3012,15 @@ impl Db {
     }
 
     /// Resolve creator-signed huddle-start links for bounded parent/session sets.
+    ///
+    /// Scope: [`Scope::Channels`] listing the parent channels.
     #[datastore_span(name = "huddle_started_links", system = "postgresql")]
     pub async fn huddle_started_links(
         &self,
-        community_id: CommunityId,
-        parent_channel_ids: &[Uuid],
+        scope: Scope,
         ephemeral_channel_ids: &[Uuid],
     ) -> Result<Vec<(Uuid, Uuid, Vec<u8>)>> {
+        let (community_id, parent_channel_ids) = scope.channels_key()?;
         crate::event::huddle_started_links(
             &self.pool,
             community_id,
@@ -2429,14 +3032,16 @@ impl Db {
 
     /// Return whether a creator-signed huddle-start event links a parent
     /// channel to the requested ephemeral huddle channel.
+    ///
+    /// Scope: [`Scope::Channel`] of the parent channel.
     #[datastore_span(name = "huddle_started_link_exists", system = "postgresql")]
     pub async fn huddle_started_link_exists(
         &self,
-        community_id: CommunityId,
-        parent_channel_id: Uuid,
+        scope: Scope,
         ephemeral_channel_id: Uuid,
         creator_pubkey: &[u8],
     ) -> Result<bool> {
+        let (community_id, parent_channel_id) = scope.channel_key()?;
         crate::event::huddle_started_link_exists(
             &self.pool,
             community_id,
@@ -2448,17 +3053,19 @@ impl Db {
     }
 
     /// Validate a huddle link while admitting a huddle event for persistence.
+    ///
+    /// Scope: [`Scope::Channel`] of the parent channel.
     #[datastore_span(
         name = "huddle_started_link_exists_for_event_write",
         system = "postgresql"
     )]
     pub async fn huddle_started_link_exists_for_event_write(
         &self,
-        community_id: CommunityId,
-        parent_channel_id: Uuid,
+        scope: Scope,
         ephemeral_channel_id: Uuid,
         creator_pubkey: &[u8],
     ) -> Result<bool> {
+        let (community_id, parent_channel_id) = scope.channel_key()?;
         crate::event::huddle_started_link_exists_with_operation(
             &self.pool,
             community_id,
@@ -2475,13 +3082,16 @@ impl Db {
     /// Uses canonical NIP-16 ordering: `created_at DESC, id ASC`.
     /// This matches the write path in [`replace_addressable_event`] and handles
     /// historical duplicate survivors correctly.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_latest_global_replaceable", system = "postgresql")]
     pub async fn get_latest_global_replaceable(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         kind: i32,
         pubkey_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
+        let community_id = scope.home_key()?;
         crate::event::get_latest_global_replaceable(&self.pool, community_id, kind, pubkey_bytes)
             .await
     }
@@ -2489,23 +3099,30 @@ impl Db {
     /// Fetches a single non-deleted event by its raw ID bytes.
     ///
     /// Returns `None` if the event does not exist or has been soft-deleted.
+    ///
+    /// Scope: any community scope (lookup by event id). The caller passes the
+    /// most specific scope it knows; this is a remaining cross-scope query.
     #[datastore_span(name = "get_event_by_id", system = "postgresql")]
     pub async fn get_event_by_id(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
+        let community_id = scope.community_key()?;
         crate::event::get_event_by_id(&self.pool, community_id, id_bytes).await
     }
 
     /// Fetch an event as a prerequisite of an event write or durable
     /// post-write side effect.
+    ///
+    /// Scope: as [`Db::get_event_by_id`].
     #[datastore_span(name = "get_event_by_id_for_event_write", system = "postgresql")]
     pub async fn get_event_by_id_for_event_write(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
+        let community_id = scope.community_key()?;
         crate::event::get_event_by_id_with_operation(
             &self.pool,
             community_id,
@@ -2515,27 +3132,55 @@ impl Db {
         .await
     }
 
-    /// Fetches a single event by its raw ID bytes, **including soft-deleted rows**.
-    #[datastore_span(name = "get_event_by_id_including_deleted", system = "postgresql")]
-    pub async fn get_event_by_id_including_deleted(
+    /// Partition-pruned fetch of a single event by `(community_id, created_at, id)`
+    /// as a prerequisite of an event write or scheduled-send release.
+    #[datastore_span(
+        name = "get_event_by_id_and_created_at_for_event_write",
+        system = "postgresql"
+    )]
+    pub async fn get_event_by_id_and_created_at_for_event_write(
         &self,
         community_id: CommunityId,
         id_bytes: &[u8],
+        created_at_secs: i64,
     ) -> Result<Option<StoredEvent>> {
+        crate::event::get_event_by_id_and_created_at_with_operation(
+            &self.pool,
+            community_id,
+            id_bytes,
+            created_at_secs,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await
+    }
+
+    /// Fetches a single event by its raw ID bytes, **including soft-deleted rows**.
+    ///
+    /// Scope: as [`Db::get_event_by_id`].
+    #[datastore_span(name = "get_event_by_id_including_deleted", system = "postgresql")]
+    pub async fn get_event_by_id_including_deleted(
+        &self,
+        scope: Scope,
+        id_bytes: &[u8],
+    ) -> Result<Option<StoredEvent>> {
+        let community_id = scope.community_key()?;
         crate::event::get_event_by_id_including_deleted(&self.pool, community_id, id_bytes).await
     }
 
     /// Fetch an event including tombstones as a prerequisite of an event
     /// write or durable post-write side effect.
+    ///
+    /// Scope: as [`Db::get_event_by_id`].
     #[datastore_span(
         name = "get_event_by_id_including_deleted_for_event_write",
         system = "postgresql"
     )]
     pub async fn get_event_by_id_including_deleted_for_event_write(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
+        let community_id = scope.community_key()?;
         crate::event::get_event_by_id_including_deleted_with_operation(
             &self.pool,
             community_id,
@@ -2549,15 +3194,19 @@ impl Db {
     /// when it is not newer than the deletion request.
     /// Used by NIP-09 a-tag deletion for parameterized-replaceable kinds;
     /// `deletion_created_at_secs` is the deletion event's `created_at`.
+    ///
+    /// Scope: any community scope (delete by coordinate). The caller passes the
+    /// most specific scope it knows; this is a remaining cross-scope query.
     #[datastore_span(name = "soft_delete_by_coordinate", system = "postgresql")]
     pub async fn soft_delete_by_coordinate(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         kind: i32,
         pubkey: &[u8],
         d_tag: &str,
         deletion_created_at_secs: i64,
     ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         crate::event::soft_delete_by_coordinate(
             &self.pool,
             community_id,
@@ -2570,14 +3219,18 @@ impl Db {
     }
 
     /// Atomically soft-delete an event and decrement thread reply counters.
+    ///
+    /// Scope: any community scope (delete by event id). The caller passes the
+    /// most specific scope it knows; this is a remaining cross-scope query.
     #[datastore_span(name = "soft_delete_event_and_update_thread", system = "postgresql")]
     pub async fn soft_delete_event_and_update_thread(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event_id: &[u8],
         parent_event_id: Option<&[u8]>,
         root_event_id: Option<&[u8]>,
     ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         crate::event::soft_delete_event_and_update_thread(
             &self.pool,
             community_id,
@@ -2589,32 +3242,32 @@ impl Db {
     }
 
     /// Returns the most recent `created_at` for a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_last_message_at", system = "postgresql")]
-    pub async fn get_last_message_at(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<Option<DateTime<Utc>>> {
+    pub async fn get_last_message_at(&self, scope: Scope) -> Result<Option<DateTime<Utc>>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::event::get_last_message_at(&self.pool, community_id, channel_id).await
     }
 
     /// Bulk-fetch the most recent `created_at` for a set of channel IDs.
+    ///
+    /// Scope: [`Scope::Channels`] listing the channels to read.
     #[datastore_span(name = "get_last_message_at_bulk", system = "postgresql")]
     pub async fn get_last_message_at_bulk(
         &self,
-        community_id: CommunityId,
-        channel_ids: &[Uuid],
+        scope: Scope,
     ) -> Result<std::collections::HashMap<Uuid, DateTime<Utc>>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
         crate::event::get_last_message_at_bulk(&self.pool, community_id, channel_ids).await
     }
 
     /// Batch-fetch non-deleted events by their raw IDs.
+    ///
+    /// Scope: as [`Db::get_event_by_id`].
     #[datastore_span(name = "get_events_by_ids", system = "postgresql")]
-    pub async fn get_events_by_ids(
-        &self,
-        community_id: CommunityId,
-        ids: &[&[u8]],
-    ) -> Result<Vec<StoredEvent>> {
+    pub async fn get_events_by_ids(&self, scope: Scope, ids: &[&[u8]]) -> Result<Vec<StoredEvent>> {
+        let community_id = scope.community_key()?;
         crate::event::get_events_by_ids_with_operation(
             &self.pool,
             community_id,
@@ -2624,133 +3277,116 @@ impl Db {
         .await
     }
 
-    /// [`Db::get_events_by_ids`] with replica routing — same contract and
-    /// classification-table requirement as [`Db::query_events_routed`].
-    ///
-    /// By-id fetches route on the BOUNDED arm only: an id list carries no
-    /// channel pin, so no fence floor can prove insert-completeness — the
-    /// covered arm is structurally unavailable. Used for FTS hit hydration,
-    /// where a missing row degrades to a skipped search hit downstream.
-    #[datastore_span(name = "get_events_by_ids_routed", system = "postgresql")]
-    pub async fn get_events_by_ids_routed(
-        &self,
-        path: &'static str,
-        community_id: CommunityId,
-        ids: &[&[u8]],
-    ) -> Result<Vec<StoredEvent>> {
-        match self
-            .route_read(
-                path,
-                crate::RoutePredicate::Bounded,
-                crate::observability::ReaderOperation::SubscriptionHistory,
-            )
-            .await
-        {
-            crate::RouteDecision::Replica(mut tx, _entry, reason) => {
-                match crate::event::get_events_by_ids_on(&mut tx, community_id, ids).await {
-                    Ok(events) => {
-                        Self::record_route(path, "replica", reason);
-                        Ok(events)
-                    }
-                    // A cancelled statement (timeout) would be just as slow on the
-                    // writer; surface it instead of doubling the cost.
-                    Err(e) if e.is_statement_cancelled() => {
-                        Self::record_route(path, "replica", "statement_cancelled");
-                        Err(e)
-                    }
-                    Err(e) => {
-                        tracing::warn!(path, "replica read failed; re-running on writer: {e}");
-                        Self::record_route(path, "writer", "replica_error");
-                        crate::event::get_events_by_ids_with_operation(
-                            &self.pool,
-                            community_id,
-                            ids,
-                            crate::observability::WriterOperation::SubscriptionHistory,
-                        )
-                        .await
-                    }
-                }
-            }
-            crate::RouteDecision::Writer => {
-                crate::event::get_events_by_ids_with_operation(
-                    &self.pool,
-                    community_id,
-                    ids,
-                    crate::observability::WriterOperation::SubscriptionHistory,
-                )
-                .await
-            }
-        }
-    }
-
     /// Atomically insert an event AND its thread metadata in a single transaction.
+    ///
+    /// Scope: [`Scope::Channel`] for a channel event, [`Scope::Home`] for an
+    /// event with no channel. A cross-scope write: it also writes one
+    /// mention row per p-tagged user ([`Scope::User`]).
     #[datastore_span(name = "insert_event_with_thread_metadata", system = "postgresql")]
     pub async fn insert_event_with_thread_metadata(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event: &nostr::Event,
-        channel_id: Option<Uuid>,
         thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
     ) -> Result<(StoredEvent, bool)> {
+        let (community, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community_id,
+            crate::WriteScope::channel_or_home(community, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
         tx.set_push_enqueue(self.push_enqueue.clone());
-        crate::event::acquire_canvas_event_write_lock_if_needed(&mut tx, event, channel_id).await?;
-        let result = crate::event::insert_event_with_thread_metadata_tx(
+        let result = crate::event::insert_event_with_thread_metadata_in_transaction(
             &mut tx,
             event,
             channel_id,
             thread_meta,
         )
         .await?;
-        if result.1 {
-            crate::insert_mentions_in_transaction(&mut tx, event, channel_id).await?;
-        }
         tx.commit().await?;
         Ok(result)
     }
 
-    /// Backfill `d_tag` for existing NIP-33 events (kind 30000–39999) that have `d_tag IS NULL`.
+    /// Store a kind 5 / 9005 deletion and soft-delete its `targets` in one
+    /// transaction, so an accepted deletion never leaves its target live.
     ///
-    /// Idempotent — safe to call on every startup. No-ops when all rows are already populated.
-    /// Runs a single UPDATE touching only NIP-33 rows with NULL d_tag.
-    #[datastore_span(name = "backfill_d_tags", system = "postgresql")]
-    pub async fn backfill_d_tags(&self) -> Result<u64> {
-        let mut connection = crate::observability::acquire_writer(
+    /// The targets are soft-deleted even when the deletion is a duplicate, so
+    /// resending a deletion repairs a target an earlier write left live. Ingest
+    /// accepts the resend only within its timestamp window, so this does not
+    /// repair older rows.
+    ///
+    /// A target that is pinned leaves its channel's NIP-PM pin list in the
+    /// same transaction; the list is re-signed with `relay_signer`.
+    ///
+    /// Returns `(StoredEvent, was_inserted, deleted, pin_lists)`, where
+    /// `deleted[i]` tells whether `targets[i]` was soft-deleted by this call
+    /// and `pin_lists` holds each pin list this call rewrote.
+    ///
+    /// Scope: [`Scope::Channel`] for a deletion event in a channel,
+    /// [`Scope::Home`] for one with no channel. The targets may live in other
+    /// channels of the community, so this is a remaining cross-scope write.
+    #[datastore_span(name = "insert_deletion_event", system = "postgresql")]
+    pub async fn insert_deletion_event(
+        &self,
+        scope: Scope,
+        event: &nostr::Event,
+        thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
+        targets: &[crate::event::DeletionTarget<'_>],
+        relay_signer: &nostr::Keys,
+    ) -> Result<(StoredEvent, bool, Vec<bool>, Vec<StoredEvent>)> {
+        let (community, channel_id) = scope.channel_or_home_key()?;
+        let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            crate::observability::WriterOperation::Bootstrap,
+            crate::WriteScope::channel_or_home(community, channel_id),
+            crate::observability::WriterOperation::EventWrite,
         )
         .await?;
-        let result = sqlx::query(
-            "UPDATE events \
-             SET d_tag = COALESCE( \
-                 (SELECT elem->>1 FROM jsonb_array_elements(tags) AS elem \
-                  WHERE elem->>0 = 'd' LIMIT 1), \
-                 '' \
-             ) \
-             WHERE kind BETWEEN 30000 AND 39999 AND d_tag IS NULL \
-               AND community_write_allowed(community_id)",
+        tx.set_push_enqueue(self.push_enqueue.clone());
+        let (stored, inserted) = crate::event::insert_event_with_thread_metadata_tx(
+            &mut tx,
+            event,
+            channel_id,
+            thread_meta,
         )
-        .execute(&mut *connection)
         .await?;
-        Ok(result.rows_affected())
+        if inserted {
+            crate::insert_mentions_in_transaction(&mut tx, event, channel_id).await?;
+        }
+        let mut deleted = Vec::with_capacity(targets.len());
+        let mut messages = Vec::new();
+        for target in targets {
+            let (was_deleted, channel_id) =
+                crate::event::soft_delete_event_and_update_thread_in_tx(
+                    &mut tx,
+                    target.event_id,
+                    Some(target.created_at),
+                    target.parent_event_id,
+                    target.root_event_id,
+                )
+                .await?;
+            deleted.push(was_deleted);
+            messages.extend(channel_id.map(|channel_id| (channel_id, target.event_id)));
+        }
+        let pin_lists =
+            crate::pins::unpin_deleted_messages(&mut tx, &messages, relay_signer).await?;
+        tx.commit().await?;
+        Ok((stored, inserted, deleted, pin_lists))
     }
 
     /// Soft-delete NIP-29 discovery events for a channel created by a specific relay pubkey.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "soft_delete_discovery_events", system = "postgresql")]
     pub async fn soft_delete_discovery_events(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         relay_pubkey: &[u8],
     ) -> Result<u64> {
+        let (community_id, channel_id) = scope.channel_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community_id,
+            crate::WriteScope::Channel(community_id, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2775,14 +3411,17 @@ impl Db {
     ///
     /// Always uses the writer pool — the precondition check and the insert must
     /// be serialized on the writer to prevent TOCTOU races.
+    ///
+    /// Scope: [`Scope::Channel`]. A cross-scope write: it also writes one
+    /// mention row per p-tagged user ([`Scope::User`]).
     #[datastore_span(name = "insert_canvas_head_checked", system = "postgresql")]
     pub async fn insert_canvas_head_checked(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event: &nostr::Event,
-        channel_id: Uuid,
         precondition: ChannelHeadPrecondition<'_>,
     ) -> Result<(StoredEvent, ChannelHeadWriteStatus)> {
+        let (community_id, channel_id) = scope.channel_key()?;
         insert_canvas_head_checked(&self.pool, community_id, event, channel_id, precondition).await
     }
 }
@@ -2790,6 +3429,27 @@ impl Db {
 #[cfg(test)]
 mod e_tag_filter_shape_tests {
     use super::*;
+
+    #[test]
+    fn schedule_kinds_pin_routed_reads_to_writer() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let mut q = EventQuery::for_community(community);
+        assert!(
+            !requires_writer_for_schedule_kinds(&q),
+            "kindless queries stay on normal routing"
+        );
+        q.kinds = Some(vec![buzz_core::kind::KIND_SCHEDULE_INSTRUCTION as i32]);
+        assert!(requires_writer_for_schedule_kinds(&q));
+        q.kinds = Some(vec![buzz_core::kind::KIND_SCHEDULE_STATUS as i32]);
+        assert!(requires_writer_for_schedule_kinds(&q));
+        q.kinds = Some(vec![9, buzz_core::kind::KIND_SCHEDULE_INSTRUCTION as i32]);
+        assert!(requires_writer_for_schedule_kinds(&q));
+        q.kinds = Some(vec![9, 0]);
+        assert!(
+            !requires_writer_for_schedule_kinds(&q),
+            "ordinary message/profile reads remain replica-eligible"
+        );
+    }
 
     /// The aux closure sends one e-tag per reply. The id set must be one
     /// array-bound predicate (never an N-way `OR`), and it must be filtered
@@ -2801,7 +3461,7 @@ mod e_tag_filter_shape_tests {
         let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
         q.kinds = Some(vec![7]);
         q.e_tags = Some((0..188).map(|i| format!("{i:064x}")).collect());
-        let qb = build_query_events_sql(&q);
+        let qb = build_query_events_sql(&q, Range::All, page_limit(&q));
         let sql = qb.sql().as_str().to_owned();
 
         assert!(sql.starts_with("WITH m AS MATERIALIZED (SELECT "));
@@ -2814,17 +3474,623 @@ mod e_tag_filter_shape_tests {
         assert!(sql[fence_end..].contains("ORDER BY created_at DESC, id ASC LIMIT "));
     }
 
+    /// Only a one-channel, one-root read of channel-message kinds without a
+    /// `#p` join takes the thread route; everything else stays generic.
+    #[test]
+    fn thread_reply_route_admits_only_single_root_message_reads() {
+        let root = "ab".repeat(32);
+        let routed = || {
+            let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
+            q.channel_id = Some(uuid::Uuid::nil());
+            q.kinds = Some(vec![9, 40002]);
+            q.e_tags = Some(vec![root.clone()]);
+            q
+        };
+        let q = routed();
+        let sql = build_thread_reply_sql(&q, thread_reply_root(&q).unwrap())
+            .sql()
+            .as_str()
+            .to_owned();
+        assert!(sql.contains("FROM thread_metadata tm"));
+        assert!(!sql.contains("MATERIALIZED"));
+        assert!(sql.contains("tags @> ANY("), "the #e match still applies");
+        assert!(sql.contains("ORDER BY tm.event_created_at DESC, tm.event_id ASC LIMIT "));
+        let mut cursor = routed();
+        cursor.until = Some(Utc::now());
+        cursor.before_id = Some(vec![7; 32]);
+        let sql = build_thread_reply_sql(&cursor, thread_reply_root(&cursor).unwrap())
+            .sql()
+            .as_str()
+            .to_owned();
+        assert!(
+            sql.contains(" OR (tm.event_created_at = $") && sql.contains(" AND tm.event_id > $"),
+            "the keyset cursor binds on tm: {sql}"
+        );
+
+        type Change = fn(&mut EventQuery);
+        let generic: [(&str, Change); 10] = [
+            ("two roots", |q| {
+                q.e_tags = Some(vec!["ab".repeat(32), "cd".repeat(32)])
+            }),
+            ("reaction kind", |q| q.kinds = Some(vec![9, 7])),
+            ("no kinds", |q| q.kinds = None),
+            ("no channel", |q| q.channel_id = None),
+            ("uppercase root", |q| q.e_tags = Some(vec!["AB".repeat(32)])),
+            ("p join", |q| q.p_tag_hex = Some("cd".repeat(32))),
+            ("exact match", |q| q.exact_match = true),
+            ("authors", |q| q.authors = Some(vec![vec![0xcd; 32]])),
+            ("pubkey", |q| q.pubkey = Some(vec![0xcd; 32])),
+            ("ids", |q| q.ids = Some(vec![vec![0xcd; 32]])),
+        ];
+        for (label, change) in generic {
+            let mut q = routed();
+            change(&mut q);
+            assert!(thread_reply_root(&q).is_none(), "{label}");
+            let sql = build_query_events_sql(&q, Range::All, page_limit(&q))
+                .sql()
+                .as_str()
+                .to_owned();
+            assert!(!sql.contains("thread_metadata"), "{label}");
+        }
+    }
+
+    /// An `#a` read is a reference lookup like `#e`, so it is fenced the same
+    /// way; COUNT applies the same match.
+    #[test]
+    fn a_tag_query_filters_in_materialized_fence() {
+        let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
+        q.kinds = Some(vec![7]);
+        q.a_tags = Some(vec![format!("30175:{}:persona", "ab".repeat(32))]);
+        let sql = build_query_events_sql(&q, Range::All, page_limit(&q))
+            .sql()
+            .as_str()
+            .to_owned();
+
+        assert!(sql.starts_with("WITH m AS MATERIALIZED (SELECT "));
+        assert_eq!(sql.matches("tags @> ANY(").count(), 1);
+        let fence_end = sql.find(") SELECT * FROM m ").expect("fence closes");
+        assert!(!sql[..fence_end].contains("LIMIT"));
+        assert!(count_events_sql(&q, false)
+            .sql()
+            .as_str()
+            .contains("tags @> ANY("));
+    }
+
     #[test]
     fn non_e_tag_query_is_not_fenced() {
         let q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
-        let qb = build_query_events_sql(&q);
+        let qb = build_query_events_sql(&q, Range::All, page_limit(&q));
         assert!(!qb.sql().as_str().contains("MATERIALIZED"));
+    }
+
+    /// Each pass bounds `created_at` with literals so Postgres prunes
+    /// partitions while planning: the recent pass on both sides, the older
+    /// pass below the floor. A `#p` read bounds both sides, so `events`
+    /// partitions are pruned at plan time too, while its `since`, `until`
+    /// and cursor binds stay on the mention row. An unsplit read carries no
+    /// literal bound.
+    #[test]
+    fn split_passes_bound_created_at_with_a_literal() {
+        let at = |m| chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, m, 1, 0, 0, 0).unwrap();
+        let split = crate::store::recent_pass::Split {
+            floor: at(10),
+            ceiling: Some(at(12)),
+            older: true,
+        };
+        let floor = "'2026-10-01T00:00:00Z'::timestamptz";
+        let ceiling = "'2026-12-01T00:00:00Z'::timestamptz";
+        let sql = |q: &EventQuery, range| {
+            build_query_events_sql(q, range, 7)
+                .sql()
+                .as_str()
+                .to_owned()
+        };
+        let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
+        q.kinds = Some(vec![9]);
+        let recent = sql(&q, Range::Recent(split));
+        for bound in [
+            format!(" AND created_at >= {floor}"),
+            format!(" AND created_at < {ceiling}"),
+        ] {
+            assert!(recent.contains(&bound), "{recent}");
+        }
+        let older = sql(&q, Range::Older(split.floor));
+        assert!(
+            older.contains(&format!(" AND created_at < {floor}")),
+            "{older}"
+        );
+        assert!(!older.contains(ceiling), "{older}");
+        let whole = sql(&q, Range::All);
+        assert!(!whole.contains("::timestamptz"), "{whole}");
+
+        q.p_tag_hex = Some("ab".repeat(32));
+        q.since = Some(at(11));
+        q.until = Some(at(11));
+        q.before_id = Some(vec![7; 32]);
+        let bounds = [
+            (Range::Recent(split), vec![(">=", floor), ("<", ceiling)]),
+            (Range::Older(split.floor), vec![("<", floor)]),
+        ];
+        for (range, ops) in bounds {
+            let mention = sql(&q, range);
+            for column in ["e.created_at", "m.event_created_at"] {
+                for &(op, lit) in &ops {
+                    let bound = format!(" AND {column} {op} {lit}");
+                    assert!(mention.contains(&bound), "{mention}");
+                }
+            }
+            for bind in [
+                "AND m.event_created_at >= $",
+                "AND m.event_created_at <= $",
+                " AND m.event_id > $",
+            ] {
+                assert!(mention.contains(bind), "{bind}: {mention}");
+            }
+            assert_no_bound_events_time(&mention);
+        }
+    }
+
+    /// A COUNT whose `since` is at or above the recent-pass floor adds the
+    /// recent pass's literal range, so Postgres prunes `events` partitions
+    /// while it plans. A `#p` count adds it on both sides of the join and
+    /// keeps its binds on the mention row. A COUNT with an older `since`, or
+    /// none, reads every partition and carries no literal.
+    #[test]
+    fn recent_since_count_bounds_created_at_with_a_literal() {
+        let now = Utc::now();
+        let lit = |at: chrono::DateTime<Utc>| {
+            format!("'{}'::timestamptz", at.format("%Y-%m-%dT%H:%M:%SZ"))
+        };
+        let floor = lit(crate::store::recent_pass::floor_at(now));
+        let ceiling = lit(crate::store::recent_pass::ceiling_at(now));
+        let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
+        q.kinds = Some(vec![9]);
+        for (p_tag, columns) in [
+            (false, vec!["created_at"]),
+            (true, vec!["e.created_at", "m.event_created_at"]),
+        ] {
+            q.p_tag_hex = p_tag.then(|| "ab".repeat(32));
+            q.since = Some(now - chrono::Duration::minutes(5));
+            let count = count_events_sql(&q, false).sql().as_str().to_owned();
+            for column in &columns {
+                for bound in [
+                    format!(" AND {column} >= {floor}"),
+                    format!(" AND {column} < {ceiling}"),
+                ] {
+                    assert!(count.contains(&bound), "{bound}: {count}");
+                }
+            }
+            if p_tag {
+                assert!(count.contains("AND m.event_created_at >= $"), "{count}");
+                assert_no_bound_events_time(&count);
+            }
+            for since in [None, Some(now - chrono::Duration::days(400))] {
+                q.since = since;
+                let count = count_events_sql(&q, false).sql().as_str().to_owned();
+                assert!(!count.contains("::timestamptz"), "{since:?}: {count}");
+            }
+        }
+    }
+
+    /// Which reads are split: page reads are; offset reads, lookups that
+    /// match a fixed row set and fetch-everything reads are not.
+    #[test]
+    fn recent_pass_skips_lookups() {
+        let now = Utc::now();
+        let base = || {
+            let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
+            q.kinds = Some(vec![9]);
+            q
+        };
+        assert!(recent_pass_split(&base(), now).is_some(), "page read");
+        let mut first_page = base();
+        first_page.offset = Some(0);
+        assert!(recent_pass_split(&first_page, now).is_some(), "offset 0");
+        type Narrow = fn(&mut EventQuery);
+        let lookups: [(&str, Narrow); 8] = [
+            ("offset", |q| q.offset = Some(1)),
+            ("ids", |q| q.ids = Some(vec![vec![0; 32]])),
+            ("e tags", |q| q.e_tags = Some(vec!["00".repeat(32)])),
+            ("a tags", |q| q.a_tags = Some(vec!["30175:00:x".into()])),
+            ("d tag", |q| q.d_tag = Some("x".into())),
+            ("d tags", |q| q.d_tags = Some(vec!["x".into()])),
+            ("artifact d tags", |q| {
+                q.d_tag_values = Some(vec!["x".into()])
+            }),
+            ("max limit", |q| q.max_limit = Some(10_000)),
+        ];
+        for (label, set) in lookups {
+            let mut q = base();
+            set(&mut q);
+            assert!(recent_pass_split(&q, now).is_none(), "{label}");
+        }
+    }
+
+    /// A `#p` read's SQL compares `e.created_at` to the mention key and to
+    /// the recent pass's literals, never to a bind. A `since`, `until` or
+    /// cursor bind on it as well lets the planner range-scan the community's
+    /// events in a short window once per mention row, instead of probing each
+    /// joined row by its key.
+    fn assert_no_bound_events_time(sql: &str) {
+        assert!(
+            sql.contains("AND e.created_at = m.event_created_at"),
+            "{sql}"
+        );
+        for op in [">=", "<=", "<", ">", "="] {
+            let test = format!("e.created_at {op} $");
+            assert!(!sql.contains(&test), "{test}: {sql}");
+        }
+        assert!(!sql.contains("(e.created_at"), "{sql}");
+    }
+
+    /// `#p` reads bind time bounds on the mention side only (runaway REQ):
+    /// the join carries the event's `created_at`, and `since` and `until`
+    /// bound `m.event_created_at` for both the page SELECT and the COUNT.
+    /// The SELECT also binds the keyset cursor on `m.event_id`; COUNT ignores
+    /// `before_id`, as on main. No bind bounds `e.created_at`.
+    #[test]
+    fn p_tag_query_bounds_mention_side_by_time() {
+        let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
+        q.p_tag_hex = Some("ab".repeat(32));
+        q.channel_id = Some(uuid::Uuid::nil());
+        q.since = Some(Utc::now());
+        q.until = Some(Utc::now());
+        q.before_id = Some(vec![7; 32]);
+        q.kinds = Some(vec![9]);
+        let select = build_query_events_sql(&q, Range::All, page_limit(&q))
+            .sql()
+            .as_str()
+            .to_owned();
+        let count = count_events_sql(&q, false).sql().as_str().to_owned();
+        for (label, sql) in [("select", &select), ("count", &count)] {
+            assert!(
+                sql.contains("AND e.created_at = m.event_created_at"),
+                "{label}: {sql}"
+            );
+            assert!(
+                sql.contains("AND m.event_created_at >= $"),
+                "{label}: {sql}"
+            );
+            assert!(
+                sql.contains("AND m.event_created_at <= $"),
+                "{label}: {sql}"
+            );
+            assert!(sql.contains("AND m.event_kind IN ($"), "{label}: {sql}");
+            assert_no_bound_events_time(sql);
+        }
+        assert!(
+            select.contains(" OR (m.event_created_at = $")
+                && select.contains(" AND m.event_id > $"),
+            "{select}"
+        );
+        assert!(
+            !count.contains("m.event_id > $"),
+            "COUNT has no cursor: {count}"
+        );
+
+        q.since = None;
+        q.before_id = None;
+        q.until = None;
+        q.kinds = None;
+        let unbounded = build_query_events_sql(&q, Range::All, page_limit(&q))
+            .sql()
+            .as_str()
+            .to_owned();
+        assert!(!unbounded.contains("m.event_created_at >="));
+        assert!(!unbounded.contains("m.event_created_at <="));
+        assert!(!unbounded.contains("m.event_kind"));
+    }
+
+    /// A multi-value `#d` read binds its values as one array, so the number of
+    /// values does not change the SQL text, in both the page SELECT and the
+    /// COUNT. One `IN ($n, …)` bind per value made a new statement (and a new
+    /// `pg_stat_statements` entry) for every arity.
+    #[test]
+    fn d_tag_sql_does_not_depend_on_value_count() {
+        let sql = |n: usize| {
+            let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
+            q.kinds = Some(vec![39000]);
+            q.pubkey = Some(vec![7; 32]);
+            q.d_tags = Some((0..n).map(|i| format!("d{i}")).collect());
+            (
+                build_query_events_sql(&q, Range::All, page_limit(&q))
+                    .sql()
+                    .as_str()
+                    .to_owned(),
+                count_events_sql(&q, false).sql().as_str().to_owned(),
+            )
+        };
+        let two = sql(2);
+        assert_eq!(two, sql(128));
+        for text in [&two.0, &two.1] {
+            assert!(text.contains("d_tag = ANY($"), "{text}");
+            assert!(!text.contains("d_tag IN ("), "{text}");
+        }
+    }
+
+    /// The channel scope is one array bind: a viewer's channel count must not
+    /// change the SQL text, or each count is its own statement that is planned
+    /// again on every call. Holds for the `#p` join and plain reads, for
+    /// access scope and explicit `#h`, in both the page SELECT and the COUNT.
+    /// A plain explicit `#h` page within the candidate budget unnests the
+    /// bind and reads each channel; over it, the page is the set read.
+    #[test]
+    fn channel_scope_sql_does_not_depend_on_channel_count() {
+        let sql = |p_tag: bool, include_global: bool, n: usize| {
+            let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
+            q.p_tag_hex = p_tag.then(|| "ab".repeat(32));
+            q.kinds = Some(vec![9]);
+            q.channel_ids = Some((0..n).map(|_| uuid::Uuid::new_v4()).collect());
+            q.channel_ids_include_global = include_global;
+            (
+                build_query_events_sql(&q, Range::All, page_limit(&q))
+                    .sql()
+                    .as_str()
+                    .to_owned(),
+                count_events_sql(&q, false).sql().as_str().to_owned(),
+            )
+        };
+        for p_tag in [true, false] {
+            for include_global in [true, false] {
+                let one = sql(p_tag, include_global, 1);
+                assert_eq!(one, sql(p_tag, include_global, 40));
+                let per_channel = !p_tag && !include_global;
+                assert_eq!(
+                    one.0.contains("unnest($") && one.0.contains("channel_id = c.ch"),
+                    per_channel,
+                    "{}",
+                    one.0
+                );
+                let set_reads = if per_channel {
+                    vec![&one.1]
+                } else {
+                    vec![&one.0, &one.1]
+                };
+                for text in set_reads {
+                    assert!(text.contains("channel_id = ANY($"), "{text}");
+                    assert!(!text.contains("channel_id IN ("), "{text}");
+                    assert_eq!(
+                        text.contains("channel_id IS NULL OR "),
+                        include_global,
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Only a plain explicit `#h` page within the candidate budget reads
+    /// channel by channel: global events, a `#p` join, a reference-tag fence, an
+    /// offset, an empty set or a set × limit over the budget keep their own
+    /// SQL.
+    #[test]
+    fn per_channel_scope_eligibility() {
+        let base = || EventQuery {
+            channel_ids: Some(vec![uuid::Uuid::new_v4(), uuid::Uuid::new_v4()]),
+            channel_ids_include_global: false,
+            ..EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()))
+        };
+        assert!(per_channel_scope(&base()).is_some());
+        let mut offset_zero = base();
+        offset_zero.offset = Some(0);
+        assert!(per_channel_scope(&offset_zero).is_some());
+        let at_budget = |channels: usize, limit: i64| EventQuery {
+            channel_ids: Some((0..channels).map(|_| uuid::Uuid::new_v4()).collect()),
+            limit: Some(limit),
+            ..base()
+        };
+        assert!(per_channel_scope(&at_budget(16, 512)).is_some());
+        assert!(per_channel_scope(&at_budget(17, 512)).is_none());
+        assert!(per_channel_scope(&at_budget(128, 500)).is_none());
+        // The clamped page limit counts, not the requested one.
+        assert!(per_channel_scope(&at_budget(8, 5_000)).is_some());
+        type Edit = fn(&mut EventQuery);
+        let others: [(&str, Edit); 6] = [
+            ("global", |q| q.channel_ids_include_global = true),
+            ("#p", |q| q.p_tag_hex = Some("ab".repeat(32))),
+            ("#e", |q| q.e_tags = Some(vec!["cd".repeat(32)])),
+            ("#a", |q| q.a_tags = Some(vec!["30175:cd:x".into()])),
+            ("offset", |q| q.offset = Some(1)),
+            ("empty", |q| q.channel_ids = Some(Vec::new())),
+        ];
+        for (label, set) in others {
+            let mut q = base();
+            set(&mut q);
+            assert!(per_channel_scope(&q).is_none(), "{label}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod scope_rejection_tests {
+    use super::*;
+
+    /// A closed pool: a call that gets past its scope check fails with a pool
+    /// error instead of reaching a later check.
+    async fn closed_db() -> Db {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy(&crate::test_support::database_url())
+            .expect("construct lazy pool");
+        pool.close().await;
+        Db::from_pool(pool)
+    }
+
+    /// A scope of the wrong kind or community is refused before any statement
+    /// runs, so no database is needed to pin it.
+    #[tokio::test]
+    async fn event_reads_reject_a_scope_that_does_not_fit() {
+        let db = closed_db().await;
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let other = CommunityId::from_uuid(Uuid::new_v4());
+        let query = EventQuery::for_community(community);
+
+        let err = db
+            .query_events(Scope::Community(other), &query)
+            .await
+            .expect_err("community mismatch");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = db
+            .count_events(Scope::Fleet, &query)
+            .await
+            .expect_err("fleet scope has no community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        // The scope must name the keys the query filters on, not just its
+        // community: a router would read the wrong channels otherwise.
+        let mut pinned = EventQuery::for_community(community);
+        pinned.channel_id = Some(Uuid::new_v4());
+        for scope in [
+            Scope::Community(community),
+            Scope::Home(community),
+            Scope::Channel(community, Uuid::new_v4()),
+        ] {
+            let err = db
+                .query_events(scope.clone(), &pinned)
+                .await
+                .expect_err("channel mismatch");
+            assert!(matches!(err, DbError::InvalidData(_)), "{scope:?}: {err:?}");
+        }
+        let err = db
+            .count_events(Scope::Home(community), &query)
+            .await
+            .expect_err("an unpinned query reads the whole community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = db
+            .get_event_by_id(Scope::Fleet, &[0u8; 32])
+            .await
+            .expect_err("fleet scope has no community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
+
+    #[test]
+    fn event_query_scope_names_the_keys_the_query_filters() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let channel = Uuid::new_v4();
+        let base = EventQuery::for_community(community);
+        assert_eq!(base.scope(), Scope::Community(community));
+
+        let mut q = base.clone();
+        q.channel_id = Some(channel);
+        assert_eq!(q.scope(), Scope::Channel(community, channel));
+
+        let mut q = base.clone();
+        q.global_only = true;
+        assert_eq!(q.scope(), Scope::Home(community));
+
+        let mut q = base.clone();
+        q.channel_ids = Some(vec![channel]);
+        assert_eq!(
+            q.scope(),
+            Scope::Channels(community, vec![channel, crate::HOME_CHANNEL_ID])
+        );
+        q.channel_ids_include_global = false;
+        assert_eq!(q.scope(), Scope::Channels(community, vec![channel]));
+
+        // A list that already names the home channel does not repeat it.
+        let mut q = base.clone();
+        q.channel_ids = Some(vec![crate::HOME_CHANNEL_ID, channel]);
+        assert_eq!(
+            q.scope(),
+            Scope::Channels(community, vec![crate::HOME_CHANNEL_ID, channel])
+        );
+    }
+
+    /// Writes refuse a scope that cannot own a row before they wait for a
+    /// connection.
+    #[tokio::test]
+    async fn event_writes_reject_a_scope_that_does_not_fit() {
+        let db = closed_db().await;
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let keys = nostr::Keys::generate();
+
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(30023), "")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let err = db
+            .replace_parameterized_event(Scope::User(community, keys.public_key()), &event, "d")
+            .await
+            .expect_err("a user scope cannot own a replaceable event");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = crate::runtime::insert_mentions(
+            db.pool(),
+            Scope::User(community, keys.public_key()),
+            &event,
+        )
+        .await
+        .expect_err("mention rows live in a channel or Home");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
+
+    /// An artifact is accepted in its own home channel only. A scope for any
+    /// other channel is refused before a transaction opens.
+    #[tokio::test]
+    async fn artifact_acceptance_rejects_a_scope_that_is_not_the_home() {
+        let db = closed_db().await;
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let keys = nostr::Keys::generate();
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(30023), "")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let env = buzz_core::artifact::ArtifactEnvelope {
+            id: Uuid::new_v4(),
+            home: Uuid::new_v4(),
+            artifact_type: "test".to_owned(),
+            op: buzz_core::artifact::ArtifactOp::Create,
+            prev: None,
+            root: None,
+        };
+
+        let err = db
+            .accept_artifact(
+                Scope::Channel(community, Uuid::new_v4()),
+                &event,
+                &env,
+                None,
+                &keys,
+            )
+            .await
+            .expect_err("a scope for another channel is not the artifact home");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
+
+    /// A thread window is read in the request's channel only. A scope for any
+    /// other channel is refused before a statement runs.
+    #[tokio::test]
+    async fn thread_window_rejects_a_scope_for_another_channel() {
+        let db = closed_db().await;
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let request = buzz_core::thread_window::Request {
+            channel: Uuid::new_v4(),
+            root: "00".repeat(32),
+            limit: 10,
+            depth: 1,
+            kinds: vec![9],
+            cursor: None,
+            include_aux: false,
+        };
+        let mut budget = crate::thread_window::ScanBudget::default();
+
+        let result = db
+            .get_thread_window_with_session(
+                Scope::Channel(community, Uuid::new_v4()),
+                &request,
+                &mut budget,
+            )
+            .await;
+        let Err(err) = result else {
+            panic!("a scope for another channel is not the request channel");
+        };
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
     }
 }
 
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use crate::test_support::ScratchDb;
     use nostr::{EventBuilder, Keys, Kind, Tag};
 
     const TEST_DB_URL: &str = "postgres://buzz:buzz_dev@localhost:5432/buzz"; // sadscan:disable np.postgres.1
@@ -2884,42 +4150,793 @@ mod postgres_tests {
             .expect("read prepared statements")
     }
 
-    /// A label or creator match must keep parameter-aware planning. A cached
-    /// generic plan ignores the label value and scans every group-state row in
-    /// the community instead of using the `tags` GIN index.
+    /// Label/creator matches and multi-value `#d` reads must keep
+    /// parameter-aware planning. A cached generic plan ignores the values: a
+    /// label match scans every group-state row in the community instead of
+    /// using the `tags` GIN index, and a `#d` read walks the author's
+    /// `created_at` index and reads every stored version of the kind. The `#d`
+    /// read still returns and counts exactly the requested addresses.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn tag_value_queries_are_not_cached_as_prepared_statements() {
+    async fn value_matched_queries_are_not_cached_as_prepared_statements() {
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let keys = Keys::generate();
+        let mut addressed = Vec::new();
+        for d in ["a", "b", "c"] {
+            let event = EventBuilder::new(Kind::Custom(30023), "")
+                .tags([Tag::parse(["d", d]).unwrap()])
+                .sign_with_keys(&keys)
+                .unwrap();
+            insert_event(&pool, community, &event, None)
+                .await
+                .expect("insert addressable event");
+            addressed.push((d, event.id));
+        }
         let mut conn = pool.acquire().await.expect("acquire");
-        sqlx::query("DEALLOCATE ALL")
-            .execute(&mut *conn)
+        // Clear SQLx's statement cache and Postgres's prepared statements
+        // together; a raw `DEALLOCATE ALL` would leave the client cache
+        // pointing at statements the server no longer has.
+        sqlx::Connection::clear_cached_statements(&mut *conn)
             .await
             .expect("clear prepared statements");
-        let mut q = EventQuery::for_community(community);
-        q.kinds = Some(vec![39000]);
-        q.tag_values = vec![("t".to_owned(), vec!["for-you".to_owned()])];
-        for _ in 0..6 {
-            query_events_on(&mut conn, &q).await.expect("label query");
-            count_events_on(&mut conn, &q).await.expect("label count");
-        }
-        assert_eq!(prepared_like(&mut conn, "%tags @> ANY(%").await, 0);
 
-        // Control: the same query without a tag match stays a cached statement,
-        // so the check above can see one.
-        q.tag_values.clear();
-        query_events_on(&mut conn, &q).await.expect("plain query");
+        let mut label = EventQuery::for_community(community);
+        label.kinds = Some(vec![39000]);
+        label.tag_values = vec![("t".to_owned(), vec!["for-you".to_owned()])];
+        let mut d_tags = EventQuery::for_community(community);
+        d_tags.kinds = Some(vec![30023]);
+        d_tags.pubkey = Some(keys.public_key().to_bytes().to_vec());
+        d_tags.d_tags = Some(vec!["a".to_owned(), "c".to_owned()]);
+        for (q, statement) in [(&label, "%tags @> ANY(%"), (&d_tags, "%d_tag = ANY(%")] {
+            for _ in 0..6 {
+                query_events_on(&mut conn, q, ReadDeadline::PerRead)
+                    .await
+                    .expect("value-matched query");
+                count_events_on(&mut conn, q, ReadDeadline::PerRead)
+                    .await
+                    .expect("value-matched count");
+            }
+            assert_eq!(prepared_like(&mut conn, statement).await, 0, "{statement}");
+        }
+
+        let mut page: Vec<_> = query_events_on(&mut conn, &d_tags, ReadDeadline::PerRead)
+            .await
+            .expect("d-tag page")
+            .into_iter()
+            .map(|stored| stored.event.id)
+            .collect();
+        page.sort();
+        let mut expected: Vec<_> = addressed
+            .iter()
+            .filter(|(d, _)| *d != "b")
+            .map(|(_, id)| *id)
+            .collect();
+        expected.sort();
+        assert_eq!(page, expected, "exactly the requested addresses");
+        assert_eq!(
+            count_events_on(&mut conn, &d_tags, ReadDeadline::PerRead)
+                .await
+                .expect("d-tag count"),
+            2
+        );
+
+        // Control: the same query without a value match stays a cached
+        // statement, so the checks above can see one.
+        label.tag_values.clear();
+        query_events_on(&mut conn, &label, ReadDeadline::PerRead)
+            .await
+            .expect("plain query");
         assert!(prepared_like(&mut conn, "%FROM events%").await > 0);
     }
 
-    /// Effective `statement_timeout` observed *inside* the e-tag deadline, and
+    /// Access-scoped `#p` reads for viewers with different channel counts
+    /// share one cached statement on a connection, so Postgres can keep its
+    /// plan instead of planning every read again. Every scope, empty included,
+    /// still returns and counts exactly its own rows.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn channel_scoped_mention_reads_share_one_prepared_statement() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let mut channels = Vec::new();
+        for _ in 0..3 {
+            channels.push(make_test_channel(&pool, community_uuid, None).await);
+        }
+        let mut conn = pool.acquire().await.expect("acquire");
+        // Clear SQLx's statement cache and Postgres's prepared statements
+        // together; a raw `DEALLOCATE ALL` would leave the client cache
+        // pointing at statements the server no longer has.
+        sqlx::Connection::clear_cached_statements(&mut *conn)
+            .await
+            .expect("clear prepared statements");
+        for n in 1..=channels.len() {
+            let q = EventQuery {
+                kinds: Some(vec![9]),
+                p_tag_hex: Some("ab".repeat(32)),
+                channel_ids: Some(channels[..n].to_vec()),
+                ..EventQuery::for_community(community)
+            };
+            query_events_on(&mut conn, &q, ReadDeadline::PerRead)
+                .await
+                .expect("mention read");
+        }
+        // Each read is a recent pass (empty here) and then the older pass: one
+        // statement of each, shared by every channel count.
+        assert_eq!(
+            prepared_like(&mut conn, "%JOIN event_mentions%").await,
+            2,
+            "one recent and one older statement for every channel count"
+        );
+        drop(conn);
+
+        // The array bind keeps each scope's rows: one mention of the target in
+        // each scoped channel, one global, and one in a channel no scope names.
+        let db = crate::Db::from_pool(pool.clone());
+        let author = Keys::generate();
+        let target = "ab".repeat(32);
+        let mention = |content: String| {
+            EventBuilder::new(Kind::Custom(9), content)
+                .tags([Tag::parse(["p", target.as_str()]).expect("p tag")])
+                .sign_with_keys(&author)
+                .expect("sign mention")
+        };
+        let mut in_channel = Vec::new();
+        for (i, channel) in channels.iter().enumerate() {
+            let event = mention(format!("in channel {i}"));
+            db.insert_event(Scope::Channel(community, *channel), &event)
+                .await
+                .expect("insert channel mention");
+            in_channel.push(event.id);
+        }
+        let global = mention("global".into());
+        db.insert_event(Scope::Home(community), &global)
+            .await
+            .expect("insert global mention");
+        let outside_channel = make_test_channel(&pool, community_uuid, None).await;
+        db.insert_event(
+            Scope::Channel(community, outside_channel),
+            &mention("outside".into()),
+        )
+        .await
+        .expect("insert out-of-scope mention");
+
+        for n in 0..=channels.len() {
+            for include_global in [true, false] {
+                let q = EventQuery {
+                    kinds: Some(vec![9]),
+                    p_tag_hex: Some(target.clone()),
+                    channel_ids: Some(channels[..n].to_vec()),
+                    channel_ids_include_global: include_global,
+                    ..EventQuery::for_community(community)
+                };
+                let mut expected = in_channel[..n].to_vec();
+                if include_global {
+                    expected.push(global.id);
+                }
+                expected.sort();
+                let mut page: Vec<_> = query_events(&pool, &q)
+                    .await
+                    .expect("mention page")
+                    .into_iter()
+                    .map(|stored| stored.event.id)
+                    .collect();
+                page.sort();
+                assert_eq!(
+                    page, expected,
+                    "{n} channels, include_global={include_global}: page"
+                );
+                assert_eq!(
+                    count_events(&pool, &q).await.expect("mention count"),
+                    expected.len() as i64,
+                    "{n} channels, include_global={include_global}: count"
+                );
+            }
+        }
+    }
+
+    /// An explicit channel set is read one channel at a time and returns the
+    /// set read's page: newest first across channels with id ties broken
+    /// ascending, one channel holding the whole page, other kinds and other
+    /// channels taking no slot, a repeated id read once, keyset cursors and
+    /// `since`, and older rows the recent pass leaves missing.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn per_channel_reads_match_the_set_read() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let mut channels = Vec::new();
+        for _ in 0..4 {
+            channels.push(make_test_channel(&pool, community_uuid, None).await);
+        }
+        let (busy, quiet, empty, outside) = (channels[0], channels[1], channels[2], channels[3]);
+        let author = Keys::generate();
+        let now = Utc::now().timestamp() as u64;
+        let floor = crate::store::recent_pass::floor_at(Utc::now()).timestamp() as u64;
+        let mut matching = Vec::new();
+        let mut insert = |channel: Uuid, kind: u16, at: u64, matches: bool| {
+            let event =
+                EventBuilder::new(Kind::Custom(kind), format!("{kind} at {at} in {channel}"))
+                    .custom_created_at(nostr::Timestamp::from(at))
+                    .sign_with_keys(&author)
+                    .expect("sign");
+            if matches {
+                matching.push((at, event.id));
+            }
+            (channel, event)
+        };
+        let mut events = Vec::new();
+        // The busy channel alone holds the newest five rows.
+        for i in 0..5 {
+            events.push(insert(busy, 9, now - 10 - i, true));
+        }
+        // Newer rows of another kind or another channel take no slot.
+        events.push(insert(busy, 7, now - 1, false));
+        events.push(insert(outside, 9, now - 2, false));
+        // A tie across channels, then older rows on both sides of the floor.
+        events.push(insert(busy, 9, now - 100, true));
+        events.push(insert(quiet, 9, now - 100, true));
+        events.push(insert(quiet, 9, now - 200, true));
+        events.push(insert(busy, 9, floor - 86_400, true));
+        events.push(insert(quiet, 9, floor - 2 * 86_400, true));
+        for (channel, event) in &events {
+            // Rows already in storage: the floor rejects the aged ones.
+            crate::test_support::insert_historical_event(&pool, community, event, *channel).await;
+        }
+        matching.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.as_bytes().cmp(b.1.as_bytes()))
+        });
+        let expected: Vec<_> = matching.iter().map(|(_, id)| *id).collect();
+
+        let mut conn = pool.acquire().await.expect("acquire");
+        sqlx::Connection::clear_cached_statements(&mut *conn)
+            .await
+            .expect("clear prepared statements");
+        let read = |limit: i64| EventQuery {
+            kinds: Some(vec![9]),
+            channel_ids: Some(vec![busy, quiet, empty, busy]),
+            channel_ids_include_global: false,
+            limit: Some(limit),
+            ..EventQuery::for_community(community)
+        };
+        let ids = |rows: Vec<StoredEvent>| rows.into_iter().map(|r| r.event.id).collect::<Vec<_>>();
+
+        for limit in 1..=expected.len() as i64 + 1 {
+            let page = query_events_on(&mut conn, &read(limit), ReadDeadline::PerRead)
+                .await
+                .expect("page");
+            let want = &expected[..expected.len().min(limit as usize)];
+            assert_eq!(ids(page), want, "limit {limit}");
+        }
+        assert!(
+            prepared_like(&mut conn, "%CROSS JOIN LATERAL%channel_id = c.ch%").await >= 1,
+            "the set was read per channel"
+        );
+        assert_eq!(
+            prepared_like(&mut conn, "%channel_id = ANY(%").await,
+            0,
+            "no set read ran"
+        );
+
+        // Keyset pages walk the same order, across the tie and the floor.
+        let first = query_events_on(&mut conn, &read(6), ReadDeadline::PerRead)
+            .await
+            .expect("first page");
+        let last = first.last().expect("full first page").clone();
+        let mut next = read(6);
+        next.until = Some(
+            DateTime::from_timestamp(last.event.created_at.as_secs() as i64, 0).expect("until"),
+        );
+        next.before_id = Some(last.event.id.as_bytes().to_vec());
+        let page = query_events_on(&mut conn, &next, ReadDeadline::PerRead)
+            .await
+            .expect("next page");
+        assert_eq!(ids(first), expected[..6]);
+        assert_eq!(ids(page), expected[6..]);
+
+        let mut since = read(10);
+        since.since = Some(DateTime::from_timestamp((now - 100) as i64, 0).expect("since"));
+        let page = query_events_on(&mut conn, &since, ReadDeadline::PerRead)
+            .await
+            .expect("since page");
+        assert_eq!(ids(page), expected[..7]);
+    }
+
+    /// The `events` partitions one pass of `q` over `range` locks, run in a
+    /// transaction of its own on `conn`, after checking that it returns
+    /// `rows` rows. Run it under `plan_cache_mode = force_generic_plan` to see
+    /// what a cached generic plan locks.
+    async fn locked_partitions(
+        conn: &mut sqlx::PgConnection,
+        q: &EventQuery,
+        range: Range,
+        rows: usize,
+    ) -> std::collections::BTreeSet<String> {
+        let mut tx = sqlx::Connection::begin(conn).await.expect("begin");
+        let mut qb = build_query_events_sql(q, range, 10);
+        let read = qb
+            .build()
+            .persistent(true)
+            .fetch_all(&mut *tx)
+            .await
+            .expect("pass");
+        assert_eq!(read.len(), rows, "the pass reads every row: {range:?}");
+        let locked: Vec<String> = sqlx::query_scalar(
+            "SELECT c.relname::text FROM pg_locks l \
+             JOIN pg_class c ON c.oid = l.relation \
+             JOIN pg_inherits i ON i.inhrelid = c.oid \
+             WHERE l.pid = pg_backend_pid() \
+               AND i.inhparent = 'events'::regclass",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .expect("locked partitions");
+        tx.rollback().await.expect("rollback");
+        locked.into_iter().collect()
+    }
+
+    /// The recent pass of a regular-kind read locks only the partitions
+    /// between its floor and ceiling, even as a cached generic plan. Without
+    /// the ceiling (a read that may match latest-state kinds) it also locks
+    /// the monthlies made ahead of time and the open-ended last partition.
+    /// Mutation: drop the ceiling from `Range::predicate`, or set it for
+    /// every split read → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn recent_pass_locks_only_the_partitions_below_its_ceiling() {
+        use crate::store::recent_pass::{ceiling_at, split_for};
+        let pool = setup_pool().await;
+        let db = crate::Db::from_pool(pool.clone());
+        // The layout a running relay keeps: dated monthlies through the
+        // months ahead, then an open-ended catch-all.
+        db.maintain_partitions(
+            crate::partition::PARTITION_MANAGER_MONTHS_AHEAD,
+            crate::partition::PartitionMaintenancePolicy {
+                create_enabled: true,
+                advance_enabled: true,
+            },
+        )
+        .await
+        .expect("maintain partitions");
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid, None).await;
+
+        let now = Utc::now();
+        let ceiled = split_for(now, Some(&[9]), None, None).expect("split");
+        let open = split_for(now, Some(&[9, 39002]), None, None).expect("split");
+        assert_eq!(ceiled.ceiling, Some(ceiling_at(now)));
+        assert_eq!(open.ceiling, None);
+
+        // One row at each edge of the ceiled range names its partitions.
+        let author = Keys::generate();
+        let mut expected = std::collections::BTreeSet::new();
+        let last = ceiling_at(now) - chrono::Duration::seconds(1);
+        for at in [ceiled.floor, now, last] {
+            let event = EventBuilder::new(Kind::Custom(9), format!("at {at}"))
+                .custom_created_at(nostr::Timestamp::from(at.timestamp() as u64))
+                .sign_with_keys(&author)
+                .expect("sign");
+            crate::test_support::insert_historical_event(&pool, community, &event, channel).await;
+            let partition: String =
+                sqlx::query_scalar("SELECT tableoid::regclass::text FROM events WHERE id = $1")
+                    .bind(event.id.as_bytes().to_vec())
+                    .fetch_one(&pool)
+                    .await
+                    .expect("partition");
+            expected.insert(partition);
+        }
+
+        let mut conn = pool.acquire().await.expect("acquire");
+        sqlx::query("SET plan_cache_mode = force_generic_plan")
+            .execute(&mut *conn)
+            .await
+            .expect("force generic plans");
+        let q = EventQuery {
+            kinds: Some(vec![9]),
+            channel_id: Some(channel),
+            ..EventQuery::for_community(community)
+        };
+        let ceiled_locks = locked_partitions(&mut conn, &q, Range::Recent(ceiled), 3).await;
+        assert_eq!(ceiled_locks, expected, "partitions below the ceiling");
+        let open_locks = locked_partitions(&mut conn, &q, Range::Recent(open), 3).await;
+        assert!(
+            open_locks.is_superset(&ceiled_locks) && open_locks.len() > ceiled_locks.len(),
+            "without the ceiling the pass also locks the later partitions: {open_locks:?}"
+        );
+    }
+
+    /// A read whose own `since` is at or above the floor, such as a `#p`
+    /// mention REQ from an agent reconnecting, is one recent pass: it returns
+    /// every matching row and runs no older pass. As a cached generic plan,
+    /// its literal floor and ceiling lock only the partitions between them,
+    /// where the `since` bind alone (the read whole) locks every partition.
+    /// Its COUNT locks only the same partitions.
+    /// Mutation: drop the `since` case from `split_for`, run the older pass
+    /// after it, or drop the literal range from `count_events_sql` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn since_bounded_mention_read_locks_only_recent_partitions() {
+        use crate::store::recent_pass::{ceiling_at, floor_at, next};
+        let pool = setup_pool().await;
+        let db = crate::Db::from_pool(pool.clone());
+        db.maintain_partitions(
+            crate::partition::PARTITION_MANAGER_MONTHS_AHEAD,
+            crate::partition::PartitionMaintenancePolicy {
+                create_enabled: true,
+                advance_enabled: true,
+            },
+        )
+        .await
+        .expect("maintain partitions");
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid, None).await;
+
+        // Mentions of the target at the floor, now and a second below the
+        // ceiling, newest first, and one the day before the floor.
+        let now = Utc::now();
+        let floor = floor_at(now);
+        let author = Keys::generate();
+        let target = "ab".repeat(32);
+        let mut recent = Vec::new();
+        let mut expected = std::collections::BTreeSet::new();
+        let last = ceiling_at(now) - chrono::Duration::seconds(1);
+        for at in [last, now, floor, floor - chrono::Duration::days(1)] {
+            let event = EventBuilder::new(Kind::Custom(9), format!("at {at}"))
+                .tags([Tag::parse(["p", target.as_str()]).expect("p tag")])
+                .custom_created_at(nostr::Timestamp::from(at.timestamp() as u64))
+                .sign_with_keys(&author)
+                .expect("sign");
+            crate::test_support::insert_historical_event(&pool, community, &event, channel).await;
+            if at >= floor {
+                recent.push(event.id);
+                let partition: String =
+                    sqlx::query_scalar("SELECT tableoid::regclass::text FROM events WHERE id = $1")
+                        .bind(event.id.as_bytes().to_vec())
+                        .fetch_one(&pool)
+                        .await
+                        .expect("partition");
+                expected.insert(partition);
+            }
+        }
+
+        let q = EventQuery {
+            kinds: Some(vec![9]),
+            p_tag_hex: Some(target.clone()),
+            since: Some(floor),
+            limit: Some(10),
+            ..EventQuery::for_community(community)
+        };
+        let split = recent_pass_split(&q, now).expect("a since-bounded read has a recent pass");
+        assert!(!split.older, "rows below `since` cannot match");
+        assert_eq!(next(Range::Recent(split), recent.len(), 10), None);
+
+        // The production read: every matching row, from exactly the recent
+        // pass's statement, so the lock checks below bind what it prepared.
+        let mut conn = pool.acquire().await.expect("acquire");
+        sqlx::Connection::clear_cached_statements(&mut *conn)
+            .await
+            .expect("clear prepared statements");
+        let page = query_events_on(&mut conn, &q, ReadDeadline::PerRead)
+            .await
+            .expect("mention page");
+        let ids: Vec<_> = page.into_iter().map(|r| r.event.id).collect();
+        assert_eq!(ids, recent);
+        let prepared: Vec<String> = sqlx::query_scalar(
+            "SELECT statement FROM pg_prepared_statements WHERE statement LIKE $1",
+        )
+        .bind("%JOIN event_mentions%")
+        .fetch_all(&mut *conn)
+        .await
+        .expect("read prepared statements");
+        let recent_pass = build_query_events_sql(&q, Range::Recent(split), 10)
+            .sql()
+            .as_str()
+            .to_owned();
+        assert_eq!(prepared, [recent_pass], "one pass, bounded by literals");
+
+        sqlx::query("SET plan_cache_mode = force_generic_plan")
+            .execute(&mut *conn)
+            .await
+            .expect("force generic plans");
+        let bounded = locked_partitions(&mut conn, &q, Range::Recent(split), recent.len()).await;
+        assert_eq!(
+            bounded, expected,
+            "partitions between the floor and ceiling"
+        );
+        let bind_only = locked_partitions(&mut conn, &q, Range::All, recent.len()).await;
+        let every: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_inherits WHERE inhparent = 'events'::regclass",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("partitions");
+        assert_eq!(
+            bind_only.len() as i64,
+            every,
+            "the `since` bind alone locks every partition: {bind_only:?}"
+        );
+
+        // The COUNT of the same read counts every matching row and, as a
+        // cached generic plan, locks only the same partitions.
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+        let count: i64 = count_events_sql(&q, false)
+            .build()
+            .persistent(true)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("count")
+            .try_get("cnt")
+            .expect("cnt");
+        assert_eq!(count, recent.len() as i64, "the count reads every row");
+        let counted: std::collections::BTreeSet<String> = sqlx::query_scalar(
+            "SELECT c.relname::text FROM pg_locks l \
+             JOIN pg_class c ON c.oid = l.relation \
+             JOIN pg_inherits i ON i.inhrelid = c.oid \
+             WHERE l.pid = pg_backend_pid() \
+               AND i.inhparent = 'events'::regclass",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .expect("locked partitions")
+        .into_iter()
+        .collect();
+        tx.rollback().await.expect("rollback");
+        assert_eq!(counted, expected, "the count's partitions");
+    }
+
+    /// A newest-first page read split at the floor returns the rows the
+    /// unsplit read returns: the recent pass alone when it fills the page,
+    /// otherwise followed by the older pass for just the missing rows.
+    /// Prepared statements show which passes ran.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn split_page_reads_match_the_unsplit_read() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid, None).await;
+        let author = Keys::generate();
+        let now = Utc::now().timestamp() as u64;
+        let floor = crate::store::recent_pass::floor_at(Utc::now()).timestamp() as u64;
+        // Three rows inside the recent window, two before it, newest first.
+        let mut newest_first = Vec::new();
+        for at in [
+            now - 10,
+            now - 20,
+            now - 30,
+            floor - 86_400,
+            floor - 2 * 86_400,
+        ] {
+            let event = EventBuilder::new(Kind::Custom(9), format!("at {at}"))
+                .custom_created_at(nostr::Timestamp::from(at))
+                .sign_with_keys(&author)
+                .expect("sign");
+            crate::test_support::insert_historical_event(&pool, community, &event, channel).await;
+            newest_first.push(event.id);
+        }
+
+        let mut conn = pool.acquire().await.expect("acquire");
+        sqlx::Connection::clear_cached_statements(&mut *conn)
+            .await
+            .expect("clear prepared statements");
+        let read = |limit: i64, offset: i64| EventQuery {
+            kinds: Some(vec![9]),
+            channel_id: Some(channel),
+            limit: Some(limit),
+            offset: Some(offset),
+            ..EventQuery::for_community(community)
+        };
+        let ids = |rows: Vec<StoredEvent>| rows.into_iter().map(|r| r.event.id).collect::<Vec<_>>();
+        // The recent pass of this kind:9 read also stops at the ceiling, so
+        // the older pass is told apart by its `<` bound at the floor.
+        let floor_lit =
+            crate::store::recent_pass::floor_at(Utc::now()).format("%Y-%m-%dT%H:%M:%SZ");
+        let ceiling_lit =
+            crate::store::recent_pass::ceiling_at(Utc::now()).format("%Y-%m-%dT%H:%M:%SZ");
+        let recent = &format!(
+            "%FROM events WHERE%created_at >= '{floor_lit}'::timestamptz \
+             AND created_at < '{ceiling_lit}'::timestamptz%"
+        );
+        let older = &format!("%FROM events WHERE%created_at < '{floor_lit}'::timestamptz%");
+        let all = "%FROM events WHERE%";
+
+        // Full recent page: answered by the recent pass alone.
+        let page = query_events_on(&mut conn, &read(3, 0), ReadDeadline::PerRead)
+            .await
+            .expect("recent page");
+        assert_eq!(ids(page), newest_first[..3]);
+        assert_eq!(prepared_like(&mut conn, recent).await, 1, "recent pass ran");
+        assert_eq!(prepared_like(&mut conn, all).await, 1, "nothing else ran");
+
+        // Short recent pages: the older pass adds only the missing rows.
+        for limit in [4, 5, 6] {
+            let page = query_events_on(&mut conn, &read(limit, 0), ReadDeadline::PerRead)
+                .await
+                .expect("split page");
+            let expected = &newest_first[..newest_first.len().min(limit as usize)];
+            assert_eq!(ids(page), expected, "limit {limit}");
+        }
+        assert_eq!(prepared_like(&mut conn, older).await, 1, "older pass ran");
+        assert_eq!(prepared_like(&mut conn, all).await, 2, "no unsplit read");
+
+        // An offset spans the floor, so the read is not split.
+        let page = query_events_on(&mut conn, &read(2, 1), ReadDeadline::PerRead)
+            .await
+            .expect("offset page");
+        assert_eq!(ids(page), newest_first[1..3]);
+        let page = query_events_on(&mut conn, &read(3, 2), ReadDeadline::PerRead)
+            .await
+            .expect("offset page across the floor");
+        assert_eq!(ids(page), newest_first[2..5]);
+        assert_eq!(prepared_like(&mut conn, all).await, 3, "unsplit read ran");
+
+        // A cursor below the floor is not split either: still exact.
+        let mut below = read(5, 0);
+        below.until = Some(DateTime::from_timestamp((floor - 1) as i64, 0).expect("until"));
+        let page = query_events_on(&mut conn, &below, ReadDeadline::PerRead)
+            .await
+            .expect("cursor page");
+        assert_eq!(ids(page), newest_first[3..]);
+
+        // A failed older pass fails the read; it never passes the recent rows
+        // off as a short page. Another session locks the partition of a row
+        // from before every dated monthly, which only the older pass plans
+        // (the recent rows' partition can hold rows below the floor too).
+        let ancient = EventBuilder::new(Kind::Custom(9), "ancient")
+            .custom_created_at(nostr::Timestamp::from(1_748_736_000)) // 2025-06-01
+            .sign_with_keys(&author)
+            .expect("sign");
+        crate::test_support::insert_historical_event(&pool, community, &ancient, channel).await;
+        let partition_of = |id: nostr::EventId| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT tableoid::regclass::text FROM events WHERE id = $1",
+                )
+                .bind(id.as_bytes().to_vec())
+                .fetch_one(&pool)
+                .await
+                .expect("partition")
+            }
+        };
+        let old_partition = partition_of(ancient.id).await;
+        assert_ne!(old_partition, partition_of(newest_first[0]).await);
+        let mut locker = pool.begin().await.expect("begin locker");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "LOCK TABLE {old_partition} IN ACCESS EXCLUSIVE MODE"
+        )))
+        .execute(&mut *locker)
+        .await
+        .expect("lock old partition");
+        sqlx::query("SET lock_timeout = '200ms'")
+            .execute(&mut *conn)
+            .await
+            .expect("set lock_timeout");
+        let page = query_events_on(&mut conn, &read(3, 0), ReadDeadline::PerRead)
+            .await
+            .expect("a full recent page never touches the old partition");
+        assert_eq!(ids(page), newest_first[..3]);
+        let failed = query_events_on(&mut conn, &read(5, 0), ReadDeadline::PerRead).await;
+        assert!(
+            failed.is_err(),
+            "a failed older pass must fail the read, got {:?} rows",
+            failed.map(|rows| rows.len())
+        );
+        locker.rollback().await.expect("release lock");
+        sqlx::query("RESET lock_timeout")
+            .execute(&mut *conn)
+            .await
+            .expect("reset lock_timeout");
+    }
+
+    /// The passes of a split read share one snapshot: a replacement that
+    /// commits between them neither drops the row it replaces nor shows the
+    /// row it adds. Both deadline modes open the read the same way.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn split_read_passes_share_one_snapshot() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        for deadline in [ReadDeadline::PerRead, ReadDeadline::Session] {
+            let channel = make_test_channel(&pool, community_uuid, None).await;
+            let q = EventQuery {
+                kinds: Some(vec![9]),
+                channel_id: Some(channel),
+                limit: Some(10),
+                ..EventQuery::for_community(community)
+            };
+            let (page, expected) = crate::test_support::replace_between_passes(
+                &pool,
+                community,
+                channel,
+                move |mut conn| async move {
+                    query_events_on(&mut conn, &q, deadline)
+                        .await
+                        .expect("split read")
+                        .into_iter()
+                        .map(|stored| stored.event.id)
+                        .collect::<Vec<_>>()
+                },
+            )
+            .await;
+            assert_eq!(page, expected, "{deadline:?}");
+        }
+    }
+
+    /// The statements of one read share its deadline: each after the first
+    /// runs under what the earlier ones left, and ending the read restores
+    /// the connection's own.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn read_statements_share_one_deadline() {
+        use sqlx::Connection as _;
+        let pool = setup_pool().await;
+        let timeout_ms = || {
+            sqlx::query(
+                "SELECT (EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval) \
+                 * 1000)::float8",
+            )
+        };
+        let full = READ_DEADLINE.as_millis() as f64;
+        for case in ["per read", "session", "inside a transaction"] {
+            let mut conn = pool.acquire().await.expect("acquire").detach();
+            let deadline = match case {
+                "session" => {
+                    tighten_session_read_statement_timeout(&mut conn)
+                        .await
+                        .expect("session deadline");
+                    ReadDeadline::Session
+                }
+                _ => ReadDeadline::PerRead,
+            };
+            let mut outer = None;
+            let conn: &mut sqlx::PgConnection = if case == "inside a transaction" {
+                outer = Some(conn.begin().await.expect("begin outer"));
+                outer.as_mut().expect("outer")
+            } else {
+                &mut conn
+            };
+            let before: String = sqlx::query_scalar("SHOW statement_timeout")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("show timeout");
+            let mut read = ReadTransaction::begin(&mut *conn, deadline)
+                .await
+                .expect("begin read");
+            let first: f64 = read.fetch(timeout_ms()).await.expect("first")[0].get(0);
+            let second: f64 = read.fetch(timeout_ms()).await.expect("second")[0].get(0);
+            read.finish().await.expect("finish");
+            assert_eq!(
+                first, full,
+                "{case}: the first statement gets the whole deadline"
+            );
+            assert!(
+                (1.0..full).contains(&second),
+                "{case}: the second gets what is left, got {second} ms"
+            );
+            let after: String = sqlx::query_scalar("SHOW statement_timeout")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("show timeout");
+            assert_eq!(after, before, "{case}: restored");
+            drop(outer);
+        }
+    }
+
+    /// Effective `statement_timeout` observed *inside* the read deadline, and
     /// the value restored on `conn` afterwards.
     async fn deadline_inside_and_after(conn: &mut sqlx::PgConnection) -> (String, String) {
         let mut qb = QueryBuilder::new("SELECT current_setting('statement_timeout')");
-        let rows = fetch_with_e_tag_deadline(conn, &mut qb)
-            .await
-            .expect("deadline read");
+        let rows =
+            fetch_with_read_deadline(conn, qb.build().persistent(true), ReadDeadline::PerRead)
+                .await
+                .expect("deadline read");
         let inside: String = rows[0].get(0);
         let after: String = sqlx::query_scalar("SHOW statement_timeout")
             .fetch_one(&mut *conn)
@@ -2939,6 +4956,7 @@ mod postgres_tests {
         let keys = Keys::generate();
         let now = nostr::Timestamp::now().as_secs();
         let target = "ab".repeat(32);
+        let address = format!("30175:{target}:persona");
         let insert = |kind: u16, tag: Vec<&str>, at: u64| {
             let event = EventBuilder::new(Kind::Custom(kind), "")
                 .tags([Tag::parse(tag).unwrap()])
@@ -2998,6 +5016,17 @@ mod postgres_tests {
                 },
             },
             Case {
+                label: "a tag shifted right",
+                kind: 7,
+                real: vec!["a", &address],
+                decoy: vec!["x", "a", &address],
+                query: {
+                    let mut q = EventQuery::for_community(community);
+                    q.a_tags = Some(vec![address.clone()]);
+                    q
+                },
+            },
+            Case {
                 label: "artifact d tag shifted right",
                 kind: artifact_kind,
                 real: vec!["d", "a1"],
@@ -3031,6 +5060,317 @@ mod postgres_tests {
         }
     }
 
+    /// A single-root `#e` read for channel messages is served from
+    /// `thread_metadata`: newest first, nested replies and both message kinds
+    /// included, deleted replies excluded, keyset pages exact, never a cached
+    /// statement. A message naming the root in a bare `e` tag has no thread
+    /// row, so it is omitted, while any read the route does not take (here,
+    /// one that also asks for reactions) still returns it.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn thread_reply_reads_use_thread_metadata() {
+        let pool = setup_pool().await;
+        let db = Db::from_pool(pool.clone());
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid, None).await;
+        let keys = Keys::generate();
+        // Inside the `created_at` floor (960 s) even with the later offsets.
+        let now = nostr::Timestamp::now().as_secs() - 600;
+        let h = channel.to_string();
+        let message = |kind: u16, tags: Vec<Vec<String>>, at: u64| {
+            EventBuilder::new(Kind::Custom(kind), "")
+                .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
+                .custom_created_at(nostr::Timestamp::from(at))
+                .sign_with_keys(&keys)
+                .unwrap()
+        };
+        let ts = |ev: &nostr::Event| {
+            DateTime::from_timestamp(ev.created_at.as_secs() as i64, 0).unwrap()
+        };
+
+        let root = message(9, vec![vec!["h".into(), h.clone()]], now);
+        insert_event(&pool, community, &root, Some(channel))
+            .await
+            .unwrap();
+        let root_hex = root.id.to_hex();
+        let root_id = root.id.as_bytes();
+
+        // A reply as ingest records one: `reply` names the parent (the root
+        // for a direct reply), and a nested reply also names the root.
+        let reply = |kind: u16, parent: Option<&nostr::Event>, at: u64| {
+            let mut tags = vec![vec!["h".into(), h.clone()]];
+            if parent.is_some() {
+                tags.push(vec![
+                    "e".into(),
+                    root_hex.clone(),
+                    String::new(),
+                    "root".into(),
+                ]);
+            }
+            tags.push(vec![
+                "e".into(),
+                parent.map_or(root_hex.clone(), |p| p.id.to_hex()),
+                String::new(),
+                "reply".into(),
+            ]);
+            message(kind, tags, at)
+        };
+        let mut expected = Vec::new();
+        let mut first = None;
+        for (i, kind) in [9, 40002, 9, 9, 9].into_iter().enumerate() {
+            let ev = reply(kind, None, now + 1 + i as u64);
+            db.insert_event_with_thread_metadata(
+                Scope::Channel(community, channel),
+                &ev,
+                Some(ThreadMetadataParams {
+                    event_id: ev.id.as_bytes(),
+                    event_created_at: ts(&ev),
+                    channel_id: channel,
+                    parent_event_id: Some(root_id),
+                    parent_event_created_at: Some(ts(&root)),
+                    root_event_id: Some(root_id),
+                    root_event_created_at: Some(ts(&root)),
+                    depth: 1,
+                    broadcast: false,
+                }),
+            )
+            .await
+            .unwrap();
+            expected.push(ev.id);
+            first.get_or_insert(ev);
+        }
+        let first = first.unwrap();
+        let nested = reply(9, Some(&first), now + 10);
+        db.insert_event_with_thread_metadata(
+            Scope::Channel(community, channel),
+            &nested,
+            Some(ThreadMetadataParams {
+                event_id: nested.id.as_bytes(),
+                event_created_at: ts(&nested),
+                channel_id: channel,
+                parent_event_id: Some(first.id.as_bytes()),
+                parent_event_created_at: Some(ts(&first)),
+                root_event_id: Some(root_id),
+                root_event_created_at: Some(ts(&root)),
+                depth: 2,
+                broadcast: false,
+            }),
+        )
+        .await
+        .unwrap();
+        expected.push(nested.id);
+        let deleted = reply(9, None, now + 11);
+        db.insert_event_with_thread_metadata(
+            Scope::Channel(community, channel),
+            &deleted,
+            Some(ThreadMetadataParams {
+                event_id: deleted.id.as_bytes(),
+                event_created_at: ts(&deleted),
+                channel_id: channel,
+                parent_event_id: Some(root_id),
+                parent_event_created_at: Some(ts(&root)),
+                root_event_id: Some(root_id),
+                root_event_created_at: Some(ts(&root)),
+                depth: 1,
+                broadcast: false,
+            }),
+        )
+        .await
+        .unwrap();
+        soft_delete_event_and_update_thread(
+            &pool,
+            community,
+            deleted.id.as_bytes(),
+            Some(root_id),
+            Some(root_id),
+        )
+        .await
+        .unwrap();
+        // Ingest records no thread row for a bare or a lone `root` e tag.
+        let mut unrecorded = Vec::new();
+        for (i, marker) in [None, Some("root")].into_iter().enumerate() {
+            let mut e = vec!["e".to_string(), root_hex.clone()];
+            if let Some(m) = marker {
+                e.extend([String::new(), m.into()]);
+            }
+            let ev = message(9, vec![vec!["h".into(), h.clone()], e], now + 12 + i as u64);
+            insert_event(&pool, community, &ev, Some(channel))
+                .await
+                .unwrap();
+            unrecorded.insert(0, ev.id);
+        }
+        expected.reverse();
+
+        let ids = |rows: Vec<StoredEvent>| rows.into_iter().map(|r| r.event.id).collect::<Vec<_>>();
+        let mut q = EventQuery::for_community(community);
+        q.channel_id = Some(channel);
+        q.kinds = Some(vec![9, 40002]);
+        q.e_tags = Some(vec![root_hex.clone()]);
+        q.limit = Some(100);
+        assert!(thread_reply_root(&q).is_some());
+        assert_eq!(ids(query_events(&pool, &q).await.unwrap()), expected);
+
+        let mut generic = q.clone();
+        generic.kinds = Some(vec![9, 40002, 7]);
+        assert!(thread_reply_root(&generic).is_none());
+        let with_unrecorded = [unrecorded, expected.clone()].concat();
+        assert_eq!(
+            ids(query_events(&pool, &generic).await.unwrap()),
+            with_unrecorded
+        );
+        // A COUNT fallback must see the same set as the SQL COUNT path.
+        let mut exact = q.clone();
+        exact.exact_match = true;
+        assert_eq!(
+            ids(query_events(&pool, &exact).await.unwrap()),
+            with_unrecorded
+        );
+
+        // The root has its depth-0 stub row yet is not a reply; P is.
+        let mut conn = pool.acquire().await.expect("acquire");
+        let stub: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM thread_metadata WHERE community_id = $1 AND event_id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(root_id.to_vec())
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(stub, 1, "ingest leaves a stub row for the root");
+        for (id, reply) in [(root_id, false), (first.id.as_bytes(), true)] {
+            let got = is_recorded_reply(&mut conn, &q, id, ReadDeadline::PerRead).await;
+            assert_eq!(got.unwrap(), reply);
+        }
+
+        // A nested parent's replies are recorded under the root, so reading
+        // them falls back to the generic path and still finds them.
+        let mut nested_parent = q.clone();
+        nested_parent.e_tags = Some(vec![first.id.to_hex()]);
+        assert!(thread_reply_root(&nested_parent).is_some());
+        assert_eq!(
+            ids(query_events(&pool, &nested_parent).await.unwrap()),
+            vec![nested.id]
+        );
+
+        // A legacy reply L, stored without its own thread row, gains a rootless
+        // stub when D replies to it. Its markers still make it a reply, so a
+        // read of L's replies falls back and finds D.
+        let legacy = message(
+            9,
+            vec![
+                vec!["h".into(), h.clone()],
+                vec!["e".into(), root_hex.clone(), String::new(), "reply".into()],
+            ],
+            now + 14,
+        );
+        insert_event(&pool, community, &legacy, Some(channel))
+            .await
+            .unwrap();
+        let d = reply(9, Some(&legacy), now + 15);
+        db.insert_event_with_thread_metadata(
+            Scope::Channel(community, channel),
+            &d,
+            Some(ThreadMetadataParams {
+                event_id: d.id.as_bytes(),
+                event_created_at: ts(&d),
+                channel_id: channel,
+                parent_event_id: Some(legacy.id.as_bytes()),
+                parent_event_created_at: Some(ts(&legacy)),
+                root_event_id: Some(root_id),
+                root_event_created_at: Some(ts(&root)),
+                depth: 2,
+                broadcast: false,
+            }),
+        )
+        .await
+        .unwrap();
+        expected.insert(0, d.id);
+        let got = is_recorded_reply(&mut conn, &q, legacy.id.as_bytes(), ReadDeadline::PerRead);
+        assert!(
+            got.await.unwrap(),
+            "a stubbed legacy reply is still a reply"
+        );
+        let mut legacy_parent = q.clone();
+        legacy_parent.e_tags = Some(vec![legacy.id.to_hex()]);
+        assert_eq!(
+            ids(query_events(&pool, &legacy_parent).await.unwrap()),
+            vec![d.id]
+        );
+
+        // Keyset pages of two cover the same order. The bound turns a lost
+        // cursor (the last row returned again) into a failure, not a hang.
+        let mut paged = Vec::new();
+        let mut page = q.clone();
+        page.limit = Some(2);
+        for _ in 0..expected.len() {
+            let rows = query_events(&pool, &page).await.unwrap();
+            let Some(last) = rows.last() else { break };
+            page.until =
+                Some(DateTime::from_timestamp(last.event.created_at.as_secs() as i64, 0).unwrap());
+            page.before_id = Some(last.event.id.as_bytes().to_vec());
+            paged.extend(ids(rows));
+        }
+        assert_eq!(paged, expected);
+
+        // Two replies in the same second, paged one at a time: the cursor's
+        // `id >` tiebreak moves the second page to the larger id.
+        let mut same_second = Vec::new();
+        for content in ["a", "b"] {
+            // Distinct content: same signer, tags and second would hash to
+            // one id, and the second insert would be a no-op.
+            let ev = EventBuilder::new(Kind::Custom(9), content)
+                .tags(reply(9, None, now + 20).tags.to_vec())
+                .custom_created_at(nostr::Timestamp::from(now + 20))
+                .sign_with_keys(&keys)
+                .unwrap();
+            let (_, inserted) = db
+                .insert_event_with_thread_metadata(
+                    Scope::Channel(community, channel),
+                    &ev,
+                    Some(ThreadMetadataParams {
+                        event_id: ev.id.as_bytes(),
+                        event_created_at: ts(&ev),
+                        channel_id: channel,
+                        parent_event_id: Some(root_id),
+                        parent_event_created_at: Some(ts(&root)),
+                        root_event_id: Some(root_id),
+                        root_event_created_at: Some(ts(&root)),
+                        depth: 1,
+                        broadcast: false,
+                    }),
+                )
+                .await
+                .unwrap();
+            assert!(inserted, "each same-second reply is a new row");
+            same_second.push(ev);
+        }
+        assert_ne!(same_second[0].id, same_second[1].id);
+        same_second.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
+        let mut page = q.clone();
+        page.limit = Some(1);
+        let first_page = ids(query_events(&pool, &page).await.unwrap());
+        assert_eq!(first_page, vec![same_second[0].id]);
+        page.until = Some(ts(&same_second[0]));
+        page.before_id = Some(same_second[0].id.as_bytes().to_vec());
+        assert!(thread_reply_root(&page).is_some());
+        assert_eq!(
+            ids(query_events(&pool, &page).await.unwrap()),
+            vec![same_second[1].id]
+        );
+
+        sqlx::Connection::clear_cached_statements(&mut *conn)
+            .await
+            .expect("clear prepared statements");
+        for _ in 0..6 {
+            query_events_on(&mut conn, &q, ReadDeadline::PerRead)
+                .await
+                .expect("thread read");
+        }
+        // The routed read is unnamed; the fixed-shape reply probe may be cached.
+        assert_eq!(prepared_like(&mut conn, "%tm.root_event_id = %").await, 0);
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn shared_gate_rejects_positional_decoy() {
@@ -3060,16 +5400,94 @@ mod postgres_tests {
         let mut q = EventQuery::for_community(community);
         q.kinds = Some(vec![kind as i32]);
         q.pubkey = Some(author.public_key().to_bytes().to_vec());
-        q.shared_gated_reader = Some(reader.public_key().to_bytes().to_vec());
+        q.reader = Some(reader.public_key().to_bytes().to_vec());
         q.limit = Some(1);
         let rows = query_events(&pool, &q).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].event.id.as_bytes().to_vec(), ids[0]);
     }
 
+    /// A reader's `limit: 1` mixed-kind read must return the victim's older
+    /// visible event, not an empty page from a newer author-only row (a
+    /// reminder, or a deletion whose `k` tag names one), with or without a
+    /// reader, while the author still reads and counts their own hidden row.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn e_tag_deadline_only_tightens_and_restores_timeout() {
+    async fn author_only_rows_filtered_before_limit() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let (victim, reader) = (Keys::generate(), Keys::generate());
+        let now = nostr::Timestamp::now().as_secs();
+        let profile = EventBuilder::new(Kind::Metadata, "{}")
+            .custom_created_at(nostr::Timestamp::from(now - 10))
+            .sign_with_keys(&victim)
+            .unwrap();
+        insert_event(&pool, community, &profile, None)
+            .await
+            .unwrap();
+        let (target, reminder_k) = ("ab".repeat(32), KIND_EVENT_REMINDER.to_string());
+        let hidden = [
+            (KIND_EVENT_REMINDER, vec![vec!["d", "r1"]]),
+            (
+                KIND_DELETION,
+                vec![vec!["e", target.as_str()], vec!["k", reminder_k.as_str()]],
+            ),
+        ];
+        for (i, (kind, tags)) in hidden.into_iter().enumerate() {
+            let event = EventBuilder::new(Kind::Custom(kind as u16), "")
+                .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
+                .custom_created_at(nostr::Timestamp::from(now - i as u64))
+                .sign_with_keys(&victim)
+                .unwrap();
+            insert_event(&pool, community, &event, None).await.unwrap();
+            let readers = [
+                (Some(&reader), profile.id),
+                (None, profile.id),
+                (Some(&victim), event.id),
+            ];
+            // Kindless filters must apply the clause too.
+            let kind_sets = [Some(vec![0, kind as i32]), None];
+            for ((as_reader, expected), kinds) in readers
+                .into_iter()
+                .flat_map(|r| kind_sets.clone().map(|ks| (r, ks)))
+            {
+                let mut q = EventQuery::for_community(community);
+                q.kinds = kinds;
+                q.pubkey = Some(victim.public_key().to_bytes().to_vec());
+                q.until = DateTime::from_timestamp((now - i as u64) as i64, 0);
+                q.reader = as_reader.map(|k| k.public_key().to_bytes().to_vec());
+                q.limit = Some(1);
+                let rows = query_events(&pool, &q).await.unwrap();
+                assert_eq!(rows.len(), 1, "kind {kind}");
+                assert_eq!(rows[0].event.id, expected, "kind {kind}");
+                q.limit = None;
+                let visible = if expected == profile.id { 1 } else { 2 };
+                assert_eq!(
+                    count_events(&pool, &q).await.unwrap(),
+                    visible,
+                    "kind {kind}"
+                );
+            }
+        }
+        // A `k` value out of position names no author-only kind, so it stays visible.
+        let decoy = EventBuilder::new(Kind::Custom(KIND_DELETION as u16), "")
+            .tags([Tag::parse(["meta", "k", reminder_k.as_str()]).unwrap()])
+            .custom_created_at(nostr::Timestamp::from(now + 1))
+            .sign_with_keys(&victim)
+            .unwrap();
+        insert_event(&pool, community, &decoy, None).await.unwrap();
+        let mut q = EventQuery::for_community(community);
+        q.kinds = Some(vec![0, KIND_DELETION as i32]);
+        q.pubkey = Some(victim.public_key().to_bytes().to_vec());
+        q.reader = Some(reader.public_key().to_bytes().to_vec());
+        q.limit = Some(1);
+        let rows = query_events(&pool, &q).await.unwrap();
+        assert_eq!(rows[0].event.id, decoy.id);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn read_deadline_only_tightens_and_restores_timeout() {
         let pool = setup_pool().await;
         // (operator setting, expected effective value inside the read)
         let cases = [("0", "20s"), ("5s", "5s"), ("1min", "20s")];
@@ -3105,7 +5523,7 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn e_tag_deadline_restores_timeout_after_error() {
+    async fn read_deadline_restores_timeout_after_error() {
         let pool = setup_pool().await;
         let mut conn = pool.acquire().await.expect("acquire");
         sqlx::query("SET statement_timeout = '1min'")
@@ -3114,7 +5532,12 @@ mod postgres_tests {
             .expect("set session timeout");
         // Autocommit connection (writer path).
         let mut qb = QueryBuilder::new("SELECT 1/0");
-        let err = fetch_with_e_tag_deadline(&mut conn, &mut qb).await;
+        let err = fetch_with_read_deadline(
+            &mut conn,
+            qb.build().persistent(true),
+            ReadDeadline::PerRead,
+        )
+        .await;
         assert!(err.is_err(), "division by zero must fail");
         let after: String = sqlx::query_scalar("SHOW statement_timeout")
             .fetch_one(&mut *conn)
@@ -3126,7 +5549,9 @@ mod postgres_tests {
         // the failed savepoint must roll back and leave the outer tx usable.
         let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
         let mut qb = QueryBuilder::new("SELECT 1/0");
-        let err = fetch_with_e_tag_deadline(&mut tx, &mut qb).await;
+        let err =
+            fetch_with_read_deadline(&mut tx, qb.build().persistent(true), ReadDeadline::PerRead)
+                .await;
         assert!(err.is_err(), "division by zero must fail");
         let after: String = sqlx::query_scalar("SHOW statement_timeout")
             .fetch_one(&mut *tx)
@@ -3140,12 +5565,56 @@ mod postgres_tests {
             .expect("reset");
     }
 
-    /// Pins the dispatch: an e-tag read through the production
+    /// Inside a replica read session's transaction, `ReadDeadline::Session`
+    /// skips the tighten (the reader pool installs the deadline at connect)
+    /// but still reads under a savepoint, so the read's locks end with it and
+    /// a later DDL on the replica is not blocked by an idle session.
+    /// `PerRead` in the same transaction still tightens.
+    /// Mutation: tighten for `Session`, or drop its savepoint → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn session_deadline_reads_skip_the_tighten_and_release_locks() {
+        let pool = setup_pool().await;
+        let mut tx = pool.begin().await.expect("begin session");
+        sqlx::query("SET LOCAL statement_timeout = '1min'")
+            .execute(&mut *tx)
+            .await
+            .expect("set session timeout");
+        let mut qb = QueryBuilder::new(
+            "SELECT current_setting('statement_timeout'), (SELECT count(*) FROM events)",
+        );
+        let rows =
+            fetch_with_read_deadline(&mut tx, qb.build().persistent(true), ReadDeadline::Session)
+                .await
+                .expect("session read");
+        let inside: String = rows[0].get(0);
+        assert_eq!(inside, "1min", "Session must not tighten");
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks \
+             WHERE pid = pg_backend_pid() AND relation = 'events'::regclass",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count locks");
+        assert_eq!(held, 0, "a Session read must release its locks");
+
+        let mut qb = QueryBuilder::new("SELECT current_setting('statement_timeout')");
+        let rows =
+            fetch_with_read_deadline(&mut tx, qb.build().persistent(true), ReadDeadline::PerRead)
+                .await
+                .expect("per-read read");
+        let inside: String = rows[0].get(0);
+        assert_eq!(inside, READ_STATEMENT_TIMEOUT, "PerRead tightens");
+        tx.rollback().await.expect("rollback");
+    }
+
+    /// Pins the dispatch: a plain (non-`#e`) read — the agent `#p` + `#h` +
+    /// `since` REQ shape that ran away on bb-public — through the production
     /// `query_events_on` is cancelled at the 20 s deadline even with the
     /// session timeout disabled, while `events` is locked. (Slow by design.)
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn e_tag_read_is_cancelled_at_deadline_when_timeout_disabled() {
+    async fn plain_read_is_cancelled_at_deadline_when_timeout_disabled() {
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let mut locker = pool.begin().await.expect("begin locker");
@@ -3160,11 +5629,14 @@ mod postgres_tests {
             .await
             .expect("disable timeout");
         let mut q = EventQuery::for_community(community);
-        q.e_tags = Some(vec!["00".repeat(32)]);
+        q.p_tag_hex = Some("ab".repeat(32));
+        q.channel_id = Some(Uuid::new_v4());
+        q.kinds = Some(vec![9]);
+        q.since = Some(Utc::now() - chrono::Duration::days(30));
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(40),
-            query_events_on(&mut conn, &q),
+            query_events_on(&mut conn, &q, ReadDeadline::PerRead),
         )
         .await
         .expect("deadline must fire before the 40 s guard");
@@ -3179,13 +5651,13 @@ mod postgres_tests {
             .expect("reset");
     }
 
-    /// Pins the dispatch: a COUNT with an e-tag filter through the production
+    /// Pins the dispatch: a plain (non-`#e`) COUNT through the production
     /// `count_events_on` is cancelled at the 20 s deadline even with the
     /// session timeout disabled, while `events` is locked. Connection and
     /// setting are restored afterwards. (Slow by design.)
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn count_events_cancels_at_e_tag_deadline_when_timeout_disabled() {
+    async fn count_events_cancels_at_read_deadline_when_timeout_disabled() {
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let mut locker = pool.begin().await.expect("begin locker");
@@ -3200,11 +5672,11 @@ mod postgres_tests {
             .await
             .expect("disable timeout");
         let mut q = EventQuery::for_community(community);
-        q.e_tags = Some(vec!["00".repeat(32)]);
+        q.kinds = Some(vec![9]);
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(40),
-            count_events_on(&mut conn, &q),
+            count_events_on(&mut conn, &q, ReadDeadline::PerRead),
         )
         .await
         .expect("deadline must fire before the 40 s guard");
@@ -3226,6 +5698,280 @@ mod postgres_tests {
             .expect("reset");
     }
 
+    /// The time-bounded `#p` join returns exactly the mentioned events in
+    /// the window, through the production mention insert, for both the page
+    /// and the COUNT, including the keyset cursor (`until` + `before_id`).
+    ///
+    /// Every bound sits exactly on a mentioned row's second, so an
+    /// off-by-one on the mention side (`>=`→`>` or `<=`→`<` in
+    /// `push_time_bounds`) drops a row and fails an assertion. The cursor
+    /// page includes a second mentioned event in the cursor's own second
+    /// whose id sorts after the cursor id, so the `(created_at, id)` cursor
+    /// on `m` must keep the same tiebreak as on `e`.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn p_tag_read_with_mention_bounds_keeps_results() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid, None).await;
+        let author = Keys::generate();
+        let mentioned = Keys::generate().public_key().to_hex();
+        let now = nostr::Timestamp::now().as_secs();
+        let at = |secs: u64| DateTime::from_timestamp(secs as i64, 0).unwrap();
+        let mut events = Vec::new();
+        for (i, created) in [now - 300, now - 200, now - 100, now - 100]
+            .into_iter()
+            .enumerate()
+        {
+            let event = EventBuilder::new(Kind::Custom(9), format!("mention {i}"))
+                .tags([Tag::parse(["p", &mentioned]).unwrap()])
+                .custom_created_at(nostr::Timestamp::from(created))
+                .sign_with_keys(&author)
+                .unwrap();
+            insert_event(&pool, community, &event, Some(channel))
+                .await
+                .unwrap();
+            crate::runtime::insert_mentions(
+                &pool,
+                crate::Scope::Channel(community, channel),
+                &event,
+            )
+            .await
+            .unwrap();
+            events.push((created, event.id.as_bytes().to_vec()));
+        }
+        // Production order: created_at DESC, id ASC. `newest` is the
+        // same-second pair at now-100; `newest[0]` becomes the cursor.
+        events.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let ids: Vec<Vec<u8>> = events.into_iter().map(|(_, id)| id).collect();
+        let (newest, mid, oldest) = (&ids[..2], &ids[2], &ids[3]);
+        let unmentioned = EventBuilder::new(Kind::Custom(9), "no mention")
+            .custom_created_at(nostr::Timestamp::from(now - 150))
+            .sign_with_keys(&author)
+            .unwrap();
+        insert_event(&pool, community, &unmentioned, Some(channel))
+            .await
+            .unwrap();
+
+        let read = |q: EventQuery| {
+            let pool = pool.clone();
+            async move {
+                let rows = query_events(&pool, &q).await.unwrap();
+                let count = count_events(&pool, &q).await.unwrap();
+                let ids: Vec<Vec<u8>> = rows
+                    .iter()
+                    .map(|row| row.event.id.as_bytes().to_vec())
+                    .collect();
+                (ids, count)
+            }
+        };
+        let mut q = EventQuery::for_community(community);
+        q.p_tag_hex = Some(mentioned.to_ascii_uppercase());
+        q.channel_id = Some(channel);
+        q.kinds = Some(vec![9]);
+
+        assert_eq!(read(q.clone()).await, (ids.clone(), 4), "unbounded");
+
+        // `since` exactly on `mid`'s second keeps it (inclusive).
+        q.since = Some(at(now - 200));
+        assert_eq!(
+            read(q.clone()).await,
+            (vec![newest[0].clone(), newest[1].clone(), mid.clone()], 3),
+            "since on a row's second"
+        );
+
+        // `since` == `until` on `mid`'s second keeps exactly `mid`.
+        q.until = Some(at(now - 200));
+        assert_eq!(
+            read(q.clone()).await,
+            (vec![mid.clone()], 1),
+            "window collapsed onto one row's second"
+        );
+
+        // Keyset cursor at the newest second: the same-second sibling after
+        // the cursor id must survive the mention-side `until` bound.
+        q.since = None;
+        q.until = Some(at(now - 100));
+        q.before_id = Some(newest[0].clone());
+        q.limit = Some(10);
+        let rows = query_events(&pool, &q).await.unwrap();
+        let page: Vec<Vec<u8>> = rows
+            .iter()
+            .map(|row| row.event.id.as_bytes().to_vec())
+            .collect();
+        assert_eq!(
+            page,
+            vec![newest[1].clone(), mid.clone(), oldest.clone()],
+            "cursor page keeps the same-second sibling"
+        );
+    }
+
+    /// A deep keyset page reads from the cursor, not from the channel head,
+    /// on both production history paths: `query_events_on` (`until` +
+    /// `before_id`) and the channel window. Paging the whole channel still
+    /// returns every row once, in order, across same-second ties.
+    ///
+    /// Without the redundant `created_at <= until` bound beside the keyset
+    /// `OR`, PostgreSQL walks the channel index from the newest row and
+    /// filters every row newer than the cursor, so the deep page reads about
+    /// as many rows as its depth.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn deep_keyset_pages_read_from_the_cursor() {
+        const ROWS: usize = 1_000;
+        const LIMIT: usize = 50;
+        const DEPTH: usize = 900;
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid, None).await;
+        let author = Keys::generate();
+        // Two rows per second, so pages break inside same-second ties.
+        let start = Utc::now().timestamp() as u64 - 3_600;
+        let mut expected = Vec::with_capacity(ROWS);
+        for i in 0..ROWS {
+            let event = EventBuilder::new(Kind::Custom(9), format!("history {i}"))
+                .custom_created_at(nostr::Timestamp::from(start + (i / 2) as u64))
+                .sign_with_keys(&author)
+                .expect("sign");
+            crate::test_support::insert_historical_event(&pool, community, &event, channel).await;
+            expected.push(event);
+        }
+        expected.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.as_bytes().cmp(b.id.as_bytes()))
+        });
+        let expected: Vec<_> = expected.into_iter().map(|e| (e.created_at, e.id)).collect();
+        let all: Vec<_> = expected.iter().map(|(_, id)| *id).collect();
+        sqlx::query("ANALYZE events")
+            .execute(&pool)
+            .await
+            .expect("analyze");
+        let at = |ts: nostr::Timestamp| {
+            DateTime::from_timestamp(ts.as_secs() as i64, 0).expect("timestamp")
+        };
+        let query = |cursor: Option<&(nostr::Timestamp, nostr::EventId)>| EventQuery {
+            channel_id: Some(channel),
+            kinds: Some(vec![9]),
+            limit: Some(LIMIT as i64),
+            until: cursor.map(|(ts, _)| at(*ts)),
+            before_id: cursor.map(|(_, id)| id.as_bytes().to_vec()),
+            ..EventQuery::for_community(community)
+        };
+        let ids = |rows: Vec<StoredEvent>| rows.into_iter().map(|r| r.event.id).collect::<Vec<_>>();
+        let want = &all[DEPTH..DEPTH + LIMIT];
+        let cursor = expected[DEPTH - 1];
+        let window_cursor = Some((at(cursor.0), cursor.1.as_bytes().to_vec()));
+
+        // Rows the `events` partitions served to this session's scans since
+        // the last call, flushed so the counters include the last statement.
+        async fn rows_read(conn: &mut sqlx::PgConnection) -> i64 {
+            sqlx::query("SELECT pg_stat_force_next_flush()")
+                .execute(&mut *conn)
+                .await
+                .expect("flush statistics");
+            sqlx::query("SELECT pg_stat_clear_snapshot()")
+                .execute(&mut *conn)
+                .await
+                .expect("clear statistics snapshot");
+            sqlx::query_scalar(
+                "SELECT COALESCE(sum(s.seq_tup_read + COALESCE(s.idx_tup_fetch, 0)), 0)::bigint \
+                 FROM pg_stat_user_tables s JOIN pg_inherits i ON i.inhrelid = s.relid \
+                 WHERE i.inhparent = 'events'::regclass",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .expect("events scan statistics")
+        }
+
+        // The deep page on a fresh session, so it runs with a custom plan.
+        // Sequential and bitmap scans are off so the planner takes the
+        // ordered index walk a large channel's LIMIT page uses; a small
+        // fixture otherwise reads the whole partition or a bitmap OR, which
+        // hides the missing range start.
+        let mut conn = pool.acquire().await.expect("acquire");
+        sqlx::Connection::clear_cached_statements(&mut *conn)
+            .await
+            .expect("clear prepared statements");
+        sqlx::raw_sql("SET enable_seqscan = off; SET enable_bitmapscan = off")
+            .execute(&mut *conn)
+            .await
+            .expect("pin the ordered index walk");
+        let before = rows_read(&mut conn).await;
+        let page = query_events_on(&mut conn, &query(Some(&cursor)), ReadDeadline::PerRead)
+            .await
+            .expect("deep events page");
+        let events_read = rows_read(&mut conn).await - before;
+        assert_eq!(ids(page), want, "deep events page");
+        let window = crate::thread::get_channel_window_on(
+            &mut conn,
+            community,
+            channel,
+            LIMIT as u32,
+            window_cursor,
+            Some(&[9]),
+            ReadDeadline::PerRead,
+        )
+        .await
+        .expect("deep window page");
+        let window_read = rows_read(&mut conn).await - before - events_read;
+        assert_eq!(
+            window
+                .rows
+                .into_iter()
+                .map(|r| r.stored_event.event.id)
+                .collect::<Vec<_>>(),
+            want,
+            "deep window page"
+        );
+        for (path, read) in [("events", events_read), ("window", window_read)] {
+            assert!(
+                read <= (3 * LIMIT) as i64,
+                "{path} page at depth {DEPTH} read {read} rows for {LIMIT}"
+            );
+        }
+        sqlx::raw_sql("RESET enable_seqscan; RESET enable_bitmapscan")
+            .execute(&mut *conn)
+            .await
+            .expect("reset planner settings");
+        drop(conn);
+
+        // Paging the whole channel returns every row once, in order.
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        loop {
+            let rows = query_events(&pool, &query(cursor.as_ref()))
+                .await
+                .expect("events page");
+            let Some(last) = rows.last() else { break };
+            cursor = Some((last.event.created_at, last.event.id));
+            paged.extend(ids(rows));
+        }
+        assert_eq!(paged, all, "every row once, in order");
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        loop {
+            let window = crate::thread::get_channel_window(
+                &pool,
+                community,
+                channel,
+                LIMIT as u32,
+                cursor,
+                Some(&[9]),
+            )
+            .await
+            .expect("window page");
+            paged.extend(window.rows.into_iter().map(|r| r.stored_event.event.id));
+            let Some(next) = window.next_cursor else {
+                break;
+            };
+            cursor = Some(next);
+        }
+        assert_eq!(paged, all, "every row once, in order");
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn event_insert_in_existing_transaction_rolls_back_with_caller() {
@@ -3236,7 +5982,7 @@ mod postgres_tests {
 
         let mut tx = crate::begin_community_event_write_transaction(
             &pool,
-            community,
+            crate::WriteScope::Community(community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await
@@ -3259,7 +6005,7 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn event_insert_ttl_trigger_handles_permanent_ephemeral_duplicate_and_activation_race() {
+    async fn event_insert_ttl_refresh_handles_permanent_ephemeral_duplicate_and_activation_race() {
         let pool = setup_pool().await;
         let community_uuid = make_test_community(&pool).await;
         let community = CommunityId::from_uuid(community_uuid);
@@ -3326,8 +6072,8 @@ mod postgres_tests {
 
         // Reproduce the blocked stale-prefetch ordering: ingest has already
         // observed a permanent channel, then TTL activation locks/updates the
-        // row before the event INSERT reaches its trigger. The trigger must
-        // wait and refresh from the later event after activation commits.
+        // row before the event INSERT reaches its pre-commit TTL refresh. The
+        // refresh must wait, then use the later event once activation commits.
         let racing = make_test_channel(&pool, community_uuid, None).await;
         let stale_ttl: Option<i32> = sqlx::query_scalar(
             "SELECT ttl_seconds FROM channels WHERE community_id = $1 AND id = $2",
@@ -3342,7 +6088,7 @@ mod postgres_tests {
         let mut activation = pool.begin().await.expect("begin TTL activation");
         // Model the repaired update_channel protocol (migration 0024): the
         // TTL transition holds the per-channel advisory key EXCLUSIVE, which
-        // is what the event trigger's shared acquisition now waits on.
+        // is what the event TTL refresh's shared acquisition waits on.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("buzz_channel_ttl:{community_uuid}:{racing}"))
             .execute(&mut *activation)
@@ -3367,7 +6113,7 @@ mod postgres_tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(
             !insert.is_finished(),
-            "event trigger must wait on TTL activation"
+            "event TTL refresh must wait on TTL activation"
         );
         activation.commit().await.expect("commit TTL activation");
         assert!(
@@ -3392,53 +6138,59 @@ mod postgres_tests {
         );
     }
 
-    /// T1a repair regression test (migration 0024): permanent-channel event
-    /// commits must not serialize on the channel row. The 0022 trigger took
-    /// `FOR UPDATE` on the channel tuple before testing `ttl_seconds`, so
-    /// concurrent commits into one hot permanent channel queued at commit
-    /// time (deferred trigger) — invisible to any single-connection test.
-    /// This holds N insert transactions at a barrier past their INSERTs,
-    /// then proves (a) while all N sit pre-commit, no transaction holds a
-    /// row-level lock on the channel tuple, and (b) all N commits succeed
-    /// with the channel row untouched (permanent ⇒ no deadline write).
+    /// T1a repair regression test (migration 0024, now app-side): commits of
+    /// permanent-channel events must not lock the channel row. The 0022
+    /// trigger took `FOR UPDATE` on the channel tuple before testing
+    /// `ttl_seconds`, so concurrent commits into one hot permanent channel
+    /// queued at commit time, which no single-connection test can see. The
+    /// refresh now runs in [`CommunityTx::commit`] as the last statement before
+    /// COMMIT.
+    ///
+    /// This inserts N events through the production admitted-transaction
+    /// path and holds every transaction at a barrier past its INSERT. It then
+    /// proves three things:
+    /// - (a) while all N are uncommitted, no transaction holds a row-level
+    ///   lock on the channel tuple;
+    /// - (b) while an external transaction holds `FOR SHARE` on the channel
+    ///   row, all N commits, and therefore their TTL refreshes, finish
+    ///   without blocking and without a counted refresh failure;
+    /// - (c) the permanent channel's deadline stays NULL.
+    ///
+    /// Mutation oracle: if the refresh takes `FOR UPDATE` on the channel row,
+    /// the commits queue behind the `FOR SHARE` holder. The join times out,
+    /// or a `lock_timeout` is counted as a refresh failure.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn permanent_channel_event_commits_do_not_lock_the_channel_row() {
         const N: usize = 8;
-        // setup_pool's default cap (10) covers N held transactions plus the
-        // pg_locks inspector connection.
+        // setup_pool's default cap (10) covers N held transactions, the
+        // FOR SHARE holder, and the pg_locks inspector connection.
         let pool = setup_pool().await;
         let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
         let channel = make_test_channel(&pool, community_uuid, None).await;
 
-        // Open N transactions, run the full event INSERT in each (the deferred
-        // trigger fires at COMMIT), and park them at a barrier.
+        // Open N admitted transactions, run the production event insert in
+        // each (the TTL refresh runs in `commit`), and park them at a barrier.
         let mut txs = Vec::new();
         for i in 0..N {
-            let mut tx = pool.begin().await.expect("begin insert txn");
-            let event = make_text_event(&format!("hot channel event {i}"));
-            sqlx::query(
-                "INSERT INTO events (community_id,id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id) \
-                 VALUES ($1,$2,$3,$4,9,$5,$6,$7,now(),$8)",
+            let mut tx = crate::begin_community_event_write_transaction(
+                &pool,
+                crate::WriteScope::Community(community),
+                crate::observability::WriterOperation::EventWrite,
             )
-            .bind(community_uuid)
-            .bind(event.id.as_bytes().as_slice())
-            .bind(event.pubkey.as_bytes().as_slice())
-            .bind(DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).unwrap())
-            .bind(serde_json::to_value(&event.tags).unwrap())
-            .bind(&event.content)
-            .bind(event.sig.serialize().as_slice())
-            .bind(channel)
-            .execute(&mut *tx)
             .await
-            .expect("insert event inside held txn");
+            .expect("begin admitted insert txn");
+            let event = make_text_event(&format!("hot channel event {i}"));
+            let (_, inserted) = insert_event_in_transaction(&mut tx, &event, Some(channel))
+                .await
+                .expect("insert event inside held txn");
+            assert!(inserted, "held txn {i} must insert its event");
             txs.push(tx);
         }
 
         // With all N transactions holding completed INSERTs, none may hold a
-        // row-level lock on the channels tuple. (The 0022 trigger would not
-        // have taken it yet either — it locks at COMMIT — so also verify the
-        // commit phase below completes without mutual blocking.)
+        // row-level lock on the channels tuple.
         let tuple_locks: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_locks l \
              JOIN pg_class c ON c.oid = l.relation \
@@ -3449,21 +6201,43 @@ mod postgres_tests {
         .expect("inspect pg_locks");
         assert_eq!(tuple_locks, 0, "no channel tuple locks while txns are held");
 
-        // Release all commits concurrently. Under 0022 these serialized on the
-        // channel row (each holding it across its WAL flush); under 0024 the
-        // shared advisory key admits them all. Join with a timeout so a
-        // regression fails fast instead of hanging the suite.
-        let commits = txs
-            .into_iter()
-            .map(|tx| tokio::spawn(async move { tx.commit().await }))
-            .collect::<Vec<_>>();
-        for c in commits {
-            tokio::time::timeout(std::time::Duration::from_secs(10), c)
+        // An external FOR SHARE holder conflicts with any FOR UPDATE / UPDATE
+        // row lock on the channel, so a refresh that locks the permanent row
+        // cannot complete while it is held.
+        let mut holder = pool.begin().await.expect("begin FOR SHARE holder");
+        sqlx::query("SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 FOR SHARE")
+            .bind(community_uuid)
+            .bind(channel)
+            .execute(&mut *holder)
+            .await
+            .expect("holder takes FOR SHARE on the channel row");
+
+        // Release all commits concurrently while the holder is open. Join with
+        // a timeout so a regression fails fast instead of hanging the suite.
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let commits = futures_util::future::join_all(txs.into_iter().map(CommunityTx::commit));
+            for result in tokio::time::timeout(std::time::Duration::from_secs(10), commits)
                 .await
-                .expect("concurrent permanent-channel commits must not block")
-                .expect("join commit task")
-                .expect("commit succeeds");
+                .expect("permanent-channel commits must not wait on the channel row")
+            {
+                result.expect("commit succeeds");
+            }
         }
+        holder.rollback().await.expect("release FOR SHARE holder");
+
+        let refresh_failures: Vec<_> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "buzz_db_channel_ttl_refresh_failures_total")
+            .collect();
+        assert!(
+            refresh_failures.is_empty(),
+            "permanent-channel refreshes must not fail: {refresh_failures:?}"
+        );
 
         let deadline: Option<DateTime<Utc>> = sqlx::query_scalar(
             "SELECT ttl_deadline FROM channels WHERE community_id = $1 AND id = $2",
@@ -3815,17 +6589,27 @@ mod postgres_tests {
 
         for (content, offset) in [("v1", 0), ("v2", 100)] {
             assert!(
-                db.replace_parameterized_event(community, &version(content, offset), d_tag, None)
-                    .await
-                    .expect("store project version")
-                    .1
+                db.replace_parameterized_event(
+                    Scope::Home(community),
+                    &version(content, offset),
+                    d_tag
+                )
+                .await
+                .expect("store project version")
+                .1
             );
         }
 
         // Tombstone timestamped between V1 and V2: it authorizes deleting V1,
         // never the newer head that replaced it.
         let stale_deleted = db
-            .soft_delete_by_coordinate(community, kind, &pubkey, d_tag, (base + 50) as i64)
+            .soft_delete_by_coordinate(
+                Scope::Community(community),
+                kind,
+                &pubkey,
+                d_tag,
+                (base + 50) as i64,
+            )
             .await
             .expect("stale coordinate delete");
         assert!(
@@ -3852,7 +6636,13 @@ mod postgres_tests {
 
         // A tombstone at or after the head's own timestamp still deletes it.
         let current_deleted = db
-            .soft_delete_by_coordinate(community, kind, &pubkey, d_tag, (base + 100) as i64)
+            .soft_delete_by_coordinate(
+                Scope::Community(community),
+                kind,
+                &pubkey,
+                d_tag,
+                (base + 100) as i64,
+            )
             .await
             .expect("current coordinate delete");
         assert!(
@@ -3901,7 +6691,7 @@ mod postgres_tests {
         let db = Db::from_pool(pool);
         let links = {
             let _guard = metrics::set_default_local_recorder(&recorder);
-            db.huddle_started_links(community, &[parent], &[session])
+            db.huddle_started_links(Scope::Channels(community, vec![parent]), &[session])
                 .await
         }
         .expect("batch huddle links");
@@ -4037,7 +6827,7 @@ mod postgres_tests {
         // Open the join transaction and acquire FOR SHARE.
         let mut tx = crate::begin_community_event_write_transaction(
             &pool,
-            community_id,
+            crate::WriteScope::Community(community_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await
@@ -4101,21 +6891,40 @@ mod postgres_tests {
 
     // ─── canvas CAS tests ─────────────────────────────────────────────────────
 
-    fn make_canvas_event_at(content: &str, created_at: u64) -> nostr::Event {
-        make_event_at(buzz_core::kind::KIND_CANVAS as u16, content, created_at)
+    fn make_canvas_event_at(base: u64, content: &str, created_at: u64) -> nostr::Event {
+        // Each test owns its fresh base; logical seconds and ties stay explicit.
+        make_event_at(
+            buzz_core::kind::KIND_CANVAS as u16,
+            content,
+            base + created_at,
+        )
     }
 
     /// Build two canvas events sharing `created_at`, returned `(lower, higher)`
     /// by event id. Regenerates until the ids differ (always, since keys differ)
     /// so tests can assert deterministic head ordering on the id tiebreak.
-    fn same_second_ordered_pair(created_at: u64) -> (nostr::Event, nostr::Event) {
-        let a = make_canvas_event_at("# A", created_at);
-        let b = make_canvas_event_at("# B", created_at);
+    fn same_second_ordered_pair(base: u64, created_at: u64) -> (nostr::Event, nostr::Event) {
+        let a = make_canvas_event_at(base, "# A", created_at);
+        let b = make_canvas_event_at(base, "# B", created_at);
         if a.id.as_bytes() <= b.id.as_bytes() {
             (a, b)
         } else {
             (b, a)
         }
+    }
+
+    #[test]
+    fn canvas_fixture_base_is_owned_by_each_test() {
+        let first_base = 1_700_000_000;
+        let second_base = first_base + crate::replica_fence::CREATED_AT_FLOOR_SECS as u64 * 2;
+        let first = make_canvas_event_at(first_base, "first test", 1000);
+        let second = make_canvas_event_at(second_base, "later test", 1000);
+        assert_eq!(first.created_at.as_secs(), first_base + 1000);
+        assert_eq!(second.created_at.as_secs(), second_base + 1000);
+        let (lower, higher) = same_second_ordered_pair(second_base, 1000);
+        assert_eq!(lower.created_at, higher.created_at);
+        assert_eq!(lower.created_at.as_secs(), second_base + 1000);
+        assert!(lower.id.as_bytes() < higher.id.as_bytes());
     }
 
     #[tokio::test]
@@ -4145,10 +6954,11 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_checked_expect_no_head_creates_first_canvas() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
-        let event = make_canvas_event_at("# First", 1000);
+        let event = make_canvas_event_at(canvas_base, "# First", 1000);
 
         let (_, status) = insert_canvas_head_checked(
             &pool,
@@ -4165,10 +6975,11 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_checked_expect_no_head_rejects_when_head_exists() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
-        let first = make_canvas_event_at("# First", 1000);
+        let first = make_canvas_event_at(canvas_base, "# First", 1000);
         insert_canvas_head_checked(
             &pool,
             community,
@@ -4179,7 +6990,7 @@ mod postgres_tests {
         .await
         .expect("first canvas");
 
-        let second = make_canvas_event_at("# Racing create", 1001);
+        let second = make_canvas_event_at(canvas_base, "# Racing create", 1001);
         let (_, status) = insert_canvas_head_checked(
             &pool,
             community,
@@ -4205,10 +7016,11 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_checked_expected_head_matches_and_advances() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
-        let first = make_canvas_event_at("# First", 1000);
+        let first = make_canvas_event_at(canvas_base, "# First", 1000);
         insert_canvas_head_checked(
             &pool,
             community,
@@ -4219,7 +7031,7 @@ mod postgres_tests {
         .await
         .expect("first canvas");
 
-        let second = make_canvas_event_at("# Second", 1001);
+        let second = make_canvas_event_at(canvas_base, "# Second", 1001);
         let head = first.id.as_bytes();
         let (_, status) = insert_canvas_head_checked(
             &pool,
@@ -4236,10 +7048,11 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_checked_expected_head_mismatch_rejects() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
-        let first = make_canvas_event_at("# First", 1000);
+        let first = make_canvas_event_at(canvas_base, "# First", 1000);
         insert_canvas_head_checked(
             &pool,
             community,
@@ -4250,7 +7063,7 @@ mod postgres_tests {
         .await
         .expect("first canvas");
 
-        let stale = make_canvas_event_at("# Stale edit", 1002);
+        let stale = make_canvas_event_at(canvas_base, "# Stale edit", 1002);
         let wrong_head = [0u8; 32];
         let (_, status) = insert_canvas_head_checked(
             &pool,
@@ -4267,10 +7080,11 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_checked_expected_head_missing_rejects() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
-        let event = make_canvas_event_at("# Edit with no head", 1000);
+        let event = make_canvas_event_at(canvas_base, "# Edit with no head", 1000);
         let some_head = [1u8; 32];
 
         let (_, status) = insert_canvas_head_checked(
@@ -4288,10 +7102,11 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_checked_replay_of_head_is_duplicate() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
-        let event = make_canvas_event_at("# First", 1000);
+        let event = make_canvas_event_at(canvas_base, "# First", 1000);
         insert_canvas_head_checked(
             &pool,
             community,
@@ -4323,10 +7138,11 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_checked_replay_skips_stale_precondition() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
-        let event = make_canvas_event_at("# First", 1000);
+        let event = make_canvas_event_at(canvas_base, "# First", 1000);
         insert_canvas_head_checked(
             &pool,
             community,
@@ -4358,11 +7174,12 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_checked_rejects_same_second_higher_id() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
 
-        let (lower, higher) = same_second_ordered_pair(1000);
+        let (lower, higher) = same_second_ordered_pair(canvas_base, 1000);
         insert_canvas_head_checked(
             &pool,
             community,
@@ -4401,11 +7218,12 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_checked_accepts_same_second_lower_id() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
 
-        let (lower, higher) = same_second_ordered_pair(1000);
+        let (lower, higher) = same_second_ordered_pair(canvas_base, 1000);
         // Seed the higher-id event as the head first.
         insert_canvas_head_checked(
             &pool,
@@ -4435,10 +7253,11 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_checked_rejects_behind_clock_writer() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
-        let head = make_canvas_event_at("# Head", 2000);
+        let head = make_canvas_event_at(canvas_base, "# Head", 2000);
         insert_canvas_head_checked(
             &pool,
             community,
@@ -4450,7 +7269,7 @@ mod postgres_tests {
         .expect("head at t=2000");
 
         // Writer's clock is behind — created_at earlier than head.
-        let behind = make_canvas_event_at("# Behind clock", 1100);
+        let behind = make_canvas_event_at(canvas_base, "# Behind clock", 1100);
         let (_, status) = insert_canvas_head_checked(
             &pool,
             community,
@@ -4534,12 +7353,13 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_checked_deleted_replay_returns_revision_mismatch() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
 
         // H: seed the initial head.
-        let head = make_canvas_event_at("# Head", 1000);
+        let head = make_canvas_event_at(canvas_base, "# Head", 1000);
         insert_canvas_head_checked(
             &pool,
             community,
@@ -4552,7 +7372,7 @@ mod postgres_tests {
         let head_id = head.id.to_bytes().to_vec();
 
         // A: insert a second revision.
-        let a = make_canvas_event_at("# A", 1001);
+        let a = make_canvas_event_at(canvas_base, "# A", 1001);
         insert_canvas_head_checked(
             &pool,
             community,
@@ -4657,11 +7477,12 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_checked_concurrent_authors_only_one_advances() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
 
-        let base = make_canvas_event_at("# Base", 1000);
+        let base = make_canvas_event_at(canvas_base, "# Base", 1000);
         insert_canvas_head_checked(
             &pool,
             community,
@@ -4686,8 +7507,8 @@ mod postgres_tests {
         // Both edits assert `base` as their head and are timestamped strictly
         // ahead of it (writer discipline), so neither trips SupersedeFailed —
         // only the advisory-lock serialization decides the winner.
-        let a = make_canvas_event_at("# Author A", 1001);
-        let b = make_canvas_event_at("# Author B", 1002);
+        let a = make_canvas_event_at(canvas_base, "# Author A", 1001);
+        let b = make_canvas_event_at(canvas_base, "# Author B", 1002);
 
         let (pool_a, pool_b) = (pool.clone(), pool.clone());
         let (id_a, id_b) = (base_id.clone(), base_id.clone());
@@ -4798,6 +7619,7 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_checked_concurrent_first_create_only_one_wins() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
@@ -4811,8 +7633,8 @@ mod postgres_tests {
             .await
             .expect("blocker acquires key");
 
-        let a = make_canvas_event_at("# First A", 1000);
-        let b = make_canvas_event_at("# First B", 1001);
+        let a = make_canvas_event_at(canvas_base, "# First A", 1000);
+        let b = make_canvas_event_at(canvas_base, "# First B", 1001);
 
         let (pool_a, pool_b) = (pool.clone(), pool.clone());
         let ta = tokio::spawn(async move {
@@ -4919,6 +7741,7 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn db_untagged_canvas_append_serializes_on_advisory_key() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let db = crate::Db::from_pool(pool.clone());
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
@@ -4932,9 +7755,9 @@ mod postgres_tests {
             .await
             .expect("holder acquires key");
 
-        let event = make_canvas_event_at("# Untagged", 1000);
+        let event = make_canvas_event_at(canvas_base, "# Untagged", 1000);
         let write_task = tokio::spawn(async move {
-            db.insert_event_with_thread_metadata(community, &event, Some(channel), None)
+            db.insert_event_with_thread_metadata(Scope::Channel(community, channel), &event, None)
                 .await
         });
 
@@ -4974,13 +7797,14 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn channel_head_canvas_deletion_serializes_on_advisory_key() {
+        let canvas_base = nostr::Timestamp::now().as_secs() - 1000;
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
         let channel = make_test_channel(&pool, community.as_uuid().to_owned(), None).await;
         let lock_key = canvas_lock_key(community, channel);
 
         // Insert a canvas event to delete.
-        let event = make_canvas_event_at("# To delete", 1000);
+        let event = make_canvas_event_at(canvas_base, "# To delete", 1000);
         insert_canvas_head_checked(
             &pool,
             community,
@@ -5045,37 +7869,6 @@ mod postgres_tests {
         );
     }
 
-    async fn admin_url() -> String {
-        crate::test_support::database_url()
-    }
-
-    async fn create_scratch_db(admin: &PgPool, prefix: &str) -> (PgPool, String) {
-        let name = format!("{}_{}", prefix, Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(admin)
-            .await
-            .expect("create scratch db");
-        let base = admin_url().await;
-        let idx = base.rfind('/').expect("db url has a path segment");
-        let scratch_url = format!("{}/{}", &base[..idx], name);
-        let pool = PgPool::connect(&scratch_url)
-            .await
-            .expect("connect scratch db");
-        crate::migration::run_migrations(&pool)
-            .await
-            .expect("migrate scratch db");
-        (pool, name)
-    }
-
-    async fn drop_scratch_db(admin: &PgPool, pool: PgPool, name: &str) {
-        pool.close().await;
-        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
-        )))
-        .execute(admin)
-        .await;
-    }
-
     fn make_mentioning_event(mentioned_hex: &str) -> nostr::Event {
         EventBuilder::new(Kind::Custom(9), "mentions someone")
             .tags(vec![Tag::parse(["p", mentioned_hex]).expect("p tag")])
@@ -5104,10 +7897,11 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn insert_event_mention_failure_rolls_back_the_event_insert() {
-        let admin = PgPool::connect(&admin_url().await)
-            .await
-            .expect("connect admin database");
-        let (scratch_pool, name) = create_scratch_db(&admin, "event_mention_rollback").await;
+        let (scratch_pool, _scratch) = ScratchDb::migrated(
+            &crate::test_support::database_url(),
+            "event_mention_rollback",
+        )
+        .await;
         install_mention_failure_injection(&scratch_pool).await;
 
         let db = Db::from_pool(scratch_pool.clone());
@@ -5116,7 +7910,7 @@ mod postgres_tests {
         let event = make_mentioning_event(&mentioned.public_key().to_hex());
 
         let error = db
-            .insert_event(community, &event, None)
+            .insert_event(Scope::Home(community), &event)
             .await
             .expect_err("mention-indexing failure must fail the whole event insert");
         assert!(
@@ -5135,8 +7929,6 @@ mod postgres_tests {
             persisted, 0,
             "event must not persist when mention indexing fails atomically"
         );
-
-        drop_scratch_db(&admin, scratch_pool, &name).await;
     }
 
     #[tokio::test]
@@ -5149,7 +7941,7 @@ mod postgres_tests {
         let event = make_mentioning_event(&mentioned.public_key().to_hex());
 
         let (stored, was_inserted) = db
-            .insert_event(community, &event, None)
+            .insert_event(Scope::Home(community), &event)
             .await
             .expect("insert event with mention");
         assert!(was_inserted);
@@ -5172,10 +7964,11 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn insert_event_with_thread_metadata_mention_failure_rolls_back_the_event_insert() {
-        let admin = PgPool::connect(&admin_url().await)
-            .await
-            .expect("connect admin database");
-        let (scratch_pool, name) = create_scratch_db(&admin, "event_thread_mention_rollback").await;
+        let (scratch_pool, _scratch) = ScratchDb::migrated(
+            &crate::test_support::database_url(),
+            "event_thread_mention_rollback",
+        )
+        .await;
         install_mention_failure_injection(&scratch_pool).await;
 
         let db = Db::from_pool(scratch_pool.clone());
@@ -5190,9 +7983,8 @@ mod postgres_tests {
 
         let error = db
             .insert_event_with_thread_metadata(
-                community,
+                Scope::Channel(community, channel),
                 &event,
-                Some(channel),
                 Some(ThreadMetadataParams {
                     event_id: event.id.as_bytes(),
                     event_created_at: event_ts,
@@ -5236,8 +8028,185 @@ mod postgres_tests {
             thread_meta_count, 0,
             "thread metadata must not persist when mention indexing fails atomically"
         );
+    }
 
-        drop_scratch_db(&admin, scratch_pool, &name).await;
+    async fn target_deleted_at(pool: &PgPool, community: Uuid, id: &[u8]) -> Option<DateTime<Utc>> {
+        sqlx::query_scalar("SELECT deleted_at FROM events WHERE community_id = $1 AND id = $2")
+            .bind(community)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read target deleted_at")
+    }
+
+    async fn event_count(pool: &PgPool, community: Uuid, id: &[u8]) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE community_id = $1 AND id = $2")
+            .bind(community)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("count event rows")
+    }
+
+    fn deletion_of(target: &nostr::Event) -> nostr::Event {
+        EventBuilder::new(Kind::Custom(5), "")
+            .tags(vec![Tag::parse(["e", &target.id.to_hex()]).expect("e tag")])
+            .sign_with_keys(&Keys::generate())
+            .expect("sign deletion")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn insert_deletion_event_target_failure_stores_nothing_and_resend_applies() {
+        let (pool, _scratch) = ScratchDb::migrated(
+            &crate::test_support::database_url(),
+            "deletion_target_rollback",
+        )
+        .await;
+        let db = Db::from_pool(pool.clone());
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid, None).await;
+
+        let reaction = make_event_with_kind_and_tags(7, vec![]);
+        db.insert_event(Scope::Channel(community, channel), &reaction)
+            .await
+            .expect("insert reaction");
+        let deletion = deletion_of(&reaction);
+        let targets = [DeletionTarget {
+            event_id: reaction.id.as_bytes(),
+            created_at: DateTime::from_timestamp(reaction.created_at.as_secs() as i64, 0)
+                .expect("target timestamp"),
+            parent_event_id: None,
+            root_event_id: None,
+        }];
+
+        sqlx::query(
+            "CREATE FUNCTION reject_test_soft_delete() RETURNS trigger AS $$ \
+             BEGIN RAISE EXCEPTION 'injected soft-delete failure'; END; \
+             $$ LANGUAGE plpgsql",
+        )
+        .execute(&pool)
+        .await
+        .expect("create failure function");
+        sqlx::query(
+            "CREATE TRIGGER reject_test_soft_delete BEFORE UPDATE ON events \
+             FOR EACH ROW WHEN (OLD.deleted_at IS NULL AND NEW.deleted_at IS NOT NULL) \
+             EXECUTE FUNCTION reject_test_soft_delete()",
+        )
+        .execute(&pool)
+        .await
+        .expect("install failure injection");
+
+        let error = db
+            .insert_deletion_event(
+                Scope::Channel(community, channel),
+                &deletion,
+                None,
+                &targets,
+                &nostr::Keys::generate(),
+            )
+            .await
+            .expect_err("a failed target soft-delete must fail the deletion");
+        assert!(
+            error.to_string().contains("injected soft-delete failure"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            event_count(&pool, community_uuid, deletion.id.as_bytes()).await,
+            0,
+            "the deletion must not be stored while its target stays live"
+        );
+        assert!(
+            target_deleted_at(&pool, community_uuid, reaction.id.as_bytes())
+                .await
+                .is_none(),
+            "the failed transaction must leave the target as it was"
+        );
+
+        sqlx::query("DROP TRIGGER reject_test_soft_delete ON events")
+            .execute(&pool)
+            .await
+            .expect("remove failure injection");
+        let (_, inserted, deleted, _) = db
+            .insert_deletion_event(
+                Scope::Channel(community, channel),
+                &deletion,
+                None,
+                &targets,
+                &nostr::Keys::generate(),
+            )
+            .await
+            .expect("resend after the failure clears");
+        assert!(inserted, "the resend stores the deletion");
+        assert_eq!(deleted, vec![true]);
+        assert!(
+            target_deleted_at(&pool, community_uuid, reaction.id.as_bytes())
+                .await
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn insert_deletion_event_resend_repairs_a_live_target() {
+        let pool = setup_pool().await;
+        let db = Db::from_pool(pool.clone());
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid, None).await;
+
+        let reaction = make_event_with_kind_and_tags(7, vec![]);
+        db.insert_event(Scope::Channel(community, channel), &reaction)
+            .await
+            .expect("insert reaction");
+        // A deletion stored by a write that never soft-deleted its target.
+        let deletion = deletion_of(&reaction);
+        db.insert_event(Scope::Channel(community, channel), &deletion)
+            .await
+            .expect("insert torn deletion");
+        let targets = [DeletionTarget {
+            event_id: reaction.id.as_bytes(),
+            created_at: DateTime::from_timestamp(reaction.created_at.as_secs() as i64, 0)
+                .expect("target timestamp"),
+            parent_event_id: None,
+            root_event_id: None,
+        }];
+
+        let (_, inserted, deleted, _) = db
+            .insert_deletion_event(
+                Scope::Channel(community, channel),
+                &deletion,
+                None,
+                &targets,
+                &nostr::Keys::generate(),
+            )
+            .await
+            .expect("resend the deletion");
+        assert!(!inserted, "the deletion was already stored");
+        assert_eq!(
+            deleted,
+            vec![true],
+            "the resend soft-deletes the live target"
+        );
+        assert!(
+            target_deleted_at(&pool, community_uuid, reaction.id.as_bytes())
+                .await
+                .is_some()
+        );
+
+        let (_, inserted, deleted, _) = db
+            .insert_deletion_event(
+                Scope::Channel(community, channel),
+                &deletion,
+                None,
+                &targets,
+                &nostr::Keys::generate(),
+            )
+            .await
+            .expect("resend again");
+        assert!(!inserted);
+        assert_eq!(deleted, vec![false], "an applied deletion changes nothing");
     }
 
     #[tokio::test]
@@ -5256,9 +8225,8 @@ mod postgres_tests {
 
         let (stored, was_inserted) = db
             .insert_event_with_thread_metadata(
-                community,
+                Scope::Channel(community, channel),
                 &event,
-                Some(channel),
                 Some(ThreadMetadataParams {
                     event_id: event.id.as_bytes(),
                     event_created_at: event_ts,

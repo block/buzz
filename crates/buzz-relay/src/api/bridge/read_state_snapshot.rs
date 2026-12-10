@@ -3,9 +3,13 @@
 
 use axum::{http::StatusCode, Json};
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 use serde_json::{json, Value};
 
 use crate::{api::api_error, state::AppState};
+
+/// Stable error for a stored event the relay cannot read back.
+const UNREADABLE: &str = "read_state_snapshot_unreadable";
 
 pub(super) fn requested(filters: &[Value]) -> bool {
     filters
@@ -33,13 +37,19 @@ pub(super) async fn query(
     }
     let snapshot = state
         .db
-        .read_state_snapshot(tenant.community(), author)
+        .read_state_snapshot(Scope::User(tenant.community(), *author))
         .await
         .map_err(|error| match error {
             buzz_db::DbError::ReadStateSnapshotTooLarge => api_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "read_state_snapshot exceeds event or byte limit; cannot prove complete",
             ),
+            // A stored event that cannot be read back fails every retry;
+            // clients may stop waiting for it, unlike a storage failure.
+            buzz_db::DbError::InvalidData(_) => {
+                tracing::error!(%error, "read-state snapshot unreadable");
+                api_error(StatusCode::SERVICE_UNAVAILABLE, UNREADABLE)
+            }
             _ => {
                 tracing::error!(%error, "read-state snapshot failed");
                 api_error(
@@ -65,6 +75,7 @@ mod postgres_tests {
         body::{to_bytes, Body},
         http::Request,
     };
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag};
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -107,7 +118,7 @@ mod postgres_tests {
         let host = format!("snapshot-{}.local", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .unwrap()
             .id;
@@ -170,8 +181,15 @@ mod postgres_tests {
 
         state
             .db
-            .add_relay_member(community, &key.public_key().to_hex(), "member", None)
+            .add_relay_member(
+                Scope::Home(community),
+                &key.public_key().to_hex(),
+                "member",
+                None,
+                &nostr::Keys::generate(),
+            )
             .await
+            .map(|write| write.outcome)
             .unwrap();
         // Dev headers must not bypass real auth even for an admitted member.
         assert_eq!(
@@ -208,7 +226,7 @@ mod postgres_tests {
         let other_host = format!("other-{}.local", uuid::Uuid::new_v4().simple());
         let other_community = state
             .db
-            .ensure_configured_community(&other_host)
+            .ensure_configured_community(Scope::Fleet, &other_host)
             .await
             .unwrap()
             .id;
@@ -218,7 +236,11 @@ mod postgres_tests {
             .unwrap();
         state
             .db
-            .replace_parameterized_event(community, &event, "unrelated-app-without-t-tag", None)
+            .replace_parameterized_event(
+                Scope::Home(community),
+                &event,
+                "unrelated-app-without-t-tag",
+            )
             .await
             .unwrap();
         let other_event = EventBuilder::new(Kind::Custom(30078), "other-author")
@@ -227,16 +249,15 @@ mod postgres_tests {
             .unwrap();
         state
             .db
-            .replace_parameterized_event(community, &other_event, "other", None)
+            .replace_parameterized_event(Scope::Home(community), &other_event, "other")
             .await
             .unwrap();
         state
             .db
             .replace_parameterized_event(
-                other_community,
+                Scope::Home(other_community),
                 &event,
                 "unrelated-app-without-t-tag",
-                None,
             )
             .await
             .unwrap();
@@ -248,15 +269,14 @@ mod postgres_tests {
         assert_eq!(body["community_id"], community.as_uuid().to_string());
         assert_eq!(body["pubkey"], key.public_key().to_hex());
         assert_eq!(body["events"], json!([event]));
-        let info = crate::nip11::nip11_document(&state, &host).await;
+        let info = crate::nip11::nip11_document(&state, &host).await.unwrap();
         assert_eq!(
             info.read_state_snapshot.as_ref().unwrap()["community_id"],
             body["community_id"]
         );
         assert!(crate::nip11::nip11_document(&state, "unmapped.invalid")
             .await
-            .read_state_snapshot
-            .is_none());
+            .is_err());
         let (_, other_body) = request(state.clone(), &other_host, Some(&key), filter(&key)).await;
         assert_eq!(
             other_body["community_id"],
@@ -306,7 +326,7 @@ mod postgres_tests {
             .unwrap();
         state
             .db
-            .replace_parameterized_event(community, &event, "fixture", None)
+            .replace_parameterized_event(Scope::Home(community), &event, "fixture")
             .await
             .unwrap();
         let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
@@ -324,6 +344,7 @@ mod postgres_tests {
             .unwrap();
             let (status, body) = request(state.clone(), &host, Some(&key), filter(&key)).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["error"], UNREADABLE);
             assert_ne!(body["complete"], true);
             assert!(body.get("events").is_none());
         }
@@ -339,6 +360,11 @@ mod postgres_tests {
             .await
             .unwrap();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        // A storage failure may pass, so it stays distinct from corruption.
+        assert_eq!(
+            body["error"],
+            "read_state_snapshot unavailable; cannot prove complete"
+        );
         assert_ne!(body["complete"], true);
     }
 
@@ -346,7 +372,7 @@ mod postgres_tests {
     #[ignore = "requires Postgres"]
     async fn read_state_snapshot_router_advertised_event_array_byte_boundary() {
         let (state, host, community, key) = setup().await;
-        let info = crate::nip11::nip11_document(&state, &host).await;
+        let info = crate::nip11::nip11_document(&state, &host).await.unwrap();
         let descriptor = info.read_state_snapshot.unwrap();
         let budget = descriptor["max_event_array_bytes"].as_u64().unwrap() as usize;
         assert_eq!(budget, buzz_db::read_state::MAX_SNAPSHOT_BYTES);
@@ -375,7 +401,7 @@ mod postgres_tests {
             );
             state
                 .db
-                .replace_parameterized_event(community, &event, "byte-boundary", None)
+                .replace_parameterized_event(Scope::Home(community), &event, "byte-boundary")
                 .await
                 .unwrap();
             let (status, body) = request(state.clone(), &host, Some(&key), filter(&key)).await;
@@ -409,7 +435,7 @@ mod postgres_tests {
                 .unwrap();
             state
                 .db
-                .insert_event(community, &event, None)
+                .insert_event(Scope::Home(community), &event)
                 .await
                 .unwrap();
         }

@@ -1,0 +1,903 @@
+//! Reader-pool warm floor and fence-proof bounds, against a real Postgres
+//! standing in for the replica (the scratch writer database doubles as the
+//! reader).
+
+use super::*;
+
+/// A `Db` whose writer and lazy reader both point at one scratch database,
+/// with the fence open so routed reads attempt the reader.
+async fn same_db_reader(prefix: &str, read_max: u32) -> (Db, ScratchDb) {
+    let (seed, scratch) = ScratchDb::migrated(&admin_url().await, prefix).await;
+    seed.close().await;
+    let mut db = Db::new(&DbConfig {
+        database_url: scratch.url().to_owned(),
+        read_database_url: Some(scratch.url().to_owned()),
+        max_connections: 4,
+        read_max_connections: Some(read_max),
+        ..DbConfig::default()
+    })
+    .await
+    .expect("connect Db with lazy reader");
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    db.set_replica_read_max_age_for_tests(Some(Duration::from_secs(30)));
+    (db, scratch)
+}
+
+/// Counters keyed by `(name, decision, reason)` labels, drained: each
+/// snapshot resets the recorder's counters to zero.
+fn drain_counters(
+    snapshotter: &Snapshotter,
+) -> std::collections::HashMap<(String, String, String), u64> {
+    snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter_map(|(key, _, _, value)| {
+            let DebugValue::Counter(n) = value else {
+                return None;
+            };
+            let labels: Vec<_> = key.key().labels().collect();
+            let get = |name: &str| {
+                labels
+                    .iter()
+                    .find(|l| l.key() == name)
+                    .map(|l| l.value().to_owned())
+                    .unwrap_or_default()
+            };
+            Some((
+                (key.key().name().to_owned(), get("decision"), get("reason")),
+                n,
+            ))
+        })
+        .collect()
+}
+
+/// `buzz_db_route_decision` counters keyed by `(decision, reason)`.
+fn route_reasons(snapshotter: &Snapshotter) -> std::collections::HashMap<(String, String), u64> {
+    drain_counters(snapshotter)
+        .into_iter()
+        .filter(|((name, ..), _)| name == "buzz_db_route_decision")
+        .map(|((_, decision, reason), n)| ((decision, reason), n))
+        .collect()
+}
+
+/// `buzz_db_reader_release_closed_total` counters keyed by `reason`.
+fn release_closes(snapshotter: &Snapshotter) -> std::collections::HashMap<String, u64> {
+    drain_counters(snapshotter)
+        .into_iter()
+        .filter(|((name, ..), _)| name == "buzz_db_reader_release_closed_total")
+        .map(|((_, _, reason), n)| (reason, n))
+        .collect()
+}
+
+/// The boot ping fills the reader pool to its warm floor, so a freshly
+/// started pod meets its first routed reads with established connections
+/// instead of dialing each one inside the 150ms reader acquire budget.
+/// Without the warm-up the ping leaves exactly one connection behind.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn reader_boot_ping_warms_pool_to_min_connections() {
+    let (db, _scratch) = same_db_reader("warm_r", 15).await;
+    let read_pool = db.read_pool.clone().expect("reader pool configured");
+    let target = Db::reader_min_connections(15, None);
+    assert_eq!(
+        target, 3,
+        "fixture needs a floor above the ping's one connection"
+    );
+    assert_eq!(
+        read_pool.size(),
+        0,
+        "lazy reader dials nothing before the ping"
+    );
+
+    db.read_pool_boot_ping_for_tests().await;
+
+    await_idle_floor(&read_pool, target).await;
+    // Settled at the floor and no further: hold briefly and re-check that
+    // maintenance does not keep dialing.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(read_pool.size(), target, "warm-up must stop at the floor");
+}
+
+/// After the boot ping the background warm pass opens the reader pool to its
+/// ceiling and releases every connection idle. Without the warm pass the pool
+/// stops at the floor; if the pass closed its connections instead of
+/// releasing them, `size` and `idle` never reach the ceiling together.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn reader_boot_ping_warms_pool_to_max_in_background() {
+    let max = 15;
+    let (mut db, scratch) = same_db_reader("warm_max", max).await;
+    // The production reader acquire budget (150ms) lets a dial on a loaded
+    // test host miss; this test is about the warm pass reaching the ceiling,
+    // so give each dial room.
+    db.read_pool = Some(
+        Db::read_pool_options(max)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_lazy_with(Db::reader_connect_options(
+                scratch.url().parse().expect("parse scratch url"),
+            )),
+    );
+    let read_pool = db.read_pool.clone().expect("reader pool configured");
+    assert!(
+        Db::reader_min_connections(max, None) < max,
+        "fixture needs a floor below the ceiling"
+    );
+
+    db.spawn_read_pool_boot_ping();
+
+    await_idle_floor(&read_pool, max).await;
+    // Settled at the ceiling and no further.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        read_pool.size(),
+        max,
+        "warm pass must stay within the ceiling"
+    );
+    assert_eq!(
+        read_pool.num_idle(),
+        max as usize,
+        "warmed connections stay idle"
+    );
+}
+
+/// At the production acquire budget, a reader that admits only some dials
+/// ends the warm pass bounded and partial, with no re-dialing. The pool is
+/// built by the production constructor, so each warm acquire, dial
+/// included, gets only [`Db::READER_ACQUIRE_TIMEOUT`]. The boot ping first
+/// fills the warm floor of 3, dialed outside that budget, and the proxy then
+/// stalls every later dial mid-handshake: the first wave of 5 holds the 3
+/// idle connections and its 2 dials miss, the second wave's 5 dials all
+/// miss, and that wave's lack of progress ends the pass after exactly 7
+/// dials. The pass needs no dial to beat the budget: on a loaded host every
+/// dial can miss it, which would end the pass after one empty wave.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn reader_warm_at_production_budget_ends_partial_when_dials_stall() {
+    let max = 15;
+    let (writer, scratch) = ScratchDb::migrated(&admin_url().await, "warm_stall").await;
+    let writer_options = writer.connect_options();
+    let (host, port) = (writer_options.get_host(), writer_options.get_port());
+    let proxy = crate::test_support::PausingProxy::spawn(host.to_owned(), port).await;
+    let scratch_url = scratch.url();
+    let proxied_url = scratch_url.replacen(
+        &format!("{host}:{port}"),
+        &format!("127.0.0.1:{}", proxy.port),
+        1,
+    );
+    assert_ne!(
+        proxied_url, scratch_url,
+        "reader url must route through the proxy"
+    );
+    let read_pool = Db::connect_read_pool(&DbConfig::default(), &proxied_url, max)
+        .expect("production reader pool");
+    assert!(
+        Db::read_pool_boot_ping_once(read_pool.clone(), Default::default()).await,
+        "boot ping must reach the reader"
+    );
+    await_idle_floor(&read_pool, 3).await;
+    let relayed = proxy.sessions();
+    proxy.stall_from(relayed);
+
+    let started = Instant::now();
+    let report = Db::warm_read_pool(&read_pool).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        (report.target, report.held, report.failed),
+        (max, 3, 7),
+        "one partial wave, then one wave that opens nothing"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "two waves at the production budget must end promptly: {elapsed:?}"
+    );
+    await_idle_floor(&read_pool, 3).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Counted after the settle: the proxy accepts on this runtime, so a dial
+    // that missed its budget can still be queued for accept when the pass ends.
+    assert_eq!(
+        proxy.sessions() - relayed,
+        7,
+        "the pass must stop dialing, and nothing re-dials after it"
+    );
+
+    read_pool.close().await;
+}
+
+/// A warm reader connection whose server stops answering (here: the
+/// heartbeat observation blocks behind an exclusive lock) must fail the
+/// routed read closed to the writer within the proof budget, not hang the
+/// request. Without a pre-acquire ping, the proof is the first round trip
+/// on the checkout and carries the liveness bound.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn routed_read_proof_times_out_to_writer_on_unresponsive_reader() {
+    let (db, scratch) = same_db_reader("proof_to", 5).await;
+    let read_pool = db.read_pool.clone().expect("reader pool configured");
+    db.read_pool_boot_ping_for_tests().await;
+    await_idle_floor(&read_pool, Db::reader_min_connections(5, None)).await;
+
+    let mut locker = sqlx::PgConnection::connect(scratch.url())
+        .await
+        .expect("connect locker");
+    sqlx::query("BEGIN").execute(&mut locker).await.unwrap();
+    sqlx::query("LOCK TABLE replica_heartbeat IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut locker)
+        .await
+        .expect("lock heartbeat");
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let query = EventQuery::for_community(CommunityId::from_uuid(Uuid::new_v4()));
+    let start = Instant::now();
+    let count = {
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            db.count_events_routed(query.scope(), "proof_timeout_probe", &query),
+        )
+        .await
+        .expect("routed read must not hang on an unresponsive reader")
+    }
+    .expect("writer fallback still answers the read");
+    let elapsed = start.elapsed();
+
+    assert_eq!(count, 0, "writer answered on an empty scratch database");
+    assert!(
+        elapsed >= Db::READER_PROOF_TIMEOUT && elapsed < Db::READER_PROOF_TIMEOUT * 3,
+        "fallback must wait out one proof budget ({}ms) and no more; took {}ms",
+        Db::READER_PROOF_TIMEOUT.as_millis(),
+        elapsed.as_millis()
+    );
+    let reasons = route_reasons(&snapshotter);
+    assert_eq!(
+        reasons.get(&("writer".to_owned(), "reader_proof_timeout".to_owned())),
+        Some(&1),
+        "unresponsive reader must fall back as writer/reader_proof_timeout; got {reasons:?}"
+    );
+
+    sqlx::query("ROLLBACK").execute(&mut locker).await.unwrap();
+    locker.close().await.ok();
+}
+
+/// With no pre-acquire ping, a warm reader connection killed server-side is
+/// handed out as-is; the routed read must still fail closed to the writer as
+/// `reader_validation_error` with no error reaching the caller.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn terminated_warm_reader_connection_fails_closed_to_writer() {
+    let admin = PgPool::connect(&admin_url().await)
+        .await
+        .expect("connect admin");
+    let (db, _scratch) = same_db_reader("term_r", 5).await;
+    let read_pool = db.read_pool.clone().expect("reader pool configured");
+    db.read_pool_boot_ping_for_tests().await;
+    await_idle_floor(&read_pool, 1).await;
+
+    let pid: i32 = {
+        let mut conn = read_pool.acquire().await.expect("warm reader connection");
+        sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("reader backend pid")
+    };
+    await_idle_floor(&read_pool, 1).await;
+    let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 5000)")
+        .bind(pid)
+        .fetch_one(&admin)
+        .await
+        .expect("terminate warm reader backend");
+    assert!(terminated, "warm reader backend must be terminated");
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let query = EventQuery::for_community(CommunityId::from_uuid(Uuid::new_v4()));
+    let count = {
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        db.count_events_routed(query.scope(), "terminated_reader_probe", &query)
+            .await
+    }
+    .expect("a dead reader connection must not surface as a client error");
+
+    assert_eq!(count, 0, "writer answered on an empty scratch database");
+    let reasons = route_reasons(&snapshotter);
+    assert_eq!(
+        reasons.get(&("writer".to_owned(), "reader_validation_error".to_owned())),
+        Some(&1),
+        "dead warm connection must fall back as writer/reader_validation_error; got {reasons:?}"
+    );
+}
+
+/// A proof that times out while its `BEGIN` is still in flight must not
+/// return the connection to the pool with a server-side transaction open.
+/// sqlx queues a `ROLLBACK` for a begin cancelled in flight
+/// (transact-rs/sqlx#4394), so the connection comes back clean and the
+/// reader pool's release check has nothing to close. Before that fix the
+/// release ping consumed the late `BEGIN` reply and only the release check
+/// kept the connection from returning `idle in transaction`. The database
+/// defaults to `REPEATABLE READ`, the isolation routed reads begin with, so
+/// the check can only see an open transaction because reader sessions pin
+/// their own default.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn proof_timeout_mid_begin_leaves_no_reader_transaction_open() {
+    let admin = PgPool::connect(&admin_url().await)
+        .await
+        .expect("connect admin");
+    let (writer, scratch) = ScratchDb::migrated(&admin_url().await, "proof_tx").await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER DATABASE \"{}\" SET default_transaction_isolation = 'repeatable read'",
+        scratch.name()
+    )))
+    .execute(&admin)
+    .await
+    .expect("default the scratch database to repeatable read");
+    let writer_options = writer.connect_options();
+    let proxy = crate::test_support::PausingProxy::spawn(
+        writer_options.get_host().to_owned(),
+        writer_options.get_port(),
+    )
+    .await;
+    let read_pool = Db::read_pool_options(5).connect_lazy_with(Db::reader_connect_options(
+        (*writer_options).clone().host("127.0.0.1").port(proxy.port),
+    ));
+    let mut db = Db::from_pools(writer.clone(), read_pool.clone());
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    db.set_replica_read_max_age_for_tests(Some(Duration::from_secs(30)));
+    // Primes the Aurora capability cache, so `BEGIN` is the proof's first
+    // round trip, and warms the floor the routed read will check out.
+    db.read_pool_boot_ping_for_tests().await;
+    await_idle_floor(&read_pool, 1).await;
+
+    proxy.set_paused(true);
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let query = EventQuery::for_community(CommunityId::from_uuid(Uuid::new_v4()));
+    // Held until the release check has run: sqlx runs it in a task spawned
+    // on this (current-thread) runtime.
+    let guard = metrics::set_default_local_recorder(&recorder);
+    let count = db
+        .count_events_routed(query.scope(), "proof_mid_begin_probe", &query)
+        .await
+        .expect("writer fallback answers while the reader is paused");
+    assert_eq!(count, 0, "writer answered on an empty scratch database");
+    let reasons = route_reasons(&snapshotter);
+    assert_eq!(
+        reasons.get(&("writer".to_owned(), "reader_proof_timeout".to_owned())),
+        Some(&1),
+        "paused reader must fall back as writer/reader_proof_timeout; got {reasons:?}"
+    );
+
+    proxy.set_paused(false);
+    await_idle_floor(&read_pool, 1).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let open: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = $1 AND state = 'idle in transaction'",
+        )
+        .bind(scratch.name())
+        .fetch_one(&admin)
+        .await
+        .expect("read pg_stat_activity");
+        if open == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{open} reader connection(s) returned to the pool idle in transaction"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(guard);
+    let closes = release_closes(&snapshotter);
+    assert_eq!(
+        closes.get("open_transaction"),
+        None,
+        "sqlx must roll back the cancelled BEGIN before the release check runs; got {closes:?}"
+    );
+
+    read_pool.close().await;
+}
+
+/// A reader failover whose old sockets stop answering without closing must
+/// not strand the reader pool. Each stalled warm connection costs one routed
+/// read a proof timeout; once the release check gives up on those sockets,
+/// their slots are freed and routed reads reach the reader again through
+/// new connections, instead of falling back to the writer (or, for history
+/// reads on the saturated pool, being rejected) until the kernel gives up on
+/// the old sockets.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn stalled_reader_sessions_release_their_slots_for_new_connections() {
+    let (writer, _writer_db) = ScratchDb::migrated(&admin_url().await, "stall_r").await;
+    let writer_options = writer.connect_options();
+    let proxy = crate::test_support::PausingProxy::spawn(
+        writer_options.get_host().to_owned(),
+        writer_options.get_port(),
+    )
+    .await;
+    // Floor 1, ceiling 2: both slots end up on stalled sessions.
+    let read_pool = Db::read_pool_options(2).connect_lazy_with(Db::reader_connect_options(
+        (*writer_options).clone().host("127.0.0.1").port(proxy.port),
+    ));
+    let mut db = Db::from_pools(writer.clone(), read_pool.clone());
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    db.set_replica_read_max_age_for_tests(Some(Duration::from_secs(30)));
+    db.read_pool_boot_ping_for_tests().await;
+    await_idle_floor(&read_pool, 1).await;
+    {
+        let first = read_pool.acquire().await.expect("first warm connection");
+        // The floor maintenance stops at one, so the second slot is a cold
+        // dial inside the 150ms acquire budget, which a loaded runner can
+        // outlast. Warm-up is not under test; the stall below is.
+        let second = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match read_pool.acquire().await {
+                    Err(sqlx::Error::PoolTimedOut) => continue,
+                    connection => break connection,
+                }
+            }
+        })
+        .await
+        .expect("second reader connects within 5s")
+        .expect("second warm connection");
+        drop((first, second));
+    }
+    await_idle_floor(&read_pool, 2).await;
+
+    proxy.stall_established();
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let query = EventQuery::for_community(CommunityId::from_uuid(Uuid::new_v4()));
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    for _ in 0..2 {
+        db.count_events_routed(query.scope(), "stalled_reader_probe", &query)
+            .await
+            .expect("writer fallback answers while the reader is stalled");
+    }
+    let reasons = route_reasons(&snapshotter);
+    assert_eq!(
+        reasons.get(&("writer".to_owned(), "reader_proof_timeout".to_owned())),
+        Some(&2),
+        "each stalled warm connection must cost one proof timeout; got {reasons:?}"
+    );
+
+    // The 5s release bound plus slack, as a literal so a loosened bound
+    // fails here. Snapshots drain the recorder, so totals accumulate.
+    let stalled_at = Instant::now();
+    let bound = Duration::from_secs(8);
+    let mut totals = std::collections::HashMap::<(String, String, String), u64>::new();
+    let served_by_reader = |totals: &std::collections::HashMap<(String, String, String), u64>| {
+        totals
+            .iter()
+            .filter(|((name, decision, _), _)| {
+                name == "buzz_db_route_decision" && decision == "replica"
+            })
+            .map(|(_, n)| n)
+            .sum::<u64>()
+    };
+    loop {
+        // While both slots sit in the release check the reader pool is
+        // saturated, so a history read is rejected as retryable rather than
+        // moved to the writer; the caller retries, as a client would.
+        match db
+            .count_events_routed(query.scope(), "stalled_reader_probe", &query)
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if matches!(e.driver(), Some(sqlx::Error::PoolTimedOut)) => {}
+            Err(e) => panic!("routed read answers or is rejected as retryable: {e:?}"),
+        }
+        for (key, n) in drain_counters(&snapshotter) {
+            *totals.entry(key).or_default() += n;
+        }
+        if served_by_reader(&totals) > 0 {
+            break;
+        }
+        assert!(
+            stalled_at.elapsed() < bound,
+            "routed reads never reached the reader through a new connection within {bound:?}; \
+             size={} idle={} counters={totals:?}",
+            read_pool.size(),
+            read_pool.num_idle(),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let timeout_closes = totals
+        .get(&(
+            "buzz_db_reader_release_closed_total".to_owned(),
+            String::new(),
+            "timeout".to_owned(),
+        ))
+        .copied()
+        .unwrap_or_default();
+    assert!(
+        timeout_closes >= 1,
+        "stalled sessions must be closed by the release timeout; got {totals:?}"
+    );
+    drop(_guard);
+    read_pool.close().await;
+}
+
+/// Reads that spill to the writer are counted by cause, so a late fence
+/// heartbeat is distinguishable from a busy or lagging reader, while the
+/// legacy `buzz_db_route_decision` reasons stay as they were.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn reader_spills_are_counted_by_cause() {
+    let (mut db, _scratch) = same_db_reader("spill_cause", 2).await;
+    db.set_replica_read_max_age_for_tests(Some(Duration::from_secs(1)));
+    let query = EventQuery::for_community(CommunityId::from_uuid(Uuid::new_v4()));
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    // Counters drained since the last step: (route decisions, spills).
+    let step = || {
+        let mut routes = std::collections::HashMap::new();
+        let mut spills = std::collections::HashMap::new();
+        for ((name, decision, reason), n) in drain_counters(&snapshotter) {
+            // Drained counters linger at zero.
+            if n == 0 {
+                continue;
+            }
+            match name.as_str() {
+                "buzz_db_route_decision" => {
+                    routes.insert((decision, reason), n);
+                }
+                "buzz_db_reader_spill_total" => {
+                    spills.insert(reason, n);
+                }
+                _ => {}
+            }
+        }
+        (routes, spills)
+    };
+    let writer = |reason: &str| ("writer".to_owned(), reason.to_owned());
+
+    // A fresh heartbeat: the replica serves the read, nothing spills.
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    db.count_events_routed(query.scope(), "spill_cause", &query)
+        .await
+        .expect("replica read");
+    let (_, spills) = step();
+    assert!(
+        spills.is_empty(),
+        "a served read is not a spill: {spills:?}"
+    );
+
+    // Older than the 1s budget but inside the staleness gate: the probe is
+    // late, the replica is fine.
+    db.fence()
+        .force_open_for_tests_at(chrono::Utc::now(), Instant::now() - Duration::from_secs(2));
+    db.count_events_routed(query.scope(), "spill_cause", &query)
+        .await
+        .expect("writer answers a late-heartbeat read");
+    let (routes, spills) = step();
+    assert_eq!(routes.get(&writer("stale")), Some(&1), "{routes:?}");
+    assert_eq!(
+        spills,
+        [("heartbeat_stale".to_owned(), 1)].into(),
+        "a late heartbeat must be its own spill reason"
+    );
+
+    // Past the staleness gate: no live heartbeat proof at all.
+    db.fence().force_open_for_tests_at(
+        chrono::Utc::now(),
+        Instant::now() - replica_fence::FENCE_STALENESS - Duration::from_secs(1),
+    );
+    db.count_events_routed(query.scope(), "spill_cause", &query)
+        .await
+        .expect("writer answers a missing-heartbeat read");
+    let (routes, spills) = step();
+    assert_eq!(routes.get(&writer("uninitialized")), Some(&1), "{routes:?}");
+    assert_eq!(spills, [("heartbeat_missing".to_owned(), 1)].into());
+
+    // A disabled bounded arm is configuration, not a spill.
+    db.set_replica_read_max_age_for_tests(None);
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    db.count_events_routed(query.scope(), "spill_cause", &query)
+        .await
+        .expect("writer answers with routing disabled");
+    let (routes, spills) = step();
+    assert_eq!(routes.get(&writer("disabled")), Some(&1), "{routes:?}");
+    assert!(
+        spills.is_empty(),
+        "disabled routing is not a spill: {spills:?}"
+    );
+}
+
+/// The reader pool retires connections at jittered points on release, as the
+/// writer pool does. A cohort warmed in a burst that then serves a trickle
+/// of reads retires across the jitter window, not in one reaper pass, and
+/// the floor holds. Built through [`Db::connect_read_pool`], so
+/// `max_lifetime_secs`, `max_lifetime_jitter_secs` and `read_min_connections`
+/// reach the reader hook from `DbConfig`.
+///
+/// Mutation oracles: dropping the reader hook's early `Ok(false)` leaves the
+/// cohort to sqlx's reaper, which closes it in one pass (the spread
+/// assertion fails). Dropping its `retire_on_release` call leaves
+/// `buzz_db_pool_lifetime_retired_total{pool_role="reader"}` at zero. A
+/// retiring release closes before `reader_release_check` runs, so it never
+/// counts a `buzz_db_reader_release_closed_total` close. Every session here
+/// is healthy, so that assertion alone cannot tell whether retirement runs
+/// before the release check; see
+/// `retiring_reader_release_skips_the_release_check`.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn reader_trickle_cycles_idle_cohort_through_jittered_retirement() {
+    const MAX: u32 = 12;
+    const FLOOR: u32 = 3;
+    let scratch = ScratchDb::create(&crate::test_support::database_url(), "reader_cohort").await;
+    let config = DbConfig {
+        max_lifetime_secs: 4,
+        max_lifetime_jitter_secs: 3,
+        read_min_connections: Some(FLOOR),
+        ..DbConfig::default()
+    };
+    let read_pool =
+        Db::connect_read_pool(&config, scratch.url(), MAX).expect("production reader pool");
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    // Held for the whole test: sqlx runs the release hook in tasks spawned
+    // on this (current-thread) runtime.
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    // Burst-warm the whole cohort. Each acquire has the production 150ms
+    // reader budget, which a cold dial on a loaded test host can miss, so
+    // retry until every slot is held instead of failing on one slow dial.
+    let warm_deadline = Instant::now() + Duration::from_secs(30);
+    let mut held = Vec::new();
+    while held.len() < MAX as usize {
+        assert!(
+            Instant::now() < warm_deadline,
+            "could not warm the reader cohort; held {}",
+            held.len()
+        );
+        if let Ok(mut conn) = read_pool.acquire().await {
+            sqlx::query("SELECT 1").execute(&mut *conn).await.unwrap();
+            held.push(conn);
+        }
+    }
+    drop(held);
+
+    let started = Instant::now();
+    let mut previous = read_pool.size();
+    let mut drops = Vec::new();
+    while started.elapsed() < Duration::from_secs(6) {
+        // One short read every 20ms: far below the pool's capacity.
+        sqlx::query("SELECT 1").execute(&read_pool).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let size = read_pool.size();
+        if size < previous {
+            drops.push(started.elapsed());
+        }
+        previous = size;
+    }
+    eprintln!("reader idle cohort: retirement samples at {drops:?}");
+    assert!(
+        drops.len() >= 3,
+        "the reader cohort must retire over several releases, got {drops:?}"
+    );
+    // Retirement points are random, so a valid run can cluster: assert a
+    // spread well above one reaper pass, not a share of the 3s window.
+    let span = drops[drops.len() - 1] - drops[0];
+    assert!(
+        span >= Duration::from_millis(500),
+        "reader retirements must spread beyond one reaper pass, got {drops:?}"
+    );
+    await_idle_floor(&read_pool, FLOOR).await;
+
+    let snapshot = snapshotter.snapshot().into_vec();
+    let counter = |name: &str, label: Option<(&str, &str)>| -> u64 {
+        snapshot
+            .iter()
+            .filter_map(|(key, _, _, value)| {
+                let DebugValue::Counter(n) = value else {
+                    return None;
+                };
+                let key = key.key();
+                let labelled =
+                    label.is_none_or(|(k, v)| key.labels().any(|l| l.key() == k && l.value() == v));
+                (key.name() == name && labelled).then_some(*n)
+            })
+            .sum()
+    };
+    let retired = counter(
+        "buzz_db_pool_lifetime_retired_total",
+        Some(("pool_role", "reader")),
+    );
+    assert!(
+        retired >= 3,
+        "reader retirements must be counted by pool_role=reader, got {retired}"
+    );
+    assert_eq!(
+        counter("buzz_db_reader_release_closed_total", None),
+        0,
+        "a retiring release must close before the release check runs"
+    );
+
+    read_pool.close().await;
+}
+
+/// Reader-pool counters keyed by `(name, reason)`, summed over every drained
+/// snapshot taken so far.
+fn accumulate_counters(
+    snapshotter: &Snapshotter,
+    totals: &mut std::collections::HashMap<(String, String), u64>,
+) {
+    for ((name, _, reason), n) in drain_counters(snapshotter) {
+        *totals.entry((name, reason)).or_default() += n;
+    }
+}
+
+/// Wait until none of `pids` is still a backend, so every release hook that
+/// closes those connections has finished and emitted its counters.
+async fn wait_for_backends_gone(url: &str, pids: &[i32]) {
+    use sqlx::Connection as _;
+    let mut observer = sqlx::PgConnection::connect(url)
+        .await
+        .expect("observer connection");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let live: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE pid = ANY($1)")
+                .bind(pids)
+                .fetch_one(&mut observer)
+                .await
+                .expect("count cohort backends");
+        if live == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{live} cohort connections were released but never closed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    observer.close().await.expect("close observer");
+}
+
+/// Acquire a reader connection, retrying the production 150ms budget, which
+/// a cold dial on a loaded test host can miss.
+async fn acquire_reader(pool: &PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(conn) = pool.acquire().await {
+            return conn;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "could not acquire a reader connection"
+        );
+    }
+}
+
+/// A reader connection past its retirement point closes before the release
+/// check runs. Each connection here is released inside an open transaction,
+/// which the check would close as `open_transaction`; a retiring release
+/// must instead close it as a lifetime retirement without running the check.
+/// The control pool, with jitter off, shows the check does catch such a
+/// session.
+///
+/// Mutation oracles: running the check before the retirement decision
+/// counts every connection as `open_transaction` and none as retired;
+/// running both counts each retiring connection twice.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn retiring_reader_release_skips_the_release_check() {
+    const COHORT: u32 = 8;
+    const RETIRED: &str = "buzz_db_pool_lifetime_retired_total";
+    const CLOSED: &str = "buzz_db_reader_release_closed_total";
+    let scratch =
+        ScratchDb::create(&crate::test_support::database_url(), "reader_retire_order").await;
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    // Held for the whole test: sqlx runs the release hook in tasks spawned
+    // on this (current-thread) runtime.
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut totals = std::collections::HashMap::new();
+    let settle = |totals: &std::collections::HashMap<(String, String), u64>, want: u64| {
+        let retired = totals
+            .get(&(RETIRED.to_owned(), String::new()))
+            .copied()
+            .unwrap_or(0);
+        let open = totals
+            .get(&(CLOSED.to_owned(), "open_transaction".to_owned()))
+            .copied()
+            .unwrap_or(0);
+        (retired, open, retired + open >= want)
+    };
+
+    // Control: with jitter off nothing retires early, so the release check
+    // sees the open transaction and closes the connection.
+    let control_config = DbConfig {
+        max_lifetime_secs: 300,
+        max_lifetime_jitter_secs: 0,
+        read_min_connections: Some(1),
+        ..DbConfig::default()
+    };
+    let control =
+        Db::connect_read_pool(&control_config, scratch.url(), 2).expect("control reader pool");
+    let mut conn = acquire_reader(&control).await;
+    sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *conn)
+        .await
+        .expect("begin on the control connection");
+    drop(conn);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        accumulate_counters(&snapshotter, &mut totals);
+        let (retired, open, settled) = settle(&totals, 1);
+        if settled {
+            assert_eq!(
+                (retired, open),
+                (0, 1),
+                "the release check must close a session left in a transaction"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the control release never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    control.close().await;
+    totals.clear();
+
+    // Jitter equal to the lifetime puts retirement points anywhere in
+    // [0, 10s). Released at an age of about 8s, each connection is past its
+    // point with probability 0.8 (all eight miss with probability 0.2^8),
+    // and still under the 10s ceiling sqlx enforces before the hook runs.
+    let config = DbConfig {
+        max_lifetime_secs: 10,
+        max_lifetime_jitter_secs: 10,
+        read_min_connections: Some(1),
+        ..DbConfig::default()
+    };
+    let read_pool =
+        Db::connect_read_pool(&config, scratch.url(), COHORT).expect("production reader pool");
+    let mut held = Vec::new();
+    for _ in 0..COHORT {
+        held.push(acquire_reader(&read_pool).await);
+    }
+    let warmed = Instant::now();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let mut pids = Vec::new();
+    for conn in &mut held {
+        pids.push(
+            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                .fetch_one(&mut **conn)
+                .await
+                .expect("cohort backend pid"),
+        );
+        sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut **conn)
+            .await
+            .expect("begin on a cohort connection");
+    }
+    assert!(
+        warmed.elapsed() < Duration::from_millis(9_500),
+        "the host stalled past the lifetime ceiling; ages are no longer under 10s"
+    );
+    drop(held);
+
+    // Every cohort connection closes on release, by retirement or by the
+    // check, so its backend exits only after its hook has counted it. Wait
+    // for all eight before the final snapshot rather than stopping at a sum
+    // that a double-counting release could reach early.
+    wait_for_backends_gone(scratch.url(), &pids).await;
+    accumulate_counters(&snapshotter, &mut totals);
+    let (retired, open, _) = settle(&totals, u64::from(COHORT));
+    assert!(retired >= 1, "no connection retired; got {totals:?}");
+    assert_eq!(
+        retired + open,
+        u64::from(COHORT),
+        "each release must either retire or run the check, never both; got {totals:?}"
+    );
+
+    read_pool.close().await;
+}

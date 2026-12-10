@@ -1,5 +1,6 @@
 //! NIP-CW thread-mode bridge adapter. Legacy thread and channel-window code stays separate.
 
+use buzz_db::Scope;
 use std::{collections::HashSet, time::Duration};
 
 use axum::{http::StatusCode, Json};
@@ -56,15 +57,15 @@ fn database_error(context: &str, error: buzz_db::DbError) -> Error {
     if let buzz_db::DbError::ThreadWindowBudgetExceeded(_) = &error {
         return unavailable(&format!("{error}; reduce window work before retrying"));
     }
-    // Pool acquisition and PostgreSQL's statement/lock budgets may expire
-    // before the outer HTTP deadline. They are retryable, not internal faults.
-    let timed_out = match &error {
-        buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut) => true,
-        buzz_db::DbError::Sqlx(sqlx::Error::Database(error)) => {
-            matches!(error.code().as_deref(), Some("57014" | "55P03"))
-        }
-        _ => false,
-    };
+    // An unreachable database and PostgreSQL's statement/lock budgets may
+    // expire before the outer HTTP deadline. They are retryable, not internal
+    // faults.
+    let timed_out = matches!(
+        error,
+        buzz_db::DbError::Unavailable(_)
+            | buzz_db::DbError::Cancelled(_)
+            | buzz_db::DbError::LockTimeout(_)
+    );
     if timed_out {
         tracing::warn!(%error, context, "thread window database timeout");
         unavailable("thread database timeout; retry window")
@@ -85,8 +86,9 @@ fn append(events: &mut Vec<Value>, budget: &mut Budget, event: &nostr::Event) ->
 }
 
 /// The reader's implicit channel set and, when a request names a channel
-/// outside it, the system channels it can read. A thread window names its
-/// channel, so a readable system channel joins that request's scope only.
+/// outside it, the named-only channels it can read (system channels, and any
+/// type added later). A thread window names its channel, so a readable
+/// named-only channel joins that request's scope only.
 async fn access_sets(
     state: &AppState,
     tenant: &TenantContext,
@@ -96,18 +98,25 @@ async fn access_sets(
 ) -> Result<(Vec<uuid::Uuid>, Vec<uuid::Uuid>), Error> {
     let implicit = state
         .db
-        .get_accessible_channel_ids(tenant.community(), &reader.to_bytes())
+        .get_accessible_channel_ids(Scope::User(tenant.community(), *reader))
         .await
         .map_err(|e| database_error(context, e))?;
-    let system = if requests
+    let mut named: Vec<uuid::Uuid> = requests
         .iter()
-        .any(|request| !implicit.contains(&request.channel))
-    {
+        .map(|request| request.channel)
+        .filter(|channel| !implicit.contains(channel))
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    let system = if !named.is_empty() {
         state
             .db
-            .get_readable_system_channel_ids(tenant.community(), &reader.to_bytes())
+            .get_readable_named_only_channels(Scope::User(tenant.community(), *reader), &named)
             .await
             .map_err(|e| database_error(context, e))?
+            .into_iter()
+            .map(|channel| channel.id)
+            .collect()
     } else {
         Vec::new()
     };
@@ -164,7 +173,11 @@ async fn query(
 ) -> Result<Vec<Value>, Error> {
     let (window, mut session) = state
         .db
-        .get_thread_window_with_session(tenant.community(), request, &mut budget.scan)
+        .get_thread_window_with_session(
+            Scope::Channel(tenant.community(), request.channel),
+            request,
+            &mut budget.scan,
+        )
         .await
         .map_err(|e| database_error("window", e))?;
     // An unsupported, missing or out-of-scope root is not a served window.
@@ -195,6 +208,15 @@ async fn query(
     if request.include_aux {
         let row_count = events.len();
         let original_targets = targets;
+        // The root is always a target and the rows are replies, so the root
+        // anchors the bound (see `window_aux_since`).
+        let aux_since = super::window_aux_since(
+            window
+                .root_created_at
+                .map(|at| at.timestamp())
+                .into_iter()
+                .chain(window.rows.iter().map(super::stored_event_secs)),
+        );
         // A writer retry at an older aux cursor alone would miss newer writer
         // edits. Restart both closure hops once after permanent degradation;
         // preserve the request ledger/deadline, never reset work allowances.
@@ -211,6 +233,7 @@ async fn query(
                         kinds,
                         accessible,
                         cursor: None,
+                        since: aux_since,
                     };
                     loop {
                         let was_replica = session.is_replica();
@@ -278,3 +301,29 @@ async fn query(
 
 #[cfg(test)]
 mod postgres_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::database_error;
+
+    #[test]
+    fn unreachable_database_is_a_retryable_timeout() {
+        // Any unreachable-database failure is retryable, not only an acquire
+        // timeout. The PostgreSQL statement-timeout case runs against a real
+        // server in `postgres_tests`.
+        for error in [
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ] {
+            let (status, body) = database_error("pool", buzz_db::DbError::from(error));
+            assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                body.0,
+                serde_json::json!({"error":"thread database timeout; retry window"})
+            );
+        }
+        let (status, _) = database_error("pool", buzz_db::DbError::from(sqlx::Error::RowNotFound));
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}

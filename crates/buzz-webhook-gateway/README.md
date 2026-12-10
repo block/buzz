@@ -1,0 +1,542 @@
+# buzz-webhook-gateway
+
+Receives webhooks from GitHub, PagerDuty, and internal services,
+verifies them, and delivers a message to the channel selected by the payload
+or to each channel whose subscription matches.
+
+```text
+provider ──POST /v1/webhooks/{integration}──▶ intake: Host check, HMAC, dedupe
+                                              │ webhook_gateway_deliveries
+                                              ▼
+                                           fan-out: channel expression or subscription filters, then render
+                                              │ webhook_gateway_messages
+                                              ▼
+                                           forwarder: sign and publish the message, reply or edit to the community relay
+```
+
+The gateway serves webhook deliveries and owner configuration on port 8080 by default.
+Kubernetes probes (`/_liveness` and `/_readiness`) and Prometheus scrapes (`/metrics`)
+use the private listener on port 8081, configurable with `BUZZ_WEBHOOK_PRIVATE_ADDR`.
+Readiness returns HTTP 503 during shutdown or when PostgreSQL fails to respond within
+one second.
+
+On the owner API, `PUT /v1/integrations/{id}` replaces the complete set of CEL
+expressions. Send a new `operation_id`, a higher `revision`, and the desired
+`channel_expr`, `message_expr`, `message_data_expr`, and `group_key_expr`.
+Omitting an expression or sending `null` clears it. Caller-selected delivery
+requires `channel_expr`. Other settings, including `provider`, `community_host`,
+`delivery_mode`, and `group_key_action`, are rejected in this request.
+
+## Configure an individually owned integration
+
+Enable direct user management by setting `BUZZ_WEBHOOK_MANAGEMENT_ORIGINS` to a JSON
+map from external HTTPS origins to community relay hosts, for example
+`{"https://gateway.example.org":"community.example.org"}`. Route that origin to the
+public listener behind TLS and preserve its Host header. The gateway reads the
+agent's latest kind-0 profile from the mapped relay. With a remote signer it authenticates
+as the source agent over WebSocket. With a local key it uses the HTTP `/query` endpoint. Apply the gateway
+migrations before enabling the route.
+
+If providers send to a shared hostname, set `BUZZ_WEBHOOK_PUBLIC_HOST` to that
+hostname, such as `hooks.example.org`, and route webhook POSTs there to the
+gateway. Intake requires that Host, and the owner API advertises it in
+`delivery_url` with `BUZZ_WEBHOOK_PUBLIC_SCHEME` (HTTPS by default). When the
+setting is absent, intake and delivery URLs use the integration's community host.
+
+The client provisions the source-agent directly with its hosted key service. It waits
+for relay acceptance of the signed kind-0 profile carrying
+`["t","buzz:integration-source"]`, then sets the delivery mode in the create request. The gateway ignores any delivery mode tag on older profiles.
+
+Send `POST https://gateway.example.org/v1/integrations` with the user's
+NIP-98 `Authorization` header. Sign the full URL, method and SHA-256 of the exact
+JSON bytes. The agent must have signed its current profile and included a valid
+NIP-OA `auth` tag from the same user. The relay lookup runs on every request,
+including retries. A channel membership or a caller-supplied owner key cannot
+establish individual ownership.
+
+The signed-in owner can list their configurations in this community with
+`GET /v1/integrations`. It returns `integrations` with `id`, `source_agent`,
+`provider`, `delivery_url`, and `settings` with `revision` and `config`. The config
+includes delivery mode, group action and the four CEL expressions. It contains no
+signing secret. Pages fit within 64 KiB, and `settings` is `null` if a single
+configuration exceeds that limit. Pass the `next` UUID as `?after=…` on the next
+request and include it in the signed URL. Both listing and deletion verify current ownership with the relay.
+To delete one, sign an empty-body
+`POST /v1/integrations/{id}/delete`. The gateway removes the configuration and
+its verification secrets and returns `{"deleted":true}`. A repeat delete returns
+`404`. Previously published messages and relay agent profiles are retained.
+
+```json
+{
+  "operation_id": "03e657d6-aabc-4274-ab91-ab84135111b9",
+  "revision": 1,
+  "source_agent": "<agent public key in hex>",
+  "provider": "github",
+  "secret": "<provider signing secret>",
+  "delivery_mode": "channel_subscriptions",
+  "message_expr": "payload.action",
+  "group_key_expr": "payload.issue.node_id",
+  "group_key_action": "update_message"
+}
+```
+
+The gateway generates an integration UUID and returns it as `id` alongside
+`delivery_url`, the saved settings, revision and `has_secret`. During the
+gateway's operation retention window, repeat the same signed operation with a
+fresh proof to recover the original response. If the integration was deleted,
+that retry returns `404`. On the owner API, the gateway resolves the source
+agent from the integration ID and the community selected by the signed URL.
+Send only the operation ID, revision, and desired CEL expressions to
+`PUT /v1/integrations/{id}`.
+
+GitHub registrations require a secret on creation. For PagerDuty, create the
+registration first and give PagerDuty the returned webhook URL. Once PagerDuty
+provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
+the next revision. Internal services can supply a secret at registration or add
+it later through the same route. Use this route for immediate rotation.
+
+```json
+{
+  "operation_id": "fa009678-94a3-49b7-9af0-83eba975ad2e",
+  "revision": 2,
+  "secret": "<provider signing secret>"
+}
+```
+
+For each edit use a new operation ID and a higher revision. To retry
+an edit, keep the body and integration UUID and issue a new proof
+(use a unique nonce tag for same-second retries). The gateway rejects a reused
+proof with 401, a different signer with 403, and a conflicting registration or
+revision with 409. The provider and delivery mode are fixed at creation. Switching either requires
+a new integration, agent key and webhook URL. If the relay cannot answer the ownership query, it returns 503.
+
+Channel-owned integrations depend on the relay's proposed countersigned channel
+binding. Direct user configuration currently supports individually owned agents.
+Each registration binds the source agent’s `agent_pubkey` to the individual’s `owner_pubkey`.
+Configure clients with the gateway’s external HTTPS origin. Use the same origin
+when signing requests to the owner API.
+
+For custody-backed relays behind an encrypted private transport, set
+`BUZZ_WEBHOOK_RELAY_WS_CONNECT_ADDR` to its trusted endpoint, such as
+`relay.internal.example.org:80`. The gateway uses plaintext WebSockets to
+that endpoint and keeps the public community URL for the Host header,
+identity assertion and NIP-42 proof. The private transport must encrypt
+and authenticate the connection between workloads.
+
+## Run it locally
+
+This walkthrough runs a relay, the gateway, and a fake GitHub webhook on one
+machine. It takes about ten minutes after the first build.
+
+### Prerequisites
+
+- The repository's dev stack, set up once from the repository root:
+  `. ./bin/activate-hermit && just setup`. That starts Postgres
+  (`buzz-postgres`), Redis and MinIO in Docker.
+- `curl`, `jq` and `openssl`.
+
+Run every command below from the repository root with Hermit active.
+
+### 1. Build
+
+```bash
+cargo build -p buzz-relay -p buzz-cli -p buzz-webhook-gateway --bins --examples
+cargo build -p buzz-sdk --example compute_auth_tag
+export GW=/tmp/buzz-gw && mkdir -p $GW
+NIP98=./target/debug/examples/dev_nip98 BUZZ=./target/debug/buzz
+```
+
+### 2. Start a relay
+
+The forwarder posts to `{scheme}://{community_host}/events` by default.
+For local HTTP on an unprivileged port, set `BUZZ_WEBHOOK_RELAY_PORT` in the
+gateway and use the same port in `BUZZ_BIND_ADDR`, `RELAY_URL` and
+`BUZZ_RELAY_URL`. The integration's `community_host` remains `localhost`.
+
+`BUZZ_WEBHOOK_RELAY_SCHEME` selects the transport scheme (default `https`).
+When a private network carries HTTP to a relay whose public address is HTTPS,
+set `BUZZ_WEBHOOK_RELAY_SCHEME=http` and `BUZZ_WEBHOOK_RELAY_AUTH_SCHEME=https`.
+The latter controls signed relay addresses and defaults to the transport scheme.
+An HTTPS transport with HTTP authentication, or an HTTPS authentication override
+with `BUZZ_WEBHOOK_RELAY_PORT`, is rejected.
+
+```bash
+(set -a && . ./.env && set +a && \
+ BUZZ_BIND_ADDR=0.0.0.0:80 RELAY_URL=ws://localhost BUZZ_AUTO_MIGRATE=true BUZZ_PUSH_ENABLED=false \
+ nohup ./target/debug/buzz-relay > $GW/relay.log 2>&1 &)
+curl -s -H 'Accept: application/nostr+json' http://localhost/ | jq -c '{name, self}'
+```
+
+### 3. Create keys
+
+Create throwaway keys for the source agent and its owner. The local gateway signs
+messages with the source agent’s key.
+
+```bash
+umask 077
+for name in gateway owner; do
+  $NIP98 keygen > $GW/$name.keys
+  sed -n 's/^secret_key=//p' $GW/$name.keys > $GW/$name.sk
+  sed -n 's/^public_key=//p' $GW/$name.keys > $GW/$name.pk
+done
+```
+
+### 4. Create the gateway database and start the gateway
+
+Use a fresh gateway database for this undeployed spike. The initial migration
+has changed, so a database initialized from the earlier spike has a different
+SQLx checksum. Migrations run with the admin role from `.env`. The gateway
+runs as a separate role with a generated password.
+
+```bash
+ADMIN_URL=$(sed -n 's/^DATABASE_URL=//p' .env | sed 's#/[^/]*$#/buzz_gateway#')
+openssl rand -hex 16 > $GW/runtime.password
+openssl rand -base64 32 > $GW/keyring
+RUNTIME_URL=$(echo "$ADMIN_URL" | sed "s#//[^@]*@#//gateway_runtime:$(cat $GW/runtime.password)@#")
+
+docker exec buzz-postgres psql -U buzz -c "CREATE DATABASE buzz_gateway" \
+  -c "CREATE ROLE gateway_runtime LOGIN PASSWORD '$(cat $GW/runtime.password)'"
+DATABASE_URL=$ADMIN_URL BUZZ_WEBHOOK_RUNTIME_DATABASE_ROLE=gateway_runtime \
+  ./target/debug/buzz-webhook-gateway --migrate-only
+
+DATABASE_URL=$RUNTIME_URL \
+BUZZ_WEBHOOK_LISTEN_ADDR=127.0.0.1:8480 \
+BUZZ_WEBHOOK_PRIVATE_ADDR=127.0.0.1:8081 \
+BUZZ_WEBHOOK_SIGNING_KEY=$(cat $GW/gateway.sk) \
+BUZZ_WEBHOOK_SECRET_KEYRING="k1:$(cat $GW/keyring)" \
+BUZZ_WEBHOOK_MANAGEMENT_ORIGINS='{"https://gateway.example.org":"localhost"}' \
+BUZZ_WEBHOOK_RELAY_SCHEME=http BUZZ_WEBHOOK_PUBLIC_SCHEME=http RUST_LOG=info \
+  nohup ./target/debug/buzz-webhook-gateway > $GW/gateway.log 2>&1 &
+sleep 2 && curl -s http://127.0.0.1:8081/_readiness
+```
+
+The local example uses port 8480 for intake and management requests, and port 8081 for health and metrics.
+
+### 5. Create a channel
+
+```bash
+export BUZZ_RELAY_URL=http://localhost
+CHANNEL=$(BUZZ_PRIVATE_KEY=$(cat $GW/owner.sk) $BUZZ --format json channels create \
+  --name webhook-test --visibility open --type stream | jq -r '.channel_id // .id')
+echo $CHANNEL
+```
+
+Add the posting key to the channel so the gateway discovers its subscription.
+
+```bash
+AGENT=$(cat "$GW/gateway.pk")
+OWNER=$(cat "$GW/owner.sk")
+BUZZ_PRIVATE_KEY="$OWNER" "$BUZZ" channels add-member --channel "$CHANNEL" --pubkey "$AGENT" --role bot
+```
+
+### 6. Create an integration, its secret and a subscription
+
+Publish the source agent’s profile with its owner’s attestation. Then sign
+the integration request as the owner. For this local test, send the external
+HTTPS origin’s Host header directly to the loopback listener.
+
+```bash
+BUZZ_AUTH_TAG=$(./target/debug/examples/compute_auth_tag "$OWNER" "$AGENT" kind=0) \
+  BUZZ_PRIVATE_KEY=$(cat "$GW/gateway.sk") "$BUZZ" raw publish --kind 0 \
+  --content '{}' --tag '["t","buzz:integration-source"]'
+
+openssl rand -hex 20 > "$GW/github.secret"
+jq -nc --arg op "$(uuidgen)" --arg agent "$AGENT" --arg secret "$(cat "$GW/github.secret")" '{
+  operation_id: $op, revision: 1, source_agent: $agent, provider: "github",
+  secret: $secret, delivery_mode: "channel_subscriptions",
+  message_expr: "\"PR #\" + string(payload.number) + \" opened: \" + payload.pull_request.title"
+}' > "$GW/body.json"
+PROOF=$("$NIP98" sign "$OWNER" POST https://gateway.example.org/v1/integrations "$GW/body.json")
+INTEGRATION=$(curl -fsS http://127.0.0.1:8480/v1/integrations \
+  -H 'Host: gateway.example.org' -H 'Content-Type: application/json' \
+  -H "Authorization: $PROOF" --data-binary @"$GW/body.json" | jq -er .id)
+BUZZ_PRIVATE_KEY="$OWNER" ./target/debug/examples/webhook_subscription \
+  "$BUZZ_RELAY_URL" "$CHANNEL" "$AGENT" create 'event.type == "pull_request.opened"'
+```
+
+The integration's `message_expr` and each subscription's `filter` are CEL
+over `event` (`provider` and `type`, for example `pull_request.opened`) and
+`payload` (the webhook body). Use `true` as the artifact filter to match every
+delivery. Each matching channel receives the integration's message. The default
+message is `<provider>: <type>`.
+
+An integration also stores `delivery_mode` (`channel_subscriptions`, the
+default, or `caller_selects_channel`, which requires `channel_expr`),
+`message_data_expr`, `group_key_expr` and `group_key_action`. The group action
+controls what happens when another delivery has the same key in the same channel.
+
+- `reply_in_thread` (default) posts a reply in the original thread.
+- `update_message` edits the original message.
+
+For example, a PagerDuty integration can set
+`group_key_expr` to `payload.event.data.id` to group an incident's lifecycle.
+The first successful delivery starts the thread. Subsequent deliveries with
+that key target its original message. Each integration and channel has its
+own groups. Idle groups expire after the gateway retention period (14 days by
+default). Omitting `group_key_expr` posts each match as a new message.
+
+For caller-selected routing, set `delivery_mode` to `caller_selects_channel`,
+`channel_expr` to `payload.destination_channel_id`, and `message_expr` to
+`payload.message`. For example, a verified webhook body of
+`{"destination_channel_id":"d14c01c8-aa35-4e30-8c73-85ffe089f35a","message":"Build passed"}`
+queues one message with that channel's `h` tag. Subscriptions are ignored in
+this mode. A missing value, non-string, malformed UUID or nil UUID fails the
+delivery and records the error in its timeline. The relay checks posting
+permission when the gateway submits the message.
+
+Caller-selected routing requires a source-agent registration. In both routing modes,
+a registered integration publishes with its bound agent’s key. The person who
+owns the agent authorizes registration. Their key grants no signing authority
+for channel posts. A future channel-owned agent can use the same routing and
+publishing path once its ownership and management permissions can be verified.
+A message carries the rendered `message_data_expr` as compact JSON in its
+signed `message-data` tag.
+
+### Remote source-agent signing
+
+Set `BUZZ_WEBHOOK_SIGNER_URL` to the trusted HTTP API directory of the custodian,
+for example `https://custody.example.org/v1/webhooks/`. Configure the gateway's
+workload identity and authenticated transport to that service in the deployment.
+The custodian authorizes that identity for each requested agent.
+
+The gateway sends JSON POST requests relative to the configured directory:
+
+| Path | Request | Response |
+| --- | --- | --- |
+| `sign-message` | `agent_pubkey`, `channel_id`, Unix-seconds `created_at`, and `post: {content, operation_id}` | `post: {event_id, event_json}` where `event_json` is the serialized signed event |
+| `relay-assertion` | `agent_pubkey`, `community_url` (canonical WebSocket origin) | `assertion` containing the agent's NIP-FI bearer token |
+| `sign-relay-auth` | `agent_pubkey`, `community_url`, `challenge` | `event_id` and `event_json` for the signed NIP-42 challenge |
+
+The post carries a channel `h` tag and a `nonce` containing the operation UUID
+or its lowercase SHA-256 digest. Grouped replies also send `post.root_event_id`.
+Edits send an `edit` object with `target_event_id`, `content`, and its own
+`operation_id`, and receive the signed event under `edit`.
+When present, either object also carries `message_data_json`. The signed event
+must contain exactly one `message-data` tag with that string. When the field is
+absent, the signed event must omit the tag.
+
+The gateway verifies the returned event and measures its serialized WebSocket
+frame. Frames over 512 KiB fail the outbox row before the gateway saves or
+sends the event. For events within the limit, the gateway saves the signed
+event before publication and reuses it on retry. If its timestamp expires, the gateway checks
+the relay for its ID before requesting a fresh signature. The same agent
+authenticates the profile and subscription reads. Each gateway process shares one
+WebSocket per community and remote source agent across subscription updates,
+message publication and finite queries. Caller-selected delivery opens it on
+demand. Active sockets renew admission within 15 minutes. The local-key
+forwarder uses HTTP `POST /events`. Each new remote socket receives a fresh
+assertion in its `Nostr-Federated-Identity` upgrade header. For a relay that
+uses NIP-42 alone, set `BUZZ_WEBHOOK_SIGNER_ASSERTIONS=false`.
+
+A remote-only deployment can omit `BUZZ_WEBHOOK_SIGNING_KEY`. When both are
+configured, the local key serves legacy registrations without a bound agent.
+An HTTP 413 from `sign-message` fails the outbox row on the first attempt.
+Transient custody failures such as HTTP 503 retry with backoff.
+
+### 7. Send a webhook
+
+This signs a body the way GitHub does. The `Host` header must equal the
+integration's `community_host`, so send it to `localhost`, not `127.0.0.1`.
+
+```bash
+BODY='{"action":"opened","number":42,"pull_request":{"title":"Fix the build"}}'
+curl -s -X POST http://localhost:8480/v1/webhooks/$INTEGRATION \
+  -H 'Content-Type: application/json' \
+  -H 'X-GitHub-Event: pull_request' -H "X-GitHub-Delivery: $(uuidgen)" \
+  -H "X-Hub-Signature-256: sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$(cat $GW/github.secret)" -hex | awk '{print $NF}')" \
+  --data-binary "$BODY"; echo
+```
+
+The gateway answers `202` with `"state":"queued"`. A repeated delivery ID
+answers `duplicate`; a bad signature answers `401`.
+
+### 8. Check the result
+
+```bash
+BUZZ_PRIVATE_KEY=$(cat $GW/owner.sk) $BUZZ --format compact messages get --channel $CHANNEL --limit 5
+```
+
+The channel shows `PR #42 opened: Fix the build`. A message the relay refused, or whose
+message expression failed, is counted as failed; its error is in
+`webhook_gateway_messages.last_error`:
+
+```bash
+docker exec buzz-postgres psql -U buzz -d buzz_gateway \
+  -c "SELECT subscription_id, state, attempts, content, last_error FROM webhook_gateway_messages"
+```
+
+## Channel-owned subscriptions
+
+In `channel_subscriptions` mode, the gateway syncs the current NIP-AR
+artifacts from the posting agent's channels. It caches their rules in memory
+and rebuilds the cache from the relay after a restart. A delivery waits for a
+ready snapshot before fan-out. Once a message is queued, its outbox row
+survives rule changes and gateway restarts.
+
+The `webhook.subscription` artifact uses [NIP-AR](../../docs/nips/NIP-AR.md)
+kind 45010, the receiving channel as `h`, and the posting agent's lowercase
+hex public key in `p`. Its deterministic UUIDv8 uses the channel, type, and
+the same public key as the derivation key. The payload is
+`{"version":1,"filter":"<CEL>","transform":"<CEL>"}`. The transform is optional
+and is compiled and cached for the spike. Delivery uses the integration's
+existing message expression. Anyone who can post in the channel can write
+its record, including other community members in an open channel.
+
+### Verify with a local relay
+
+1. Follow steps 1–6 above, with these substitutions:
+   - Run the relay with `BUZZ_BIND_ADDR=127.0.0.1:18090`,
+     `RELAY_URL=ws://localhost:18090` and a free `BUZZ_HEALTH_PORT`
+     such as 18080. Keep the relay in a separate terminal to restart it later.
+   - Start the gateway with `BUZZ_WEBHOOK_RELAY_PORT=18090` and
+     `RUST_LOG=buzz_webhook_gateway=debug`. Set
+     `BUZZ_RELAY_URL=http://localhost:18090` for CLI commands.
+   - In step 6, create the integration and secret. Defer the artifact creation
+     until the first webhook below has completed.
+
+   ```bash
+   artifact() {
+     BUZZ_PRIVATE_KEY="$OWNER" ./target/debug/examples/webhook_subscription \
+       "$BUZZ_RELAY_URL" "$CHANNEL" "$AGENT" "$@"
+   }
+   webhook() {
+     local body signature
+     body=$(jq -nc --arg action "$1" \
+       '{action:$action,number:42,pull_request:{title:"Example"}}')
+     signature=$(printf '%s' "$body" | openssl dgst -sha256 \
+       -hmac "$(cat "$GW/github.secret")" | awk '{print $NF}')
+     curl -fsS "http://localhost:8480/v1/webhooks/$INTEGRATION" \
+       -H 'Content-Type: application/json' -H 'X-GitHub-Event: pull_request' \
+       -H "X-GitHub-Delivery: $2" -H "X-Hub-Signature-256: sha256=$signature" \
+       --data-binary "$body"
+   }
+   delivery() {
+     docker exec -i buzz-postgres psql -U buzz -d buzz_gateway \
+       -v integration="$INTEGRATION" -v delivery="$1" <<'SQL'
+   SELECT d.state, count(*) FILTER (WHERE m.state = 'queued') AS queued,
+          count(*) FILTER (WHERE m.state = 'accepted') AS accepted
+   FROM webhook_gateway_deliveries d LEFT JOIN webhook_gateway_messages m
+     USING (integration_id, delivery_id)
+   WHERE d.integration_id = :'integration' AND d.delivery_id = :'delivery'
+   GROUP BY d.state;
+   SQL
+   }
+   ```
+
+2. Send each webhook and poll `delivery <label>` until its state is
+   `accepted` and `queued` is zero. The accepted message counts
+   should be 0 before creation, 1 for the matching request and 0 for the
+   nonmatching request. Verify the signed kind-9 messages with
+   `BUZZ_PRIVATE_KEY="$OWNER" "$BUZZ" messages get --channel "$CHANNEL"`.
+
+   ```bash
+   webhook opened before-create
+   HEAD_ID=$(artifact create 'event.type == "pull_request.opened"' 'payload')
+   webhook opened created-matching
+   webhook closed created-nonmatching
+
+   HEAD_ID=$(artifact update "$HEAD_ID" 'event.type == "pull_request.closed"')
+   webhook opened updated-nonmatching
+   webhook closed updated-matching
+
+   HEAD_ID=$(artifact delete "$HEAD_ID")
+   webhook closed after-delete
+   HEAD_ID=$(artifact restore "$HEAD_ID" 'event.type == "pull_request.closed"')
+   webhook closed restored-matching
+   ```
+
+   Expect 0 for `updated-nonmatching` and `after-delete`, and 1 for
+   `updated-matching` and `restored-matching`. Poll between each operation
+   and its successor to observe each revision.
+
+3. Remove and then re-add the agent. Wait for each
+   `webhook channel subscriptions synced` entry in the gateway log before
+   sending the next request. Expect 0 after removal even in an open channel,
+   and 1 after re-adding.
+
+   ```bash
+   BUZZ_PRIVATE_KEY="$OWNER" "$BUZZ" channels remove-member \
+     --channel "$CHANNEL" --pubkey "$AGENT"
+   # After the log reports zero rules.
+   webhook closed after-member-remove
+   BUZZ_PRIVATE_KEY="$OWNER" "$BUZZ" channels add-member \
+     --channel "$CHANNEL" --pubkey "$AGENT" --role bot
+   # After the log reports one rule.
+   webhook closed after-member-add
+   ```
+
+4. Stop the relay from its terminal and restart the same command with the
+   same database and key. Keep the gateway running. After a new sync reports
+   one rule, run `webhook closed after-relay-restart` and expect 1.
+5. Restart the gateway with the same keyring, then send
+   `webhook closed after-gateway-restart`. Expect one message after the gateway
+   rebuilds its subscriptions from the relay.
+
+### Other providers
+
+PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
+`X-PagerDuty-Signature: v1=<hex HMAC-SHA256>`. The delivery ID is
+`event.id`, and the event type is `event.event_type`, for example
+`incident.triggered`.
+
+Internal services use `"provider":"internal"`. Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
+computed over the exact request body with the integration's secret. During rotation,
+the header can carry up to eight comma-separated `v1=<hex>` signatures.
+
+The only required JSON field is a top-level string `event_id`. Reuse it when retrying
+a delivery. Other fields are available to subscription filters and message expressions
+under `payload`, for example `payload.result`. The gateway sets `event.type` to
+`webhook` for all internal deliveries.
+
+```json
+{"event_id":"build-42","result":"passed"}
+```
+
+## Limits
+
+- **Channel-owned subscriptions:** a posting identity must have fewer than 1,000
+  channel memberships; reaching the limit prevents subscription sync.
+
+- **Local-key mode** uses one identity and sends NIP-98 proofs on relay HTTP
+  requests. Communities enforcing NIP-FI require the remote signer with agent assertions.
+- **Buzz 1.0 needs TLS.** The Buzz 1.0 desktop app only connects to
+  `wss://` relays. To watch messages there, put TLS in front of the relay:
+  - a certificate for `localhost` that your OS trusts;
+  - a proxy on port 443 to port 80;
+  - the relay restarted with `RELAY_URL=wss://localhost`;
+  - the gateway restarted with `BUZZ_WEBHOOK_RELAY_SCHEME=https`.
+
+  The relay derives the NIP-42 and NIP-98 URLs it expects from `RELAY_URL`, so
+  the gateway has to use `https` too.
+
+## Clean up
+
+```bash
+pkill -f target/debug/buzz-webhook-gateway; pkill -f target/debug/buzz-relay
+docker exec buzz-postgres psql -U buzz -c "DROP DATABASE buzz_gateway" -c "DROP ROLE gateway_runtime"
+rm -rf /tmp/buzz-gw
+```
+
+## Container image
+
+From the repository root, build the image and run its PostgreSQL smoke test.
+
+```sh
+docker build -f Dockerfile.webhook-gateway -t buzz-webhook-gateway:local .
+scripts/smoke-webhook-gateway-image.sh buzz-webhook-gateway:local
+```
+
+The Webhook gateway image and chart workflow builds and tests Linux amd64 and arm64 images.
+On relevant pushes to `main`, it publishes them together as
+`ghcr.io/block/buzz-webhook-gateway:sha-<full-commit>`. The workflow summary
+includes the multi-architecture digest for pinning a deployment.
+
+The workflow also publishes a [Helm chart](../../deploy/charts/buzz-webhook-gateway/README.md) configured to use the image from the same commit.
+
+### Upgrade across the 64-bit advisory lock change
+
+Stop all gateway replicas that share the database before starting replicas with
+the new lock key. For Helm, scale the gateway to `replicaCount: 0`, wait for all
+gateway pods to exit, then upgrade the image and restore the replica count.
+Apply the same sequence when rolling back across this change. Admission,
+rotation, and deletion coordinate only when every replica uses the same key.
