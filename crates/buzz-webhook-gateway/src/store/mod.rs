@@ -445,6 +445,8 @@ pub struct OwnedIntegration {
     pub id: Uuid,
     pub source_agent: nostr::PublicKey,
     pub provider: Provider,
+    pub revision: i64,
+    pub config: IntegrationConfig,
 }
 
 /// Integrations, secrets, idempotent operations and stored deliveries. The
