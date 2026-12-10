@@ -144,7 +144,6 @@ fn check(seq: i64, by: &str, name: &str, passed: bool) -> EvidenceRow {
 /// A complete walk that brings nothing: no signer, and signed-commits holds.
 fn walked() -> RefSignatures {
     RefSignatures {
-        walk_complete: true,
         commits: Vec::new(),
     }
 }
@@ -170,6 +169,8 @@ struct Case {
     /// The walk's lists, when they differ from the commits read.
     brought: Option<Vec<Option<Vec<String>>>>,
     owners: BTreeMap<String, Option<String>>,
+    /// The land's trace observes the decision.
+    observed: bool,
 }
 
 impl Case {
@@ -190,6 +191,7 @@ impl Case {
             signed: vec![walked()],
             brought: None,
             owners: BTreeMap::new(),
+            observed: true,
         }
     }
     fn decide(&self) -> Decision {
@@ -201,10 +203,7 @@ impl Case {
             Some(brought) => brought.clone(),
             None => signed
                 .iter()
-                .map(|s| {
-                    s.walk_complete
-                        .then(|| s.commits.iter().map(|(oid, _)| oid.clone()).collect())
-                })
+                .map(|s| Some(s.commits.iter().map(|(oid, _)| oid.clone()).collect()))
                 .collect(),
         };
         let pusher = Principal {
@@ -225,8 +224,11 @@ impl Case {
             self.scan,
             &self.rows,
             &self.approvers,
-            false,
-            self.attested,
+            Flags {
+                open: false,
+                attested: self.attested,
+                observed: self.observed,
+            },
         )
         .unwrap()
     }
@@ -696,7 +698,6 @@ const C2: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
 
 fn signed_by(outcomes: &[signers::Outcome]) -> RefSignatures {
     RefSignatures {
-        walk_complete: true,
         commits: [C1, C2]
             .iter()
             .zip(outcomes)
@@ -707,6 +708,15 @@ fn signed_by(outcomes: &[signers::Outcome]) -> RefSignatures {
 
 fn verified(key: &str) -> signers::Outcome {
     signers::Outcome::Verified(key.into())
+}
+
+/// The trace snapshot of `git_ref`'s decision.
+fn trace_of<'d>(d: &'d Decision, git_ref: &str) -> &'d SignatureTrace {
+    d.counted[git_ref]
+        .signatures
+        .as_ref()
+        .and_then(|s| s.trace.as_ref())
+        .expect("an observed decision traces its signature facts")
 }
 
 /// Seeds signer-not-author: a verified signer, and every owner recorded
@@ -728,7 +738,7 @@ fn a_signer_and_its_recorded_owners_do_not_approve_what_it_signed() {
         "the signing agent's recorded owner does not approve"
     );
     let d = c.decide();
-    let facts = d.counted[MAIN].signatures.as_ref().unwrap();
+    let facts = trace_of(&d, MAIN);
     assert_eq!(
         facts.principals,
         BTreeSet::from([AGENT.to_string(), BOB.to_string()])
@@ -779,14 +789,16 @@ fn an_incomplete_signature_read_counts_no_approval_on_that_ref() {
         ),
     ];
     assert!(c.lands());
-    for stopped in [
-        RefSignatures {
-            walk_complete: false,
-            commits: Vec::new(),
-        },
-        signed_by(&[verified(ALICE), signers::Outcome::Unreadable]),
+    let over_budget = Some(vec![None, Some(Vec::new())]);
+    for (stopped, brought) in [
+        (walked(), over_budget),
+        (
+            signed_by(&[verified(ALICE), signers::Outcome::Unreadable]),
+            None,
+        ),
     ] {
         c.signed = vec![stopped, walked()];
+        c.brought = brought;
         assert!(!c.lands(), "{:?}", c.signed[0]);
         let d = c.decide();
         assert!(d.counted[MAIN].evidence.is_empty());
@@ -815,13 +827,7 @@ fn signed_commits_needs_every_gained_commit_verified() {
     let mut c = Case::new(p());
     c.signed = vec![signed_by(&[verified(ALICE), verified(BOB)])];
     assert!(c.lands(), "every commit signed, by anyone");
-    assert!(
-        c.decide().counted[MAIN]
-            .signatures
-            .as_ref()
-            .unwrap()
-            .requires_signed
-    );
+    assert!(trace_of(&c.decide(), MAIN).requires_signed);
     c.signed = vec![walked()];
     assert!(c.lands(), "a complete walk that brings nothing");
     for (outcomes, why) in [
@@ -837,22 +843,15 @@ fn signed_commits_needs_every_gained_commit_verified() {
         c.signed = vec![signed_by(&outcomes)];
         assert!(!c.lands(), "{why}");
     }
-    c.signed = vec![RefSignatures {
-        walk_complete: false,
-        commits: Vec::new(),
-    }];
+    c.signed = vec![walked()];
+    c.brought = Some(vec![None]);
     assert!(!c.lands(), "a walk over budget");
+    c.brought = None;
 
     let mut c = Case::new(policy(vec![], vec![]));
     c.signed = vec![signed_by(&[signers::Outcome::Unverified])];
     assert!(c.lands(), "without the rule an unsigned commit lands");
-    assert!(
-        !c.decide().counted[MAIN]
-            .signatures
-            .as_ref()
-            .unwrap()
-            .requires_signed
-    );
+    assert!(!trace_of(&c.decide(), MAIN).requires_signed);
 }
 
 /// A commit the walk listed but the read did not return may hide a signer:
@@ -862,15 +861,84 @@ fn a_walked_commit_missing_from_the_read_is_incomplete() {
     let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], vec![review(1)])]));
     c.rows = vec![approve(1, BOB)];
     c.signed = vec![RefSignatures {
-        walk_complete: true,
         commits: vec![(C1.into(), verified(ALICE))],
     }];
     assert!(c.lands(), "the read covers the walk");
     c.brought = Some(vec![Some(vec![C1.into(), C2.into()])]);
     assert!(!c.lands(), "C2 was never read");
     let d = c.decide();
-    let facts = d.counted[MAIN].signatures.as_ref().unwrap();
-    assert_eq!(facts.status, gate::Signatures::Incomplete);
+    assert_eq!(
+        d.counted[MAIN].signatures.as_ref().unwrap().status,
+        gate::Signatures::Incomplete
+    );
     assert!(d.counted[MAIN].evidence.is_empty());
-    assert_eq!(facts.walked, Some(vec![C1.to_string(), C2.to_string()]));
+    assert_eq!(
+        trace_of(&d, MAIN).walked,
+        Some(vec![C1.to_string(), C2.to_string()])
+    );
+}
+
+/// The trace's exclusions are the gate's own `Cmd::signers`, read back from
+/// its ids: an owner the command left out would show as missing, even with
+/// no approval of its own to expose it.
+#[test]
+fn the_traced_exclusions_are_the_commands_signers() {
+    let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], vec![review(1)])]));
+    c.signed = vec![signed_by(&[verified(AGENT)])];
+    c.owners = BTreeMap::from([
+        (AGENT.to_string(), Some(BOB.to_string())),
+        (BOB.to_string(), None),
+    ]);
+    c.rows = vec![approve(1, ALICE)];
+    assert!(c.lands(), "an approval outside the chain counts");
+    let d = c.decide();
+    let facts = trace_of(&d, MAIN);
+    assert_eq!(
+        facts.principals,
+        BTreeSet::from([AGENT.to_string(), BOB.to_string()]),
+        "the owner is excluded, though it approved nothing"
+    );
+    assert_eq!(facts.approval_actors.values().collect::<Vec<_>>(), [ALICE]);
+    assert_eq!(
+        d.counted[MAIN].signatures.as_ref().unwrap().signers,
+        BTreeSet::from([AGENT.to_string()]),
+        "the receipt names the signer only"
+    );
+}
+
+/// An unobserved land builds no trace snapshot on any ref; an observed one
+/// shares one owner snapshot across its refs. The gate's facts are the same
+/// either way.
+#[test]
+fn only_an_observed_land_builds_the_trace_snapshot() {
+    let other = RefUpdate {
+        ref_name: "refs/heads/other".into(),
+        ..ff()
+    };
+    let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], vec![review(1)])]));
+    c.updates = vec![ff(), other];
+    c.signed = vec![signed_by(&[verified(AGENT)]), signed_by(&[verified(ALICE)])];
+    c.owners = BTreeMap::from([
+        (AGENT.to_string(), Some(BOB.to_string())),
+        (BOB.to_string(), None),
+        (ALICE.to_string(), None),
+    ]);
+    c.rows = vec![approve(1, ALICE)];
+    let observed = c.decide();
+    let (main, other) = (
+        trace_of(&observed, MAIN),
+        trace_of(&observed, "refs/heads/other"),
+    );
+    assert!(Arc::ptr_eq(&main.owners, &other.owners), "one snapshot");
+
+    c.observed = false;
+    let unobserved = c.decide();
+    for (git_ref, counted) in &unobserved.counted {
+        let facts = counted.signatures.as_ref().unwrap();
+        assert_eq!(facts.trace, None, "{git_ref}");
+        let seen = observed.counted[git_ref].signatures.as_ref().unwrap();
+        assert_eq!((facts.status, &facts.signers), (seen.status, &seen.signers));
+        assert_eq!(counted.evidence, observed.counted[git_ref].evidence);
+    }
+    assert_eq!(unobserved.verdict, observed.verdict);
 }

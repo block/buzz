@@ -19,6 +19,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use buzz_core::tenant::CommunityId;
 use buzz_git_gate as gate;
 
 /// A larger commit object is not read, and its ref's signatures are unknown.
@@ -39,8 +40,10 @@ pub(crate) enum Outcome {
     Verified(String),
 }
 
-/// Commit id to its verified signer, or `None` when it has none.
-pub(crate) struct Cache(moka::sync::Cache<String, Option<String>>);
+/// A community's commit id to its verified signer, or `None` when it has
+/// none. Keyed by community too, so one tenant's reads never answer for
+/// another's repository.
+pub(crate) struct Cache(moka::sync::Cache<(CommunityId, String), Option<String>>);
 
 impl Cache {
     pub(crate) fn new() -> Self {
@@ -51,18 +54,18 @@ impl Cache {
 /// What one ref change's gained commits say about who signed them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RefSignatures {
-    /// The walk listing the gained commits finished within its budget.
-    pub walk_complete: bool,
-    /// Each listed commit and its outcome, in walk order; empty when the
-    /// walk did not finish.
+    /// Each commit the walk listed and its outcome, in walk order; empty
+    /// when the walk did not finish.
     pub commits: Vec<(String, Outcome)>,
 }
 
 impl RefSignatures {
-    /// The gate's reading: incomplete unless every gained commit was listed
-    /// and read, so no signer can be missing.
-    pub(crate) fn status(&self) -> gate::Signatures {
-        if !self.walk_complete || self.commits.iter().any(|(_, o)| *o == Outcome::Unreadable) {
+    /// The gate's reading against the walk (`walked`; `None` when it
+    /// stopped): incomplete unless these are exactly the commits it listed,
+    /// each read, so no signer can be missing.
+    pub(crate) fn status(&self, walked: Option<&[String]>) -> gate::Signatures {
+        let listed = walked.is_some_and(|w| self.commits.iter().map(|(oid, _)| oid).eq(w));
+        if !listed || self.commits.iter().any(|(_, o)| *o == Outcome::Unreadable) {
             gate::Signatures::Incomplete
         } else if self
             .commits
@@ -72,23 +75,6 @@ impl RefSignatures {
             gate::Signatures::AllSigned
         } else {
             gate::Signatures::SomeUnsigned
-        }
-    }
-
-    /// `status`, unless these outcomes are not exactly the commits the walk
-    /// listed (`walked`; `None` when it stopped): then a signer may be
-    /// missing, and it is incomplete.
-    pub(crate) fn status_of(&self, walked: Option<&[String]>) -> gate::Signatures {
-        let listed = walked.is_some() == self.walk_complete
-            && self
-                .commits
-                .iter()
-                .map(|(oid, _)| oid)
-                .eq(walked.into_iter().flatten());
-        if listed {
-            self.status()
-        } else {
-            gate::Signatures::Incomplete
         }
     }
 
@@ -120,11 +106,12 @@ pub(crate) fn principals(
     out
 }
 
-/// Read the signature on every commit `per_ref` lists from the push's
-/// repository at `repo`, one entry per ref change. A failure to read leaves
-/// those commits `Unreadable`; it never fails the push.
+/// Read the signature on every commit `per_ref` lists from `community`'s
+/// push repository at `repo`, one entry per ref change. A failure to read
+/// leaves those commits `Unreadable`; it never fails the push.
 pub(super) async fn read(
     cache: &Cache,
+    community: CommunityId,
     repo: &Path,
     per_ref: &[Option<Vec<String>>],
 ) -> Vec<RefSignatures> {
@@ -134,7 +121,7 @@ pub(super) async fn read(
         if known.contains_key(oid) || wanted.contains(oid.as_str()) {
             continue;
         }
-        match cache.0.get(oid) {
+        match cache.0.get(&(community, oid.clone())) {
             Some(signer) => {
                 known.insert(oid.clone(), signer);
             }
@@ -152,14 +139,13 @@ pub(super) async fn read(
             tracing::warn!(error = %e, "git push: some commit signatures unreadable");
         }
         for (oid, signer) in read {
-            cache.0.insert(oid.clone(), signer.clone());
+            cache.0.insert((community, oid.clone()), signer.clone());
             known.insert(oid, signer);
         }
     }
     per_ref
         .iter()
         .map(|walked| RefSignatures {
-            walk_complete: walked.is_some(),
             commits: walked
                 .iter()
                 .flatten()

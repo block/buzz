@@ -170,8 +170,11 @@ Land steps use their own `schema_version` (**4**,
 each ref's gained commits (`new ^old`), including all reachable commits
 when a ref is created. The relay budgets 10,000 commit entries per ref
 and 50,000 across the push's per-ref walks. A later ref whose gained
-history exceeds the remaining allowance has `walk_complete: false`.
-Earlier completed walks keep their coverage.
+history exceeds the remaining allowance has `walk_complete: false`,
+and once the push budget is spent every later ref that may gain commits
+does too, without a walk; a deletion stays complete with nothing gained.
+Earlier completed walks keep their coverage. A commit object over 1 MiB
+is `unreadable`.
 
 - `commits_verified { push, git_ref, commits }` carries one object
   outcome for each observed commit. Each value is tagged by `type` and

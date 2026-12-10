@@ -1895,6 +1895,7 @@ mod external_infra {
             .unwrap();
             let signatures = super::super::super::signers::read(
                 &self.state.git_signers,
+                self.tenant.community(),
                 push.path(),
                 &brought.per_ref,
             )

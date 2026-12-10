@@ -128,18 +128,79 @@ async fn a_corrupt_object_leaves_a_sibling_ref_its_signer() {
     std::fs::write(&path, &bytes[..bytes.len() - 8]).unwrap();
 
     let cache = Cache::new();
+    let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
     let per_ref = [Some(vec![good.clone()]), Some(vec![bad.clone()])];
-    let read = read(&cache, repo.path(), &per_ref).await;
+    let read = read(&cache, community, repo.path(), &per_ref).await;
     let key = keys.public_key().to_hex();
     assert_eq!(
         read[0].commits,
         [(good.clone(), Outcome::Verified(key.clone()))]
     );
-    assert_eq!(read[0].status(), gate::Signatures::AllSigned);
+    assert_eq!(
+        read[0].status(per_ref[0].as_deref()),
+        gate::Signatures::AllSigned
+    );
     assert_eq!(read[1].commits, [(bad.clone(), Outcome::Unreadable)]);
-    assert_eq!(read[1].status(), gate::Signatures::Incomplete);
-    assert_eq!(cache.0.get(good), Some(Some(key)));
-    assert_eq!(cache.0.get(bad), None, "Unreadable is never cached");
+    assert_eq!(
+        read[1].status(per_ref[1].as_deref()),
+        gate::Signatures::Incomplete
+    );
+    assert_eq!(cache.0.get(&(community, good.clone())), Some(Some(key)));
+    assert_eq!(
+        cache.0.get(&(community, bad.clone())),
+        None,
+        "Unreadable is never cached"
+    );
+}
+
+/// A commit's signer cached for one community never answers for another's
+/// repository: there the same id is read from that repository, or is
+/// unreadable.
+#[tokio::test]
+async fn the_cache_answers_only_its_own_community() {
+    let keys = Keys::generate();
+    let (repo, commits) = signed_commits(&keys, 1);
+    let oid = commits[0].0.clone();
+    let cache = Cache::new();
+    let (ours, theirs) = (
+        CommunityId::from_uuid(uuid::Uuid::new_v4()),
+        CommunityId::from_uuid(uuid::Uuid::new_v4()),
+    );
+    let per_ref = [Some(vec![oid.clone()])];
+    let read_ours = read(&cache, ours, repo.path(), &per_ref).await;
+    let key = keys.public_key().to_hex();
+    assert_eq!(
+        read_ours[0].commits,
+        [(oid.clone(), Outcome::Verified(key))]
+    );
+    let empty = tempfile::tempdir().unwrap();
+    git(empty.path(), &["init", "-q"], None);
+    let read_theirs = read(&cache, theirs, empty.path(), &per_ref).await;
+    assert_eq!(read_theirs[0].commits, [(oid, Outcome::Unreadable)]);
+}
+
+/// The status is the walk's: a read that is not exactly the commits the
+/// walk listed, or a walk that stopped, is incomplete.
+#[test]
+fn status_follows_the_walk() {
+    let sig = RefSignatures {
+        commits: vec![("c1".into(), Outcome::Verified("k".into()))],
+    };
+    let (c1, c2) = ("c1".to_string(), "c2".to_string());
+    assert_eq!(
+        sig.status(Some(std::slice::from_ref(&c1))),
+        gate::Signatures::AllSigned
+    );
+    for walked in [None, Some(&[c1, c2][..]), Some(&[][..])] {
+        assert_eq!(
+            sig.status(walked),
+            gate::Signatures::Incomplete,
+            "{walked:?}"
+        );
+    }
+    let none = RefSignatures { commits: vec![] };
+    assert_eq!(none.status(Some(&[])), gate::Signatures::AllSigned);
+    assert_eq!(none.status(None), gate::Signatures::Incomplete);
 }
 
 #[tokio::test]

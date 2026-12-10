@@ -13,7 +13,8 @@
 //! if both allow it. Anything the gate has no input for is mapped to a
 //! requirement that denies, never dropped.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use buzz_core::git_perms::{Denial, RefPattern, RefUpdate, UpdateKind};
 use buzz_core::governance::{
@@ -139,10 +140,21 @@ pub(super) struct Counted {
     pub signatures: Option<SignatureFacts>,
 }
 
-/// What the gate was told of one ref's gained commits' signatures, and the
-/// snapshot it came from, for the receipt and the conformance trace.
+/// What the gate was told of one ref's gained commits' signatures, for the
+/// receipt, and the snapshot behind it when the land is traced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SignatureFacts {
+    /// The status the gate was given.
+    pub status: gate::Signatures,
+    /// The keys whose signatures verified.
+    pub signers: BTreeSet<String>,
+    /// Built only when the land's trace observes it (`Authority::observed`).
+    pub trace: Option<SignatureTrace>,
+}
+
+/// The decision's signature snapshot for one ref, for the conformance trace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SignatureTrace {
     /// The ref's gained commits as the walk listed them; `None` when it
     /// stopped at its budget. Kept apart from `read` so a commit the read
     /// dropped still shows as gained.
@@ -151,15 +163,14 @@ pub(super) struct SignatureFacts {
     pub read: RefSignatures,
     /// A rule in force for the ref requires signed commits.
     pub requires_signed: bool,
-    /// The status the gate was given.
-    pub status: gate::Signatures,
-    /// The signer exclusions the gate was given: each verified signer and
-    /// every owner recorded above it.
+    /// The signer exclusions the gate was given (`Cmd::signers`): each
+    /// verified signer and every owner recorded above it.
     pub principals: BTreeSet<String>,
     /// Each candidate approval's audit sequence and its producer.
     pub approval_actors: BTreeMap<String, String>,
-    /// The recorded owner of every key above, as read for this decision.
-    pub owners: BTreeMap<String, Option<String>>,
+    /// The recorded owner of every key above, as read for this decision;
+    /// one snapshot shared by every ref.
+    pub owners: Arc<BTreeMap<String, Option<String>>>,
 }
 
 /// The governed verdict for a push, with what each ref relied on.
@@ -206,16 +217,7 @@ pub(super) async fn push(
             .collect()),
     };
     let governed = decide(
-        tx,
-        authority,
-        repo,
-        actor,
-        updates,
-        brought,
-        signed,
-        scan,
-        authority.open,
-        attested,
+        tx, authority, repo, actor, updates, brought, signed, scan, attested,
     )
     .await
     .map_err(|e| {
@@ -305,7 +307,6 @@ pub(super) async fn decide(
     brought: &[Option<Vec<String>>],
     signed: &[RefSignatures],
     scan: gate::Scan,
-    open: bool,
     attested: bool,
 ) -> Result<Decision, DbError> {
     let policy = read_policy(tx, repo).await?;
@@ -340,14 +341,15 @@ pub(super) async fn decide(
     if brought.len() != updates.len() {
         return Err(DbError::InvalidData("missing ref attribution".into()));
     }
-    // A ref whose walk stopped short counts every prior introducer.
+    // A ref whose walk stopped short is `Incomplete` and credits no
+    // approval, so its introducers would exclude no one.
     let mut authors = Vec::with_capacity(updates.len());
     for commits in brought {
         authors.push(match commits {
-            _ if approvers.is_empty() => Vec::new(),
-            Some(commits) if commits.is_empty() => Vec::new(),
-            Some(commits) => git_land::introducers(tx, repo, Some(commits)).await?,
-            None => git_land::introducers(tx, repo, None).await?,
+            Some(commits) if !commits.is_empty() && !approvers.is_empty() => {
+                git_land::introducers(tx, repo, Some(commits)).await?
+            }
+            _ => Vec::new(),
         });
     }
     // A signer's work is its owners' too, by the ownership recorded now.
@@ -360,9 +362,32 @@ pub(super) async fn decide(
         .collect();
     let owners = git_land::owner_edges(tx, &keys.into_iter().collect::<Vec<_>>()).await?;
     assemble(
-        &policy, repo, &pusher, updates, brought, &authors, signed, &owners, scan, &rows,
-        &approvers, open, attested,
+        &policy,
+        repo,
+        &pusher,
+        updates,
+        brought,
+        &authors,
+        signed,
+        &owners,
+        scan,
+        &rows,
+        &approvers,
+        Flags {
+            open: authority.open,
+            attested,
+            observed: authority.observed,
+        },
     )
+}
+
+/// How the decision is read: whether the community admits non-members,
+/// whether it enforces NIP-FI, and whether the land's trace observes it.
+#[derive(Clone, Copy)]
+struct Flags {
+    open: bool,
+    attested: bool,
+    observed: bool,
 }
 
 /// The pusher as the land read it.
@@ -406,9 +431,13 @@ fn assemble(
     scan: gate::Scan,
     rows: &[EvidenceRow],
     approvers: &HashMap<String, git_land::KeyFacts>,
-    open: bool,
-    attested: bool,
+    flags: Flags,
 ) -> Result<Decision, DbError> {
+    let Flags {
+        open,
+        attested,
+        observed,
+    } = flags;
     // The commands are zipped from these; a short one would drop a ref.
     if [brought.len(), authors.len(), signed.len()] != [updates.len(); 3] {
         return Err(DbError::InvalidData("missing ref attribution".into()));
@@ -434,15 +463,12 @@ fn assemble(
         &trusted_keys,
     );
 
-    let principals: Vec<BTreeSet<String>> = signed
-        .iter()
-        .map(|s| signers::principals(&s.keys(), owners))
-        .collect();
+    let keys: Vec<BTreeSet<String>> = signed.iter().map(RefSignatures::keys).collect();
     let cmds: Vec<gate::Cmd> = updates
         .iter()
         .zip(authors.iter().zip(brought))
-        .zip(signed.iter().zip(&principals))
-        .map(|((u, (authors, walked)), (s, signers))| gate::Cmd {
+        .zip(signed.iter().zip(&keys))
+        .map(|((u, (authors, walked)), (s, keys))| gate::Cmd {
             git_ref: ids.git_ref(&u.ref_name),
             is_branch: u.ref_name.starts_with("refs/heads/"),
             old: ids.oid(&u.old_oid),
@@ -457,8 +483,11 @@ fn assemble(
             // the pusher never approves its own push.
             brings: u.new_oid != ZERO_OID,
             authors: authors.iter().map(|p| ids.key(p)).collect(),
-            signatures: s.status_of(walked.as_deref()),
-            signers: signers.iter().map(|p| ids.key(p)).collect(),
+            signatures: s.status(walked.as_deref()),
+            signers: signers::principals(keys, owners)
+                .iter()
+                .map(|p| ids.key(p))
+                .collect(),
             // Not resolved yet: a codeowners requirement denies instead.
             owners: Vec::new(),
         })
@@ -537,25 +566,31 @@ fn assemble(
         approvals,
         posts,
     };
+    // The trace's snapshot is projected from what the gate was given, and
+    // built only when the trace observes it.
+    let owners = observed.then(|| Arc::new(owners.clone()));
     let facts = updates
         .iter()
         .zip(brought.iter().zip(signed))
-        .zip(principals)
+        .zip(keys)
         .zip(&input.cmds)
-        .map(|(((u, (walked, read)), principals), c)| SignatureFacts {
-            walked: walked.clone(),
-            read: read.clone(),
-            requires_signed: applicable(policy, u)
-                .flat_map(|r| &r.require)
-                .any(|r| matches!(r, Requirement::SignedCommits)),
+        .map(|(((u, (walked, read)), signers), c)| SignatureFacts {
             status: c.signatures,
-            principals,
-            approval_actors: approval_rows
-                .iter()
-                .filter(|r| r.evidence.git_ref == u.ref_name && r.evidence.head == u.new_oid)
-                .map(|r| (r.seq.to_string(), r.actor.clone()))
-                .collect(),
-            owners: owners.clone(),
+            signers,
+            trace: owners.as_ref().map(|owners| SignatureTrace {
+                walked: walked.clone(),
+                read: read.clone(),
+                requires_signed: applicable(policy, u)
+                    .flat_map(|r| &r.require)
+                    .any(|r| matches!(r, Requirement::SignedCommits)),
+                principals: ids.keys(&c.signers),
+                approval_actors: approval_rows
+                    .iter()
+                    .filter(|r| r.evidence.git_ref == u.ref_name && r.evidence.head == u.new_oid)
+                    .map(|r| (r.seq.to_string(), r.actor.clone()))
+                    .collect(),
+                owners: owners.clone(),
+            }),
         });
     let approval_seqs: Vec<i64> = approval_rows.iter().map(|r| r.seq).collect();
     let counted = counted(&input, updates, facts, &approval_seqs);
@@ -777,6 +812,15 @@ impl Interner {
     }
     fn key(&mut self, hex: &str) -> u64 {
         self.id(format!("key:{}", hex.to_ascii_lowercase()))
+    }
+    /// The keys (hex) these key ids name.
+    fn keys(&self, ids: &[u64]) -> BTreeSet<String> {
+        let ids: HashSet<u64> = ids.iter().copied().collect();
+        self.0
+            .iter()
+            .filter(|(_, id)| ids.contains(id))
+            .filter_map(|(s, _)| s.strip_prefix("key:").map(str::to_owned))
+            .collect()
     }
     fn git_ref(&mut self, name: &str) -> u64 {
         self.id(format!("ref:{name}"))

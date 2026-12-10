@@ -80,6 +80,9 @@ pub(super) struct Authority {
     pub valid_until: Option<chrono::DateTime<chrono::Utc>>,
     /// Whether the community admitted non-members when this was read.
     pub open: bool,
+    /// Whether the land's conformance trace observes the decision, so the
+    /// decision builds what only the trace reads.
+    pub observed: bool,
     /// Every way the actor may act, weakest first; the last is the one above.
     routes: Vec<Route>,
 }
@@ -170,6 +173,7 @@ pub(super) async fn land(
             // land credits the first that permits this exact change, so it
             // relies on no more authority, and no earlier deadline, than it
             // needs. Direct membership comes first and has no deadline.
+            authority.observed = trace.observed();
             let routes = std::mem::take(&mut authority.routes);
             let (last, weaker) = routes.split_last().expect("a direct route");
             let mut chosen = None;
@@ -276,9 +280,8 @@ pub(super) async fn land(
                 // Present only when there is something to say, so a complete
                 // push of unsigned commits keeps the receipt it always had.
                 if let Some(s) = &c.signatures {
-                    let signers = s.read.keys();
-                    if !signers.is_empty() {
-                        entry["signers"] = json!(signers);
+                    if !s.signers.is_empty() {
+                        entry["signers"] = json!(s.signers);
                     }
                     if s.status == buzz_git_gate::Signatures::Incomplete {
                         entry["signatures_complete"] = json!(false);
@@ -449,6 +452,7 @@ async fn judge(
             grant: last.grant,
             valid_until: last.valid_until,
             open,
+            observed: false,
             routes,
         },
         held.version,
@@ -1025,19 +1029,29 @@ impl<'a> Trace<'a> {
                 // The push lands whole or not at all.
                 trace::LandVerdict::Deny
             };
-            let c = counted.get(git_ref).cloned().unwrap_or_default();
-            let signatures = match (&c.signatures, self.refs_are_head) {
-                (Some(facts), _) => Some(signature_decision(facts)),
-                // A default-branch change brings no commits and has no rules.
-                (None, true) => Some((BTreeMap::new(), head_read())),
-                (None, false) => None,
-            };
+            let c = counted.get(git_ref);
+            let facts = c.and_then(|c| c.signatures.as_ref());
+            // A default-branch change brings no commits and has no rules.
+            let read = facts.is_some() || self.refs_are_head;
             self.decided
                 .borrow_mut()
-                .push((git_ref.clone(), verdict, signatures.is_some()));
+                .push((git_ref.clone(), verdict, read));
             if !self.tracer.enabled() {
                 continue;
             }
+            let signatures = match facts {
+                Some(facts) => Some(signature_decision(
+                    facts
+                        .trace
+                        .as_ref()
+                        .expect("an observed decision traces its facts"),
+                    facts.status,
+                )),
+                None => read.then(|| (BTreeMap::new(), head_read())),
+            };
+            let (evidence, checks) = c.map_or_else(Default::default, |c| {
+                (opaque(&c.evidence), opaque(&c.checks))
+            });
             let signatures = match signatures {
                 Some((commits, decision)) => {
                     self.record(LandAction::CommitsVerified {
@@ -1058,8 +1072,8 @@ impl<'a> Trace<'a> {
                 read_version,
                 verdict,
                 valid_until: valid_until.and_then(|t| u64::try_from(t.timestamp_millis()).ok()),
-                evidence: opaque(&c.evidence),
-                checks: opaque(&c.checks),
+                evidence,
+                checks,
                 signatures,
             });
         }
@@ -1128,7 +1142,8 @@ impl<'a> Trace<'a> {
 
 /// One ref's signature facts as the trace's verification map and decision.
 fn signature_decision(
-    facts: &super::gate::SignatureFacts,
+    facts: &super::gate::SignatureTrace,
+    status: buzz_git_gate::Signatures,
 ) -> (
     BTreeMap<buzz_conformance::OpaqueId, trace::CommitVerification>,
     trace::SignatureDecision,
@@ -1160,7 +1175,7 @@ fn signature_decision(
             .collect(),
         walk_complete: facts.walked.is_some(),
         requires_signed: facts.requires_signed,
-        status: match facts.status {
+        status: match status {
             buzz_git_gate::Signatures::AllSigned => trace::SignatureStatus::AllSigned,
             buzz_git_gate::Signatures::SomeUnsigned => trace::SignatureStatus::Unsigned,
             buzz_git_gate::Signatures::Incomplete => trace::SignatureStatus::Incomplete,
@@ -1326,25 +1341,22 @@ mod tests {
     /// and replay refuses the decision.
     #[test]
     fn a_walked_commit_the_read_dropped_fails_replay() {
-        use super::super::gate::SignatureFacts;
+        use super::super::gate::SignatureTrace;
         use super::super::signers::{Outcome, RefSignatures};
         use buzz_conformance::OpaqueId;
+        use buzz_git_gate::Signatures;
         let (c1, c2) = ("c1".repeat(20), "c2".repeat(20));
         let key = "aa".repeat(32);
-        let facts = |read: Vec<(String, Outcome)>, status| SignatureFacts {
+        let facts = |read: Vec<(String, Outcome)>| SignatureTrace {
             walked: Some(vec![c1.clone(), c2.clone()]),
-            read: RefSignatures {
-                walk_complete: true,
-                commits: read,
-            },
+            read: RefSignatures { commits: read },
             requires_signed: true,
-            status,
             principals: [key.clone()].into(),
             approval_actors: Default::default(),
-            owners: [(key.clone(), None)].into(),
+            owners: std::sync::Arc::new([(key.clone(), None)].into()),
         };
-        let replay = |facts: &SignatureFacts| {
-            let (commits, signatures) = signature_decision(facts);
+        let replay = |facts: &SignatureTrace, status| {
+            let (commits, signatures) = signature_decision(facts, status);
             let push = OpaqueId("p".into());
             let steps = [
                 LandAction::CommitsVerified {
@@ -1381,20 +1393,15 @@ mod tests {
                 trace::check_land_trace(&steps, &["decide", "receipt"]),
             )
         };
-        let both = facts(
-            vec![
-                (c1.clone(), Outcome::Verified(key.clone())),
-                (c2.clone(), Outcome::Verified(key.clone())),
-            ],
-            buzz_git_gate::Signatures::AllSigned,
-        );
-        assert!(replay(&both).1.is_ok(), "{:?}", replay(&both).1);
+        let both = facts(vec![
+            (c1.clone(), Outcome::Verified(key.clone())),
+            (c2.clone(), Outcome::Verified(key.clone())),
+        ]);
+        let ok = replay(&both, Signatures::AllSigned).1;
+        assert!(ok.is_ok(), "{ok:?}");
 
-        let dropped = facts(
-            vec![(c1.clone(), Outcome::Verified(key.clone()))],
-            buzz_git_gate::Signatures::Incomplete,
-        );
-        let (signatures, replayed) = replay(&dropped);
+        let dropped = facts(vec![(c1.clone(), Outcome::Verified(key.clone()))]);
+        let (signatures, replayed) = replay(&dropped, Signatures::Incomplete);
         let trace::SignatureDecision::Read { introduced, .. } = signatures else {
             panic!("read facts project as Read");
         };
@@ -1402,7 +1409,11 @@ mod tests {
             introduced,
             [OpaqueId(c1.clone()), OpaqueId(c2.clone())].into()
         );
-        assert_eq!(signature_decision(&dropped).0.len(), 1, "only c1 was read");
+        assert_eq!(
+            signature_decision(&dropped, Signatures::Incomplete).0.len(),
+            1,
+            "only c1 was read"
+        );
         let err = replayed.expect_err("replay refuses the uncovered commit");
         assert!(
             err.to_string()

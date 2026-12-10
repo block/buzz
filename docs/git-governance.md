@@ -394,13 +394,20 @@ documented as unsupported:
   own limit and the push budget remaining when it is processed. A walk
   that exceeds its allowance is incomplete and consumes that allowance.
   Later refs that gain commits are incomplete if the remaining budget
-  cannot cover them. Earlier completed walks retain their coverage.
+  cannot cover them. Once the push budget is spent, each later ref that
+  may gain commits is incomplete without a walk, and a deletion stays
+  known to gain nothing. Earlier completed walks retain their coverage.
+  A commit object larger than 1 MiB is not read; it counts as
+  unreadable, so its ref is incomplete too.
   An incomplete walk or unreadable object withholds independent approval
   credit for that ref and denies when signed commits are required. A newly
   created ref brings its whole reachable history into scope. A large
   history can exhaust the budget even under an ordinary review rule, and
   unsigned legacy history can prevent creation under a signed-commits rule.
 - Signed commits require an intact NIP-GS commit signature from any key.
+  The relay caches who signed a commit, per community and object id, and
+  never caches an unreadable one. Who that key is, and whether its
+  approval counts, is read at each decision.
   Signer admission follows the repository's separate access rules.
   Signer independence follows relay-recorded ownership and leaves
   ownership that the relay never recorded outside that check.

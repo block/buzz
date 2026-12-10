@@ -2436,6 +2436,7 @@ async fn finalize_push_inner(
     // unfinished walk is carried as such; the gate fails closed on it.
     let signatures = super::signers::read(
         &state.git_signers,
+        ctx.tenant.community(),
         ctx.repo_handle.path(),
         &attribution.per_ref,
     )
