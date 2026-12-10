@@ -2619,13 +2619,15 @@ async fn first_uses_of_one_request_id_on_two_backfills_bind_one_identity() {
     // The validation waits to write its audit row; the pause waits too.
     lock_waiters(&pool, 2).await;
     audit_writes.commit().await.expect("release audit writes");
-    held.rollback().await.expect("release validation lock");
 
+    // The validation lock stays held until both answer, so the validation
+    // runs no callback.
     assert!(matches!(
         validating.await.expect("join").expect("check"),
         Audited::Fresh(Checked::CurrentState { .. })
     ));
     let paused = pausing.await.expect("join").expect("pause");
+    held.rollback().await.expect("release validation lock");
     assert!(
         matches!(&paused, Audited::RequestReused(Some(current)) if current.state == BackfillState::Running),
         "{paused:?}"
