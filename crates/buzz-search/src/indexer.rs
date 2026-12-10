@@ -33,9 +33,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use buzz_db::search_index::{IndexGeneration, IndexState};
-use buzz_db::search_outbox::{self, GenerationOutcome};
-use buzz_db::{Db, DbError};
+use buzz_db::search_index::{IndexGeneration, IndexState, SearchIndexStore};
+use buzz_db::search_outbox::{self, GenerationOutcome, SearchOutboxStore};
+use buzz_db::{Db, DbError, SearchIndexerPool};
 use tracing::{debug, error, info, warn};
 
 use crate::opensearch::{SearchIndex, BULK_TIMEOUT};
@@ -265,6 +265,8 @@ impl LeaseGuard {
 #[derive(Debug, Clone)]
 pub struct Indexer {
     db: Db,
+    outbox: SearchOutboxStore,
+    generations: SearchIndexStore,
     index: SearchIndex,
     batch_size: i64,
     parked_batch_size: i64,
@@ -278,9 +280,13 @@ pub struct Indexer {
 }
 
 impl Indexer {
-    /// An indexer reading the outbox from `db` and writing `index`.
+    /// An indexer reading the outbox from `db` and writing `index`. It takes
+    /// the indexer lease on `db`'s writer pool, and runs every other query
+    /// there too unless [`Indexer::with_pool`] gives it a pool of its own.
     pub fn new(db: Db, index: SearchIndex) -> Self {
         Self {
+            outbox: db.search_outbox_store(),
+            generations: db.search_index_store(),
             db,
             index,
             batch_size: BATCH_SIZE,
@@ -309,8 +315,23 @@ impl Indexer {
         self
     }
 
+    /// Run every query but the lease attempt on `pool`: claims, backfill,
+    /// parked retries, generation reads and gauges. The lease attempt stays
+    /// on the serving pool, since every relay retries it, and the connection
+    /// that wins it leaves its pool, so only the lease holder connects here.
+    /// Also runs the [`SearchIndexerPool::workers`] the pool was sized for,
+    /// replacing any earlier [`Indexer::with_workers`].
+    pub fn with_pool(mut self, pool: &SearchIndexerPool) -> Self {
+        self.outbox = pool.search_outbox_store();
+        self.generations = pool.search_index_store();
+        self.workers = pool.workers();
+        self
+    }
+
     /// Run `workers` (at least one) batches at once when draining, of one
     /// community or several. This also bounds the bulk requests in flight.
+    /// For an indexer without its own pool; [`Indexer::with_pool`] sets the
+    /// workers from the pool.
     pub fn with_workers(mut self, workers: usize) -> Self {
         self.workers = workers.max(1);
         self
@@ -370,7 +391,7 @@ impl Indexer {
     }
 
     async fn backfill_into(&self, generation: i64) -> Result<u64, IndexerError> {
-        let outbox = self.db.search_outbox_store();
+        let outbox = &self.outbox;
         let mut queued = 0u64;
         // With several workers, queue two batches per worker, so each has
         // full batches and the serial backfill runs less often.
@@ -559,8 +580,7 @@ impl Indexer {
             .map(|t| t.generation.generation)
             .collect();
         let Some(batch) = self
-            .db
-            .search_outbox_store()
+            .outbox
             .claim_parked_batch_for(limit, self.parked_retry_interval, &[], &writable_gens)
             .await?
         else {
@@ -609,8 +629,7 @@ impl Indexer {
                 .map(|t| t.generation.generation)
                 .collect();
             let Some(batch) = self
-                .db
-                .search_outbox_store()
+                .outbox
                 .claim_batch_share_for(self.batch_size, &skipped, self.workers, &writable_gens)
                 .await?
             else {
@@ -1074,7 +1093,7 @@ impl Indexer {
     /// reset to 0 any community whose parked rows have cleared (including
     /// deleted communities).
     async fn publish_parked_counts(&self) {
-        match self.db.search_outbox_store().parked_counts().await {
+        match self.outbox.parked_counts().await {
             Ok(counts) => {
                 let mut current = HashSet::with_capacity(counts.len());
                 for (community, count) in counts {
@@ -1123,7 +1142,7 @@ impl Indexer {
     /// `active` generation (every community when none is recorded): on taking
     /// the lease, after clearing progress, and after every backfill.
     async fn publish_backfill_progress(&self) {
-        let remaining = match self.db.search_index_store().writable().await {
+        let remaining = match self.generations.writable().await {
             // Generation numbers start at 1, so no progress counts for 0.
             Ok(writable) => {
                 let target_generation = writable
@@ -1131,10 +1150,7 @@ impl Indexer {
                     .find(|g| g.state == IndexState::Building)
                     .or_else(|| writable.iter().find(|g| g.state == IndexState::Active))
                     .map_or(0, |g| g.generation);
-                self.db
-                    .search_outbox_store()
-                    .backfill_remaining(target_generation)
-                    .await
+                self.outbox.backfill_remaining(target_generation).await
             }
             Err(error) => Err(error),
         };
@@ -1149,11 +1165,10 @@ impl Indexer {
     /// Set [`BUILDING_OUTBOX_DEPTH_GAUGE`] from the count of unparked outbox
     /// rows tagged for the `building` generation, or `0` when no build exists.
     async fn publish_building_outbox_depth(&self) {
-        let depth = match self.db.search_index_store().writable().await {
+        let depth = match self.generations.writable().await {
             Ok(writable) => {
                 if let Some(building) = writable.iter().find(|g| g.state == IndexState::Building) {
-                    self.db
-                        .search_outbox_store()
+                    self.outbox
                         .generation_queued_count(building.generation)
                         .await
                 } else {
@@ -1293,6 +1308,7 @@ impl Indexer {
                 }
             }
             if leader.is_none() {
+                // On the serving pool, not the indexer's: see `with_pool`.
                 match self.db.try_lock_session_leader(INDEXER_LOCK_KEY).await {
                     Ok(Some(acquired)) => {
                         info!("acquired the search indexer lease");
@@ -1399,6 +1415,35 @@ mod tests {
             write_budget(Some(Duration::from_secs(120))),
             Duration::from_secs(60)
         );
+    }
+
+    /// The relay sizes the pool and the workers from one number.
+    /// Mutation: drop the workers line in `with_pool` → RED.
+    #[tokio::test]
+    async fn an_indexer_runs_the_workers_its_pool_was_sized_for() {
+        let url = "postgres://u@127.0.0.1:1/db";
+        let db = Db::from_pool(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy(url)
+                .expect("lazy pool"),
+        );
+        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
+            url: "http://127.0.0.1:1".into(),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: "test-".into(),
+        })
+        .expect("client");
+        let pool = SearchIndexerPool::connect(
+            &buzz_db::DbConfig {
+                database_url: url.into(),
+                ..buzz_db::DbConfig::default()
+            },
+            5,
+        )
+        .expect("indexer pool");
+        let indexer = Indexer::new(db, index).with_workers(1).with_pool(&pool);
+        assert_eq!((indexer.workers, pool.pool_stats().max), (5, 7));
     }
 
     #[test]
