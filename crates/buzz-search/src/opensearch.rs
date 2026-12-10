@@ -54,7 +54,7 @@ use opensearch::auth::Credentials;
 use opensearch::http::transport::{SingleNodeConnectionPool, TransportBuilder};
 use opensearch::http::Url;
 use opensearch::params::VersionType;
-use opensearch::{BulkOperation, BulkParts, MgetParts, OpenSearch, SearchParts};
+use opensearch::{BulkOperation, BulkParts, OpenSearch, SearchParts};
 use serde_json::{json, Value};
 
 use errors::{checked, classify_opensearch_error_type, rejects, transport_error};
@@ -797,70 +797,13 @@ impl SearchIndex {
             .ok_or_else(|| SearchError::Engine("missing hit total in purge count".into()))
     }
 
-    /// Whether this index holds the document of each of `community`'s
-    /// `events`, in order, in one `_mget` request bounded by `timeout`. The
-    /// lookup is real time, so it sees every acknowledged write and delete
-    /// without waiting for a refresh, and each id is routed to its own shard
-    /// as the document was. Any document the cluster could not look up fails
-    /// the whole lookup, so no answer is guessed.
-    pub(crate) async fn holds(
-        &self,
-        community: CommunityId,
-        events: &[[u8; 32]],
-        timeout: Duration,
-    ) -> Result<Vec<bool>, SearchError> {
-        if events.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<String> = events
-            .iter()
-            .map(|event| document_id(community, event))
-            .collect();
-        let docs: Vec<Value> = ids
-            .iter()
-            .map(|id| json!({ "_id": id, "_source": false }))
-            .collect();
-        let exchange = async {
-            let response = self
-                .client
-                .mget(MgetParts::Index(&self.index))
-                .realtime(true)
-                .request_timeout(timeout)
-                .body(json!({ "docs": docs }))
-                .send()
-                .await
-                .map_err(transport_error)?;
-            checked(response).await
-        };
-        let body = tokio::time::timeout(timeout, exchange)
-            .await
-            .map_err(|_| SearchError::Timeout("document lookup timed out"))??;
-        let found = body["docs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        if found.len() != ids.len() {
-            return Err(SearchError::Engine(
-                "document lookup answered a different number of documents".into(),
-            ));
-        }
-        ids.iter()
-            .zip(found)
-            .map(|(id, doc)| {
-                if doc.get("error").is_some() || doc["_id"].as_str() != Some(id.as_str()) {
-                    return Err(SearchError::Engine("document lookup failed".into()));
-                }
-                doc["found"]
-                    .as_bool()
-                    .ok_or_else(|| SearchError::Engine("document lookup failed".into()))
-            })
-            .collect()
-    }
-
     /// Whether a search of this index returns `community`'s `event`: one
     /// `_count`-sized `_search` (`size: 0`) filtering on the community and
-    /// the document id, bounded by `timeout`. Unlike [`SearchIndex::holds`]
-    /// it is not real time, so it sees the document only once the index has
-    /// refreshed since the write, as a user's search would. `None` when the
-    /// index does not exist (HTTP 404). A search that timed out or failed on
-    /// any shard is an error, not an answer.
+    /// the document id, bounded by `timeout`. It is not real time, so it
+    /// sees the document only once the index has refreshed since the write,
+    /// as a user's search would. `None` when the index does not exist (HTTP
+    /// 404). A search that timed out or failed on any shard is an error, not
+    /// an answer.
     ///
     /// Documents are routed by their id (bulk writes set no routing), so
     /// outside Serverless, which has no shards to pick, the search is routed

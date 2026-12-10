@@ -349,75 +349,6 @@ Use it to turn on outbox writes before indexing starts, and to stop indexing
 while OpenSearch is unhealthy. Alert on `buzz_search_indexer_enabled` being
 `0` for longer than intended.
 
-## Consistency check
-
-The lag and queue metrics stay healthy when the index quietly differs from
-Postgres: a document lost or brought back by one of the [known
-gaps](#known-gaps) is simply never found, or found when it should not be. So
-about once an hour (a random 45 to 75 minutes, the first one that long after
-taking the lease) the relay holding the indexer lease checks a sample:
-
-1. It picks up to 50 active communities in id order from a random id, DMs
-   and private channels included.
-2. In each, it takes up to 10 message events from a random point of the
-   community and up to 10 from its deletions of the last 7 days, all stored
-   (or deleted) more than 15 minutes ago. Events with a `search_outbox` row,
-   queued or parked, are left out: their change is still on its way.
-3. Whether the index should hold each one is the indexer's own read of the
-   message: live and of a message kind. It looks them up by id in the active
-   generation's index, one real-time `_mget` per community, so no refresh is
-   needed. That real-time lookup has been exercised against self-hosted
-   OpenSearch only.
-4. It reads each disagreement again from Postgres and, if it still holds,
-   counts it, logs it (`search index disagrees with Postgres`, with the event
-   and community ids) and queues a `search_outbox` row for the active
-   generation. The next drain writes or removes the document like any other
-   change, so a repair needs no other step and a mismatch is counted once.
-
-A run checks at most 1,000 documents, reads every table through an index
-with a `LIMIT`, runs one query at a time on the indexer's pool, and stops
-after 20 seconds. Drains wait while it runs.
-
-It skips a community whose backfill of the active generation is not
-complete, or with more than 2,000 queued rows, since its index is expected to
-differ. It skips the whole run while `buzz.relay.search.indexer-enabled` is
-off, after a pass that failed, and stops when the lease is lost or the active
-generation changes (a promote or replace mid-run). While backfill is paused
-it still checks the communities whose backfill is complete, and during a
-blue/green build it checks `active` in the communities the build's backfill
-has reached too (the build could only start once `active`'s backfill was
-complete). A run counts mismatches and queues their repairs community by
-community, so one that ends failed, timed out or skipped part-way (lease lost,
-active generation changed) has already counted and queued those of the
-communities it checked before.
-
-It cannot see:
-
-- **Stale text.** It checks only whether a document is there, not what it
-  says, so a document holding a message's older text passes.
-- **Hard-deleted events.** An event removed from `events` outright (account
-  erasure, a purge, community deletion) leaves nothing to sample. Community
-  deletion verifies its own purge.
-- **Everything at once.** Each run samples; a rare mismatch is found over
-  many runs, not in one. Recent deletions are sampled apart, since a deleted
-  document left behind is the likeliest kind.
-
-Alert on, for example:
-
-- `increase(buzz_search_consistency_mismatches_total[6h]) > 0`: something
-  drops or brings back documents. The repairs fix what was sampled, not the
-  cause; find it from the logged events.
-- `increase(buzz_search_consistency_runs_total{outcome="completed"}[3h]) == 0`
-  while OpenSearch is in use: nothing is being checked, so a quiet mismatch
-  counter means nothing.
-- `increase(buzz_search_consistency_checked_documents_total[3h]) == 0` while
-  OpenSearch is in use: runs complete but check no documents, for example
-  because every sampled community is skipped as backfilling or busy.
-- `increase(buzz_search_consistency_repair_failures_total[6h]) > 0`: repairs
-  could not be queued, and their run counts as `failed`. Later runs sample
-  other events, so the logged events can stay wrong until a run samples
-  them again or the index is replaced.
-
 ## What to watch
 
 | Metric | Act when |
@@ -441,15 +372,10 @@ Alert on, for example:
 | `buzz_search_indexer_workers` | The drain workers in effect: `BUZZ_SEARCH_INDEXER_WORKERS`, lowered by `buzz.relay.search.indexer-workers`. Plot it beside `buzz_search_indexed_documents_total`. It reports the setting even while indexing is paused. |
 | `buzz_search_indexer_enabled` | It is `0` for longer than intended: `buzz.relay.search.indexer-enabled` pauses all indexing, and the queue grows. |
 | `buzz_search_backfill_enabled` | It is `0` for longer than intended: `buzz.relay.search.backfill-enabled` pauses backfill. |
-| `buzz_search_consistency_runs_total` | No `outcome="completed"` run for a few hours while OpenSearch is in use. Counts each [consistency check](#consistency-check) by `outcome`: `completed`, `skipped` (indexing paused, the pass before it failed, the lease lost or the active generation changed) or `failed` (an error, the deadline, or a repair that could not be queued; the error is logged). |
-| `buzz_search_consistency_checked_documents_total` | It stops rising: nothing is checked. |
-| `buzz_search_consistency_mismatches_total` | It rises: the index lacked a message it should hold (`direction="missing"`) or held one it should not (`left_behind`). Each is logged with its event and community and queued for repair. |
-| `buzz_search_consistency_repair_failures_total` | It is not zero: confirmed mismatches whose repair could not be queued. Each is logged with its event and community, and its run counts as `failed`. |
 
-Only the indexer lease holder sets `buzz_search_indexer_workers`,
-`buzz_search_indexer_enabled` and `buzz_search_backfill_enabled`, every pass
-and every poll while paused; a relay that loses the lease sets them to `0`,
-and other relays never set them. Read them with `max` across relays; with `max`,
+Only the indexer lease holder sets the last three, every pass and every
+poll while paused; a relay that loses the lease sets them to `0`, and other
+relays never set them. Read them with `max` across relays; with `max`,
 `buzz_search_indexer_enabled` also reads `0` when no relay holds the lease.
 
 None of these metrics has a community label except `buzz_search_outbox_parked`,
@@ -503,8 +429,7 @@ The relay that holds the indexer lease samples it:
   index is deleted, as when its generation is aborted or retired.
 - Only new messages are sampled: the message and its outbox row were written
   by the same transaction and neither has changed since. Backfill, edits,
-  deletions, consistency repairs and rows the indexer parked or re-queued
-  are not sampled. A row left untouched for a retry, as after a failed bulk
+  deletions and rows the indexer parked or re-queued are not sampled. A row left untouched for a retry, as after a failed bulk
   write, is still sampled once the retry succeeds, and its age covers the
   wait for the retry.
 - The start time is the outbox row's `created_at`, taken from the Postgres
@@ -662,24 +587,19 @@ unavailable; rows stay queued, so no write is lost once it is upgraded.
   Rows then stay queued until the sequence passes the versions the index
   holds. If a bulk request sent before the crash also lands after a newer
   write of the same message, the index keeps that message's older text
-  until it changes again. The [consistency check](#consistency-check) does
-  not compare text, so it does not find this.
+  until it changes again.
 - **Writes applied late.** OpenSearch forgets a delete's version after 60
   seconds (`gc_deletes`), so an older write that lands later, such as a
   previous lease holder's bulk request, brings the deleted document back.
   For a deleted community, the deletion drain's late re-sweep removes such
   documents if they land within 15 minutes of the deletion finishing (see
-  [Community deletion](#community-deletion)). Otherwise the
-  [consistency check](#consistency-check) finds and removes it once it
-  samples the message.
+  [Community deletion](#community-deletion)).
 - **Lease drop during index replacement.** A new generation has new names,
   so nothing meant for the old index can land in it. But a bulk batch the
   previous lease holder had in flight when the index was replaced can still
   be acknowledged by the old index and its rows cleared, so a change it
   carried after the new generation's backfill read that message reaches only
-  the old index, until the message changes again. The
-  [consistency check](#consistency-check) finds a message the new index
-  lacks or a deleted one it still holds once it samples it, but not an edit.
+  the old index, until the message changes again.
 - **Removed text on disk.** A removed document can no longer be found, but
   its text stays in the index's files until OpenSearch merges them. The
   relay does not force that merge.

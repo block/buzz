@@ -43,10 +43,6 @@
 //! A flag provider that panics leaves the defaults in force for that pass,
 //! so it resumes a paused indexer for that pass.
 //!
-//! Between passes, about once an hour, the lease holder checks a sample of
-//! messages against the active index and queues a repair for each document
-//! that disagrees (see the `consistency` module).
-//!
 //! The lease holder also measures how long a sample of new messages takes to
 //! become searchable, refresh included (see the `visibility` module).
 
@@ -67,13 +63,8 @@ use crate::opensearch::{SearchIndex, BULK_TIMEOUT};
 use crate::SearchError;
 use buzz_core::CommunityId;
 
-mod consistency;
 mod visibility;
 
-pub use consistency::{
-    CHECK_INTERVAL, CONSISTENCY_CHECKED_COUNTER, CONSISTENCY_MISMATCHES_COUNTER,
-    CONSISTENCY_REPAIR_FAILURES_COUNTER, CONSISTENCY_RUNS_COUNTER,
-};
 pub use visibility::{
     PROBE_DEADLINE, PROBE_SPACING, VISIBILITY_HISTOGRAM, VISIBILITY_PROBES_COUNTER,
 };
@@ -393,7 +384,6 @@ pub struct Indexer {
     workers: usize,
     new_index_settle: Duration,
     pass_drain_budget: Duration,
-    check_interval: Duration,
     probe_deadline: Duration,
     probe_spacing: Duration,
     published_parked: Arc<Mutex<HashSet<CommunityId>>>,
@@ -418,7 +408,6 @@ impl Indexer {
             workers: 1,
             new_index_settle: NEW_INDEX_SETTLE,
             pass_drain_budget: PASS_DRAIN_BUDGET,
-            check_interval: CHECK_INTERVAL,
             probe_deadline: PROBE_DEADLINE,
             probe_spacing: PROBE_SPACING,
             published_parked: Arc::new(Mutex::new(HashSet::new())),
@@ -541,13 +530,6 @@ impl Indexer {
     /// after [`PASS_DRAIN_BUDGET`], and start the next pass.
     pub fn with_pass_drain_budget(mut self, budget: Duration) -> Self {
         self.pass_drain_budget = budget;
-        self
-    }
-
-    /// Check the index against Postgres about every `interval`, instead of
-    /// every [`CHECK_INTERVAL`]. For tests.
-    pub fn with_consistency_check_interval(mut self, interval: Duration) -> Self {
-        self.check_interval = interval;
         self
     }
 
@@ -1566,7 +1548,6 @@ impl Indexer {
         let mut parked_recovering = false;
         let mut failures = 0u32;
         let mut throttled = 0u32;
-        let mut next_check = Instant::now();
         loop {
             if let Some(guard) = leader.as_ref() {
                 if !guard.is_live().await {
@@ -1594,7 +1575,6 @@ impl Indexer {
                         last_parked_retry = None;
                         parked_recovering = false;
                         failures = 0;
-                        next_check = Instant::now() + consistency::check_delay(self.check_interval);
                         self.publish_backfill_progress().await;
                         self.publish_building_outbox_depth().await;
                         self.publish_parked_counts().await;
@@ -1607,13 +1587,8 @@ impl Indexer {
                 }
             }
             let mut backfilling = false;
-            // Why the next consistency check must be skipped, if it is due.
-            let mut check_skip = None;
             if let Some(guard) = leader.as_ref() {
                 let settings = self.apply_settings(&mut applied);
-                if !settings.indexing {
-                    check_skip = Some("indexing is paused");
-                }
                 let outcome = if settings.indexing {
                     self.pass(
                         guard,
@@ -1648,22 +1623,14 @@ impl Indexer {
                         self.leading.store(false, Ordering::Relaxed);
                     }
                     Err(IndexerError::Throttled) => {
-                        check_skip = Some("the indexing pass failed");
                         throttled = throttled.saturating_add(1);
                         metrics::counter!("buzz_search_indexer_throttled_total").increment(1);
                         info!(throttled, "search index throttled the indexer; backing off");
                     }
                     Err(error) => {
-                        check_skip = Some("the indexing pass failed");
                         failures = failures.saturating_add(1);
                         warn!(%error, failures, "search indexing failed; rows stay queued");
                     }
-                }
-            }
-            if let Some(guard) = leader.as_ref() {
-                if Instant::now() >= next_check {
-                    self.check_consistency(guard, check_skip).await;
-                    next_check = Instant::now() + consistency::check_delay(self.check_interval);
                 }
             }
             if backfilling {

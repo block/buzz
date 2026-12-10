@@ -321,10 +321,9 @@ struct ClaimedRow {
 /// transaction that stored the message queued, untouched since.
 ///
 /// The row and the event share their `xmin`, the transaction that wrote
-/// both, which tells this row apart from every other kind: backfill,
-/// consistency repairs and rows the indexer re-queues are queued by later
-/// transactions, an edit or an author's new owner queues an event stored
-/// earlier, and a row the indexer parks or narrows to one generation is
+/// both, which tells this row apart from every other kind: backfill and
+/// rows the indexer re-queues are queued by later transactions, an edit or
+/// an author's new owner queues an event stored earlier, and a row the indexer parks or narrows to one generation is
 /// updated, which changes its `xmin`. A row left untouched for a retry, as
 /// after a failed bulk write, is still new: its sample then covers the wait
 /// for the retry, as a user's search would. A deletion's event is in
@@ -1274,20 +1273,8 @@ fn new_messages(
 }
 
 /// Read the current state of each live, searchable queued event, with the
-/// text of its latest live edit in place of its own. An event it leaves out
-/// is one the index must not hold.
-pub(crate) async fn read_documents(
-    tx: &mut CommunityTx,
-    queued: &std::collections::BTreeMap<[u8; 32], DateTime<Utc>>,
-) -> Result<Vec<SearchDocument>> {
-    Ok(read_documents_with_xmin(tx, queued)
-        .await?
-        .into_iter()
-        .map(|(document, _)| document)
-        .collect())
-}
-
-/// [`read_documents`], each with the `xmin` of its event row, as text.
+/// text of its latest live edit in place of its own, each with the `xmin`
+/// of its event row, as text.
 async fn read_documents_with_xmin(
     tx: &mut CommunityTx,
     queued: &std::collections::BTreeMap<[u8; 32], DateTime<Utc>>,
@@ -1434,10 +1421,10 @@ pub struct PromoteOutboxStatus {
 /// writer pool. Clone is cheap.
 #[derive(Debug, Clone)]
 pub struct SearchOutboxStore {
-    pub(crate) pool: PgPool,
+    pool: PgPool,
     /// The pool and operation its checkouts are counted under: the serving
     /// writer's maintenance, or the search indexer pool's.
-    pub(crate) operation: crate::observability::WriterOperation,
+    operation: crate::observability::WriterOperation,
 }
 
 impl crate::Db {
@@ -1458,9 +1445,9 @@ impl crate::Db {
 /// floor (`min_connections` 0), so idle connections close once the pool's
 /// reaper finds them past their max lifetime or idle timeout, and allows
 /// `workers + 2`: one per drain worker, one for the lease holder's queries
-/// between drains (generation reads, backfill, parked retries, consistency
-/// checks and gauges), and one for the outbox depth sampler. Only the lease
-/// holder uses it, so on every other relay it stays empty.
+/// between drains (generation reads, backfill, parked retries and gauges),
+/// and one for the outbox depth sampler. Only the lease holder uses it, so
+/// on every other relay it stays empty.
 #[derive(Debug, Clone)]
 pub struct SearchIndexerPool {
     pub(crate) pool: PgPool,

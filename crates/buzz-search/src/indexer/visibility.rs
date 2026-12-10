@@ -14,8 +14,8 @@
 //! The age starts when the relay began storing the message, on the Postgres
 //! clock (see [`buzz_db::search_outbox::NewMessage`]), so a message stored
 //! while indexing was paused reports the pause. Only a message's first write
-//! is sampled: never backfill, consistency repairs, edits or deletions, which
-//! would report ages that are not message-to-search time. A first write
+//! is sampled: never backfill, edits or deletions, which would report ages
+//! that are not message-to-search time. A first write
 //! retried after a failed bulk write is still sampled, and its age covers
 //! the retry.
 //!
