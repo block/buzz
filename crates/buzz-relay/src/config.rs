@@ -331,9 +331,11 @@ pub struct Config {
     pub opensearch: Option<buzz_search::opensearch::OpenSearchConfig>,
 
     /// Search indexer workers on the lease-holding instance
-    /// (`BUZZ_SEARCH_INDEXER_WORKERS`, default 1): how many bulk requests,
-    /// each holding a database connection, it keeps in flight. Workers can
-    /// share one community's queue.
+    /// (`BUZZ_SEARCH_INDEXER_WORKERS`, 1 to 32, default 1): how many bulk
+    /// requests, each holding a database connection, it keeps in flight.
+    /// Workers can share one community's queue. Their connections come from
+    /// the indexer's own pool of workers + 2, not `BUZZ_DB_POOL_SIZE`, and
+    /// only the lease holder opens any.
     pub search_indexer_workers: usize,
 
     /// Allow NIP-OA owner attestation for relay membership.
@@ -1160,10 +1162,6 @@ impl Config {
         let search_indexer_workers =
             parse_search_indexer_workers(optional_utf8_env("BUZZ_SEARCH_INDEXER_WORKERS")?)
                 .map_err(ConfigError::InvalidValue)?;
-        if opensearch.is_some() {
-            check_indexer_workers_fit_pool(search_indexer_workers, db_pool_size)
-                .map_err(ConfigError::InvalidValue)?;
-        }
         if !operator_listener_delivery_urls.is_empty() && relay_operator_api_origin.is_none() {
             error!(
                 "BUZZ_OPERATOR_LISTENERS is set but RELAY_OPERATOR_API_ORIGIN is not — operator-listener registration requests will reject every request until RELAY_OPERATOR_API_ORIGIN is set"
@@ -1813,19 +1811,6 @@ fn parse_search_indexer_workers(value: Option<String>) -> Result<usize, String> 
         .ok_or_else(|| "BUZZ_SEARCH_INDEXER_WORKERS must be a whole number from 1 to 32".into())
 }
 
-/// Each indexer worker holds a database connection for the length of a bulk
-/// request, so more workers than half the pool can leave the relay's own
-/// requests waiting for a connection whenever the cluster is slow.
-fn check_indexer_workers_fit_pool(workers: usize, pool_size: u32) -> Result<(), String> {
-    if workers.saturating_mul(2) <= pool_size as usize {
-        return Ok(());
-    }
-    Err(format!(
-        "BUZZ_SEARCH_INDEXER_WORKERS ({workers}) must be at most half of BUZZ_DB_POOL_SIZE \
-         ({pool_size}): each worker holds a database connection while it writes to OpenSearch"
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1842,8 +1827,6 @@ mod tests {
                 "{invalid}"
             );
         }
-        assert!(check_indexer_workers_fit_pool(8, 16).is_ok());
-        assert!(check_indexer_workers_fit_pool(8, 15).is_err());
     }
 
     #[test]
@@ -1855,6 +1838,8 @@ mod tests {
             "BUZZ_OPENSEARCH_PASSWORD",
             "BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE",
             "BUZZ_OPENSEARCH_AWS_REGION",
+            "BUZZ_DB_POOL_SIZE",
+            "BUZZ_SEARCH_INDEXER_WORKERS",
         ];
         let saved: Vec<(&str, Option<std::ffi::OsString>)> = vars
             .iter()
@@ -1867,6 +1852,11 @@ mod tests {
         let unset = Config::from_env();
         std::env::set_var("BUZZ_OPENSEARCH_URL", "http://localhost:9200");
         let with_url = Config::from_env();
+        // The indexer has a pool of its own, so its workers need no share of
+        // the serving pool.
+        std::env::set_var("BUZZ_DB_POOL_SIZE", "4");
+        std::env::set_var("BUZZ_SEARCH_INDEXER_WORKERS", "32");
+        let many_workers = Config::from_env();
 
         for (name, value) in saved {
             match value {
@@ -1883,6 +1873,9 @@ mod tests {
         assert_eq!(opensearch.url, "http://localhost:9200/");
         assert!(opensearch.basic_auth.is_none());
         assert!(opensearch.aws_sigv4.is_none());
+        let many_workers = many_workers.expect("config with more workers than the serving pool");
+        assert_eq!(many_workers.search_indexer_workers, 32);
+        assert_eq!(many_workers.db_pool_size, 4);
     }
 
     #[test]

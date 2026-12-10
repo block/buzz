@@ -43,8 +43,7 @@ for a Buzz repository, project, pull request, or issue:
   `deep-link.ts`) support `connect`, `join`,
   `add-community`, `message`, and `nostr-bind` — no git entities.
 - `buzz pr open` / `buzz issues create` return raw event ids; there is no URL
-  in their output and no guidance in the agent base prompt
-  (`crates/buzz-acp/src/base_prompt.md`) for referencing Buzz work items in
+  in their output and no guidance in the agent base prompt for referencing Buzz work items in
   chat. Agents can only say "PR up" with a hex id.
 - The relay-served web client only has `/repos/$repoId`; no PR/issue pages.
 
@@ -256,7 +255,7 @@ just created.
 
 ## Agent guidance
 
-One addition to `crates/buzz-acp/src/base_prompt.md`, next to the existing
+One addition to the agent base prompt, next to the existing
 `--channel` rule for PR opens:
 
 > When you announce a pull request, issue, repository, or project in a

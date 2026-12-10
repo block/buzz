@@ -802,7 +802,15 @@ pub async fn claim_batch_share(
     skip: &[CommunityId],
     workers: usize,
 ) -> Result<Option<SearchOutboxBatch>> {
-    claim_batch_inner(pool, limit, skip, ClaimMode::Active { workers }, None).await
+    claim_batch_inner(
+        pool,
+        limit,
+        skip,
+        ClaimMode::Active { workers },
+        None,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await
 }
 
 /// [`claim_batch_share`] scoped to the leader's known writable `generations`.
@@ -822,6 +830,7 @@ pub async fn claim_batch_share_for(
         skip,
         ClaimMode::Active { workers },
         Some(generations),
+        crate::observability::WriterOperation::Maintenance,
     )
     .await
 }
@@ -838,7 +847,15 @@ pub async fn claim_parked_batch(
     cooldown: std::time::Duration,
     skip: &[CommunityId],
 ) -> Result<Option<SearchOutboxBatch>> {
-    claim_batch_inner(pool, limit, skip, ClaimMode::Parked { cooldown }, None).await
+    claim_batch_inner(
+        pool,
+        limit,
+        skip,
+        ClaimMode::Parked { cooldown },
+        None,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await
 }
 
 /// [`claim_parked_batch`] scoped to the leader's known writable `generations`.
@@ -855,6 +872,7 @@ pub async fn claim_parked_batch_for(
         skip,
         ClaimMode::Parked { cooldown },
         Some(generations),
+        crate::observability::WriterOperation::Maintenance,
     )
     .await
 }
@@ -886,6 +904,7 @@ async fn claim_batch_inner(
     skip: &[CommunityId],
     mode: ClaimMode,
     known_writable: Option<&[i64]>,
+    operation: crate::observability::WriterOperation,
 ) -> Result<Option<SearchOutboxBatch>> {
     let workers = match mode {
         ClaimMode::Active { workers } => i32::try_from(workers.max(1)).unwrap_or(CLAIM_PARTITIONS),
@@ -954,12 +973,8 @@ async fn claim_batch_inner(
             return Ok(None);
         };
         let community = CommunityId::from_uuid(id);
-        let Some(mut tx) = crate::begin_community_sweep_transaction(
-            pool,
-            community,
-            crate::observability::WriterOperation::Maintenance,
-        )
-        .await?
+        let Some(mut tx) =
+            crate::begin_community_sweep_transaction(pool, community, operation).await?
         else {
             refused.push(id);
             candidate_attempts += 1;
@@ -1322,6 +1337,9 @@ pub struct PromoteOutboxStatus {
 #[derive(Debug, Clone)]
 pub struct SearchOutboxStore {
     pool: PgPool,
+    /// The pool and operation its checkouts are counted under: the serving
+    /// writer's maintenance, or the search indexer pool's.
+    operation: crate::observability::WriterOperation,
 }
 
 impl crate::Db {
@@ -1329,7 +1347,67 @@ impl crate::Db {
     pub fn search_outbox_store(&self) -> SearchOutboxStore {
         SearchOutboxStore {
             pool: self.pool.clone(),
+            operation: crate::observability::WriterOperation::Maintenance,
         }
+    }
+}
+
+/// The search indexer's own writer pool, so its claim transactions, which
+/// stay open for a whole OpenSearch bulk request, never take connections
+/// that serving writes need. Clone is cheap.
+///
+/// It opens no connection until the indexer first uses it, keeps no warm
+/// floor (`min_connections` 0), so idle connections close once the pool's
+/// reaper finds them past their max lifetime or idle timeout, and allows
+/// `workers + 2`: one per drain worker, one for the lease holder's queries
+/// between drains (generation reads, backfill, parked retries and gauges),
+/// and one for the outbox depth sampler. Only the lease holder uses it, so
+/// on every other relay it stays empty.
+#[derive(Debug, Clone)]
+pub struct SearchIndexerPool {
+    pub(crate) pool: PgPool,
+    workers: usize,
+}
+
+impl SearchIndexerPool {
+    /// Create the pool for `workers` (at least one) drain workers, without
+    /// connecting. An indexer given this pool runs that many workers, so the
+    /// pool and the workers are sized from one number. It gets the same
+    /// session timeouts and isolation checks as every writer pool (see
+    /// `Db::connect_writer_pool`), which the indexer relies on to size each
+    /// bulk request. `config`'s reader URL and pool sizes are not used.
+    /// Fails only if the database URL is invalid.
+    pub fn connect(config: &crate::DbConfig, workers: usize) -> Result<Self> {
+        let workers = workers.max(1);
+        let config = crate::DbConfig {
+            read_database_url: None,
+            max_connections: u32::try_from(workers).unwrap_or(u32::MAX).saturating_add(2),
+            min_connections: 0,
+            writer_pool_role: crate::DbPoolRole::SearchIndexer,
+            ..config.clone()
+        };
+        Ok(Self {
+            pool: crate::Db::connect_lazy_writer_pool(&config)?,
+            workers,
+        })
+    }
+
+    /// The drain workers this pool was sized for.
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+
+    /// The search outbox and backfill over this pool.
+    pub fn search_outbox_store(&self) -> SearchOutboxStore {
+        SearchOutboxStore {
+            pool: self.pool.clone(),
+            operation: crate::observability::WriterOperation::SearchIndexerMaintenance,
+        }
+    }
+
+    /// Pool utilisation, for the relay's pool metrics.
+    pub fn pool_stats(&self) -> crate::DbPoolStats {
+        crate::DbPoolStats::from_pool(&self.pool)
     }
 }
 
@@ -1341,7 +1419,15 @@ impl SearchOutboxStore {
         skip: &[CommunityId],
         workers: usize,
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_batch_share(&self.pool, limit, skip, workers).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Active { workers },
+            None,
+            self.operation,
+        )
+        .await
     }
 
     /// See [`claim_batch_share_for`].
@@ -1352,7 +1438,15 @@ impl SearchOutboxStore {
         workers: usize,
         generations: &[i64],
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_batch_share_for(&self.pool, limit, skip, workers, generations).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Active { workers },
+            Some(generations),
+            self.operation,
+        )
+        .await
     }
 
     /// See [`claim_parked_batch`].
@@ -1362,7 +1456,15 @@ impl SearchOutboxStore {
         cooldown: std::time::Duration,
         skip: &[CommunityId],
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_parked_batch(&self.pool, limit, cooldown, skip).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Parked { cooldown },
+            None,
+            self.operation,
+        )
+        .await
     }
 
     /// See [`claim_parked_batch_for`].
@@ -1373,7 +1475,15 @@ impl SearchOutboxStore {
         skip: &[CommunityId],
         generations: &[i64],
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_parked_batch_for(&self.pool, limit, cooldown, skip, generations).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Parked { cooldown },
+            Some(generations),
+            self.operation,
+        )
+        .await
     }
 
     /// See [`parked_counts`].
@@ -1463,7 +1573,8 @@ impl SearchOutboxStore {
         skip: &[CommunityId],
         generation: i64,
     ) -> Result<Option<crate::search_backfill::BackfillStep>> {
-        crate::search_backfill::step(&self.pool, limit, skip, generation).await
+        crate::search_backfill::step_counted_as(&self.pool, limit, skip, generation, self.operation)
+            .await
     }
 
     /// See [`crate::search_backfill::remaining`].

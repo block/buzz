@@ -483,7 +483,7 @@ pub(crate) fn describe_db_pool_metrics() {
     );
     metrics::describe_counter!(
         "buzz_db_pool_lifetime_retired_total",
-        "Postgres pool connections closed on release at their jittered lifetime retirement point, by pool role (writer, reader, audit)"
+        "Postgres pool connections closed on release at their jittered lifetime retirement point, by pool role (writer, reader, audit, search_indexer)"
     );
 }
 
@@ -499,6 +499,9 @@ pub struct DbPoolMetricsInput {
     pub search: buzz_db::DbPoolStats,
     /// Optional dedicated primary search pool utilization.
     pub search_primary: Option<buzz_db::DbPoolStats>,
+    /// Optional search indexer pool utilization (configured with OpenSearch;
+    /// empty unless this relay holds the indexer lease).
+    pub search_indexer: Option<buzz_db::DbPoolStats>,
 }
 
 /// Record fixed-cardinality utilization for every physical Postgres pool role.
@@ -514,8 +517,16 @@ pub fn record_db_pool_metrics(input: DbPoolMetricsInput) {
         audit,
         search,
         search_primary,
+        search_indexer,
     } = input;
-    let pools = [Some(writer), reader, audit, Some(search), search_primary];
+    let pools = [
+        Some(writer),
+        reader,
+        audit,
+        Some(search),
+        search_primary,
+        search_indexer,
+    ];
     for (role, stats) in buzz_db::DbPoolRole::ALL.into_iter().zip(pools) {
         let role = role.as_str();
         let configured = stats.is_some();
@@ -1263,6 +1274,7 @@ mod contract_tests {
                     max: 10,
                 },
                 search_primary: None,
+                search_indexer: None,
             });
         });
 
@@ -1279,26 +1291,40 @@ mod contract_tests {
             .lines()
             .filter(|line| line.starts_with("buzz_db_pool_configured{"))
             .collect::<Vec<_>>();
-        assert_eq!(connections.len(), 10, "unexpected scrape:\n{scrape}");
-        assert_eq!(max_connections.len(), 5, "unexpected scrape:\n{scrape}");
-        assert_eq!(configured.len(), 5, "unexpected scrape:\n{scrape}");
+        assert_eq!(connections.len(), 12, "unexpected scrape:\n{scrape}");
+        assert_eq!(max_connections.len(), 6, "unexpected scrape:\n{scrape}");
+        assert_eq!(configured.len(), 6, "unexpected scrape:\n{scrape}");
         assert_eq!(
             connections.len() + max_connections.len() + configured.len(),
-            20,
-            "physical pool contract must stay fixed at 20 raw series:\n{scrape}"
+            24,
+            "physical pool contract must stay fixed at 24 raw series:\n{scrape}"
         );
 
         let roles = connections
             .iter()
             .filter_map(|line| {
-                ["writer", "reader", "audit", "search", "search_primary"]
-                    .into_iter()
-                    .find(|role| line.contains(&format!(r#"pool_role="{role}""#)))
+                [
+                    "writer",
+                    "reader",
+                    "audit",
+                    "search",
+                    "search_primary",
+                    "search_indexer",
+                ]
+                .into_iter()
+                .find(|role| line.contains(&format!(r#"pool_role="{role}""#)))
             })
             .collect::<BTreeSet<_>>();
         assert_eq!(
             roles,
-            BTreeSet::from(["writer", "reader", "audit", "search", "search_primary"])
+            BTreeSet::from([
+                "writer",
+                "reader",
+                "audit",
+                "search",
+                "search_primary",
+                "search_indexer"
+            ])
         );
         assert!(connections
             .iter()
@@ -1384,6 +1410,7 @@ mod contract_tests {
                     max: 10,
                 },
                 search_primary: None,
+                search_indexer: None,
             });
         });
 
@@ -1429,6 +1456,11 @@ mod contract_tests {
                     idle: 1,
                     max: 2,
                 }),
+                search_indexer: Some(buzz_db::DbPoolStats {
+                    size: 0,
+                    idle: 0,
+                    max: 6,
+                }),
             });
         });
 
@@ -1456,6 +1488,22 @@ mod contract_tests {
                 &[("pool_role", "search_primary")]
             ),
             "2"
+        );
+        assert_eq!(
+            sample_value(
+                &scrape,
+                "buzz_db_pool_max_connections{",
+                &[("pool_role", "search_indexer")]
+            ),
+            "6"
+        );
+        assert_eq!(
+            sample_value(
+                &scrape,
+                "buzz_db_pool_configured{",
+                &[("pool_role", "search_indexer")]
+            ),
+            "1"
         );
     }
 

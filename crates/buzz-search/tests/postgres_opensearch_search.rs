@@ -55,7 +55,7 @@ use buzz_db::event::ThreadMetadataParams;
 use buzz_db::search_outbox::SearchDocument;
 use buzz_db::user_deletion::content_batches::ContentBatchOptions;
 use buzz_db::user_deletion::ExecutionMode;
-use buzz_db::{search_outbox, Db, DbConfig, Scope};
+use buzz_db::{search_outbox, Db, DbConfig, Scope, SearchIndexerPool};
 use buzz_search::generations::{self, Retired};
 use buzz_search::indexer::{Indexer, IndexerError};
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex, MAPPING_VERSION};
@@ -71,6 +71,22 @@ use opensearch_support::{
     message_at, next_version, opensearch_url, raw_client, search, signed_at, sync_db, sync_index,
     unsynced_db, wait_until_backfilled, wait_until_found, BackendFlag, Bulk, Create, Proxy,
 };
+
+fn test_database_url() -> String {
+    std::env::var("BUZZ_TEST_DATABASE_URL").unwrap_or_else(|_| search_suite::TEST_DB_URL.into())
+}
+
+/// The indexer's own pool, as the relay connects it.
+fn indexer_pool() -> SearchIndexerPool {
+    SearchIndexerPool::connect(
+        &DbConfig {
+            database_url: test_database_url(),
+            ..DbConfig::default()
+        },
+        1,
+    )
+    .expect("indexer pool")
+}
 
 /// Wait until the indexer has drained the outbox, then make its writes
 /// visible to search.
@@ -170,9 +186,11 @@ async fn the_indexer_lease_hands_over() {
     let before = message_at(&keys, "leaseword before", -1);
     let after = message_at(&keys, "leaseword after", 0);
 
+    let (first_pool, second_pool) = (indexer_pool(), indexer_pool());
     let first = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
             .with_new_index_settle(Duration::ZERO)
+            .with_pool(&first_pool)
             .run(),
     );
     db.insert_event(Scope::Home(community), &before)
@@ -180,24 +198,89 @@ async fn the_indexer_lease_hands_over() {
         .expect("insert");
     wait_until_indexed(&db, &index).await;
 
-    // The first instance holds the lease, so the second only waits.
+    // The first instance holds the lease, so the second only waits. It
+    // tries for the lease on the serving pool within the first poll
+    // interval, and never connects to its own pool. `Indexer::run` waits a
+    // random part of its private `POLL_INTERVAL` (5 s) before the first
+    // attempt and exposes no sign of a failed one, so the 6 s sleep is what
+    // makes the follower assertion non-vacuous: keep it above that interval.
     let second = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
             .with_new_index_settle(Duration::ZERO)
+            .with_pool(&second_pool)
             .run(),
     );
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(second_pool.pool_stats().size, 0, "a follower used its pool");
+    assert!(first_pool.pool_stats().size > 0, "the leader used its pool");
     first.abort();
     let _ = first.await;
     db.insert_event(Scope::Home(community), &after)
         .await
         .expect("insert");
     wait_until_indexed(&db, &index).await;
+    assert!(
+        second_pool.pool_stats().size > 0,
+        "the new leader used its pool"
+    );
     assert_eq!(
         find(&service, community, "leaseword").await,
         vec![*after.id.as_bytes(), *before.id.as_bytes()]
     );
 
     second.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// The lease holder keeps indexing while every serving writer connection is
+/// checked out: it runs its queries on its own pool, and the connection that
+/// won the lease left the serving pool. Two messages, one after the other,
+/// so a query at the end of a pass that waited on the serving pool would
+/// hold up the next one.
+/// Mutation: drop `with_pool`, so the indexer queries the serving pool → RED
+/// (the outbox never drains).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_lease_holder_indexes_while_the_serving_pool_is_full() {
+    let db = sync_db().await;
+    let (index, _) = sync_index().await;
+    let community = search_suite::mk_community(db.pool(), "indexer-pool.example").await;
+    let keys = Keys::generate();
+    let serving = Db::from_pool(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(60))
+            .connect(&test_database_url())
+            .await
+            .expect("serving pool"),
+    );
+    let pool = indexer_pool();
+    let indexer = Indexer::new(serving.clone(), index.clone())
+        .with_new_index_settle(Duration::ZERO)
+        .with_pool(&pool);
+    let leading = indexer.leading();
+    let task = tokio::spawn(indexer.run());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !leading.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the indexer takes the lease");
+
+    let _held = serving
+        .pool()
+        .acquire()
+        .await
+        .expect("hold the serving pool");
+    for content in ["poolword first", "poolword second"] {
+        db.insert_event(Scope::Home(community), &message(&keys, content))
+            .await
+            .expect("insert");
+        wait_until_indexed(&db, &index).await;
+    }
+
+    task.abort();
     index.delete().await.expect("delete index");
 }
 

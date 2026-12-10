@@ -137,8 +137,7 @@ buzz-core    (zero default I/O — types, verification, filter matching, kind re
          │
          └── buzz-relay       (ties everything together — the server)
 
-buzz-acp            (agent harness — bridges relay @mentions → AI agents via ACP/JSON-RPC)
-buzz-sdk            (typed Nostr event builders — used by buzz-acp and buzz-cli)
+buzz-sdk            (typed Nostr event builders)
 buzz-media          (Blossom/S3 media storage)
 buzz-cli            (agent-first CLI)
 buzz-admin          (operator CLI: relay membership + key generation)
@@ -722,11 +721,12 @@ pub struct AppState {
 ```
 
 Postgres pools use the closed physical role vocabulary `writer`, `reader`,
-`audit`, and `search`. The periodic sampler retains cheap SQLx pool handles and
-exports `buzz_db_pool_connections{pool_role,state}` for the bounded states
-`idle` and `active`, `buzz_db_pool_max_connections{pool_role}` for capacity,
-and `buzz_db_pool_configured{pool_role}`. All four roles are always present (16
-raw gauge series total); absent optional pools report zero. Current pool size is
+`audit`, `search`, `search_primary`, and `search_indexer`. The periodic sampler
+retains cheap SQLx pool handles and exports
+`buzz_db_pool_connections{pool_role,state}` for the bounded states `idle` and
+`active`, `buzz_db_pool_max_connections{pool_role}` for capacity, and
+`buzz_db_pool_configured{pool_role}`. All six roles are always present (24 raw
+gauge series total); absent optional pools report zero. Current pool size is
 exactly the sum of its idle and active connection gauges. The legacy
 `buzz_db_pool_*` writer gauges and `buzz_db_read_pool_*` reader gauges remain
 for dashboard compatibility. Pool sizing and aggregate deployment connection
@@ -777,40 +777,6 @@ pub enum AuthState { Pending { challenge: String }, Authenticated(AuthContext), 
 | `handler_semaphore` capacity | 1024 | Concurrent EVENT/REQ handlers |
 
 **Does NOT:** implement business logic — delegates to the appropriate crate for every operation.
-
----
-
-### buzz-acp — Agent Communication Protocol Harness
-
-Standalone binary that bridges Buzz relay events to AI agents via the [Agent Communication Protocol](https://agentclientprotocol.com/) (ACP).
-
-**Architecture:**
-
-```
-Buzz Relay ──WS──→ buzz-acp ──stdio (ACP/JSON-RPC)──→ Agent (goose/codex/claude)
-```
-
-`buzz-acp` spawns AI agent subprocesses (1–32, default 1), connects to the relay via WebSocket with NIP-42 auth, discovers channels via REST API, and queues `@mention` events per channel. At most one prompt is in-flight per channel. Queued events are batched into a single prompt sent via `session/prompt` over ACP.
-
-**Key modules:**
-
-| Module | LOC | Responsibility |
-|--------|-----|---------------|
-| `relay.rs` | 3,143 | WebSocket + REST relay connection, NIP-42 auth |
-| `queue.rs` | 2,565 | Per-channel event queue, batching, dedup |
-| `main.rs` | 2,457 | Event loop, pool orchestration, heartbeat |
-| `pool.rs` | 2,253 | N-agent pool, claim/return lifecycle |
-| `config.rs` | 1,903 | CLI/env/TOML configuration |
-| `acp.rs` | 1,785 | ACP client, stdio JSON-RPC, timeouts |
-| `filter.rs` | 814 | Subscription rules, evalexpr filtering |
-
-**Key behaviors:**
-- Pool of 1–32 agent subprocesses with claim/return lifecycle.
-- Per-channel queuing: at most one prompt in-flight per channel; subsequent @mentions queue until the agent responds.
-- Crash recovery: agent subprocess crashes are detected and the agent is respawned.
-- Depends on `buzz-core` (kind constants) and `buzz-sdk` (relay/REST utilities).
-
-**Does NOT:** persist state.
 
 ---
 
