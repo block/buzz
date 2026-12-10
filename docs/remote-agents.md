@@ -6,6 +6,8 @@
 >
 > The Kubernetes binding (`buzz-backend-kubernetes`) and the Sprig image it
 > deployed have also been removed; their sections describe the retired design.
+> So do its references to the `buzz-acp` harness and `buzz-agent`, which have
+> been removed too.
 
 `draft`
 
