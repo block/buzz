@@ -55,12 +55,48 @@ macro_rules! profile_kinds {
 }
 
 /// Kinds in [`account_personal_kinds!`]: only directly authored personal state.
-pub const ACCOUNT: &[i32] = &[
-    3, 10000, 10001, 10002, 10003, 10030, 30000, 30003, 30315, 30078,
-];
+pub const ACCOUNT: &[i32] =
+    &parse::<{ count(account_personal_kinds!()) }>(account_personal_kinds!());
 
 /// Kinds in [`profile_kinds!`]; profile cleanup checks signer and subject per kind.
-pub const PROFILE: &[i32] = &[0, 10100, 30177, 30179, 30382, 9035, 9036, 8002, 8003, 13535];
+pub const PROFILE: &[i32] = &parse::<{ count(profile_kinds!()) }>(profile_kinds!());
+
+/// Number of entries in a comma-separated SQL kind list.
+const fn count(list: &str) -> usize {
+    let bytes = list.as_bytes();
+    let (mut i, mut n) = (0, 1);
+    while i < bytes.len() {
+        if bytes[i] == b',' {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Parse a comma-separated SQL kind list at compile time, so the SQL text and
+/// the Rust slice come from one declaration. A malformed list fails the build.
+const fn parse<const N: usize>(list: &str) -> [i32; N] {
+    let bytes = list.as_bytes();
+    let mut kinds = [0; N];
+    let (mut i, mut k, mut digits) = (0, 0, 0);
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b',' {
+            assert!(digits > 0, "empty kind in SQL list");
+            k += 1;
+            digits = 0;
+        } else {
+            assert!(
+                bytes[i].is_ascii_digit(),
+                "SQL kind list must be digits and commas"
+            );
+            kinds[k] = kinds[k] * 10 + (bytes[i] - b'0') as i32;
+            digits += 1;
+        }
+        i += 1;
+    }
+    kinds
+}
 
 /// Shared records that deliberately survive a member's deletion: repository
 /// announcements and state (30617/30618) and canvas revisions (40100).
@@ -108,10 +144,6 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    fn parse(list: &str) -> BTreeSet<i32> {
-        list.split(',').map(|kind| kind.parse().unwrap()).collect()
-    }
-
     fn set(kinds: &[i32]) -> BTreeSet<i32> {
         let set: BTreeSet<i32> = kinds.iter().copied().collect();
         assert_eq!(set.len(), kinds.len(), "duplicate kind in {kinds:?}");
@@ -120,8 +152,14 @@ mod tests {
 
     #[test]
     fn sql_lists_match_their_constants() {
-        assert_eq!(parse(account_personal_kinds!()), set(ACCOUNT));
-        assert_eq!(parse(profile_kinds!()), set(PROFILE));
+        assert_eq!(
+            set(ACCOUNT),
+            set(&[3, 10000, 10001, 10002, 10003, 10030, 30000, 30003, 30315, 30078])
+        );
+        assert_eq!(
+            set(PROFILE),
+            set(&[0, 10100, 30177, 30179, 30382, 9035, 9036, 8002, 8003, 13535])
+        );
         assert_eq!(
             personal_events!(),
             "pubkey=decode($2,'hex') AND kind IN (3,10000,10001,10002,10003,10030,30000,30003,30315,30078)"

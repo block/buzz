@@ -103,6 +103,13 @@ pub(super) async fn dependencies(conn: &mut PgConnection, scope: &Scope) -> Resu
         ("api_tokens","owner_pubkey=ANY($2::bytea[])"),
         ("channel_members","pubkey=ANY($2::bytea[])"),
         ("relay_members","pubkey=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k)"),
+        // Rows content cleanup selects by owner (`content_batches::owned`). A
+        // schedule row is the only pointer to its relay-signed status event,
+        // which content deletes before the row.
+        ("push_wake_outbox","author=ANY($2::bytea[])"),
+        ("push_leases","author=ANY($2::bytea[])"),
+        ("scheduled_sends","author=ANY($2::bytea[])"),
+        ("operator_listener_outbox","target_pubkey=ANY($2::bytea[]) OR listener_pubkey=ANY($2::bytea[])"),
         ("archived_identities","NOT(pubkey=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k)) AND (actor=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k) OR replaced_by=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k))"),
     ] {
         let sql=format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE community_id=$1 AND ({selector}))");
@@ -136,10 +143,12 @@ pub(super) async fn dependencies(conn: &mut PgConnection, scope: &Scope) -> Resu
     Ok(blockers)
 }
 
-/// Whether content or account cleanup still has events to delete. Reruns those
-/// stages' own selectors (`authored.sql` with the content kinds, and account's
-/// `personal_events!`), so this check covers exactly what they delete: kinds
-/// neither stage owns, such as `event_kinds::RETAINED`, never block.
+/// Whether content or account cleanup still has authored events to delete.
+/// Reruns those stages' own selectors (`authored.sql` with the content kinds,
+/// and account's `personal_events!` for every target key), so this check
+/// covers exactly what they delete: kinds neither stage owns, such as
+/// `event_kinds::RETAINED`, never block. Content's owned rows, including
+/// schedule statuses, are checked by table in [`dependencies`].
 async fn stage_events_remain(conn: &mut PgConnection, scope: &Scope) -> Result<bool> {
     // scope-lint: manual: authored.sql filters e.community_id = $1
     let content = format!(
@@ -164,15 +173,22 @@ async fn stage_events_remain(conn: &mut PgConnection, scope: &Scope) -> Result<b
             return Ok(true);
         }
     }
-    // Account cleanup deletes only the human's personal state, never an agent's.
-    // scope-lint: manual: the fixed prefix filters community_id = $1
-    Ok(sqlx::query_scalar(concat!(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND ",
-        personal_events!(),
-        ")"
-    ))
-    .bind(scope.community)
-    .bind(&scope.human)
-    .fetch_one(conn)
-    .await?)
+    // Account cleanup runs its selector once per key: the human and each
+    // directly owned agent.
+    for key in &scope.targets {
+        // scope-lint: manual: the fixed prefix filters community_id = $1
+        let remaining: bool = sqlx::query_scalar(concat!(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND ",
+            personal_events!(),
+            ")"
+        ))
+        .bind(scope.community)
+        .bind(key)
+        .fetch_one(&mut *conn)
+        .await?;
+        if remaining {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

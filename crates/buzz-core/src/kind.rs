@@ -1086,6 +1086,33 @@ const _: () = assert!(!is_moderation_command_kind(KIND_REPORT));
 mod tests {
     use super::*;
 
+    /// A kind declared here but left out of `ALL_KINDS` would escape every
+    /// registry check, including user deletion's classification. Read the
+    /// declarations from source so a new constant cannot be missed.
+    #[test]
+    fn every_declared_kind_is_registered() {
+        let source = include_str!("kind.rs");
+        let registry = source
+            .split_once("pub const ALL_KINDS: &[u32] = &[")
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .map(|(list, _)| list)
+            .expect("ALL_KINDS declaration");
+        let registered: std::collections::HashSet<&str> = registry
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        let missing: Vec<&str> = source
+            .lines()
+            .filter_map(|line| line.strip_prefix("pub const KIND_"))
+            .filter_map(|rest| rest.split_once(": u32 ="))
+            .map(|(name, _)| name)
+            .filter(|name| !registered.contains(format!("KIND_{name}").as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "KIND_ constants {missing:?} are missing from ALL_KINDS"
+        );
+    }
+
     #[test]
     fn no_duplicate_kind_values() {
         let mut seen = std::collections::HashSet::new();
