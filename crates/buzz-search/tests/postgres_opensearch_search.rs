@@ -290,8 +290,12 @@ async fn the_lease_holder_indexes_while_the_serving_pool_is_full() {
 }
 
 /// The relay's indexer flags, changeable while the indexer runs, like a
-/// LaunchDarkly flag. They answer only the process context.
+/// LaunchDarkly flag. They answer only the process context. Until `ready`,
+/// they answer every flag with its default, as LaunchDarkly does before its
+/// first data arrives; with `panics`, every evaluation panics.
 struct LiveIndexerFlags {
+    ready: AtomicBool,
+    panics: AtomicBool,
     indexing: AtomicBool,
     backfill: AtomicBool,
     workers: AtomicI64,
@@ -301,6 +305,8 @@ impl LiveIndexerFlags {
     /// Every flag at its default.
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            ready: AtomicBool::new(true),
+            panics: AtomicBool::new(false),
             indexing: AtomicBool::new(true),
             backfill: AtomicBool::new(true),
             workers: AtomicI64::new(0),
@@ -311,7 +317,10 @@ impl LiveIndexerFlags {
 impl FlagEvaluator for LiveIndexerFlags {
     fn evaluate_bool(&self, flag: BooleanFlag, context: &EvaluationContext) -> bool {
         assert_eq!(*context, EvaluationContext::for_process());
-        if flag == INDEXER_ENABLED_FLAG {
+        assert!(!self.panics.load(Ordering::SeqCst), "injected flag panic");
+        if !self.ready.load(Ordering::SeqCst) {
+            flag.default()
+        } else if flag == INDEXER_ENABLED_FLAG {
             self.indexing.load(Ordering::SeqCst)
         } else if flag == BACKFILL_ENABLED_FLAG {
             self.backfill.load(Ordering::SeqCst)
@@ -322,11 +331,16 @@ impl FlagEvaluator for LiveIndexerFlags {
 
     fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64 {
         assert_eq!(*context, EvaluationContext::for_process());
-        if flag == INDEXER_WORKERS_FLAG {
+        assert!(!self.panics.load(Ordering::SeqCst), "injected flag panic");
+        if self.ready.load(Ordering::SeqCst) && flag == INDEXER_WORKERS_FLAG {
             self.workers.load(Ordering::SeqCst)
         } else {
             flag.default()
         }
+    }
+
+    fn initialized(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
     }
 }
 
@@ -340,19 +354,55 @@ async fn wait_until_leading(leading: &AtomicBool) {
     .expect("the indexer takes the lease");
 }
 
+/// Insert a message, wait longer than a poll interval (an indexing lease
+/// holder would drain it), and check the lease holder is paused: it kept the
+/// lease, recorded no index, and `depth` rows wait in the queue.
+async fn assert_stays_paused(
+    db: &Db,
+    community: CommunityId,
+    leading: &AtomicBool,
+    depth: i64,
+    why: &str,
+) -> Event {
+    let queued = message(&Keys::generate(), "pauseword queued");
+    db.insert_event(Scope::Home(community), &queued)
+        .await
+        .expect("insert");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        search_outbox::depth(db.pool()).await.expect("depth"),
+        depth,
+        "{why}: the paused indexer indexed"
+    );
+    assert!(leading.load(Ordering::Relaxed), "{why}: the lease was kept");
+    assert!(
+        buzz_db::search_index::active(db.pool())
+            .await
+            .expect("read generations")
+            .is_none(),
+        "{why}: the paused indexer recorded an index"
+    );
+    queued
+}
+
 /// While `buzz.relay.search.indexer-enabled` is off, the lease holder keeps
-/// the lease but neither records an index nor indexes: a new row stays
-/// queued. Turning the flag back on indexes it, with no restart.
-/// Mutation: ignore `settings.indexing` in `run` → RED (the row is indexed
-/// while paused).
+/// the lease but neither records an index nor indexes: new rows stay queued.
+/// That holds from a cold start, while the flag provider has not delivered
+/// the `false` (it answers the default `true` meanwhile), and through a
+/// provider panic after a paused pass. Turning the flag back on indexes the
+/// rows, with no restart.
+/// Mutations: ignore `settings.indexing` in `run` → RED (the row is indexed
+/// while paused); drop the `initialized` check in `Indexer::pass_settings` →
+/// RED (indexed before the provider initializes); return the defaults on a
+/// panic → RED (indexed during the panic).
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn a_paused_indexer_keeps_the_lease_and_the_queue() {
     let db = sync_db().await;
     let (index, _) = sync_index().await;
     let community = search_suite::mk_community(db.pool(), "paused.example").await;
-    let keys = Keys::generate();
     let flags = LiveIndexerFlags::new();
+    flags.ready.store(false, Ordering::SeqCst);
     flags.indexing.store(false, Ordering::SeqCst);
     let indexer = Indexer::new(db.clone(), index.clone())
         .with_new_index_settle(Duration::ZERO)
@@ -361,39 +411,25 @@ async fn a_paused_indexer_keeps_the_lease_and_the_queue() {
     let task = tokio::spawn(indexer.run());
     wait_until_leading(&leading).await;
 
-    let queued = message(&keys, "pauseword queued");
-    db.insert_event(Scope::Home(community), &queued)
-        .await
-        .expect("insert");
-    // Longer than a poll interval: an indexing lease holder drains it.
-    tokio::time::sleep(Duration::from_secs(6)).await;
-    assert_eq!(
-        search_outbox::depth(db.pool()).await.expect("depth"),
-        1,
-        "a paused indexer indexed the row"
-    );
-    assert!(
-        leading.load(Ordering::Relaxed),
-        "a paused indexer kept the lease"
-    );
-    assert!(
-        buzz_db::search_index::active(db.pool())
-            .await
-            .expect("read generations")
-            .is_none(),
-        "a paused indexer recorded an index"
-    );
+    let mut queued = vec![assert_stays_paused(&db, community, &leading, 1, "uninitialized").await];
+    flags.ready.store(true, Ordering::SeqCst);
+    queued.push(assert_stays_paused(&db, community, &leading, 2, "initialized off").await);
+    // Were the panic to fall back to the defaults, it would index.
+    flags.panics.store(true, Ordering::SeqCst);
+    queued.push(assert_stays_paused(&db, community, &leading, 3, "panicking").await);
 
+    flags.panics.store(false, Ordering::SeqCst);
     flags.indexing.store(true, Ordering::SeqCst);
     wait_until_indexed(&db, &index).await;
     let service = SearchService::with_opensearch(
         buzz_db::SearchStore::from_pool(db.pool().clone()),
         index.clone(),
     );
-    assert_eq!(
-        find(&service, community, "pauseword").await,
-        vec![*queued.id.as_bytes()]
-    );
+    let mut found = find(&service, community, "pauseword").await;
+    found.sort_unstable();
+    let mut expected: Vec<_> = queued.iter().map(|event| *event.id.as_bytes()).collect();
+    expected.sort_unstable();
+    assert_eq!(found, expected);
 
     task.abort();
     index.delete().await.expect("delete index");

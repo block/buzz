@@ -40,8 +40,12 @@
 //! | [`BACKFILL_ENABLED_FLAG`] | `true` | `false` queues no backfill (into `active` or a `building` generation); queued rows, live changes and parked retries still drain. |
 //! | [`INDEXER_ENABLED_FLAG`] | `true` | `false` sends nothing to the cluster: no index checks or creation, backfill, drain or parked retries. The lease is kept and the queue gauges keep reporting. |
 //!
-//! A flag provider that panics leaves the defaults in force for that pass,
-//! so it resumes a paused indexer for that pass.
+//! Until the flag provider has initialized (LaunchDarkly before its first
+//! data arrives), the lease holder treats indexing as paused, since the
+//! provider would answer with the defaults rather than the operator's
+//! values; it starts on the first read that allows indexing. A provider that
+//! panics leaves the settings last read in force for that pass, and a
+//! panic before any read leaves indexing paused.
 //!
 //! The lease holder also measures how long a sample of new messages takes to
 //! become searchable, refresh included (see the `visibility` module).
@@ -463,10 +467,20 @@ impl Indexer {
         self
     }
 
+    /// The settings in force before any flag read: the defaults, but with
+    /// [`Indexer::with_flags`] paused, so a provider that has never answered
+    /// starts nothing.
+    fn unread_settings(&self) -> PassSettings {
+        PassSettings {
+            indexing: self.flags.is_none(),
+            ..PassSettings::defaults(self.workers)
+        }
+    }
+
     /// Read the flags for the next pass, log a change from `applied` and
     /// record it there, and publish the result's gauges.
     fn apply_settings(&self, applied: &mut PassSettings) -> PassSettings {
-        let settings = self.pass_settings();
+        let settings = self.pass_settings(*applied);
         if settings != *applied {
             info!(
                 indexing = settings.indexing,
@@ -482,14 +496,23 @@ impl Indexer {
         settings
     }
 
-    /// The flags for the next pass. A panicking evaluator leaves the
-    /// defaults in force.
-    fn pass_settings(&self) -> PassSettings {
+    /// The flags for the next pass. Indexing is paused while the provider
+    /// has not initialized, because until then it answers with the declared
+    /// defaults, not the operator's values. A panicking evaluator leaves
+    /// `last`, the settings in force, unchanged.
+    fn pass_settings(&self, last: PassSettings) -> PassSettings {
         let defaults = PassSettings::defaults(self.workers);
         let Some(IndexerFlags(flags)) = &self.flags else {
             return defaults;
         };
         let read = std::panic::AssertUnwindSafe(|| {
+            if !flags.initialized() {
+                debug!("flag provider not initialized; search indexing stays paused");
+                return PassSettings {
+                    indexing: false,
+                    ..defaults
+                };
+            }
             let context = EvaluationContext::for_process();
             PassSettings {
                 indexing: flags.evaluate_bool(INDEXER_ENABLED_FLAG, &context),
@@ -501,8 +524,11 @@ impl Indexer {
             }
         });
         std::panic::catch_unwind(read).unwrap_or_else(|_| {
-            error!("search indexer flag evaluation panicked; this pass uses the defaults");
-            defaults
+            error!(
+                indexing = last.indexing,
+                "search indexer flag evaluation panicked; this pass keeps the settings in force"
+            );
+            last
         })
     }
 
@@ -1535,12 +1561,12 @@ impl Indexer {
     /// attempts and failed passes back off up to [`MAX_BACKOFF`]; so does
     /// throttling, which is counted and logged apart from failures.
     ///
-    /// While [`INDEXER_ENABLED_FLAG`] pauses indexing, the lease holder keeps
-    /// the lease, checks it and the flags every poll interval, and only
-    /// publishes its queue gauges.
+    /// While [`INDEXER_ENABLED_FLAG`] pauses indexing, or the flag provider
+    /// has not initialized, the lease holder keeps the lease, checks it and
+    /// the flags every poll interval, and only publishes its queue gauges.
     pub async fn run(self) {
         tokio::time::sleep(POLL_INTERVAL.mul_f64(rand::random::<f64>())).await;
-        let mut applied = PassSettings::defaults(self.workers);
+        let mut applied = self.unread_settings();
         let mut leader: Option<LeaseGuard> = None;
         let mut settled: HashSet<i64> = HashSet::new();
         let building_backoff = BuildingBackoff::default();
@@ -1769,7 +1795,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass_settings_follow_the_flags_and_a_panic_keeps_the_defaults() {
+    async fn pass_settings_follow_the_flags_and_a_panic_keeps_the_last() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/unused")
             .expect("lazy pool");
@@ -1782,12 +1808,12 @@ mod tests {
         .expect("client");
         let indexer = Indexer::new(Db::from_pool(pool), index).with_workers(4);
         let defaults = PassSettings::defaults(4);
-        assert_eq!(indexer.pass_settings(), defaults, "no flags");
+        assert_eq!(indexer.pass_settings(defaults), defaults, "no flags");
         let flagged = indexer
             .clone()
             .with_flags(Arc::new(Flags { panics: false }));
         assert_eq!(
-            flagged.pass_settings(),
+            flagged.pass_settings(defaults),
             PassSettings {
                 indexing: false,
                 backfill: false,
@@ -1795,6 +1821,11 @@ mod tests {
             }
         );
         let panicking = indexer.with_flags(Arc::new(Flags { panics: true }));
-        assert_eq!(panicking.pass_settings(), defaults, "a panic");
+        assert_eq!(panicking.pass_settings(defaults), defaults, "a panic");
+        // A panic on the first read, before any value was read, starts
+        // nothing.
+        let unread = panicking.unread_settings();
+        assert!(!unread.indexing);
+        assert_eq!(panicking.pass_settings(unread), unread, "a first panic");
     }
 }
