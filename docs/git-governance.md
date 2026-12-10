@@ -373,8 +373,9 @@ violate both their named property and `DeliversOnlyToAudience`; similarly
 withholding and current-audience delivery (their `*-others` checks prove the
 remaining orthogonal properties still hold). The model stops at one parent hop
 and leaves SQL ancestry traversal, the 128-distinct-node recursive-`UNION` walk
-cap, multi-owner `30618` ref-state bindings, and production query plumbing to
-`buzz-db`'s `git_visibility` and trace replay.
+cap, multi-owner `30618` ref-state bindings (including discussion that
+addresses a `30618`, which is stamped by registry name as `30618:<d>`), and
+production query plumbing to `buzz-db`'s `git_visibility` and trace replay.
 
 **Conformance replay checks traces that ran.** `buzz_conformance::git_land`
 replays the land's trace against an independent checker, only in runs with a
