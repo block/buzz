@@ -28,8 +28,10 @@
 //! and samples arrive at a steadier rate rather than as fast as messages
 //! become searchable. It polls at [`FIRST_POLL`], doubling to
 //! [`MAX_POLL`], gives up after the probe deadline ([`PROBE_DEADLINE`] by
-//! default), ends unrecorded if the index is gone, and stops with the lease:
-//! the slot belongs to the lease, and dropping it aborts the probe.
+//! default; no search starts past it), and ends unrecorded if the index is
+//! gone. It also ends unrecorded when indexing is paused, and with the
+//! lease: the slot belongs to the lease, is closed as soon as any worker
+//! finds the lease lost, and dropping it aborts the probe.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -87,9 +89,9 @@ impl Outcome {
     }
 }
 
-/// The lease holder's one visibility probe. Owned by the lease: dropping the
-/// last handle to it, as the indexer does once it finds the lease lost or
-/// stops, aborts a probe still running.
+/// The lease holder's one visibility probe. Owned by the lease: closing it,
+/// as the indexer does once it finds the lease lost, or dropping the last
+/// handle to it, as when the indexer stops, aborts a probe still running.
 pub(super) struct ProbeSlot {
     state: Mutex<SlotState>,
     deadline: Duration,
@@ -102,6 +104,16 @@ struct SlotState {
     running: Option<tokio::task::AbortHandle>,
     /// The earliest the next probe may start.
     next_start: Option<Instant>,
+    /// Set once the lease is found lost: no probe starts again.
+    closed: bool,
+}
+
+impl SlotState {
+    fn abort(&mut self) {
+        if let Some(probe) = self.running.take() {
+            probe.abort();
+        }
+    }
 }
 
 impl ProbeSlot {
@@ -116,15 +128,16 @@ impl ProbeSlot {
     }
 
     /// Start a probe for `message`, which `index` holds for `community`,
-    /// unless one is running or the last one started within the spacing:
-    /// then drop it.
+    /// unless the slot is closed, one is running or the last one started
+    /// within the spacing: then drop it.
     pub(super) fn offer(&self, index: SearchIndex, community: CommunityId, message: NewMessage) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.lock();
         let now = Instant::now();
-        if state
-            .running
-            .as_ref()
-            .is_some_and(|probe| !probe.is_finished())
+        if state.closed
+            || state
+                .running
+                .as_ref()
+                .is_some_and(|probe| !probe.is_finished())
             || state.next_start.is_some_and(|next| now < next)
         {
             return;
@@ -133,19 +146,30 @@ impl ProbeSlot {
         let probe = tokio::spawn(probe(index, community, message, self.deadline));
         state.running = Some(probe.abort_handle());
     }
+
+    /// Abort a running probe, unrecorded, as when indexing is paused.
+    pub(super) fn abort(&self) {
+        self.lock().abort();
+    }
+
+    /// Abort a running probe and start none again: the lease is lost.
+    pub(super) fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.abort();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl Drop for ProbeSlot {
     fn drop(&mut self) {
-        if let Some(probe) = self
-            .state
+        self.state
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
-            .running
-            .take()
-        {
-            probe.abort();
-        }
+            .abort();
     }
 }
 
@@ -162,8 +186,14 @@ async fn probe(
     let mut wait = FIRST_POLL;
     let mut last_error = None;
     let outcome = loop {
+        // No search starts, or runs, past the deadline: a hit then would
+        // count a message found too late as visible.
+        let remaining = deadline.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break Outcome::TimedOut;
+        }
         match index
-            .searchable(community, &message.event_id, SEARCH_TIMEOUT)
+            .searchable(community, &message.event_id, SEARCH_TIMEOUT.min(remaining))
             .await
         {
             Ok(Some(true)) => break Outcome::Visible,
@@ -178,9 +208,6 @@ async fn probe(
             }
         }
         let remaining = deadline.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            break Outcome::TimedOut;
-        }
         tokio::time::sleep(wait.min(remaining)).await;
         wait = wait.saturating_mul(2).min(MAX_POLL);
     };
@@ -200,5 +227,49 @@ async fn probe(
             last_error,
             "a sampled message did not become searchable before the probe gave up"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl ProbeSlot {
+        fn probing(&self) -> bool {
+            self.lock()
+                .running
+                .as_ref()
+                .is_some_and(|probe| !probe.is_finished())
+        }
+    }
+
+    /// Once any worker finds the lease lost, the slot aborts its probe and
+    /// starts no other, though a worker still draining offers one.
+    /// Mutations: drop the `closed` check in `ProbeSlot::offer` → RED; abort
+    /// nothing in `ProbeSlot::close` → RED.
+    #[tokio::test]
+    async fn a_slot_closed_with_the_lease_stops_its_probe_and_starts_no_other() {
+        // Nothing listens on the discard port, so a probe keeps retrying.
+        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
+            url: "http://127.0.0.1:9".into(),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: "unused-".into(),
+        })
+        .expect("client");
+        let community = CommunityId::from_uuid(uuid::Uuid::nil());
+        let message = NewMessage {
+            event_id: [7; 32],
+            age_at_claim: Duration::ZERO,
+            claimed: Instant::now(),
+        };
+        let slot = ProbeSlot::new(Duration::from_secs(60), Duration::ZERO);
+        slot.offer(index.clone(), community, message);
+        assert!(slot.probing());
+
+        slot.close();
+        assert!(!slot.probing(), "the probe outlived the lease");
+        slot.offer(index, community, message);
+        assert!(!slot.probing(), "a probe started after the lease was lost");
     }
 }

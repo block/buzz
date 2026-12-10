@@ -60,7 +60,7 @@ use buzz_db::user_deletion::ExecutionMode;
 use buzz_db::{search_outbox, Db, DbConfig, Scope, SearchIndexerPool};
 use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
 use buzz_search::generations::{self, Retired};
-use buzz_search::indexer::{Indexer, IndexerError, WORKERS_GAUGE};
+use buzz_search::indexer::{Indexer, IndexerError, INDEXER_ENABLED_GAUGE, WORKERS_GAUGE};
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex, MAPPING_VERSION};
 use buzz_search::{
     SearchService, BACKFILL_ENABLED_FLAG, INDEXER_ENABLED_FLAG, INDEXER_WORKERS_FLAG,
@@ -2534,6 +2534,21 @@ fn series(scrape: &metrics_exporter_prometheus::PrometheusHandle, series: &str) 
         })
 }
 
+/// Wait until the gauge `name` reads exactly `value`.
+async fn wait_for_gauge(
+    scrape: &metrics_exporter_prometheus::PrometheusHandle,
+    name: &str,
+    value: u64,
+) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while series(scrape, name) != value {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{name} reads {value}"));
+}
+
 /// Wait until `series` reaches `value`.
 async fn wait_for_series(
     scrape: &metrics_exporter_prometheus::PrometheusHandle,
@@ -2645,13 +2660,14 @@ async fn wait_until_searched(index: &SearchIndex, before: u64) {
 /// A new message, stored the way the relay ingests one, counts as visible
 /// only once a search returns it: written and held (real time) is not
 /// enough while the index has not refreshed. A message written while that
-/// probe runs is not sampled, and a probe still running when the indexer
-/// stops records nothing.
+/// probe runs is not sampled, and a probe still running when indexing is
+/// paused or the indexer stops records nothing.
 /// Mutations: probe with the real-time `holds` instead of `searchable` → RED
 /// (counted before the refresh); drop the running check in
-/// `ProbeSlot::offer` → RED (the second message is counted too); drop
-/// `impl Drop for ProbeSlot` → RED (the third message is counted after the
-/// indexer stopped).
+/// `ProbeSlot::offer` → RED (the second message is counted too); abort no
+/// probe on a pause in `Indexer::run` → RED (the paused message is counted);
+/// drop `impl Drop for ProbeSlot` → RED (the third message is counted after
+/// the indexer stopped).
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn a_new_message_counts_as_visible_only_once_a_search_returns_it() {
@@ -2668,10 +2684,12 @@ async fn a_new_message_counts_as_visible_only_once_a_search_returns_it() {
         buzz_db::SearchStore::from_pool(db.pool().clone()),
         index.clone(),
     );
+    let flags = LiveIndexerFlags::new();
     let task = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
             .with_new_index_settle(Duration::ZERO)
             .with_visibility_probe_spacing(Duration::ZERO)
+            .with_flags(flags.clone())
             .run(),
     );
 
@@ -2710,6 +2728,25 @@ async fn a_new_message_counts_as_visible_only_once_a_search_returns_it() {
         1,
         "the second message was sampled while the first one's probe ran"
     );
+
+    let before_paused = searches(&index).await;
+    let paused = message(&keys, "visibleword paused");
+    db.insert_event_with_thread_metadata(Scope::Home(community), &paused, None)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &paused, true).await;
+    wait_until_searched(&index, before_paused).await;
+    flags.indexing.store(false, Ordering::SeqCst);
+    wait_for_gauge(&scrape, INDEXER_ENABLED_GAUGE, 0).await;
+    index.refresh().await.expect("refresh");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        series(&scrape, VISIBILITY_SAMPLES),
+        1,
+        "a probe outlived a pause"
+    );
+    flags.indexing.store(true, Ordering::SeqCst);
+    wait_for_gauge(&scrape, INDEXER_ENABLED_GAUGE, 1).await;
 
     let before_third = searches(&index).await;
     let third = message(&keys, "visibleword third");

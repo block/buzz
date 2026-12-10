@@ -433,12 +433,13 @@ The relay that holds the indexer lease samples it:
   `_search` for that message's id within its community, every 250 ms at
   first, then up to every 2 seconds. It holds no Postgres connection, and its
   failures never fail a drain pass.
-- It gives up after 5 minutes. A probe that gives up counts as
-  `outcome="timed_out"` and still records the message's age in the
-  histogram, so an index that never refreshes raises the p95 instead of
-  leaving it without samples.
-- The probe stops, unrecorded, when the relay loses the lease or when its
-  index is deleted, as when its generation is aborted or retired.
+- It gives up after 5 minutes, and starts no search after that. A probe
+  that gives up counts as `outcome="timed_out"` and still records the
+  message's age in the histogram, so an index that never refreshes raises
+  the p95 instead of leaving it without samples.
+- The probe stops, unrecorded, when the relay finds it has lost the lease,
+  when indexing is paused, or when its index is deleted, as when its
+  generation is aborted or retired.
 - Only new messages are sampled: the message and its outbox row were written
   by the same transaction and neither has changed since. Backfill, edits,
   deletions and rows the indexer parked or re-queued are not sampled. A row left untouched for a retry, as after a failed bulk

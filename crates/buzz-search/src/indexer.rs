@@ -321,6 +321,9 @@ impl LeaseGuard {
         let live = self.leader.lock().await.is_live().await;
         if !live {
             self.lost.store(true, Ordering::Relaxed);
+            // The probe stops now, not when the pass ends, and no worker
+            // still running offers it another.
+            self.probe.close();
         }
         live
     }
@@ -1626,6 +1629,8 @@ impl Indexer {
                     )
                     .await
                 } else {
+                    // A probe would record a sample the pause is not part of.
+                    guard.probe.abort();
                     self.publish_paused_gauges().await;
                     Ok(PassOutcome::Idle)
                 };
