@@ -197,16 +197,17 @@ fn several_remotes(
     remotes: &str,
 ) -> Result<bool, CliError> {
     let is_remote = |a: &String| remotes.lines().any(|r| r == a);
-    let named = rest.iter().filter(|a| is_remote(a)).count();
     match sub {
         "remote" => {
             let verb = rest.iter().find(|a| !a.starts_with('-'));
+            let named = rest.iter().filter(|a| is_remote(a)).count();
             return Ok(named > 1 || verb.is_some_and(|v| v == "update"));
         }
         "fetch" | "pull" => {}
         _ => return Ok(false),
     }
-    if named > 1
+    let destinations = rest.iter().filter(|a| is_remote(a) || is_http(a)).count();
+    if destinations > 1
         || rest
             .iter()
             .any(|a| a.len() >= 4 && "--all".starts_with(a.as_str()))
@@ -218,7 +219,7 @@ fn several_remotes(
             return Ok(true);
         }
     }
-    if named > 0 || rest.iter().any(|a| is_http(a) || a == "--no-all") {
+    if destinations > 0 || rest.iter().any(|a| a == "--no-all") {
         return Ok(false);
     }
     let mut all = git(dir);
@@ -580,6 +581,12 @@ mod tests {
             &["fetch", "--all"][..],
             &["fetch", "--al"],
             &["fetch", "--multiple", "origin", "upstream"],
+            &[
+                "fetch",
+                "--multiple",
+                "origin",
+                "https://h.example/git/o/up",
+            ],
             &["fetch", "-m", "origin", "upstream"],
             &["fetch", "both"],
             &["pull", "--all"],

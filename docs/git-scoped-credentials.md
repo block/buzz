@@ -55,18 +55,19 @@ from the one Git contacts:
   the subcommand, or `cd` first.
 - Aliases.
 - A remote with several push or fetch URLs.
-- A fetch that can reach several remotes: `fetch`/`pull --all` or
-  `--multiple`, a `remotes.<group>`, `remote update`, a `remote` command
-  naming several remotes, or a fetch naming no repository under `fetch.all`.
-  Name one remote instead.
+- Fetches and pulls using `--all`, a configured remote group, or more than
+  one configured remote name or HTTP(S) URL in total (including with
+  `--multiple`). A bare local path does not count toward that total.
+  The launcher also refuses a fetch naming no repository under `fetch.all`,
+  `remote update`, and a `remote` command naming several remotes.
 - `push --repo` and `push --receive-pack`. Name the repository as an argument
   and use the default remote program.
 - `git submodule`, and `--recurse-submodules` or `--recursive` on `clone`,
   `fetch`, `pull` or `push`.
   A submodule is its own repository, so run `buzz git` inside it. The
-  launcher also sets `fetch.recurseSubmodules=false`, `push.recurseSubmodules=no` and
-  `submodule.recurse=false` for Git, so on-demand recursion never reaches a
-  submodule's remote.
+  launcher also sets `fetch.recurseSubmodules=false`,
+  `push.recurseSubmodules=no` and `submodule.recurse=false` for Git, so
+  on-demand recursion never reaches a submodule's remote.
 - A URL that a user `insteadOf`/`pushInsteadOf` rule rewrites in a way the
   per-invocation route cannot take over.
 
@@ -87,8 +88,8 @@ scope.
 - **Scope.** The credential bounds the Git process tree, which includes
   hooks Git runs. It does not bound a shell that already holds
   `BUZZ_CREDENTIAL_PROVIDER` (see `docs/local-credential-provider.md`).
-  The launcher clears `credential.helper` for Git and the hooks it runs, so a helper in the
-  user's own config never answers for a remote the command did not route.
+  The launcher clears `credential.helper` for Git and the hooks it runs, so
+  a helper in the user's config never answers for an unrouted remote.
 - **Redirects.** These are never followed. A relay that answers with a 3xx
   fails the command, so signed headers never leave the relay's origin.
 - **Partial clones.** In a `--filter` clone, later commands that need
