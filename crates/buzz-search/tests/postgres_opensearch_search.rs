@@ -200,7 +200,10 @@ async fn the_indexer_lease_hands_over() {
 
     // The first instance holds the lease, so the second only waits. It
     // tries for the lease on the serving pool within the first poll
-    // interval, and never connects to its own pool.
+    // interval, and never connects to its own pool. `Indexer::run` waits a
+    // random part of its private `POLL_INTERVAL` (5 s) before the first
+    // attempt and exposes no sign of a failed one, so the 6 s sleep is what
+    // makes the follower assertion non-vacuous: keep it above that interval.
     let second = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
             .with_new_index_settle(Duration::ZERO)

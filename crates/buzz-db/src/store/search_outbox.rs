@@ -1337,36 +1337,45 @@ impl crate::Db {
 /// stay open for a whole OpenSearch bulk request, never take connections
 /// that serving writes need. Clone is cheap.
 ///
-/// It opens no connection until the indexer first uses it, keeps none open
-/// once idle (`min_connections` 0), and allows `workers + 2`: one per drain
-/// worker, one for the lease holder's queries between drains (generation
-/// reads, backfill, parked retries and gauges), and one for the outbox
-/// depth sampler. Only the lease holder uses it, so on every other relay it
-/// stays empty.
+/// It opens no connection until the indexer first uses it, keeps no warm
+/// floor (`min_connections` 0), so idle connections close once the pool's
+/// reaper finds them past their max lifetime or idle timeout, and allows
+/// `workers + 2`: one per drain worker, one for the lease holder's queries
+/// between drains (generation reads, backfill, parked retries and gauges),
+/// and one for the outbox depth sampler. Only the lease holder uses it, so
+/// on every other relay it stays empty.
 #[derive(Debug, Clone)]
 pub struct SearchIndexerPool {
     pub(crate) pool: PgPool,
+    workers: usize,
 }
 
 impl SearchIndexerPool {
-    /// Create the pool for `workers` drain workers, without connecting. It
-    /// gets the same session timeouts and isolation checks as every writer
-    /// pool (see `Db::connect_writer_pool`), which the indexer relies on to
-    /// size each bulk request. `config`'s reader URL and pool sizes are not
-    /// used. Fails only if the database URL is invalid.
+    /// Create the pool for `workers` (at least one) drain workers, without
+    /// connecting. An indexer given this pool runs that many workers, so the
+    /// pool and the workers are sized from one number. It gets the same
+    /// session timeouts and isolation checks as every writer pool (see
+    /// `Db::connect_writer_pool`), which the indexer relies on to size each
+    /// bulk request. `config`'s reader URL and pool sizes are not used.
+    /// Fails only if the database URL is invalid.
     pub fn connect(config: &crate::DbConfig, workers: usize) -> Result<Self> {
-        let workers = u32::try_from(workers.max(1)).unwrap_or(u32::MAX);
+        let workers = workers.max(1);
         let config = crate::DbConfig {
-            push_enabled: false,
             read_database_url: None,
-            max_connections: workers.saturating_add(2),
+            max_connections: u32::try_from(workers).unwrap_or(u32::MAX).saturating_add(2),
             min_connections: 0,
             writer_pool_role: crate::DbPoolRole::SearchIndexer,
             ..config.clone()
         };
         Ok(Self {
             pool: crate::Db::connect_lazy_writer_pool(&config)?,
+            workers,
         })
+    }
+
+    /// The drain workers this pool was sized for.
+    pub fn workers(&self) -> usize {
+        self.workers
     }
 
     /// The search outbox and backfill over this pool.

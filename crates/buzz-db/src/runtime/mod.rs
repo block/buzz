@@ -844,8 +844,9 @@ pub struct DbConfig {
     pub default_transaction_read_only: bool,
     /// `pool_role` label for metrics of the pool `Db::connect_writer_pool`
     /// builds from this config. Defaults to [`DbPoolRole::Writer`]; the
-    /// relay's audit pool sets [`DbPoolRole::Audit`] so its connection
-    /// retirements do not count as the serving writer's.
+    /// relay's audit and search indexer pools set [`DbPoolRole::Audit`] and
+    /// [`DbPoolRole::SearchIndexer`] so their connection retirements do not
+    /// count as the serving writer's.
     pub writer_pool_role: DbPoolRole,
 }
 

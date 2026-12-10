@@ -319,14 +319,19 @@ impl Indexer {
     /// parked retries, generation reads and gauges. The lease attempt stays
     /// on the serving pool, since every relay retries it, and the connection
     /// that wins it leaves its pool, so only the lease holder connects here.
+    /// Also runs the [`SearchIndexerPool::workers`] the pool was sized for,
+    /// replacing any earlier [`Indexer::with_workers`].
     pub fn with_pool(mut self, pool: &SearchIndexerPool) -> Self {
         self.outbox = pool.search_outbox_store();
         self.generations = pool.search_index_store();
+        self.workers = pool.workers();
         self
     }
 
     /// Run `workers` (at least one) batches at once when draining, of one
     /// community or several. This also bounds the bulk requests in flight.
+    /// For an indexer without its own pool; [`Indexer::with_pool`] sets the
+    /// workers from the pool.
     pub fn with_workers(mut self, workers: usize) -> Self {
         self.workers = workers.max(1);
         self
@@ -1410,6 +1415,35 @@ mod tests {
             write_budget(Some(Duration::from_secs(120))),
             Duration::from_secs(60)
         );
+    }
+
+    /// The relay sizes the pool and the workers from one number.
+    /// Mutation: drop the workers line in `with_pool` → RED.
+    #[tokio::test]
+    async fn an_indexer_runs_the_workers_its_pool_was_sized_for() {
+        let url = "postgres://u@127.0.0.1:1/db";
+        let db = Db::from_pool(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy(url)
+                .expect("lazy pool"),
+        );
+        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
+            url: "http://127.0.0.1:1".into(),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: "test-".into(),
+        })
+        .expect("client");
+        let pool = SearchIndexerPool::connect(
+            &buzz_db::DbConfig {
+                database_url: url.into(),
+                ..buzz_db::DbConfig::default()
+            },
+            5,
+        )
+        .expect("indexer pool");
+        let indexer = Indexer::new(db, index).with_workers(1).with_pool(&pool);
+        assert_eq!((indexer.workers, pool.pool_stats().max), (5, 7));
     }
 
     #[test]
