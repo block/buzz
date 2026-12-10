@@ -280,6 +280,7 @@ gcheck gov-check-target  pass check-target
 gcheck gov-check-merge   pass check-merge
 gcheck gov-check-pin     pass check-pin
 gcheck gov-check-rotate  pass check-rotate
+gcheck gov-check-signed-legacy pass check-signed-legacy
 gcheck gov-codeowners    pass owners
 gcheck gov-rules         pass rules
 gcheck gov-secrets       pass secrets
@@ -362,7 +363,7 @@ gcheck pusher-of-new-only        LandsUnderCurrentAuthority    repush     pusher
 gcheck receipt-omits-evidence    ReceiptsMatchDecisions        review     receipt-omits-evidence
 gcheck receipt-omits-checks      ReceiptsMatchDecisions        check      receipt-omits-checks
 gcheck receipt-at-accept         ReceiptsMatchDecisions        fence      receipt-at-accept
-gcheck receipt-at-publish        ReceiptsMatchDecisions        check      receipt-at-publish
+gcheck receipt-at-publish        ReceiptsMatchDecisions        review     receipt-at-publish
 gcheck unfenced-accept           RefsMoveOnlyByLanding         fence      unfenced-accept
 gcheck ban-unfenced              ReservationsFenced            fence      ban-unfenced
 gcheck fence-nominal             ReservationsFenced            fence      fence-nominal
@@ -378,6 +379,8 @@ gcheck lands-checked       NeverLandsChecked  check
 gcheck lands-current-rerun NeverLandsCurrentRerun check-runs
 gcheck lands-merge-provenance NeverLandsMergeWithProvenance check-merge
 gcheck lands-with-rotating-key NeverLandsWithUnreportedProducer check-rotate
+gcheck lands-advanced-target NeverLandsAdvancedTarget check-target
+gcheck admits-both-target-bases NeverAdmitsBothTargetBases check-target
 gcheck lands-owned         NeverLandsOwned    owners
 gcheck lands-by-agent      NeverLandsByAgent  review
 gcheck lands-member-agent-no-grant NeverLandsByMemberAgentWithoutGrant authority

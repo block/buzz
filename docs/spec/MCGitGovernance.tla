@@ -110,7 +110,7 @@ StartFloor ==
     CASE S \in {"review", "fresh", "check", "owners", "rules", "secrets"} -> S
       [] S = "named" -> "fresh"
       [] S \in {"check-runs", "check-target", "check-merge", "check-pin"} -> S
-      [] S \in {"check-legacy", "check-rotate"} -> "check"
+      [] S \in {"check-legacy", "check-signed-legacy", "check-rotate"} -> "check"
       [] S \in {"staleok", "repush", "alias", "attest", "unattested"} -> "review"
       [] OTHER -> "none"
 
@@ -148,7 +148,9 @@ MCInit ==
      visible  |-> [r \in Repos |-> IF r = r2 \/ S \in {"repush", "alias", "attest", "unattested"}
                                    THEN {c0, c1} ELSE {c0}],
      pushed   |-> IF S \in {"repush", "alias"} THEN {<<a, r1, c1>>} ELSE {},
-     posts    |-> IF S = "check-legacy" THEN {Legacy("passed", 0), Legacy("failed", 1)} ELSE {}]
+     posts    |-> CASE S = "check-legacy" -> {Legacy("passed", 0), Legacy("failed", 1)}
+                     [] S = "check-signed-legacy" -> {Legacy("failed", 0), Legacy("passed", 1)}
+                     [] OTHER -> {}]
 
 Push(k, cmds) == <<k, r1, cmds>>
 One(f, x) == {<<f, x>>}
@@ -162,7 +164,7 @@ MCProposals ==
       [] S \in {"fresh", "staleok"} ->
                             {Push(b, One(feat, c2)), Push(b, One(main, c1)), Push(b, One(main, c2))}
       [] S \in {"check", "owners"} -> {Push(b, One(feat, c1)), Push(b, One(main, c1))}
-      [] S \in {"check-runs", "check-legacy", "check-pin", "check-rotate"} -> {Push(b, One(main, c1))}
+      [] S \in {"check-runs", "check-legacy", "check-signed-legacy", "check-pin", "check-rotate"} -> {Push(b, One(main, c1))}
       [] S = "check-target" -> {Push(b, One(main, c1)), Push(b, One(main, c2))}
       [] S = "check-merge" -> {Push(b, One(main, c1)), Push(b, One(main, c2))}
       [] S = "rules"     -> {Push(b, One(main, c1)), Push(a, One(v1, NoCommit))}
@@ -200,12 +202,17 @@ MCPosts ==
          CommitCheck(ci, "lint", 1, "passed")}
       [] S = "check-target" ->
         {CheckEvent(ci, "ci", "target", main, c1, c0, NoCommit, 1, "passed"),
+         CheckEvent(ci, "ci", "target", feat, c1, c0, NoCommit, 1, "passed"),
+         CommitCheck(ci, "ci", 1, "passed"),
          CheckEvent(ci, "ci", "target", main, c2, c0, NoCommit, 1, "passed"),
          CheckEvent(ci, "ci", "target", main, c2, c1, NoCommit, 1, "passed")}
       [] S = "check-merge" ->
         {CheckEvent(ci, "ci", "merge", main, x1, c0, c1, 1, "passed"),
+         CheckEvent(ci, "ci", "merge", feat, x1, c0, c1, 1, "passed"),
+         CheckEvent(ci, "ci", "merge", main, c2, c0, c1, 1, "failed"),
          CheckEvent(ci, "ci", "merge", main, c2, c0, c1, 2, "pending"),
          CheckEvent(ci, "ci", "merge", main, x1, c0, c2, 1, "passed")}
+      [] S = "check-signed-legacy" -> {CommitCheck(ci, "ci", 1, "failed")}
       [] S \in {"check-pin", "check-rotate"} ->
         {CommitCheck(ci, "ci", 1, "passed"), CommitCheck(t2, "ci", 1, "passed"),
          CommitCheck(t2, "ci", 2, "failed")}
@@ -273,4 +280,16 @@ NeverAliasCreatorReviews ==
 Bounded ==
     /\ Cardinality(receipts) <= MaxDecisions /\ Cardinality(audit) <= MaxDecisions
     /\ Cardinality(govlog) <= MaxVersion
+
+\* Reachability: after a target advance, the result for the new base lands.
+NeverLandsAdvancedTarget ==
+    ~\E x \in receipts :
+        x.ok /\ \E q \in x.checks : q.context = "target" /\ q.base = c1
+
+\* Reachability: one run's results for two bases of the same head are both
+\* admitted, because a target's base is part of its run key.
+NeverAdmitsBothTargetBases ==
+    ~\E q, o \in posts : q.context = "target" /\ o.context = "target"
+                       /\ q.head = o.head /\ q.run = o.run /\ q.base # o.base
+
 =============================================================================
