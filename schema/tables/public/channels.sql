@@ -92,6 +92,6 @@ CREATE INDEX idx_channels_auto_join ON channels (community_id)
       AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL;
 -- Newest policy change per community, read once per incremental artifact sync
 -- request (Db::artifact_sync_boundary). Partial, so it holds only channels whose
--- policy changed. Created by migration 20261210220015.
+-- policy changed. Created by migration 20261210220016.
 CREATE INDEX idx_channels_artifact_policy ON channels (community_id, artifact_policy_modified_at)
     WHERE artifact_policy_modified_at IS NOT NULL;

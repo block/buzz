@@ -1,15 +1,15 @@
-//! Migration 20261210220015 adds `idx_channels_artifact_policy`, the partial index behind the
+//! Migration 20261210220016 adds `idx_channels_artifact_policy`, the partial index behind the
 //! per-request artifact-sync boundary read. It builds the index inline under its lock
 //! budget, and accepts a valid concurrent prebuild without replacing it or
 //! waiting for channel writers.
 
 use super::*;
 
-/// The last migration before 20261210220015.
-const BEFORE_INDEX: i64 = 20261209192103;
+/// The migration that adds the column, the last one before 20261210220016.
+const BEFORE_INDEX: i64 = 20261210220015;
 
 /// The migration that adds the index.
-const INDEX_MIGRATION: i64 = 20261210220015;
+const INDEX_MIGRATION: i64 = 20261210220016;
 
 const PREBUILD: &str = "CREATE INDEX CONCURRENTLY idx_channels_artifact_policy \
      ON public.channels (community_id, artifact_policy_modified_at) \
@@ -22,7 +22,7 @@ async fn index_oid(pool: &PgPool) -> Option<i64> {
         .expect("look up idx_channels_artifact_policy")
 }
 
-/// Over an operator's concurrent prebuild, 20261210220015 only checks the catalog: it
+/// Over an operator's concurrent prebuild, 20261210220016 only checks the catalog: it
 /// neither takes the ShareLock a CREATE INDEX needs (which would wait behind
 /// channel writers) nor replaces the prebuild. Drop the `to_regclass` guard
 /// and the migration blocks on the held writer lock (RED).
