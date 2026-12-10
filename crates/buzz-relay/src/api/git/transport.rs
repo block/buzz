@@ -389,8 +389,11 @@ impl GitAuth {
         snap.fi_ok = admission.assertion().is_some();
 
         let pubkey = *admission.proven_pubkey();
-        // Git reuses one signed token per session, so there is no replay
-        // step: the membership and ban gates below make the final decision.
+        // No replay step: a captured proof replays to its own endpoint and
+        // method only within the ±120s window. Buzz carriers sign a fresh
+        // proof per request; legacy root proofs are reused, so event-id
+        // dedupe is a strict-Enforce follow-up. The membership and ban gates
+        // below make the final decision.
         slot.in_community(tenant.community());
         let token_owner = admission.token_owner();
         let issuer_until = admission
@@ -547,9 +550,9 @@ impl GitAuth {
 ///
 /// Git runs outside the WebSocket authentication path, so a valid NIP-98
 /// credential and channel membership are not enough — neither reflects a
-/// moderation ban. Git credentials are also deliberately reused across a
-/// session (see the replay notes above), so no session expiry would close the
-/// gap on its own. Re-read the durable ban per request instead.
+/// moderation ban. A proof stays valid for its ±120s window (see the replay
+/// note above) and the credential behind it may live longer, so no expiry
+/// closes the gap on its own. Re-read the durable ban per request instead.
 ///
 /// Cascades to the proven NIP-OA owner, matching the NIP-42 gate in
 /// `handlers::auth`: banning a human must also revoke their agents, or the ban
@@ -658,11 +661,13 @@ fn git_failed(slot: &AccessSlot, reason: &'static str) {
 /// Verify a git request's NIP-98 proof (the admission closure). Each failure
 /// records a fixed code, never the error text.
 ///
-/// When `require_exact` is `true` (NIP-FI Enforce), the NIP-98 proof must bind
+/// When `require_exact` is `true` (strict Enforce: NIP-FI Enforce with
+/// `git_legacy_root_proofs` off), the NIP-98 proof must bind
 /// the exact smart-HTTP endpoint URL (including `?service=…` on `info/refs`)
 /// and the actual HTTP method (`GET` / `POST`).
 ///
-/// When `require_exact` is `false` (Off / Shadow), the exact endpoint URL and
+/// When `require_exact` is `false` (Off, Shadow, or compatibility Enforce with
+/// `git_legacy_root_proofs` on, the default this release), the exact endpoint URL and
 /// actual HTTP method are verified first; legacy repo-root proofs (with the
 /// event's own `method` tag) remain accepted for pre-PR-4
 /// `git-credential-nostr` clients. Even when `require_exact` is `false`, a
@@ -826,10 +831,11 @@ fn parse_git_auth_header_full(
 /// - `exact`: service- and endpoint-bound URL
 ///   (`…/info/refs?service=git-upload-pack`,
 ///   `…/info/refs?service=git-receive-pack`, `…/git-upload-pack`, or
-///   `…/git-receive-pack`). Required in Enforce mode; tried first in
-///   Off/Shadow mode.
-/// - `legacy_root`: repo-root URL (`…/git/{owner}/{repo}`), accepted only in
-///   Off/Shadow mode for pre-PR-4 `git-credential-nostr` clients.
+///   `…/git-receive-pack`). Required in strict Enforce; tried first in
+///   Off, Shadow and compatibility Enforce.
+/// - `legacy_root`: repo-root URL (`…/git/{owner}/{repo}`), accepted in Off,
+///   Shadow and compatibility Enforce (`git_legacy_root_proofs` on) for
+///   pre-PR-4 `git-credential-nostr` clients; never in strict Enforce.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GitExpectedUrls {
     exact: Option<String>,
