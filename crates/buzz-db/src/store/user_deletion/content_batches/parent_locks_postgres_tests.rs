@@ -495,7 +495,8 @@ async fn lock_event_locks_one_partition_and_honors_live_only() {
         .unwrap());
     }
     let cached: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE '%FOR KEY SHARE%'",
+        "SELECT count(*) FROM pg_prepared_statements \
+         WHERE statement LIKE 'SELECT 1 FROM events WHERE%FOR KEY SHARE'",
     )
     .fetch_one(tx.conn())
     .await
