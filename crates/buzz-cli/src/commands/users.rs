@@ -585,15 +585,29 @@ async fn search_profiles(
     client: &BuzzClient,
     query: &str,
 ) -> Result<Vec<serde_json::Value>, CliError> {
-    Ok(show_verified_names(find_profiles(client, query).await?.0))
+    Ok(show_verified_names(
+        find_profiles(client, query, false).await?.0,
+    ))
 }
 
-/// [`search_profiles`] with kind:0 `display_name`s as signed, and whether
-/// the relay's page was full.
-async fn find_profiles(
+/// How [`find_profiles`] searched.
+struct Searched<'a> {
+    /// The query sent to the relay.
+    query: &'a str,
+    /// Whether the relay's page was full, so may hide a match.
+    full: bool,
+    /// Whether `POST /profiles/search` matched verified names.
+    verified_names: bool,
+}
+
+/// [`search_profiles`] with kind:0 `display_name`s as signed. With
+/// `shorten`, profile search drops the query's short trailing words (see
+/// [`search_words`]); NIP-50 always searches the whole query.
+async fn find_profiles<'a>(
     client: &BuzzClient,
-    query: &str,
-) -> Result<(Vec<serde_json::Value>, bool), CliError> {
+    query: &'a str,
+    shorten: bool,
+) -> Result<(Vec<serde_json::Value>, Searched<'a>), CliError> {
     let parse = |raw: String| -> Result<Vec<serde_json::Value>, CliError> {
         serde_json::from_str(&raw)
             .map_err(|e| CliError::Other(format!("failed to parse response: {e}")))
@@ -601,10 +615,19 @@ async fn find_profiles(
     let authority = discover_authority(client).await?;
     let fits = query.trim().chars().count() <= PROFILE_SEARCH_MAX_CHARS;
     if let Some(authority) = authority.as_ref().filter(|a| a.searchable && fits) {
-        let body = serde_json::json!({"query": query.trim(), "limit": SEARCH_PAGE});
+        let query = if shorten {
+            search_words(query)
+        } else {
+            query.trim()
+        };
+        let body = serde_json::json!({"query": query, "limit": SEARCH_PAGE});
         let page = parse(client.post_json_authed("/profiles/search", &body).await?)?;
-        let full = page.len() >= SEARCH_PAGE;
-        return Ok((search_page_profiles(&page, &authority.pubkey), full));
+        let searched = Searched {
+            query,
+            full: page.len() >= SEARCH_PAGE,
+            verified_names: true,
+        };
+        return Ok((search_page_profiles(&page, &authority.pubkey), searched));
     }
     let filter = serde_json::json!({
         "kinds": [0],
@@ -612,17 +635,21 @@ async fn find_profiles(
         "limit": SEARCH_PAGE
     });
     let events = parse(client.query(&filter).await?)?;
-    let full = events.len() >= SEARCH_PAGE;
+    let searched = Searched {
+        query: query.trim(),
+        full: events.len() >= SEARCH_PAGE,
+        verified_names: false,
+    };
     let profiles = name_search_profiles(&events, query);
     let Some(authority) = authority else {
-        return Ok((profiles, full));
+        return Ok((profiles, searched));
     };
     let pubkeys: Vec<String> = profiles
         .iter()
         .filter_map(|p| p.get("pubkey").and_then(|v| v.as_str()).map(str::to_owned))
         .collect();
     let verified = fetch_verified_profiles(client, &authority.pubkey, &pubkeys).await?;
-    Ok((with_verified(profiles, &verified), full))
+    Ok((with_verified(profiles, &verified), searched))
 }
 
 /// People named exactly `name` (case-insensitive), as `(pubkey, shown name)`
@@ -636,16 +663,25 @@ pub(crate) async fn people_named(
     if name.trim().is_empty() {
         return Err(CliError::Usage("a name cannot be empty".into()));
     }
-    let query = search_words(name);
-    let (profiles, full) = find_profiles(client, query).await?;
+    let (profiles, searched) = find_profiles(client, name, true).await?;
+    let name = name.trim();
     // A full page searched for fewer words may hide the exact match.
-    if query != name.trim() && full {
+    if searched.query != name && searched.full {
         return Err(CliError::Usage(format!(
-            "too many people match '{query}' to find '{}'; pass their pubkey instead",
-            name.trim()
+            "too many people match '{}' to find '{name}'; pass their pubkey instead",
+            searched.query
         )));
     }
-    Ok(exact_name_matches(&profiles, name))
+    let (matches, verified) = exact_name_matches(&profiles, name);
+    // Profile search skips verified names for a last word this short, so a
+    // verified holder may be missing beside an unverified match.
+    let last_word = searched.query.rsplit(|c: char| !c.is_alphanumeric()).next();
+    if searched.verified_names && !verified && last_word.is_some_and(|w| w.chars().count() < 3) {
+        return Err(CliError::Usage(format!(
+            "'{name}' is too short to search verified names; pass their pubkey instead"
+        )));
+    }
+    Ok(matches)
 }
 
 /// What to search for to find everyone named `name`. Relay profile search
@@ -666,7 +702,8 @@ fn search_words(name: &str) -> &str {
     query
 }
 
-fn exact_name_matches(profiles: &[serde_json::Value], name: &str) -> Vec<(String, String)> {
+/// The people named `name`, and whether they hold it as a verified name.
+fn exact_name_matches(profiles: &[serde_json::Value], name: &str) -> (Vec<(String, String)>, bool) {
     let lower = name.to_lowercase();
     let named = |value: &serde_json::Value, fields: &[&str]| {
         fields.iter().any(|field| {
@@ -701,14 +738,11 @@ fn exact_name_matches(profiles: &[serde_json::Value], name: &str) -> Vec<(String
             self_named.push(entry);
         }
     }
-    let mut matches = if verified.is_empty() {
-        self_named
-    } else {
-        verified
-    };
+    let found_verified = !verified.is_empty();
+    let mut matches = if found_verified { verified } else { self_named };
     matches.sort();
     matches.dedup();
-    matches
+    (matches, found_verified)
 }
 
 /// Search for users by name. Owner-scoped searches resolve managed-agent records
@@ -1648,15 +1682,15 @@ mod tests {
         let profiles = [alice, namesake.clone(), substring];
         for name in ["ALICE", "alice example"] {
             assert_eq!(
-                exact_name_matches(&profiles, name),
+                exact_name_matches(&profiles, name).0,
                 vec![("aa".to_string(), "Alice".to_string())],
                 "{name}"
             );
         }
         // A stale kind:0 name still finds its holder when no one is verified by it.
-        assert_eq!(exact_name_matches(&profiles, "al").len(), 1);
+        assert_eq!(exact_name_matches(&profiles, "al").0.len(), 1);
         let twin = json!({"pubkey": "dd", "display_name": "Alice"});
-        assert_eq!(exact_name_matches(&[namesake, twin], "alice").len(), 2);
+        assert_eq!(exact_name_matches(&[namesake, twin], "alice").0.len(), 2);
     }
 
     #[tokio::test]
@@ -2122,7 +2156,7 @@ mod tests {
                 "{broken_lookup}"
             );
             assert!(
-                find_profiles(&client, "alice").await.is_err(),
+                find_profiles(&client, "alice", false).await.is_err(),
                 "{broken_lookup}"
             );
             assert!(
@@ -2135,22 +2169,44 @@ mod tests {
     #[tokio::test]
     async fn a_full_page_for_dropped_words_asks_for_a_pubkey() {
         let (client, relay) = setup().await;
-        // Half match only by bio: the page is still full, so may hide one.
+        relay.lock().unwrap().info = advertising(&Keys::generate());
         for i in 0..SEARCH_PAGE {
-            let content = if i % 2 == 0 {
-                format!(r#"{{"name":"John {i:03}"}}"#)
-            } else {
-                format!(r#"{{"name":"Bea {i:03}","about":"knows John"}}"#)
-            };
+            let content = format!(r#"{{"name":"John {i:03}"}}"#);
             seed_profile(&relay, &Keys::generate(), &content);
         }
+        let events = relay.lock().unwrap().events.clone();
+        relay.lock().unwrap().profile_search = Some(json!(events));
         let error = people_named(&client, "John Li")
             .await
             .unwrap_err()
             .to_string();
         assert!(error.contains("pass their pubkey"), "{error}");
+        let searches = relay.lock().unwrap().profile_searches.clone();
+        assert_eq!(searches, vec![json!({"query": "John", "limit": 100})]);
         // A full page for the whole name is still read as found.
         assert!(people_named(&client, "John").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_short_name_with_no_verified_match_asks_for_a_pubkey() {
+        let (client, relay) = setup().await;
+        let authority = Keys::generate();
+        relay.lock().unwrap().info = advertising(&authority);
+        seed_profile(&relay, &Keys::generate(), r#"{"name":"jd"}"#);
+        let events = relay.lock().unwrap().events.clone();
+        relay.lock().unwrap().profile_search = Some(json!(events));
+        for name in ["jd", "Li Wu"] {
+            let error = people_named(&client, name).await.unwrap_err().to_string();
+            assert!(error.contains("pass their pubkey"), "{name}: {error}");
+        }
+        // A verified match on the page still resolves.
+        let jd = Keys::generate();
+        seed_verified(&relay, &authority, &jd, "jd", 100);
+        let events = relay.lock().unwrap().events.clone();
+        relay.lock().unwrap().profile_search = Some(json!(events));
+        let found = people_named(&client, "jd").await.unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, jd.public_key().to_hex());
     }
 
     #[test]
