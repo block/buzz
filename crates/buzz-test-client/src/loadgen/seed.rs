@@ -527,7 +527,14 @@ impl Post {
         let (keys, content, spread_ts) = match self.kind {
             PostKind::History => {
                 let body = if zipf {
-                    corpus::generate_message(&scenario.run_id, salt, self.seq as u64, author_kind)
+                    corpus::generate_message_sized(
+                        &scenario.run_id,
+                        salt,
+                        self.seq as u64,
+                        author_kind,
+                        scenario.corpus.avg_bytes,
+                        scenario.corpus.agent_share,
+                    )
                 } else {
                     format!("lg-history {}", self.seq)
                 };
@@ -547,11 +554,13 @@ impl Post {
                 };
                 tags.extend(reply_tags(root_id, parent));
                 let body = if zipf {
-                    corpus::generate_message(
+                    corpus::generate_message_sized(
                         &scenario.run_id,
                         salt ^ ((root as u64).wrapping_add(1) << 16),
                         self.seq as u64,
                         author_kind,
+                        scenario.corpus.avg_bytes,
+                        scenario.corpus.agent_share,
                     )
                 } else {
                     format!("lg-reply {}", self.seq)
@@ -567,11 +576,13 @@ impl Post {
                 let root_id = roots.get(&hot_key(scenario))?;
                 tags.extend(reply_tags(root_id, root_id));
                 let body = if zipf {
-                    corpus::generate_message(
+                    corpus::generate_message_sized(
                         &scenario.run_id,
                         salt ^ 0x4070_0000,
                         self.seq as u64,
                         author_kind,
+                        scenario.corpus.avg_bytes,
+                        scenario.corpus.agent_share,
                     )
                 } else {
                     format!("lg-hot-reply {}", self.seq)

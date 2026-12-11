@@ -21,3 +21,4 @@ pub mod search;
 pub mod seed;
 pub mod stats;
 pub mod teardown;
+pub mod visibility;

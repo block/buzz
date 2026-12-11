@@ -53,7 +53,14 @@ fn live_message_body(
     match scenario.corpus.mode {
         CorpusMode::Legacy => format!("{TIMED_PREFIX}{ts} {me}"),
         CorpusMode::Zipf => {
-            let text = corpus::generate_message(&scenario.run_id, salt, seq, author);
+            let text = corpus::generate_message_sized(
+                &scenario.run_id,
+                salt,
+                seq,
+                author,
+                scenario.corpus.avg_bytes,
+                scenario.corpus.agent_share,
+            );
             format!("{TIMED_PREFIX}{ts} {text}")
         }
     }
@@ -190,6 +197,9 @@ async fn run_with(
     let connect_gap = Duration::from_secs_f64(1.0 / pop.connect_rate_per_sec);
 
     let mut tasks = Vec::new();
+    if shard.index == 0 && scenario.search.visibility.probes_per_minute > 0.0 {
+        tasks.push(tokio::spawn(super::visibility::probe_loop(shared.clone())));
+    }
     let (mut humans, mut agents, mut authors) = (0usize, 0usize, 0usize);
     let mut steps = Vec::new();
     let mut aborted = false;
@@ -1027,11 +1037,13 @@ impl Activity {
                 ) ^ 0xED17;
                 let body = match shared.scenario.corpus.mode {
                     CorpusMode::Legacy => format!("lg-edit {seq}"),
-                    CorpusMode::Zipf => corpus::generate_message(
+                    CorpusMode::Zipf => corpus::generate_message_sized(
                         &shared.scenario.run_id,
                         salt,
                         seq,
                         AuthorKind::Human,
+                        shared.scenario.corpus.avg_bytes,
+                        shared.scenario.corpus.agent_share,
                     ),
                 };
                 let event = EventBuilder::new(kind(KIND_STREAM_MESSAGE_EDIT), body)
@@ -1769,11 +1781,13 @@ async fn agent(shared: Arc<Shared>, global: usize) {
                     ) ^ 0xA6ED;
                     let body = match shared.scenario.corpus.mode {
                         CorpusMode::Legacy => format!("lg-agent-edit {seq}"),
-                        CorpusMode::Zipf => corpus::generate_message(
+                        CorpusMode::Zipf => corpus::generate_message_sized(
                             &shared.scenario.run_id,
                             salt,
                             seq,
                             AuthorKind::Agent,
+                            shared.scenario.corpus.avg_bytes,
+                            shared.scenario.corpus.agent_share,
                         ),
                     };
                     let event = EventBuilder::new(kind(KIND_STREAM_MESSAGE_EDIT), body)
