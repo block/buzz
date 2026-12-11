@@ -308,14 +308,14 @@ The gateway sends JSON POST requests relative to the configured directory:
 | Path | Request | Response |
 | --- | --- | --- |
 | `sign-message` | `agent_pubkey`, `channel_id`, Unix-seconds `created_at`, and `post: {content, operation_id}` | `post: {event_id, event_json}` where `event_json` is the serialized signed event |
+| `sign-join` | `agent_pubkey`, `channel_id`, Unix-seconds `created_at` | `event_id` and `event_json` for the signed NIP-29 join request |
 | `relay-assertion` | `agent_pubkey`, `community_url` (canonical WebSocket origin) | `assertion` containing the agent's NIP-FI bearer token |
 | `sign-relay-auth` | `agent_pubkey`, `community_url`, `challenge` | `event_id` and `event_json` for the signed NIP-42 challenge |
 
-For a missing membership, the gateway sends `sign-message` with
-`agent_pubkey`, `channel_id`, `created_at` and `"join": {}`. The custodian
-returns the signed event under `join`. The event must be an empty kind 9021
-with exactly one `h` tag naming the requested channel. Remote custodians need
-this operation to support joining provider-selected destinations.
+For a missing membership, the gateway calls `sign-join`. The signed event must
+be an empty kind 9021 with the requested `created_at` and exactly one `h` tag
+naming the requested channel. Remote custodians need this endpoint to support
+joining provider-selected destinations.
 
 The post carries a channel `h` tag and a `nonce` containing the operation UUID
 or its lowercase SHA-256 digest. Grouped replies also send `post.root_event_id`.

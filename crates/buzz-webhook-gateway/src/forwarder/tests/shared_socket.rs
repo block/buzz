@@ -27,21 +27,26 @@ async fn custody(keys: &Keys, admissions: usize) -> (RemoteSigner, tokio::task::
             }),
         )
         .route(
-            "/sign-message",
+            "/sign-join",
             post(
                 |State(c): State<Custodian>, Json(request): Json<Value>| async move {
-                    assert_eq!(request["agent_pubkey"], c.keys.public_key().to_hex());
-                    assert_eq!(request["join"], json!({}));
-                    assert!(request.get("post").is_none() && request.get("edit").is_none());
                     let channel: Uuid =
                         serde_json::from_value(request["channel_id"].clone()).unwrap();
                     let at = Timestamp::from_secs(request["created_at"].as_u64().unwrap());
+                    assert_eq!(
+                        request,
+                        json!({
+                            "agent_pubkey": c.keys.public_key(),
+                            "channel_id": channel,
+                            "created_at": at.as_secs()
+                        })
+                    );
                     let event = buzz_sdk::build_join(channel)
                         .unwrap()
                         .custom_created_at(at)
                         .sign_with_keys(&c.keys)
                         .unwrap();
-                    Json(json!({"join": response(event)}))
+                    Json(response(event))
                 },
             ),
         )

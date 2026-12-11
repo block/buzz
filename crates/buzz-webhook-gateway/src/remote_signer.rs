@@ -45,13 +45,6 @@ struct Signed {
     event_json: String,
 }
 
-#[derive(Deserialize)]
-struct SignedOperations {
-    post: Option<Signed>,
-    edit: Option<Signed>,
-    join: Option<Signed>,
-}
-
 impl Signed {
     fn verify(self, author: PublicKey) -> Result<Event, SignerError> {
         let event = Event::from_json(self.event_json).map_err(|_| invalid_response())?;
@@ -125,7 +118,7 @@ impl RemoteSigner {
         serde_json::from_str(&body).map_err(|_| invalid_response())
     }
 
-    /// Request only the NIP-29 self-join for this destination.
+    /// Request the NIP-29 self-join for this destination.
     pub(crate) async fn sign_join(
         &self,
         author: PublicKey,
@@ -133,12 +126,9 @@ impl RemoteSigner {
         created_at: nostr::Timestamp,
     ) -> Result<Event, SignerError> {
         let request = json!({
-            "agent_pubkey": author, "channel_id": channel, "created_at": created_at.as_secs(), "join": {}
+            "agent_pubkey": author, "channel_id": channel, "created_at": created_at.as_secs()
         });
-        let response: SignedOperations = self.call("sign-message", request).await?;
-        let (None, None, Some(signed)) = (response.post, response.edit, response.join) else {
-            return Err(invalid_response());
-        };
+        let signed: Signed = self.call("sign-join", request).await?;
         let event = signed.verify(author)?;
         if u32::from(event.kind.as_u16()) != buzz_core::kind::KIND_NIP29_JOIN_REQUEST
             || event.created_at != created_at
@@ -159,6 +149,11 @@ impl RemoteSigner {
         author: PublicKey,
         message: &ClaimedMessage,
     ) -> Result<Event, SignerError> {
+        #[derive(Deserialize)]
+        struct Response {
+            post: Option<Signed>,
+            edit: Option<Signed>,
+        }
         let root = message
             .follow_up
             .as_ref()
@@ -193,10 +188,10 @@ impl RemoteSigner {
             "created_at": message.signed_at.timestamp(),
             (field): payload
         });
-        let response: SignedOperations = self.call("sign-message", request).await?;
-        let signed = match (field, response.post, response.edit, response.join) {
-            ("post", Some(post), None, None) => post,
-            ("edit", None, Some(edit), None) => edit,
+        let response: Response = self.call("sign-message", request).await?;
+        let signed = match (field, response.post, response.edit) {
+            ("post", Some(post), None) => post,
+            ("edit", None, Some(edit)) => edit,
             _ => return Err(invalid_response()),
         };
         let event = signed.verify(author)?;
