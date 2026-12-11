@@ -359,8 +359,8 @@ run and investigate unexpected counts or preview results before continuing.
 - `examined` counts listed entries, including delete markers and out-of-window
   receipts. `inserted` counts new uploader associations. `batches` counts
   completed S3 pages. Each invocation of `--max-batches N` has its own limit.
-- If a group cannot be imported, the runner checks the community under the
-  deletion lock. Missing, tombstoned, quiescing or fenced communities allow
+- If a group cannot be imported, the runner checks the community's
+  deletion state. Missing, tombstoned, quiescing or fenced communities allow
   the cursor to advance. `skipped_community_entries` counts the affected
   entries, and `last_skipped_community` identifies the latest such community.
   The runner prints each skipped community ID and entry count to stderr. To

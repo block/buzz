@@ -63,7 +63,47 @@ pub const CLAIM_PARTITIONS: i32 = 64;
 /// free partition.
 const CLAIM_LOCK_CLASS: i32 = 0x5345_4152;
 
+/// How long one call of [`SearchOutboxStore::first_read_barrier`] waits for
+/// open transactions before it reports them and lets the caller retry.
+const FIRST_READ_BARRIER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Test seams for the content batch's enablement check. Task-local.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_hooks {
+    use std::sync::Arc;
+
+    /// Both ends of one pause: the batch signals `reached`, then waits for
+    /// `resume`.
+    #[derive(Clone, Default)]
+    pub struct Pause {
+        /// Notified once the batch has decided whether indexing is on.
+        pub reached: Arc<tokio::sync::Notify>,
+        /// The batch continues when this is notified.
+        pub resume: Arc<tokio::sync::Notify>,
+    }
+
+    tokio::task_local! {
+        static AFTER_ENABLEMENT_CHECK: Pause;
+    }
+
+    /// Run `future` so a content batch pauses after it has decided whether
+    /// search indexing is on.
+    pub async fn with_pause_after_enablement_check<F: std::future::Future>(
+        pause: Pause,
+        future: F,
+    ) -> F::Output {
+        AFTER_ENABLEMENT_CHECK.scope(pause, future).await
+    }
+
+    pub(crate) async fn pause_after_enablement_check() {
+        if let Ok(pause) = AFTER_ENABLEMENT_CHECK.try_with(Clone::clone) {
+            pause.reached.notify_one();
+            pause.resume.notified().await;
+        }
+    }
+}
 
 /// Start writing outbox rows on admission, for the life of the process.
 ///
@@ -1644,6 +1684,46 @@ impl SearchOutboxStore {
         .fetch_one(&self.pool)
         .await?;
         Ok(count)
+    }
+
+    /// Sample the cutoff of the first-read barrier: the database clock, read
+    /// after search indexing was switched on ([`crate::Db::enable_search_outbox`]
+    /// has returned). Sample again on every process start; a later cutoff is
+    /// always safe.
+    pub async fn first_read_cutoff(&self) -> Result<crate::deletion::DrainCutoff> {
+        let mut conn = self.pool.acquire().await?;
+        crate::deletion::DrainCutoff::sample(&mut conn).await
+    }
+
+    /// Wait, briefly, until no transaction that began before `cutoff` is still
+    /// open in this database, and fail with
+    /// [`crate::DbError::WritersNotDrained`] if one is.
+    ///
+    /// Search indexing is switched on by one writer and read by another. A
+    /// process that changes searchable events without queueing them (the
+    /// account deletion CLI, which decides on its own whether an index is
+    /// maintained) may have decided "no" just before the switch, and commit
+    /// after it. Until it has ended, the indexer must not read any event, or
+    /// it could publish a document that transaction is about to erase and
+    /// nothing would queue the correction. Every such transaction began before
+    /// the switch, so before `cutoff`.
+    ///
+    /// Fails closed like the deletion drain: the role must be able to read
+    /// other sessions' state (`pg_read_all_stats`), and the error names the
+    /// privilege when it cannot.
+    pub async fn first_read_barrier(&self, cutoff: &crate::deletion::DrainCutoff) -> Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        let deadline = std::time::Instant::now() + FIRST_READ_BARRIER_WAIT;
+        loop {
+            let writers = crate::deletion::pre_fence_writers_on(&mut conn, cutoff).await?;
+            if writers.is_drained() {
+                return Ok(());
+            }
+            if writers.masked > 0 || writers.prepared > 0 || std::time::Instant::now() >= deadline {
+                return Err(crate::DbError::WritersNotDrained(writers.refusal()));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
 
     /// See [`crate::search_backfill::outbox_below`].

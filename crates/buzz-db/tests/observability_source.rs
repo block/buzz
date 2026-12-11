@@ -4544,3 +4544,187 @@ fn store_logs_never_format_error_text() {
         violations.join("\n")
     );
 }
+
+// A function that takes a `WriteAdmission` must end its transaction through it.
+// The fence is a flag read, not a lock: the transaction's age at commit is what
+// keeps a write admitted before a deletion flipped the flag from committing
+// after the drain. A bare `tx.commit()` would silently skip that bound.
+//
+// The guard is on the function, not on a binding name: every call that produces
+// an admission must keep the proof under a name (not `_`, not discarded), the
+// function must then spend that name (`NAME.commit(`, `commit_admitted(NAME`) or
+// store it (`NAME,`), and no `tx.commit(` may stay beside it. A function that
+// inspects the result only (`if let Err(..) =`) must re-admit through
+// `CommunityTx::admit`, whose own `commit` is bounded.
+const ADMISSION_PRODUCERS: [&str; 4] = [
+    "guard_community_write(",
+    "of_open_transaction(",
+    "guard_transaction(",
+    "guard_transaction_with_serving_lease(",
+];
+
+fn admitted_commit_violations(production_source: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for function in function_slices(production_source) {
+        let code = mask_comments_and_literals(function);
+        let header = function.split('{').next().unwrap_or(function);
+        // A producer, or a function that returns the proof to its caller.
+        if header.contains("WriteAdmission")
+            || ADMISSION_PRODUCERS
+                .iter()
+                .any(|producer| header.contains(&format!("fn {producer}")))
+        {
+            continue;
+        }
+        let calls: Vec<usize> = ADMISSION_PRODUCERS
+            .iter()
+            .flat_map(|producer| {
+                code.match_indices(producer)
+                    .filter(|(at, _)| {
+                        // A longer identifier is not a call of ours.
+                        code[..*at]
+                            .chars()
+                            .next_back()
+                            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+                    })
+                    .map(|(at, _)| at)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if calls.is_empty() {
+            continue;
+        }
+        let readmits = code.contains("CommunityTx::admit(");
+        let mut problems = Vec::new();
+        for at in calls {
+            let before = &code[..at];
+            let statement = before.rfind(';').map_or(0, |i| i + 1);
+            let in_statement = &before[statement..];
+            match in_statement.rfind("let ") {
+                Some(let_at) => {
+                    let pattern = in_statement[let_at + 4..].trim_start();
+                    let name: String = pattern
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if name.is_empty() || name == "Err" || name == "Ok" || name == "Some" {
+                        // `if let Err(error) = guard(..)`: only inspected.
+                        if !readmits {
+                            problems.push("its result is only inspected".to_owned());
+                        }
+                    } else if name.starts_with('_') {
+                        problems.push(format!("`{name}` is ignored"));
+                    } else if !(code.contains(&format!("{name}.commit("))
+                        || code.contains(&format!("commit_admitted({name}"))
+                        || code.contains(&format!("{name},")))
+                    {
+                        problems.push(format!("`{name}` is never spent or stored"));
+                    }
+                }
+                None if readmits => {}
+                None => problems.push("its result is discarded".to_owned()),
+            }
+        }
+        // `tx.commit(` beside a producer ends a raw transaction without the bound.
+        let bare_commit = code.match_indices("tx.commit(").any(|(at, _)| {
+            code[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        });
+        if !readmits && bare_commit {
+            problems.push("a bare `tx.commit()` stays in the function".to_owned());
+        }
+        if !problems.is_empty() {
+            violations.push(format!(
+                "{}: {}",
+                function_header(function),
+                problems.join("; ")
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn admitted_commit_policy_rejects_a_bare_commit() {
+    let wrap = |body: &str| format!("async fn writer() {{\n{body}}}\n");
+    let accepted = [
+        // Spent on the admission.
+        "    let admission = guard_community_write(&mut tx, c).await?;\n    admission.commit(tx).await?;\n",
+        // A renamed token is fine when it is spent.
+        "    let proof = guard_community_write(&mut tx, c).await?;\n    proof.commit(tx).await?;\n",
+        // Handed to a helper that commits.
+        "    let admission = store.guard_transaction(&mut tx, c).await?;\n    commit_admitted(admission, tx).await?;\n",
+        // Stored on a transaction whose own commit is bounded.
+        "    let admission = store.guard_transaction(&mut tx, c).await?;\n    Ok(Self { tx, admission, })\n",
+        // Inspected, then re-admitted through the bounded transaction.
+        "    if let Err(error) = guard_community_write(&mut tx, c).await { return Err(error); }\n    let tx = CommunityTx::admit(tx, &store, scope).await?;\n    tx.commit().await?;\n",
+        // A rollback is not a commit.
+        "    let admission = guard_community_write(&mut tx, c).await?;\n    if skip { tx.rollback().await?; return Ok(()); }\n    admission.commit(tx).await?;\n",
+    ];
+    for body in accepted {
+        assert!(
+            admitted_commit_violations(&wrap(body)).is_empty(),
+            "rejected a bounded commit: {body}"
+        );
+    }
+    let rejected = [
+        // The classic: a bare commit.
+        "    let admission = guard_community_write(&mut tx, c).await?;\n    tx.commit().await?;\n",
+        // A bare commit beside a valid one (an early return).
+        "    let admission = guard_community_write(&mut tx, c).await?;\n    if early { tx.commit().await?; return Ok(()); }\n    admission.commit(tx).await?;\n",
+        // An ignored token.
+        "    let _ = guard_community_write(&mut tx, c).await?;\n    tx.commit().await?;\n",
+        "    let _admission = guard_community_write(&mut tx, c).await?;\n    other.commit(tx).await?;\n",
+        // A discarded result.
+        "    guard_community_write(&mut tx, c).await?;\n    tx.commit().await?;\n",
+        // A renamed token that nothing spends.
+        "    let proof = guard_community_write(&mut tx, c).await?;\n    other.commit(tx).await?;\n",
+        // Inspected but never re-admitted.
+        "    if let Err(error) = guard_community_write(&mut tx, c).await { return Err(error); }\n    done(tx).await?;\n",
+        // The other producers.
+        "    let _ = WriteAdmission::of_open_transaction(&mut tx).await?;\n    done(tx).await?;\n",
+        "    let admission = store.guard_transaction_with_serving_lease(&mut tx, lease).await?;\n    done(tx).await?;\n",
+    ];
+    for body in rejected {
+        assert_eq!(
+            admitted_commit_violations(&wrap(body)).len(),
+            1,
+            "accepted an unbounded commit: {body}"
+        );
+    }
+}
+
+#[test]
+fn every_kept_write_admission_ends_through_its_bounded_commit() {
+    let mut kept = 0usize;
+    let mut violations = Vec::new();
+    // `WriteAdmission` is only ever produced inside this crate; other crates
+    // use `admission` for unrelated things.
+    let own_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for path in production_event_writer_source_files()
+        .into_iter()
+        .filter(|path| path.starts_with(&own_src))
+    {
+        let source = std::fs::read_to_string(&path).expect("read source file");
+        let production = strip_cfg_test_items(&source);
+        kept += ADMISSION_PRODUCERS
+            .iter()
+            .map(|producer| production.matches(producer).count())
+            .sum::<usize>();
+        violations.extend(
+            admitted_commit_violations(&production)
+                .into_iter()
+                .map(|header| format!("{}: {header}", path.display())),
+        );
+    }
+    assert!(
+        violations.is_empty(),
+        "a `WriteAdmission` must be kept and its transaction ended through it: {violations:?}"
+    );
+    assert!(
+        kept >= 8,
+        "expected the raw admission sites to be scanned, found {kept}"
+    );
+}

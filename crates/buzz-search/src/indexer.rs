@@ -396,6 +396,18 @@ pub struct Indexer {
     published_parked: Arc<Mutex<HashSet<CommunityId>>>,
     leading: Arc<AtomicBool>,
     flags: Option<IndexerFlags>,
+    first_read: Arc<tokio::sync::Mutex<FirstRead>>,
+}
+
+/// Whether this indexer has proven that no transaction that began before
+/// search indexing was switched on is still open. See
+/// [`Indexer::await_first_read_barrier`].
+#[derive(Debug)]
+enum FirstRead {
+    /// Not proven yet; the cutoff once one has been sampled.
+    Pending(Option<buzz_db::deletion::DrainCutoff>),
+    /// Proven. Reads are allowed for the life of the indexer.
+    Done,
 }
 
 impl Indexer {
@@ -420,7 +432,38 @@ impl Indexer {
             published_parked: Arc::new(Mutex::new(HashSet::new())),
             leading: Arc::new(AtomicBool::new(false)),
             flags: None,
+            first_read: Arc::new(tokio::sync::Mutex::new(FirstRead::Pending(None))),
         }
+    }
+
+    /// Hold every read of stored events until the transactions that began
+    /// before search indexing was switched on have ended.
+    ///
+    /// A process that changes searchable events outside the relay (the
+    /// account deletion CLI) queues index changes only when it sees the
+    /// index as maintained. One that decided "no" just before the switch can
+    /// still commit after it, and nothing would queue its erasure; if this
+    /// indexer had already published the event's earlier text, that text
+    /// would stay in the index. The first read therefore waits until every
+    /// transaction older than a cutoff sampled after the switch has ended.
+    /// Done once per indexer; an indexer that restarts samples a new cutoff,
+    /// which is always safe. The role must be able to read other sessions'
+    /// state (`pg_read_all_stats`); the error names it otherwise, and nothing
+    /// is read.
+    async fn await_first_read_barrier(&self) -> Result<(), IndexerError> {
+        let mut state = self.first_read.lock().await;
+        let cutoff = match &*state {
+            FirstRead::Done => return Ok(()),
+            FirstRead::Pending(Some(cutoff)) => *cutoff,
+            FirstRead::Pending(None) => {
+                let cutoff = self.outbox.first_read_cutoff().await?;
+                *state = FirstRead::Pending(Some(cutoff));
+                cutoff
+            }
+        };
+        self.outbox.first_read_barrier(&cutoff).await?;
+        *state = FirstRead::Done;
+        Ok(())
     }
 
     /// Whether [`Indexer::run`] holds the indexer lease right now. The flag
@@ -605,6 +648,7 @@ impl Indexer {
 
     /// Backfill for a drain of `workers` workers.
     async fn backfill_into(&self, generation: i64, workers: usize) -> Result<u64, IndexerError> {
+        self.await_first_read_barrier().await?;
         let outbox = &self.outbox;
         let mut queued = 0u64;
         // With several workers, queue two batches per worker, so each has
@@ -669,6 +713,7 @@ impl Indexer {
         building_backoff: &BuildingBackoff,
         workers: usize,
     ) -> Result<(DrainReport, bool), IndexerError> {
+        self.await_first_read_barrier().await?;
         let started = Instant::now();
         let deadline = lease.map(|_| started + self.pass_drain_budget);
         let stop = Arc::new(AtomicBool::new(false));
@@ -792,6 +837,7 @@ impl Indexer {
         targets: &[Target],
         building_backoff: &BuildingBackoff,
     ) -> Result<DrainReport, IndexerError> {
+        self.await_first_read_barrier().await?;
         let active_targets = building_backoff.filter_targets(targets);
         let writable_gens: Vec<i64> = active_targets
             .iter()

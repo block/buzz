@@ -55,6 +55,8 @@ const SEARCH_PURGE_PAGE_SIZE: usize = 500;
 const VERIFICATION_SETTLE_DELAY: Duration = Duration::from_secs(90);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the writer drain wait looks again.
+const DRAIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 fn heartbeat_interval() -> Duration {
     HEARTBEAT_INTERVAL
@@ -389,6 +391,8 @@ struct Services {
     redis: RedisConnection,
     search: Option<SearchIndex>,
     settle_delay: Duration,
+    /// How long one attempt may wait for writers admitted before the fence.
+    drain_budget: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -672,6 +676,7 @@ async fn connect_services_with_store(store: DeletionStore) -> Result<Services> {
         redis,
         search,
         settle_delay: VERIFICATION_SETTLE_DELAY,
+        drain_budget: buzz_db::deletion::FENCE_DRAIN_BUDGET,
     })
 }
 
@@ -1558,6 +1563,155 @@ fn validate_approved_schema(
     Ok(())
 }
 
+/// Wait until no transaction that began before the fence is still open in this
+/// database, and return the cutoff the wait proved.
+///
+/// The cutoff is sampled after the fence committed and fixed for the whole
+/// wait, so the set being waited for only shrinks. A new attempt samples a new
+/// one. The whole attempt, every probe included, is bounded by
+/// `services.drain_budget` ([`buzz_db::deletion::FENCE_DRAIN_BUDGET`] in
+/// production): a probe that is slow to check out a connection or to answer is
+/// cut off at the deadline, and a lost heartbeat ends it at once. At the budget
+/// this attempt fails as transient and retries later. It never proceeds on
+/// time alone. A role that cannot see other sessions fails the attempt at once,
+/// naming the missing privilege, and is logged every time.
+async fn wait_for_writers_to_drain(
+    services: &Services,
+    token: &LeaseToken,
+    heartbeat_lost: &CancellationToken,
+) -> Result<buzz_db::deletion::DrainCutoff> {
+    let deadline = tokio::time::Instant::now() + services.drain_budget;
+    let cutoff = within_drain_deadline(
+        services.store.sample_drain_cutoff(token),
+        deadline,
+        heartbeat_lost,
+    )
+    .await?;
+    loop {
+        let writers = within_drain_deadline(
+            count_drain_probe(services.store.pre_fence_writers(&cutoff)),
+            deadline,
+            heartbeat_lost,
+        )
+        .await?;
+        if writers.is_drained() {
+            return Ok(cutoff);
+        }
+        let oldest = writers.oldest.as_ref();
+        tracing::warn!(
+            request_id = %token.request_id,
+            open = writers.open,
+            masked = writers.masked,
+            prepared = writers.prepared,
+            probe_role = %writers.probe_role,
+            oldest_pid = oldest.map(|writer| writer.pid),
+            oldest_role = oldest.and_then(|writer| writer.role.as_deref()),
+            oldest_xact_start = oldest.map(|writer| writer.xact_start.to_rfc3339()),
+            missing_privilege = writers.missing_privilege(),
+            "community deletion is waiting for writers admitted before the fence"
+        );
+        if writers.masked > 0 || writers.prepared > 0 {
+            // Waiting does not help: only an operator can fix these.
+            return Err(transient(writers.refusal()));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(transient(writers.refusal()));
+        }
+        tokio::select! {
+            biased;
+            _ = heartbeat_lost.cancelled() => return Err(DeletionLeaseLost.into()),
+            _ = tokio::time::sleep(DRAIN_POLL_INTERVAL.min(
+                deadline.saturating_duration_since(tokio::time::Instant::now()))) => {}
+        }
+    }
+}
+
+/// The writer-count probe itself; a test can make it stall.
+async fn count_drain_probe<T>(
+    probe: impl std::future::Future<Output = buzz_db::Result<T>>,
+) -> buzz_db::Result<T> {
+    #[cfg(test)]
+    test_hooks::stall_count_probe().await;
+    probe.await
+}
+
+/// Run one drain probe, but give up at `deadline` (a transient failure that
+/// proves nothing about the writers) and at a lost heartbeat. A probe that
+/// stalls on a connection checkout or on the database must not outlast the
+/// budget or delay shutdown.
+async fn within_drain_deadline<T>(
+    probe: impl std::future::Future<Output = buzz_db::Result<T>>,
+    deadline: tokio::time::Instant,
+    heartbeat_lost: &CancellationToken,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = heartbeat_lost.cancelled() => Err(DeletionLeaseLost.into()),
+        outcome = tokio::time::timeout_at(deadline, probe) => match outcome {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(transient(
+                "a probe for writers admitted before the fence did not finish within the drain budget",
+            )),
+        },
+    }
+}
+
+#[cfg(test)]
+mod test_hooks {
+    tokio::task_local! {
+        /// While set, the writer-count probe signals the notifier and then
+        /// never answers. The cutoff sample before it is not affected.
+        pub(super) static STALLED_COUNT_PROBE: std::sync::Arc<tokio::sync::Notify>;
+    }
+
+    pub(super) async fn stall_count_probe() {
+        if let Ok(reached) = STALLED_COUNT_PROBE.try_with(std::sync::Arc::clone) {
+            reached.notify_one();
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// The Fenced stage after the sessions of the community were told to leave:
+/// wait for writers admitted before the fence, then freeze the destructive
+/// manifest and mark the request drained. Nothing that lists or purges runs
+/// before the wait has proved the database clear.
+async fn drain_fenced_community(
+    services: &Services,
+    request: &DeletionRequest,
+    token: &LeaseToken,
+    heartbeat_lost: &CancellationToken,
+) -> Result<()> {
+    // Writers are admitted by a plain read of the lifecycle flag, so
+    // one that read it before the quiesce can still commit. Nothing
+    // below runs until the database shows no transaction that began
+    // before the fence. Wait here, heartbeating, rather than fail and
+    // retry: the wait can be longer than the retry budget.
+    let cutoff = wait_for_writers_to_drain(services, token, heartbeat_lost).await?;
+    services
+        .store
+        .verify_execution_token(token, DeletionStage::Fenced)
+        .await?;
+    if !services
+        .store
+        .serving_writes_drained(request.community_id)
+        .await?
+    {
+        return Err(transient("serving writes have not drained"));
+    }
+    // Freeze the destructive enumeration only after the fence closed
+    // new writers AND every admitted serving write drained: the
+    // post-drain listing is the final storage state, so no tenant key
+    // can appear after the freeze.
+    let destructive = match request.destructive_storage_manifest.clone() {
+        Some(value) => serde_json::from_value(value)?,
+        None => freeze_destructive_manifest(services, request, token, heartbeat_lost).await?,
+    };
+    validate_storage_ownership(request, &destructive)?;
+    services.store.mark_drained(token, &cutoff).await?;
+    Ok(())
+}
+
 async fn execute_stage(
     services: &Services,
     claim: &ClaimedDeletion,
@@ -1661,29 +1815,7 @@ async fn execute_stage(
                 result = publish_disconnect_community(&services.redis, request.community_id) => result,
             };
             disconnect?;
-            services
-                .store
-                .verify_execution_token(&token, DeletionStage::Fenced)
-                .await?;
-            if !services
-                .store
-                .serving_writes_drained(request.community_id)
-                .await?
-            {
-                return Err(transient("serving writes have not drained"));
-            }
-            // Freeze the destructive enumeration only after the fence closed
-            // new writers AND every admitted serving write drained: the
-            // post-drain listing is the final storage state, so no tenant key
-            // can appear after the freeze.
-            let destructive = match request.destructive_storage_manifest.clone() {
-                Some(value) => serde_json::from_value(value)?,
-                None => {
-                    freeze_destructive_manifest(services, request, &token, heartbeat_lost).await?
-                }
-            };
-            validate_storage_ownership(request, &destructive)?;
-            services.store.mark_drained(&token).await?;
+            drain_fenced_community(services, request, &token, heartbeat_lost).await?;
         }
         DeletionStage::Drained => {
             let storage: StorageManifest = serde_json::from_value(
@@ -2593,6 +2725,7 @@ mod postgres_tests {
                 .expect("construct unused Redis connection"),
             search: None,
             settle_delay: Duration::ZERO,
+            drain_budget: buzz_db::deletion::FENCE_DRAIN_BUDGET,
         };
         (db, services, claim)
     }
@@ -2666,6 +2799,7 @@ mod postgres_tests {
                 .expect("construct unused Redis connection"),
             search: None,
             settle_delay: Duration::ZERO,
+            drain_budget: buzz_db::deletion::FENCE_DRAIN_BUDGET,
         };
         (db, services, *request, inventory)
     }
@@ -3218,7 +3352,11 @@ mod postgres_tests {
             .freeze_destructive_storage_manifest(&token, &storage)
             .await
             .expect("freeze chunked manifest");
-        services.store.mark_drained(&token).await.expect("drained");
+        services
+            .store
+            .mark_drained_for_tests(&token)
+            .await
+            .expect("drained");
 
         // Simulate the crash window: chunk 0's key is already gone from S3
         // but the chunk was never stamped.
@@ -3690,6 +3828,127 @@ mod postgres_tests {
         }
     }
 
+    /// A fenced request whose lease is held, with the fence taken.
+    async fn fenced_test_deletion(prefix: &str) -> (Services, ClaimedDeletion, LeaseToken) {
+        let (_, services, claim) = claimed_test_deletion(prefix).await;
+        services
+            .store
+            .begin_quiescing(&claim.lease)
+            .await
+            .expect("quiesce");
+        let generation = services.store.fence(&claim.lease).await.expect("fence");
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease.clone()
+        };
+        (services, claim, token)
+    }
+
+    /// The writer-count probe runs on the database connection pool. One that
+    /// never answers (a checkout that waits, a statement that hangs) must end
+    /// the attempt at the drain budget as a retryable failure, and the stage
+    /// must not list or freeze anything on the strength of a probe that
+    /// proved nothing. The cutoff sample before it succeeds, so the stall is
+    /// in the count probe's own wrapper.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_stuck_drain_probe_ends_the_attempt_before_any_manifest_work() {
+        let (mut services, claim, token) = fenced_test_deletion("deletion-stuck-probe").await;
+        services.drain_budget = Duration::from_millis(300);
+        let heartbeat_lost = CancellationToken::new();
+        let reached = Arc::new(tokio::sync::Notify::new());
+
+        let started = std::time::Instant::now();
+        // The outer timeout turns a missing deadline into a failure rather
+        // than a hung test.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            test_hooks::STALLED_COUNT_PROBE.scope(
+                reached.clone(),
+                drain_fenced_community(&services, &claim.request, &token, &heartbeat_lost),
+            ),
+        )
+        .await
+        .expect("a stuck count probe must not outlast the drain budget");
+        let error = outcome.expect_err("the stage does not complete on a stuck probe");
+
+        tokio::time::timeout(Duration::from_secs(1), reached.notified())
+            .await
+            .expect("the attempt reached the count probe, after the cutoff sample");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the attempt ended at the budget, not at the test timeout"
+        );
+        assert!(
+            !is_permanent_error(&error),
+            "a stuck probe is retryable: {error:#}"
+        );
+        assert!(
+            format!("{error:#}").contains("drain budget"),
+            "the failure names the budget: {error:#}"
+        );
+        let request = services.store.get(claim.request.id).await.expect("reload");
+        assert_eq!(request.stage, DeletionStage::Fenced, "nothing advanced");
+        assert!(
+            request.destructive_storage_manifest.is_none(),
+            "no destructive manifest was frozen"
+        );
+        assert!(
+            services
+                .store
+                .next_pending_manifest_chunk(&token)
+                .await
+                .expect("pending chunk")
+                .is_none(),
+            "no manifest chunk was written"
+        );
+    }
+
+    /// A lost heartbeat ends the wait while the count probe is stuck, with a
+    /// budget long enough that only the heartbeat can end it. The heartbeat
+    /// is cancelled only after the probe is pending.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_lost_heartbeat_ends_a_stuck_drain_probe() {
+        let (services, claim, token) = fenced_test_deletion("deletion-stuck-probe-lost").await;
+        let heartbeat_lost = CancellationToken::new();
+        let reached = Arc::new(tokio::sync::Notify::new());
+
+        let drain = test_hooks::STALLED_COUNT_PROBE.scope(
+            reached.clone(),
+            drain_fenced_community(&services, &claim.request, &token, &heartbeat_lost),
+        );
+        let cancel_once_pending = async {
+            reached.notified().await;
+            heartbeat_lost.cancel();
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(drain, cancel_once_pending)
+        })
+        .await
+        .expect("a lost heartbeat must not wait for a stuck count probe");
+        let error = outcome.expect_err("the stage stops");
+        assert!(
+            error.downcast_ref::<DeletionLeaseLost>().is_some(),
+            "lost ownership, not a retryable failure: {error:#}"
+        );
+        let request = services.store.get(claim.request.id).await.expect("reload");
+        assert_eq!(request.stage, DeletionStage::Fenced, "nothing advanced");
+        assert!(
+            request.destructive_storage_manifest.is_none(),
+            "no destructive manifest was frozen"
+        );
+        assert!(
+            services
+                .store
+                .next_pending_manifest_chunk(&token)
+                .await
+                .expect("pending chunk")
+                .is_none(),
+            "no manifest chunk was written"
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn stale_lease_during_failure_recording_is_lost_ownership() {
@@ -4026,7 +4285,11 @@ mod postgres_tests {
             .freeze_destructive_storage_manifest(&token, &manifest)
             .await
             .expect("freeze manifest");
-        services.store.mark_drained(&token).await.expect("drained");
+        services
+            .store
+            .mark_drained_for_tests(&token)
+            .await
+            .expect("drained");
         services
             .store
             .mark_bindings_removed(&token, serde_json::json!({"deleted_keys": 0}))
@@ -4530,7 +4793,11 @@ mod postgres_tests {
             .freeze_destructive_storage_manifest(&token, &manifest)
             .await
             .expect("freeze manifest");
-        services.store.mark_drained(&token).await.expect("drained");
+        services
+            .store
+            .mark_drained_for_tests(&token)
+            .await
+            .expect("drained");
         services
             .store
             .mark_bindings_removed(&token, serde_json::json!({"deleted_keys": 0}))

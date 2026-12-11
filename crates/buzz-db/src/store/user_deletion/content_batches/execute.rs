@@ -186,21 +186,25 @@ async fn admitted(
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut *tx)
         .await?;
-    // Serving writers already hold the shared form of this lock. Keep the
-    // exclusive section short: at most one bounded batch, never the whole run.
+    // Serving writers no longer take the shared form of this lock, so it
+    // excludes only other holders of the exclusive form. Keep the exclusive
+    // section short: at most one bounded batch, never the whole run. The
+    // community admission follows (`CommunityTx::admit` below).
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(crate::deletion::community_deletion_lock_key(
             crate::CommunityId::from_uuid(community),
         ))
         .execute(&mut *tx)
         .await?;
-    crate::deletion::guard_community_write(&mut tx, crate::CommunityId::from_uuid(community))
-        .await?;
     // This runs outside the relay (`buzz-admin user-deletions`), where nothing
     // else turns the outbox on. An indexer marks the database before it reads
-    // any message, and its reads wait for this lock, so checking here, per
-    // batch, also covers an indexer that starts mid-job.
+    // any message, then waits (`SearchOutboxStore::first_read_barrier`) until
+    // every transaction that began before the mark has ended, this one
+    // included, so a batch that decided "off" here commits before the first
+    // read of the events it changes.
     crate::search_outbox::enable_if_indexed(&mut tx).await?;
+    #[cfg(any(test, feature = "test-support"))]
+    crate::search_outbox::test_hooks::pause_after_enablement_check().await;
     ownership::recheck(&mut tx, options, start).await?;
     if let Some((lease, stage_id)) = stage {
         let request = crate::store::entity_deletion::lock_owned(&mut tx, lease).await?;

@@ -93,6 +93,15 @@ tests:
           path: spec.jobTemplate.spec.template.spec.enableServiceLinks
           value: false
       - equal:
+          path: spec.jobTemplate.metadata.labels["app.kubernetes.io/name"]
+          value: buzz
+      - equal:
+          path: spec.jobTemplate.metadata.labels["app.kubernetes.io/instance"]
+          value: RELEASE-NAME
+      - equal:
+          path: spec.jobTemplate.metadata.labels["app.kubernetes.io/component"]
+          value: deletion-drain
+      - equal:
           path: spec.jobTemplate.spec.template.metadata.labels["tags.datadoghq.com/service"]
           value: buzz-deletion-drain
       - equal:

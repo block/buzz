@@ -147,20 +147,23 @@ impl UserDeletionStore {
                     if let Some((lease, id)) = stage {
                         validate_stage(&mut tx, lease, id, options).await?;
                     }
-                    if let Some(community) = options.community {
-                        crate::deletion::guard_community_write(
-                            &mut tx,
-                            crate::CommunityId::from_uuid(community),
-                        )
-                        .await?;
-                    }
+                    let admission = match options.community {
+                        Some(community) => Some(
+                            crate::deletion::guard_community_write(
+                                &mut tx,
+                                crate::CommunityId::from_uuid(community),
+                            )
+                            .await?,
+                        ),
+                        None => None,
+                    };
                     ownership::recheck(&mut tx, options, true).await?;
                     if op.table == "relay_operators" {
                         crate::store::relay_operators::acquire_roster_lock(&mut tx).await?;
                     }
                     let keys = select(&mut tx, options, op, None, true, &summary).await?;
                     if keys.is_empty() {
-                        tx.commit().await?;
+                        commit_admitted(admission, tx).await?;
                         break;
                     }
                     if summary.items == options.max_items {
@@ -173,7 +176,7 @@ impl UserDeletionStore {
                     if let Some((lease, id)) = stage {
                         validate_stage(&mut tx, lease, id, options).await?;
                     }
-                    tx.commit().await?;
+                    commit_admitted(admission, tx).await?;
                     summary.items += keys.len() as u32;
                     summary.batches += 1;
                     line(
@@ -201,18 +204,25 @@ impl UserDeletionStore {
                 verify_tx.commit().await?;
             }
         } else {
-            let mut tx = self.pool.begin().await?;
-            timeouts(&mut tx).await?;
+            let mut preview_tx = self.pool.begin().await?;
+            timeouts(&mut preview_tx).await?;
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                .execute(&mut *tx)
+                .execute(&mut *preview_tx)
                 .await?;
-            ownership::recheck(&mut tx, options, false).await?;
-            start(&mut tx, options, writer, false).await?;
+            ownership::recheck(&mut preview_tx, options, false).await?;
+            start(&mut preview_tx, options, writer, false).await?;
             for op in operations {
                 let mut cursor = None;
                 loop {
-                    let keys =
-                        select(&mut tx, options, op, cursor.as_ref(), false, &summary).await?;
+                    let keys = select(
+                        &mut preview_tx,
+                        options,
+                        op,
+                        cursor.as_ref(),
+                        false,
+                        &summary,
+                    )
+                    .await?;
                     if keys.is_empty() {
                         break;
                     }
@@ -229,7 +239,7 @@ impl UserDeletionStore {
                     break;
                 }
             }
-            tx.commit().await?;
+            preview_tx.commit().await?;
         }
         line(writer, &summary)?;
         Ok(summary)
@@ -426,6 +436,18 @@ async fn validate_stage(
         &options.target,
     )
     .await
+}
+
+/// Commit a batch transaction. A batch for one community was admitted for its
+/// writes, so its commit is bounded by that admission.
+async fn commit_admitted(
+    admission: Option<crate::deletion::WriteAdmission>,
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<()> {
+    match admission {
+        Some(admission) => admission.commit(tx).await,
+        None => Ok(tx.commit().await?),
+    }
 }
 
 async fn timeouts(conn: &mut PgConnection) -> Result<()> {

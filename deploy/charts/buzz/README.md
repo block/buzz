@@ -789,6 +789,76 @@ Schema migrations are embedded in the relay binary via `sqlx::migrate!` and run 
 
 **Required stop before migration 0100.** Migrations 0098–0100 undo migration 0097, and 0100 drops the columns and indexes that 0097 added. No tagged relay release reads them. Only rolling images built from commit `eebf62b6` (#9650) up to, but not including, `a4061916` (#9689) do. Their channel artifact reads and writes fail once 0100 runs. If any relay pod, job or rollback target runs one of those images, move all of them to `sha-a406191` or later before you upgrade. To roll back after 0100 has run, set `migrate.autoMigrate=false` first, because an older binary with auto-migration on refuses a database that has migrations it does not know. Then roll back to `sha-a406191` or later, never to an image in that range. Migration 0098 refuses a database whose `artifact_heads` primary key is not `(community_id, artifact_id)`. Recover such a database as #9689 describes before upgrading.
 
+**Required stop before the build that replaces the community write fence lock with a flag check.** Writers of this build admit by reading the community's deletion state and take no deletion advisory lock. The deletion executor of this build no longer waits a fixed time after the fence: before it lists or purges anything it asks the database whether any transaction that began before the fence committed is still open (`pg_stat_activity`), and every write transaction of this build ends itself within 60 seconds (`idle_in_transaction_session_timeout`, set when the transaction is admitted, and a refusal to commit a transaction older than 60 seconds). An executor from an older build, running while writers of this build serve, takes the exclusive lock without waiting for anything and can destroy a community's data while a write is in flight. An older writer, running while an executor of this build purges, is not waited for at all. The two builds must therefore never run at once, in either direction, and the same holds for a rollback.
+
+Stop sequence, before the first pod changes version (upgrade) or the first pod is rolled back (rollback):
+
+1. Suspend the CronJob while it still exists, before anything else, and check that it took effect. Setting `operatorJobs.deletionDrain.enabled=false` deletes the CronJob, which does not stop a Job it already created, so do not rely on it. In the rollback direction suspend the CronJob of the build you are leaving the same way.
+
+   ```sh
+   CRON=<release>-buzz-deletion-drain      # the CronJob's name, from `kubectl get cronjob`
+   kubectl patch cronjob "$CRON" -p '{"spec":{"suspend":true}}'
+   kubectl get cronjob "$CRON" -o jsonpath='{.spec.suspend}'      # must print true
+   ```
+
+2. End every Job the CronJob created and every pod of those Jobs. Select the Jobs by their owner, not by label: Jobs created from the template of an earlier chart version carry no labels at all, and only Jobs created after this chart version do. A Job that exists but has no pod or lease yet (just created, or waiting to start) still runs the old executor as soon as its pod starts, so neither a pod listing nor the lease query finds it:
+
+   Run this as a script in a fresh `bash` (save it, or `bash -s`), not pasted into your interactive shell. It stops at the first `kubectl` that fails, because a failed listing (a timeout, no permission to list) looks exactly like an empty one. If it stops for that reason, fix the access and run it again; do not go on to step 3.
+
+   ```sh
+   set -euo pipefail
+   CRON=<release>-buzz-deletion-drain      # the same name as in step 1
+   OWNED='NAME:.metadata.name,OWNER:.metadata.ownerReferences[0].name'
+
+   # Jobs owned by the CronJob, labelled or not. Each listing is captured on its
+   # own, so a failed `kubectl get` stops the script before anything is filtered.
+   ALL_JOBS=$(kubectl get jobs --no-headers -o custom-columns="$OWNED")
+   JOBS=$(printf '%s\n' "$ALL_JOBS" | awk -v c="$CRON" '$2==c {print $1}')
+   [ -z "$JOBS" ] || kubectl delete job $JOBS --wait=true
+
+   # Nothing may be left before the first pod changes version. Pods of an
+   # unlabelled Job are found by name, since a Job's pods are named after it.
+   LEFT_JOBS=$(kubectl get jobs --no-headers -o custom-columns="$OWNED")
+   ALL_PODS=$(kubectl get pods --no-headers)
+   LABELLED_PODS=$(kubectl get pods -l app.kubernetes.io/component=deletion-drain,app.kubernetes.io/instance=<release> --no-headers)
+   LEFT=$(
+     printf '%s\n' "$LEFT_JOBS" | awk -v c="$CRON" '$2==c {print $1}'
+     printf '%s\n' "$ALL_PODS" | awk -v p="$CRON-" 'index($1, p)==1 {print $1}'
+     printf '%s\n' "$LABELLED_PODS" | awk 'NF {print $1}'
+   )
+   if [ -n "$LEFT" ]; then
+     echo "STOP: these drain Jobs or pods still exist:" >&2
+     echo "$LEFT" >&2
+     exit 1
+   fi
+   echo "no drain Job or pod is left"
+   ```
+
+   If it reports Jobs or pods that still exist, run it again. The CronJob is suspended, so no new Job appears. Do the same in the rollback direction, before the first pod is rolled back.
+
+3. End every manual executor: `buzz-admin deletions drain`, `buzz-admin deletions ...` and `buzz-admin user-deletions` runs from a workstation, a bastion or a debug pod (`kubectl get pods -A | grep buzz-admin`, and ask whoever runs them). Nothing in the cluster lists these.
+4. Wait until no request holds a lease, so no executor is left that this list missed:
+
+   ```sql
+   SELECT id, stage, lease_owner, lease_until
+   FROM community_deletion_requests
+   WHERE lease_until > now();
+   ```
+
+   Zero rows means no executor is in the middle of a request. A request whose lease has expired is safe to leave: nothing renews it.
+5. Change the version of every relay pod, job and rollback target, and wait until all of them run the same build. Do not resume while some run the old build.
+6. Resume only when the deployment is homogeneous and the build also contains the parent event row locks and the owner and agent-link locks that the deletion drain relies on. Then re-enable the CronJob.
+
+Do not roll back to an older build while any community deletion request is between `approved` and `postgres_purged`; an older executor ignores the drain. If you must, repeat the stop sequence first, in the other direction.
+
+Grant, before the first pod of this build starts: the application role (the role in `DATABASE_URL`, shared by the relay, the drain job and the indexer) must read the state of the other sessions in its database, or the drain cannot prove that none is open and refuses:
+
+```sql
+GRANT pg_read_all_stats TO <application role>;   -- or pg_monitor
+```
+
+PostgreSQL shows another role's session as having no transaction state unless the reader has `pg_read_all_stats`. The executor and the search indexer fail closed: a session they cannot read counts as open, and they do not list, purge or read anything. They log the missing privilege by name on every refused attempt (`grant pg_read_all_stats ... to it`), with the number of open and unreadable sessions and the oldest blocking session's process id, role and transaction start, then retry on the normal schedule; they never proceed on a partial answer. The executor waits at most about seven minutes (the 60 second bound plus the longest statement timeout) for such transactions, then abandons the attempt without purging and retries later. A transaction that began before the fence and is still open is the first thing to look at when a drain does not finish.
+
 **Per-community members-only.** Close a community with the membership-policy route or `buzz-admin membership-policy close` only after every relay pod runs a release that has it; an older pod ignores the setting and keeps admitting non-members. Rolling the relay back to such a release reopens every closed community.
 
 **Channel discovery signed by another key.** Reads of channel discovery events (kinds 39000–39003) that name no author return only events the active relay key signed. If you changed `BUZZ_RELAY_PRIVATE_KEY`, or ran `buzz-admin reconcile-channels` without a relay key, older channels can be missing from those reads after the upgrade. To repair them, restart the relay once with `BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS` set to cover your oldest channel. Every replica that starts with the wide value runs its own full sweep, on every restart. The startup sweep then republishes, under the active key, each of kinds 39000–39002 that the active key has not signed. The window has no upper limit, so a large value such as `1000000` covers every channel. The sweep runs in the background, so those channels come back while it runs. A channel it fails to repair is skipped until the next run, so keep the wide lookback until the sweep's completion log reports `failed=0`, then remove it. Do not use `buzz-admin reconcile-channels` for this repair: it visits only the newest 1,000 channels of one community.
