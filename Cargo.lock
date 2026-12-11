@@ -2012,6 +2012,7 @@ dependencies = [
  "base64 0.22.1",
  "buzz-core",
  "buzz-sdk",
+ "buzz-webhook-gateway",
  "buzz-ws-client",
  "cel",
  "chrono",
