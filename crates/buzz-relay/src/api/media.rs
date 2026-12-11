@@ -1423,8 +1423,9 @@ impl<'a> Original<'a> {
         if !variant.serves_original_for_animation() {
             return Ok(true);
         }
-        // Enough to read the WebP header's animation flag.
-        let head = storage.get_range(&self.key, 0, 31).await?;
+        // Reaches a WebP's animation flag, and a PNG's `acTL` past the small
+        // chunks allowed before its image data.
+        let head = storage.get_range(&self.key, 0, 64 * 1024 - 1).await?;
         Ok(!is_animated(&head, &self.meta.mime_type))
     }
 }
@@ -1446,7 +1447,7 @@ async fn build_variant(
     {
         return Ok(false);
     }
-    let Ok(_permit) = VARIANT_BUILDS.try_acquire() else {
+    let Ok(permit) = VARIANT_BUILDS.try_acquire() else {
         // Shipped clients move on to `.thumb.jpg`, then initials, only after
         // a 404. Newer variants ask clients to retry rather than fetch the
         // original.
@@ -1457,25 +1458,33 @@ async fn build_variant(
         };
     };
     let body = bytes::Bytes::from(storage.get(&original.key).await?);
-    let (sha256, meta) = (original.sha256, &original.meta);
-    let built = if variant.is_thumb() {
-        buzz_media::upload::store_image_thumbnails(
-            storage,
-            &state.config.media,
-            sha256,
-            body,
-            &meta.mime_type,
-            &meta.ext,
-        )
-        .await
-        .map(drop)
-    } else {
-        buzz_media::upload::store_variant(storage, sha256, variant, body, &meta.mime_type).await
-    };
-    if let Err(e) = &built {
-        tracing::warn!(sha256, variant = variant.name, error = %e, "variant build failed");
-    }
-    Ok(built.is_ok())
+    let (storage, config) = (Arc::clone(storage), Arc::clone(&state.config));
+    let (sha256, meta) = (original.sha256.to_owned(), original.meta.clone());
+    // The build runs on even if the request goes away, so it keeps its slot
+    // until the work is done.
+    let build = tokio::spawn(async move {
+        let _permit = permit;
+        let built = if variant.is_thumb() {
+            buzz_media::upload::store_image_thumbnails(
+                &storage,
+                &config.media,
+                &sha256,
+                body,
+                &meta.mime_type,
+                &meta.ext,
+            )
+            .await
+            .map(drop)
+        } else {
+            buzz_media::upload::store_variant(&storage, &sha256, variant, body, &meta.mime_type)
+                .await
+        };
+        if let Err(e) = &built {
+            tracing::warn!(sha256, variant = variant.name, error = %e, "variant build failed");
+        }
+        built.is_ok()
+    });
+    Ok(build.await.unwrap_or(false))
 }
 
 /// A fixed access-log code for a rejected Blossom proof.

@@ -31,13 +31,14 @@ pub(crate) fn encode(
     encoder.finish(timestamp)
 }
 
-// SAFETY, for every block below: each libwebp object is initialised by its own
-// init function before use, frame buffers outlive each call that reads them,
+// SAFETY, for every block below: each libwebp object starts zeroed, since
+// init functions skip padding and reserved fields, and is initialised by its
+// own init function before use, frame buffers outlive each call that reads them,
 // and every allocation is released on all paths through `Encoder`'s Drop,
 // `WebPPictureFree` and `WebPDataClear`.
 
 fn frame_config(quality: f32) -> Result<WebPConfig, MediaError> {
-    let mut config = std::mem::MaybeUninit::<WebPConfig>::uninit();
+    let mut config = std::mem::MaybeUninit::<WebPConfig>::zeroed();
     // SAFETY: see above.
     unsafe {
         let ok = WebPConfigInitInternal(
@@ -66,7 +67,7 @@ struct Encoder {
 impl Encoder {
     fn new((width, height): (u32, u32), loop_count: i32) -> Result<Self, MediaError> {
         let (width, height) = (to_int(width)?, to_int(height)?);
-        let mut options = std::mem::MaybeUninit::<WebPAnimEncoderOptions>::uninit();
+        let mut options = std::mem::MaybeUninit::<WebPAnimEncoderOptions>::zeroed();
         // SAFETY: see above.
         unsafe {
             if WebPAnimEncoderOptionsInitInternal(options.as_mut_ptr(), WEBP_MUX_ABI_VERSION as _)
@@ -96,7 +97,7 @@ impl Encoder {
         if frame.dimensions() != (self.width as u32, self.height as u32) {
             return Err(MediaError::Internal);
         }
-        let mut picture = std::mem::MaybeUninit::<WebPPicture>::uninit();
+        let mut picture = std::mem::MaybeUninit::<WebPPicture>::zeroed();
         // SAFETY: see above.
         unsafe {
             if WebPPictureInitInternal(picture.as_mut_ptr(), WEBP_ENCODER_ABI_VERSION as _) == 0 {
@@ -120,7 +121,7 @@ impl Encoder {
 
     /// Close the last frame at `end` ms, its real end, and assemble the file.
     fn finish(self, end: i32) -> Result<Vec<u8>, MediaError> {
-        let mut data = std::mem::MaybeUninit::<WebPData>::uninit();
+        let mut data = std::mem::MaybeUninit::<WebPData>::zeroed();
         // SAFETY: see above.
         unsafe {
             if WebPAnimEncoderAdd(self.ptr, std::ptr::null_mut(), end, std::ptr::null()) == 0

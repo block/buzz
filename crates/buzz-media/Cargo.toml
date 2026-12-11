@@ -38,4 +38,5 @@ futures-core = "0.3"
 quick-xml = { version = "0.38", features = ["serialize"] }
 
 [dev-dependencies]
+png = "0.18"
 tokio = { workspace = true, features = ["test-util"] }

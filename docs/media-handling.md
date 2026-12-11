@@ -78,8 +78,9 @@ time. A request that finds both slots busy gets:
 - **Animated sources keep their original at medium and large.** Resizing
   long animations costs seconds of CPU and hundreds of MB per file, and the
   result is still several MB. Video is the better format for large
-  animations. Every GIF counts as animated, and a WebP does when its header
-  says so. APNG is treated as a still.
+  animations. Every GIF counts as animated, a WebP does when its header
+  says so, and a PNG does when an `acTL` chunk comes before its image data
+  (APNG).
 
 ### Emoji variant
 
@@ -104,6 +105,9 @@ size is not a useful cap: a 334 KB GIF can decode to 200 million pixels.
 
 ## Loading media in clients
 
+- **Publish the original URL.** Events keep `{sha256}.{ext}`, and clients
+  derive variant URLs only when loading. The relay recognises media in
+  events by the original and thumbnail URLs, not other variants.
 - **Use the smallest variant that covers the drawn size** × the device pixel
   ratio. Where the browser picks, list medium and large in `srcset` with
   their widths. Use emoji for custom emoji and the thumbnail for avatars.

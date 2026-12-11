@@ -4,9 +4,10 @@
 use std::io::Cursor;
 
 use image::codecs::gif::GifDecoder;
+use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::metadata::LoopCount;
-use image::{AnimationDecoder, DynamicImage, ImageDecoder as _, ImageFormat, RgbaImage};
+use image::{AnimationDecoder, DynamicImage, Frames, ImageDecoder as _, ImageFormat, RgbaImage};
 
 use crate::config::MediaConfig;
 use crate::error::MediaError;
@@ -152,8 +153,25 @@ pub fn is_animated(bytes: &[u8], mime: &str) -> bool {
         "image/webp" => {
             bytes.get(12..16) == Some(b"VP8X") && bytes.get(20).is_some_and(|f| f & 2 != 0)
         }
+        "image/png" => is_apng(bytes),
         _ => false,
     }
+}
+
+/// An APNG declares its animation in an `acTL` chunk before the first `IDAT`.
+/// A prefix that ends before either counts as a still.
+fn is_apng(bytes: &[u8]) -> bool {
+    let mut at = 8; // past the signature
+    while let Some(header) = bytes.get(at..).and_then(|rest| rest.get(..8)) {
+        match &header[4..] {
+            b"acTL" => return true,
+            b"IDAT" => return false,
+            _ => {}
+        }
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        at = at.saturating_add(12 + len as usize);
+    }
+    false
 }
 
 /// Generate an image's metadata and its thumbnails, the variants stored at
@@ -210,7 +228,8 @@ pub fn generate_variant_sync(
 ) -> Result<Vec<u8>, MediaError> {
     crate::validation::check_image_pixels(bytes)?;
     if variant == EMOJI && is_animated(bytes, mime) {
-        if let Some(webp) = animated_emoji(bytes, mime, EMOJI_CAP)? {
+        // An animation that fails partway still has a usable first frame.
+        if let Ok(Some(webp)) = animated_emoji(bytes, mime, EMOJI_CAP) {
             return Ok(webp);
         }
     }
@@ -228,15 +247,7 @@ fn animated_emoji(
     mime: &str,
     mut cap: FrameCap,
 ) -> Result<Option<Vec<u8>>, MediaError> {
-    let (frames, loops) = if mime == "image/gif" {
-        let decoder = GifDecoder::new(Cursor::new(bytes))?;
-        let loops = decoder.loop_count();
-        (decoder.into_frames(), loops)
-    } else {
-        let decoder = WebPDecoder::new(Cursor::new(bytes))?;
-        let loops = decoder.loop_count();
-        (decoder.into_frames(), loops)
-    };
+    let (frames, loops) = frames(bytes, mime)?;
     let mut resized = Vec::new();
     for frame in frames {
         let frame = frame?;
@@ -255,6 +266,19 @@ fn animated_emoji(
         LoopCount::Finite(n) => i32::try_from(n.get()).unwrap_or(0),
     };
     crate::animated_webp::encode(&resized, loop_count, WEBP_QUALITY).map(Some)
+}
+
+fn frames<'a>(bytes: &'a [u8], mime: &str) -> Result<(Frames<'a>, LoopCount), MediaError> {
+    fn split<'a>(decoder: impl AnimationDecoder<'a>) -> (Frames<'a>, LoopCount) {
+        let loops = decoder.loop_count();
+        (decoder.into_frames(), loops)
+    }
+    let cursor = Cursor::new(bytes);
+    Ok(match mime {
+        "image/gif" => split(GifDecoder::new(cursor)?),
+        "image/png" => split(PngDecoder::new(cursor)?.apng()?),
+        _ => split(WebPDecoder::new(cursor)?),
+    })
 }
 
 /// How long `frame` shows, in milliseconds. Browsers play GIF delays of 10 ms
@@ -373,6 +397,23 @@ mod tests {
         bytes
     }
 
+    /// A looping APNG whose frames last `delays` milliseconds.
+    fn apng(size: u32, delays: &[u16]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, size, size);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_animated(delays.len() as u32, 0).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        for (i, ms) in delays.iter().enumerate() {
+            let shade = (i * 60) as u8;
+            let pixels = [shade, 0, 0, 255].repeat((size * size) as usize);
+            writer.set_frame_delay(*ms, 1000).unwrap();
+            writer.write_image_data(&pixels).unwrap();
+        }
+        writer.finish().unwrap();
+        bytes
+    }
+
     fn sizes(variants: &VariantBytes) -> Vec<(&str, &str, (u32, u32))> {
         variants
             .iter()
@@ -470,6 +511,52 @@ mod tests {
         assert!(animated(pixels, 3));
         assert!(!animated(pixels - 1, 3));
         assert!(!animated(pixels, 2));
+    }
+
+    #[test]
+    fn an_emoji_over_500_frames_is_a_still() {
+        let webp = generate_variant_sync(&gif(129, &[50; 501]), "image/gif", EMOJI).unwrap();
+        assert!(!is_animated(&webp, "image/webp"));
+    }
+
+    #[test]
+    fn an_animation_that_fails_partway_becomes_a_still_emoji() {
+        let mut bytes = gif(256, &[50, 50, 50]);
+        bytes.truncate(bytes.len() - 20);
+        let webp = generate_variant_sync(&bytes, "image/gif", EMOJI).unwrap();
+        assert!(!is_animated(&webp, "image/webp"));
+        let img = image::load_from_memory(&webp).unwrap();
+        assert_eq!((img.width(), img.height()), (128, 128));
+    }
+
+    #[test]
+    fn an_animated_png_emoji_keeps_its_frames() {
+        let bytes = apng(256, &[40, 80, 120]);
+        assert!(is_animated(&bytes, "image/png"));
+        let webp = generate_variant_sync(&bytes, "image/png", EMOJI).unwrap();
+        let (delays, loops) = webp_frames(&webp);
+        assert_eq!(delays, [40, 80, 120]);
+        assert!(matches!(loops, LoopCount::Infinite));
+    }
+
+    #[test]
+    fn a_png_is_animated_only_with_actl_before_its_image_data() {
+        let chunk = |kind: &[u8], len: u32| {
+            [&len.to_be_bytes()[..], kind, &vec![0; len as usize + 4]].concat()
+        };
+        let png = |chunks: &[Vec<u8>]| [b"\x89PNG\r\n\x1a\n".to_vec(), chunks.concat()].concat();
+        let (ihdr, actl, idat) = (chunk(b"IHDR", 13), chunk(b"acTL", 8), chunk(b"IDAT", 2));
+        let text = chunk(b"tEXt", 3000);
+        assert!(is_animated(
+            &png(&[ihdr.clone(), text.clone(), actl.clone(), idat.clone()]),
+            "image/png"
+        ));
+        assert!(!is_animated(
+            &png(&[ihdr.clone(), idat.clone(), actl.clone()]),
+            "image/png"
+        ));
+        assert!(!is_animated(&png(&[ihdr.clone(), text])[..64], "image/png"));
+        assert!(!is_animated(&still(64, 64, ImageFormat::Png), "image/png"));
     }
 
     #[test]

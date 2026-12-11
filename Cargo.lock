@@ -1628,6 +1628,7 @@ dependencies = [
  "libwebp-sys",
  "mp4",
  "nostr 0.44.7",
+ "png",
  "quick-xml 0.38.4",
  "rust-s3",
  "serde",
