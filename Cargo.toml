@@ -136,7 +136,6 @@ proptest = "1"
 buzz-core = { path = "crates/buzz-core" }
 buzz-conformance = { path = "crates/buzz-conformance" }
 buzz-db = { path = "crates/buzz-db" }
-buzz-outbox = { path = "crates/buzz-outbox" }
 buzz-migration-lint = { path = "crates/buzz-migration-lint" }
 buzz-deletion = { path = "crates/buzz-deletion" }
 buzz-feature-flags = { path = "crates/buzz-feature-flags" }
