@@ -2214,7 +2214,7 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
 
     // The relay resolves ancestry before opening this transaction. A bulk
     // deletion may commit while that write waits for community admission.
-    // Recheck the resolved parent under the shared deletion lock so a stale
+    // Recheck the resolved parent in the admitted transaction so a stale
     // resolution cannot insert a reply after its parent was physically erased.
     if let Some(meta) = &thread_meta {
         if let (Some(parent), Some(created)) = (meta.parent_event_id, meta.parent_event_created_at)

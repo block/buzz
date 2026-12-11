@@ -37,6 +37,41 @@ pub const REDIS_STORE_NAME: &str = "redis";
 /// Owner acknowledgement contract accepted by the first self-serve deletion API.
 pub const OWNER_DELETION_ACKNOWLEDGEMENT_VERSION: i32 = 1;
 
+/// Longest a community write transaction may stay open before its commit is
+/// refused.
+///
+/// Write admission is a plain read of the community's lifecycle flag, with no
+/// lock. A deletion flips the flag and then waits, on the database, until
+/// every transaction that began before the flip has ended (see
+/// [`DeletionStore::pre_fence_writers`]). This limit is what makes that wait
+/// finish: a writer that read the flag as active is either committed or
+/// refused by [`WriteAdmission::commit`] within the limit, never committed
+/// after it. The age is measured from the transaction's start on the server,
+/// so a transaction that did other work before it was admitted is not given
+/// more time.
+pub const WRITE_TRANSACTION_LIMIT: Duration = Duration::from_secs(60);
+
+/// Longest an admitted transaction may sit idle before Postgres ends the
+/// session.
+///
+/// Every admission runs `SET LOCAL idle_in_transaction_session_timeout` to
+/// the smaller of this and the session's own setting, so a client that stops
+/// between its last age check and `COMMIT` (a paused pod) cannot keep the
+/// transaction open however the deployment configured the session timeout.
+pub const WRITE_IDLE_BOUND: Duration = Duration::from_secs(60);
+
+/// How long a deletion attempt waits for transactions that began before the
+/// fence to end, before it gives up and retries later.
+///
+/// Not a safety bound: the executor never proceeds on time alone. It is the
+/// longest a writer admitted before the fence can stay open: the write limit,
+/// plus the idle bound, plus one statement at the statement timeout ceiling.
+pub const FENCE_DRAIN_BUDGET: Duration = Duration::from_millis(
+    WRITE_TRANSACTION_LIMIT.as_millis() as u64
+        + WRITE_IDLE_BOUND.as_millis() as u64
+        + crate::runtime::MAX_STATEMENT_TIMEOUT_MS,
+);
+
 /// Deployment-global advisory-lock key serializing schema migration with
 /// destructive deletion.
 ///
@@ -51,13 +86,15 @@ pub const OWNER_DELETION_ACKNOWLEDGEMENT_VERSION: i32 = 1;
 /// against replicas still holding the old key during a rolling deploy.
 pub const SCHEMA_DESTRUCTION_LOCK_KEY: i64 = 0x62757a7a64656c31;
 
-/// Name of one community's deletion advisory lock; lock it with
+/// Name of the community deletion advisory lock; lock it with
 /// `hashtextextended($1, 0)`.
 ///
-/// Deletion takes the lock exclusively and community writers take it shared.
-/// The bytes are permanent: operator repair scripts build the same key
-/// (`docs/database.md`), and a replica holding an older key during a rolling
-/// deploy would stop excluding deletion.
+/// Community writers no longer take this lock: write admission is a plain read
+/// of the community's lifecycle flag (see [`WriteAdmission`]), and the
+/// lifecycle transitions serialize on the `communities` row. Only the
+/// user-deletion cleanup batches still take it, exclusively; the bytes are
+/// permanent because operator repair scripts and an older replica built the
+/// same key.
 pub fn community_deletion_lock_key(community: CommunityId) -> String {
     format!("buzz-community-deletion:{}", community.as_uuid())
 }
@@ -1693,7 +1730,6 @@ impl DeletionStore {
         let frozen = serde_json::to_value(inventory)?;
         let mut tx = self.pool.begin().await?;
 
-        lock_community_deletion_shared(&mut tx, token.community_id).await?;
         let community = sqlx::query(
             "SELECT archived_at, deletion_state, deleted_at FROM communities \
              WHERE id = $1 FOR UPDATE",
@@ -2020,10 +2056,13 @@ impl DeletionStore {
     /// This is the irreversible fail-closed point: a request intentionally has
     /// no automatic unquiesce/unblock transition after operator approval.
     ///
-    /// The transition takes the same exclusive advisory lock as serving lease
-    /// acquisition, so after commit no newer external effect can be admitted.
-    /// Already-acquired leases remain renewable, verifiable, and releasable so
-    /// admitted remote effects retain their exclusion proof until completion.
+    /// The transition flips the community's lifecycle flag under the community
+    /// row lock, so after commit no newer write or serving lease is admitted. It
+    /// does not wait for writers already admitted: the executor waits for them,
+    /// on the database, before it enumerates or destroys anything
+    /// ([`DeletionStore::pre_fence_writers`]). Already-acquired leases remain renewable,
+    /// verifiable, and releasable so admitted remote effects retain their
+    /// exclusion proof until completion.
     pub async fn begin_quiescing(&self, token: &LeaseToken) -> Result<()> {
         let (mut tx, transaction_timer) = crate::observability::begin_transaction(
             &self.pool,
@@ -2032,9 +2071,6 @@ impl DeletionStore {
         .await?;
         transaction_timer
             .observe(async {
-                verify_lease(&mut tx, token, DeletionStage::Approved).await?;
-                lock_community_deletion(&mut tx, token.community_id).await?;
-                verify_lease(&mut tx, token, DeletionStage::Approved).await?;
                 let community = lock_community_lifecycle(&mut tx, token.community_id).await?;
                 verify_lease(&mut tx, token, DeletionStage::Approved).await?;
                 sqlx::query(
@@ -2076,8 +2112,7 @@ impl DeletionStore {
         .await?;
         transaction_timer
             .observe(async {
-                verify_lease(&mut tx, token, DeletionStage::Approved).await?;
-                lock_community_deletion(&mut tx, token.community_id).await?;
+                let community = lock_community_lifecycle(&mut tx, token.community_id).await?;
                 verify_lease(&mut tx, token, DeletionStage::Approved).await?;
                 let active_serving_writes = sqlx::query(
                     "SELECT count(*)::BIGINT AS active_count, \
@@ -2096,7 +2131,6 @@ impl DeletionStore {
                         operations: active_serving_writes.try_get("operations")?,
                     });
                 }
-                let community = lock_community_lifecycle(&mut tx, token.community_id).await?;
                 let generation = transition_community(
                     &mut tx,
                     token.community_id,
@@ -2116,7 +2150,7 @@ impl DeletionStore {
                     &mut tx,
                     token,
                     DeletionStage::Approved,
-                    "activate_fence",
+                    FENCE_CHECKPOINT_UNIT,
                     serde_json::json!({"fence_generation": generation}),
                 )
                 .await?;
@@ -2377,7 +2411,45 @@ impl DeletionStore {
         ))
     }
 
+    /// Sample the cutoff for one drain attempt: the database clock, read by its
+    /// own statement after the fence transaction has committed.
+    ///
+    /// Every writer that could have read the flag as active began before this
+    /// instant, because the fence (and the quiesce before it) had committed by
+    /// the time the statement ran. Do not use the fence checkpoint's
+    /// `completed_at` instead: it is the fence transaction's `now()`, its
+    /// start, and a transaction that began between that start and the commit
+    /// could still have been admitted. Sample again on every attempt and never
+    /// store it; a later cutoff is always safe.
+    pub async fn sample_drain_cutoff(&self, token: &LeaseToken) -> Result<DrainCutoff> {
+        let generation = require_fence_generation(token)?;
+        {
+            let mut tx = self.pool.begin().await?;
+            verify_lease_and_fence(&mut tx, token, DeletionStage::Fenced, generation).await?;
+            tx.commit().await?;
+        }
+        let at: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(DrainCutoff(at))
+    }
+
+    /// The open transactions in this database that began before `cutoff`.
+    ///
+    /// Drained when [`WriterDrain::is_drained`]. See
+    /// [`pre_fence_writers_on`] for what counts and why it fails closed.
+    pub async fn pre_fence_writers(&self, cutoff: &DrainCutoff) -> Result<WriterDrain> {
+        let mut connection = self.pool.acquire().await?;
+        pre_fence_writers_on(&mut connection, cutoff).await
+    }
+
     /// Return whether all pre-fence external side-effect leases have expired or released.
+    ///
+    /// A lease acquisition or renewal that raced the quiesce can still commit
+    /// after the fence counted leases; the writer drain
+    /// ([`DeletionStore::pre_fence_writers`]) has to finish first for this to
+    /// be final, and the holder of such a lease fails
+    /// `verify_serving_write_lease` because the fence generation changed.
     pub async fn serving_writes_drained(&self, community: CommunityId) -> Result<bool> {
         sqlx::query_scalar(
             "SELECT NOT EXISTS(SELECT 1 FROM community_serving_write_leases \
@@ -2389,11 +2461,18 @@ impl DeletionStore {
         .map_err(Into::into)
     }
 
-    /// Verify fence ownership and record that serving writes drained.
-    pub async fn mark_drained(&self, token: &LeaseToken) -> Result<()> {
+    /// Verify fence ownership and record that writes drained.
+    ///
+    /// Rechecks, in the same transaction, that no transaction that began before
+    /// `cutoff` is still open (see [`DeletionStore::sample_drain_cutoff`]).
+    pub async fn mark_drained(&self, token: &LeaseToken, cutoff: &DrainCutoff) -> Result<()> {
         let generation = require_fence_generation(token)?;
         let mut tx = self.pool.begin().await?;
         verify_lease_and_fence(&mut tx, token, DeletionStage::Fenced, generation).await?;
+        let writers = pre_fence_writers_on(&mut tx, cutoff).await?;
+        if !writers.is_drained() {
+            return Err(DbError::WritersNotDrained(writers.refusal()));
+        }
         let active_serving_writes: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM community_serving_write_leases \
              WHERE community_id = $1 AND lease_until >= now())",
@@ -2424,6 +2503,25 @@ impl DeletionStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Sample a cutoff and mark the request drained, waiting for transactions
+    /// of concurrently running tests that began first. Tests only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn mark_drained_for_tests(&self, token: &LeaseToken) -> Result<()> {
+        let cutoff = self.sample_drain_cutoff(token).await?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            match self.mark_drained(token, &cutoff).await {
+                Err(DbError::WritersNotDrained(message))
+                    if message.contains("have not drained")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Mark storage binding removal after adapter verification.
@@ -2550,7 +2648,9 @@ impl DeletionStore {
         }
 
         let mut tx = self.begin_purge_batch(token, generation, &skipped).await?;
-        let community = lock_community_lifecycle(&mut tx, token.community_id).await?;
+        let community =
+            lock_community_lifecycle_with(&mut tx, token.community_id, LifecycleLock::Update)
+                .await?;
         // Feedback is recorded without the fence, so a row can name the
         // community after its unit finished. Logical verification skips the
         // provenance tables, so check them here and let the retry clear it.
@@ -3101,10 +3201,9 @@ impl DeletionStore {
         .await?
         .map(CommunityId::from_uuid)
         .ok_or_else(|| DbError::NotFound(format!("community deletion {request_id}")))?;
-        // Quiesce, fence, and abort take the community advisory lock before any
-        // row lock, then the community row before the request row. Inverting
-        // either order lets abort and those executor transitions deadlock.
-        lock_community_deletion(&mut tx, community_id).await?;
+        // Quiesce, fence, and abort lock the community row before the request
+        // row. Inverting that order lets abort and those executor transitions
+        // deadlock.
         let community = lock_community_lifecycle(&mut tx, community_id).await?;
         let row = sqlx::query("SELECT * FROM community_deletion_requests WHERE id = $1 FOR UPDATE")
             .bind(request_id)
@@ -3369,29 +3468,30 @@ impl DeletionStore {
         Ok(())
     }
 
-    /// Take the shared community deletion lock inside an existing transaction.
+    /// Admit a write inside an existing transaction.
     ///
     /// See `guard_community_write`.
     pub async fn guard_transaction(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         community: CommunityId,
-    ) -> Result<()> {
+    ) -> Result<WriteAdmission> {
         guard_community_write(tx, community).await
     }
 
-    /// Take the shared community deletion lock inside an existing transaction
-    /// and authorize a final mutation under an already-admitted serving lease.
+    /// Authorize a final mutation inside an existing transaction under an
+    /// already-admitted serving lease.
     ///
     /// The lease is checked in the same transaction as the mutation. During
     /// quiescing, only this exact unexpired lease and fence generation may
     /// finish; active communities continue to accept the admitted write too.
+    /// Like [`Self::guard_transaction`], it returns the [`WriteAdmission`] that
+    /// bounds the transaction.
     pub async fn guard_transaction_with_serving_lease(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         lease: &ServingWriteLease,
-    ) -> Result<()> {
-        lock_community_deletion_shared(tx, lease.community_id).await?;
+    ) -> Result<WriteAdmission> {
         let valid: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM community_serving_write_leases lease \
              JOIN communities community ON community.id = lease.community_id \
@@ -3428,7 +3528,7 @@ impl DeletionStore {
         .bind(lease.fence_generation.to_string())
         .execute(&mut **tx)
         .await?;
-        Ok(())
+        WriteAdmission::of_open_transaction(tx).await
     }
 
     /// Run one serving-lease SQL operation within `budget`, checkout included.
@@ -3464,9 +3564,11 @@ impl DeletionStore {
 
     /// Acquire a durable, expiring lease for an external serving side effect.
     ///
-    /// The short transaction shares the same advisory lock as the destructive
-    /// fence. The fence therefore orders after all acquisitions that began
-    /// first, changes lifecycle state, then refuses every later acquisition.
+    /// The short transaction reads the lifecycle flag like any write. An
+    /// acquisition that raced the quiesce may still commit after the fence
+    /// counted leases; the writer drain and the post-drain
+    /// [`DeletionStore::serving_writes_drained`] check see it, and its holder
+    /// fails `verify_serving_write_lease` because the fence generation changed.
     pub async fn acquire_serving_write_lease(
         &self,
         community: CommunityId,
@@ -3495,10 +3597,9 @@ impl DeletionStore {
         let lease_seconds = i64::try_from(lease_duration.as_secs()).unwrap_or(i64::MAX);
         self.bounded_serving_lease_sql(SERVING_WRITE_LEASE_SQL_TIMEOUT, async |connection| {
             let mut tx = serving_lease_transaction(connection).await?;
-            // Admit under the same shared lock as ordinary serving writes.
-            // The lease INSERT remains in this transaction and rechecks active
-            // state after admission, so a fence cannot interleave.
-            guard_community_write(&mut tx, community).await?;
+            // Admit like ordinary serving writes. The lease INSERT rechecks
+            // active state in its own statement.
+            let admission = guard_community_write(&mut tx, community).await?;
             let row = sqlx::query(
                 "INSERT INTO community_serving_write_leases \
              (community_id, operation, owner, fence_generation, lease_until, actor_pubkey) \
@@ -3527,7 +3628,7 @@ impl DeletionStore {
                 fence_generation: row.try_get("fence_generation")?,
                 lease_until: row.try_get("lease_until")?,
             };
-            tx.commit().await?;
+            admission.commit(tx).await?;
             Ok(lease)
         })
         .await
@@ -3553,7 +3654,7 @@ impl DeletionStore {
         )
         .await?;
         let mut tx = sqlx::Transaction::begin(connection, None).await?;
-        lock_community_deletion_shared(&mut tx, lease.community_id).await?;
+        let admission = WriteAdmission::of_open_transaction(&mut tx).await?;
         let lease_until: Option<DateTime<Utc>> = sqlx::query_scalar(
             "UPDATE community_serving_write_leases lease \
              SET lease_until = now() + make_interval(secs => $6), heartbeat_at = now() \
@@ -3578,7 +3679,7 @@ impl DeletionStore {
         let lease_until = lease_until.ok_or_else(|| {
             DbError::AccessDenied(format!("stale serving write lease {}", lease.id))
         })?;
-        tx.commit().await?;
+        admission.commit(tx).await?;
         lease.lease_until = lease_until;
         Ok(())
     }
@@ -3614,7 +3715,6 @@ impl DeletionStore {
     pub async fn verify_serving_write_lease(&self, lease: &ServingWriteLease) -> Result<()> {
         self.bounded_serving_lease_sql(SERVING_WRITE_LEASE_SQL_TIMEOUT, async |connection| {
             let mut tx = serving_lease_transaction(connection).await?;
-            lock_community_deletion_shared(&mut tx, lease.community_id).await?;
             let valid: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM community_serving_write_leases lease \
              JOIN communities community ON community.id = lease.community_id \
@@ -3762,24 +3862,16 @@ async fn guard_manifest_chunk_write(
     Ok(())
 }
 
-async fn lock_community_deletion(
-    tx: &mut Transaction<'_, Postgres>,
-    community: CommunityId,
-) -> Result<()> {
-    crate::observability::observe_advisory_lock(
-        crate::observability::LockType::Deletion,
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(community_deletion_lock_key(community))
-            .execute(&mut **tx),
-    )
-    .await?;
-    Ok(())
-}
-
-/// The lifecycle row is locked `FOR UPDATE` in the caller's transaction.
-/// Quiesce, fence, and abort also hold the community deletion advisory lock.
-/// `purge_postgres` does not; its tombstone transition fails if a concurrent
-/// abort won the row lock and changed the lifecycle state.
+/// The lifecycle row is locked in the caller's transaction. Quiesce, fence,
+/// abort and the tombstone serialize on that row lock, the community row
+/// before the request row. A tombstone that loses the lock to a concurrent
+/// abort fails its state-checked transition.
+///
+/// Quiesce, fence and abort lock it `FOR NO KEY UPDATE` on purpose: they run
+/// while writers are in flight and must not wait for, or deadlock with, the
+/// `FOR KEY SHARE` that reference checks of those writers take. The tombstone
+/// runs after the write drain and locks it `FOR UPDATE`, so it also waits for
+/// writers that recorded a reference to the community without admission.
 struct CommunityLifecycle {
     state: String,
     generation: i64,
@@ -3798,18 +3890,42 @@ enum CommunityTransition {
     },
 }
 
+/// Whether the lifecycle lock waits for writers' `FOR KEY SHARE` locks.
+#[derive(Clone, Copy)]
+enum LifecycleLock {
+    /// `FOR NO KEY UPDATE`: does not wait for in-flight writers.
+    NoKeyUpdate,
+    /// `FOR UPDATE`: waits for them. Only for after the write drain.
+    Update,
+}
+
 async fn lock_community_lifecycle(
     tx: &mut Transaction<'_, Postgres>,
     community: CommunityId,
 ) -> Result<CommunityLifecycle> {
-    let row = sqlx::query(
-        "SELECT deletion_state, deletion_fence_generation, deleted_at, archived_at \
-         FROM communities WHERE id = $1 FOR UPDATE",
-    )
-    .bind(community.as_uuid())
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(|| DbError::DeletionSafety(format!("community {community} is missing")))?;
+    lock_community_lifecycle_with(tx, community, LifecycleLock::NoKeyUpdate).await
+}
+
+async fn lock_community_lifecycle_with(
+    tx: &mut Transaction<'_, Postgres>,
+    community: CommunityId,
+    mode: LifecycleLock,
+) -> Result<CommunityLifecycle> {
+    let query = match mode {
+        LifecycleLock::NoKeyUpdate => {
+            "SELECT deletion_state, deletion_fence_generation, deleted_at, archived_at \
+             FROM communities WHERE id = $1 FOR NO KEY UPDATE"
+        }
+        LifecycleLock::Update => {
+            "SELECT deletion_state, deletion_fence_generation, deleted_at, archived_at \
+             FROM communities WHERE id = $1 FOR UPDATE"
+        }
+    };
+    let row = sqlx::query(query)
+        .bind(community.as_uuid())
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| DbError::DeletionSafety(format!("community {community} is missing")))?;
     Ok(CommunityLifecycle {
         state: row.try_get("deletion_state")?,
         generation: row.try_get("deletion_fence_generation")?,
@@ -3817,6 +3933,177 @@ async fn lock_community_lifecycle(
         archived_at: row.try_get("archived_at")?,
     })
 }
+
+/// The cutoff of one drain attempt. See [`DeletionStore::sample_drain_cutoff`].
+#[derive(Debug, Clone, Copy)]
+pub struct DrainCutoff(DateTime<Utc>);
+
+impl DrainCutoff {
+    /// The sampled database time.
+    pub fn at(&self) -> DateTime<Utc> {
+        self.0
+    }
+
+    /// Sample the database clock, by a statement of its own, for a barrier
+    /// that is not a deletion's. Whatever must be visible to every
+    /// transaction that begins later has to have committed before this runs.
+    pub(crate) async fn sample(conn: &mut PgConnection) -> Result<Self> {
+        Ok(Self(
+            sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(conn)
+                .await?,
+        ))
+    }
+}
+
+/// The longest-open transaction that began before a drain cutoff.
+#[derive(Debug, Clone)]
+pub struct OldestWriter {
+    /// Backend process id.
+    pub pid: i32,
+    /// Database role of the session, when visible.
+    pub role: Option<String>,
+    /// When its transaction began.
+    pub xact_start: DateTime<Utc>,
+}
+
+/// What stands between a deletion and the end of the writer drain.
+#[derive(Debug, Clone)]
+pub struct WriterDrain {
+    /// Client transactions in this database that began before the cutoff and
+    /// have not finished (a transaction stays visible until its `COMMIT` or
+    /// rollback completes, so a commit stalled on a WAL flush counts).
+    pub open: i64,
+    /// Other client backends in this database whose transaction state the
+    /// probing role cannot read. They are unproven, so they block.
+    pub masked: i64,
+    /// Prepared transactions in this database. No supported writer prepares.
+    pub prepared: i64,
+    /// The oldest of the `open` transactions.
+    pub oldest: Option<OldestWriter>,
+    /// The role that probed.
+    pub probe_role: String,
+    /// Whether the probe role holds `pg_read_all_stats`.
+    pub reads_all_stats: bool,
+}
+
+impl WriterDrain {
+    /// Every writer admitted before the cutoff has finished.
+    pub fn is_drained(&self) -> bool {
+        self.open == 0 && self.masked == 0 && self.prepared == 0
+    }
+
+    /// Whether the probing role lacks the privilege needed to see other roles'
+    /// sessions, so the drain can never be proven.
+    pub fn missing_privilege(&self) -> Option<&'static str> {
+        (self.masked > 0 && !self.reads_all_stats).then_some("pg_read_all_stats")
+    }
+
+    /// Why the drain is not finished, naming the privilege when that is the
+    /// reason.
+    pub fn refusal(&self) -> String {
+        if let Some(privilege) = self.missing_privilege() {
+            return format!(
+                "transactions that began before the cutoff cannot be proven drained: role {} cannot read {} other session(s) in pg_stat_activity; grant {privilege} (or pg_monitor) to it",
+                self.probe_role, self.masked
+            );
+        }
+        if self.masked > 0 {
+            return format!(
+                "transactions that began before the cutoff cannot be proven drained: {} session(s) report no transaction state to role {}",
+                self.masked, self.probe_role
+            );
+        }
+        if self.prepared > 0 {
+            return format!(
+                "transactions that began before the cutoff have not drained: {} prepared transaction(s) in this database",
+                self.prepared
+            );
+        }
+        match &self.oldest {
+            Some(oldest) => format!(
+                "transactions that began before the cutoff have not drained: {} open transaction(s), oldest pid {} (role {}) since {}",
+                self.open,
+                oldest.pid,
+                oldest.role.as_deref().unwrap_or("unknown"),
+                oldest.xact_start
+            ),
+            None => format!(
+                "transactions that began before the cutoff have not drained: {} open transaction(s)",
+                self.open
+            ),
+        }
+    }
+}
+
+/// Count the client transactions in this database that began before `cutoff`
+/// and have not ended.
+///
+/// `pg_stat_activity` keeps a backend's `xact_start` until its `COMMIT` or
+/// abort has finished, so this also covers a commit Postgres received but has
+/// not completed. A writer that read the flag but has written nothing yet has
+/// no transaction id, which is why this does not use snapshot xmin.
+///
+/// Fails closed. Another role's backends show NULL backend type, state and
+/// `xact_start` unless the probing role holds `pg_read_all_stats` (or
+/// `pg_monitor`), and the time predicate would skip them silently; they are
+/// counted as `masked` instead, and a masked backend blocks the drain. Prepared transactions have
+/// left the view and block it too.
+pub(crate) async fn pre_fence_writers_on(
+    conn: &mut PgConnection,
+    cutoff: &DrainCutoff,
+) -> Result<WriterDrain> {
+    let row = sqlx::query(
+        "SELECT \
+            count(*) FILTER (WHERE backend_type = 'client backend' AND xact_start < $1)::bigint AS open, \
+            count(*) FILTER (WHERE backend_type IS NULL OR state IS NULL \
+                             OR (state <> 'idle' AND xact_start IS NULL))::bigint AS masked, \
+            (SELECT count(*) FROM pg_prepared_xacts \
+              WHERE database = current_database())::bigint AS prepared, \
+            current_user::text AS probe_role, \
+            pg_has_role(current_user, 'pg_read_all_stats', 'USAGE') AS reads_all_stats \
+         FROM pg_stat_activity \
+         WHERE datname = current_database() \
+           AND (backend_type = 'client backend' OR backend_type IS NULL) \
+           AND pid <> pg_backend_pid()",
+    )
+    .bind(cutoff.0)
+    .fetch_one(&mut *conn)
+    .await?;
+    let open: i64 = row.try_get("open")?;
+    let oldest = if open > 0 {
+        sqlx::query(
+            "SELECT pid, usename::text AS role, xact_start FROM pg_stat_activity \
+             WHERE datname = current_database() AND backend_type = 'client backend' \
+               AND pid <> pg_backend_pid() AND xact_start < $1 \
+             ORDER BY xact_start LIMIT 1",
+        )
+        .bind(cutoff.0)
+        .fetch_optional(&mut *conn)
+        .await?
+        .map(|row| -> Result<OldestWriter> {
+            Ok(OldestWriter {
+                pid: row.try_get("pid")?,
+                role: row.try_get("role")?,
+                xact_start: row.try_get("xact_start")?,
+            })
+        })
+        .transpose()?
+    } else {
+        None
+    };
+    Ok(WriterDrain {
+        open,
+        masked: row.try_get("masked")?,
+        prepared: row.try_get("prepared")?,
+        oldest,
+        probe_role: row.try_get("probe_role")?,
+        reads_all_stats: row.try_get("reads_all_stats")?,
+    })
+}
+
+/// Checkpoint unit that records when the durable fence committed.
+const FENCE_CHECKPOINT_UNIT: &str = "activate_fence";
 
 /// The sole application writer of community deletion state. The executor GUCs
 /// remain for mixed-version database guards, while this state machine rejects
@@ -3898,26 +4185,151 @@ async fn transition_community(
     Ok(generation)
 }
 
+/// SQL that bounds the idle time of the open transaction: the smaller of
+/// `$1` milliseconds and the session's own setting, where a session setting of
+/// `0` (disabled) binds `$1`. Transaction-local, so it never outlives the
+/// admitted transaction. Returns the value it set.
+macro_rules! bound_idle_sql {
+    () => {
+        "set_config('idle_in_transaction_session_timeout', \
+            LEAST(NULLIF((EXTRACT(EPOCH FROM \
+                  current_setting('idle_in_transaction_session_timeout')::interval) \
+                  * 1000)::bigint, 0), $1::bigint)::text, true)"
+    };
+}
+
+/// Proof that a transaction passed community write admission, and when that
+/// transaction started.
+///
+/// Admission is a plain read of the community's lifecycle flag, with no lock.
+/// A deletion flips the flag and then waits, on the database, for every
+/// transaction that began before the flip to end, so a write that read the
+/// flag as active finishes before anything is destroyed. That wait has to end,
+/// which is what the two bounds on an admitted transaction are for:
+/// [`WriteAdmission::commit`] refuses and rolls back a transaction older than
+/// [`WRITE_TRANSACTION_LIMIT`], and admission runs
+/// `SET LOCAL idle_in_transaction_session_timeout` to at most
+/// [`WRITE_IDLE_BOUND`], so a client that stops between its last check and
+/// `COMMIT` is disconnected by Postgres. Ending the transaction with a bare
+/// `commit()` skips the first bound, which is why the value is `#[must_use]`.
+///
+/// The age is read from the server (`clock_timestamp() - now()`, where `now()`
+/// is the transaction's start), so it counts from `BEGIN` and not from the
+/// moment of admission, and it holds under any isolation level.
+#[must_use = "end the admitted transaction with WriteAdmission::commit"]
+#[derive(Debug, Clone, Copy)]
+pub struct WriteAdmission {
+    started: std::time::Instant,
+}
+
+impl WriteAdmission {
+    /// An admission whose transaction started `age` ago.
+    fn started_ago(age: Duration) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            started: now.checked_sub(age).unwrap_or(now),
+        }
+    }
+
+    /// Measure the age of the open transaction on `conn`, bound its idle time,
+    /// and start counting from it. For a writer whose own statements check the
+    /// lifecycle flag.
+    pub(crate) async fn of_open_transaction(conn: &mut PgConnection) -> Result<Self> {
+        // scope-lint: manual: reads no table; sets a transaction-local setting and reads the clock
+        let (_, seconds): (String, f64) = sqlx::query_as(concat!(
+            "SELECT ",
+            bound_idle_sql!(),
+            ", EXTRACT(EPOCH FROM clock_timestamp() - now())::float8"
+        ))
+        .bind(idle_bound_millis())
+        .fetch_one(conn)
+        .await?;
+        Ok(Self::started_ago(
+            Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or_default(),
+        ))
+    }
+
+    /// Whether the transaction has outlived [`WRITE_TRANSACTION_LIMIT`].
+    pub fn expired(&self) -> bool {
+        self.started.elapsed() > WRITE_TRANSACTION_LIMIT
+    }
+
+    /// Refuse when the transaction has outlived [`WRITE_TRANSACTION_LIMIT`].
+    ///
+    /// The refusal is a transient I/O timeout, not [`DbError::AccessDenied`]:
+    /// the community may still be active and the caller can retry.
+    pub fn check(&self) -> Result<()> {
+        if self.expired() {
+            return Err(sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "write transaction exceeded its time limit",
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Commit `tx`, or roll it back and refuse when it is past the limit.
+    pub async fn commit(self, tx: Transaction<'_, Postgres>) -> Result<()> {
+        if let Err(error) = self.check() {
+            tx.rollback().await?;
+            return Err(error);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        test_hooks::pause_before_commit().await;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Move the start back by `by`, as if the transaction had been open that
+    /// much longer.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn aged_for_tests(mut self, by: Duration) -> Self {
+        let started = self.started.checked_sub(by).unwrap_or(self.started);
+        self.started = started;
+        self
+    }
+}
+
+/// The idle bound admission installs, in milliseconds.
+fn idle_bound_millis() -> i64 {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(bound) = test_hooks::idle_bound_override() {
+        return i64::try_from(bound.as_millis()).unwrap_or(i64::MAX);
+    }
+    i64::try_from(WRITE_IDLE_BOUND.as_millis()).unwrap_or(i64::MAX)
+}
+
 /// Admit a community write inside an existing transaction.
 ///
-/// Takes the shared community deletion lock, then requires the community to
-/// be `active` and not tombstoned. Refusal is [`DbError::AccessDenied`];
-/// a lock timeout surfaces as the underlying `55P03` database error. The
-/// lock is transaction-scoped, so commit, rollback, or a dropped transaction
-/// releases it.
+/// Reads the community's lifecycle flag and requires the community to be
+/// `active` and not tombstoned. Refusal is [`DbError::AccessDenied`]. Nothing
+/// is locked: a deletion flips the flag and then waits for every transaction
+/// that began before the flip to end, and the returned [`WriteAdmission`]
+/// refuses a commit later than [`WRITE_TRANSACTION_LIMIT`] after the
+/// transaction began. The read, the age and the idle bound
+/// ([`WRITE_IDLE_BOUND`]) come from one statement, before the transaction's
+/// first idle period, so they describe the same moment under any isolation
+/// level.
 pub(crate) async fn guard_community_write(
     tx: &mut Transaction<'_, Postgres>,
     community: CommunityId,
-) -> Result<()> {
-    lock_community_deletion_shared(tx, community).await?;
-    let state: Option<String> = sqlx::query_scalar(
-        "SELECT deletion_state FROM communities WHERE id = $1 AND deleted_at IS NULL",
-    )
+) -> Result<WriteAdmission> {
+    // scope-lint: manual: reads the one communities row by its primary key (id = $2)
+    let (state, _, age): (Option<String>, String, f64) = sqlx::query_as(concat!(
+        "SELECT (SELECT deletion_state FROM communities \
+                 WHERE id = $2 AND deleted_at IS NULL), ",
+        bound_idle_sql!(),
+        ", EXTRACT(EPOCH FROM clock_timestamp() - now())::float8"
+    ))
+    .bind(idle_bound_millis())
     .bind(community.as_uuid())
-    .fetch_optional(&mut **tx)
+    .fetch_one(&mut **tx)
     .await?;
     match state.as_deref() {
-        Some("active") => Ok(()),
+        Some("active") => Ok(WriteAdmission::started_ago(
+            Duration::try_from_secs_f64(age.max(0.0)).unwrap_or_default(),
+        )),
         Some(other) => Err(DbError::AccessDenied(format!(
             "community {community} is write-fenced ({other})"
         ))),
@@ -3927,36 +4339,55 @@ pub(crate) async fn guard_community_write(
     }
 }
 
-/// Take the shared community deletion lock before an admission read.
-///
-/// Every caller reads lifecycle state after this returns, so the transaction
-/// must be READ COMMITTED: the lock statement may pin a snapshot under
-/// REPEATABLE READ/SERIALIZABLE, and a later state read would then miss a
-/// fence committed while this transaction waited for the lock. The isolation
-/// level is read in the same statement as the lock and refused as
-/// [`DbError::AccessDenied`].
-pub(crate) async fn lock_community_deletion_shared(
-    tx: &mut Transaction<'_, Postgres>,
-    community: CommunityId,
-) -> Result<()> {
-    let (_, isolation): ((), String) = crate::observability::observe_advisory_lock(
-        crate::observability::LockType::Deletion,
-        sqlx::query_as(
-            "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0)), \
-             current_setting('transaction_isolation')",
-        )
-        .bind(community_deletion_lock_key(community))
-        .fetch_one(&mut **tx),
-    )
-    .await?;
-    if isolation != "read committed" {
-        tracing::error!(%isolation, %community, "deletion-lock admission requires read committed isolation");
-        // AccessDenied deliberately refuses writes; the log distinguishes config errors from fences.
-        return Err(DbError::AccessDenied(format!(
-            "deletion-lock admission requires read committed isolation, got {isolation}"
-        )));
+/// Test seams for the admission bounds. Task-local, so one test's override
+/// never reaches another.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_hooks {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    tokio::task_local! {
+        static IDLE_BOUND: Duration;
+        static PAUSE_BEFORE_COMMIT: Arc<tokio::sync::Notify>;
+        static AGE_AFTER_FLUSH: Duration;
     }
-    Ok(())
+
+    pub(super) fn idle_bound_override() -> Option<Duration> {
+        IDLE_BOUND.try_with(|bound| *bound).ok()
+    }
+
+    /// Run `future` with admissions installing `bound` as their idle bound.
+    pub async fn with_idle_bound<F: std::future::Future>(bound: Duration, future: F) -> F::Output {
+        IDLE_BOUND.scope(bound, future).await
+    }
+
+    /// Run `future` so every admitted commit waits on `gate` after its final
+    /// age check and before sending `COMMIT`.
+    pub async fn with_pause_before_commit<F: std::future::Future>(
+        gate: Arc<tokio::sync::Notify>,
+        future: F,
+    ) -> F::Output {
+        PAUSE_BEFORE_COMMIT.scope(gate, future).await
+    }
+
+    pub(crate) async fn pause_before_commit() {
+        if let Ok(gate) = PAUSE_BEFORE_COMMIT.try_with(Arc::clone) {
+            gate.notified().await;
+        }
+    }
+
+    /// Run `future` so a [`crate::CommunityTx`] commit finds its transaction
+    /// `by` older once its channel TTL refreshes have been flushed.
+    pub async fn with_age_after_flush<F: std::future::Future>(
+        by: Duration,
+        future: F,
+    ) -> F::Output {
+        AGE_AFTER_FLUSH.scope(by, future).await
+    }
+
+    pub(crate) fn age_after_flush() -> Option<Duration> {
+        AGE_AFTER_FLUSH.try_with(|by| *by).ok()
+    }
 }
 
 /// Take the shared schema/destruction advisory lock for the current
@@ -5306,6 +5737,8 @@ pub(crate) mod postgres_tests {
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
     use std::str::FromStr;
 
+    mod writer_drain_tests;
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn user_fences_survive_community_and_profile_deletion() {
@@ -5392,7 +5825,7 @@ pub(crate) mod postgres_tests {
             .freeze_destructive_storage_manifest(&token, &inventory.storage)
             .await
             .unwrap();
-        store.mark_drained(&token).await.unwrap();
+        store.mark_drained_for_tests(&token).await.unwrap();
         store
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await
@@ -5669,12 +6102,7 @@ DROP FUNCTION community_deletion_lock_key(UUID);
                 &["https://issuer.example".to_string()],
             )
             .await
-            .expect("bulk bind takes the shared deletion locks");
-            let mut deletion = db.pool.begin().await.expect("begin deletion");
-            lock_community_deletion(&mut deletion, community)
-                .await
-                .expect("exclusive deletion lock");
-            deletion.rollback().await.expect("release deletion lock");
+            .expect("bulk bind admits an active community");
             for state in ["quiescing", "fenced", "tombstone"] {
                 crate::test_support::set_deletion_state(&db.pool, *community.as_uuid(), state)
                     .await;
@@ -6045,7 +6473,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .freeze_destructive_storage_manifest(&token, &inventory.storage)
             .await
             .expect("freeze empty manifest");
-        store.mark_drained(&token).await.expect("drain");
+        store.mark_drained_for_tests(&token).await.expect("drain");
         store
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await
@@ -6360,7 +6788,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 .expect("progress"),
             (1, 0)
         );
-        store.mark_drained(&token).await.expect("drained");
+        store.mark_drained_for_tests(&token).await.expect("drained");
         store
             .mark_manifest_chunk_deleted(&token, 0, serde_json::json!({"deleted": 1}))
             .await
@@ -6620,29 +7048,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         })
         .await
         .expect("contender reached community row lock");
-    }
-
-    async fn wait_for_community_lock_waiters(db: &Db, community: CommunityId, waiters: i64) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let queued: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_locks \
-                     WHERE locktype = 'advisory' AND objsubid = 1 AND NOT granted \
-                       AND ((classid::bigint << 32) | objid::bigint) \
-                           = hashtextextended($1, 0)",
-                )
-                .bind(community_deletion_lock_key(community))
-                .fetch_one(&db.pool)
-                .await
-                .expect("inspect community lock queue");
-                if queued >= waiters {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("contenders queued on community lock");
     }
 
     async fn membership_roles(db: &Db, community: CommunityId) -> Vec<(String, String)> {
@@ -7742,7 +8147,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .freeze_destructive_storage_manifest(&token, &inventory.storage)
             .await
             .expect("freeze destructive storage");
-        store.mark_drained(&token).await.expect("drain");
+        store.mark_drained_for_tests(&token).await.expect("drain");
         store
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await
@@ -8490,11 +8895,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("claim")
             .expect("won claim");
         let mut gate = db.pool.begin().await.expect("begin lock gate");
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(community_deletion_lock_key(request.community_id))
+        sqlx::query("SELECT id FROM communities WHERE id = $1 FOR UPDATE")
+            .bind(request.community_id.as_uuid())
             .execute(&mut *gate)
             .await
-            .expect("hold community lock");
+            .expect("hold community row lock");
         let mut request_gate = db.pool.begin().await.expect("begin request gate");
         sqlx::query("SELECT id FROM community_deletion_requests WHERE id = $1 FOR UPDATE")
             .bind(request.id)
@@ -8593,32 +8998,36 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("won claim");
         store.begin_quiescing(&claim.lease).await.expect("quiesce");
         let mut gate = db.pool.begin().await.expect("begin lock gate");
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(community_deletion_lock_key(request.community_id))
+        sqlx::query("SELECT id FROM communities WHERE id = $1 FOR UPDATE")
+            .bind(request.community_id.as_uuid())
             .execute(&mut *gate)
             .await
-            .expect("hold community lock");
+            .expect("hold community row lock");
 
-        let abort_store = store.clone();
+        // One single-connection pool per contender, so each is found by its
+        // application name. Postgres queues row-lock waiters in arrival order,
+        // so abort must be queued before fence is spawned for the outcome to
+        // be deterministic.
+        let abort_db = contender_db("abort_contender").await;
+        let abort_store = abort_db.deletion_store();
         let aborting = tokio::spawn(async move {
             abort_store
                 .abort(request.id, "operator", "race recovery")
                 .await
         });
-        // Postgres grants queued advisory locks in arrival order, so abort must
-        // be queued before fence is spawned for the outcome to be deterministic.
-        wait_for_community_lock_waiters(&db, request.community_id, 1).await;
+        wait_for_contender_lock(&db, "abort_contender").await;
         assert!(
             !aborting.is_finished(),
-            "abort must wait for the community lock"
+            "abort must wait for the community row lock"
         );
-        let forward_store = store.clone();
+        let fence_db = contender_db("fence_contender").await;
+        let fence_store = fence_db.deletion_store();
         let lease = claim.lease.clone();
-        let forwarding = tokio::spawn(async move { forward_store.fence(&lease).await });
-        wait_for_community_lock_waiters(&db, request.community_id, 2).await;
+        let forwarding = tokio::spawn(async move { fence_store.fence(&lease).await });
+        wait_for_contender_lock(&db, "fence_contender").await;
         assert!(
             !forwarding.is_finished(),
-            "fence must queue on the same lock"
+            "fence must queue on the same row lock"
         );
         gate.commit().await.expect("release lock gate");
 
@@ -8847,17 +9256,23 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
         store.begin_quiescing(&claim.lease).await.expect("quiesce");
         let generation = store.fence(&claim.lease).await.expect("fence");
+        let mut right_fence = claim.lease.clone();
+        right_fence.fence_generation = Some(generation);
+        let cutoff = store
+            .sample_drain_cutoff(&right_fence)
+            .await
+            .expect("cutoff");
         let mut wrong_fence = claim.lease.clone();
         wrong_fence.fence_generation = Some(generation + 1);
         assert!(
-            store.mark_drained(&wrong_fence).await.is_err(),
+            store.mark_drained(&wrong_fence, &cutoff).await.is_err(),
             "wrong fence generation must reject"
         );
     }
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn compliant_writer_shared_xact_lock_blocks_deletion_exclusive_xact_lock() {
+    async fn admitted_writer_takes_no_community_deletion_advisory_lock() {
         let (db, _) = store().await;
         let community = db
             .ensure_configured_community(
@@ -8874,43 +9289,21 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let writer = db
             .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await
-            .expect("open writer transaction with community lock");
+            .expect("open admitted writer transaction");
 
-        let mut shared_contender = db.pool.begin().await.expect("begin shared contender");
-        let shared_taken: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1, 0))")
-                .bind(community_deletion_lock_key(community))
-                .fetch_one(&mut *shared_contender)
-                .await
-                .expect("try shared deletion lock");
-        assert!(
-            shared_taken,
-            "compliant writer must allow another shared community deletion lock holder"
-        );
-        shared_contender
-            .rollback()
-            .await
-            .expect("rollback shared contender");
-
-        let mut deleter = db.pool.begin().await.expect("begin deletion contender");
+        let mut contender = db.pool.begin().await.expect("begin contender");
         let exclusive_taken: bool =
             sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
                 .bind(community_deletion_lock_key(community))
-                .fetch_one(&mut *deleter)
+                .fetch_one(&mut *contender)
                 .await
-                .expect("try deletion exclusive lock");
+                .expect("try exclusive lock");
         assert!(
-            !exclusive_taken,
-            "compliant writer must hold shared community lock that blocks deletion exclusive lock"
+            exclusive_taken,
+            "admission is a flag read: an admitted writer must hold no advisory lock"
         );
-        deleter
-            .rollback()
-            .await
-            .expect("rollback deletion contender");
-        writer
-            .rollback()
-            .await
-            .expect("rollback writer transaction");
+        contender.rollback().await.expect("rollback contender");
+        writer.rollback().await.expect("rollback writer");
     }
 
     #[tokio::test]
@@ -8946,9 +9339,14 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         );
     }
 
+    /// The race the flag-only fence has to win: a write admitted before the flag
+    /// flips either commits inside the drain or is refused.
+    ///
+    /// Mutation oracle: make `CommunityTx::commit` skip the age check, or let
+    /// `begin_quiescing` queue behind the writer's foreign-key row lock → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn begin_quiescing_waits_for_open_admitted_writer_note_update() {
+    async fn writer_admitted_before_quiesce_commits_in_time_or_is_refused() {
         let (db, store) = store().await;
         let (request, _) = inventoried_request(&db, &store).await;
         store
@@ -8960,107 +9358,126 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("claim")
             .expect("won claim");
+        let scope = crate::WriteScope::Community(request.community_id);
 
-        let pubkey = [7_u8; 32];
-        let added_by = [8_u8; 32];
-        assert!(
-            db.add_to_allowlist(
-                Scope::Home(request.community_id),
-                &pubkey,
-                &added_by,
-                Some("before")
+        // Each writer inserts a child row, so it holds a `FOR KEY SHARE` lock on
+        // the community row through the foreign key.
+        let mut prompt = db
+            .begin_event_write_transaction(scope)
+            .await
+            .expect("admit prompt writer");
+        let mut slow = db
+            .begin_event_write_transaction(scope)
+            .await
+            .expect("admit slow writer");
+        for (writer, pubkey) in [(&mut prompt, 1_u8), (&mut slow, 2_u8)] {
+            sqlx::query(
+                "INSERT INTO pubkey_allowlist (community_id, pubkey, added_by) VALUES ($1, $2, $3)",
             )
+            .bind(request.community_id.as_uuid())
+            .bind(vec![pubkey; 32])
+            .bind(vec![9_u8; 32])
+            .execute(writer.conn())
             .await
-            .expect("seed allowlist row"),
-            "seeded allowlist row must insert"
-        );
+            .expect("insert child row");
+        }
+        slow.age_for_tests(WRITE_TRANSACTION_LIMIT + Duration::from_secs(1));
 
-        let mut admitted_writer = db
-            .begin_event_write_transaction(crate::WriteScope::Community(request.community_id))
+        tokio::time::timeout(Duration::from_secs(5), store.begin_quiescing(&claim.lease))
             .await
-            .expect("open admitted writer");
-        let updated = sqlx::query(
-            "UPDATE pubkey_allowlist SET note = $3 WHERE community_id = $1 AND pubkey = $2",
-        )
-        .bind(request.community_id.as_uuid())
-        .bind(pubkey.to_vec())
-        .bind("during")
-        .execute(admitted_writer.conn())
-        .await
-        .expect("update allowlist note")
-        .rows_affected();
-        assert_eq!(updated, 1, "note-only update must touch the seeded row");
+            .expect("quiescing must not wait for admitted writers")
+            .expect("quiesce");
+        let refused = db
+            .begin_event_write_transaction(scope)
+            .await
+            .expect_err("a writer admitted after the flip is refused");
+        assert!(matches!(refused, DbError::AccessDenied(_)), "{refused:?}");
 
-        let store_for_quiesce = store.clone();
-        let lease = claim.lease.clone();
-        let quiescing =
-            tokio::spawn(async move { store_for_quiesce.begin_quiescing(&lease).await });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !quiescing.is_finished(),
-            "begin_quiescing must wait for an admitted writer holding the shared deletion lock"
-        );
-
-        admitted_writer
+        prompt
             .commit()
             .await
-            .expect("release admitted writer");
-        quiescing
+            .expect("a writer admitted before the flip commits inside the limit");
+        let late = slow
+            .commit()
             .await
-            .expect("quiesce task")
-            .expect("quiesce after writer release");
+            .expect_err("a writer past the limit is refused");
+        assert!(
+            matches!(late.driver(), Some(sqlx::Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut),
+            "{late:?}"
+        );
+        let committed: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT pubkey FROM pubkey_allowlist WHERE community_id = $1 ORDER BY pubkey",
+        )
+        .bind(request.community_id.as_uuid())
+        .fetch_all(&db.pool)
+        .await
+        .expect("read child rows");
+        assert_eq!(
+            committed,
+            vec![vec![1_u8; 32]],
+            "only the prompt write lands"
+        );
+
+        // The fence can follow at once; the writer drain is what makes it safe
+        // to destroy, and both writers have ended.
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store.mark_drained_for_tests(&token).await.expect("drained");
     }
 
+    /// Admission measures the age from `BEGIN`, not from the first statement, on
+    /// any isolation level.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn deletion_lock_admission_rejects_pinned_snapshot_isolation() {
-        let (db, store) = store().await;
+    async fn admission_age_counts_from_transaction_start_under_any_isolation() {
+        let (db, _) = store().await;
         let community = db
             .ensure_configured_community(
                 Scope::Fleet,
-                &format!("isolation-guard-{}.example", Uuid::new_v4().simple()),
+                &format!("admission-age-{}.example", Uuid::new_v4().simple()),
             )
             .await
             .expect("create community")
             .id;
-        // Never acquired: under READ COMMITTED this lease is refused as stale,
-        // so a stale-lease error here means the isolation check did not run.
-        let lease = ServingWriteLease {
-            id: Uuid::new_v4(),
-            community_id: community,
-            operation: "isolation-probe".to_owned(),
-            owner: "isolation-probe".to_owned(),
-            generation: 0,
-            fence_generation: 0,
-            lease_until: Utc::now(),
-        };
-
-        for isolation in ["REPEATABLE READ", "SERIALIZABLE"] {
-            for path in [
-                "guard_community_write",
-                "guard_transaction_with_serving_lease",
-            ] {
-                let mut tx = db.pool.begin().await.expect("begin isolation probe");
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "SET TRANSACTION ISOLATION LEVEL {isolation}"
-                )))
+        for isolation in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+            let mut tx = db.pool.begin().await.expect("begin probe");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SET TRANSACTION ISOLATION LEVEL {isolation}"
+            )))
+            .execute(&mut *tx)
+            .await
+            .expect("set isolation");
+            sqlx::query("SELECT pg_sleep(1.1)")
                 .execute(&mut *tx)
                 .await
-                .expect("set transaction isolation");
-                let error = match path {
-                    "guard_community_write" => guard_community_write(&mut tx, community).await,
-                    _ => {
-                        store
-                            .guard_transaction_with_serving_lease(&mut tx, &lease)
-                            .await
-                    }
-                }
-                .expect_err("pinned snapshot isolation must be refused");
-                assert!(
-                    matches!(&error, DbError::AccessDenied(message) if message.contains("requires read committed")),
-                    "{path} under {isolation}: {error:?}"
-                );
-            }
+                .expect("let the transaction age");
+            let admission = guard_community_write(&mut tx, community)
+                .await
+                .expect("admit");
+            assert!(
+                admission.started.elapsed() >= Duration::from_secs(1),
+                "{isolation}: age must include time before admission"
+            );
+            assert!(!admission.expired());
+            assert!(admission
+                .aged_for_tests(WRITE_TRANSACTION_LIMIT)
+                .check()
+                .is_err());
+            admission.commit(tx).await.expect("commit young write");
+
+            let mut tx = db.pool.begin().await.expect("begin aged probe");
+            let aged = guard_community_write(&mut tx, community)
+                .await
+                .expect("admit")
+                .aged_for_tests(WRITE_TRANSACTION_LIMIT + Duration::from_secs(1));
+            let error = aged.commit(tx).await.expect_err("aged commit is refused");
+            assert!(
+                matches!(error.driver(), Some(sqlx::Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut),
+                "{error:?}"
+            );
         }
     }
 
@@ -9296,7 +9713,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .freeze_destructive_storage_manifest(&token, &inventory.storage)
             .await
             .expect("freeze destructive storage");
-        store.mark_drained(&token).await.expect("drain");
+        store.mark_drained_for_tests(&token).await.expect("drain");
         store
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await
@@ -9372,7 +9789,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn serving_lease_acquire_waits_for_fence_lock_then_refuses() {
+    async fn serving_lease_acquire_is_refused_once_the_fence_committed() {
         let db = Db::new(&DbConfig {
             database_url: crate::test_support::database_url(),
             max_connections: 5,
@@ -9382,57 +9799,25 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         .await
         .expect("connect isolated test DB");
         let community = db
-            .ensure_configured_community(Scope::Fleet, "lease-fence-lock.example")
+            .ensure_configured_community(Scope::Fleet, "lease-fence-flag.example")
             .await
             .expect("active community")
             .id;
-        let mut fence_tx = db.pool.begin().await.expect("begin fence transaction");
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(community_deletion_lock_key(community))
-            .execute(&mut *fence_tx)
-            .await
-            .expect("hold exclusive deletion lock");
+        crate::test_support::set_deletion_state(&db.pool, *community.as_uuid(), "fenced").await;
 
         let store = db.deletion_store();
-        let mut acquisition = tokio::spawn(async move {
-            store
-                .acquire_serving_write_lease(
-                    community,
-                    "fence_lock_test",
-                    "test-owner",
-                    DEFAULT_LEASE_DURATION,
-                )
-                .await
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(250), &mut acquisition)
-                .await
-                .is_err(),
-            "lease acquisition must wait for the exclusive deletion lock"
-        );
-
-        sqlx::query(
-            "SELECT set_config('buzz.deletion_executor_community', $1, true), \
-                    set_config('buzz.deletion_fence_generation', \
-                        (SELECT deletion_fence_generation::text FROM communities WHERE id = $2), true)",
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            store.acquire_serving_write_lease(
+                community,
+                "fence_flag_test",
+                "test-owner",
+                DEFAULT_LEASE_DURATION,
+            ),
         )
-        .bind(community.to_string())
-        .bind(community.as_uuid())
-        .execute(&mut *fence_tx)
         .await
-        .expect("authorize fence transition");
-        sqlx::query("UPDATE communities SET deletion_state = 'fenced' WHERE id = $1")
-            .bind(community.as_uuid())
-            .execute(&mut *fence_tx)
-            .await
-            .expect("fence community while holding the lock");
-        fence_tx.commit().await.expect("commit fence");
-
-        let error = tokio::time::timeout(Duration::from_secs(5), acquisition)
-            .await
-            .expect("acquisition completes after fence commit")
-            .expect("acquisition task")
-            .expect_err("fenced community refuses a new lease");
+        .expect("acquisition does not wait on anything")
+        .expect_err("fenced community refuses a new lease");
         assert!(matches!(error, DbError::AccessDenied(_)), "{error:?}");
         let leases: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM community_serving_write_leases WHERE community_id = $1",
@@ -9762,7 +10147,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 .await,
             Err(DbError::DeletionSafety(_))
         ));
-        store.mark_drained(&token).await.expect("drain");
+        store.mark_drained_for_tests(&token).await.expect("drain");
         store
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await
@@ -9916,7 +10301,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
         // Application cleanup refuses frozen chunks before the terminal stage.
         assert!(store.clear_manifest_key_chunks(&token).await.is_err());
-        store.mark_drained(&token).await.expect("drained");
+        store.mark_drained_for_tests(&token).await.expect("drained");
         let first = store
             .next_pending_manifest_chunk(&token)
             .await
@@ -10087,7 +10472,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .freeze_destructive_storage_manifest(&token, &inventory.storage)
             .await
             .expect("freeze destructive storage");
-        store.mark_drained(&token).await.expect("drain");
+        store.mark_drained_for_tests(&token).await.expect("drain");
         store
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await
@@ -10266,7 +10651,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .freeze_destructive_storage_manifest(&token, &inventory.storage)
             .await
             .expect("freeze destructive storage");
-        store.mark_drained(&token).await.expect("drain");
+        store.mark_drained_for_tests(&token).await.expect("drain");
         store
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await
@@ -10546,7 +10931,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .freeze_destructive_storage_manifest(&token, &inventory.storage)
             .await
             .expect("freeze destructive storage");
-        store.mark_drained(&token).await.expect("drain");
+        store.mark_drained_for_tests(&token).await.expect("drain");
         store
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await
@@ -10762,7 +11147,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .freeze_destructive_storage_manifest(&token, &inventory.storage)
             .await
             .expect("freeze destructive storage");
-        store.mark_drained(&token).await.expect("drain");
+        store.mark_drained_for_tests(&token).await.expect("drain");
         store
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await
@@ -11021,7 +11406,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .freeze_destructive_storage_manifest(&token, &inventory.storage)
             .await
             .expect("freeze destructive storage");
-        store.mark_drained(&token).await.expect("drain");
+        store.mark_drained_for_tests(&token).await.expect("drain");
         store
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await
@@ -12513,7 +12898,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .freeze_destructive_storage_manifest(&token, &inventory.storage)
             .await
             .expect("freeze destructive storage");
-        store.mark_drained(&token).await.expect("drain");
+        store.mark_drained_for_tests(&token).await.expect("drain");
         store
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await
@@ -12635,7 +13020,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .freeze_destructive_storage_manifest(&token, &inventory.storage)
             .await
             .expect("freeze destructive storage on desired-state bootstrap");
-        store.mark_drained(&token).await.expect("drain");
+        store.mark_drained_for_tests(&token).await.expect("drain");
         store
             .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
             .await

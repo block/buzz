@@ -30,7 +30,8 @@ steady-state path unless explicitly reviewed.
   replica-floor shared/exclusive lock ordering).
 - If a workflow cannot use those protocols yet, execute it under an explicitly
   reviewed procedure that keeps replica routing fences closed for the run.
-- Community writes use application admission and the deletion-lock protocol.
+- Community writes use application admission (a flag read plus the write
+  transaction limit) and the deletion drain protocol.
   Retained trigger/function guards remain authoritative for their invariants;
   this cutover does not authorize their removal.
 - Role separation is deliberate: schema reconciliation scripts carry schema

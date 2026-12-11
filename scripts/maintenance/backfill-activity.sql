@@ -69,10 +69,11 @@ BEGIN
             END IF;
             SET LOCAL lock_timeout = '5s';
             SET LOCAL statement_timeout = '5min';
-            -- Community deletion takes this lock exclusively. Read the state
-            -- only once it is held.
-            PERFORM pg_advisory_xact_lock_shared(
-                hashtextextended('buzz-community-deletion:' || community::text, 0));
+            -- Read the community's state in this transaction. A deletion
+            -- flips it and then waits for every transaction that began before the
+            -- flip to end before it destroys anything, so this window must
+            -- commit within the write transaction limit of its start (checked
+            -- before each COMMIT).
             SELECT c.deletion_state = 'active' AND c.deleted_at IS NULL INTO active
                 FROM communities c WHERE c.id = community;
             IF active IS NOT TRUE THEN
@@ -151,12 +152,13 @@ BEGIN
             INSERT INTO personal_read_accounts (community_id, actor)
             SELECT DISTINCT community, p.actor FROM activity_backfill_people p ORDER BY p.actor
             ON CONFLICT (community_id, actor) DO NOTHING;
+            IF clock_timestamp() - now() > interval '60 seconds' THEN
+                RAISE EXCEPTION 'window outlived the write transaction limit; rerun with a smaller step';
+            END IF;
             COMMIT;
 
             SET LOCAL lock_timeout = '5s';
             SET LOCAL statement_timeout = '5min';
-            PERFORM pg_advisory_xact_lock_shared(
-                hashtextextended('buzz-community-deletion:' || community::text, 0));
             SELECT c.deletion_state = 'active' AND c.deleted_at IS NULL INTO active
                 FROM communities c WHERE c.id = community;
             IF active IS NOT TRUE THEN
@@ -192,6 +194,9 @@ BEGIN
                 engaged_at = GREATEST(f.engaged_at, EXCLUDED.engaged_at),
                 seq = EXCLUDED.seq;
 
+            IF clock_timestamp() - now() > interval '60 seconds' THEN
+                RAISE EXCEPTION 'window outlived the write transaction limit; rerun with a smaller step';
+            END IF;
             COMMIT;
             from_at := to_at;
         END LOOP;

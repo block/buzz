@@ -14430,14 +14430,14 @@ mod tests {
         }
 
         // The whole cancel exit stays inside `worst_case::EXIT` when the exit's
-        // own `release` stalls too: holding the exclusive deletion advisory lock
-        // makes release's serving-write lease admission wait out its statement
-        // bound. Release then fails, so the Redis lease is left to its TTL.
+        // own `release` stalls too: a share lock on the lease table makes
+        // release's serving-write lease insert wait out its statement bound. Release then
+        // fails, so the Redis lease is left to its TTL.
         //
         // Mutation oracle: drop both SQL bounds from the serving-write lease
-        // admission only (`acquire_serving_write_lease`; the acquire path's
-        // stalled `finish()` stays bounded) → release's admission waits on the
-        // advisory lock → no close within `worst_case::EXIT` → RED.
+        // acquisition only (`acquire_serving_write_lease`; the acquire path's
+        // stalled `finish()` stays bounded) → release's insert waits on the
+        // table lock → no close within `worst_case::EXIT` → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         async fn stalled_lease_sql_and_stalled_exit_release_close_within_exit_bound() {
@@ -14455,10 +14455,9 @@ mod tests {
         // ── I1 witness: a CAS whose post-write verification fails is discarded ──
         //
         // Real `SessionDirectory` (Redis + durable serving-write lease). Once the
-        // Redis CAS reply is in hand, the test holds the exclusive deletion
-        // advisory lock, so the guard's post-write verification waits out its
-        // statement bound and fails. `acquire` must return the fenced outcome,
-        // hand out no lease, and delete the lease its CAS minted.
+        // Redis CAS reply is in hand, the test fences the community, so the
+        // guard's post-write verification fails. `acquire` must return the
+        // fenced outcome, hand out no lease, and delete the lease its CAS minted.
         //
         // Mutation oracle: skip `discard_unverified` → the minted Redis lease
         // survives the fenced return → RED.
@@ -14506,19 +14505,30 @@ mod tests {
                     .is_some(),
                 "the CAS must have minted a lease before verification"
             );
-            let mut blocker = pool.begin().await.expect("blocker tx");
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(buzz_db::deletion::community_deletion_lock_key(community))
-                .execute(&mut *blocker)
+            let mut fence = pool.begin().await.expect("fence tx");
+            sqlx::query(
+                "SELECT set_config('buzz.deletion_executor_community', $1, true), \
+                        set_config('buzz.deletion_fence_generation', \
+                            (SELECT deletion_fence_generation::text FROM communities \
+                             WHERE id = $2), true)",
+            )
+            .bind(community.as_uuid().to_string())
+            .bind(community.as_uuid())
+            .execute(&mut *fence)
+            .await
+            .expect("authorize the fence");
+            sqlx::query("UPDATE communities SET deletion_state = 'fenced' WHERE id = $1")
+                .bind(community.as_uuid())
+                .execute(&mut *fence)
                 .await
-                .expect("hold the exclusive deletion lock");
+                .expect("fence the community after the CAS");
+            fence.commit().await.expect("commit the fence");
             release.notify_one();
 
             let result = tokio::time::timeout(std::time::Duration::from_secs(10), acquire)
                 .await
                 .expect("acquire must end within its SQL bound")
                 .expect("acquire task");
-            blocker.rollback().await.expect("rollback blocker");
             assert!(
                 matches!(result, Err(DirectoryError::CommunityWriteFenced(_))),
                 "failed verification must be the fenced outcome, got {result:?}"
@@ -14646,11 +14656,12 @@ mod tests {
             .expect("lock lease row");
             assert_eq!(locked.len(), 1, "exactly the acquire's lease row");
             if stall_release {
-                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                    .bind(buzz_db::deletion::community_deletion_lock_key(community))
+                // Block every write to the lease table, so the exit's own
+                // lease insert waits out its statement bound.
+                sqlx::query("LOCK TABLE community_serving_write_leases IN SHARE MODE")
                     .execute(&mut *blocker)
                     .await
-                    .expect("hold the exclusive deletion lock");
+                    .expect("block lease writes");
             }
             // Let the deadline pass while the permit is still held.
             let wait = (deadline - Utc::now()).to_std().unwrap_or_default();

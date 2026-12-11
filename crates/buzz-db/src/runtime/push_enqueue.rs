@@ -203,7 +203,7 @@ async fn enqueue(
     // task is cancelled. These apply only to the dedicated push connection.
     sqlx::query("SELECT set_config('lock_timeout', '500ms', true), set_config('statement_timeout', '1500ms', true)")
         .execute(&mut *tx).await?;
-    crate::deletion::DeletionStore::new(pool.clone())
+    let admission = crate::deletion::DeletionStore::new(pool.clone())
         .guard_transaction(&mut tx, job.community)
         .await?;
     sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
@@ -225,7 +225,7 @@ async fn enqueue(
     // Registration overlapping message arrival may send or suppress a wake.
     // This bounded job never scans historical messages on lease activation.
     insert_queue_row(&mut tx, job).await?;
-    tx.commit().await?;
+    admission.commit(tx).await?;
     Ok(())
 }
 

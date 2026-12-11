@@ -8,16 +8,18 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::scope::WriteScope;
-use crate::deletion::{DeletionStore, ServingWriteLease};
+use crate::deletion::{DeletionStore, ServingWriteLease, WriteAdmission};
 use crate::{DbError, Result};
 
 /// A write transaction that has passed community write admission, for one
 /// [`WriteScope`].
 ///
-/// Its only constructors take the shared community admission lock (or
-/// validate a serving write lease) on the transaction they wrap, for the
-/// community of the scope they record, so construction and admission are one
-/// step. Write helpers take `&mut CommunityTx` and read the community from
+/// Its only constructors read the community's lifecycle flag (or validate a
+/// serving write lease) on the transaction they wrap, for the community of the
+/// scope they record, so construction and admission are one step. The value
+/// keeps the [`WriteAdmission`], and [`CommunityTx::commit`] refuses a
+/// transaction older than [`crate::deletion::WRITE_TRANSACTION_LIMIT`]: that
+/// bound is what lets a deletion's writer drain finish and make the flag final. Write helpers take `&mut CommunityTx` and read the community from
 /// it, so the compiler rejects a raw [`sqlx::Transaction`] or a transaction
 /// admitted for a different community. A [`WriteScope`] always names one
 /// community, so the compiler rejects a fleet or channel-list scope.
@@ -109,6 +111,8 @@ use crate::{DbError, Result};
 pub struct CommunityTx {
     tx: Transaction<'static, Postgres>,
     scope: WriteScope,
+    /// Admission proof: when the transaction started, for the commit bound.
+    admission: WriteAdmission,
     /// Channels whose TTL deadline [`CommunityTx::commit`] refreshes.
     ttl_refresh_channels: BTreeSet<Uuid>,
     /// Activity rows [`CommunityTx::commit`] hands off once committed.
@@ -141,18 +145,18 @@ struct StagedPushEvent {
 }
 
 impl CommunityTx {
-    /// Take the shared admission lock for the community of `scope` on `tx`
-    /// and wrap it.
+    /// Admit `tx` for the community of `scope` and wrap it.
     pub(crate) async fn admit(
         mut tx: Transaction<'static, Postgres>,
         store: &DeletionStore,
         scope: WriteScope,
     ) -> Result<Self> {
         let community = scope.community();
-        store.guard_transaction(&mut tx, community).await?;
+        let admission = store.guard_transaction(&mut tx, community).await?;
         Ok(Self {
             tx,
             scope,
+            admission,
             ttl_refresh_channels: BTreeSet::new(),
             activity: BTreeMap::new(),
             arrivals: Vec::new(),
@@ -162,8 +166,8 @@ impl CommunityTx {
         })
     }
 
-    /// Validate `lease` on `tx` under the community admission lock and wrap
-    /// it with `scope`, which must name the lease's community.
+    /// Validate `lease` on `tx` and wrap it with `scope`, which must name the
+    /// lease's community.
     pub(super) async fn admit_with_serving_lease(
         mut tx: Transaction<'static, Postgres>,
         store: &DeletionStore,
@@ -175,12 +179,13 @@ impl CommunityTx {
                 "serving write scope is not the lease's community".into(),
             ));
         }
-        store
+        let admission = store
             .guard_transaction_with_serving_lease(&mut tx, lease)
             .await?;
         Ok(Self {
             tx,
             scope,
+            admission,
             ttl_refresh_channels: BTreeSet::new(),
             activity: BTreeMap::new(),
             arrivals: Vec::new(),
@@ -301,11 +306,28 @@ impl CommunityTx {
     /// Commit the transaction. This is the only commit path for admitted
     /// writes.
     ///
-    /// Refreshes the TTL of every channel that received an event first, as
-    /// the last statement before COMMIT. Activity rows are handed off only
+    /// A transaction older than [`crate::deletion::WRITE_TRANSACTION_LIMIT`]
+    /// is rolled back and refused with a transient timeout, so a write that
+    /// read an active community before a deletion flipped the flag cannot
+    /// commit after the deletion's writer drain has seen the database clear.
+    ///
+    /// Refreshes the TTL of every channel that received an event first, then
+    /// checks the age, so the check is the last step before COMMIT. Activity rows are handed off only
     /// after the commit, so no message waits on another message's row.
     pub async fn commit(mut self) -> Result<()> {
         self.flush_channel_ttl_refreshes().await?;
+        // Checked after the flush, which can take as long as a statement, and
+        // as the last step before COMMIT.
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(by) = crate::deletion::test_hooks::age_after_flush() {
+            self.admission = self.admission.aged_for_tests(by);
+        }
+        if let Err(error) = self.admission.check() {
+            self.tx.rollback().await?;
+            return Err(error);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::deletion::test_hooks::pause_before_commit().await;
         self.tx.commit().await?;
         if !self.activity.is_empty() {
             crate::store::activity::submit(&self.pool, self.scope.community(), self.activity);
@@ -316,6 +338,12 @@ impl CommunityTx {
             }
         }
         Ok(())
+    }
+
+    /// Treat the transaction as having been open `by` longer. Tests only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn age_for_tests(&mut self, by: std::time::Duration) {
+        self.admission = self.admission.aged_for_tests(by);
     }
 
     /// Roll the transaction back explicitly.

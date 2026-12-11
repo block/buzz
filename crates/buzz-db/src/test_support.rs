@@ -259,10 +259,11 @@ pub(crate) async fn reject_legacy_sql_fence_predicate(pool: &sqlx::PgPool) -> St
     schema
 }
 
-/// Hold the executor's exclusive lock until a sweep reaches shared admission,
-/// then quiesce in that same transaction before releasing it. The ordinary
-/// second pool keeps lifecycle triggers enabled; the sweep fixture bypasses them.
-pub(crate) async fn fence_while_sweep_waits<F, T>(community: buzz_core::CommunityId, sweep: F) -> T
+/// Quiesce `community` (committed, as a deletion executor would), then run a
+/// sweep. Admission is a plain flag read, so the sweep must see the new state
+/// and skip the community. The ordinary second pool keeps lifecycle triggers
+/// enabled; the sweep fixture bypasses them.
+pub(crate) async fn fence_then_run_sweep<F, T>(community: buzz_core::CommunityId, sweep: F) -> T
 where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
@@ -273,43 +274,12 @@ where
         .await
         .expect("connect deletion executor pool");
     let mut tx = pool.begin().await.expect("begin deletion executor");
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(crate::deletion::community_deletion_lock_key(community))
-        .execute(&mut *tx)
-        .await
-        .expect("hold exclusive deletion lock");
-    let mut task = tokio::spawn(sweep);
-    let waiting = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let blocked: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM pg_locks \
-                 WHERE locktype = 'advisory' AND NOT granted \
-                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-                   AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-            )
-            .fetch_one(&mut *tx)
-            .await
-            .expect("inspect blocked advisory admission");
-            if blocked {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
-    if waiting.is_err() {
-        task.abort();
-        panic!("sweep did not block in admission before deadline");
-    }
     set_deletion_state_in_transaction(&mut tx, *community.as_uuid(), "quiescing").await;
     tx.commit().await.expect("commit deletion fence");
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), &mut task).await;
-    if result.is_err() {
-        task.abort();
-        panic!("sweep did not finish after deletion fence committed");
-    }
     pool.close().await;
-    result.unwrap().expect("sweep task")
+    tokio::time::timeout(std::time::Duration::from_secs(5), sweep)
+        .await
+        .expect("sweep did not finish after deletion fence committed")
 }
 
 /// Seed historical read fixtures through raw SQL on an unarmed test pool.

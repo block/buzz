@@ -275,14 +275,19 @@ holding a write-blocking lock. Scans that do not block writes, such as
   even a temporary one. Once the framework ships, new repairs MUST use it.
 - A repair script MUST respect community deletion, as
   [ARCHITECTURE.md](../ARCHITECTURE.md) § *Supported Writer Contract*
-  requires of operator maintenance. Each batch MUST take
-  `pg_advisory_xact_lock_shared(hashtextextended('buzz-community-deletion:' || <community>::text, 0))`
-  for every community it touches (the key `deletion::community_deletion_lock_key`
-  builds). After taking the lock, in the same
-  transaction, it MUST read the community's state and touch only rows whose
+  requires of operator maintenance. Each batch MUST, in the same transaction
+  that writes, read the community's state and touch only rows whose
   community has `deletion_state = 'active'` and `deleted_at IS NULL`, as
-  `DeletionStore::guard_transaction` does. Selecting active communities
-  before taking the lock races with deletion.
+  `DeletionStore::guard_transaction` does. It MUST also commit within the
+  write transaction limit (`deletion::WRITE_TRANSACTION_LIMIT`, 60 seconds)
+  of its start: a deletion flips the state and then waits, on the database,
+  until every transaction that began before the flip has ended, so a batch
+  that read the state before the flip delays the deletion until it finishes
+  and the limit keeps that wait short. A batch that has run longer MUST roll
+  back instead of committing (for example
+  `IF clock_timestamp() - now() > interval '60 seconds' THEN RAISE EXCEPTION ...`
+  before `COMMIT`). Selecting active communities in an earlier transaction
+  races with deletion.
 - A repair script that writes a channel-bearing `events` row older than the
   floor (inserting one, moving `created_at` backward, or setting `channel_id`
   on an old row) is outside the replica-floor proof: only the relay's
@@ -570,7 +575,8 @@ description:
 - [ ] That no trigger, function, procedure, rule, or foreign key is added.
 - [ ] That no migration mutates existing rows, and the backfill ID (or,
       until the framework ships, the `scripts/maintenance/` script and how it
-      takes the community deletion lock) for any repair.
+      reads the community state and bounds each batch to the write transaction
+      limit) for any repair.
 - [ ] For a contract migration, how it fails closed when its backfill has not
       run, and which writer release the release notes name as a required stop.
 - [ ] That every location in Rule 4 is updated, with a catalog-level parity

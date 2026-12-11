@@ -12,8 +12,8 @@ use buzz_core::CommunityId;
 
 use crate::{Db, DbConfig, DbError, DbPoolRole, DbPoolStats, Result};
 
-/// Per-community audit-chain advisory lock key. Admission takes the community
-/// deletion lock first; this key then serializes appends within that community.
+/// Per-community audit-chain advisory lock key. Admission reads the community's
+/// deletion state first; this key then serializes appends within that community.
 const AUDIT_LOCK_NAMESPACE: &str = "buzz_audit:";
 
 /// One `audit_log` row.
@@ -126,7 +126,7 @@ impl AuditLog {
             .begin()
             .await
             .map_err(|e| AuditAppendError::Db(e.into()))?;
-        crate::deletion::guard_community_write(&mut tx, community)
+        let admission = crate::deletion::guard_community_write(&mut tx, community)
             .await
             .map_err(AuditAppendError::Admission)?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -182,9 +182,7 @@ impl AuditLog {
         .await
         .map_err(|e| AuditAppendError::Db(e.into()))?;
 
-        tx.commit()
-            .await
-            .map_err(|e| AuditAppendError::Db(e.into()))?;
+        admission.commit(tx).await.map_err(AuditAppendError::Db)?;
         Ok(row)
     }
 

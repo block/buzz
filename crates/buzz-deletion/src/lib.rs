@@ -55,6 +55,8 @@ const SEARCH_PURGE_PAGE_SIZE: usize = 500;
 const VERIFICATION_SETTLE_DELAY: Duration = Duration::from_secs(90);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the writer drain wait looks again.
+const DRAIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 fn heartbeat_interval() -> Duration {
     HEARTBEAT_INTERVAL
@@ -1558,6 +1560,55 @@ fn validate_approved_schema(
     Ok(())
 }
 
+/// Wait until no transaction that began before the fence is still open in this
+/// database, and return the cutoff the wait proved.
+///
+/// The cutoff is sampled after the fence committed and fixed for the whole
+/// wait, so the set being waited for only shrinks. A new attempt samples a new
+/// one. The wait is bounded by [`buzz_db::deletion::FENCE_DRAIN_BUDGET`]; at
+/// the budget this attempt fails as transient and retries later. It never
+/// proceeds on time alone. A role that cannot see other sessions fails the
+/// attempt at once, naming the missing privilege, and is logged every time.
+async fn wait_for_writers_to_drain(
+    services: &Services,
+    token: &LeaseToken,
+    heartbeat_lost: &CancellationToken,
+) -> Result<buzz_db::deletion::DrainCutoff> {
+    let cutoff = services.store.sample_drain_cutoff(token).await?;
+    let started = tokio::time::Instant::now();
+    loop {
+        let writers = services.store.pre_fence_writers(&cutoff).await?;
+        if writers.is_drained() {
+            return Ok(cutoff);
+        }
+        let oldest = writers.oldest.as_ref();
+        tracing::warn!(
+            request_id = %token.request_id,
+            open = writers.open,
+            masked = writers.masked,
+            prepared = writers.prepared,
+            probe_role = %writers.probe_role,
+            oldest_pid = oldest.map(|writer| writer.pid),
+            oldest_role = oldest.and_then(|writer| writer.role.as_deref()),
+            oldest_xact_start = oldest.map(|writer| writer.xact_start.to_rfc3339()),
+            missing_privilege = writers.missing_privilege(),
+            "community deletion is waiting for writers admitted before the fence"
+        );
+        if writers.masked > 0 || writers.prepared > 0 {
+            // Waiting does not help: only an operator can fix these.
+            return Err(transient(writers.refusal()));
+        }
+        if started.elapsed() >= buzz_db::deletion::FENCE_DRAIN_BUDGET {
+            return Err(transient(writers.refusal()));
+        }
+        tokio::select! {
+            biased;
+            _ = heartbeat_lost.cancelled() => return Err(DeletionLeaseLost.into()),
+            _ = tokio::time::sleep(DRAIN_POLL_INTERVAL) => {}
+        }
+    }
+}
+
 async fn execute_stage(
     services: &Services,
     claim: &ClaimedDeletion,
@@ -1661,6 +1712,12 @@ async fn execute_stage(
                 result = publish_disconnect_community(&services.redis, request.community_id) => result,
             };
             disconnect?;
+            // Writers are admitted by a plain read of the lifecycle flag, so
+            // one that read it before the quiesce can still commit. Nothing
+            // below runs until the database shows no transaction that began
+            // before the fence. Wait here, heartbeating, rather than fail and
+            // retry: the wait can be longer than the retry budget.
+            let cutoff = wait_for_writers_to_drain(services, &token, heartbeat_lost).await?;
             services
                 .store
                 .verify_execution_token(&token, DeletionStage::Fenced)
@@ -1683,7 +1740,7 @@ async fn execute_stage(
                 }
             };
             validate_storage_ownership(request, &destructive)?;
-            services.store.mark_drained(&token).await?;
+            services.store.mark_drained(&token, &cutoff).await?;
         }
         DeletionStage::Drained => {
             let storage: StorageManifest = serde_json::from_value(
@@ -3218,7 +3275,11 @@ mod postgres_tests {
             .freeze_destructive_storage_manifest(&token, &storage)
             .await
             .expect("freeze chunked manifest");
-        services.store.mark_drained(&token).await.expect("drained");
+        services
+            .store
+            .mark_drained_for_tests(&token)
+            .await
+            .expect("drained");
 
         // Simulate the crash window: chunk 0's key is already gone from S3
         // but the chunk was never stamped.
@@ -4026,7 +4087,11 @@ mod postgres_tests {
             .freeze_destructive_storage_manifest(&token, &manifest)
             .await
             .expect("freeze manifest");
-        services.store.mark_drained(&token).await.expect("drained");
+        services
+            .store
+            .mark_drained_for_tests(&token)
+            .await
+            .expect("drained");
         services
             .store
             .mark_bindings_removed(&token, serde_json::json!({"deleted_keys": 0}))
@@ -4530,7 +4595,11 @@ mod postgres_tests {
             .freeze_destructive_storage_manifest(&token, &manifest)
             .await
             .expect("freeze manifest");
-        services.store.mark_drained(&token).await.expect("drained");
+        services
+            .store
+            .mark_drained_for_tests(&token)
+            .await
+            .expect("drained");
         services
             .store
             .mark_bindings_removed(&token, serde_json::json!({"deleted_keys": 0}))

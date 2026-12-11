@@ -1643,12 +1643,12 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn reaction_chokepoint_transaction_holds_shared_community_deletion_lock() {
+    async fn reaction_chokepoint_transaction_refuses_a_commit_past_the_write_limit() {
         let pool = setup_pool().await;
         let community_uuid = make_test_community(&pool).await;
         let community = CommunityId::from_uuid(community_uuid);
 
-        let writer = crate::begin_community_event_write_transaction(
+        let mut writer = crate::begin_community_event_write_transaction(
             &pool,
             crate::WriteScope::Community(community),
             crate::observability::WriterOperation::EventWrite,
@@ -1659,45 +1659,30 @@ mod postgres_tests {
         let mut contender = pool.begin().await.expect("begin exclusive contender");
         let exclusive_taken: bool =
             sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(crate::deletion::community_deletion_lock_key(
-                    buzz_core::CommunityId::from_uuid(community_uuid),
-                ))
+                .bind(crate::deletion::community_deletion_lock_key(community))
                 .fetch_one(&mut *contender)
                 .await
                 .expect("probe exclusive community-deletion lock");
         assert!(
-            !exclusive_taken,
-            "reaction chokepoint transaction must hold the shared community-deletion lock \
-             for its full lifetime"
+            exclusive_taken,
+            "admission reads the flag and takes no advisory lock"
         );
         contender
             .rollback()
             .await
             .expect("rollback exclusive contender");
 
-        writer
-            .rollback()
-            .await
-            .expect("rollback chokepoint transaction");
-
-        let mut released = pool.begin().await.expect("begin post-release contender");
-        let exclusive_after_release: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(crate::deletion::community_deletion_lock_key(
-                    buzz_core::CommunityId::from_uuid(community_uuid),
-                ))
-                .fetch_one(&mut *released)
-                .await
-                .expect("probe exclusive lock after release");
-        assert!(
-            exclusive_after_release,
-            "exclusive community-deletion lock must become available once the reaction \
-             chokepoint transaction releases the shared lock"
+        writer.age_for_tests(
+            crate::deletion::WRITE_TRANSACTION_LIMIT + std::time::Duration::from_secs(1),
         );
-        released
-            .rollback()
+        let error = writer
+            .commit()
             .await
-            .expect("rollback post-release contender");
+            .expect_err("a chokepoint transaction past the limit must not commit");
+        assert!(
+            matches!(error.driver(), Some(sqlx::Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut),
+            "{error:?}"
+        );
     }
 }
 

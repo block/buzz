@@ -1160,7 +1160,7 @@ async fn match_reap_admits_active_tenant_and_skips_quiescing_tenant() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn invite_sweep_rechecks_admission_after_candidate_read() {
+async fn invite_sweep_skips_fenced_tenant() {
     let (db, communities) = fixture().await;
     crate::test_support::reject_legacy_sql_fence_predicate(&db.pool).await;
     let community = communities[0];
@@ -1176,7 +1176,7 @@ async fn invite_sweep_rechecks_admission_after_candidate_read() {
     .await
     .unwrap();
     let pool = db.pool.clone();
-    let reaped = crate::test_support::fence_while_sweep_waits(community, async move {
+    let reaped = crate::test_support::fence_then_run_sweep(community, async move {
         super::relay_invite::reap_expired_relay_invites(&pool, cutoff).await
     })
     .await
@@ -1193,7 +1193,7 @@ async fn invite_sweep_rechecks_admission_after_candidate_read() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn channel_reap_rechecks_admission_after_candidate_read() {
+async fn channel_reap_skips_fenced_tenant() {
     let (db, communities) = fixture().await;
     crate::test_support::reject_legacy_sql_fence_predicate(&db.pool).await;
     let community = communities[0];
@@ -1207,7 +1207,7 @@ async fn channel_reap_rechecks_admission_after_candidate_read() {
     .await
     .unwrap();
     let pool = db.pool.clone();
-    let reaped = crate::test_support::fence_while_sweep_waits(community, async move {
+    let reaped = crate::test_support::fence_then_run_sweep(community, async move {
         super::channel::reap_expired_ephemeral_channels(&pool).await
     })
     .await
@@ -1227,7 +1227,7 @@ async fn channel_reap_rechecks_admission_after_candidate_read() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn match_claim_rechecks_admission_and_continues_after_candidate_read() {
+async fn match_claim_skips_fenced_tenant_and_continues() {
     let (db, communities) = fixture().await;
     crate::test_support::reject_legacy_sql_fence_predicate(&db.pool).await;
     let ids = two_active_tenants(&db, communities[0]).await;
@@ -1245,7 +1245,7 @@ async fn match_claim_rechecks_admission_and_continues_after_candidate_read() {
     }
     let pool = db.pool.clone();
     // Missing source events take the production claim's terminal cleanup path.
-    crate::test_support::fence_while_sweep_waits(CommunityId::from_uuid(ids[0]), async move {
+    crate::test_support::fence_then_run_sweep(CommunityId::from_uuid(ids[0]), async move {
         super::push::claim_due_match_batch(
             &pool,
             8,
