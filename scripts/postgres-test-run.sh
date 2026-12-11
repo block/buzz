@@ -103,7 +103,7 @@ fi
 
 # Unoptimized builds keep larger async futures on the stack than the default
 # 2 MiB test thread holds; CI sets the same minimum.
-export RUST_MIN_STACK="${RUST_MIN_STACK:-16777216}"
+export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
 
 cargo nextest run \
   --profile postgres-ci \

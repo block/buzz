@@ -23,7 +23,7 @@ env:
   BUZZ_TEST_POSTGRES_PASSWORD: buzz_dev
   # Unoptimized workspace code keeps larger futures on the stack; the default
   # 2 MiB test thread overflows in the deepest relay handler tests.
-  RUST_MIN_STACK: "16777216"
+  RUST_MIN_STACK: "8388608"
 
 jobs:
   # The relay binaries and the shared nextest archive compile independently,
