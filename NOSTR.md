@@ -146,7 +146,12 @@ private channel is returned to it by REQ, `/query`, `/count`, search, thread
 windows, git, huddles or the membership snapshot, no channel content is pushed
 to it, and no live channel event is delivered to it. Membership notices about its own
 membership (kind:44100 and 44101) are still delivered; they reveal only the
-channel id, type and actor. In a private channel its REQs for the channel
+channel id, type and actor. Anyone, a writer included, may count their own entry in the
+member list: a COUNT or `/count` of kind:39002 for one channel (`#d`) filtered
+to their own pubkey (`#p`), with no other constraint but `limit`, answers 1
+from the roster while they hold a role, so an integration can check its
+membership before it posts. For a writer the list itself, and anyone else's
+entry, stay unreadable. In a private channel its REQs for the channel
 are refused like a non-member's. Every write that is not in the list above
 needs a role that can write the channel, so a writer cannot do it: forum posts,
 pins, canvas, artifacts, huddles, typing and the rest. In a private channel the

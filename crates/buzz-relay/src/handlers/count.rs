@@ -170,6 +170,32 @@ pub async fn handle_count(
         let needs_result_gated_filtering = filter_can_match_result_gated_kinds(filter)
             && !result_gated_count_safe_for_pushdown(filter, &authed_pubkey_hex);
 
+        if let Some(channel) =
+            self_membership_channel(filter, &authed_pubkey_hex).filter(|channel| {
+                token_channel_ids
+                    .as_deref()
+                    .is_none_or(|ids| ids.contains(channel))
+            })
+        {
+            match self_membership_count(&state, conn.tenant.community(), channel, &pubkey_bytes)
+                .await
+            {
+                Ok(0) => {}
+                Ok(n) => {
+                    total += n;
+                    continue;
+                }
+                Err(e) => {
+                    conn.send(RelayMessage::closed(
+                        &sub_id,
+                        &super::req::db_read_closed_reason(&e),
+                    ));
+                    access.db_failed(&e);
+                    return;
+                }
+            }
+        }
+
         if let Some(requested_channels) = requested_channels {
             let repaired_from = accessible_channels.len();
             if let Err(e) = super::req::confirm_requested_channel_access(
@@ -384,9 +410,140 @@ pub async fn handle_count(
     access.counted(total);
 }
 
+/// The channel a COUNT names when it asks only whether the caller is in that
+/// channel's member list: kind:39002 for one channel (`#d`), filtered to the
+/// caller's own pubkey (`#p`), with no other constraint but `limit`.
+///
+/// A writer cannot read the member list of a private channel, so the stored
+/// kind:39002 never counts for it. It may still learn its own membership, which
+/// its kind:44100 notice already tells it, so a client can check before it
+/// posts. REQ and `/query` stay refused: only the count answers.
+pub(crate) fn self_membership_channel(filter: &Filter, caller_hex: &str) -> Option<uuid::Uuid> {
+    let kinds = filter.kinds.as_ref()?;
+    let members_only = kinds.len() == 1
+        && kinds
+            .iter()
+            .all(|kind| u32::from(kind.as_u16()) == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS);
+    if !members_only
+        || filter.ids.is_some()
+        || filter.authors.is_some()
+        || filter.search.is_some()
+        || filter.since.is_some()
+        || filter.until.is_some()
+        || filter.generic_tags.len() != 2
+    {
+        return None;
+    }
+    let only = |letter| {
+        let values = filter
+            .generic_tags
+            .get(&nostr::SingleLetterTag::lowercase(letter))?;
+        let mut values = values.iter();
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    };
+    if !only(nostr::Alphabet::P)?.eq_ignore_ascii_case(caller_hex) {
+        return None;
+    }
+    only(nostr::Alphabet::D)?.parse().ok()
+}
+
+/// 1 when `pubkey` holds an active role in `channel`, a writer's included;
+/// otherwise 0.
+pub(crate) async fn self_membership_count(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    channel: uuid::Uuid,
+    pubkey: &[u8],
+) -> buzz_db::Result<u64> {
+    let role = state
+        .db
+        .get_member_role(buzz_db::Scope::Channel(community, channel), pubkey)
+        .await?;
+    Ok(u64::from(role.is_some()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_self_only_member_list_count_names_its_channel() {
+        let me = nostr::Keys::generate().public_key();
+        let other = nostr::Keys::generate().public_key();
+        let channel = uuid::Uuid::new_v4();
+        let p = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
+        let d = nostr::SingleLetterTag::lowercase(nostr::Alphabet::D);
+        let members = nostr::Kind::Custom(buzz_core::kind::KIND_NIP29_GROUP_MEMBERS as u16);
+        let probe = || {
+            Filter::new()
+                .kind(members)
+                .custom_tag(d, channel.to_string())
+                .custom_tag(p, me.to_hex())
+        };
+        let me_hex = me.to_hex();
+        assert_eq!(self_membership_channel(&probe(), &me_hex), Some(channel));
+        assert_eq!(
+            self_membership_channel(&probe().limit(1), &me_hex),
+            Some(channel),
+            "limit does not widen a count"
+        );
+        assert_eq!(
+            self_membership_channel(&probe(), &me_hex.to_uppercase()),
+            Some(channel)
+        );
+        let refused = [
+            ("someone else's pubkey", probe(), other.to_hex()),
+            (
+                "the whole list",
+                Filter::new()
+                    .kind(members)
+                    .custom_tag(d, channel.to_string()),
+                me_hex.clone(),
+            ),
+            (
+                "two pubkeys",
+                probe().custom_tag(p, other.to_hex()),
+                me_hex.clone(),
+            ),
+            (
+                "two channels",
+                probe().custom_tag(d, uuid::Uuid::new_v4().to_string()),
+                me_hex.clone(),
+            ),
+            (
+                "another kind too",
+                probe().kind(nostr::Kind::Custom(39000)),
+                me_hex.clone(),
+            ),
+            (
+                "another tag",
+                probe().custom_tag(
+                    nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
+                    channel.to_string(),
+                ),
+                me_hex.clone(),
+            ),
+            ("an author", probe().author(other), me_hex.clone()),
+            ("a search", probe().search("x"), me_hex.clone()),
+            (
+                "a time bound",
+                probe().since(nostr::Timestamp::from(1)),
+                me_hex.clone(),
+            ),
+            (
+                "a channel that is not a uuid",
+                Filter::new()
+                    .kind(members)
+                    .custom_tag(d, "general")
+                    .custom_tag(p, me.to_hex()),
+                me_hex.clone(),
+            ),
+        ];
+        for (what, filter, caller) in refused {
+            assert_eq!(self_membership_channel(&filter, &caller), None, "{what}");
+        }
+    }
 
     // ── W4: B2 COUNT gate — barrier expiry mid-flight blocks count query ────────
     //
