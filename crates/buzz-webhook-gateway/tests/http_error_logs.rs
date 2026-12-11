@@ -47,6 +47,9 @@ fn memory_state() -> AppState {
         user_management: None,
         intake: IntakeLimits {
             max_body_bytes: 1024,
+            concurrency: 32,
+            timeout: std::time::Duration::from_secs(10),
+            max_secrets: 8,
             timestamp_tolerance_seconds: 30,
         },
         rate_limiter: Arc::new(RateLimiter::new(100)),

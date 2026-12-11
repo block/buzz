@@ -133,6 +133,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         secrets,
         intake: IntakeLimits {
             max_body_bytes: c.max_body_bytes,
+            concurrency: c.intake_concurrency,
+            timeout: std::time::Duration::from_millis(c.intake_timeout_ms),
+            max_secrets: c.intake_max_secrets,
             timestamp_tolerance_seconds: c.timestamp_tolerance_seconds,
         },
         rate_limiter: Arc::new(RateLimiter::new(c.rate_limit_per_minute)),

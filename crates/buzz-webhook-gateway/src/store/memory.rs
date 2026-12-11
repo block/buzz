@@ -259,6 +259,23 @@ impl Store for MemoryStore {
         Ok(verifying_from(&s, integration_id, now))
     }
 
+    async fn intake_verifying_secrets(
+        &self,
+        integration_id: Uuid,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<IntegrationSecret>, StoreError> {
+        let s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
+        Ok(s.secrets
+            .get(&integration_id)
+            .into_iter()
+            .flatten()
+            .filter(|secret| secret.verifies_at(now))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
     async fn applied_operation(
         &self,
         operation_id: Uuid,
