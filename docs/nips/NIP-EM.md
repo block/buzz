@@ -6,7 +6,7 @@ Everyone Mentions
 
 `draft` `optional`
 
-**Depends on**: NIP-01 (basic event format), NIP-29 (relay-based groups), NIP-PL (push leases), NIP-LM (live mention subscriptions)
+**Depends on**: NIP-01 (basic event format), NIP-29 (relay-based groups), NIP-CL (channel types and membership notices)
 
 ## Abstract
 
@@ -19,7 +19,11 @@ channel at once, written as `@everyone` in the message body:
 
 The tag is a single channel-wide marker. It does not list recipients. Each
 reader decides from the tag, its own membership and its own mute settings
-whether the message alerts it.
+whether the message addresses it.
+
+This NIP defines the marker and how clients read and write it. Relay delivery
+of marked events through push (NIP-PL) and live mention subscriptions (NIP-LM)
+is deferred to a later extension (see [Relay behavior](#relay-behavior)).
 
 ## Motivation
 
@@ -37,7 +41,8 @@ that way has three problems:
   respect mute.
 
 A single marker avoids all three. Its cost is that a reader without this NIP
-sees only the text `@everyone` and gets no alert. That fails quietly, never
+gets no mention alert from the marker: it sees the text `@everyone` and treats
+the message as it treats any other channel message. That fails quietly, never
 loudly.
 
 ## Non-Goals
@@ -47,20 +52,28 @@ loudly.
   should answer a group ping at all) and is left to a later value.
 - **Permissions.** This NIP defines no sender restriction. Communities MAY add
   one later; a relay that enforces one rejects the event at write time.
-- **Recipient lists.** No pubkey list is computed or stored, by the client or
-  the relay.
+- **Relay delivery.** Push, live mention subscriptions and relay-computed
+  activity for marked events are left to a later extension.
 
 ## Terminology
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are as defined in
 RFC 2119.
 
-- **marker**: a `mention-all` tag whose second element is a value defined here.
+- **marker**: a tag of exactly two elements, `mention-all` and a value defined
+  here.
 - **channel**: the NIP-29 group named by the event's `h` tag.
-- **person**: a channel member that is not an agent. A pubkey is an agent when
-  the reader's existing agent classification says so (for example a `bot` role
-  in the channel, or an agent profile with NIP-OA owner attestation). This NIP
-  adds no new classification.
+- **eligible channel**: a channel whose NIP-CL channel type is `stream` or
+  `forum`. Every other type, including `dm`, `group`, `workflow`, `system` and
+  types added later, is not eligible.
+- **accept time**: when the relay accepted the event.
+- **person**: a channel member that is not an agent. Each reader decides this
+  for itself: an agent runtime knows it is an agent, and a person's client knows
+  it is not. This NIP adds no new classification. Clients that count or list the
+  people a marker addresses (for example to show a sender how many people it
+  will alert) use their existing agent classification, and different clients
+  MAY count differently; the count is informational and never changes who is
+  addressed.
 
 ## The tag
 
@@ -68,48 +81,83 @@ RFC 2119.
 ["mention-all", "<value>"]
 ```
 
-| Value    | Addresses                         |
-|----------|-----------------------------------|
-| `people` | every person who is a channel member when the reader evaluates the event |
+| Value    | Addresses |
+|----------|-----------|
+| `people` | every person who was a member of the channel at accept time, except the author |
 
 Rules:
 
-1. The marker is valid only on `kind:9` channel messages that carry an `h`
-   tag. Readers MUST ignore it on any other kind, including `kind:40003` edits.
+1. The marker is valid only on a `kind:9` event with exactly one `h` tag whose
+   value is a nonempty channel id, in an eligible channel. Readers MUST ignore
+   it on any other kind, including `kind:40003` edits, and in any channel that
+   is not eligible.
 2. A reader MUST ignore a `mention-all` tag with an unknown value, so later
    values can be added without old readers mis-alerting.
-3. Duplicate markers with the same value mean the same as one.
-4. Only the tag addresses. A body that contains `@everyone` without the tag
+3. A reader MUST ignore a `mention-all` tag that does not have exactly two
+   elements. `["mention-all", "people", "extra"]` is ignored.
+4. Duplicate markers with the same value mean the same as one.
+5. Only the tag addresses. A body that contains `@everyone` without the tag
    is plain text and MUST NOT alert. A tag without visible text still
    addresses; clients SHOULD write both.
-5. A sender SHOULD NOT add the marker to direct-message or one-person
-   channels, and readers MAY ignore it there.
 6. A message MAY carry the marker and ordinary `p` tags. A reader that is
    both `p`-tagged and addressed by the marker treats the message as one direct
-   mention, never two alerts.
+   mention, never two alerts. `p` tags keep their existing meaning, including
+   for agents.
+7. A writer MUST NOT expand the marker into a `p` tag per channel member, in
+   the same event or another one. That would reintroduce the size, phone-alert
+   and mute problems above.
 
 ## Reading
 
-When a reader receives a `kind:9` event with a `["mention-all", "people"]`
-marker, it is addressed when all of these hold:
+### Who is addressed
 
+A reader is addressed by a `["mention-all", "people"]` marker when all of these
+hold:
+
+- the event and channel meet rule 1;
 - the reader is a person, not an agent;
-- the reader is a member of the channel;
-- the reader is not the event's author.
+- the reader is not the event's author;
+- the reader was a member of the channel at accept time.
 
-A client SHOULD then:
+In a channel whose only person is the author, for example a personal chat with
+agents, the marker addresses nobody.
 
-- **alert** as a channel-wide mention, a category distinct from direct
+Membership is fixed at accept time. A person who joins later is not addressed;
+a person who leaves later does not undo an alert they already got. Evidence a
+reader MAY use:
+
+- **Live events.** For an event it receives on a live subscription while it is
+  a member, a reader MAY treat its current membership as membership at accept
+  time.
+- **History.** For an event read later from history, a reader MUST NOT alert.
+  It MAY count the event as a channel-wide mention (for example in unread
+  counts) only when it has evidence it was a member at accept time, such as a
+  NIP-CL `kind:44100` notice adding it that is older than the event with no
+  later `kind:44101` removing it before the event. Without that evidence it
+  treats the event as an ordinary channel message.
+
+Until a reader knows the channel's type, it MUST treat the channel as not
+eligible. It MAY re-evaluate the event once the type is known, under the
+history rule above.
+
+### What an addressed reader does
+
+A client:
+
+- SHOULD alert as a channel-wide mention, a category distinct from direct
   mentions, so people can turn it off separately;
-- **respect channel mute**: a muted channel does not alert, does not raise its
-  unread mention count and does not surface the message as a mention in
-  activity views, unless the reader is also `p`-tagged;
-- keep any rule it already applies to who can alert it. For example, a
-  client that does not alert for messages written by other people's agents MAY
-  keep doing so for this marker.
+- MUST respect channel mute for the marker: in a channel the reader has muted,
+  the marker does not alert, does not raise the channel's mention count and
+  does not surface the message as a mention in activity views. If the reader is
+  also `p`-tagged, the `p` tag keeps its existing behavior;
+- MAY keep any rule it already applies to which authors can alert it. For
+  example, a client that does not alert for messages written by other people's
+  agents MAY keep doing so for this marker.
 
-Agents and agent runtimes MUST NOT treat the `people` marker as addressing
-them. It never wakes an agent.
+The `people` marker never addresses an agent. Agent runtimes MUST NOT treat it
+as a request to them. Other mechanisms still apply as they would to any channel
+message: an explicit `p` tag still addresses an agent, and a watch that matches
+the event still observes it.
 
 ### Copies and edits
 
@@ -119,6 +167,9 @@ The marker addresses only the event that carries it.
   marker only if its own author chose to address the channel, in its own words.
   A client MUST NOT copy the marker from the original when forwarding or
   quoting.
+- A thread reply that carries the marker addresses the whole channel, like a
+  top-level message. A copy of that reply posted to the channel is a new event
+  and does not inherit the marker.
 - An edit (`kind:40003`) neither adds nor repeats an alert, whatever its body
   says. Removing `@everyone` from the visible text in an edit does not undo the
   original alert.
@@ -127,37 +178,41 @@ The marker addresses only the event that carries it.
 
 A client that writes the marker:
 
-- SHOULD only offer it in channels with more than one person;
+- MUST only write it on events that meet rule 1;
+- SHOULD only offer it in eligible channels with at least one other person, and
+  MAY also withhold it from channels it presents as personal chats;
 - SHOULD show the sender, before they send, how many people the message will
-  alert;
-- MUST NOT also add a `p` tag per channel member to reach old readers. That
-  would reintroduce the size, phone-alert and mute problems above.
+  alert.
 
 ## Relay behavior
 
-A relay MAY ignore the marker and store the event as it stores any `kind:9`
-event. Readers still work: desktop clients that see the event live can alert
+A relay needs no change to support this NIP. It stores and serves a marked
+event as it does any `kind:9` event. Readers that see the event live can alert
 on it themselves.
 
-A relay that serves activity history or push MAY treat the marker as an
-addressed delivery to every person in the channel, at the time it stores the
-event. If it does:
+The marker does not change the meaning of any existing query or subscription.
+In particular, a `#p` filter matches only `p` tags: a relay MUST NOT return an
+event for a `#p` filter, including a NIP-LM live mention subscription, merely
+because it carries the marker. A NIP-PL lease likewise matches marked
+events only through its existing selectors, and `suppress.p_tags_max` counts
+only `p` tags.
 
-- **Push (NIP-PL).** The marker does not count toward `suppress.p_tags_max`,
-  since the event carries no `p` tags for it. A relay SHOULD offer the
-  channel-wide mention as its own subscription class so clients can mute it
-  per channel.
-- **Mentions (NIP-LM).** A relay MAY return marked events to a live mention
-  subscription for a member's pubkey. It MUST advertise that in its NIP-11
-  `live_mentions` object before clients rely on it. A client MUST NOT assume a
-  relay matches the marker against `#p` filters.
-- **Membership** is evaluated when the event is stored. A person who joins
-  later is not retroactively addressed.
+A relay MAY keep a derived record of who a marked event addressed (for example
+for activity history), computed from membership at accept time. That record is
+not part of the event.
+
+Push delivery, live mention delivery and relay activity for marked events,
+including how a client discovers support, selects only channel-wide mentions,
+recovers after reconnect and mutes them per channel, are left to a later
+extension. That extension MUST keep the accept-time membership rule above.
 
 ## Compatibility
 
-- **Readers without this NIP** see `@everyone` as text and do not alert.
-- **Agent runtimes** need no change: they wake only on `p` tags.
+- **Readers without this NIP** see `@everyone` as text. They give no mention
+  alert from the marker, though they may still alert as they do for any channel
+  message.
+- **Agent runtimes** need no change: the marker does not address them, and they
+  keep waking on `p` tags.
 - **Later values** (for example one that also addresses agents) MUST be safe
   for readers that ignore them, per rule 2.
 
