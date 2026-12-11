@@ -6,7 +6,7 @@ services:
     container_name: buzz-postgres
     environment:
       POSTGRES_USER: buzz
-      POSTGRES_PASSWORD: buzz_dev
+      POSTGRES_PASSWORD: ${BUZZ_DEV_POSTGRES_PASSWORD:-buzz_dev}
       POSTGRES_DB: buzz
       PGDATA: /var/lib/postgresql/data
     ports:
@@ -180,6 +180,78 @@ services:
       com.buzz.env: "dev"
     restart: unless-stopped
 
+  relay:
+    build:
+      context: .
+      dockerfile: deploy/livekit/Dockerfile.relay
+    profiles: ["huddles"]
+    environment:
+      BUZZ_BIND_ADDR: 0.0.0.0:3000
+      RELAY_URL: ws://localhost:3000
+      DATABASE_URL: postgres://buzz@postgres:5432/buzz
+      PGPASSWORD: ${BUZZ_DEV_POSTGRES_PASSWORD:-buzz_dev}
+      REDIS_URL: redis://redis:6379
+      BUZZ_AUTO_MIGRATE: "true"
+      BUZZ_ALLOW_NIP_OA_AUTH: "true"
+      BUZZ_S3_ENDPOINT: http://minio:9000
+      BUZZ_S3_ADDRESSING_STYLE: path
+      BUZZ_S3_BUCKET: buzz-media
+      BUZZ_S3_ACCESS_KEY: buzz_dev
+      BUZZ_S3_SECRET_KEY: buzz_dev_secret
+      BUZZ_LIVEKIT_URL: ws://localhost:7880
+      BUZZ_LIVEKIT_API_URL: http://livekit:7880
+      BUZZ_LIVEKIT_API_KEY: devkey
+      BUZZ_LIVEKIT_API_SECRET: buzz-local-livekit-secret-change-me
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        if [ ! -s relay.key ]; then
+          openssl rand -hex 32 > relay.key.tmp
+          mv relay.key.tmp relay.key
+        fi
+        export BUZZ_RELAY_PRIVATE_KEY="$$(cat relay.key)"
+        exec /usr/local/bin/buzz-relay
+    volumes:
+      - huddles-relay-data:/var/lib/buzz
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      livekit:
+        condition: service_started
+    networks:
+      - buzz-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/_readiness"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 30s
+    restart: unless-stopped
+
+  # Opt-in local huddles. The commit includes token revocation; v1.13.11 does not.
+  livekit:
+    build:
+      context: https://github.com/livekit/livekit.git#6fd3a33e0c4844f49e5c8ff748c0ac756e880799
+    image: buzz-livekit:6fd3a33e
+    profiles: ["huddles"]
+    command: ["--config", "/etc/livekit.yaml"]
+    ports:
+      - "127.0.0.1:7880:7880"
+      - "127.0.0.1:7881:7881"
+      - "127.0.0.1:7882:7882/udp"
+    volumes:
+      - ./deploy/livekit/dev.yaml:/etc/livekit.yaml:ro
+    networks:
+      - buzz-net
+    restart: unless-stopped
+
   prometheus:
     image: prom/prometheus:latest
     container_name: buzz-prometheus
@@ -202,6 +274,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  huddles-relay-data:
   postgres-data:
     name: buzz-postgres-data
     labels:

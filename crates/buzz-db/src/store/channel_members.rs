@@ -316,9 +316,18 @@ pub async fn lock_channel_archived_at_in_transaction(
     tx: &mut CommunityTx,
     channel_id: Uuid,
 ) -> Result<Option<DateTime<Utc>>> {
+    Ok(lock_channel_row_in_transaction(tx, channel_id).await?.0)
+}
+
+/// [`lock_channel_archived_at_in_transaction`], also returning the locked
+/// row's `created_by`.
+pub async fn lock_channel_row_in_transaction(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+) -> Result<(Option<DateTime<Utc>>, Vec<u8>)> {
     let community_id = tx.community();
-    let row: Option<(Option<DateTime<Utc>>, bool)> = sqlx::query_as(
-        "SELECT archived_at, deleted_at IS NOT NULL FROM channels \
+    let row: Option<(Option<DateTime<Utc>>, bool, Vec<u8>)> = sqlx::query_as(
+        "SELECT archived_at, deleted_at IS NOT NULL, created_by FROM channels \
          WHERE community_id = $1 AND id = $2 \
          FOR NO KEY UPDATE",
     )
@@ -328,8 +337,8 @@ pub async fn lock_channel_archived_at_in_transaction(
     .await?;
     match row {
         None => Err(DbError::ChannelNotFound(channel_id)),
-        Some((_, true)) => Ok(None),
-        Some((archived_at, false)) => Ok(archived_at),
+        Some((_, true, created_by)) => Ok((None, created_by)),
+        Some((archived_at, false, created_by)) => Ok((archived_at, created_by)),
     }
 }
 
@@ -355,7 +364,8 @@ pub async fn lock_channel_ttl_shared_in_transaction(
     Ok(())
 }
 
-/// The channel settings that decide whether a non-member may write.
+/// The channel settings that decide whether a non-member may write and
+/// whether the channel is ephemeral.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ChannelWriteSettings {
     /// `"open"` or `"private"`.
@@ -364,19 +374,22 @@ pub struct ChannelWriteSettings {
     pub join_role: String,
     /// Whether only owners and admins may add people.
     pub admin_adds: bool,
+    /// Ephemeral TTL in seconds, or `None` for a permanent channel.
+    pub ttl_seconds: Option<i32>,
 }
 
 /// The live channel's [`ChannelWriteSettings`] on a caller-owned
-/// transaction, or `None` when the channel is missing or deleted. These
-/// settings change only under the channel's membership lock, so a caller
-/// holding that lock reads the value that stays in force until it commits.
+/// transaction, or `None` when the channel is missing or deleted. Admission
+/// settings change only under the channel's membership lock, and `ttl_seconds`
+/// changes only under the exclusive TTL lock and channel row lock, so a caller
+/// holding those locks reads values that stay in force until it commits.
 pub async fn channel_write_settings_in_transaction(
     tx: &mut CommunityTx,
     channel_id: Uuid,
 ) -> Result<Option<ChannelWriteSettings>> {
     let community_id = tx.community();
     let settings = sqlx::query_as::<_, ChannelWriteSettings>(
-        "SELECT visibility::text AS visibility, join_role, admin_adds FROM channels \
+        "SELECT visibility::text AS visibility, join_role, admin_adds, ttl_seconds FROM channels \
          WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL",
     )
     .bind(community_id.as_uuid())
@@ -422,6 +435,145 @@ pub async fn active_role_in_transaction(
 }
 
 // ── End transaction-level helpers ─────────────────────────────────────────────
+
+/// A huddle seat's channel facts, read from one snapshot.
+#[derive(Debug)]
+pub struct HuddleChannelAuthority {
+    /// The huddle, then its parent when the parent is another channel.
+    pub channels: Vec<ChannelRecord>,
+    /// Whether the parent carries the huddle creator's start link (always
+    /// `true` when the huddle is its own parent).
+    pub linked: bool,
+    /// `(channel, pubkey, active role)` for every channel and key.
+    pub roles: Vec<(Uuid, Vec<u8>, Option<String>)>,
+    /// Each key's effective ban and timeout, in `keys` order.
+    pub restrictions: Vec<crate::moderation::RestrictionState>,
+    /// Whether the community itself admits only roster members.
+    pub members_only: bool,
+    /// Each key's direct relay membership, in `keys` order.
+    pub relay_members: Vec<bool>,
+    /// The first key's stored agent owner, if it is a bound agent.
+    pub agent_owner: Option<Vec<u8>>,
+}
+
+const HUDDLE_AUTHORITY_BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+
+/// Read each subject's channel facts from one `REPEATABLE READ, READ ONLY`
+/// transaction on the primary, without locks. An atomic change that moves
+/// authority between channels or between subjects is seen whole or not at
+/// all, which separate statements cannot promise. Each subject supplies its
+/// own parent and keys. A missing or deleted channel is
+/// [`DbError::ChannelNotFound`].
+async fn read_huddle_channel_authorities<const N: usize>(
+    pool: &PgPool,
+    community_id: CommunityId,
+    huddle: Uuid,
+    subjects: [(Uuid, &[&[u8]]); N],
+) -> Result<[HuddleChannelAuthority; N]> {
+    use sqlx::Connection as _;
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let mut tx = connection.begin_with(HUDDLE_AUTHORITY_BEGIN).await?;
+    let mut reads = Vec::with_capacity(N);
+    for (parent, keys) in subjects {
+        reads.push(
+            read_huddle_channel_authority(&mut tx, community_id, huddle, parent, keys).await?,
+        );
+    }
+    tx.rollback().await?;
+    reads
+        .try_into()
+        .map_err(|_| DbError::InvalidData("huddle authority subject count".into()))
+}
+
+async fn read_huddle_channel_authority(
+    conn: &mut PgConnection,
+    community_id: CommunityId,
+    huddle: Uuid,
+    parent: Uuid,
+    keys: &[&[u8]],
+) -> Result<HuddleChannelAuthority> {
+    let mut ids = vec![huddle];
+    if parent != huddle {
+        ids.push(parent);
+    }
+    let mut channels: Vec<ChannelRecord> = Vec::new();
+    let mut linked = true;
+    let mut roles = Vec::new();
+    for id in ids {
+        let channel = get_channel_tx(conn, community_id, id).await?;
+        if id != huddle {
+            linked = crate::event::huddle_started_link_exists_on(
+                conn,
+                community_id,
+                parent,
+                huddle,
+                &channels[0].created_by,
+            )
+            .await?;
+        }
+        for key in keys {
+            let role = get_active_role_tx(conn, community_id, id, key).await?;
+            roles.push((id, key.to_vec(), role));
+        }
+        channels.push(channel);
+        #[cfg(test)]
+        huddle_read_hook::after_channel(community_id).await;
+    }
+    // Last, so a pause after the channels shows restrictions share their snapshot.
+    let (members_only, reads) =
+        crate::moderation::membership_and_restrictions_on(conn, community_id, keys).await?;
+    let agent_owner = reads.first().and_then(|read| read.agent_owner.clone());
+    let (relay_members, restrictions) = reads
+        .into_iter()
+        .map(|read| (read.relay_member, read.restriction))
+        .unzip();
+    Ok(HuddleChannelAuthority {
+        channels,
+        linked,
+        roles,
+        restrictions,
+        members_only,
+        relay_members,
+        agent_owner,
+    })
+}
+
+/// Test-only pause after the huddle authority read finishes a channel's
+/// statements, keyed by community.
+#[cfg(test)]
+pub(crate) mod huddle_read_hook {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+    use tokio::sync::{oneshot, Notify};
+
+    use crate::CommunityId;
+
+    type Gate = (oneshot::Sender<()>, Arc<Notify>);
+    static GATES: LazyLock<Mutex<HashMap<CommunityId, Gate>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(crate) fn arm(community: CommunityId) -> (oneshot::Receiver<()>, Arc<Notify>) {
+        let (arrived, rx) = oneshot::channel();
+        let release = Arc::new(Notify::new());
+        GATES
+            .lock()
+            .unwrap()
+            .insert(community, (arrived, release.clone()));
+        (rx, release)
+    }
+
+    pub(super) async fn after_channel(community: CommunityId) {
+        let gate = GATES.lock().unwrap().remove(&community);
+        if let Some((arrived, release)) = gate {
+            let _ = arrived.send(());
+            release.notified().await;
+        }
+    }
+}
 
 /// The immutable facts that every relay-signed group-state event
 /// (kinds 39000–39002) publishes about its channel.
@@ -3204,6 +3356,38 @@ impl Db {
         let (community_id, channel_id) = scope.channel_key()?;
         get_member_role(&self.pool, community_id, channel_id, pubkey).await
     }
+
+    /// Read a huddle seat's channel facts from one snapshot. See
+    /// [`HuddleChannelAuthority`].
+    ///
+    /// Scope: [`Scope::Channel`] of the huddle.
+    #[datastore_span(name = "huddle_channel_authority", system = "postgresql")]
+    pub async fn huddle_channel_authority(
+        &self,
+        scope: Scope,
+        parent: Uuid,
+        keys: &[&[u8]],
+    ) -> Result<HuddleChannelAuthority> {
+        let (community_id, huddle) = scope.channel_key()?;
+        let [authority] =
+            read_huddle_channel_authorities(&self.pool, community_id, huddle, [(parent, keys)])
+                .await?;
+        Ok(authority)
+    }
+
+    /// Read several huddle seats' channel facts from one snapshot, so that
+    /// a decision needing all of them never pairs two committed states.
+    ///
+    /// Scope: [`Scope::Channel`] of the huddle shared by the seats.
+    #[datastore_span(name = "huddle_channel_authorities", system = "postgresql")]
+    pub async fn huddle_channel_authorities<const N: usize>(
+        &self,
+        scope: Scope,
+        subjects: [(Uuid, &[&[u8]]); N],
+    ) -> Result<[HuddleChannelAuthority; N]> {
+        let (community_id, huddle) = scope.channel_key()?;
+        read_huddle_channel_authorities(&self.pool, community_id, huddle, subjects).await
+    }
 }
 
 #[cfg(test)]
@@ -3221,6 +3405,203 @@ mod postgres_tests {
         PgPool::connect(&crate::test_support::database_url())
             .await
             .expect("connect to test DB")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn huddle_channel_authorities_share_one_snapshot() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let huddle = create_test_channel(
+            &pool,
+            *community.as_uuid(),
+            "original name",
+            ChannelType::Stream,
+            ChannelVisibility::Private,
+            None,
+            &random_pubkey(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+        let db = crate::Db::from_pool(pool.clone());
+        let scope = Scope::Channel(community, huddle);
+        // The independent reads are a control for the test. A display-name
+        // change should be visible only to reads started after the write.
+        for (joint, before, after) in [
+            (false, "original name", "updated name"),
+            (true, "updated name", "final name"),
+        ] {
+            let (arrived, release) = huddle_read_hook::arm(community);
+            let reader = db.clone();
+            let scope = scope.clone();
+            let read = tokio::spawn(async move {
+                let first = random_pubkey();
+                let second = random_pubkey();
+                if joint {
+                    reader
+                        .huddle_channel_authorities(
+                            scope,
+                            [
+                                (huddle, &[first.as_slice()]),
+                                (huddle, &[second.as_slice()]),
+                            ],
+                        )
+                        .await
+                } else {
+                    let first = reader
+                        .huddle_channel_authority(scope.clone(), huddle, &[first.as_slice()])
+                        .await?;
+                    let second = reader
+                        .huddle_channel_authority(scope, huddle, &[second.as_slice()])
+                        .await?;
+                    Ok([first, second])
+                }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), arrived)
+                .await
+                .expect("first subject was not read")
+                .unwrap();
+            sqlx::query("UPDATE channels SET name = $1 WHERE community_id = $2 AND id = $3")
+                .bind(after)
+                .bind(community.as_uuid())
+                .bind(huddle)
+                .execute(&pool)
+                .await
+                .unwrap();
+            release.notify_one();
+
+            let [first, second] = read.await.unwrap().unwrap();
+            assert_eq!(first.channels[0].name, before);
+            assert_eq!(
+                second.channels[0].name,
+                if joint { before } else { after },
+                "only the joint read should retain the first subject's snapshot"
+            );
+        }
+    }
+
+    /// An atomic change that moves a key's role from the huddle to its parent
+    /// is seen whole: no reading pairs the huddle's old role with the parent's
+    /// new one, which neither committed state granted.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn huddle_channel_authority_reads_one_snapshot_across_both_channels() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let creator = random_pubkey();
+        let actor = random_pubkey();
+        let mut ids = Vec::new();
+        for ttl in [None, Some(600)] {
+            ids.push(
+                create_test_channel(
+                    &pool,
+                    *community.as_uuid(),
+                    "huddle-snapshot",
+                    ChannelType::Stream,
+                    ChannelVisibility::Private,
+                    None,
+                    &creator,
+                    ttl,
+                )
+                .await
+                .unwrap()
+                .id,
+            );
+        }
+        let (parent, huddle) = (ids[0], ids[1]);
+        let content = format!(r#"{{"ephemeral_channel_id":"{huddle}"}}"#);
+        sqlx::query(
+            "INSERT INTO events (community_id,id,pubkey,created_at,kind,tags,content,sig,channel_id) \
+             VALUES ($1,$2,$3,NOW(),48100,'[]'::jsonb,$4,$5,$6)",
+        )
+        .bind(community.as_uuid())
+        .bind(random_pubkey())
+        .bind(&creator)
+        .bind(&content)
+        .bind([7_u8; 64].to_vec())
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO channel_members (community_id,channel_id,pubkey,role,invited_by) \
+             VALUES ($1,$2,$3,'member',$4)",
+        )
+        .bind(community.as_uuid())
+        .bind(huddle)
+        .bind(&actor)
+        .bind(&creator)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let db = crate::Db::from_pool(pool.clone());
+        let (arrived, release) = huddle_read_hook::arm(community);
+        let keys = [actor.clone()];
+        let read = tokio::spawn(async move {
+            let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+            db.huddle_channel_authority(Scope::Channel(community, huddle), parent, &keys)
+                .await
+        });
+        arrived.await.unwrap();
+        // One commit moves the actor from the huddle to the parent and times
+        // them out.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO community_bans (community_id,pubkey,muted_until,actor_pubkey) \
+             VALUES ($1,$2,NOW() + interval '5 minutes',$3)",
+        )
+        .bind(community.as_uuid())
+        .bind(&actor)
+        .bind(&creator)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "DELETE FROM channel_members WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3",
+        )
+        .bind(community.as_uuid())
+        .bind(huddle)
+        .bind(&actor)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO channel_members (community_id,channel_id,pubkey,role,invited_by) \
+             VALUES ($1,$2,$3,'member',$4)",
+        )
+        .bind(community.as_uuid())
+        .bind(parent)
+        .bind(&actor)
+        .bind(&creator)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        release.notify_one();
+
+        let read = read.await.unwrap().unwrap();
+        assert!(read.linked);
+        assert_eq!(
+            read.restrictions[0].muted_until, None,
+            "the timeout came from after the huddle's snapshot"
+        );
+        let role = |channel| {
+            read.roles
+                .iter()
+                .find(|(id, key, _)| *id == channel && *key == actor)
+                .unwrap()
+                .2
+                .clone()
+        };
+        assert_eq!(role(huddle).as_deref(), Some("member"));
+        assert_eq!(
+            role(parent),
+            None,
+            "the parent role came from after the huddle's snapshot"
+        );
     }
 
     #[tokio::test]

@@ -297,24 +297,24 @@ test("Rust files build only the targets they can be part of, merged per package 
     ["crates/buzz-test-client/tests/e2e_git/owner_boundaries.rs", []],
   ])
     assert.deepEqual(rustTarget(file), flags, file);
-  // Two integration tests keep two `--test` flags: `--test codec connection`
-  // would make nextest filter on a test named "connection" and repeat nothing.
+  // Two integration tests keep two `--test` flags: `--test e2e_git e2e_media`
+  // would make nextest filter on a test named "e2e_media" and repeat nothing.
   const args = (...entries) =>
     [...rustGroups(entries).values()].map((group) => group.args);
   assert.deepEqual(
     args(
-      "crates/buzz-audio-client/tests/codec.rs::roundtrip",
-      "crates/buzz-audio-client/tests/connection.rs::connects",
+      "crates/buzz-test-client/tests/e2e_git.rs::roundtrip",
+      "crates/buzz-test-client/tests/e2e_media.rs::connects",
     ),
-    [["-p", "buzz-audio-client", "--test", "codec", "--test", "connection"]],
+    [["-p", "buzz-test-client", "--test", "e2e_git", "--test", "e2e_media"]],
   );
   assert.deepEqual(
     args(
-      "crates/buzz-audio-client/src/wire.rs::tests::frame",
-      "crates/buzz-audio-client/src/jitter.rs::tests::order",
-      "crates/buzz-audio-client/tests/codec.rs::roundtrip",
+      "crates/buzz-test-client/src/lib.rs::tests::frame",
+      "crates/buzz-test-client/src/acceptance/mod.rs::tests::order",
+      "crates/buzz-test-client/tests/e2e_git.rs::roundtrip",
     ),
-    [["-p", "buzz-audio-client", "--lib", "--bins", "--test", "codec"]],
+    [["-p", "buzz-test-client", "--lib", "--bins", "--test", "e2e_git"]],
   );
   // A custom-path file builds every target of its package; packages stay apart.
   assert.deepEqual(

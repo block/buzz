@@ -90,14 +90,12 @@ mod postgres_tests {
 
         /// A live socket bound to `keys` in this community.
         fn socket(&self, keys: &Keys) -> (CommunityConnectionControl, CommunityConnectionGuard) {
-            let control = CommunityConnectionControl::new(CancellationToken::new());
-            control.bind_pubkey(keys.public_key().to_bytes());
-            let guard = self.state.community_connections.register(
-                Uuid::new_v4(),
+            crate::test_support::root_connection(
+                &self.state,
                 self.community,
-                control.clone(),
-            );
-            (control, guard)
+                keys.public_key().to_bytes(),
+                None,
+            )
         }
 
         /// A root WebSocket authenticated as `keys`; the receiver gets its

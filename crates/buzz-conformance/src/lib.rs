@@ -42,6 +42,7 @@
 
 pub mod checker;
 pub mod git_land;
+pub mod livekit;
 pub mod transitions;
 
 use serde::{Deserialize, Serialize};

@@ -640,6 +640,13 @@ pub struct RestrictionState {
     pub muted_until: Option<DateTime<Utc>>,
 }
 
+impl RestrictionState {
+    /// Timeout expiry at the caller's decision time.
+    pub fn active_timeout(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.muted_until.filter(|until| *until > now)
+    }
+}
+
 /// Fetch the effective restriction state for a pubkey in one community.
 ///
 /// An agent is restricted by its own row and by its owner's row
@@ -668,6 +675,26 @@ pub async fn restriction_state_read_at(
     )
     .await?;
     let read_at = std::time::Instant::now();
+    Ok(ReadAt {
+        value: restriction_state_on(&mut connection, community, pubkey).await?,
+        read_at,
+    })
+}
+
+/// Read effective bans/timeouts without acquiring another pooled connection.
+pub async fn restriction_state_in_transaction(
+    tx: &mut crate::CommunityTx,
+    pubkey: &[u8],
+) -> Result<RestrictionState> {
+    let community = tx.community();
+    restriction_state_on(tx.conn(), community, pubkey).await
+}
+
+pub(crate) async fn restriction_state_on(
+    connection: &mut sqlx::PgConnection,
+    community: CommunityId,
+    pubkey: &[u8],
+) -> Result<RestrictionState> {
     let row = sqlx::query(
         r#"
         SELECT
@@ -688,17 +715,104 @@ pub async fn restriction_state_read_at(
     )
     .bind(community.as_uuid())
     .bind(pubkey)
-    .fetch_one(&mut *connection)
+    .fetch_one(connection)
     .await?;
 
-    Ok(ReadAt {
-        value: RestrictionState {
-            banned: row.try_get("banned")?,
-            own_banned: row.try_get("own_banned")?,
-            muted_until: row.try_get("muted_until")?,
-        },
-        read_at,
+    Ok(RestrictionState {
+        banned: row.try_get("banned")?,
+        own_banned: row.try_get("own_banned")?,
+        muted_until: row.try_get("muted_until")?,
     })
+}
+
+/// One key's direct relay membership, effective restriction, and stored agent
+/// owner, read from one statement by [`membership_and_restrictions_in_transaction`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyAuthority {
+    /// Whether this key has a direct row in `relay_members`.
+    pub relay_member: bool,
+    /// Effective community ban and timeout state (including an agent's owner).
+    pub restriction: RestrictionState,
+    /// The key's stored `users.agent_owner_pubkey`, if bound as an agent.
+    pub agent_owner: Option<Vec<u8>>,
+}
+
+/// Whether the community admits only roster members, then each key's direct
+/// relay membership, effective restriction, and stored agent owner in `keys`
+/// order, all from one statement and therefore one snapshot. A permission
+/// raise must not combine one key's membership, owner binding, or policy with
+/// another moment's restriction. The policy is the community's own (an
+/// inactive community fails closed, a missing row stays open, as in
+/// [`crate::Db::community_requires_relay_membership`]); the caller adds any
+/// deployment floor. An agent is also restricted by its owner's row
+/// (`users.agent_owner_pubkey`).
+pub(crate) async fn membership_and_restrictions_on(
+    connection: &mut sqlx::PgConnection,
+    community: CommunityId,
+    keys: &[&[u8]],
+) -> Result<(bool, Vec<KeyAuthority>)> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            COALESCE((SELECT require_relay_membership OR archived_at IS NOT NULL
+                      OR deleted_at IS NOT NULL OR deletion_state <> 'active'
+                      FROM communities WHERE id = $1), false) AS members_only,
+            EXISTS (SELECT 1 FROM relay_members m
+                    WHERE m.community_id = $1 AND m.pubkey = encode(k.key, 'hex')) AS member,
+            u.agent_owner_pubkey AS agent_owner,
+            r.banned, r.own_banned, r.muted_until
+        FROM unnest($2::bytea[]) WITH ORDINALITY AS k(key, ord)
+        LEFT JOIN users u
+          ON u.community_id = $1 AND u.pubkey = k.key
+        CROSS JOIN LATERAL (
+            SELECT
+                COALESCE(bool_or(banned AND (ban_expires_at IS NULL OR ban_expires_at > now())), false)
+                    AS banned,
+                COALESCE(bool_or(pubkey = k.key AND banned
+                                 AND (ban_expires_at IS NULL OR ban_expires_at > now())), false)
+                    AS own_banned,
+                max(CASE WHEN muted_until > now() THEN muted_until END) AS muted_until
+            FROM community_bans
+            WHERE community_id = $1
+              AND (pubkey = k.key
+                   OR (u.agent_owner_pubkey IS NOT NULL AND pubkey = u.agent_owner_pubkey))
+        ) r
+        ORDER BY k.ord
+        "#,
+    )
+    .bind(community.as_uuid())
+    .bind(keys)
+    .fetch_all(connection)
+    .await?;
+    // No keys reads no row, and so no policy: fail closed.
+    let members_only = match rows.first() {
+        Some(row) => row.try_get("members_only")?,
+        None => true,
+    };
+    let reads = rows
+        .iter()
+        .map(|row| {
+            Ok(KeyAuthority {
+                relay_member: row.try_get("member")?,
+                restriction: RestrictionState {
+                    banned: row.try_get("banned")?,
+                    own_banned: row.try_get("own_banned")?,
+                    muted_until: row.try_get("muted_until")?,
+                },
+                agent_owner: row.try_get("agent_owner")?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok((members_only, reads))
+}
+
+/// [`membership_and_restrictions_on`] on an admitted transaction.
+pub async fn membership_and_restrictions_in_transaction(
+    tx: &mut crate::CommunityTx,
+    keys: &[&[u8]],
+) -> Result<(bool, Vec<KeyAuthority>)> {
+    let community = tx.community();
+    membership_and_restrictions_on(tx.conn(), community, keys).await
 }
 
 /// Fetch the full ban/timeout row (moderation queue / audit views).

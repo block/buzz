@@ -62,6 +62,7 @@ jobs:
               - 'scripts/reconcile-schema-after-pgschema.sql'
               - 'scripts/repair-events-pkey.sql'
               - 'scripts/start-relay-for-tests.sh'
+              - 'scripts/verify-huddle-gate.sh'
               - 'bin/pgschema'
               - 'bin/.pgschema-*.pkg'
               - 'bin/verus'
@@ -79,15 +80,18 @@ jobs:
               - '.github/actions/**'
               - 'docker-compose.yml'
               - 'docker-compose.ci.yml'
+              - 'deploy/livekit/dev.yaml'
               - 'scripts/run-tests.sh'
               - 'scripts/ci-apt-retry.sh'
               - 'scripts/ci-hermit-retry.sh'
               - 'Justfile'
-            # What can change the Verus proof of buzz-git-gate. Each path also
-            # selects rust, whose Unit Tests job runs the proof.
+            # What can change a Verus proof (buzz-git-gate, buzz-huddle-gate).
+            # Each path also selects rust, whose Unit Tests job runs the proofs.
             git-gate:
               - 'crates/buzz-git-gate/**'
               - 'scripts/verify-git-gate.sh'
+              - 'crates/buzz-huddle-gate/**'
+              - 'scripts/verify-huddle-gate.sh'
               - 'bin/verus'
               - 'bin/cargo-verus'
               - 'bin/.verus-*.pkg'

@@ -435,6 +435,12 @@ jobs:
             --archive-file target/ci/backend-integration-tests.tar.zst \
             -E 'package(buzz-relay) and (test(/^rejection::/) or test(/^admission::/))' \
             --run-ignored all
+      - name: LiveKit sweep lease regression
+        run: |
+          cargo nextest run \
+            --archive-file target/ci/backend-integration-tests.tar.zst \
+            -E 'package(buzz-relay) and test(/^livekit::runtime::tests::/)' \
+            --run-ignored ignored-only
       - name: Mesh ready-registry index regressions
         env:
           BUZZ_TEST_REDIS_URL: redis://localhost:6379
@@ -540,12 +546,45 @@ jobs:
           pattern: relay-test-artifacts-*
           merge-multiple: true
           path: target/ci
+      - name: Start pinned LiveKit
+        # Reuse the huddles profile's server pin and revocation config. The
+        # relay webhook hostname maps to the runner-side relay.
+        run: |
+          docker compose -f docker-compose.yml -f - --profile huddles up -d --build livekit <<'COMPOSE'
+          services:
+            livekit:
+              extra_hosts:
+                relay: host-gateway
+          COMPOSE
+          curl --retry 30 --retry-all-errors --retry-delay 1 --max-time 2 \
+            -fsS http://127.0.0.1:7880/
       - name: Start relay
         env:
           BUZZ_MEDIA_READ_MODE: enforce
+          BUZZ_ALLOW_NIP_OA_AUTH: "true"
+          BUZZ_LIVEKIT_URL: ws://127.0.0.1:7880
+          BUZZ_LIVEKIT_API_URL: http://127.0.0.1:7880
+          BUZZ_LIVEKIT_API_KEY: devkey
+          BUZZ_LIVEKIT_API_SECRET: buzz-local-livekit-secret-change-me
         run: |
           chmod +x ./target/ci/buzz-relay ./target/ci/git-credential-nostr
           ./scripts/start-relay-for-tests.sh --no-build
+      - name: LiveKit wire contract
+        shell: bash
+        env:
+          RELAY_HTTP_PORT: "3000"
+          LIVEKIT_HTTP_URL: http://127.0.0.1:7880
+          LIVEKIT_API_SECRET: buzz-local-livekit-secret-change-me
+        run: |
+          # The LiveKit fixture uses 127.0.0.1; the general suite uses localhost.
+          ./scripts/seed-local-community.sh
+          cargo test --locked -p buzz-test-client --test e2e_livekit -- \
+            --ignored --exact --nocapture \
+            relay_mints_only_the_contract_grant_to_members \
+            only_the_owner_publishes_in_a_side_room_and_only_a_microphone \
+            leave_revokes_exactly_that_admission 2>&1 | tee "$RUNNER_TEMP/livekit-wire.log"
+          # libtest exits successfully when a requested name stops matching.
+          grep -Fxq 'running 3 tests' "$RUNNER_TEMP/livekit-wire.log"
       - name: Relay E2E tests
         run: |
           cargo test -p buzz-test-client --test e2e_persona --test e2e_team_catalog --test e2e_nostr_interop --test e2e_thread_roots --test e2e_project --test e2e_acceptance -- --ignored --nocapture
@@ -576,12 +615,18 @@ jobs:
         env:
           RELAY_URL: ws://localhost:3000
           RELAY_HTTP_URL: http://localhost:3000
-      - name: Upload relay logs
+      - name: Collect LiveKit logs
+        if: failure()
+        run: docker compose --profile huddles logs --no-color livekit > /tmp/buzz-livekit.log
+      - name: Upload relay and LiveKit logs
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: relay-e2e-artifacts
-          path: /tmp/buzz-relay.log
+          path: |
+            /tmp/buzz-relay.log
+            /tmp/buzz-livekit.log
+            ${{ runner.temp }}/livekit-wire.log
           if-no-files-found: ignore
 
 

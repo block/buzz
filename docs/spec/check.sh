@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Model-checks the Git-on-object-storage protocol (docs/git-on-object-storage.md),
 # the governance of Git repositories (GitGovernance.tla), how a governed push
-# lands (GitGovernanceLand.tla), and that the landing refines both
-# (MCGitGovernanceLand.tla).
+# lands (GitGovernanceLand.tla), that the landing refines both
+# (MCGitGovernanceLand.tla), and LiveKit huddle authority
+# (docs/livekit-huddles.md).
 #
 #   docs/spec/check.sh            run the whole suite
-#   docs/spec/check.sh NAME...    run only the named checks; a name that is
-#                                 not a check is an error (exit status 2)
+#   docs/spec/check.sh NAME...    run only the exact check names given
+#                                 (livekit selects one configuration)
+#                                 unknown name: exit status 2
 #
 # The suite has two halves.  The protocol as specified must satisfy every
 # property.  Each seeded design error must violate the property named for it;
@@ -26,7 +28,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # Reject names that are not checks before doing any work.  Otherwise a
 # misspelled name selects nothing and the run reports success without having
 # checked anything.  The names are read from the `check` lines of this file.
-known=$({ echo refdb; sed -nE 's/^[glm]?check +([a-z0-9-]+) .*/\1/p' "$here/$(basename "$0")"; })
+known=$({ echo refdb; sed -nE 's/^([glm]?check|livekit) +([a-z0-9-]+) .*/\2/p' "$here/$(basename "$0")"; })
 for name in "$@"; do
   if ! printf '%s\n' "$known" | grep -qxF -- "$name"; then
     echo "error: unknown check '$name'" >&2
@@ -73,7 +75,9 @@ wanted() {
 #   verdict: "pass", "violated:<property>", or "error"
 tlc() {
   local name=$1 module=$2 config=$3 log="$out/$1.txt" verdict states
-  java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers "$workers" -deadlock \
+  # The default heap, 25% of RAM, is only about 4 GB on a 16 GB hosted runner.
+  java -XX:+UseParallelGC -XX:MaxRAMPercentage=75 -cp "$jar" \
+    tlc2.TLC -workers "$workers" -deadlock \
     -metadir "$out/$name.meta" -config "$config" "$module" >"$log" 2>&1 || true
   rm -rf "$out/$name.meta"
   if grep -q "Model checking completed. No error has been found." "$log"; then
@@ -85,8 +89,12 @@ tlc() {
     verdict="violated:Refines"
   elif grep -q "Error: Action property .* is violated" "$log"; then
     verdict="violated:$(sed -n 's/^Error: Action property \(.*\) is violated.*/\1/p' "$log" | head -1)"
+  elif grep -q "Error: Temporal properties were violated" "$log"; then
+    # TLC does not name the temporal property; callers check only one.
+    verdict=violated:temporal
   else
     verdict=error
+    tail -n 30 "$log" >&2 # name the cause (out of memory, disk, crash) in the job log
   fi
   states=$(sed -n 's/^\([0-9,]*\) states generated, \([0-9,]*\) distinct states found.*/\2/p' "$log" | tail -1)
   echo "$verdict ${states:-?}"
@@ -119,6 +127,32 @@ check() {
   result=$(tlc "$name" MCGitOnObjectStore.tla "$cfg")
   verdict=${result% *}; states=${result#* }
   report "$name" "$expect" "$verdict" "$states" $(( $(date +%s) - start ))
+}
+
+# livekit NAME EXPECT [sed-expression...]
+#   As check, for MCLiveKitHuddle.cfg.  EXPECT is "pass", an invariant, or
+#   one of the temporal properties Eviction and Retirement.
+livekit() {
+  local name=$1 expect=$2 cfg="$out/$1.cfg" e result verdict start
+  local args=(-e '/^\\\*/d')
+  shift 2
+  wanted "$name" || return 0
+  for e in "$@"; do args+=(-e "$e"); done
+  if [ "$expect" != pass ]; then args+=(-e '/^INVARIANT /d' -e '/^PROPERTY /d'); fi
+  sed "${args[@]}" MCLiveKitHuddle.cfg >"$cfg"
+  case "$expect" in
+    pass) ;;
+    # TypeOK stays: fairness over Minted is sound only while it holds.
+    ConvergesAfterRestore) echo "PROPERTY $expect" >>"$cfg" ;;
+    Eviction | Retirement) printf 'INVARIANT TypeOK\nPROPERTY %s\n' "$expect" >>"$cfg" ;;
+    *) echo "INVARIANT $expect" >>"$cfg" ;;
+  esac
+  start=$(date +%s)
+  result=$(tlc "$name" MCLiveKitHuddle.tla "$cfg")
+  verdict=${result% *}
+  # Only $expect was checked, so a temporal violation is a violation of it.
+  [ "$verdict" = violated:temporal ] && verdict="violated:$expect"
+  report "$name" "$expect" "$verdict" "${result#* }" $(( $(date +%s) - start ))
 }
 
 # temporal NAME MODULE: is the definition of NAME in MODULE an action
@@ -264,6 +298,77 @@ check no-connectivity      PublishedClosed           "$(fault no-connectivity)" 
 echo
 echo "Coverage (a behavior of the protocol as specified that must be reachable)"
 check relayed-ok           NeverRelaysOk             "$NO_SETTER"
+
+# LiveKit huddle authority.  The full configuration checks the safety
+# invariants over two communities.  Liveness, leaves, deadlines and the
+# liveness faults use one community.  That loses nothing: TypeOK, checked over
+# two, puts every seat in its own admission's community, and ValidIn reads only
+# that community, so a second community cannot change whether a seat is swept.
+# Restarts are checked twice: liveness with one human, and safety with two, so
+# a non-owner human still meets a restart.  Separation under restart is argued,
+# not checked: one community cannot leak, and Restart only removes seats.
+MAIN_SWEEP='s/^SPECIFICATION Spec$/SPECIFICATION MainSweepSpec/; s/^INVARIANT Safety$/INVARIANT NoMainEvictionOfValidSeatAtJudgment/'
+ONE_COMMUNITY='s/Communities = {c1, c2}/Communities = {c1}/'
+RESTART='s/MaxRestarts = 0/MaxRestarts = 1/'
+HISTORY='s/History = FALSE/History = TRUE/'
+LEAVES='s/Leaves = FALSE/Leaves = TRUE/'
+ONE_HUMAN='s/Humans = {h1, h2}/Humans = {h1}/'
+SAFETY_ONLY='/^PROPERTY /d'
+SNAPSHOTS='s/^SPECIFICATION Spec$/SPECIFICATION SnapshotSpec/'
+MISSING_MAIN='s/SnapshotStartsMissing = FALSE/SnapshotStartsMissing = TRUE/'
+SNAPSHOT_RECOVERY='s/^SPECIFICATION Spec$/SPECIFICATION SnapshotRecoverySpec/; s/^PROPERTY .*$/PROPERTY RecoversAfterCutoff/'
+SNAPSHOT_SAFETY='s/^INVARIANT Safety$/INVARIANT SnapshotSafety/'
+TIMEOUT='s/^SPECIFICATION Spec$/SPECIFICATION TimeoutSpec/; s/^INVARIANT Safety$/INVARIANT TimeoutGrantSafety/'
+LATE_RESTORE='s/^SPECIFICATION Spec$/SPECIFICATION LateRestoreSpec/; /^INVARIANT /d; s/^PROPERTY .*$/PROPERTY ConvergesAfterRestore/'
+
+echo
+echo "LiveKit huddles as specified (must satisfy every property)"
+livekit livekit                pass "$SAFETY_ONLY"
+livekit livekit-restart        pass "$ONE_COMMUNITY" "$ONE_HUMAN" "$RESTART"
+livekit livekit-restart-safety pass "$ONE_COMMUNITY" "$RESTART" "$SAFETY_ONLY"
+livekit livekit-leave          pass "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
+livekit livekit-sweep-main     pass "$MAIN_SWEEP" "$SAFETY_ONLY"
+livekit livekit-sweep-renew    pass "$SNAPSHOTS" "$SAFETY_ONLY" "$SNAPSHOT_SAFETY"
+livekit livekit-sweep-join     pass "$SNAPSHOTS" "$SAFETY_ONLY" "$SNAPSHOT_SAFETY" "$MISSING_MAIN"
+livekit livekit-sweep-recovery pass "$SNAPSHOT_RECOVERY" "$SNAPSHOT_SAFETY"
+livekit livekit-timeout        pass "$TIMEOUT" "$SAFETY_ONLY"
+livekit livekit-timeout-reconcile pass "$LATE_RESTORE"
+
+echo
+echo "LiveKit seeded design errors (each must violate the property named)"
+livekit livekit-client-community   MintAuthorized       "$(fault client-community)"
+livekit livekit-room-no-community  CommunitySeparation  "$(fault room-no-community)"
+livekit livekit-side-unscoped      CommunitySeparation  "$(fault side-unscoped)"
+livekit livekit-empty-room         CommunitySeparation  "$(fault empty-room)"
+livekit livekit-side-any-member    SidePublishOwnerOnly "$(fault side-any-member)"
+livekit livekit-agent-publishes    SidePublishOwnerOnly "$(fault agent-publishes-side)"
+livekit livekit-agent-hears-main   AgentDeafInMain      "$(fault agent-hears-main)"
+livekit livekit-no-revocation      Eviction             "$(fault no-revocation)" "$ONE_COMMUNITY"
+livekit livekit-single-remove      Eviction             "$(fault single-remove)" "$ONE_COMMUNITY"
+livekit livekit-sweep-main-only    Eviction             "$(fault sweep-main-only)" "$ONE_COMMUNITY"
+livekit livekit-webhook-authority  Eviction             "$(fault webhook-authority)" "$ONE_COMMUNITY"
+livekit livekit-no-deadline        Retirement           "$(fault no-deadline)" "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
+livekit livekit-side-agent-unbound Retirement           "$(fault side-agent-unbound)" "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
+livekit livekit-renew-unchecked    Eviction             "$(fault renew-unchecked)" "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
+
+echo
+livekit livekit-sweep-stale-main-seat NoMainEvictionOfValidSeatAtJudgment "$MAIN_SWEEP" "$(fault sweep-stale-main-seat)"
+livekit livekit-sweep-remove-fresh-main NoMainEvictionOfValidSeatAtJudgment "$MAIN_SWEEP" "$(fault sweep-remove-fresh-main)"
+livekit livekit-sweep-stale-renew NoRenewalSkewRemoval "$SNAPSHOTS" "$(fault sweep-no-main-reread)"
+livekit livekit-sweep-stale-join  NoMissingMainRemoval "$SNAPSHOTS" "$(fault sweep-no-main-reread)" "$MISSING_MAIN"
+livekit livekit-sweep-stale-expiry NoStaleSideExpiryDenial "$SNAPSHOTS" "$(fault sweep-no-side-reread)"
+livekit livekit-sweep-parallel NoFreshRenewalSkewRemoval "$SNAPSHOTS" "$(fault sweep-parallel-rereads)"
+livekit livekit-timeout-publishes TimeoutGrantSafety "$TIMEOUT" "$(fault timeout-publishes)"
+livekit livekit-timeout-renew-restores TimeoutGrantSafety "$TIMEOUT" "$(fault renew-restores)"
+livekit livekit-timeout-no-reconcile ConvergesAfterRestore "$LATE_RESTORE" "$(fault skip-timeout-reconcile)"
+
+echo
+echo "LiveKit coverage (the races must be reachable)"
+livekit livekit-sweep-main-unfenced NoMainRenewalAfterRecheckRemoval "$MAIN_SWEEP"
+livekit livekit-timeout-late-restore NoLateRestore "$LATE_RESTORE"
+livekit livekit-rejoin-race        NeverRejoinAfterRemove "$ONE_COMMUNITY" "$HISTORY"
+livekit livekit-late-renew         RenewBeforeDeadline  "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
+livekit livekit-sweep-unfenced    NoRemovalAfterMainRegisters "$SNAPSHOTS"
 
 echo
 echo "Governance as specified (must satisfy every property)"

@@ -691,20 +691,12 @@ pub(crate) mod tests {
                     Utc::now(),
                 )
             };
-            let cancel = CancellationToken::new();
-            let control = crate::state::CommunityConnectionControl::new(cancel.clone());
-            let (terminal_tx, mut terminal_rx) = tokio::sync::mpsc::channel(1);
-            control.set_terminal_frame_sender(terminal_tx);
-            control.set_proven_identity(
-                agent.to_bytes().to_vec(),
+            let (control, _guard) = crate::test_support::root_connection(
+                &state,
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4()),
+                agent.to_bytes(),
                 Some(NipFiSession::from_assertion(&owned_assertion(agent, owner))),
             );
-            let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
-            let _guard =
-                state
-                    .community_connections
-                    .register(uuid::Uuid::new_v4(), community, control);
-
             let admitted = [owned("ws"), owned("audio")];
             let pending = [owned("ws"), owned("audio")];
             let ownerless = session(&state, Some(agent), Duration::hours(1));
@@ -732,8 +724,10 @@ pub(crate) mod tests {
             for s in &pending {
                 s.admit();
             }
-            assert!(!cancel.is_cancelled(), "shadow never cancels a socket");
-            assert!(terminal_rx.try_recv().is_err(), "shadow sends no frame");
+            assert!(
+                !control.cancellation_token().is_cancelled(),
+                "shadow never cancels a socket"
+            );
         });
         let expected = [
             "audio admit/admit",

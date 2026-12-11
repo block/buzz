@@ -72,14 +72,18 @@ jobs:
           tool: cargo-nextest@0.9.136
       # Verus ships as one ~450 MB archive, so allow each attempt longer than
       # the default deadline. A PR fetches it only when a path that can change
-      # the proof changed (ci.yml `git-gate`); main proves every commit.
+      # a proof changed (ci.yml `git-gate`); main proves every commit.
       - name: Fetch Verus
         if: github.event_name == 'push' || inputs.git_gate
         env:
           CI_HERMIT_ATTEMPT_SECONDS: "300"
         run: scripts/ci-hermit-retry.sh ./bin/verus --version
-      # Proves the governed Git decision. Cargo erases the proofs, so the
-      # unit tests below do not check what this step checks.
+      # Proves the huddle seat decision and the governed Git decision. Cargo
+      # erases the proofs, so the unit tests below do not check what these
+      # steps check.
+      - name: Verify huddle gate
+        if: github.event_name == 'push' || inputs.git_gate
+        run: just verify-huddle-gate
       - name: Verify Git gate
         if: github.event_name == 'push' || inputs.git_gate
         run: just verify-git-gate
@@ -146,7 +150,7 @@ jobs:
           key: windows-msvc
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Clippy (Windows-shipped crates)
-        run: cargo clippy -p buzz-cli -p buzz-audio-client --all-targets --target $env:TARGET -- -D warnings
+        run: cargo clippy -p buzz-cli --all-targets --target $env:TARGET -- -D warnings
 
   results:
     name: Results

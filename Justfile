@@ -131,6 +131,10 @@ fmt:
 fmt-check:
     cargo fmt --all -- --check
 
+# Prove the huddle seat decision with Verus
+verify-huddle-gate:
+    ./scripts/verify-huddle-gate.sh
+
 # Prove the governed Git decision (crates/buzz-git-gate) with Verus
 verify-git-gate:
     ./scripts/verify-git-gate.sh
@@ -255,8 +259,6 @@ test-unit:
         cargo test -p buzz-auth --doc
         cargo test -p buzz-db --doc
     else
-        # Shared Huddle transport, codec, and loopback authentication regressions.
-        cargo test -p buzz-audio-client
         ./scripts/run-tests.sh unit
     fi
 
