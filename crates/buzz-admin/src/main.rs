@@ -22,6 +22,7 @@
 // Test code may use the production bans in clippy.toml.
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
+mod backfills;
 mod communities;
 mod deletions;
 mod media_backfill;
@@ -147,6 +148,8 @@ enum Command {
     NipFiPolicy(nip_fi_policy::Args),
     /// Open or close a community to non-members, or inspect it.
     MembershipPolicy(membership_policy::Args),
+    /// Inspect and control operator-managed data backfills.
+    Backfills(backfills::Args),
     /// Durable CLI-only whole-community deletion control plane.
     Deletions {
         #[command(subcommand)]
@@ -278,6 +281,9 @@ async fn run(cli: Cli) -> Result<i32> {
         // Retain transport/file causes for this operator command without changing
         // the diagnostics of other admin commands. Key parse errors are redacted.
         Command::MembershipPolicy(args) => membership_policy::run(args)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:#}")),
+        Command::Backfills(args) => backfills::run(args)
             .await
             .map_err(|e| anyhow::anyhow!("{e:#}")),
         Command::NipFiPolicy(args) => nip_fi_policy::run(args)

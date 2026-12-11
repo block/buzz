@@ -278,14 +278,27 @@ impl Drop for RetireOnDrop {
     }
 }
 
+/// What one attempt to queue a frame on a connection's outbound channel did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameSend {
+    /// The frame was queued.
+    Queued,
+    /// The outbound buffer is full: the client is not draining.
+    Full,
+    /// The connection is closing or gone.
+    Closed,
+}
+
 /// What [`SubscriptionRegistry::send_to_addressed_holder`] did with a frame.
 #[derive(Debug)]
 pub enum AddressedSend {
     /// The frame was queued.
     Queued,
-    /// The frame was lost and the holder silenced. The token is cancelled
-    /// when the holder leaves the registry.
+    /// The buffer was full: the frame was lost and the holder silenced. The
+    /// token is cancelled when the holder leaves the registry.
     Lost(tokio_util::sync::CancellationToken),
+    /// The connection is closing; its teardown retires the holder.
+    ConnectionClosed,
 }
 
 /// A registered live subscription: each filter with its server-resolved scope.
@@ -1011,23 +1024,33 @@ impl SubscriptionRegistry {
     /// `handlers::close::close_overflowed_mention_subscription`).
     ///
     /// `None` when the match's registration is gone, replaced or already
-    /// silenced.
+    /// silenced. A connection that is closing is not silenced: its teardown
+    /// retires the holder, and a closed channel is not a full buffer.
+    ///
+    /// The critical section is the shard's write guard. In the one workload
+    /// measured (`addressed_send_contention`, synthetic sends) it was faster
+    /// than the read guard on one shard and comparable when spread over
+    /// shards; the benchmark leaves out the frame conversion and the tokio
+    /// send.
     pub fn send_to_addressed_holder(
         &self,
         found: &FanoutMatch,
-        send: impl FnOnce() -> bool,
+        send: impl FnOnce() -> FrameSend,
     ) -> Option<AddressedSend> {
         let mut conn_subs = self.subs.get_mut(&found.key.0)?;
         let holder = conn_subs.get_mut(&found.key.1)?;
         if holder.generation != found.generation || holder.silenced.is_some() {
             return None;
         }
-        if send() {
-            return Some(AddressedSend::Queued);
+        match send() {
+            FrameSend::Queued => Some(AddressedSend::Queued),
+            FrameSend::Closed => Some(AddressedSend::ConnectionClosed),
+            FrameSend::Full => {
+                let retired = tokio_util::sync::CancellationToken::new();
+                holder.silenced = Some(Arc::new(RetireOnDrop(retired.clone())));
+                Some(AddressedSend::Lost(retired))
+            }
         }
-        let retired = tokio_util::sync::CancellationToken::new();
-        holder.silenced = Some(Arc::new(RetireOnDrop(retired.clone())));
-        Some(AddressedSend::Lost(retired))
     }
 
     /// Run `enqueue` for the registration of `sub_id` on `conn_id` only while
@@ -3352,12 +3375,14 @@ mod tests {
             register(&registry);
             let found = addressed_match(&registry, &me);
             let Some(AddressedSend::Lost(retired)) =
-                registry.send_to_addressed_holder(&found, || false)
+                registry.send_to_addressed_holder(&found, || FrameSend::Full)
             else {
                 panic!("the lost frame silences the holder");
             };
             assert!(
-                registry.send_to_addressed_holder(&found, || true).is_none(),
+                registry
+                    .send_to_addressed_holder(&found, || FrameSend::Queued)
+                    .is_none(),
                 "a silenced holder is not sent to"
             );
             assert_eq!(registry.unless_silenced(conn, "m", || ()), None);
@@ -3369,6 +3394,122 @@ mod tests {
                 registry.remove_subscription(conn, "m");
             }
             assert!(retired.is_cancelled(), "dropped with its registration");
+        }
+    }
+
+    /// A send to a closing connection is neither a loss nor a silence: the
+    /// holder keeps taking frames (its teardown retires it), so a normal
+    /// disconnect starts no overflow close.
+    ///
+    /// Mutation: silence on `FrameSend::Closed` like `Full` → the next send
+    /// is refused (RED).
+    #[test]
+    fn a_send_to_a_closing_connection_does_not_silence_the_holder() {
+        let me = pubkey_hex();
+        let registry = SubscriptionRegistry::new();
+        let conn = Uuid::new_v4();
+        register_addressed(
+            &registry,
+            conn,
+            "m",
+            addressed_filter(&ADDRESSED_KINDS, std::slice::from_ref(&me)),
+            AddressedAccess::default(),
+        );
+        let found = addressed_match(&registry, &me);
+        assert!(matches!(
+            registry.send_to_addressed_holder(&found, || FrameSend::Closed),
+            Some(AddressedSend::ConnectionClosed)
+        ));
+        assert!(matches!(
+            registry.send_to_addressed_holder(&found, || FrameSend::Queued),
+            Some(AddressedSend::Queued)
+        ));
+        assert_eq!(registry.unless_silenced(conn, "m", || ()), Some(()));
+    }
+
+    /// Contention evidence for the mention send path, run by hand:
+    /// `cargo test -p buzz-relay --release --lib -- --ignored --nocapture
+    /// addressed_send_contention`. Sixteen threads deliver to sixteen mention
+    /// subscriptions on one connection, so every send hits the same registry
+    /// shard. That is hotter than the relay allows (four mention
+    /// subscriptions per connection), and each thread has a private queue
+    /// where the relay shares one per connection. `BENCH_SPREAD=1` gives each
+    /// thread its own connection instead. It times mention sends (the shard
+    /// write guard) against plain `send_to_holder` (the shard read guard) and
+    /// against a per-subscription mutex under the read guard. The send is a
+    /// std `sync_channel` push: it leaves out the frame conversion, the
+    /// `connections` lookup and the tokio send, so it understates the
+    /// critical section a production send holds.
+    #[test]
+    #[ignore = "benchmark: run by hand in release"]
+    fn addressed_send_contention() {
+        const THREADS: usize = 16;
+        const SENDS: usize = 100_000;
+        let me = pubkey_hex();
+        let spread = std::env::var("BENCH_SPREAD").is_ok();
+        let registry = SubscriptionRegistry::new();
+        let one_conn = Uuid::new_v4();
+        for i in 0..THREADS {
+            let conn = if spread { Uuid::new_v4() } else { one_conn };
+            register_addressed(
+                &registry,
+                conn,
+                &format!("m{i}"),
+                addressed_filter(&ADDRESSED_KINDS, std::slice::from_ref(&me)),
+                AddressedAccess::default(),
+            );
+        }
+        let matches = registry.fan_out_scoped(
+            test_community(),
+            &make_stored_event_with_p(CHAT, &me, Some(Uuid::new_v4())),
+        );
+        assert_eq!(matches.len(), THREADS);
+        type Send<'a> = &'a (dyn Fn(&FanoutMatch, &std::sync::Mutex<()>, &std::sync::mpsc::SyncSender<u8>)
+                 + Sync);
+        let run = |label: &str, send: Send<'_>| {
+            let start = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for found in &matches {
+                    scope.spawn(move || {
+                        let gate = std::sync::Mutex::new(());
+                        let (tx, rx) = std::sync::mpsc::sync_channel(SENDS + 1);
+                        for _ in 0..SENDS {
+                            send(found, &gate, &tx);
+                        }
+                        drop(rx);
+                    });
+                }
+            });
+            let elapsed = start.elapsed();
+            println!(
+                "{label:<30} {:>8.1} ms  {:>7.1} ns per send per thread",
+                elapsed.as_secs_f64() * 1e3,
+                elapsed.as_nanos() as f64 / SENDS as f64
+            );
+        };
+        for _ in 0..3 {
+            run("plain: shard read guard", &|found, _, tx| {
+                registry.send_to_holder(found, || tx.try_send(1).is_ok());
+            });
+            run("mention: shard write guard", &|found, _, tx| {
+                registry.send_to_addressed_holder(found, || {
+                    if tx.try_send(1).is_ok() {
+                        FrameSend::Queued
+                    } else {
+                        FrameSend::Full
+                    }
+                });
+            });
+            run("read guard + per-sub mutex", &|found, gate, tx| {
+                let conn_subs = registry.subs.get(&found.key.0).expect("conn");
+                let holder = conn_subs.get(&found.key.1).expect("holder");
+                let _gate = gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if holder.generation == found.generation && holder.silenced.is_none() {
+                    let _ = tx.try_send(1);
+                }
+            });
         }
     }
 

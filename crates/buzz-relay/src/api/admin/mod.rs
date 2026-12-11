@@ -7,6 +7,7 @@
 //! answer 403.
 
 mod auth;
+mod backfills;
 mod direct;
 mod error;
 mod migration;
@@ -68,6 +69,12 @@ pub fn router(state: Arc<crate::state::AppState>) -> Router {
         .route("/operators/{pubkey}", delete(delete_operator))
         .route("/migration-write-limit", get(migration::get))
         .route("/migration-write-limit", put(migration::put))
+        .route("/backfills", get(backfills::list))
+        .route("/backfills/{id}", get(backfills::detail))
+        .route(
+            "/backfills/{id}/{action}",
+            axum::routing::post(backfills::control),
+        )
         .route("/communities", get(reads::communities))
         .route("/members/search", get(reads::search_members))
         .route("/members/{pubkey}", get(reads::lookup_member))
@@ -3104,12 +3111,12 @@ mod postgres_tests {
 
     /// Replay guard that rejects any event ID it has seen before.
     /// Used to test that the replay guard is actually invoked and enforced.
-    struct TrackingReplayGuard {
+    pub(super) struct TrackingReplayGuard {
         seen: std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
     }
 
     impl TrackingReplayGuard {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 seen: std::sync::Mutex::new(std::collections::HashSet::new()),
             }

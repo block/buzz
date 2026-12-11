@@ -48,6 +48,8 @@ search_suite_tests! {
     fn prefix_mode_preserves_storage_level_privacy_exclusions,
 }
 
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_core::CommunityId;
@@ -56,10 +58,13 @@ use buzz_db::search_outbox::SearchDocument;
 use buzz_db::user_deletion::content_batches::ContentBatchOptions;
 use buzz_db::user_deletion::ExecutionMode;
 use buzz_db::{search_outbox, Db, DbConfig, Scope, SearchIndexerPool};
+use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
 use buzz_search::generations::{self, Retired};
-use buzz_search::indexer::{Indexer, IndexerError};
+use buzz_search::indexer::{Indexer, IndexerError, INDEXER_ENABLED_GAUGE, WORKERS_GAUGE};
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex, MAPPING_VERSION};
-use buzz_search::SearchService;
+use buzz_search::{
+    SearchService, BACKFILL_ENABLED_FLAG, INDEXER_ENABLED_FLAG, INDEXER_WORKERS_FLAG,
+};
 use nostr::{Event, Keys};
 use opensearch::http::transport::Transport;
 use opensearch::indices::{IndicesCreateParts, IndicesExistsParts};
@@ -279,6 +284,296 @@ async fn the_lease_holder_indexes_while_the_serving_pool_is_full() {
             .expect("insert");
         wait_until_indexed(&db, &index).await;
     }
+
+    task.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// The relay's indexer flags, changeable while the indexer runs, like a
+/// LaunchDarkly flag. They answer only the process context. Until `ready`,
+/// they answer every flag with its default, as LaunchDarkly does before its
+/// first data arrives; with `panics`, every evaluation panics.
+struct LiveIndexerFlags {
+    ready: AtomicBool,
+    panics: AtomicBool,
+    indexing: AtomicBool,
+    backfill: AtomicBool,
+    workers: AtomicI64,
+}
+
+impl LiveIndexerFlags {
+    /// Every flag at its default.
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ready: AtomicBool::new(true),
+            panics: AtomicBool::new(false),
+            indexing: AtomicBool::new(true),
+            backfill: AtomicBool::new(true),
+            workers: AtomicI64::new(0),
+        })
+    }
+}
+
+impl FlagEvaluator for LiveIndexerFlags {
+    fn evaluate_bool(&self, flag: BooleanFlag, context: &EvaluationContext) -> bool {
+        assert_eq!(*context, EvaluationContext::for_process());
+        assert!(!self.panics.load(Ordering::SeqCst), "injected flag panic");
+        if !self.ready.load(Ordering::SeqCst) {
+            flag.default()
+        } else if flag == INDEXER_ENABLED_FLAG {
+            self.indexing.load(Ordering::SeqCst)
+        } else if flag == BACKFILL_ENABLED_FLAG {
+            self.backfill.load(Ordering::SeqCst)
+        } else {
+            flag.default()
+        }
+    }
+
+    fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64 {
+        assert_eq!(*context, EvaluationContext::for_process());
+        assert!(!self.panics.load(Ordering::SeqCst), "injected flag panic");
+        if self.ready.load(Ordering::SeqCst) && flag == INDEXER_WORKERS_FLAG {
+            self.workers.load(Ordering::SeqCst)
+        } else {
+            flag.default()
+        }
+    }
+
+    fn initialized(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+}
+
+async fn wait_until_leading(leading: &AtomicBool) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !leading.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the indexer takes the lease");
+}
+
+/// Insert a message, wait longer than a poll interval (an indexing lease
+/// holder would drain it), and check the lease holder is paused: it kept the
+/// lease, recorded no index, and `depth` rows wait in the queue.
+async fn assert_stays_paused(
+    db: &Db,
+    community: CommunityId,
+    leading: &AtomicBool,
+    depth: i64,
+    why: &str,
+) -> Event {
+    let queued = message(&Keys::generate(), "pauseword queued");
+    db.insert_event(Scope::Home(community), &queued)
+        .await
+        .expect("insert");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        search_outbox::depth(db.pool()).await.expect("depth"),
+        depth,
+        "{why}: the paused indexer indexed"
+    );
+    assert!(leading.load(Ordering::Relaxed), "{why}: the lease was kept");
+    assert!(
+        buzz_db::search_index::active(db.pool())
+            .await
+            .expect("read generations")
+            .is_none(),
+        "{why}: the paused indexer recorded an index"
+    );
+    queued
+}
+
+/// While `buzz.relay.search.indexer-enabled` is off, the lease holder keeps
+/// the lease but neither records an index nor indexes: new rows stay queued.
+/// That holds from a cold start, while the flag provider has not delivered
+/// the `false` (it answers the default `true` meanwhile), and through a
+/// provider panic after a paused pass. Turning the flag back on indexes the
+/// rows, with no restart.
+/// Mutations: ignore `settings.indexing` in `run` → RED (the row is indexed
+/// while paused); drop the `initialized` check in `Indexer::pass_settings` →
+/// RED (indexed before the provider initializes); return the defaults on a
+/// panic → RED (indexed during the panic).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_paused_indexer_keeps_the_lease_and_the_queue() {
+    let db = sync_db().await;
+    let (index, _) = sync_index().await;
+    let community = search_suite::mk_community(db.pool(), "paused.example").await;
+    let flags = LiveIndexerFlags::new();
+    flags.ready.store(false, Ordering::SeqCst);
+    flags.indexing.store(false, Ordering::SeqCst);
+    let indexer = Indexer::new(db.clone(), index.clone())
+        .with_new_index_settle(Duration::ZERO)
+        .with_flags(flags.clone());
+    let leading = indexer.leading();
+    let task = tokio::spawn(indexer.run());
+    wait_until_leading(&leading).await;
+
+    let mut queued = vec![assert_stays_paused(&db, community, &leading, 1, "uninitialized").await];
+    flags.ready.store(true, Ordering::SeqCst);
+    queued.push(assert_stays_paused(&db, community, &leading, 2, "initialized off").await);
+    // Were the panic to fall back to the defaults, it would index.
+    flags.panics.store(true, Ordering::SeqCst);
+    queued.push(assert_stays_paused(&db, community, &leading, 3, "panicking").await);
+
+    flags.panics.store(false, Ordering::SeqCst);
+    flags.indexing.store(true, Ordering::SeqCst);
+    wait_until_indexed(&db, &index).await;
+    let service = SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        index.clone(),
+    );
+    let mut found = find(&service, community, "pauseword").await;
+    found.sort_unstable();
+    let mut expected: Vec<_> = queued.iter().map(|event| *event.id.as_bytes()).collect();
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+
+    task.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// While `buzz.relay.search.backfill-enabled` is off, stored messages are not
+/// queued, and the backfill is not reported complete, but a new message is
+/// indexed. Turning the flag back on backfills them, with no restart.
+/// Mutation: backfill in `pass` whatever the flag says → RED (the stored
+/// messages are found while paused).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_paused_backfill_still_indexes_new_messages() {
+    let db = unsynced_db().await;
+    let (index, _) = sync_index().await;
+    let community = search_suite::mk_community(db.pool(), "backfill-paused.example").await;
+    let keys = Keys::generate();
+    for n in 0..3 {
+        db.insert_event(
+            Scope::Home(community),
+            &message_at(&keys, &format!("histword {n}"), -10 - n),
+        )
+        .await
+        .expect("insert");
+    }
+    db.enable_search_outbox().await.expect("enable outbox");
+    let flags = LiveIndexerFlags::new();
+    flags.backfill.store(false, Ordering::SeqCst);
+    let indexer = Indexer::new(db.clone(), index.clone())
+        .with_new_index_settle(Duration::ZERO)
+        .with_flags(flags.clone());
+    let leading = indexer.leading();
+    let task = tokio::spawn(indexer.run());
+    wait_until_leading(&leading).await;
+
+    // A pass backfills before it drains, so once this row is indexed a
+    // backfill would have queued the stored messages too.
+    let live = message(&keys, "histword live");
+    db.insert_event(Scope::Home(community), &live)
+        .await
+        .expect("insert");
+    wait_until_indexed(&db, &index).await;
+    let service = SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        index.clone(),
+    )
+    .with_index_registry(db.search_index_store());
+    assert_eq!(
+        find(&service, community, "histword").await,
+        vec![*live.id.as_bytes()]
+    );
+    let remaining = buzz_db::search_backfill::remaining(db.pool(), active_generation(&db).await)
+        .await
+        .expect("remaining");
+    assert_eq!(remaining, 1, "a paused backfill reads as incomplete");
+
+    flags.backfill.store(true, Ordering::SeqCst);
+    wait_until_found(&db, &index, &service, community, "histword", 4).await;
+    let remaining = buzz_db::search_backfill::remaining(db.pool(), active_generation(&db).await)
+        .await
+        .expect("remaining");
+    assert_eq!(remaining, 0);
+
+    task.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// `buzz.relay.search.indexer-workers` lowers the drain workers below the
+/// startup count, and `0` restores it; the gauge reports the count in
+/// effect. With one worker in effect, nothing else is indexed while the
+/// cluster holds one bulk request, though four communities have rows queued.
+/// Mutation: drain with the startup count instead of the flag's → RED (other
+/// workers index while the request is held).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_workers_flag_lowers_the_drain_workers() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let workers_gauge = || {
+        scrape.render().lines().find_map(|line| {
+            line.strip_prefix(&format!("{WORKERS_GAUGE} "))
+                .map(str::to_owned)
+        })
+    };
+
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    let proxy = Proxy::start().await;
+    let keys = Keys::generate();
+    for n in 0..4 {
+        let community =
+            search_suite::mk_community(db.pool(), &format!("workers-{n}.example")).await;
+        for m in 0..3 {
+            db.insert_event(
+                Scope::Home(community),
+                &message(&keys, &format!("workerword {n} {m}")),
+            )
+            .await
+            .expect("insert");
+        }
+    }
+    let (arrived, held) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    proxy
+        .set(Bulk::Hold {
+            arrived,
+            release: released,
+        })
+        .await;
+    let flags = LiveIndexerFlags::new();
+    flags.workers.store(1, Ordering::SeqCst);
+    let task = tokio::spawn(
+        Indexer::new(db.clone(), proxy.index(&prefix))
+            .with_workers(4)
+            .with_batch_size(1)
+            .with_new_index_settle(Duration::ZERO)
+            .with_flags(flags.clone())
+            .run(),
+    );
+    tokio::time::timeout(Duration::from_secs(30), held)
+        .await
+        .expect("a bulk request arrives")
+        .expect("arrived signal");
+    let queued = search_outbox::depth(db.pool()).await.expect("depth");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        search_outbox::depth(db.pool()).await.expect("depth"),
+        queued,
+        "another worker indexed while the only one in effect was held"
+    );
+    assert_eq!(workers_gauge().as_deref(), Some("1"));
+    release.send(()).expect("release the held request");
+    wait_until_indexed(&db, &index).await;
+
+    flags.workers.store(0, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while workers_gauge().as_deref() != Some("4") {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("0 restores the startup count");
 
     task.abort();
     index.delete().await.expect("delete index");
@@ -2228,5 +2523,449 @@ async fn an_unreachable_index_registry_fails_only_opensearch_served_searches() {
         "8 searches waited {:?} for a hanging registry",
         started.elapsed()
     );
+    index.delete().await.expect("delete index");
+}
+
+/// A series' value in `scrape`, zero while it is unrecorded.
+fn series(scrape: &metrics_exporter_prometheus::PrometheusHandle, series: &str) -> u64 {
+    scrape
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+        .map_or(0, |value| {
+            value.parse::<f64>().expect("metric value") as u64
+        })
+}
+
+/// Wait until the gauge `name` reads exactly `value`.
+async fn wait_for_gauge(
+    scrape: &metrics_exporter_prometheus::PrometheusHandle,
+    name: &str,
+    value: u64,
+) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while series(scrape, name) != value {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{name} reads {value}"));
+}
+
+/// Wait until `series` reaches `value`.
+async fn wait_for_series(
+    scrape: &metrics_exporter_prometheus::PrometheusHandle,
+    name: &str,
+    value: u64,
+) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while series(scrape, name) < value {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{name} reaches {value}"));
+}
+
+/// Wait until every community's backfill of the active generation is
+/// complete.
+async fn wait_until_backfill_complete(db: &Db) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(active) = buzz_db::search_index::active(db.pool())
+                .await
+                .expect("read generations")
+            {
+                if buzz_db::search_backfill::remaining(db.pool(), active.generation)
+                    .await
+                    .expect("remaining")
+                    == 0
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("every backfill completes");
+}
+
+/// Wait until whether the index holds `event`'s document is `held`.
+async fn wait_until_held(prefix: &str, community: CommunityId, event: &Event, held: bool) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while indexed(prefix, community, event).await != held {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the index holds the document: {held}"));
+}
+
+const VISIBLE: &str = "buzz_search_visibility_probes_total{outcome=\"visible\"}";
+const TIMED_OUT: &str = "buzz_search_visibility_probes_total{outcome=\"timed_out\"}";
+/// Samples recorded; the test recorder renders the histogram as a summary.
+const VISIBILITY_SAMPLES: &str = "buzz_search_visibility_seconds_count";
+const VISIBILITY_SUM: &str = "buzz_search_visibility_seconds_sum";
+
+/// A series' value in `scrape`, unrounded.
+fn series_value(scrape: &metrics_exporter_prometheus::PrometheusHandle, series: &str) -> f64 {
+    scrape
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+        .map_or(0.0, |value| value.parse().expect("metric value"))
+}
+
+/// Stop `index` refreshing on its own, so only an explicit refresh makes a
+/// write visible to search.
+async fn stop_refreshing(index: &SearchIndex) {
+    let response = raw_client()
+        .indices()
+        .put_settings(opensearch::indices::IndicesPutSettingsParts::Index(&[
+            index.index_name(),
+        ]))
+        .body(serde_json::json!({ "index": { "refresh_interval": "-1" } }))
+        .send()
+        .await
+        .expect("update index settings");
+    assert_eq!(response.status_code().as_u16(), 200);
+}
+
+/// The searches `index` has run so far, counted per shard.
+async fn searches(index: &SearchIndex) -> u64 {
+    let response = raw_client()
+        .indices()
+        .stats(opensearch::indices::IndicesStatsParts::IndexMetric(
+            &[index.index_name()],
+            &["search"],
+        ))
+        .send()
+        .await
+        .expect("index stats");
+    let body: serde_json::Value = response.json().await.expect("index stats body");
+    body["_all"]["total"]["search"]["query_total"]
+        .as_u64()
+        .expect("query total")
+}
+
+/// Wait until `index` has run more than `before` searches: a probe started.
+async fn wait_until_searched(index: &SearchIndex, before: u64) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while searches(index).await <= before {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a probe searched the index");
+}
+
+/// A new message, stored the way the relay ingests one, counts as visible
+/// only once a search returns it: written and held (real time) is not
+/// enough while the index has not refreshed. A message written while that
+/// probe runs is not sampled, and a probe still running when indexing is
+/// paused or the indexer stops records nothing.
+/// Mutations: probe with the real-time `holds` instead of `searchable` → RED
+/// (counted before the refresh); drop the running check in
+/// `ProbeSlot::offer` → RED (the second message is counted too); abort no
+/// probe on a pause in `Indexer::run` → RED (the paused message is counted);
+/// drop `impl Drop for ProbeSlot` → RED (the third message is counted after
+/// the indexer stopped).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_new_message_counts_as_visible_only_once_a_search_returns_it() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    stop_refreshing(&index).await;
+    let community = search_suite::mk_community(db.pool(), "visible.example").await;
+    let keys = Keys::generate();
+    let service = SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        index.clone(),
+    );
+    let flags = LiveIndexerFlags::new();
+    let task = tokio::spawn(
+        Indexer::new(db.clone(), index.clone())
+            .with_new_index_settle(Duration::ZERO)
+            .with_visibility_probe_spacing(Duration::ZERO)
+            .with_flags(flags.clone())
+            .run(),
+    );
+
+    let first = message(&keys, "visibleword first");
+    db.insert_event_with_thread_metadata(Scope::Home(community), &first, None)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &first, true).await;
+    let held = std::time::Instant::now();
+    wait_until_searched(&index, 0).await;
+    let second = message(&keys, "visibleword second");
+    db.insert_event_with_thread_metadata(Scope::Home(community), &second, None)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &second, true).await;
+    // The probe searches several times meanwhile.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(find(&service, community, "visibleword").await.is_empty());
+    assert_eq!(
+        series(&scrape, VISIBILITY_SAMPLES),
+        0,
+        "counted before a search could return it"
+    );
+
+    let waited = held.elapsed().as_secs_f64();
+    index.refresh().await.expect("refresh");
+    wait_for_series(&scrape, VISIBLE, 1).await;
+    assert!(
+        series_value(&scrape, VISIBILITY_SUM) >= waited,
+        "the sample covers the wait for the refresh"
+    );
+    // Longer than the probe's longest wait between searches.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        series(&scrape, VISIBILITY_SAMPLES),
+        1,
+        "the second message was sampled while the first one's probe ran"
+    );
+
+    let before_paused = searches(&index).await;
+    let paused = message(&keys, "visibleword paused");
+    db.insert_event_with_thread_metadata(Scope::Home(community), &paused, None)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &paused, true).await;
+    wait_until_searched(&index, before_paused).await;
+    flags.indexing.store(false, Ordering::SeqCst);
+    wait_for_gauge(&scrape, INDEXER_ENABLED_GAUGE, 0).await;
+    index.refresh().await.expect("refresh");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        series(&scrape, VISIBILITY_SAMPLES),
+        1,
+        "a probe outlived a pause"
+    );
+    flags.indexing.store(true, Ordering::SeqCst);
+    wait_for_gauge(&scrape, INDEXER_ENABLED_GAUGE, 1).await;
+
+    let before_third = searches(&index).await;
+    let third = message(&keys, "visibleword third");
+    db.insert_event_with_thread_metadata(Scope::Home(community), &third, None)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &third, true).await;
+    wait_until_searched(&index, before_third).await;
+    task.abort();
+    let _ = task.await;
+    index.refresh().await.expect("refresh");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        series(&scrape, VISIBILITY_SAMPLES),
+        1,
+        "a probe outlived the indexer"
+    );
+    assert_eq!(series(&scrape, TIMED_OUT), 0);
+
+    index.delete().await.expect("delete index");
+}
+
+/// A message stored while `buzz.relay.search.indexer-enabled` pauses the
+/// indexer reports a visibility time that covers the pause: the time starts
+/// when the relay began storing it, not when the indexer claimed it. A
+/// message offered within the probe spacing is not sampled.
+/// Mutations: start the age at the claim (`age_at_claim` zero in
+/// `search_outbox::new_messages`) → RED; drop the spacing check in
+/// `ProbeSlot::offer` → RED (the second message is counted too).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn visibility_covers_a_paused_indexer() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = sync_db().await;
+    let (index, _) = sync_index().await;
+    let community = search_suite::mk_community(db.pool(), "visible-paused.example").await;
+    let keys = Keys::generate();
+    let flags = LiveIndexerFlags::new();
+    flags.indexing.store(false, Ordering::SeqCst);
+    let indexer = Indexer::new(db.clone(), index.clone())
+        .with_new_index_settle(Duration::ZERO)
+        .with_visibility_probe_spacing(Duration::from_secs(60 * 60))
+        .with_flags(flags.clone());
+    let leading = indexer.leading();
+    let task = tokio::spawn(indexer.run());
+    wait_until_leading(&leading).await;
+
+    db.insert_event(Scope::Home(community), &message(&keys, "pausedword"))
+        .await
+        .expect("insert");
+    let stored = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    flags.indexing.store(true, Ordering::SeqCst);
+    let paused = stored.elapsed().as_secs_f64();
+    wait_until_indexed(&db, &index).await;
+    wait_for_series(&scrape, VISIBLE, 1).await;
+    let recorded = series_value(&scrape, VISIBILITY_SUM);
+    assert!(
+        recorded >= paused,
+        "recorded {recorded}s, paused for {paused}s"
+    );
+    assert_eq!(series(&scrape, VISIBILITY_SAMPLES), 1);
+
+    db.insert_event(Scope::Home(community), &message(&keys, "spacedword"))
+        .await
+        .expect("insert");
+    wait_until_indexed(&db, &index).await;
+    // Longer than the refresh and a probe's longest wait between searches.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        series(&scrape, VISIBILITY_SAMPLES),
+        1,
+        "a message offered within the probe spacing was sampled"
+    );
+
+    task.abort();
+    index.delete().await.expect("delete index");
+}
+
+/// Only a message's first write is sampled: neither a backfilled message nor
+/// an edit of an indexed one starts a probe. A new message that no search
+/// returns before the probe gives up is counted as timed out, and its age is
+/// still recorded. A probe whose index is deleted ends unrecorded.
+/// Mutations: compare nothing in `search_outbox::new_messages` (every row
+/// counts as new) → RED (the backfilled and edited messages are sampled);
+/// record nothing for a probe that gave up → RED; treat a 404 in
+/// `SearchIndex::searchable` as an error → RED (the last probe times out).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn only_new_messages_are_sampled_and_a_probe_that_gives_up_still_records() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = unsynced_db().await;
+    let (index, prefix) = sync_index().await;
+    let community = search_suite::mk_community(db.pool(), "visible-sampled.example").await;
+    let keys = Keys::generate();
+    let channel = channel(&db, community, &keys).await;
+    let stored = channel_message(&keys, channel, 9, "sampleword stored", &[], -10);
+    db.insert_event(Scope::Channel(community, channel), &stored)
+        .await
+        .expect("insert");
+    db.enable_search_outbox().await.expect("enable outbox");
+    // Long enough to delete the index while the last probe runs.
+    let deadline = Duration::from_secs(3);
+    let task = tokio::spawn(
+        Indexer::new(db.clone(), index.clone())
+            .with_new_index_settle(Duration::ZERO)
+            .with_visibility_probe_deadline(deadline)
+            .with_visibility_probe_spacing(Duration::ZERO)
+            .run(),
+    );
+    wait_until_backfill_complete(&db).await;
+    wait_until_indexed(&db, &index).await;
+    let edit = channel_message(
+        &keys,
+        channel,
+        40003,
+        "sampleword edited",
+        &[&["e", &stored.id.to_hex()]],
+        1,
+    );
+    db.insert_event(Scope::Channel(community, channel), &edit)
+        .await
+        .expect("insert edit");
+    wait_until_indexed(&db, &index).await;
+    // Longer than a probe of either would take to end, found or not.
+    tokio::time::sleep(deadline + Duration::from_secs(2)).await;
+    assert_eq!(
+        series(&scrape, VISIBLE) + series(&scrape, TIMED_OUT),
+        0,
+        "a backfilled or edited message was sampled"
+    );
+
+    stop_refreshing(&index).await;
+    let fresh = channel_message(&keys, channel, 9, "sampleword fresh", &[], 0);
+    db.insert_event(Scope::Channel(community, channel), &fresh)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &fresh, true).await;
+    wait_for_series(&scrape, TIMED_OUT, 1).await;
+    assert_eq!(series(&scrape, VISIBLE), 0);
+    assert_eq!(series(&scrape, VISIBILITY_SAMPLES), 1);
+    assert!(series_value(&scrape, VISIBILITY_SUM) >= deadline.as_secs_f64());
+
+    let before_last = searches(&index).await;
+    let last = channel_message(&keys, channel, 9, "sampleword last", &[], 0);
+    db.insert_event(Scope::Channel(community, channel), &last)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &last, true).await;
+    wait_until_searched(&index, before_last).await;
+    index.delete().await.expect("delete index");
+    tokio::time::sleep(deadline + Duration::from_secs(2)).await;
+    assert_eq!(
+        series(&scrape, TIMED_OUT),
+        1,
+        "a probe whose index was deleted timed out"
+    );
+    assert_eq!(series(&scrape, VISIBILITY_SAMPLES), 1);
+
+    task.abort();
+}
+
+/// After an operator replaces the index, a probe still searching the old
+/// one, which the cluster keeps until it is retired, records nothing, even
+/// once the old index returns the message.
+/// Mutation: keep the probe in `Indexer::pass` whatever generation is
+/// active → RED (the message is counted from the replaced index).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_probe_of_a_replaced_index_records_nothing() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    stop_refreshing(&index).await;
+    let community = search_suite::mk_community(db.pool(), "visible-replaced.example").await;
+    let task = tokio::spawn(
+        Indexer::new(db.clone(), index.clone())
+            .with_new_index_settle(Duration::ZERO)
+            .with_visibility_probe_spacing(Duration::ZERO)
+            .run(),
+    );
+
+    let probed = message(&Keys::generate(), "replacedword");
+    db.insert_event_with_thread_metadata(Scope::Home(community), &probed, None)
+        .await
+        .expect("insert");
+    wait_until_held(&prefix, community, &probed, true).await;
+    wait_until_searched(&index, 0).await;
+    generations::replace(&db, &index, active_generation(&db).await)
+        .await
+        .expect("replace");
+    // Passes on the new generation have run once its backfill completes.
+    wait_until_backfill_complete(&db).await;
+    index.refresh().await.expect("refresh the replaced index");
+    // Longer than a probe's longest wait between searches.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        series(&scrape, VISIBILITY_SAMPLES),
+        0,
+        "a probe recorded from the replaced index"
+    );
+
+    task.abort();
+    active_index(&db, &index)
+        .await
+        .delete()
+        .await
+        .expect("delete index");
     index.delete().await.expect("delete index");
 }
