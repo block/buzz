@@ -508,3 +508,95 @@ async fn a_validation_behind_an_operator_one_is_deferred_while_other_work_runs()
         Audited::Fresh(buzz_db::backfill::Checked::Success(_))
     ));
 }
+
+/// The shipped moderation repair is registered but not automatic: it ships
+/// with the writers it depends on, so even in automatic mode the relay starts
+/// nothing and holds no readiness gate. An operator's start finds a legacy
+/// NULL row, enters `running`, and the production worker, not the test, must
+/// rewrite that row to the home id before the row completes.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_moderation_home_channel_backfill_is_started_by_an_operator() {
+    let db = db().await;
+    let store = db.backfill_store();
+    let id = "moderation.home_channel.v1";
+    // Legacy rows store NULL. A later migration makes the columns NOT NULL,
+    // so lift that to recreate the state this backfill repairs.
+    for table in ["moderation_reports", "moderation_actions"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} ALTER COLUMN channel_id DROP NOT NULL"
+        )))
+        .execute(db.pool())
+        .await
+        .expect("allow NULL channels");
+    }
+    let community = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(community)
+        .bind(format!("legacy-{}.example", community.simple()))
+        .execute(db.pool())
+        .await
+        .expect("insert community");
+    sqlx::query(
+        "INSERT INTO moderation_reports \
+         (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type) \
+         VALUES ($1, sha256('r'::bytea), sha256('p'::bytea), 'pubkey', sha256('t'::bytea), 'spam')",
+    )
+    .bind(community)
+    .execute(db.pool())
+    .await
+    .expect("seed a legacy report");
+
+    let registrations = super::registrations().expect("build the registrations");
+    let shipped = registrations
+        .iter()
+        .find(|registration| registration.definition.id().as_str() == id)
+        .expect("the definition is registered");
+    assert!(!shipped.automatic);
+    let definition = Arc::clone(&shipped.definition);
+    let gate = Arc::new(AtomicBool::new(false));
+    let backfills = Backfills::prepare(&db, catalog(registrations, true), Arc::clone(&gate))
+        .await
+        .expect("prepare");
+    assert!(
+        !gate.load(Ordering::Acquire),
+        "a manual-only definition adds no gate"
+    );
+    assert_eq!(state(&store, id).await, Some(BackfillState::Pending));
+
+    let control = definition
+        .start(
+            &store,
+            &buzz_db::backfill::ExecutionLimits::default(),
+            &op(),
+        )
+        .await
+        .expect("operator start");
+    assert!(
+        matches!(
+            &control,
+            Audited::Fresh(Control::Applied(record)) if record.state == BackfillState::Running
+        ),
+        "a legacy row leaves work to do: {control:?}"
+    );
+    let legacy: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM moderation_reports WHERE community_id = $1 AND channel_id IS NULL",
+    )
+    .bind(community)
+    .fetch_one(db.pool())
+    .await
+    .expect("count legacy rows");
+    assert_eq!(legacy, 1, "nothing but the worker repairs it");
+
+    run_until(backfills, async || {
+        state(&store, id).await == Some(BackfillState::Completed)
+    })
+    .await;
+    let stored: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT channel_id FROM moderation_reports WHERE community_id = $1")
+            .bind(community)
+            .fetch_one(db.pool())
+            .await
+            .expect("read the repaired row");
+    assert_eq!(stored, Some(uuid::Uuid::nil()));
+}

@@ -27,6 +27,7 @@ use buzz_db::backfill::{
     AnyBackfill, BackfillId, BackfillState, BackfillStore, BatchOutcome, Claim, Control,
     ExecutionLimits, ValidationOutcome,
 };
+use buzz_db::moderation_home_backfill::ModerationHomeChannel;
 use buzz_db::Db;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -56,8 +57,17 @@ pub struct Registration {
 }
 
 /// Every backfill definition this build runs. Add new definitions here.
-pub fn registrations() -> Vec<Registration> {
-    Vec::new()
+///
+/// A definition that ships in the same release as the write path it depends
+/// on is not `automatic`: an operator starts it once that release is on every
+/// relay and the old writers are gone.
+pub fn registrations() -> Result<Vec<Registration>> {
+    Ok(vec![Registration {
+        definition: Arc::new(
+            ModerationHomeChannel::new().context("moderation home channel backfill")?,
+        ),
+        automatic: false,
+    }])
 }
 
 /// Every definition this build runs and the startup mode: the registry the

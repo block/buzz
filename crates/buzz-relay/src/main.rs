@@ -819,7 +819,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // worker and the operator API. A duplicate stable ID fails startup.
     app_state.backfills = Arc::new(
         buzz_relay::backfill::Catalog::new(
-            buzz_relay::backfill::registrations(),
+            buzz_relay::backfill::registrations().map_err(|e| {
+                error!("Backfill registration failed: {e:#}");
+                anyhow::anyhow!("Backfill registration failed: {e:#}")
+            })?,
             opt_in_flag(std::env::var("BUZZ_AUTOMATIC_BACKFILLS").ok().as_deref()),
         )
         .map_err(|e| {
