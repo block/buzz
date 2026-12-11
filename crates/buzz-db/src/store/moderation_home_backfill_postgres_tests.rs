@@ -15,9 +15,10 @@ use super::backfill::{
 use super::moderation_home_backfill::ModerationHomeChannel;
 use crate::{Db, DbConfig, HOME_CHANNEL_ID};
 
-/// The migration that adds the `backfills` table. Later migrations make the
-/// moderation channels `NOT NULL`, so the old NULL rows exist only before them.
-const BACKFILLS_TABLE: i64 = 20261209213638;
+/// The migration that adds the `backfill_audit` table, the last table the
+/// backfill store writes. Later migrations make the moderation channels
+/// `NOT NULL`, so the old NULL rows exist only before them.
+const BACKFILL_AUDIT_TABLE: i64 = 20261209224848;
 
 fn limits() -> ExecutionLimits {
     ExecutionLimits {
@@ -39,7 +40,7 @@ async fn scratch(prefix: &str) -> (PgPool, crate::test_support::ScratchDb, Backf
     let (pool, scratch) = crate::test_support::ScratchDb::migrated_through(
         &crate::test_support::database_url(),
         prefix,
-        BACKFILLS_TABLE,
+        BACKFILL_AUDIT_TABLE,
     )
     .await;
     let db = Db::new(&DbConfig {
