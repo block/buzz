@@ -728,8 +728,36 @@ impl Harness {
         let agent = Keys::generate();
         let owner = Keys::generate();
         let profile = profile(&owner, &agent, "");
+        Self::serving(owner, agent, profile, HashMap::new()).await
+    }
+
+    /// `caller` signs requests; the shared agent's profile names no owner.
+    async fn shared(caller: Keys, agent: Keys, shared: SharedSources) -> Self {
+        let profile = EventBuilder::new(Kind::Metadata, "{}")
+            .tag(nostr::Tag::hashtag("buzz:integration-source"))
+            .sign_with_keys(&agent)
+            .unwrap();
+        Self::serving(
+            caller,
+            agent,
+            profile,
+            HashMap::from([(String::new(), shared)]),
+        )
+        .await
+    }
+
+    async fn serving(
+        owner: Keys,
+        agent: Keys,
+        profile: Event,
+        mut shared: HashMap<String, SharedSources>,
+    ) -> Self {
         let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = relay.local_addr().unwrap().to_string();
+        // Shared sources are keyed by the relay host, which is only known now.
+        if let Some(entry) = shared.remove("") {
+            shared.insert(address.clone(), entry);
+        }
         let relay = tokio::spawn(async move {
             let router = Router::new().route(
                 "/query",
@@ -752,7 +780,8 @@ impl Harness {
                     RelayScheme::Http,
                     Arc::new(GatewayKeySigner::new(Keys::generate())),
                 )
-                .unwrap(),
+                .unwrap()
+                .with_shared_sources(shared),
             )),
             intake: IntakeLimits {
                 max_body_bytes: 1024,
@@ -780,8 +809,21 @@ impl Harness {
         path: &str,
         body: &serde_json::Value,
     ) -> (StatusCode, serde_json::Value) {
-        let body = serde_json::to_vec(body).unwrap();
-        let header = signed_header(&self.owner, method, &format!("{ORIGIN}{path}"), Some(&body));
+        self.save_as(&self.owner, method, path, body).await
+    }
+
+    async fn save_as(
+        &self,
+        caller: &Keys,
+        method: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let body = match body {
+            serde_json::Value::Null => Vec::new(),
+            body => serde_json::to_vec(body).unwrap(),
+        };
+        let header = signed_header(caller, method, &format!("{ORIGIN}{path}"), Some(&body));
         let request = Request::builder()
             .method(method)
             .uri(path)
@@ -924,4 +966,110 @@ async fn owner_edits_validate_expressions_and_keep_the_delivery_mode() {
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["channel_expr"], "payload.destination");
     assert_eq!(updated["delivery_mode"], "caller_selects_channel");
+}
+
+#[tokio::test]
+async fn listed_admin_manages_a_shared_agent_as_its_registered_owner() {
+    let admin = Keys::generate();
+    let other_admin = Keys::generate();
+    let agent = Keys::generate();
+    let shared = SharedSources {
+        agents: [agent.public_key()].into(),
+        admins: [admin.public_key(), other_admin.public_key()].into(),
+    };
+    let h = Harness::shared(admin.clone(), agent.clone(), shared.clone()).await;
+    let (status, created) = h
+        .save("POST", "/v1/integrations", &h.configure("pagerduty", 1))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    let community = h
+        .store
+        .integration(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .community_host;
+    let bound = h
+        .store
+        .individual_binding(id, &community)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (bound.agent, bound.owner),
+        (agent.public_key(), admin.public_key())
+    );
+
+    let path = format!("/v1/integrations/{id}");
+    let edit = |revision: i64| {
+        serde_json::json!({
+            "operation_id": Uuid::new_v4(), "revision": revision, "message_expr": "payload.updated",
+        })
+    };
+    let secret = serde_json::json!({
+        "operation_id": Uuid::new_v4(), "revision": 2, "secret": "provider-generated-secret",
+    });
+    let none = serde_json::json!(null);
+    // Another listed admin and an unlisted caller can neither see nor take it over.
+    for caller in [&other_admin, &Keys::generate()] {
+        assert_eq!(
+            h.save_as(caller, "PUT", &path, &edit(2)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            h.save_as(caller, "PUT", &format!("{path}/secret"), &secret)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            h.save_as(caller, "POST", &format!("{path}/delete"), &none)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, page) = h.save_as(caller, "GET", "/v1/integrations", &none).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["integrations"], serde_json::json!([]));
+    }
+    let bound = h
+        .store
+        .individual_binding(id, &community)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.owner, admin.public_key());
+
+    let (status, page) = h.save("GET", "/v1/integrations", &none).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["integrations"][0]["id"], id.to_string());
+    let (status, updated) = h.save("PUT", &path, &edit(2)).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let (status, deleted) = h.save("POST", &format!("{path}/delete"), &none).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+
+    // An agent or community the setting doesn't list is refused.
+    let other_agent = SharedSources {
+        agents: [Keys::generate().public_key()].into(),
+        admins: [admin.public_key()].into(),
+    };
+    let unlisted = Harness::shared(admin.clone(), agent.clone(), other_agent).await;
+    let profile = EventBuilder::new(Kind::Metadata, "{}")
+        .tag(nostr::Tag::hashtag("buzz:integration-source"))
+        .sign_with_keys(&agent)
+        .unwrap();
+    let elsewhere = Harness::serving(
+        admin,
+        agent,
+        profile,
+        HashMap::from([("other.example.org".to_owned(), shared)]),
+    )
+    .await;
+    for h in [unlisted, elsewhere] {
+        let (status, refused) = h
+            .save("POST", "/v1/integrations", &h.configure("pagerduty", 1))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    }
 }

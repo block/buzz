@@ -3,7 +3,7 @@ use super::{
     apply, apply_secret, delivery_url, invalid, parse_body, store_error, PutSecretBody, Reject,
     ReplaceExpressionsBody, MAX_MANAGEMENT_BODY_BYTES,
 };
-use crate::config::RelayScheme;
+use crate::config::{RelayScheme, SharedSources};
 use crate::http::{error, AppState};
 use crate::relay_client::NetworkRelayClient;
 use crate::signer::MessageSigner;
@@ -45,6 +45,7 @@ pub struct UserManagement {
     signer: Arc<dyn MessageSigner>,
     relay: NetworkRelayClient,
     lookups: Semaphore,
+    shared_sources: HashMap<String, SharedSources>,
 }
 
 impl UserManagement {
@@ -61,7 +62,20 @@ impl UserManagement {
             signer,
             relay: NetworkRelayClient::new()?,
             lookups: Semaphore::new(32),
+            shared_sources: HashMap::new(),
         })
+    }
+
+    /// Let listed admins register a community's shared agents, which no individual owns.
+    pub fn with_shared_sources(mut self, shared: HashMap<String, SharedSources>) -> Self {
+        self.shared_sources = shared;
+        self
+    }
+
+    fn shared_admin(&self, community: &str, agent: PublicKey, caller: PublicKey) -> bool {
+        self.shared_sources
+            .get(community)
+            .is_some_and(|s| s.agents.contains(&agent) && s.admins.contains(&caller))
     }
 
     /// Override the scheme used for signed relay addresses.
@@ -150,9 +164,13 @@ fn user_proof(
     Some(event)
 }
 
+fn agent_profile(profile: &Event, agent: PublicKey) -> bool {
+    profile.kind == Kind::Metadata && profile.pubkey == agent && profile.verify().is_ok()
+}
+
 /// Both signatures matter: the agent publishes the profile carrying the owner's authorization.
 fn individual_owner(profile: &Event, agent: PublicKey, now: Timestamp) -> Option<PublicKey> {
-    if profile.kind != Kind::Metadata || profile.pubkey != agent || profile.verify().is_err() {
+    if !agent_profile(profile, agent) {
         return None;
     }
     let mut proofs = profile
@@ -273,7 +291,7 @@ async fn list_current(
         after = candidates.last().map(|entry| entry.id);
         let verified = stream::iter(candidates)
             .map(|entry| async move {
-                match verify_source(request, entry.source_agent).await {
+                match verify_source(request, entry.source_agent, Some(request.owner)).await {
                     Ok(_) => Ok(Some(entry)),
                     Err(Reject::NotIntegrationOwner | Reject::InvalidSourceProfile) => Ok(None),
                     Err(err) => Err(err),
@@ -392,7 +410,7 @@ async fn create(
     {
         return invalid();
     }
-    let binding = match verify_source(&user, request.source_agent).await {
+    let binding = match verify_source(&user, request.source_agent, None).await {
         Ok(binding) => binding,
         Err(err) => return err.into_response(),
     };
@@ -434,7 +452,12 @@ async fn create(
     .await
 }
 
-async fn verify_source(user: &UserRequest<'_>, agent: PublicKey) -> Result<VerifiedOwner, Reject> {
+/// `registered` is the owner already recorded for an existing integration.
+async fn verify_source(
+    user: &UserRequest<'_>,
+    agent: PublicKey,
+    registered: Option<PublicKey>,
+) -> Result<VerifiedOwner, Reject> {
     let query = Url::parse(&format!(
         "{}/query",
         user.management.relay_scheme.origin(user.community, false)
@@ -445,9 +468,16 @@ async fn verify_source(user: &UserRequest<'_>, agent: PublicKey) -> Result<Verif
         .current_profile(&query, agent)
         .await
         .map_err(|_| Reject::OwnershipUnavailable)?;
-    let Some(profile) =
-        profile.filter(|p| individual_owner(p, agent, user.timestamp) == Some(user.owner))
-    else {
+    // An operator-listed admin registers a shared agent without owning it and is
+    // recorded as its owner. Other listed admins cannot take the registration over.
+    let shared = registered.is_none_or(|owner| owner == user.owner)
+        && user
+            .management
+            .shared_admin(user.community, agent, user.owner);
+    let Some(profile) = profile.filter(|p| {
+        individual_owner(p, agent, user.timestamp) == Some(user.owner)
+            || (shared && agent_profile(p, agent))
+    }) else {
         return Err(Reject::NotIntegrationOwner);
     };
     if !profile.tags.iter().any(|tag| {
@@ -470,13 +500,13 @@ async fn verify_bound_source(
     id: Uuid,
     user: &UserRequest<'_>,
 ) -> Result<VerifiedOwner, Reject> {
-    let agent = state
+    let bound = state
         .store
-        .individual_source_agent(id, user.community)
+        .individual_binding(id, user.community)
         .await
         .map_err(Reject::Store)?
         .ok_or(Reject::NotFound)?;
-    verify_source(user, agent).await
+    verify_source(user, bound.agent, Some(bound.owner)).await
 }
 
 /// An owner edit resolves the source agent from the community-scoped binding and

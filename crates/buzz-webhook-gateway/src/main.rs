@@ -124,7 +124,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         use buzz_webhook_gateway::management::user::UserManagement;
         Some(Arc::new(
             UserManagement::new(c.management_origins, c.relay_scheme, signer)?
-                .with_auth_scheme(c.relay_auth_scheme),
+                .with_auth_scheme(c.relay_auth_scheme)
+                .with_shared_sources(c.shared_sources),
         ))
     };
     let state = AppState {

@@ -8,7 +8,7 @@ use crate::store::{
     transition, AppliedOperation, ApplyOutcome, ClaimedDelivery, DeliveryMode, DeliveryPage,
     DeliveryState, DeliverySummary, InsertOutcome, Integration, IntegrationConfig,
     IntegrationExpressions, IntegrationSecret, IntegrationView, MessageCounts, Mutation,
-    NewDelivery, Operation, OwnedIntegration, Provider, Store, StoreError,
+    NewDelivery, Operation, OwnedIntegration, Provider, Store, StoreError, VerifiedOwner,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -271,13 +271,13 @@ impl Store for PostgresStore {
         .transpose()
     }
 
-    async fn individual_source_agent(
+    async fn individual_binding(
         &self,
         id: Uuid,
         community: &str,
-    ) -> Result<Option<nostr::PublicKey>, StoreError> {
+    ) -> Result<Option<VerifiedOwner>, StoreError> {
         let row = sqlx::query(
-            "SELECT b.agent_pubkey FROM webhook_gateway_agent_bindings b
+            "SELECT b.agent_pubkey, b.owner_pubkey FROM webhook_gateway_agent_bindings b
              JOIN webhook_gateway_integrations i ON i.id = b.integration_id
              WHERE i.id = $1 AND i.community_host = $2",
         )
@@ -285,10 +285,14 @@ impl Store for PostgresStore {
         .bind(community)
         .fetch_optional(&self.pool)
         .await?;
-        match row {
-            Some(row) => public_key_column(&row, "agent_pubkey"),
-            None => Ok(None),
-        }
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let agent = public_key_column(&row, "agent_pubkey")?;
+        let owner = public_key_column(&row, "owner_pubkey")?;
+        Ok(agent
+            .zip(owner)
+            .map(|(agent, owner)| VerifiedOwner { agent, owner }))
     }
 
     async fn owned_integrations(

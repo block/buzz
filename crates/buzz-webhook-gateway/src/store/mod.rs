@@ -463,12 +463,12 @@ pub trait Store: OutboxStore + Send + Sync {
     ) -> Result<bool, StoreError>;
     /// Look up an integration by id.
     async fn integration(&self, id: Uuid) -> Result<Option<Integration>, StoreError>;
-    /// Source agent of a person-owned integration in this community.
-    async fn individual_source_agent(
+    /// Source agent and registered owner of a person-owned integration in this community.
+    async fn individual_binding(
         &self,
         id: Uuid,
         community: &str,
-    ) -> Result<Option<nostr::PublicKey>, StoreError>;
+    ) -> Result<Option<VerifiedOwner>, StoreError>;
     async fn owned_integrations(
         &self,
         community: &str,
