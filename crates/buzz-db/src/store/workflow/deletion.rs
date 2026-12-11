@@ -100,12 +100,7 @@ async fn delete_workflow_in_transaction(
     let community_id = tx.community();
     let cutoff = DateTime::from_timestamp(deletion_created_at_secs, 0)
         .ok_or(DbError::InvalidTimestamp(deletion_created_at_secs))?;
-    let lock_key = crate::store::replaceable::event_replacement_lock_key(
-        community_id,
-        KIND_WORKFLOW_DEF as i32,
-        owner_pubkey,
-        Some(d_tag.as_bytes()),
-    );
+    let lock_key = crate::store::replaceable::workflow_def_lock_key(community_id, d_tag);
     crate::observability::observe_event_lock(
         crate::observability::LockType::Replacement,
         KIND_WORKFLOW_DEF as i32,
@@ -115,56 +110,105 @@ async fn delete_workflow_in_transaction(
     )
     .await?;
 
-    let head: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT created_at FROM events WHERE community_id = $1 AND kind = $2 \
-             AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL \
-             ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(community_id.as_uuid())
-    .bind(KIND_WORKFLOW_DEF as i32)
-    .bind(owner_pubkey)
-    .bind(d_tag)
-    .fetch_optional(tx.conn())
-    .await?;
-    if head.is_some_and(|created_at| created_at > cutoff) {
-        return Ok(WorkflowDeletionOutcome::default());
-    }
-
     // UUID coordinates are canonical; retain the legacy name-based path.
-    // The owner predicate is in the locking SELECT; FOR UPDATE keeps it
-    // binding for the deletes below.
-    let workflow_id = Uuid::parse_str(d_tag).ok();
     // Lock the workflow first: a concurrent run, approval or fire insert must
     // lock it `FOR KEY SHARE` (the reference checks in `workflow.rs`), so the
     // child deletes below see every committed child, and an insert that starts
     // later finds the workflow gone.
-    let target: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM workflows WHERE community_id = $1 AND owner_pubkey = $2 \
-             AND id = COALESCE($3::uuid, (SELECT id FROM workflows \
-             WHERE community_id = $1 AND owner_pubkey = $2 AND name = $4 LIMIT 1)) \
+    let workflow_id = Uuid::parse_str(d_tag).ok();
+    let target: Option<(Uuid, Vec<u8>)> = if let Some(workflow_id) = workflow_id {
+        sqlx::query_as(
+            "SELECT id, owner_pubkey FROM workflows \
+             WHERE community_id = $1 AND id = $2 \
              FOR UPDATE",
-    )
-    .bind(community_id.as_uuid())
-    .bind(owner_pubkey)
-    .bind(workflow_id)
-    .bind(d_tag)
-    .fetch_optional(tx.conn())
-    .await?;
+        )
+        .bind(community_id.as_uuid())
+        .bind(workflow_id)
+        .fetch_optional(tx.conn())
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT id, owner_pubkey FROM workflows \
+             WHERE community_id = $1 AND owner_pubkey = $2 AND name = $3 \
+             LIMIT 1 FOR UPDATE",
+        )
+        .bind(community_id.as_uuid())
+        .bind(owner_pubkey)
+        .bind(d_tag)
+        .fetch_optional(tx.conn())
+        .await?
+    };
+
+    // If the workflow exists under a different owner, this deletion is
+    // unauthorized for the workflow and must be a no-op.
+    if let Some((_, ref actual_owner)) = target {
+        if actual_owner.as_slice() != owner_pubkey {
+            return Ok(WorkflowDeletionOutcome::default());
+        }
+    }
+
+    let head: Option<DateTime<Utc>> = if target.is_some() {
+        // Shared or agent-owner-edited workflows may have a live kind:30620
+        // revision signed by a co-editor rather than `owner_pubkey`.
+        sqlx::query_scalar(
+            "SELECT created_at FROM events WHERE community_id = $1 AND kind = $2 \
+             AND d_tag = $3 AND deleted_at IS NULL \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(community_id.as_uuid())
+        .bind(KIND_WORKFLOW_DEF as i32)
+        .bind(d_tag)
+        .fetch_optional(tx.conn())
+        .await?
+    } else {
+        // Orphaned-definition repair path (no workflows row): stay scoped to
+        // the caller's coordinate pubkey.
+        sqlx::query_scalar(
+            "SELECT created_at FROM events WHERE community_id = $1 AND kind = $2 \
+             AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(community_id.as_uuid())
+        .bind(KIND_WORKFLOW_DEF as i32)
+        .bind(owner_pubkey)
+        .bind(d_tag)
+        .fetch_optional(tx.conn())
+        .await?
+    };
+    if head.is_some_and(|created_at| created_at > cutoff) {
+        return Ok(WorkflowDeletionOutcome::default());
+    }
+
     let deleted_channel = match target {
-        Some(id) => Some(delete_workflow_with_children(tx, id).await?),
+        Some((id, _)) => Some(delete_workflow_with_children(tx, id).await?),
         None => None,
     };
-    let definitions = sqlx::query(
-        "UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND kind = $2 \
+    let definitions = if deleted_channel.is_some() {
+        // Remove all live kind:30620 revisions for this workflow regardless of
+        // which authorized editor signed the latest revision.
+        sqlx::query(
+            "UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND kind = $2 \
+             AND d_tag = $3 AND deleted_at IS NULL AND created_at <= $4",
+        )
+        .bind(community_id.as_uuid())
+        .bind(KIND_WORKFLOW_DEF as i32)
+        .bind(d_tag)
+        .bind(cutoff)
+        .execute(tx.conn())
+        .await?
+    } else {
+        sqlx::query(
+            "UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND kind = $2 \
              AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL AND created_at <= $5",
-    )
-    .bind(community_id.as_uuid())
-    .bind(KIND_WORKFLOW_DEF as i32)
-    .bind(owner_pubkey)
-    .bind(d_tag)
-    .bind(cutoff)
-    .execute(tx.conn())
-    .await?;
+        )
+        .bind(community_id.as_uuid())
+        .bind(KIND_WORKFLOW_DEF as i32)
+        .bind(owner_pubkey)
+        .bind(d_tag)
+        .bind(cutoff)
+        .execute(tx.conn())
+        .await?
+    };
     let changed = deleted_channel.is_some() || definitions.rows_affected() > 0;
     let channel_id = deleted_channel.flatten();
     Ok(WorkflowDeletionOutcome {

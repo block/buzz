@@ -891,3 +891,77 @@ async fn approval_create_waits_for_workflow_delete_and_leaves_no_orphan_approval
 async fn cross_workflow_approval_create_waits_for_run_delete_and_leaves_no_orphan_approval() {
     approval_waits_for_delete_and_leaves_no_orphan_approval(false).await;
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn co_editor_workflow_revision_supersedes_prior_author_and_deletes_with_owner() {
+    let (db, community) = setup().await;
+    let owner_keys = Keys::generate();
+    let editor_keys = Keys::generate();
+    let owner = owner_keys.public_key().to_bytes();
+    let editor = editor_keys.public_key().to_bytes();
+    let id = Uuid::new_v4();
+    let d_tag = id.to_string();
+    let now = Timestamp::now().as_secs();
+
+    seed(&db, community, &owner_keys, id, &d_tag, now).await;
+    crate::user::ensure_user(&db.pool, community, &editor)
+        .await
+        .expect("editor");
+
+    // Co-editor publishes an updated revision for the same workflow d-tag.
+    let editor_event = EventBuilder::new(
+        Kind::Custom(KIND_WORKFLOW_DEF as u16),
+        "name: updated-by-co-editor",
+    )
+    .tags([Tag::parse(["d", &d_tag]).expect("d tag")])
+    .custom_created_at(Timestamp::from(now + 1))
+    .sign_with_keys(&editor_keys)
+    .expect("sign co-editor definition");
+    db.replace_parameterized_event(Scope::Home(community), &editor_event, &d_tag)
+        .await
+        .expect("replace workflow definition across authors");
+
+    let by_d_tag = EventQuery {
+        kinds: Some(vec![KIND_WORKFLOW_DEF as i32]),
+        d_tag: Some(d_tag.clone()),
+        ..EventQuery::for_community(community)
+    };
+    let live = db
+        .query_events(by_d_tag.scope(), &by_d_tag)
+        .await
+        .expect("query live workflow definitions");
+    assert_eq!(
+        live.len(),
+        1,
+        "co-editor update must supersede owner revision"
+    );
+    assert_eq!(live[0].event.id, editor_event.id);
+    assert_eq!(live[0].event.pubkey, editor_keys.public_key());
+
+    // Wrong owner (even the co-editor) cannot delete the workflow row or event.
+    let denied = db
+        .delete_workflow_by_coordinate(
+            Scope::Community(community),
+            &editor,
+            &d_tag,
+            (now + 2) as i64,
+        )
+        .await
+        .expect("co-editor coordinate delete must be a no-op");
+    assert!(!denied.changed);
+    assert_present(&db, &by_d_tag, id).await;
+
+    // Owner deletion removes both the workflows row and the co-editor's live revision.
+    let deleted = db
+        .delete_workflow_by_coordinate(
+            Scope::Community(community),
+            &owner,
+            &d_tag,
+            (now + 2) as i64,
+        )
+        .await
+        .expect("owner coordinate delete");
+    assert!(deleted.changed);
+    assert_absent(&db, &by_d_tag, id).await;
+}

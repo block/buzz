@@ -549,7 +549,8 @@ pub async fn validate_standard_deletion_event(
         if parts.len() < 2 {
             return Err(anyhow::anyhow!("invalid a-tag format"));
         }
-        if let Ok(target_kind) = parts[0].parse() {
+        let target_kind = parts[0].parse::<u32>().ok();
+        if let Some(target_kind) = target_kind {
             if undeletable_by_request(target_kind) {
                 anyhow::bail!(DELETION_TARGET_DENIED);
             }
@@ -557,6 +558,44 @@ pub async fn validate_standard_deletion_event(
         }
         let target_pubkey_bytes =
             hex::decode(parts[1]).map_err(|_| anyhow::anyhow!("invalid pubkey in a-tag"))?;
+
+        // For workflow definitions (kind:30620), a co-editor may have signed the
+        // latest live revision while the workflow row retains its original
+        // owner_pubkey. Clients deriving the `a` coordinate from the latest
+        // event therefore name the last editor in `parts[1]`, while CLI callers
+        // name the original owner. Authorize against the canonical workflow
+        // owner when the workflow row exists.
+        if target_kind == Some(buzz_core::kind::KIND_WORKFLOW_DEF) {
+            if let Some(workflow_id) = parts.get(2).and_then(|d| Uuid::parse_str(d).ok()) {
+                match state
+                    .db
+                    .get_workflow(Scope::Community(tenant.community()), workflow_id)
+                    .await
+                {
+                    Ok(workflow) => {
+                        let authorized = workflow.owner_pubkey == actor_bytes
+                            || state
+                                .db
+                                .is_agent_owner(
+                                    Scope::Home(tenant.community()),
+                                    &workflow.owner_pubkey,
+                                    &actor_bytes,
+                                )
+                                .await?;
+                        if !authorized {
+                            return Err(anyhow::anyhow!(DELETION_TARGET_DENIED));
+                        }
+                        return Ok(());
+                    }
+                    Err(buzz_db::DbError::NotFound(_)) => {
+                        // Fall through to standard a-tag pubkey authorization for
+                        // idempotent retries or orphaned-definition cleanup.
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+
         if target_pubkey_bytes != actor_bytes
             && !state
                 .db
@@ -3597,9 +3636,31 @@ pub(crate) async fn persist_workflow_deletion(
     let d_tag = parts
         .next()
         .ok_or_else(|| anyhow::anyhow!("invalid workflow coordinate"))?;
+    let canonical_owner = match Uuid::parse_str(d_tag) {
+        Ok(workflow_id) => match state
+            .db
+            .get_workflow(Scope::Community(tenant.community()), workflow_id)
+            .await
+        {
+            Ok(workflow) => workflow.owner_pubkey,
+            Err(buzz_db::DbError::NotFound(_)) => owner,
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "workflow deletion owner lookup failed: {}",
+                    e.kind()
+                ));
+            }
+        },
+        Err(_) => owner,
+    };
     let (stored, dispatch, channel_id) = state
         .db
-        .insert_workflow_deletion(Scope::Community(tenant.community()), event, &owner, d_tag)
+        .insert_workflow_deletion(
+            Scope::Community(tenant.community()),
+            event,
+            &canonical_owner,
+            d_tag,
+        )
         .await
         .map_err(|e| {
             // The write carries the whole event: log only a fixed kind.
