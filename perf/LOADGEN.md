@@ -73,7 +73,8 @@ Members are assigned deterministically by global index, so every shard and
   messages, its mentions, typing, and ten peers' presence. On connect it
   fetches `history_limit` messages per channel. Then it sends presence
   heartbeats, typing indicators, messages (some as replies into seeded deep
-  threads) and reactions on Poisson schedules.
+  threads), reactions, and optional edits (`edits_per_hour`), deletions
+  (`deletes_per_hour`), and NIP-50 searches (`[search]`) on Poisson schedules.
 - **Agent**: authenticates with a NIP-OA tag from its owner, polls HTTP
   `/query` (channel window plus mentions), posts messages through HTTP
   `/events`, and sends encrypted kind:24200 observer frames to its owner.
@@ -293,6 +294,74 @@ under way.
 
 The app also establishes the channel subscriptions when a tick's replacement
 reaches its EOSE; the generator does not model that.
+
+## Corpus and search workloads
+
+By default, seeded and live messages use short synthetic tokens
+(`corpus.mode = "legacy"`). To benchmark full-text search backends with
+realistic term frequencies, message lengths, and timestamp distributions, enable
+`[corpus]` and `[search]`:
+
+- **`[corpus]`**
+  - `mode = "zipf"`: deterministic SplitMix64 Zipf-weighted English + technical
+    vocabulary (hot, medium, rare tiers plus embedded URLs, filenames, ticket
+    IDs, and code identifiers). Live messages keep the `lg:<micros>` prefix so
+    `deliver` latency tracking continues to work.
+  - `seed_span_days` (default `0`, max `3650`): spreads seeded `created_at`
+    timestamps uniformly back from now so recency filters (`since`) and
+    `newest` sorting behave realistically.
+  - `agent_share` (default `0.70`): fraction of seeded messages generated with
+    the long agent length profile (~100–300 words vs ~5–40 words for humans).
+- **`[human]` live mutations**
+  - `edits_per_hour` (default `0`): publishes kind:40008 edits targeting the
+    client's most recent sent message to exercise live search index updates.
+  - `deletes_per_hour` (default `0`): publishes kind:5 deletions targeting the
+    client's most recent sent message to exercise live search index removals.
+- **`[search]`**
+  - `queries_per_hour` (default `0`): Poisson rate of search queries per
+    connected human.
+  - `wide_scope_min_channels` (default `100`): minimum channel membership count
+    required for a client to draw `wide_scope` queries (no `#h` filter).
+  - `[search.weights]`: relative weights across 11 independently reported ops:
+    `search_single_word`, `search_multi_word`, `search_in_channel`,
+    `search_by_author`, `search_newest`, `search_entity`, `search_zero_hit`,
+    `search_wide_scope`, `search_page2`, `search_ws_req`, and
+    `search_filter_only`.
+
+Every Find-a-message query targets `kinds = [9, 40002, 40008]` (a subset of
+`EDIT_GOVERNED_KINDS`) and avoids web-search syntax (`"phrase"`, `-word`, `or`)
+so it exercises Postgres FTS at `backend=0` and OpenSearch at `backend=2`
+without being skipped. `search_filter_only` is a textless regression category
+for `authors`/`#h`/`since` index queries.
+
+### Search A/B testing (`backend=0` vs `backend=2`)
+
+For a local smoke comparison using `perf/scenarios/local-search.toml`:
+
+```sh
+# 1. Start the relay with OpenSearch enabled (`just search=1 relay`) at backend=0
+BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=0 just search=1 relay
+
+# 2. Seed once and benchmark Postgres FTS
+cargo run -p buzz-test-client --bin buzz-loadgen -- seed perf/scenarios/local-search.toml
+cargo run -p buzz-test-client --bin buzz-loadgen -- run perf/scenarios/local-search.toml --report /tmp/search-pg.json
+
+# 3. Restart the relay at backend=2 and benchmark OpenSearch on the same fixture
+BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=2 just search=1 relay
+cargo run -p buzz-test-client --bin buzz-loadgen -- run perf/scenarios/local-search.toml --report /tmp/search-os.json
+```
+
+When running at `backend=2`, verify on the relay's `/metrics` endpoint that
+`buzz_search_opensearch_skipped_total` stays `0` (confirming none of the
+Find-a-message queries fell back to Postgres) and compare per-op `p50_ms`,
+`p90_ms`, and `p99_ms` between the two JSON reports.
+
+For large-scale A/B testing on a dedicated Linux load-test host, use
+`perf/scenarios/search-ab.toml` (~650k seeded messages across 1,200 private
+channels with 500- and 1,000-channel power-user tiers and a 3,000 ms p99 abort
+ceiling). Install OpenSearch 3.7.0 natively alongside Postgres 16 with
+dedicated CPU pinning and a raised JVM heap (well above the local dev
+512 MiB / 1 GiB cap) so container or memory limits do not skew the comparison.
 
 ## Sharding
 
