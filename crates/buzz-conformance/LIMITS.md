@@ -98,12 +98,14 @@ guard at entry — that's enforced by code review, not by the harness.
     re-derived. The checker judges only whether the pusher's authority
     reaches the command's role.
   - The Verus gate (`buzz-git-gate` `may_act`/`credited`) has no writer
-    role: the relay hands it a writer key as `Role::None` with its grant,
-    so for a writer agent of a reading owner it credits the grant where the
-    relay credits nothing. The land's legacy check refuses that push with
-    `not a channel member` whatever the gate says, and the trace records
-    the key as `writer`, so the checker fails an allow. The proof alone does
-    not cover it. Follow-up after PR 3.
+    role: given a writer key as `Role::None` with a grant, it would credit
+    a writer agent of a reading owner that grant where the relay credits
+    nothing. The relay never hands it that input today: every writer route
+    credits the same `None` as the grantless route, so `routes` in
+    `land.rs` drops them and the gate sees no grant. The land's legacy
+    check also refuses the push with `not a channel member`, and the trace
+    records the key as `writer`, so the checker fails an allow. The proof
+    alone does not cover it. Follow-up after PR 3.
 
 ## What turning the harness off means
 

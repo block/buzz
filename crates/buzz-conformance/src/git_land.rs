@@ -79,12 +79,6 @@ pub enum ChannelRole {
     Ranked(Role),
 }
 
-impl From<Role> for ChannelRole {
-    fn from(role: Role) -> Self {
-        ChannelRole::Ranked(role)
-    }
-}
-
 /// The authority inputs a decision read, from the snapshot it decided on.
 /// They are the raw inputs, never the role the relay credited, so the
 /// checker can compute the credited role itself.
