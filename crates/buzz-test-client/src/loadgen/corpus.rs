@@ -294,13 +294,32 @@ impl Rng {
     }
 }
 
-/// Generate a deterministic message body for `(run_id, salt, seq, author)`.
+/// Generate a deterministic message body for `(run_id, salt, seq, author)`
+/// using the default human (8–25 words) and agent (150–350 words) ranges.
 pub fn generate_message(run_id: &str, salt: u64, seq: u64, author: AuthorKind) -> String {
+    generate_message_sized(run_id, salt, seq, author, 0, 0.70)
+}
+
+/// Approximate average bytes per generated token (including separating space)
+/// across the weighted filler/hot/medium/entity/rare vocabulary mix.
+const BYTES_PER_TOKEN: f64 = 8.24;
+
+/// Generate a deterministic message body, optionally scaling word counts so a
+/// corpus with `agent_share` agent messages averages `avg_bytes` bytes.
+///
+/// When `avg_bytes == 0`, uses the default human (8–25 words) and agent
+/// (150–350 words) word ranges.
+pub fn generate_message_sized(
+    run_id: &str,
+    salt: u64,
+    seq: u64,
+    author: AuthorKind,
+    avg_bytes: usize,
+    agent_share: f64,
+) -> String {
     let mut rng = Rng::seeded(run_id, salt, seq);
-    let target_words = match author {
-        AuthorKind::Human => rng.range_usize(8, 25),
-        AuthorKind::Agent => rng.range_usize(150, 350),
-    };
+    let (min_words, max_words) = word_range(author, avg_bytes, agent_share);
+    let target_words = rng.range_usize(min_words, max_words);
 
     let mut out = String::with_capacity(target_words * 8);
     let mut words = 0usize;
@@ -351,10 +370,40 @@ pub fn generate_message(run_id: &str, salt: u64, seq: u64, author: AuthorKind) -
     out
 }
 
+fn word_range(author: AuthorKind, avg_bytes: usize, agent_share: f64) -> (usize, usize) {
+    if avg_bytes == 0 {
+        return match author {
+            AuthorKind::Human => (8, 25),
+            AuthorKind::Agent => (150, 350),
+        };
+    }
+    let total_mean = (avg_bytes as f64 / BYTES_PER_TOKEN).max(8.0);
+    let share = agent_share.clamp(0.0, 1.0);
+    if share <= 0.0 {
+        let lo = (total_mean * 0.6).round().max(4.0) as usize;
+        let hi = (total_mean * 1.4).round().max(lo as f64) as usize;
+        return (lo, hi);
+    }
+    let human_mean = total_mean.min(24.0);
+    match author {
+        AuthorKind::Human => {
+            let lo = (human_mean * 0.5).round().max(4.0) as usize;
+            let hi = (human_mean * 1.5).round().max(lo as f64) as usize;
+            (lo, hi)
+        }
+        AuthorKind::Agent => {
+            let agent_mean = ((total_mean - (1.0 - share) * human_mean) / share).max(human_mean);
+            let lo = (agent_mean * 0.6).round().max(8.0) as usize;
+            let hi = (agent_mean * 1.4).round().max(lo as f64) as usize;
+            (lo, hi)
+        }
+    }
+}
+
 /// Deterministic `created_at` (Unix seconds) spread across
-/// `[now_secs - span_days * 86_400, now_secs]`.
+/// `[now_secs - span_secs, now_secs]`.
 ///
-/// Returns `now_secs` unchanged when `span_days == 0`.
+/// Returns `now_secs` unchanged when `span_secs == 0`.
 pub fn seeded_timestamp(
     now_secs: u64,
     span_secs: u32,
@@ -363,13 +412,33 @@ pub fn seeded_timestamp(
     channel: usize,
     seq: usize,
 ) -> u64 {
+    seeded_timestamp_u64(
+        now_secs,
+        u64::from(span_secs),
+        run_id,
+        community,
+        channel,
+        seq,
+    )
+}
+
+/// Deterministic `created_at` (Unix seconds) spread across
+/// `[now_secs - span_secs, now_secs]` with a 64-bit span for multi-month
+/// historical bulk seeding.
+pub fn seeded_timestamp_u64(
+    now_secs: u64,
+    span_secs: u64,
+    run_id: &str,
+    community: usize,
+    channel: usize,
+    seq: usize,
+) -> u64 {
     if span_secs == 0 {
         return now_secs;
     }
-    let span = u64::from(span_secs);
     let salt = ((community as u64) << 32) ^ (channel as u64);
     let mut rng = Rng::seeded(run_id, salt.wrapping_add(0x5EED_71AE), seq as u64);
-    let offset = rng.next_u64() % (span + 1);
+    let offset = rng.next_u64() % (span_secs + 1);
     now_secs.saturating_sub(offset)
 }
 
@@ -472,5 +541,27 @@ mod tests {
         }
         // Should cover at least 80% of the window across 500 messages.
         assert!(max_seen - min_seen > u64::from(span_secs) * 8 / 10);
+    }
+
+    #[test]
+    fn sized_corpus_matches_target_average_bytes() {
+        let agent_share = 0.58;
+        let target = 1_580usize;
+        let n = 1_000usize;
+        let total_bytes: usize = (0..n)
+            .map(|i| {
+                let author = if ((i * 100) / n) < (agent_share * 100.0) as usize {
+                    AuthorKind::Agent
+                } else {
+                    AuthorKind::Human
+                };
+                generate_message_sized("size-test", 9, i as u64, author, target, agent_share).len()
+            })
+            .sum();
+        let avg = total_bytes as f64 / n as f64;
+        assert!(
+            (1_400.0..=1_750.0).contains(&avg),
+            "expected ~1.5–1.6 KiB avg, got {avg:.1} bytes"
+        );
     }
 }

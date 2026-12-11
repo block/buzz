@@ -1955,9 +1955,10 @@ fn production_event_writer_source_files() -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(crates_root).expect("read crates directory") {
         let crate_dir = entry.expect("read crates entry").path();
-        // The migration lint matches SQL keywords as text and never writes to
-        // a database: it has no SQLx dependency (`just sqlx-boundary-check`).
-        if crate_dir.ends_with("buzz-migration-lint") {
+        // The migration lint matches SQL keywords as text and `buzz-test-client`
+        // emits offline COPY/INSERT fixture SQL for loadgen bulk-seeding. Neither
+        // is a production relay writer or depends on SQLx (`just sqlx-boundary-check`).
+        if crate_dir.ends_with("buzz-migration-lint") || crate_dir.ends_with("buzz-test-client") {
             continue;
         }
         let src = crate_dir.join("src");

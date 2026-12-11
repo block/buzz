@@ -1,0 +1,121 @@
+# Staging-cluster NIP-50 search load test profile.
+#
+# Calibrated targets at `users = 1.0`:
+#   - 20 searches/s across 600 humans (including 27% zero-hit and 500/1k/3k
+#     channel DM-heavy ACL scopes).
+#   - 120 searchable writes/s: 36 human msgs/s + 4 human edits/s + 1 human
+#     delete/s + 50.4 agent msgs/s (1.4x agent:human) + 27.8 agent kind:40003
+#     edits/s (~55% agent edit rate) + 0.8 agent deletes/s.
+#   - ~1.5-1.6 KiB average Zipf message size with 365-day historical spread.
+#   - Pass criteria: <= 800 ms relay search p95, <= 2 min visibility lag p95,
+#     <= 5% error rate.
+#
+# Populate Postgres via `bulk-seed` (10.5M messages out of the box; raise
+# `history_messages_per_channel` to 50000 for ~175M full-year scale), then
+# backfill OpenSearch (`buzz-admin search-index replace`) before running:
+#   buzz-loadgen bulk-seed perf/scenarios/staging-search.toml --fast-sig | psql "$DATABASE_URL"
+#   buzz-loadgen run perf/scenarios/staging-search.toml --report /tmp/staging-search.json
+run_id = "staging-search"
+
+[target]
+ws_url = "ws://localhost:3000"
+http_url = "http://localhost:3000"
+
+[shape]
+communities = 1
+channels_per_community = 3500
+# 3,500 * 3,000 = 10.5M history messages (~16 GiB raw text); raise to 50000
+# for ~175M messages (~275 GiB raw text / ~400 GiB OpenSearch index).
+history_messages_per_channel = 3000
+thread_roots_per_channel = 2
+thread_depth = 10
+seed_concurrency = 64
+private_channels = true
+wide_channels = 10
+
+[population]
+humans = 600
+agents = 120
+channels_per_member = 20
+connect_rate_per_sec = 60.0
+wide_member_fraction = 0.25
+wide_activity_share = 0.20
+# DM-heavy power-user tiers reaching 500, 1,000, and 3,000 accessible channels.
+tiers = [
+  { fraction = 0.10, channels = 500 },
+  { fraction = 0.05, channels = 1000 },
+  { fraction = 0.02, channels = 3000 },
+]
+
+[human]
+presence_interval_secs = 60.0
+typing_per_hour = 20.0
+# 600 * 216 / 3600 = 36.0 msgs/s; + 4.0 edits/s + 1.0 deletes/s = 41.0 writes/s.
+messages_per_hour = 216.0
+reactions_per_hour = 0.0
+edits_per_hour = 24.0
+deletes_per_hour = 6.0
+history_limit = 20
+
+[agent]
+# Disable `#p` mention polling so non-search joins do not distort search load.
+query_interval_secs = 0.0
+# 120 * 1512 / 3600 = 50.4 msgs/s (1.4x human); 834/hr = 27.8 edits/s (~55%);
+# + 0.8 deletes/s = 79.0 agent writes/s (120.0 total searchable writes/s).
+events_per_hour = 1512.0
+edits_per_hour = 834.0
+deletes_per_hour = 24.0
+observer_frames_per_hour = 30.0
+
+[corpus]
+mode = "zipf"
+seed_span_secs = 840
+bulk_seed_span_days = 365
+agent_share = 0.58
+avg_bytes = 1580
+
+[search]
+# 600 * 120 / 3600 = 20.0 searches/s at users = 1.0.
+queries_per_hour = 120.0
+wide_scope_min_channels = 500
+
+[search.weights]
+single_word = 0.16
+multi_word = 0.16
+in_channel = 0.11
+by_author = 0.07
+newest = 0.07
+entity = 0.05
+zero_hit = 0.27
+wide_scope = 0.04
+page2 = 0.03
+ws_req = 0.02
+filter_only = 0.02
+
+[search.visibility]
+probes_per_minute = 4.0
+poll_interval_secs = 1.0
+timeout_secs = 120.0
+check_edits = true
+
+[[ramp]]
+users = 0.25
+hold_secs = 120
+
+[[ramp]]
+users = 0.5
+hold_secs = 180
+
+[[ramp]]
+users = 1.0
+hold_secs = 300
+
+[[ramp]]
+users = 2.0
+hold_secs = 300
+
+[abort]
+max_p95_ms = 800.0
+max_p99_ms = 3000.0
+max_visibility_p95_ms = 120000.0
+max_error_rate = 0.05

@@ -42,7 +42,9 @@ tiers = [
 presence_interval_secs = 60.0
 typing_per_hour = 20.0
 messages_per_hour = 15.0
-reactions_per_hour = 10.0
+# Disabled in search A/B runs so fixture reuse and live deletes do not race on
+# reaction targets.
+reactions_per_hour = 0.0
 # Intentionally heavy mutation stress mix (12 edits + 6 deletes vs 15 messages/hr)
 # to exercise live OpenSearch reindex and removal paths under load, not typical traffic.
 edits_per_hour = 12.0
@@ -50,8 +52,11 @@ deletes_per_hour = 6.0
 history_limit = 20
 
 [agent]
-query_interval_secs = 5.0
+# Disabled so non-search `#p` mention polling does not saturate Postgres CPU
+# while ramping OpenSearch search traffic.
+query_interval_secs = 0.0
 events_per_hour = 60.0
+edits_per_hour = 33.0
 observer_frames_per_hour = 60.0
 
 [corpus]

@@ -200,6 +200,12 @@ pub struct AgentProfile {
     pub query_interval_secs: f64,
     /// Messages posted through HTTP `/events` per hour.
     pub events_per_hour: f64,
+    /// Optional kind:40003 edits posted through HTTP `/events` per hour
+    /// targeting this agent's most recent published message (`0` disables).
+    pub edits_per_hour: f64,
+    /// Optional kind:5 deletions posted through HTTP `/events` per hour
+    /// targeting this agent's most recent published message (`0` disables).
+    pub deletes_per_hour: f64,
     /// Encrypted kind:24200 observer frames sent to the owner per hour,
     /// outside turns.
     pub observer_frames_per_hour: f64,
@@ -216,6 +222,8 @@ impl Default for AgentProfile {
         Self {
             query_interval_secs: 5.0,
             events_per_hour: 60.0,
+            edits_per_hour: 0.0,
+            deletes_per_hour: 0.0,
             observer_frames_per_hour: 60.0,
             presence_interval_secs: 0.0,
             channel_subscriptions: false,
@@ -366,9 +374,16 @@ pub struct Corpus {
     /// from now (`0` keeps all seeded messages at current time; max `840` to
     /// stay inside the relay's ±900 s live ingest timestamp window).
     pub seed_span_secs: u32,
+    /// Historical timestamp span (days back from now) used by `bulk-seed`,
+    /// which bypasses live ingest drift checks (`0` falls back to
+    /// `seed_span_secs`).
+    pub bulk_seed_span_days: u32,
     /// Share of seeded messages authored with the long agent profile (`0..=1`).
     /// Only used when `mode = "zipf"`.
     pub agent_share: f64,
+    /// Optional target average message size in bytes for `mode = "zipf"` (`0`
+    /// keeps the default human 8–25 / agent 150–350 word ranges).
+    pub avg_bytes: usize,
 }
 
 impl Default for Corpus {
@@ -376,7 +391,9 @@ impl Default for Corpus {
         Self {
             mode: CorpusMode::Legacy,
             seed_span_secs: 0,
+            bulk_seed_span_days: 0,
             agent_share: 0.70,
+            avg_bytes: 0,
         }
     }
 }
@@ -393,6 +410,8 @@ pub struct SearchProfile {
     pub wide_scope_min_channels: usize,
     /// Relative weights across the 11 search categories.
     pub weights: SearchWeights,
+    /// End-to-end publish/edit/delete visibility lag probe configuration.
+    pub visibility: SearchVisibility,
 }
 
 impl Default for SearchProfile {
@@ -401,6 +420,38 @@ impl Default for SearchProfile {
             queries_per_hour: 0.0,
             wide_scope_min_channels: 100,
             weights: SearchWeights::default(),
+            visibility: SearchVisibility::default(),
+        }
+    }
+}
+
+/// End-to-end search visibility lag probe configuration (`[search.visibility]`).
+/// Disabled while `probes_per_minute` is 0.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SearchVisibility {
+    /// Mean visibility probe cycles started per minute across the run (`0`
+    /// disables). Runs on shard 0.
+    pub probes_per_minute: f64,
+    /// Seconds between `/query` polls while waiting for a mutation to appear
+    /// or disappear in search results.
+    pub poll_interval_secs: f64,
+    /// Maximum seconds to wait for each phase (publish/edit/delete) before
+    /// recording a visibility timeout error.
+    pub timeout_secs: f64,
+    /// Whether to include the kind:40003 edit visibility phase between publish
+    /// and delete (`true` for OpenSearch; set `false` when probing Postgres FTS
+    /// which does not reindex kind:40003 edits onto kind:9 rows).
+    pub check_edits: bool,
+}
+
+impl Default for SearchVisibility {
+    fn default() -> Self {
+        Self {
+            probes_per_minute: 0.0,
+            poll_interval_secs: 1.0,
+            timeout_secs: 120.0,
+            check_edits: true,
         }
     }
 }
@@ -469,6 +520,11 @@ const MAX_SEED_SPAN_SECS: u32 = 840;
 pub struct Abort {
     pub max_error_rate: f64,
     pub max_p99_ms: f64,
+    /// Optional p95 latency ceiling for request ops (e.g. 800 ms search budget).
+    pub max_p95_ms: Option<f64>,
+    /// Separate p95 ceiling for end-to-end search visibility lag probes
+    /// (default 120,000 ms = 2 minutes).
+    pub max_visibility_p95_ms: f64,
 }
 
 impl Default for Abort {
@@ -476,6 +532,8 @@ impl Default for Abort {
         Self {
             max_error_rate: 0.05,
             max_p99_ms: 5_000.0,
+            max_p95_ms: None,
+            max_visibility_p95_ms: 120_000.0,
         }
     }
 }
@@ -617,11 +675,20 @@ impl Scenario {
             ),
             ("agent.turn.mean_secs", a.turn.mean_secs),
             ("abort.max_p99_ms", self.abort.max_p99_ms),
+            (
+                "abort.max_visibility_p95_ms",
+                self.abort.max_visibility_p95_ms,
+            ),
             ("desktop.backstop_secs", self.desktop.backstop_secs),
         ];
         for (name, value) in positive {
             if !value.is_finite() || value <= 0.0 {
                 return Err(format!("{name} must be a finite number > 0"));
+            }
+        }
+        if let Some(p95) = self.abort.max_p95_ms {
+            if !p95.is_finite() || p95 <= 0.0 {
+                return Err("abort.max_p95_ms must be a finite number > 0".into());
             }
         }
         // Presence heartbeats are never sent more often than once a second.
@@ -664,6 +731,8 @@ impl Scenario {
             ("human.deletes_per_hour", h.deletes_per_hour),
             ("human.mean_session_secs", h.mean_session_secs),
             ("agent.events_per_hour", a.events_per_hour),
+            ("agent.edits_per_hour", a.edits_per_hour),
+            ("agent.deletes_per_hour", a.deletes_per_hour),
             ("agent.observer_frames_per_hour", a.observer_frames_per_hour),
             ("agent.query_interval_secs", a.query_interval_secs),
             ("agent.turn.per_hour", a.turn.per_hour),
@@ -718,6 +787,21 @@ impl Scenario {
         if self.search.queries_per_hour > 0.0 && weight_sum <= 0.0 {
             return Err(
                 "search.weights must have at least one positive weight when search.queries_per_hour > 0"
+                    .into(),
+            );
+        }
+        let v = &self.search.visibility;
+        if !v.probes_per_minute.is_finite() || v.probes_per_minute < 0.0 {
+            return Err("search.visibility.probes_per_minute must be a finite number >= 0".into());
+        }
+        if !v.poll_interval_secs.is_finite() || v.poll_interval_secs < 0.1 {
+            return Err(
+                "search.visibility.poll_interval_secs must be a finite number >= 0.1".into(),
+            );
+        }
+        if !v.timeout_secs.is_finite() || v.timeout_secs < v.poll_interval_secs {
+            return Err(
+                "search.visibility.timeout_secs must be a finite number >= poll_interval_secs"
                     .into(),
             );
         }
