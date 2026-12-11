@@ -30,6 +30,10 @@ pub enum ChannelAuthzError {
     /// Actor tried to grant `owner`/`admin` without holding it.
     #[error("only owners/admins may grant elevated roles")]
     ElevatedRoleGrantDenied,
+    /// Actor tried to grant the write-only `writer` role (or change a writer's
+    /// role) without being an owner or admin.
+    #[error("only owners/admins may grant the writer role")]
+    WriterGrantDenied,
     /// Actor tried to grant ownership or change an owner's role without being an owner.
     #[error("only owners may grant ownership or change an owner's role")]
     OwnershipChangeDenied,
@@ -57,8 +61,8 @@ pub enum ChannelAuthzError {
     /// `nobody` policy — the agent has opted out of third-party adds.
     #[error("policy:nobody — this agent has disabled external channel additions")]
     PolicyNobody,
-    /// A guest, or a non-member of an announce channel, tried to add someone
-    /// else. Adding people is a write.
+    /// A guest or writer, or a non-member of an announce channel, tried to add
+    /// someone else. Adding people is a full-channel write.
     #[error("only members can add people in this channel")]
     GuestCannotAdd,
     /// A non-member adding themselves asked for a role above the channel's
@@ -76,6 +80,7 @@ impl From<MemberPutDenial> for ChannelAuthzError {
         match denial {
             MemberPutDenial::NotAMember => Self::ActorNotAuthorized,
             MemberPutDenial::ElevatedRoleGrant => Self::ElevatedRoleGrantDenied,
+            MemberPutDenial::WriterGrant => Self::WriterGrantDenied,
             MemberPutDenial::OwnershipChange => Self::OwnershipChangeDenied,
             MemberPutDenial::GuestCannotAdd => Self::GuestCannotAdd,
             MemberPutDenial::SelfJoinAboveJoinRole => Self::SelfJoinAboveJoinRole,
@@ -220,8 +225,8 @@ pub enum RemoveOtherDecision {
     /// An active non-elevated member. Authorized only if they own the target
     /// agent, which the caller must confirm with a database read.
     CheckAgentOwner,
-    /// Not an active member, or a non-owner removing an owner. Denied even
-    /// when the actor owns the target agent.
+    /// Not an active member, a writer (who may only leave), or a non-owner
+    /// removing an owner. Denied even when the actor owns the target agent.
     Deny,
 }
 
@@ -241,6 +246,8 @@ pub fn classify_remove_other(
             RemoveOtherDecision::Deny
         }
         Some(m) if m.role == "owner" || m.role == "admin" => RemoveOtherDecision::Allow,
+        // A writer may leave, not remove anyone, even an agent it owns.
+        Some(m) if m.role == "writer" => RemoveOtherDecision::Deny,
         Some(_) => RemoveOtherDecision::CheckAgentOwner,
         None => RemoveOtherDecision::Deny,
     }
@@ -361,7 +368,7 @@ mod tests {
     #[test]
     fn put_user_table() {
         use ChannelAuthzError as E;
-        use MemberRole::{Admin, Bot, Guest, Member, Owner};
+        use MemberRole::{Admin, Bot, Guest, Member, Owner, Writer};
         use PutUserDecision::{Allow, CheckAddPolicy};
 
         // (visibility, roster, actor, actor_role, target, requested_role, expected)
@@ -669,6 +676,99 @@ mod tests {
                 None,
                 Ok(Allow),
             ),
+            // ── Writer: only an owner or admin grants it, nobody joins as one,
+            // and a writer adds nobody and changes no role ──
+            (
+                "private",
+                &[(1, "owner"), (2, "admin")],
+                2,
+                Some(Admin),
+                9,
+                Some(Writer),
+                Ok(CheckAddPolicy),
+            ),
+            (
+                "private",
+                &[(1, "owner"), (2, "member")],
+                2,
+                Some(Member),
+                9,
+                Some(Writer),
+                Err(E::WriterGrantDenied),
+            ),
+            (
+                "private",
+                &[(1, "owner"), (2, "member"), (3, "member")],
+                2,
+                Some(Member),
+                3,
+                Some(Writer),
+                Err(E::WriterGrantDenied),
+            ),
+            (
+                "private",
+                &[(1, "owner"), (2, "member"), (3, "writer")],
+                2,
+                Some(Member),
+                3,
+                Some(Member),
+                Err(E::RoleChangeDenied),
+            ),
+            (
+                "private",
+                &[(1, "owner"), (2, "admin"), (3, "writer")],
+                2,
+                Some(Admin),
+                3,
+                Some(Member),
+                Ok(CheckAddPolicy),
+            ),
+            (
+                "open",
+                &[(1, "owner")],
+                9,
+                None,
+                9,
+                Some(Writer),
+                Err(E::WriterGrantDenied),
+            ),
+            (
+                "open",
+                &[(1, "owner"), (2, "writer")],
+                2,
+                Some(Writer),
+                2,
+                Some(Member),
+                Err(E::RoleChangeDenied),
+            ),
+            (
+                "open",
+                &[(1, "owner"), (2, "writer")],
+                2,
+                Some(Writer),
+                9,
+                Some(Member),
+                Err(E::GuestCannotAdd),
+            ),
+            (
+                "private",
+                &[(1, "owner"), (2, "writer"), (3, "guest")],
+                2,
+                Some(Writer),
+                3,
+                Some(Member),
+                Err(E::GuestCannotAdd),
+            ),
+            // A writer keeps its role when it re-adds itself with no role tag.
+            (
+                "private",
+                &[(1, "owner"), (2, "writer")],
+                2,
+                Some(Writer),
+                2,
+                None,
+                Ok(Allow),
+            ),
         ];
 
         for (visibility, entries, actor, actor_role, target, requested_role, expected) in cases {
@@ -793,6 +893,60 @@ mod tests {
         }
     }
 
+    /// A writer adding people sees one reason for every person a kind:9000
+    /// names, whether or not that person has a row, so a probe of several `p`
+    /// tags in one event learns nothing about the roster. The reason is the
+    /// client-visible text.
+    ///
+    /// Mutation: decide the elevated-grant rule before the may-add rule in
+    /// `buzz_core::channel::decide_member_put` and an `admin` request for an
+    /// absent person is refused with a different reason than for a present one.
+    #[test]
+    fn a_writer_adding_people_gets_one_reason_for_everyone_named() {
+        use MemberRole::*;
+        // Present: an owner, an admin, a member, a guest and another writer.
+        // Absent: 20 and 21. The writer is 9.
+        let members = roster(&[
+            (1, "owner"),
+            (2, "admin"),
+            (3, "member"),
+            (4, "guest"),
+            (5, "writer"),
+            (9, "writer"),
+        ]);
+        for (admin_adds, requested) in [false, true].into_iter().flat_map(|admin_adds| {
+            [None, Some(Guest), Some(Member), Some(Admin), Some(Owner)]
+                .map(|requested| (admin_adds, requested))
+        }) {
+            let reasons: Vec<String> = [1, 2, 3, 4, 5, 20, 21]
+                .into_iter()
+                .map(|target| {
+                    decide_put_user(
+                        "private",
+                        ChannelJoinRole::Member,
+                        admin_adds,
+                        Some(Writer),
+                        requested,
+                        &members,
+                        &pk(target),
+                        &pk(9),
+                    )
+                    .expect_err("a writer adds nobody")
+                    .to_string()
+                })
+                .collect();
+            assert!(
+                reasons.iter().all(|reason| *reason == reasons[0]),
+                "admin_adds {admin_adds} requested {requested:?}: {reasons:?}"
+            );
+            assert_eq!(
+                reasons[0],
+                ChannelAuthzError::GuestCannotAdd.to_string(),
+                "admin_adds {admin_adds} requested {requested:?}"
+            );
+        }
+    }
+
     /// The target's agent `channel_add_policy`, evaluated for a third-party
     /// add. Self-adds never reach here.
     #[test]
@@ -847,6 +1001,13 @@ mod tests {
             (&[(1, "member"), (2, "owner")], 1, 2, Deny),
             (&[(1, "guest"), (2, "owner")], 1, 2, Deny),
             (&[(1, "bot"), (2, "owner")], 1, 2, Deny),
+            // A writer may leave, not remove anyone, even an agent it owns.
+            (&[(1, "writer"), (2, "bot")], 1, 2, Deny),
+            (&[(1, "writer"), (2, "member")], 1, 2, Deny),
+            (&[(1, "writer"), (2, "owner")], 1, 2, Deny),
+            // The same answer for a target with no row: a writer's removal
+            // attempt does not reveal who is in the channel.
+            (&[(1, "writer"), (2, "member")], 1, 9, Deny),
             // A plain member, guest, or bot may only remove an agent they own.
             (&[(1, "member"), (2, "bot")], 1, 2, CheckAgentOwner),
             (&[(1, "guest"), (2, "bot")], 1, 2, CheckAgentOwner),

@@ -1,0 +1,84 @@
+# Large-scale NIP-50 search A/B scenario (~650k Zipf messages across 1,200
+# private channels, including 500- and 1,000-channel power-user tiers).
+#
+# Intended for a dedicated Linux load-test host comparing (with
+# BUZZ_FEATURE_FLAGS_PROVIDER=environment):
+#   BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=0  (Postgres FTS)
+#   BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=2  (OpenSearch 3.7.0)
+#
+# Seed once, then run each backend against the same seeded database (after
+# backfilling OpenSearch when testing backend=2). The ramp stops automatically
+# once any operation's p99 crosses 3,000 ms or error rate exceeds 5%.
+run_id = "search-ab"
+
+[target]
+ws_url = "ws://localhost:3000"
+http_url = "http://localhost:3000"
+
+[shape]
+communities = 1
+channels_per_community = 1200
+history_messages_per_channel = 500
+thread_roots_per_channel = 2
+thread_depth = 20
+seed_concurrency = 64
+private_channels = true
+wide_channels = 5
+
+[population]
+humans = 200
+agents = 20
+channels_per_member = 15
+connect_rate_per_sec = 50.0
+wide_member_fraction = 0.25
+wide_activity_share = 0.20
+# Power-user tiers modeling 500- and 1,000-channel ACL scopes.
+tiers = [
+  { fraction = 0.10, channels = 500 },
+  { fraction = 0.02, channels = 1000 },
+]
+
+[human]
+presence_interval_secs = 60.0
+typing_per_hour = 20.0
+messages_per_hour = 15.0
+reactions_per_hour = 10.0
+# Intentionally heavy mutation stress mix (12 edits + 6 deletes vs 15 messages/hr)
+# to exercise live OpenSearch reindex and removal paths under load, not typical traffic.
+edits_per_hour = 12.0
+deletes_per_hour = 6.0
+history_limit = 20
+
+[agent]
+query_interval_secs = 5.0
+events_per_hour = 60.0
+observer_frames_per_hour = 60.0
+
+[corpus]
+mode = "zipf"
+seed_span_secs = 840
+agent_share = 0.70
+
+[search]
+queries_per_hour = 60.0
+wide_scope_min_channels = 500
+
+[[ramp]]
+users = 1.0
+hold_secs = 120
+
+[[ramp]]
+users = 2.0
+hold_secs = 120
+
+[[ramp]]
+users = 4.0
+hold_secs = 120
+
+[[ramp]]
+users = 8.0
+hold_secs = 120
+
+[abort]
+max_p99_ms = 3000.0
+max_error_rate = 0.05

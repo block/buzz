@@ -8,7 +8,7 @@ use crate::{
     personal_read::{IntentOutcome, ReadIntent, ReadState, ReadTarget, DEFAULT_RETENTION_SECONDS},
     Db,
 };
-use buzz_core::CommunityId;
+use buzz_core::{channel::MemberRole, CommunityId};
 use chrono::DateTime;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
@@ -231,6 +231,21 @@ impl Fixture {
 
     async fn conversation(&self) -> Row {
         self.row(&self.channel.to_string()).await
+    }
+
+    /// Change my role in the fixture's channel; returns the role written.
+    async fn put_my_role(&self, role: MemberRole) -> String {
+        self.db
+            .put_member(
+                crate::Scope::Channel(self.community, self.channel),
+                &self.me.public_key().to_bytes(),
+                Some(role),
+                // The channel's creator, its owner, makes the change.
+                Some(&self.other.public_key().to_bytes()),
+            )
+            .await
+            .expect("change my role")
+            .role
     }
 
     fn target(&self, root: Option<&Event>) -> ReadTarget {
@@ -904,6 +919,42 @@ async fn activity_pages_cover_every_row_once_in_order() {
         [newest_thread.as_str(), f.channel.to_string().as_str()]
     );
     assert!(named.totals.is_none());
+}
+
+/// Mentions in the home, stored with either channel-less form, take no part
+/// of a scan's budget: the unread total and the feed still reach the
+/// channel mention behind a full scan of them.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_mention_scans_skip_home_mentions() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let ping = f.event(&f.other, 9, "ping", 20, vec![f.tag_me()]);
+    f.store(&ping, f.channel, Some((&root, false))).await;
+    for home in [None, Some(crate::HOME_CHANNEL_ID)] {
+        sqlx::query(
+            "INSERT INTO event_mentions (community_id, pubkey_hex, event_id, event_created_at, \
+                channel_id, event_kind, received_at) \
+             SELECT $1, $2, sha256((n::text || $3::text)::bytea), now(), $4, 9, \
+                now() + n * interval '1 microsecond' \
+             FROM generate_series(1, $5) AS n",
+        )
+        .bind(f.community.as_uuid())
+        .bind(f.me.public_key().to_hex())
+        .bind(home.is_some().to_string())
+        .bind(home)
+        .bind(MENTION_SCAN)
+        .execute(&f.pool)
+        .await
+        .expect("add home mentions");
+    }
+    let totals = f.list().await.totals.expect("totals");
+    assert_eq!(totals.mention, 1);
+    let feed = f.mentions(None, 2, false).await;
+    let ids: Vec<&str> = feed.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, [ping.id.to_hex().as_str()]);
+    assert!(feed.next.is_none());
 }
 
 /// A `since` read returns what changed after its marker, and what left.
@@ -3000,4 +3051,51 @@ async fn unread_from_below_the_floor_names_nothing() {
 #[ignore = "requires Postgres"]
 async fn activity_unread_from_below_the_floor_names_nothing() {
     unread_from_below_the_floor_names_nothing().await;
+}
+
+/// A `writer` reads nothing in its channels, so its list holds none of their
+/// rows. Demoting a member to `writer` reports the conversation as left, and
+/// promoting it back lists it again.
+///
+/// Mutation: drop the `role <> 'writer'` filter from the list, mention or
+/// removal queries and a writer sees the channel's rows or is never told the
+/// conversation is gone.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_leaves_out_a_writers_channels() {
+    let f = fixture().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let ping = f.event(&f.other, 9, "ping", 20, vec![f.tag_me()]);
+    f.store(&ping, f.channel, Some((&root, false))).await;
+    assert_eq!(f.list().await.rows.len(), 2);
+    assert_eq!(f.mention_ids(false).await.len(), 1);
+    let since = |marker: Marker| Query {
+        select: Select::Since(marker),
+        ..all()
+    };
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+
+    assert_eq!(f.put_my_role(MemberRole::Writer).await, "writer");
+    let page = f.read(&since(marker)).await;
+    assert_eq!(
+        page.removed,
+        [Removed {
+            kind: RowKind::Channel,
+            id: f.channel.to_string()
+        }]
+    );
+    assert!(page.rows.is_empty(), "{page:?}");
+    let marker = page.marker.expect("marker");
+    let page = f.list().await;
+    assert!(page.rows.is_empty(), "{page:?}");
+    assert_eq!(page.totals.expect("totals"), Totals::default());
+    assert!(f.mention_ids(false).await.is_empty());
+
+    f.age().await;
+    f.put_my_role(MemberRole::Member).await;
+    let page = f.read(&since(marker)).await;
+    assert!(page.removed.is_empty(), "{page:?}");
+    assert!(page.rows.iter().any(|row| row.id == f.channel.to_string()));
+    assert_eq!(f.mention_ids(false).await.len(), 1);
 }

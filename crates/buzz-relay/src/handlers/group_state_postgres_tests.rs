@@ -674,7 +674,19 @@ pub(crate) fn test_conn(
     Arc<crate::connection::ConnectionState>,
     tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
 ) {
-    let (send_tx, send_rx) = tokio::sync::mpsc::channel(256);
+    test_conn_with_buffer(tenant, reader, 256)
+}
+
+/// [`test_conn`] with an outbound buffer of `buffer` frames.
+pub(crate) fn test_conn_with_buffer(
+    tenant: &TenantContext,
+    reader: &Keys,
+    buffer: usize,
+) -> (
+    Arc<crate::connection::ConnectionState>,
+    tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+) {
+    let (send_tx, send_rx) = tokio::sync::mpsc::channel(buffer);
     let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::channel(4);
     let cancel = tokio_util::sync::CancellationToken::new();
     let conn = Arc::new(crate::connection::ConnectionState {
@@ -1724,4 +1736,179 @@ async fn a_relay_operator_may_not_rename_an_unlisted_channel() {
             .expect("channel");
         assert_eq!(after.name, before.name, "{label}");
     }
+}
+
+/// Ingest a kind:9000 from `actor` putting `target` in `channel_id` as `role`.
+async fn put_role(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    actor: &Keys,
+    channel_id: Uuid,
+    target: &Keys,
+    role: &str,
+) {
+    let event = EventBuilder::new(Kind::Custom(9000), "")
+        .tags([
+            Tag::parse(["h", &channel_id.to_string()]).unwrap(),
+            Tag::parse(["p", &target.public_key().to_hex()]).unwrap(),
+            Tag::parse(["role", role]).unwrap(),
+        ])
+        .sign_with_keys(actor)
+        .unwrap();
+    ingest_event(state, tenant, event, http_auth(actor))
+        .await
+        .unwrap_or_else(|error| panic!("put {role}: {error:?}"));
+}
+
+async fn workflow_enabled(state: &AppState, tenant: &TenantContext, id: Uuid) -> bool {
+    state
+        .db
+        .get_workflow(buzz_db::Scope::Community(tenant.community()), id)
+        .await
+        .expect("workflow")
+        .enabled
+}
+
+/// A member demoted to writer (or guest) stops running its workflows in the
+/// channel, as after a removal or a leave, so a run waiting on approval cannot
+/// resume. A member who keeps a writing role, and the demoted member's other
+/// channels, are untouched.
+/// Mutation: delete the `disable_departed_member_workflows` call in
+/// `persist_put_user` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn demotion_to_a_role_that_cannot_write_disables_the_workflows() {
+    let state = state().await;
+    let tenant = community(&state, "group-state-demote-workflows").await;
+    let owner = Keys::generate();
+    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    let other_channel = create_channel(&state, &tenant, &owner, &[]).await;
+
+    let members = [Keys::generate(), Keys::generate(), Keys::generate()];
+    let [writer, guest, stays] = &members;
+    let mut workflows = Vec::new();
+    for member in &members {
+        put_role(&state, &tenant, &owner, channel_id, member, "member").await;
+        state
+            .db
+            .ensure_user(
+                buzz_db::Scope::Home(tenant.community()),
+                &member.public_key().to_bytes(),
+            )
+            .await
+            .expect("ensure workflow owner");
+        let mut ids = Vec::new();
+        for channel in [channel_id, other_channel] {
+            ids.push(
+                state
+                    .db
+                    .create_workflow(
+                        buzz_db::Scope::Channel(tenant.community(), channel),
+                        &member.public_key().to_bytes(),
+                        "wf",
+                        "{}",
+                        &[7u8; 32],
+                    )
+                    .await
+                    .expect("create workflow"),
+            );
+        }
+        workflows.push(ids);
+    }
+    for ids in &workflows {
+        for id in ids {
+            assert!(workflow_enabled(&state, &tenant, *id).await);
+        }
+    }
+
+    put_role(&state, &tenant, &owner, channel_id, writer, "writer").await;
+    put_role(&state, &tenant, &owner, channel_id, guest, "guest").await;
+    put_role(&state, &tenant, &owner, channel_id, stays, "admin").await;
+
+    assert!(!workflow_enabled(&state, &tenant, workflows[0][0]).await);
+    assert!(!workflow_enabled(&state, &tenant, workflows[1][0]).await);
+    assert!(workflow_enabled(&state, &tenant, workflows[2][0]).await);
+    for ids in &workflows {
+        assert!(
+            workflow_enabled(&state, &tenant, ids[1]).await,
+            "workflows in another channel keep running"
+        );
+    }
+}
+
+/// A writer's kind:9021 in an open channel is a no-op: it keeps its writer
+/// role and the join is not announced again (no second `member_joined` notice,
+/// group state or kind:44100).
+/// Mutation: delete the writer check in `join_channel_as_self` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_writer_rejoining_an_open_channel_is_not_announced_again() {
+    use crate::handlers::side_effects::{join_channel_as_self, SelfJoinOutcome};
+    let state = state().await;
+    let tenant = community(&state, "group-state-writer-rejoin").await;
+    let owner = Keys::generate();
+    let writer = Keys::generate();
+    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    put_role(&state, &tenant, &owner, channel_id, &writer, "writer").await;
+
+    let writer_hex = writer.public_key().to_hex();
+    let announcements = || async {
+        let notifications = state
+            .db
+            .count_events(
+                buzz_db::Scope::Home(tenant.community()),
+                &EventQuery {
+                    kinds: Some(vec![buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32]),
+                    p_tag_hex: Some(writer_hex.clone()),
+                    global_only: true,
+                    ..EventQuery::for_community(tenant.community())
+                },
+            )
+            .await
+            .expect("count 44100");
+        let joined = state
+            .db
+            .query_events(
+                buzz_db::Scope::Channel(tenant.community(), channel_id),
+                &EventQuery {
+                    kinds: Some(vec![40099]),
+                    channel_id: Some(channel_id),
+                    ..EventQuery::for_community(tenant.community())
+                },
+            )
+            .await
+            .expect("query 40099")
+            .iter()
+            .filter_map(|stored| {
+                serde_json::from_str::<serde_json::Value>(&stored.event.content).ok()
+            })
+            .filter(|content| content["type"] == "member_joined" && content["target"] == writer_hex)
+            .count();
+        (notifications, joined)
+    };
+    let before = announcements().await;
+    assert_eq!(before, (1, 1), "the grant announced itself once");
+
+    for _ in 0..2 {
+        let outcome =
+            join_channel_as_self(&tenant, &state, channel_id, &writer.public_key().to_bytes())
+                .await
+                .expect("a writer's self-join");
+        assert!(matches!(outcome, SelfJoinOutcome::AlreadyMember));
+    }
+
+    assert_eq!(announcements().await, before, "no repeated announcement");
+    assert_eq!(
+        state
+            .db
+            .get_member_role(
+                buzz_db::Scope::Channel(tenant.community(), channel_id),
+                &writer.public_key().to_bytes()
+            )
+            .await
+            .expect("role")
+            .as_deref(),
+        Some("writer"),
+        "the writer keeps its role"
+    );
 }

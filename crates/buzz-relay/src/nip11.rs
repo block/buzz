@@ -44,6 +44,10 @@ pub struct RelayInfo {
     /// Opt-in host-bound public membership discovery.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub membership_public: Option<serde_json::Value>,
+    /// Live mention subscription: the marker, kinds and limits a client
+    /// sends. Present only when the relay serves it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_mentions: Option<serde_json::Value>,
     /// Opt-in, host-bound private accessory API; separate from legacy NIP-RS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buzz_v1: Option<BuzzV1Descriptor>,
@@ -333,6 +337,7 @@ impl RelayInfo {
             read_state_snapshot: None,
             membership_snapshot: None,
             membership_public: None,
+            live_mentions: None,
             buzz_v1: None,
             artifacts: serde_json::json!({
                 "version": 1, "revision_kind": 45010, "removal_kind": 45011,
@@ -571,6 +576,12 @@ pub(crate) async fn nip11_document(
                 "max_channels": buzz_db::membership_snapshot::MAX_CHANNELS,
                 "max_response_bytes": buzz_db::membership_snapshot::MAX_RESPONSE_BYTES,
             }));
+        }
+        if state.config.live_mentions_enabled {
+            info.supported_extensions
+                .get_or_insert_default()
+                .push(crate::addressed::EXTENSION.to_string());
+            info.live_mentions = Some(crate::addressed::descriptor(state.config.send_buffer_size));
         }
         info.read_state_snapshot = Some(serde_json::json!({
             "version": 1,
