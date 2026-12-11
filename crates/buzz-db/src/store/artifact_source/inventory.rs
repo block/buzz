@@ -83,6 +83,7 @@ async fn readable_channels(
     scope: SourceScope,
     channels: &[Uuid],
 ) -> Result<BTreeSet<Uuid>> {
+    // scope-lint: manual: c.community_id is bound below; members join on community_id.
     let mut query = QueryBuilder::new("SELECT c.id FROM channels c WHERE c.community_id=");
     query
         .push_bind(scope.community.as_uuid())
@@ -164,6 +165,7 @@ async fn page(
     scope: SourceScope,
     after: Option<Uuid>,
 ) -> Result<Vec<Candidate>> {
+    // scope-lint: manual: push_candidate_visibility binds b.community_id and scopes every join.
     let mut query = QueryBuilder::new(
         "SELECT b.artifact_id AS artifact,b.resource,b.source,b.worker,b.route_channel AS channel,b.route_root AS root,
            b.archived,h.channel_id AS home,e.id AS revision, ",
@@ -222,6 +224,7 @@ pub(super) async fn proof_is_current(
     }
     // Access and redaction can change without advancing the generation. Check
     // the whole bounded scope in one statement while holding its write lock.
+    // scope-lint: manual: both helpers bind the same community and scope every join.
     let mut query = QueryBuilder::new("SELECT ");
     push_readable_channel(&mut query, scope, "origin.id");
     query
