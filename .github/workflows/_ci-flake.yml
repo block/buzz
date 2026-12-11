@@ -23,7 +23,7 @@ jobs:
     outputs:
       rust: ${{ steps.select.outputs.rust }}
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@v6.0.3
         with:
           # The merge commit's first parent is the base branch tip, so this
           # diff is exactly the pull request's change without a full clone.
@@ -42,9 +42,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@v6.0.3
       - uses: $/.github/actions/setup
-      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      - uses: rui314/setup-mold@v1
       # Restores the Unit Tests lane's cache (_ci-rust.yml) read-only; this
       # lane never saves one of its own. The restore only hits while the cache
       # key matches: the same shared-key, and rust-cache's environment hash —
@@ -57,7 +57,7 @@ jobs:
           shared-key: unit-tests-sherpa-cache-v1
           save-if: false
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
+        uses: taiki-e/install-action@v2.79.15
         with:
           tool: cargo-nextest@0.9.136
       # nextest has no repeat flag; the script runs the selection once per
@@ -68,7 +68,7 @@ jobs:
         run: node scripts/flake-check.mjs rust --iterations=10 $SELECTED
       - name: Rust iteration reports
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@v7.0.1
         with:
           name: flake-rust
           path: test-results/flake
