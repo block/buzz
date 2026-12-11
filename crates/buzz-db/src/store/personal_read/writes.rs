@@ -129,7 +129,7 @@ async fn access(
         Some("open") => Ok(true),
         Some(_) => Ok(sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT pubkey FROM channel_members WHERE community_id=$1 AND channel_id=$2
-             AND pubkey=$3 AND removed_at IS NULL",
+             AND pubkey=$3 AND removed_at IS NULL AND role::text <> 'writer'",
         )
         .bind(community.as_uuid())
         .bind(channel)

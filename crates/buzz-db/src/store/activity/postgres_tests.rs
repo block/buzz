@@ -8,7 +8,7 @@ use crate::{
     personal_read::{IntentOutcome, ReadIntent, ReadState, ReadTarget, DEFAULT_RETENTION_SECONDS},
     Db,
 };
-use buzz_core::CommunityId;
+use buzz_core::{channel::MemberRole, CommunityId};
 use chrono::DateTime;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
@@ -231,6 +231,21 @@ impl Fixture {
 
     async fn conversation(&self) -> Row {
         self.row(&self.channel.to_string()).await
+    }
+
+    /// Change my role in the fixture's channel; returns the role written.
+    async fn put_my_role(&self, role: MemberRole) -> String {
+        self.db
+            .put_member(
+                crate::Scope::Channel(self.community, self.channel),
+                &self.me.public_key().to_bytes(),
+                Some(role),
+                // The channel's creator, its owner, makes the change.
+                Some(&self.other.public_key().to_bytes()),
+            )
+            .await
+            .expect("change my role")
+            .role
     }
 
     fn target(&self, root: Option<&Event>) -> ReadTarget {
@@ -2746,4 +2761,51 @@ async fn activity_carry_closes_on_any_mark_or_unread_and_on_nothing_else() {
         );
         assert!(!carry_open_then_reopen(&f).await, "{intent:?} left it open");
     }
+}
+
+/// A `writer` reads nothing in its channels, so its list holds none of their
+/// rows. Demoting a member to `writer` reports the conversation as left, and
+/// promoting it back lists it again.
+///
+/// Mutation: drop the `role <> 'writer'` filter from the list, mention or
+/// removal queries and a writer sees the channel's rows or is never told the
+/// conversation is gone.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_leaves_out_a_writers_channels() {
+    let f = fixture().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let ping = f.event(&f.other, 9, "ping", 20, vec![f.tag_me()]);
+    f.store(&ping, f.channel, Some((&root, false))).await;
+    assert_eq!(f.list().await.rows.len(), 2);
+    assert_eq!(f.mention_ids(false).await.len(), 1);
+    let since = |marker: Marker| Query {
+        select: Select::Since(marker),
+        ..all()
+    };
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+
+    assert_eq!(f.put_my_role(MemberRole::Writer).await, "writer");
+    let page = f.read(&since(marker)).await;
+    assert_eq!(
+        page.removed,
+        [Removed {
+            kind: RowKind::Channel,
+            id: f.channel.to_string()
+        }]
+    );
+    assert!(page.rows.is_empty(), "{page:?}");
+    let marker = page.marker.expect("marker");
+    let page = f.list().await;
+    assert!(page.rows.is_empty(), "{page:?}");
+    assert_eq!(page.totals.expect("totals"), Totals::default());
+    assert!(f.mention_ids(false).await.is_empty());
+
+    f.age().await;
+    f.put_my_role(MemberRole::Member).await;
+    let page = f.read(&since(marker)).await;
+    assert!(page.removed.is_empty(), "{page:?}");
+    assert!(page.rows.iter().any(|row| row.id == f.channel.to_string()));
+    assert_eq!(f.mention_ids(false).await.len(), 1);
 }

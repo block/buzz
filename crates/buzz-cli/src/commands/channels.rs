@@ -1934,9 +1934,10 @@ pub(crate) async fn add_channel_members(
         Some("member") => Some(buzz_sdk::MemberRole::Member),
         Some("guest") => Some(buzz_sdk::MemberRole::Guest),
         Some("bot") => Some(buzz_sdk::MemberRole::Bot),
+        Some("writer") => Some(buzz_sdk::MemberRole::Writer),
         Some(other) => {
             return Err(CliError::Usage(format!(
-                "--role must be owner/admin/member/guest/bot (got: {other})"
+                "--role must be owner/admin/member/guest/bot/writer (got: {other})"
             )))
         }
     };

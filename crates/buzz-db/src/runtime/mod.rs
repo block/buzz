@@ -1,5 +1,6 @@
 mod cold_start;
 mod community_tx;
+mod control_plane;
 pub(crate) use community_tx::Arrival;
 mod connection_lifetime;
 mod connection_observability;
@@ -17,6 +18,7 @@ pub(crate) use connection_observability::{
     CONNECTION_DURATION_STEPS, CONNECTION_RAW_SERIES_PER_POD, CONNECTION_STARTED_STEPS,
     CONNECTION_TERMINALS,
 };
+pub use control_plane::ControlPlane;
 pub use scope::{channel_from_db, Scope, WriteScope, HOME_CHANNEL_ID};
 pub(crate) use scope::{channel_less_sql, channel_to_db};
 

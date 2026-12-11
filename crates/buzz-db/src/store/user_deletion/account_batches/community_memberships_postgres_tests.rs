@@ -2,9 +2,11 @@ use super::*;
 use buzz_core::CommunityId;
 use nostr::JsonUtil;
 
-async fn rosters(pool: &PgPool) -> Value {
-    sqlx::query_scalar("SELECT COALESCE(jsonb_agg(to_jsonb(e) ORDER BY community_id,created_at,id),'[]') FROM events e WHERE kind=13534")
-        .fetch_one(pool).await.unwrap()
+/// The fixture's two communities' rosters. Other tests may share the database.
+async fn rosters(f: &Fixture) -> Value {
+    sqlx::query_scalar("SELECT COALESCE(jsonb_agg(to_jsonb(e) ORDER BY community_id,created_at,id),'[]') FROM events e WHERE kind=13534 AND community_id IN ($1,$2)")
+        .bind(f.options.community).bind(f.other)
+        .fetch_one(&f.pool).await.unwrap()
 }
 
 #[tokio::test]
@@ -33,7 +35,7 @@ async fn community_only_membership_refresh_is_atomic_and_preserves_other_communi
         tx.commit().await.unwrap();
     }
     let before = f.snapshot().await;
-    let old_rosters = rosters(&f.pool).await;
+    let old_rosters = rosters(&f).await;
     let unsigned = Db::from_pool(f.pool.clone()).user_deletion_store();
     unsigned
         .run_account_batches(&f.options, ExecutionMode::ReadOnly, &mut Vec::new(), None)
@@ -50,7 +52,7 @@ async fn community_only_membership_refresh_is_atomic_and_preserves_other_communi
             .await
             .is_err());
         assert_eq!(f.snapshot().await, before);
-        assert_eq!(rosters(&f.pool).await, old_rosters);
+        assert_eq!(rosters(&f).await, old_rosters);
     }
     // Fail the replacement insert after the member DELETE and old-head retirement.
     sqlx::query("ALTER TABLE events ADD CONSTRAINT account_test_reject_community_roster CHECK (kind<>13534) NOT VALID")
@@ -63,7 +65,7 @@ async fn community_only_membership_refresh_is_atomic_and_preserves_other_communi
         .to_string()
         .contains("account_test_reject_community_roster"));
     assert_eq!(f.snapshot().await["relay_members"], before["relay_members"]);
-    assert_eq!(rosters(&f.pool).await, old_rosters);
+    assert_eq!(rosters(&f).await, old_rosters);
     sqlx::query("ALTER TABLE events DROP CONSTRAINT account_test_reject_community_roster")
         .execute(&f.pool)
         .await
@@ -106,7 +108,7 @@ async fn community_only_membership_refresh_is_atomic_and_preserves_other_communi
         .unwrap()
         .iter()
         .any(|tag| tag[1] == TARGET));
-    let after = rosters(&f.pool).await;
+    let after = rosters(&f).await;
     let other = |rows: &Value| {
         rows.as_array()
             .unwrap()
@@ -123,7 +125,7 @@ async fn community_only_membership_refresh_is_atomic_and_preserves_other_communi
             .items,
         0
     );
-    assert_eq!(rosters(&f.pool).await, after);
+    assert_eq!(rosters(&f).await, after);
 }
 
 #[tokio::test]
@@ -243,7 +245,7 @@ async fn home_id_roster_pins_the_signing_key() {
         .await
         .unwrap();
     let before = f.snapshot().await;
-    let old_rosters = rosters(&f.pool).await;
+    let old_rosters = rosters(&f).await;
     let error = Db::from_pool(f.pool.clone())
         .user_deletion_store()
         .with_account_snapshot_signer(nostr::Keys::parse(&format!("{:064x}", 2)).unwrap())
@@ -252,5 +254,260 @@ async fn home_id_roster_pins_the_signing_key() {
         .unwrap_err();
     assert!(error.to_string().contains("relay signing key differs"));
     assert_eq!(f.snapshot().await, before);
-    assert_eq!(rosters(&f.pool).await, old_rosters);
+    assert_eq!(rosters(&f).await, old_rosters);
+}
+
+/// Every owner-set change locks the community row. Owner removal holds that
+/// lock from before its "another owner remains" check until it commits, so a
+/// concurrent demotion of the other owner cannot leave the community with no
+/// owner. The holder skips the invite-admission lock, so the removal waits on
+/// the row itself; `membership_removal_blocks_a_first_agent_link_until_commit`
+/// covers the invite-admission lock.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn owner_removal_waits_for_a_concurrent_owner_change() {
+    let f = Fixture::new().await;
+    let community = f.options.community;
+    let other_owner = "22".repeat(32);
+    sqlx::query("UPDATE relay_members SET role='owner' WHERE community_id=$1 AND pubkey=ANY($2)")
+        .bind(community)
+        .bind(vec![TARGET.to_owned(), other_owner.clone()])
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // An owner change in flight: it takes shared admission and the community
+    // row, and demotes the only other owner, but has not committed yet.
+    let mut holder = f.pool.begin().await.unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    crate::deletion::lock_community_deletion_shared(&mut holder, CommunityId::from_uuid(community))
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM communities WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(community)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE relay_members SET role='member' WHERE community_id=$1 AND pubkey=$2")
+        .bind(community)
+        .bind(&other_owner)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let store = f.store();
+    let options = AccountBatchOptions {
+        community,
+        pubkey: TARGET.to_owned(),
+        batch_size: f.options.batch_size,
+        max_items: f.options.max_items,
+    };
+    let run = tokio::spawn(async move {
+        store
+            .run_account_batches(&options, ExecutionMode::Delete, &mut Vec::new(), None)
+            .await
+    });
+    // The membership batch waits on the community row, before it checks the
+    // other owners.
+    wait_blocked_by(
+        &f.pool,
+        holder_pid,
+        "FROM communities WHERE id=$1 FOR NO KEY UPDATE",
+        "owner removal waits on the owner change",
+    )
+    .await;
+    holder.commit().await.unwrap();
+
+    let error = run.await.unwrap().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("community owner handoff required"),
+        "{error}"
+    );
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role::text FROM relay_members WHERE community_id=$1 AND pubkey=$2",
+    )
+    .bind(community)
+    .bind(TARGET)
+    .fetch_optional(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(role.as_deref(), Some("owner"), "the last owner stays");
+}
+
+/// Waits until a backend whose query contains `query` is blocked by the
+/// backend `blocker`, and returns the blocked backend's pid.
+async fn wait_blocked_by(pool: &PgPool, blocker: i32, query: &str, what: &str) -> i32 {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let pid: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)) AND strpos(query, $2) > 0 LIMIT 1",
+            )
+            .bind(blocker)
+            .bind(query)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some(pid) = pid {
+                return pid;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"))
+}
+
+/// Membership removal excludes the target's agents from its "another owner
+/// remains" check, so it holds the invite-admission lock until commit: a
+/// first-time agent link (`set_agent_owner`) to the target waits for it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn membership_removal_blocks_a_first_agent_link_until_commit() {
+    let f = Fixture::new().await;
+    let community = f.options.community;
+    let agent = "22".repeat(32);
+
+    // Pause the removal inside its member select, after it took its locks.
+    let mut holder = f.pool.begin().await.unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM relay_members WHERE community_id=$1 AND pubkey=$2 FOR UPDATE")
+        .bind(community)
+        .bind(TARGET)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let store = f.store();
+    let options = AccountBatchOptions {
+        community,
+        pubkey: TARGET.to_owned(),
+        batch_size: f.options.batch_size,
+        max_items: f.options.max_items,
+    };
+    let run = tokio::spawn(async move {
+        store
+            .run_account_batches(&options, ExecutionMode::Delete, &mut Vec::new(), None)
+            .await
+    });
+    let removal_pid = wait_blocked_by(
+        &f.pool,
+        holder_pid,
+        "FROM relay_members WHERE",
+        "membership removal waits on the member row",
+    )
+    .await;
+
+    let pool = f.pool.clone();
+    let link = tokio::spawn(async move {
+        crate::user::set_agent_owner(
+            &pool,
+            CommunityId::from_uuid(community),
+            &hex::decode(&agent).unwrap(),
+            &hex::decode(TARGET).unwrap(),
+        )
+        .await
+    });
+    wait_blocked_by(
+        &f.pool,
+        removal_pid,
+        "invite-admission:",
+        "the agent link waits on the membership removal",
+    )
+    .await;
+    assert!(!link.is_finished());
+
+    holder.commit().await.unwrap();
+    assert!(
+        link.await.unwrap().unwrap(),
+        "the link is written after commit"
+    );
+    // Later batches may see the new agent and stop for a rerun.
+    if let Err(error) = run.await.unwrap() {
+        assert!(
+            error.to_string().contains("agent ownership changed"),
+            "{error}"
+        );
+    }
+    let member: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM relay_members WHERE community_id = $1 AND pubkey = $2",
+    )
+    .bind(community)
+    .bind(TARGET)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(member, 0);
+}
+
+/// The roster lock does not depend on the signing key. A removal signing with
+/// one key waits for a roster write with another key, then sees that roster
+/// and rolls back.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn membership_removal_rechecks_the_signer_under_the_roster_lock() {
+    let f = Fixture::new().await;
+    let community = f.options.community;
+    assert_eq!(rosters(&f).await, json!([]));
+
+    // A roster write with another key, not committed yet.
+    let other_key = nostr::Keys::parse(&format!("{:064x}", 2)).unwrap();
+    let mut writer = crate::begin_community_event_write_transaction(
+        &f.pool,
+        crate::WriteScope::Community(CommunityId::from_uuid(community)),
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .unwrap();
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(writer.conn())
+        .await
+        .unwrap();
+    crate::relay_members::write_nip43_membership_snapshot(&mut writer, &other_key)
+        .await
+        .unwrap();
+
+    let store = f.store();
+    let options = AccountBatchOptions {
+        community,
+        pubkey: TARGET.to_owned(),
+        batch_size: f.options.batch_size,
+        max_items: f.options.max_items,
+    };
+    let run = tokio::spawn(async move {
+        store
+            .run_account_batches(&options, ExecutionMode::Delete, &mut Vec::new(), None)
+            .await
+    });
+    wait_blocked_by(
+        &f.pool,
+        writer_pid,
+        "nip43-roster:",
+        "membership removal waits on the roster lock",
+    )
+    .await;
+    writer.commit().await.unwrap();
+
+    let error = run.await.unwrap().unwrap_err();
+    assert!(
+        error.to_string().contains("relay signing key differs"),
+        "{error}"
+    );
+    let member: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM relay_members WHERE community_id = $1 AND pubkey = $2",
+    )
+    .bind(community)
+    .bind(TARGET)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(member, 1, "the member stays");
 }

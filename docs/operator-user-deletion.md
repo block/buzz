@@ -178,7 +178,7 @@ If you approve, record your decision against the **original** ID and the digest 
 ud approve "$DELETE_ID" --approved-by "$APPROVED_BY" --inventory-digest "$DIGEST"
 ```
 
-**Requesting operator — resume after approval.** In your original shell, inspect the recorded approver and digest. Confirm the named person is the person who reviewed the request. Before the first deletion run, check for a matching approval recorded under a different operator identity.
+**Requesting operator — resume after approval.** In your original shell, inspect the recorded approver and digest. Confirm the named person is the person who reviewed the request. Before the first deletion run, check for a matching approval recorded under a different operator identity. During a relay rollout or rollback, run the deletion only with the serving relay's signing key. Use a relay pod, or set the configured shell's signer to that key. Older relays do not take the community-wide roster lock, so a removal signed with a different key can race their roster writes.
 
 ```bash
 DELETE_REPORT=delete.ndjson
