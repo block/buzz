@@ -145,12 +145,13 @@ pub trait OutboxStore: Send + Sync {
         event: &nostr::Event,
     ) -> Result<bool, StoreError>;
     /// Record the result of a send attempt if the worker still owns the claim.
+    /// Returns false if the claim is no longer active, so nothing was stored.
     async fn complete_message(
         &self,
         message: &ClaimedMessage,
         outcome: ForwardOutcome,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<bool, StoreError>;
 }
 
 /// The stored state of a new message.

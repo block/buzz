@@ -170,11 +170,14 @@ fn push_required_channels(q: &mut QueryBuilder<Postgres>, event: &str) {
     ));
 }
 
+// A writer may post in a channel but read nothing there, its repositories'
+// metadata included.
 // scope-lint: manual: channel_members joined on {event}.community_id
 fn push_missing_membership(q: &mut QueryBuilder<Postgres>, event: &str, reader: Option<&[u8; 32]>) {
     q.push(format!(
         "NOT EXISTS (SELECT 1 FROM channel_members member WHERE member.community_id = {event}.community_id
-           AND member.channel_id = required.channel_id AND member.removed_at IS NULL AND member.pubkey = "
+           AND member.channel_id = required.channel_id AND member.removed_at IS NULL
+           AND member.role::text <> 'writer' AND member.pubkey = "
     ));
     if let Some(reader) = reader {
         q.push_bind(reader.to_vec());

@@ -11,11 +11,13 @@
 //! scenario's `run_id`, so independent shards (`--shard i/n`) agree on the
 //! fixture without sharing state.
 
+pub mod corpus;
 pub mod desktop;
 pub mod identity;
 pub mod net;
 pub mod run;
 pub mod scenario;
+pub mod search;
 pub mod seed;
 pub mod stats;
 pub mod teardown;

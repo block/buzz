@@ -818,10 +818,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Data backfill definitions (docs/data-backfills.md), shared by the
     // worker and the operator API. A duplicate stable ID fails startup.
     app_state.backfills = Arc::new(
-        buzz_relay::backfill::Catalog::new(
-            buzz_relay::backfill::registrations(),
-            opt_in_flag(std::env::var("BUZZ_AUTOMATIC_BACKFILLS").ok().as_deref()),
-        )
+        buzz_relay::backfill::registrations(opt_in_flag(
+            std::env::var("BUZZ_EXAMPLE_BACKFILL").ok().as_deref(),
+        ))
+        .and_then(|registrations| {
+            buzz_relay::backfill::Catalog::new(
+                registrations,
+                opt_in_flag(std::env::var("BUZZ_AUTOMATIC_BACKFILLS").ok().as_deref()),
+            )
+        })
         .map_err(|e| {
             error!("Backfill startup failed: {e:#}");
             anyhow::anyhow!("Backfill startup failed: {e:#}")
@@ -1272,16 +1277,33 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let outbox_shutdown = CancellationToken::new();
     let mut outbox_workers: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
 
-    // Admin outbox delivery worker — drives `relay_admin_outbox` rows.
-    // Uses DB-level leases (held_by / lease_expires_at) so multiple pods can
-    // run the worker concurrently without double-delivery.
-    {
-        let outbox_state = Arc::clone(&state);
+    // Admin delivery worker: drives the generic outbox items that finalizing an
+    // enforcement queues (tombstones and notices). Items are leased in the
+    // database, so any number of pods may run it. Delivery is at least once:
+    // a delivery stores each event once (the same id on every retry), but a
+    // worker that stores and publishes and then loses its finish write is
+    // retried, and the retry publishes again, so live fan-out and DM dispatch
+    // are retryable and clients dedupe by event id. On shutdown the items it
+    // has not started are released without spending an attempt.
+    outbox_workers.push((
+        "admin outbox worker",
         tokio::spawn(
-            async move { buzz_relay::handlers::admin_outbox_worker::run(outbox_state).await },
-        );
-        info!("Admin outbox delivery worker started");
-    }
+            buzz_relay::handlers::admin_outbox_worker::worker(&state).run(outbox_shutdown.clone()),
+        ),
+    ));
+    info!("Admin outbox delivery worker started");
+
+    // Relays that predate the generic outbox queued deliveries in
+    // `relay_admin_outbox`, and may still do so during a rolling deploy. Drain
+    // what is left there until a later release drops the table.
+    outbox_workers.push((
+        "legacy admin outbox drain",
+        tokio::spawn(buzz_relay::handlers::admin_outbox_worker::run_legacy_drain(
+            Arc::clone(&state),
+            outbox_shutdown.clone(),
+        )),
+    ));
+    info!("Legacy admin outbox drain started");
 
     // Action recovery worker: re-drives stranded relay_admin_actions rows whose
     // action lease expired before the enforcement state machine completed.

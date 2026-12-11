@@ -61,14 +61,15 @@ use buzz_db::{search_outbox, Db, DbConfig, Scope, SearchIndexerPool};
 use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
 use buzz_search::generations::{self, Retired};
 use buzz_search::indexer::{Indexer, IndexerError, INDEXER_ENABLED_GAUGE, WORKERS_GAUGE};
-use buzz_search::opensearch::{OpenSearchConfig, SearchIndex, MAPPING_VERSION};
+use buzz_search::opensearch::{
+    OpenSearchConfig, SearchIndex, MAPPING_VERSION, PRE_GENERATIONS_MAPPING_VERSION,
+};
 use buzz_search::{
     SearchService, BACKFILL_ENABLED_FLAG, INDEXER_ENABLED_FLAG, INDEXER_WORKERS_FLAG,
 };
 use nostr::{Event, Keys};
-use opensearch::http::transport::Transport;
 use opensearch::indices::{IndicesCreateParts, IndicesExistsParts};
-use opensearch::{GetParts, OpenSearch};
+use opensearch::GetParts;
 use uuid::Uuid;
 
 use opensearch_support::{
@@ -106,14 +107,17 @@ async fn wait_until_indexed(db: &Db, index: &SearchIndex) {
     index.refresh().await.expect("refresh");
 }
 
-/// An admitted message becomes searchable once the lease-holding indexer
-/// catches up; a rolled-back one never does, and its text is not stored in
-/// the document source.
+/// On a fresh deployment the lease-holding indexer creates the first
+/// generation at the newest mapping version, and an admitted message becomes
+/// searchable once it catches up; a rolled-back one never does. The stored
+/// document keeps the message text, and a search hit never returns it.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn admitted_messages_become_searchable() {
     let db = sync_db().await;
-    let (index, prefix) = sync_index().await;
+    let proxy = Proxy::start().await;
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let index = proxy.index(&prefix);
     let community = search_suite::mk_community(db.pool(), "sync.example").await;
     let keys = Keys::generate();
     let indexer = tokio::spawn(
@@ -139,20 +143,34 @@ async fn admitted_messages_become_searchable() {
     .expect("insert");
     tx.rollback().await.expect("rollback");
 
-    wait_until_indexed(&db, &index).await;
     let service = SearchService::with_opensearch(
         buzz_db::SearchStore::from_pool(db.pool().clone()),
         index.clone(),
-    );
+    )
+    .with_index_registry(db.search_index_store());
+    wait_until_found(&db, &index, &service, community, "syncword", 1).await;
     assert_eq!(
         find(&service, community, "syncword").await,
         vec![*kept.id.as_bytes()]
     );
+    let generation = buzz_db::search_index::active(db.pool())
+        .await
+        .expect("read generations")
+        .expect("the indexer recorded the first generation");
+    assert_eq!(generation.mapping_version, MAPPING_VERSION as i32);
+    assert!(generation
+        .index_name
+        .starts_with(&format!("{prefix}messages-v{MAPPING_VERSION}-g1-")));
 
-    let client = OpenSearch::new(Transport::single_node(&opensearch_url()).expect("transport"));
-    let document: serde_json::Value = client
+    let hit = &proxy.last_search().await.expect("a search response")["hits"]["hits"][0];
+    assert_eq!(hit["_source"]["event_id"], kept.id.to_hex(), "{hit}");
+    assert!(
+        hit["_source"].get("content").is_none(),
+        "a hit never returns message text: {hit}"
+    );
+    let document: serde_json::Value = raw_client()
         .get(GetParts::IndexId(
-            &format!("{prefix}messages"),
+            &generation.index_name,
             &format!("{}:{}", community.as_uuid(), kept.id.to_hex()),
         ))
         .send()
@@ -163,13 +181,13 @@ async fn admitted_messages_become_searchable() {
         .expect("document body");
     assert_eq!(document["found"], true);
     assert_eq!(document["_source"]["kind"], 9);
-    assert!(
-        document["_source"].get("content").is_none(),
-        "message text must not be stored: {document}"
+    assert_eq!(
+        document["_source"]["content"], "syncword kept",
+        "the stored document keeps the message text: {document}"
     );
 
     indexer.abort();
-    index.delete().await.expect("delete index");
+    index.at(&generation).delete().await.expect("delete index");
 }
 
 /// Stopping the instance holding the indexer lease lets another take over,
@@ -635,7 +653,7 @@ async fn a_rejected_bulk_item_is_parked_without_blocking_its_community() {
     let response = raw_client()
         .indices()
         .create(IndicesCreateParts::Index(&format!(
-            "{prefix}messages-v{MAPPING_VERSION}"
+            "{prefix}messages-v{PRE_GENERATIONS_MAPPING_VERSION}"
         )))
         .body(serde_json::json!({
             "mappings": { "properties": { "content": { "type": "keyword" } } },
@@ -739,7 +757,7 @@ async fn writes_never_create_an_index() {
     let exists = raw_client()
         .indices()
         .exists(IndicesExistsParts::Index(&[&format!(
-            "{prefix}messages-v{MAPPING_VERSION}"
+            "{prefix}messages-v{PRE_GENERATIONS_MAPPING_VERSION}"
         )]))
         .send()
         .await
@@ -2018,7 +2036,7 @@ async fn parked_rows_recover_after_cluster_fix_or_message_change() {
     let response = raw_client()
         .indices()
         .create(IndicesCreateParts::Index(&format!(
-            "{prefix}messages-v{MAPPING_VERSION}"
+            "{prefix}messages-v{PRE_GENERATIONS_MAPPING_VERSION}"
         )))
         .body(serde_json::json!({
             "mappings": { "properties": { "content": { "type": "keyword" } } },

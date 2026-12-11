@@ -20,7 +20,8 @@ use buzz_db::{search_outbox, Db, Scope};
 use buzz_search::generations::{self, GenerationError, Retired};
 use buzz_search::indexer::Indexer;
 use buzz_search::opensearch::{
-    OpenSearchConfig, SearchIndex, MAPPING_VERSION, TEST_MAPPING_VERSION,
+    supports_mapping_version, OpenSearchConfig, SearchIndex, MAPPING_VERSION,
+    PRE_GENERATIONS_MAPPING_VERSION, TEST_MAPPING_VERSION,
 };
 use buzz_search::SearchService;
 use nostr::{Event, Keys};
@@ -123,6 +124,17 @@ async fn bluegreen_mapping_change_writes_each_generation_in_its_own_shape() {
     bluegreen_lifecycle(TEST_MAPPING_VERSION).await;
 }
 
+/// The move a deployment at mapping version 4 makes to version 5: the
+/// version 4 generation keeps message text out of `_source`, the version 5
+/// one stores it, and searches return the same hits before and after
+/// `promote`.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn bluegreen_moves_a_version_4_deployment_to_version_5() {
+    assert!(supports_mapping_version(4));
+    bluegreen_lifecycle(4).await;
+}
+
 /// The stored source of `event`'s document in `index`.
 async fn stored_source(
     index: &SearchIndex,
@@ -142,6 +154,13 @@ async fn stored_source(
     document["_source"].clone()
 }
 
+/// Whether a document of mapping `version` keeps its message text
+/// (`content`) in `_source`: from version 5 on. Version 4 and the test-only
+/// mapping leave it out.
+fn keeps_content(version: i32) -> bool {
+    version >= 5 && version != TEST_MAPPING_VERSION
+}
+
 /// The time field a document of mapping `version` carries, and one only the
 /// other mapping carries.
 fn shape_fields(version: i32) -> (&'static str, &'static str) {
@@ -158,8 +177,10 @@ fn shape_fields(version: i32) -> (&'static str, &'static str) {
 /// - `start` refuses a second time and `replace` refuses while building exists.
 /// - Live searches on `active` succeed with zero errors throughout the build.
 /// - Live inserts, edits, and deletes during the build reach BOTH `active` and `building`.
+/// - Each generation stores its documents in its own shape, with or without the message text.
 /// - `promote` atomically switches `active -> retiring`, `building -> active` with `promoted_at`.
-/// - `SearchService` switches reads to the promoted generation within `CACHE_AGE` (5s).
+/// - `SearchService` switches reads to the promoted generation within `CACHE_AGE` (5s), and
+///   returns the same hits from it as from the demoted one.
 /// - `retire` refuses during the 65s drain window, then succeeds once the window has elapsed.
 async fn bluegreen_lifecycle(active_version: i32) {
     let db = sync_db().await;
@@ -315,10 +336,19 @@ async fn bluegreen_lifecycle(active_version: i32) {
     ] {
         // Under `dynamic: strict`, each index accepts only its own shape.
         let (own, other) = shape_fields(version);
-        for event in [&pre1, &live_insert, &live_to_edit] {
+        for (event, text) in [
+            (&pre1, pre1.content.as_str()),
+            (&live_insert, live_insert.content.as_str()),
+            (&live_to_edit, "aftereditduringbuild"),
+        ] {
             let source = stored_source(idx, community, event).await;
             assert!(source.get(own).is_some(), "{label}: {source}");
             assert!(source.get(other).is_none(), "{label}: {source}");
+            if keeps_content(version) {
+                assert_eq!(source["content"], text, "{label}: {source}");
+            } else {
+                assert!(source.get("content").is_none(), "{label}: {source}");
+            }
         }
         let s = SearchService::with_opensearch(
             buzz_db::SearchStore::from_pool(db.pool().clone()),
@@ -350,6 +380,18 @@ async fn bluegreen_lifecycle(active_version: i32) {
             "{label}: live delete absent"
         );
     }
+
+    // What searches return from gen 1, to compare with gen 2 after promote.
+    let queries = [
+        "bluegreenpreexisting",
+        "liveinsertduringbuild",
+        "aftereditduringbuild",
+    ];
+    let mut before_promote = Vec::new();
+    for q in queries {
+        before_promote.push(find(&svc, community, q).await);
+    }
+    assert!(before_promote.iter().all(|hits| !hits.is_empty()));
 
     // Promote gen 2 with all guards enabled.
     let report = generations::promote(&db, &base, 2, generations::PromoteOptions::default())
@@ -388,6 +430,13 @@ async fn bluegreen_lifecycle(active_version: i32) {
     })
     .await
     .expect("SearchService switched reads to promoted gen 2 within CACHE_AGE");
+    for (q, before) in queries.into_iter().zip(&before_promote) {
+        assert_eq!(
+            &find(&svc, community, q).await,
+            before,
+            "{q}: gen 2 returns what gen 1 did"
+        );
+    }
 
     // `retire` must refuse gen 1 immediately because the 65s drain window has not elapsed.
     let err = generations::retire(&db, &base, 1)
@@ -512,7 +561,7 @@ async fn an_unsupported_generation_is_aborted_and_retired_but_never_searched_or_
     let (base, gen1, _indexer) = bootstrap_bluegreen_active(&db).await;
     let prefix = base
         .index_name()
-        .strip_suffix(&format!("messages-v{MAPPING_VERSION}"))
+        .strip_suffix(&format!("messages-v{PRE_GENERATIONS_MAPPING_VERSION}"))
         .expect("configured index name")
         .to_string();
     let community = search_suite::mk_community(
