@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
-use nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, Tag};
+use nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
 use reqwest::StatusCode;
 use serde_json::json;
 
+use super::corpus::{self, AuthorKind};
 use super::identity::{self, Role};
 use super::net::{http_reason, truncate, Net};
-use super::scenario::{Community, Member, Members, Scenario};
+use super::scenario::{Community, CorpusMode, Member, Members, Scenario};
 use super::stats::{is_throttle, Op, Snapshot, Stats};
 
 /// Content prefix of seeded thread roots; `run` finds roots by it.
@@ -497,7 +498,8 @@ fn plan_posts(scenario: &Scenario) -> (Vec<Chain>, Vec<Chain>) {
 impl Post {
     /// Builds the event. A reply attaches to `previous`, the accepted reply
     /// before it in its thread; the first reply attaches to the thread root.
-    /// With `members` (private channels), authors are the channel's humans.
+    /// With `members` (private channels), authors are drawn from the channel's
+    /// members.
     fn build(
         &self,
         scenario: &Scenario,
@@ -506,13 +508,28 @@ impl Post {
         previous: Option<&str>,
     ) -> Option<(Keys, Event)> {
         let channel = identity::channel_id(&scenario.run_id, self.community, self.channel);
-        let author = self.author(scenario, members);
+        let zipf = scenario.corpus.mode == CorpusMode::Zipf;
+        let author_kind = if zipf {
+            self.author_kind(scenario)
+        } else {
+            AuthorKind::Human
+        };
+        let author = self.author(scenario, members, author_kind);
         let mut tags = vec![tag(["h", &channel])];
-        let (keys, content) = match self.kind {
-            PostKind::History => (author, format!("lg-history {}", self.seq)),
+        let salt = ((self.community as u64) << 32) ^ (self.channel as u64);
+        let (keys, content, spread_ts) = match self.kind {
+            PostKind::History => {
+                let body = if zipf {
+                    corpus::generate_message(&scenario.run_id, salt, self.seq as u64, author_kind)
+                } else {
+                    format!("lg-history {}", self.seq)
+                };
+                (author, body, true)
+            }
             PostKind::Root => (
                 channel_creator(scenario, self.community, self.channel),
                 format!("{ROOT_PREFIX} {}", self.seq),
+                false,
             ),
             PostKind::Reply { root } => {
                 let root_id = roots.get(&(self.community, self.channel, root))?;
@@ -522,20 +539,69 @@ impl Post {
                     previous?
                 };
                 tags.extend(reply_tags(root_id, parent));
-                (author, format!("lg-reply {}", self.seq))
+                let body = if zipf {
+                    corpus::generate_message(
+                        &scenario.run_id,
+                        salt ^ ((root as u64).wrapping_add(1) << 16),
+                        self.seq as u64,
+                        author_kind,
+                    )
+                } else {
+                    format!("lg-reply {}", self.seq)
+                };
+                (author, body, false)
             }
-            PostKind::HotRoot => (hot_root_keys(&scenario.run_id), HOT_ROOT_PREFIX.to_string()),
+            PostKind::HotRoot => (
+                hot_root_keys(&scenario.run_id),
+                HOT_ROOT_PREFIX.to_string(),
+                false,
+            ),
             PostKind::HotReply => {
                 let root_id = roots.get(&hot_key(scenario))?;
                 tags.extend(reply_tags(root_id, root_id));
-                (author, format!("lg-hot-reply {}", self.seq))
+                let body = if zipf {
+                    corpus::generate_message(
+                        &scenario.run_id,
+                        salt ^ 0x4070_0000,
+                        self.seq as u64,
+                        author_kind,
+                    )
+                } else {
+                    format!("lg-hot-reply {}", self.seq)
+                };
+                (author, body, false)
             }
         };
-        let event = EventBuilder::new(Kind::Custom(9), content)
-            .tags(tags)
-            .sign_with_keys(&keys)
-            .ok()?;
+        let mut builder = EventBuilder::new(Kind::Custom(9), content).tags(tags);
+        if spread_ts && scenario.corpus.seed_span_days > 0 {
+            let now = Timestamp::now().as_secs();
+            let ts = corpus::seeded_timestamp(
+                now,
+                scenario.corpus.seed_span_days,
+                &scenario.run_id,
+                self.community,
+                self.channel,
+                self.seq,
+            );
+            builder = builder.custom_created_at(Timestamp::from(ts));
+        }
+        let event = builder.sign_with_keys(&keys).ok()?;
         Some((keys, event))
+    }
+
+    fn author_kind(&self, scenario: &Scenario) -> AuthorKind {
+        let mut z = (self.seq as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(((self.community as u64) << 32) ^ (self.channel as u64));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let u = (z >> 11) as f64 / (1u64 << 53) as f64;
+        if u < scenario.corpus.agent_share {
+            AuthorKind::Agent
+        } else {
+            AuthorKind::Human
+        }
     }
 }
 
@@ -597,13 +663,32 @@ impl Post {
     /// [`channel_creator`] when it has none. Only humans look roots up, so in
     /// their channels the creator signs nothing but roots, and no volume of
     /// history or replies crowds roots out of that lookup's newest 100.
-    fn author(&self, scenario: &Scenario, members: Option<&Members>) -> Keys {
+    fn author(
+        &self,
+        scenario: &Scenario,
+        members: Option<&Members>,
+        author_kind: AuthorKind,
+    ) -> Keys {
         let run_id = &scenario.run_id;
-        let Some(members) = members else {
-            let humans = scenario.population.humans.max(1);
-            let index = (self.seq * scenario.shape.communities + self.community) % humans;
-            return identity::keys(run_id, Role::Human, index);
+        let preferred_role = match author_kind {
+            AuthorKind::Agent if scenario.population.agents > 0 => Role::Agent,
+            _ => Role::Human,
         };
+        let Some(members) = members else {
+            let count = match preferred_role {
+                Role::Agent => scenario.population.agents.max(1),
+                _ => scenario.population.humans.max(1),
+            };
+            let index = (self.seq * scenario.shape.communities + self.community) % count;
+            return identity::keys(run_id, preferred_role, index);
+        };
+        let preferred: Vec<&Member> = members[self.community][self.channel]
+            .iter()
+            .filter(|m| m.role == preferred_role)
+            .collect();
+        if let Some(m) = preferred.get(self.seq % preferred.len().max(1)) {
+            return identity::keys(run_id, preferred_role, m.index);
+        }
         let humans: Vec<&Member> = members[self.community][self.channel]
             .iter()
             .filter(|m| m.role == Role::Human)
@@ -1325,5 +1410,67 @@ hold_secs = 1
             .await
             .expect_err("a missing community is not an existing channel");
         assert!(err.to_string().contains("does not exist"), "{err}");
+    }
+
+    #[test]
+    fn zipf_seed_generates_corpus_text_and_spreads_timestamps() {
+        let scenario = Scenario::parse(
+            r#"
+run_id = "zipf-seed"
+[target]
+ws_url = "ws://127.0.0.1:1"
+http_url = "http://127.0.0.1:1"
+[shape]
+communities = 1
+channels_per_community = 2
+history_messages_per_channel = 40
+thread_roots_per_channel = 1
+thread_depth = 1
+[population]
+humans = 4
+agents = 2
+channels_per_member = 1
+[corpus]
+mode = "zipf"
+seed_span_days = 60
+agent_share = 0.5
+[[ramp]]
+users = 1.0
+hold_secs = 1
+"#,
+        )
+        .unwrap();
+
+        let (roots, rest) = plan_posts(&scenario);
+        let (_, root_event) = roots[0][0]
+            .build(&scenario, None, &HashMap::new(), None)
+            .unwrap();
+        assert!(
+            root_event.content.starts_with(ROOT_PREFIX),
+            "roots must keep ROOT_PREFIX so find_roots still locates them"
+        );
+
+        let mut timestamps = Vec::new();
+        let mut word_counts = Vec::new();
+        for chain in &rest {
+            if matches!(chain[0].kind, PostKind::History) {
+                let (_, ev) = chain[0]
+                    .build(&scenario, None, &HashMap::new(), None)
+                    .unwrap();
+                assert!(!ev.content.starts_with("lg-history"));
+                timestamps.push(ev.created_at.as_secs());
+                word_counts.push(ev.content.split_whitespace().count());
+            }
+        }
+        let min_ts = *timestamps.iter().min().unwrap();
+        let max_ts = *timestamps.iter().max().unwrap();
+        assert!(
+            max_ts - min_ts > 30 * 86_400,
+            "expected timestamps spread over 60d window, got {}s",
+            max_ts - min_ts
+        );
+        // With agent_share = 0.5, we should see both short human and long agent messages.
+        assert!(word_counts.iter().any(|&w| w <= 30));
+        assert!(word_counts.iter().any(|&w| w >= 150));
     }
 }

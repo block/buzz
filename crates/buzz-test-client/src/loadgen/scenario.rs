@@ -160,6 +160,12 @@ pub struct HumanProfile {
     pub typing_per_hour: f64,
     pub messages_per_hour: f64,
     pub reactions_per_hour: f64,
+    /// Optional kind:40008 edits per hour targeting this client's most recent
+    /// published message (`0` disables).
+    pub edits_per_hour: f64,
+    /// Optional kind:5 deletions per hour targeting this client's most recent
+    /// published message (`0` disables).
+    pub deletes_per_hour: f64,
     /// Fraction of messages posted as replies into a seeded deep thread.
     pub thread_reply_fraction: f64,
     /// History events fetched per channel on connect (0 disables).
@@ -175,6 +181,8 @@ impl Default for HumanProfile {
             typing_per_hour: 10.0,
             messages_per_hour: 1.0,
             reactions_per_hour: 0.5,
+            edits_per_hour: 0.0,
+            deletes_per_hour: 0.0,
             thread_reply_fraction: 0.3,
             history_limit: 50,
             mean_session_secs: 0.0,
@@ -570,6 +578,8 @@ impl Scenario {
             ("human.typing_per_hour", h.typing_per_hour),
             ("human.messages_per_hour", h.messages_per_hour),
             ("human.reactions_per_hour", h.reactions_per_hour),
+            ("human.edits_per_hour", h.edits_per_hour),
+            ("human.deletes_per_hour", h.deletes_per_hour),
             ("human.mean_session_secs", h.mean_session_secs),
             ("agent.events_per_hour", a.events_per_hour),
             ("agent.observer_frames_per_hour", a.observer_frames_per_hour),
