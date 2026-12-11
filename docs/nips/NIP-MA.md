@@ -152,18 +152,20 @@ A relay MUST accept a kind:39002 for a channel with a membership authority
 only when all of these hold:
 
 1. The event is signed by the channel's `membership_authority`.
-2. It's newer than every list the relay has accepted for the channel,
-   including one it has since deleted. Newer means a later `created_at`,
+2. It's newer than every list the relay has accepted for the channel.
+   Newer means a later `created_at`,
    or the same `created_at` and a lower `id` (NIP-01's tie-break). The
    relay keeps that mark for the life of the channel.
 3. Its `d`, `t`, `P` and `community` tags match the channel.
-4. Every entry passes the checks the relay would apply to a kind:9000 from
-   a channel owner adding that person at that role: community membership,
+4. Every addition and role change passes the checks the relay would apply
+   to a kind:9000 from a channel owner adding that person at that role: community membership,
    the roles the channel type allows, a group's people-only rule, and an
    agent's own `channel_add_policy`, with the authority as the one adding
    it. So the authority can't put an agent anywhere its owner hasn't
-   allowed. If any entry fails, the relay rejects the whole list and
-   changes nothing.
+   allowed. People already on the list at the same role keep their place
+   and aren't checked again, so renewing a list or removing someone never
+   fails because of an unrelated entry. If any change fails, the relay
+   rejects the whole list and changes nothing.
 5. Its `created_at` is no more than 10 minutes ahead of the relay's clock,
    so one far-future list can't lock out every list after it.
 
@@ -190,6 +192,10 @@ publish lists and decisions for the channel and read its pending requests. That'
 anything else in the channel unless its own list makes it a member.
 
 ### Archive and deletion
+
+- The current list can't be deleted. The relay rejects a kind:5 or kind:9005
+  that targets it. The authority changes membership only by publishing a
+  newer list.
 
 - While a channel is archived, the relay accepts no new list or decision
   and stores no new requests. Pending requests stay pending.
@@ -257,17 +263,26 @@ way to ask, not the only way in.
 ```
 
 - `e` names one pending request.
-- There's one `p` for each person the request named (a kind:9000 can name
-  up to 100), each `approved` or `declined`. A decision settles the whole
-  request, so it names every one of them.
-- `a` points at the list that carries the approved changes. It's required
-  when anything is approved, and the authority publishes that list before
-  the decision. It's omitted when everything is declined.
+- There's one `p` for each target of the request, each `approved` or
+  `declined`. For a kind:9021 (join) or kind:9022 (leave), the target is
+  the request's author. For a kind:9000 or kind:9001, the targets are the
+  people it names (a kind:9000 can name up to 100). A decision settles the
+  whole request, so it names every target.
+- `a` points at the list that carries the approved changes, with that
+  list's event id as its third element. It's required when anything is
+  approved, and the authority publishes that list before the decision.
+  It's omitted when everything is declined.
 
 A relay MUST reject a kind:9023 that isn't signed by the channel's
 membership authority, whose `e` doesn't name a pending request in that
-channel, whose `p` tags don't match the people the request named, or whose
-`a` doesn't name a list it has accepted for the channel.
+channel, or whose `p` tags don't match the request's targets. When anything
+is approved, it MUST also reject one whose `a` doesn't name, by event id, a
+list it has accepted for the channel that carries every approved change: the
+person present at the requested role for an add or join, absent for a
+removal or leave.
+
+The requester and every target can always read a decision that names them,
+even after it removes them from a private channel.
 
 ## Readers
 
