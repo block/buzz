@@ -109,11 +109,11 @@ pub use store::{
     audit, audit_log, backfill, channel, channel_members, community, community_auth, deletion, dm,
     entity_deletion, event, feed, git_evidence, git_grants, git_land, git_receipts, git_repo,
     git_visibility, governance, group_discovery, leader_lock, media, media_backfill,
-    membership_snapshot, moderation, nip_fi_binding, nip_fi_disconnect, operator_listener, outbox,
-    partition, personal_read, pins, product_feedback, push, reaction, read_state,
-    relay_admin_actions, relay_invite, relay_members, relay_operators, reminder, replaceable,
-    scheduled_send, search, search_backfill, search_index, search_outbox, storage_accounting,
-    thread, thread_window, user, user_deletion, user_deletion_fences, workflow,
+    membership_snapshot, moderation, moderation_home_backfill, nip_fi_binding, nip_fi_disconnect,
+    operator_listener, outbox, partition, personal_read, pins, product_feedback, push, reaction,
+    read_state, relay_admin_actions, relay_invite, relay_members, relay_operators, reminder,
+    replaceable, scheduled_send, search, search_backfill, search_index, search_outbox,
+    storage_accounting, thread, thread_window, user, user_deletion, user_deletion_fences, workflow,
 };
 
 pub use allowlist::AllowlistEntry;
