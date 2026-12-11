@@ -2452,23 +2452,14 @@ async fn get_users_bulk_with_operation(
     }
     let mut connection = crate::observability::acquire_writer(pool, operation).await?;
 
-    // scope-lint: manual: users filtered by WHERE community_id = $1; only placeholders are formatted
-    // Build a parameterised IN clause: ($2, $3, ...); $1 is community_id.
-    let placeholders = (2..(pubkeys.len() + 2))
-        .map(|i| format!("${i}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
+    let rows = sqlx::query(
         "SELECT pubkey, display_name, avatar_url, nip05_handle \
-         FROM users WHERE community_id = $1 AND pubkey IN ({placeholders})"
-    );
-
-    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(community_id.as_uuid());
-    for pk in pubkeys {
-        q = q.bind(pk);
-    }
-
-    let rows = q.fetch_all(&mut *connection).await?;
+         FROM users WHERE community_id = $1 AND pubkey = ANY($2)",
+    )
+    .bind(community_id.as_uuid())
+    .bind(pubkeys)
+    .fetch_all(&mut *connection)
+    .await?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -2535,20 +2526,16 @@ pub async fn get_member_counts_bulk(
     )
     .await?;
 
-    // scope-lint: manual: channel_members is filtered by WHERE community_id = bound first
-    let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(
+    // scope-lint: roster: the member counts include writers, as in get_member_count
+    let rows = sqlx::query(
         "SELECT channel_id, COUNT(*) as cnt FROM channel_members \
-         WHERE community_id = ",
-    );
-    qb.push_bind(community_id.as_uuid());
-    qb.push(" AND removed_at IS NULL AND channel_id IN (");
-    let mut sep = qb.separated(", ");
-    for id in channel_ids {
-        sep.push_bind(*id);
-    }
-    qb.push(") GROUP BY channel_id");
-
-    let rows = qb.build().fetch_all(&mut *connection).await?;
+         WHERE community_id = $1 AND removed_at IS NULL AND channel_id = ANY($2) \
+         GROUP BY channel_id",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_ids)
+    .fetch_all(&mut *connection)
+    .await?;
 
     let mut map = std::collections::HashMap::with_capacity(rows.len());
     for row in rows {
@@ -3567,6 +3554,84 @@ mod postgres_tests {
             users[0].display_name.as_deref(),
             Some("community-a-profile")
         );
+    }
+
+    /// An input list with a repeated key, a key nobody has and a key of
+    /// another community returns one row per matching key.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn get_users_bulk_returns_one_row_per_matching_key() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let other = CommunityId::from_uuid(make_test_community(&pool).await);
+        let (present, elsewhere, missing) = (random_pubkey(), random_pubkey(), random_pubkey());
+        ensure_user(&pool, community, &present)
+            .await
+            .expect("ensure user");
+        ensure_user(&pool, other, &elsewhere)
+            .await
+            .expect("ensure user elsewhere");
+
+        let users = get_users_bulk(
+            &pool,
+            community,
+            &[
+                present.clone(),
+                present.clone(),
+                elsewhere.clone(),
+                missing.clone(),
+            ],
+        )
+        .await
+        .expect("bulk fetch users");
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].pubkey, present);
+    }
+
+    /// Counts cover active members of the named channels only: a removed
+    /// member, an unnamed channel, the same channel id in another community
+    /// and a channel with no members are all left out.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn get_member_counts_bulk_counts_active_members_of_named_channels() {
+        let pool = setup_pool().await;
+        let community = make_test_community(&pool).await;
+        let other = make_test_community(&pool).await;
+        let (named, unnamed, empty) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let insert_member = |community: Uuid, channel: Uuid, removed: bool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO channel_members (community_id, channel_id, pubkey, removed_at) \
+                     VALUES ($1, $2, $3, CASE WHEN $4 THEN now() END)",
+                )
+                .bind(community)
+                .bind(channel)
+                .bind(random_pubkey())
+                .bind(removed)
+                .execute(&pool)
+                .await
+                .expect("insert member");
+            }
+        };
+        for (community, channel, removed) in [
+            (community, named, false),
+            (community, named, false),
+            (community, named, true),
+            (community, unnamed, false),
+            (other, named, false),
+        ] {
+            insert_member(community, channel, removed).await;
+        }
+
+        let counts = get_member_counts_bulk(
+            &pool,
+            CommunityId::from_uuid(community),
+            &[named, named, empty],
+        )
+        .await
+        .expect("bulk member counts");
+        assert_eq!(counts, std::collections::HashMap::from([(named, 2)]));
     }
 
     #[tokio::test]
