@@ -119,6 +119,24 @@ pub async fn step(
     skip: &[CommunityId],
     generation: i64,
 ) -> Result<Option<BackfillStep>> {
+    step_counted_as(
+        pool,
+        limit,
+        skip,
+        generation,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await
+}
+
+/// [`step`], with its checkouts counted under `operation`'s pool.
+pub(crate) async fn step_counted_as(
+    pool: &PgPool,
+    limit: i64,
+    skip: &[CommunityId],
+    generation: i64,
+    operation: crate::observability::WriterOperation,
+) -> Result<Option<BackfillStep>> {
     let mut refused: Vec<Uuid> = skip.iter().map(|community| *community.as_uuid()).collect();
     for _ in 0..STEP_COMMUNITY_CANDIDATES {
         // scope-lint: fleet: picks the next community with backfill work
@@ -140,12 +158,8 @@ pub async fn step(
             return Ok(None);
         };
         let community = CommunityId::from_uuid(id);
-        let Some(mut tx) = crate::begin_community_sweep_transaction(
-            pool,
-            community,
-            crate::observability::WriterOperation::Maintenance,
-        )
-        .await?
+        let Some(mut tx) =
+            crate::begin_community_sweep_transaction(pool, community, operation).await?
         else {
             refused.push(id);
             continue;

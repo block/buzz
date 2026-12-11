@@ -270,7 +270,6 @@ const scenarios = [
     ["docs/relay/design.md", "crates/buzz-relay/src/lib.rs"],
     ["rust"],
   ],
-  ["embedded ACP prompt", ["crates/buzz-acp/src/base_prompt.md"], ["rust"]],
 ];
 for (const [name, paths, expected] of scenarios) {
   test(`real paths-filter: ${name}`, async () => {

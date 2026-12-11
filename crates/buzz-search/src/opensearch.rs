@@ -33,7 +33,7 @@ mod index;
 mod mapping;
 mod relevance;
 
-pub use config::{AwsSigV4, OpenSearchConfig};
+pub use config::{AwsSigV4, IndexSettings, OpenSearchConfig};
 pub use index::WriteAlias;
 pub(crate) use mapping::supported_versions_text;
 use mapping::Mapping;
@@ -167,6 +167,8 @@ pub struct SearchIndex {
     /// Every other request works on an index of any version (see
     /// [`mapping`]).
     mapping_version: Option<i32>,
+    /// Settings of the index when this client creates it.
+    index_settings: IndexSettings,
 }
 
 impl std::fmt::Debug for SearchIndex {
@@ -223,6 +225,7 @@ impl SearchIndex {
             is_serverless,
             unrecorded: false,
             mapping_version: Some(MAPPING_VERSION as i32),
+            index_settings: config.index_settings.clone(),
         })
     }
 
@@ -796,6 +799,70 @@ impl SearchIndex {
             .as_u64()
             .ok_or_else(|| SearchError::Engine("missing hit total in purge count".into()))
     }
+
+    /// Whether a search of this index returns `community`'s `event`: one
+    /// `_count`-sized `_search` (`size: 0`) filtering on the community and
+    /// the document id, bounded by `timeout`. It is not real time, so it
+    /// sees the document only once the index has refreshed since the write,
+    /// as a user's search would. `None` when the index does not exist (HTTP
+    /// 404). A search that timed out or failed on any shard is an error, not
+    /// an answer.
+    ///
+    /// Documents are routed by their id (bulk writes set no routing), so
+    /// outside Serverless, which has no shards to pick, the search is routed
+    /// by the id too and reaches only the one shard that can hold it.
+    pub(crate) async fn searchable(
+        &self,
+        community: CommunityId,
+        event: &[u8; 32],
+        timeout: Duration,
+    ) -> Result<Option<bool>, SearchError> {
+        let id = document_id(community, event);
+        let body = json!({
+            "size": 0,
+            "track_total_hits": true,
+            "query": { "bool": { "filter": [
+                { "term": { "community": community.as_uuid().to_string() } },
+                { "ids": { "values": [&id] } },
+            ] } }
+        });
+        let indexes = [self.index.as_str()];
+        let routing = [id.as_str()];
+        let exchange = async {
+            let mut search = self
+                .client
+                .search(SearchParts::Index(&indexes))
+                .request_timeout(timeout);
+            if !self.is_serverless {
+                search = search.routing(&routing);
+            }
+            let response = search.body(body).send().await.map_err(transport_error)?;
+            if response.status_code().as_u16() == 404 {
+                return Ok(None);
+            }
+            checked(response).await.map(Some)
+        };
+        let Some(body) = tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| SearchError::Timeout("visibility search timed out"))??
+        else {
+            return Ok(None);
+        };
+        // Serverless reports `_shards` as all zeros, so there only
+        // `timed_out` can catch a partial answer.
+        if body["timed_out"] == true {
+            return Err(SearchError::Timeout("visibility search timed out"));
+        }
+        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+            return Err(SearchError::Engine(
+                "visibility search shards failed".into(),
+            ));
+        }
+        body["hits"]["total"]["value"]
+            .as_u64()
+            .map(|hits| Some(hits > 0))
+            .ok_or_else(|| SearchError::Engine("missing hit total in visibility search".into()))
+    }
 }
 
 fn document_id(community: CommunityId, event_id: &[u8; 32]) -> String {
@@ -899,6 +966,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let documents = [large_document(1), large_document(2), large_document(3)];
@@ -988,6 +1056,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let outcome = index
@@ -1105,6 +1174,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         // The name the canned response acknowledges.

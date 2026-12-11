@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 mod execute;
 mod grouped;
+pub(super) use grouped::remains;
 mod legacy_replies;
 mod owned;
 mod ownership;
@@ -22,22 +23,7 @@ mod retention;
 mod rows;
 mod workflows;
 
-const KINDS: &[i32] = &[
-    5, 41010, 41011, 41012, 46020, 46030, 46031, 3, 10000, 10001, 10002, 10003, 30000, 30003,
-    30315, 30078, 30300, 30174, 44200, 43001, 43002, 43003, 43004, 43005, 43006, 30620, 30350, 1,
-    7, 9, 30023, 40001, 40002, 40003, 40004, 40005, 40006, 40007, 40008, 45001, 45002, 45003,
-    // Signer-owned definitions, including shared publications. Project membership
-    // grants no ownership over its repositories; their events remain excluded.
-    30175, 30176, 30178, 30030, 30180, 30621,
-    // Private per-viewer state: only the trusted relay's matching d/p snapshot.
-    30622, 1063,
-    // NIP-PM pin and unpin commands. A recent one keeps its ID and timestamp
-    // (`crate::pins::keeps_replay_record`).
-    40010, 40011,
-    // Schedule instructions. The relay-signed statuses are selected through
-    // the schedule rows (`owned::plan`).
-    30360,
-];
+use super::event_kinds::CONTENT as KINDS;
 const PAGE_SIZE: i64 = 100;
 use super::agent_ownership::MAX_TARGETS;
 const EVENT_COLUMNS: &str = "e.id,e.created_at,e.channel_id,e.kind,e.tags";
@@ -322,10 +308,10 @@ async fn plan(
             let scrub = needed.contains(&id)
                 || crate::pins::keeps_replay_record(event.kind, event.created_at, now);
             scrubbed_events += usize::from(scrub);
-            output
-                .repairs
-                .push(json!({"event_id": id, "channel_id": event.channel_id,
-                "metadata": metadata.get(&id), "action": "preserve ancestry and update counts"}));
+            output.repairs.push(
+                json!({"event_id": id, "channel_id": crate::channel_from_db(event.channel_id),
+                "metadata": metadata.get(&id), "action": "preserve ancestry and update counts"}),
+            );
             output.add(
                 "events",
                 json!({"id": id, "created_at": event.created_at}),

@@ -1204,7 +1204,8 @@ pub(crate) async fn write_nip43_membership_snapshot(
     // live head it gives way to is always newer.
     let newest_created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         "SELECT max(created_at) FROM events \
-         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id IS NULL",
+         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
+         AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid)",
     )
     .bind(community_id.as_uuid())
     .bind(kind_i32)
@@ -1822,7 +1823,7 @@ pub(crate) async fn assert_membership_list_matches(
     let live: Vec<(Vec<u8>, serde_json::Value)> = sqlx::query_as(
         "SELECT id, tags FROM events \
          WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
-         AND channel_id IS NULL AND deleted_at IS NULL",
+         AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND deleted_at IS NULL",
     )
     .bind(community.as_uuid())
     .bind(buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32)
@@ -2905,7 +2906,7 @@ mod postgres_tests {
     ) -> Option<Vec<u8>> {
         sqlx::query_scalar(
             "SELECT id FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
-             AND channel_id IS NULL AND deleted_at IS NULL",
+             AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND deleted_at IS NULL",
         )
         .bind(community.as_uuid())
         .bind(buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32)

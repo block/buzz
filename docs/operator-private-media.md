@@ -110,9 +110,8 @@ kinds 9/40002/40008/45001/45003, a new CLI against an older relay aborts without
 old CLI against a new relay emits empty imeta and revokes attachments on all
 five kinds, including diff/forum attachments that previously remained readable.
 Other kinds use plain edits without a lookup or a relay-version dependency. The
-`buzz-dev-mcp` multicall named `buzz` delegates to the same CLI entrypoint. The
 PostgreSQL regression `cli_successive_edits_preserve_and_revoke_attachments`
-exercises that entrypoint through HTTP and checks GET/HEAD, removal, and
+exercises the CLI entrypoint through HTTP and checks GET/HEAD, removal, and
 mixed-case edit targets.
 
 **Remaining enforce blockers include the separate `block/buzz-app` MCP edit producer

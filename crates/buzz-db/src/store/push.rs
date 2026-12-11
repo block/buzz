@@ -1449,7 +1449,7 @@ fn row_to_claimed_wake(row: sqlx::postgres::PgRow) -> Result<ClaimedWake> {
         id: row.try_get("id")?,
         claim_id: row.try_get("claim_id")?,
         event_id: row.try_get("event_id")?,
-        channel_id: row.try_get("channel_id")?,
+        channel_id: crate::channel_from_db(row.try_get("channel_id")?),
         author: row.try_get("author")?,
         installation_id: row.try_get("installation_id")?,
         lease_generation: row.try_get("lease_generation")?,
@@ -3248,5 +3248,45 @@ mod postgres_tests {
         .await
         .expect("count post-activation message jobs");
         assert_eq!(queued, 1);
+    }
+
+    /// Claim and send-time revalidation read the wake's event channel; a
+    /// stored home id is no channel.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn wake_reads_home_event_as_no_channel() {
+        let pool = setup_pool().await;
+        let community = make_community(&pool).await;
+        let author = [21; 32];
+        let event = [22; 32];
+        activate(&pool, community, &author, "install", &[23; 32], 1).await;
+        let id = enqueue_one(&pool, community, &author, &event, 1).await;
+        sqlx::query("UPDATE events SET channel_id = $3 WHERE community_id = $1 AND id = $2")
+            .bind(community.as_uuid())
+            .bind(event.as_slice())
+            .bind(crate::HOME_CHANNEL_ID)
+            .execute(&pool)
+            .await
+            .expect("store the home id");
+
+        let claim = claim_due_wakes(
+            &pool,
+            community,
+            1,
+            Utc::now() + chrono::Duration::minutes(1),
+        )
+        .await
+        .expect("claim")
+        .pop()
+        .expect("claimed job");
+        assert_eq!(claim.id, id);
+        assert_eq!(claim.channel_id, None);
+        match revalidate_wake_for_send(&pool, community, id, claim.claim_id)
+            .await
+            .expect("revalidate")
+        {
+            RevalidateWakeOutcome::Deliver(wake) => assert_eq!(wake.channel_id, None),
+            other => panic!("expected delivery, got {other:?}"),
+        }
     }
 }

@@ -27,7 +27,8 @@ fn unread_mentions_sql() -> String {
         FROM event_mentions
         WHERE community_id = $1 AND pubkey_hex = $3
             AND received_at > GREATEST(COALESCE($4::timestamptz, 'infinity'), $6::timestamptz)
-            AND channel_id IS NOT NULL AND event_kind = ANY($5)
+            AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
+            AND event_kind = ANY($5)
         ORDER BY received_at DESC, event_id LIMIT $7
     ) m
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
@@ -141,7 +142,8 @@ fn mentions_sql() -> String {
         SELECT event_id, event_created_at, channel_id, root_id, received_at, read_at
         FROM event_mentions
         WHERE community_id = $1 AND pubkey_hex = $3 AND received_at > $5::timestamptz
-            AND channel_id IS NOT NULL AND event_kind = ANY($6)
+            AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
+            AND event_kind = ANY($6)
             AND received_at <= COALESCE($7::timestamptz, 'infinity')
             AND ($7::timestamptz IS NULL OR received_at < $7 OR event_id > $8)
         ORDER BY received_at DESC, event_id LIMIT $10
@@ -166,7 +168,8 @@ fn mentions_sql() -> String {
 /// bound: where the next page continues, whatever the page returned.
 const MENTIONS_SCANNED: &str = r#"SELECT received_at, event_id FROM event_mentions
     WHERE community_id = $1 AND pubkey_hex = $2 AND received_at > $3::timestamptz
-        AND channel_id IS NOT NULL AND event_kind = ANY($4)
+        AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
+        AND event_kind = ANY($4)
         AND received_at <= COALESCE($5::timestamptz, 'infinity')
         AND ($5::timestamptz IS NULL OR received_at < $5 OR event_id > $6)
     ORDER BY received_at DESC, event_id OFFSET $7 LIMIT 1"#;

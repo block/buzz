@@ -14,7 +14,7 @@ publish = false
 # dev-dependency feeds every target of its own package: with these harnesses
 # under buzz-relay, `cargo nextest archive -p buzz-relay` had to build the
 # whole mesh-llm + skippy + rmcp tree before it could compile a single relay
-# unit test. That is what pushed the Desktop E2E Relay job past its 30 minute
+# unit test. That is what pushed the Relay Test Artifacts job past its 30 minute
 # budget. None of the harnesses reference `buzz_relay::` — they drive the
 # relay as an external process — so nothing is lost by isolating them.
 [lib]

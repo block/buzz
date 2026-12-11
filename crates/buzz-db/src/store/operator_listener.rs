@@ -315,7 +315,7 @@ pub async fn load_deliverable_event(
                WHERE rm.community_id = $3 AND rm.pubkey IN ( \
                    SELECT encode(p.pubkey, 'hex') FROM principals p \
                    WHERE $7 OR p.pubkey = $2))) \
-           AND (e.channel_id IS NULL OR EXISTS ( \
+           AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid OR EXISTS ( \
                SELECT 1 FROM channels c \
                WHERE c.community_id = e.community_id AND c.id = e.channel_id \
                  AND c.deleted_at IS NULL \

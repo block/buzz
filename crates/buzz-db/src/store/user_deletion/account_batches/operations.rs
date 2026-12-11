@@ -79,9 +79,8 @@ const fn clear(
 // Only directly authored personal-state kinds. Shared emoji sets/entries,
 // profile events, DM commands and relay-signed membership snapshots are not
 // personal settings. Include soft-deleted revisions: they still hold payloads.
-macro_rules! personal_events {
-    () => { "pubkey=decode($2,'hex') AND kind IN (3,10000,10001,10002,10003,10030,30000,30003,30315,30078)" };
-}
+// The selector itself lives in `event_kinds` (`personal_events!`) so profile
+// cleanup can rerun exactly the same text.
 macro_rules! personal_event_copy {
     () => {
         concat!(
@@ -132,6 +131,42 @@ pub(super) const OPERATIONS: &[Operation] = &[
         "created_at=($3->>'created_at')::timestamptz AND id=decode($3->>'id','hex')"),
 ];
 
+/// Whether any community row account cleanup changes remains for any of
+/// `targets` (hex keys). Profile cleanup runs this before removing a user.
+/// It reuses every [`OPERATIONS`] selector, binding all keys in one query
+/// instead of one query per key and operation.
+pub(in crate::store::user_deletion) async fn remains(
+    conn: &mut sqlx::PgConnection,
+    community: uuid::Uuid,
+    targets: &[String],
+) -> crate::Result<bool> {
+    // scope-lint: manual: every EXISTS filters its table by community_id = $1
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(remaining_sql()))
+        .bind(community)
+        .bind(targets)
+        .fetch_one(conn)
+        .await?)
+}
+
+/// One `EXISTS` per operation, with the selector's single key `$2` replaced
+/// by each element of the `$2` key array.
+fn remaining_sql() -> String {
+    let checks: Vec<String> = OPERATIONS
+        .iter()
+        .map(|op| {
+            format!(
+                "EXISTS(SELECT 1 FROM {} CROSS JOIN unnest($2::text[]) AS deletion_targets(target_key) \
+                 WHERE {}.community_id=$1 AND ({}))",
+                op.table,
+                op.table,
+                op.selector.replace("$2", "deletion_targets.target_key")
+            )
+        })
+        .collect();
+    // scope-lint: manual: each joined EXISTS filters its table by community_id = $1
+    format!("SELECT {}", checks.join(" OR "))
+}
+
 // No community invocation ever executes these deployment-global selectors.
 pub(super) const GLOBAL_OPERATIONS: &[Operation] = &[
     delete("relay_operators", "pubkey=decode($2,'hex')", BYTE_KEY, BYTE_MATCH),
@@ -140,3 +175,18 @@ pub(super) const GLOBAL_OPERATIONS: &[Operation] = &[
         "listener_pubkey=decode($3->>'listener_pubkey','hex') AND target_pubkey=decode($3->>'target_pubkey','hex')"),
     delete("product_feedback", "submitter_pubkey=decode($2,'hex')", ID_KEY, ID_MATCH),
 ];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn remaining_sql_binds_only_community_and_keys() {
+        let sql = super::remaining_sql();
+        for placeholder in ["$3", "$4", "$5"] {
+            assert!(!sql.contains(placeholder), "{placeholder} in {sql}");
+        }
+        assert_eq!(
+            sql.matches("EXISTS(SELECT 1 FROM ").count(),
+            super::OPERATIONS.len()
+        );
+    }
+}

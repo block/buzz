@@ -13,8 +13,7 @@ buzz-core = { workspace = true, features = ["http-client"] }
 buzz-ws-client = { workspace = true }
 nostr = { workspace = true }
 tokio = { workspace = true }
-# Native roots let tests reach a relay whose certificate the OS trusts.
-tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
