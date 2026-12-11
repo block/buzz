@@ -44,6 +44,10 @@ CREATE TABLE channels (
     auto_join       BOOLEAN NOT NULL DEFAULT false,
     -- Only owners and admins may add people; nobody may join on their own.
     admin_adds      BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Set when the channel's access policy (visibility, TTL, unlisted) changes
+    -- or the channel is deleted. Artifact sync reads the newest value over the
+    -- community's channels as its recovery boundary. NULL: never changed.
+    artifact_policy_modified_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, id),
     CONSTRAINT chk_channels_id_not_nil CHECK (id <> '00000000-0000-0000-0000-000000000000'::uuid)
 );
@@ -86,3 +90,8 @@ CREATE UNIQUE INDEX idx_channels_group_name ON channels (community_id, lower(nam
 CREATE INDEX idx_channels_auto_join ON channels (community_id)
     WHERE auto_join AND NOT admin_adds AND channel_type = 'stream'
       AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL;
+-- Newest policy change per community, read once per incremental artifact sync
+-- request (Db::artifact_sync_boundary). Partial, so it holds only channels whose
+-- policy changed. Created by migration 20261210220016.
+CREATE INDEX idx_channels_artifact_policy ON channels (community_id, artifact_policy_modified_at)
+    WHERE artifact_policy_modified_at IS NOT NULL;

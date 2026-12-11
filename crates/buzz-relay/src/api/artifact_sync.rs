@@ -157,7 +157,7 @@ async fn execute(
     }
     let (now, policy) = state
         .db
-        .artifact_sync_boundary(Scope::Home(tenant.community()))
+        .artifact_sync_boundary(Scope::Community(tenant.community()))
         .await
         .map_err(db_error)?;
     if request.action.as_deref() == Some("current") {
@@ -318,7 +318,7 @@ async fn execute(
     }
     let (_, final_policy) = state
         .db
-        .artifact_sync_boundary(Scope::Home(tenant.community()))
+        .artifact_sync_boundary(Scope::Community(tenant.community()))
         .await
         .map_err(db_error)?;
     if final_policy != token.policy {

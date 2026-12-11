@@ -251,13 +251,20 @@ impl Db {
     }
 
     /// Bind `issuers` to each of `communities` that is still active and still
-    /// has no binding, in one statement. Takes each community's shared deletion
-    /// lock first, so a community whose deletion has started is skipped rather
-    /// than aborting the batch. The community rows are then locked, as
-    /// [`Db::bind_nip_fi_issuers`] does, so an operator bind that commits after
-    /// the caller listed the community wins and the default is not added
-    /// beside it. Required communities need explicit operator repair and are
-    /// never rebound by this bulk backfill. Returns the number of new rows.
+    /// has no binding, one transaction per community, in community-id order.
+    /// Each transaction takes the community's shared deletion lock first, so a
+    /// community whose deletion has started is skipped rather than aborting the
+    /// run. It then locks the community row, as [`Db::bind_nip_fi_issuers`]
+    /// does, so an operator bind that commits after the caller listed the
+    /// community wins and the default is not added beside it. Required
+    /// communities need explicit operator repair and are never rebound by this
+    /// bulk backfill.
+    ///
+    /// No transaction touches more than one community. Each step is
+    /// idempotent: a community that already has a binding gets none. A failure
+    /// returns its error and leaves the communities before it bound, so the
+    /// retry is to run the backfill again, which skips them. Returns the number
+    /// of new rows.
     ///
     /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "bind_nip_fi_issuers_to_active", system = "postgresql")]
@@ -271,47 +278,56 @@ impl Db {
         if communities.is_empty() || issuers.is_empty() {
             return Ok(0);
         }
-        let ids: Vec<uuid::Uuid> = communities.iter().map(|id| *id.as_uuid()).collect();
-        // Lock in community-id order; `Uuid` and Postgres `uuid` both order bytewise.
         let mut sorted = communities.to_vec();
         sorted.sort_unstable();
-        let lock_keys: Vec<String> = sorted
-            .into_iter()
-            .map(crate::deletion::community_deletion_lock_key)
-            .collect();
+        sorted.dedup();
+        let mut inserted = 0;
+        for community in sorted {
+            inserted += self
+                .bind_nip_fi_issuers_to_one_active(community, issuers)
+                .await?;
+        }
+        Ok(inserted)
+    }
+
+    /// One community's step of [`Db::bind_nip_fi_issuers_to_active`].
+    async fn bind_nip_fi_issuers_to_one_active(
+        &self,
+        community: CommunityId,
+        issuers: &[String],
+    ) -> Result<u64> {
         let connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
         let mut tx = Transaction::begin(connection, None).await?;
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock_shared(hashtextextended(key, 0)) \
-             FROM unnest($1::text[]) WITH ORDINALITY AS k(key, ord) ORDER BY ord",
-        )
-        .bind(&lock_keys)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("SELECT 1 FROM communities WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
-            .bind(&ids)
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+            .bind(crate::deletion::community_deletion_lock_key(community))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT 1 FROM communities WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(community.as_uuid())
             .execute(&mut *tx)
             .await?;
         let inserted = sqlx::query(
             r#"
             INSERT INTO community_nip_fi_issuers (community_id, issuer)
-            SELECT c.id, issuer
-            FROM communities c CROSS JOIN unnest($2::text[]) AS issuer
-            WHERE c.id = ANY($1)
-              AND c.deletion_state = 'active'
-              AND c.deleted_at IS NULL
-              AND NOT c.requires_nip_fi
+            SELECT $1, issuer FROM unnest($2::text[]) AS issuer
+            WHERE EXISTS (
+                      SELECT 1 FROM communities c
+                      WHERE c.id = $1
+                        AND c.deletion_state = 'active'
+                        AND c.deleted_at IS NULL
+                        AND NOT c.requires_nip_fi
+                  )
               AND NOT EXISTS (
-                  SELECT 1 FROM community_nip_fi_issuers b WHERE b.community_id = c.id
+                  SELECT 1 FROM community_nip_fi_issuers b WHERE b.community_id = $1
               )
             ON CONFLICT DO NOTHING
             "#,
         )
-        .bind(&ids)
+        .bind(community.as_uuid())
         .bind(issuers)
         .execute(&mut *tx)
         .await?
@@ -499,6 +515,74 @@ mod postgres_tests {
             1
         );
         assert_eq!(bound(&db, &control_host).await, Some(issuers()));
+    }
+
+    /// The bulk bind commits one community per transaction. A run cut off
+    /// while it waits on the second community leaves the first bound and the
+    /// rest untouched; running it again binds the rest and skips the first, and
+    /// a third run changes nothing.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn bind_to_active_commits_each_community_alone_and_a_rerun_finishes() {
+        let db = setup_db().await;
+        let mut seeded = Vec::new();
+        for prefix in ["first", "second", "third"] {
+            let host = unique_host(prefix);
+            let id = db
+                .ensure_configured_community(Scope::Fleet, &host)
+                .await
+                .expect("seed")
+                .id;
+            seeded.push((id, host));
+        }
+        seeded.sort_by_key(|(id, _)| *id);
+        let ids: Vec<_> = seeded.iter().map(|(id, _)| *id).collect();
+
+        let mut blocker = db.pool.begin().await.expect("begin");
+        sqlx::query("SELECT 1 FROM communities WHERE id = $1 FOR UPDATE")
+            .bind(ids[1].as_uuid())
+            .execute(&mut *blocker)
+            .await
+            .expect("hold the second community");
+        let run = {
+            let db = db.clone();
+            let ids = ids.clone();
+            tokio::spawn(async move {
+                db.bind_nip_fi_issuers_to_active(Scope::Fleet, &ids, &issuers())
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while bound(&db, &seeded[0].1).await != Some(issuers()) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the first community commits while the second is held");
+        assert!(!run.is_finished(), "the run waits on the second community");
+        assert_eq!(bound(&db, &seeded[1].1).await, Some(vec![]));
+        assert_eq!(bound(&db, &seeded[2].1).await, Some(vec![]));
+
+        run.abort();
+        let _ = run.await;
+        blocker.rollback().await.expect("release");
+
+        assert_eq!(
+            db.bind_nip_fi_issuers_to_active(Scope::Fleet, &ids, &issuers())
+                .await
+                .expect("rerun"),
+            2,
+            "the rerun binds the two left and skips the first"
+        );
+        assert_eq!(
+            db.bind_nip_fi_issuers_to_active(Scope::Fleet, &ids, &issuers())
+                .await
+                .expect("duplicate run"),
+            0
+        );
+        for (_, host) in &seeded {
+            assert_eq!(bound(&db, host).await, Some(issuers()));
+        }
     }
 
     #[tokio::test]

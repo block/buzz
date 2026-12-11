@@ -1556,9 +1556,26 @@ async fn update_channel_on(
         }
     }
 
+    // The current name is what a visibility or unlisted change that
+    // [`LISTED_NAME_INDEX`] refuses would have listed.
+    let (policy_changed, current_name) = if updates.visibility.is_some()
+        || updates.ttl_seconds.is_some()
+        || updates.unlisted.is_some()
+    {
+        sqlx::query_as::<_,(bool, String)>("SELECT (($3::text IS NOT NULL AND visibility::text IS DISTINCT FROM $3) OR ($4 AND ttl_seconds IS DISTINCT FROM $5::int) OR ($6::bool IS NOT NULL AND unlisted IS DISTINCT FROM $6)), name FROM channels WHERE community_id=$1 AND id=$2")
+            .bind(community_id.as_uuid()).bind(channel_id).bind(updates.visibility.as_deref())
+            .bind(updates.ttl_seconds.is_some()).bind(updates.ttl_seconds.flatten()).bind(updates.unlisted)
+            .fetch_one(tx.conn()).await
+            .map(|(changed, name)| (changed, Some(name)))?
+    } else {
+        (false, None)
+    };
+
     // One static statement. A `None` field binds NULL and keeps the column
     // (`COALESCE`); no field can be set to NULL, except through the TTL flag,
-    // which sets or clears the TTL and resets its deadline from now.
+    // which sets or clears the TTL and resets its deadline from now. The
+    // artifact-sync recovery marker lives on the channel row, so a policy
+    // change and its marker are one statement on one channel.
     let ttl_set = updates.ttl_seconds.is_some();
     let ttl_seconds = updates.ttl_seconds.flatten();
     let q = sqlx::query(
@@ -1574,6 +1591,8 @@ async fn update_channel_on(
          ttl_deadline = CASE WHEN $8 THEN NOW() + $9::int * INTERVAL '1 second' \
                              ELSE ttl_deadline END, \
          labels = COALESCE($10::text[], labels), \
+         artifact_policy_modified_at = CASE WHEN $13 THEN clock_timestamp() \
+                                            ELSE artifact_policy_modified_at END, \
          updated_at = NOW() \
          WHERE community_id = $11 AND id = $12 AND deleted_at IS NULL",
     )
@@ -1588,22 +1607,9 @@ async fn update_channel_on(
     .bind(ttl_seconds)
     .bind(updates.labels.as_ref())
     .bind(community_id.as_uuid())
-    .bind(channel_id);
+    .bind(channel_id)
+    .bind(policy_changed);
 
-    // The current name is what a visibility or unlisted change that
-    // [`LISTED_NAME_INDEX`] refuses would have listed.
-    let (policy_changed, current_name) = if updates.visibility.is_some()
-        || updates.ttl_seconds.is_some()
-        || updates.unlisted.is_some()
-    {
-        sqlx::query_as::<_,(bool, String)>("SELECT (($3::text IS NOT NULL AND visibility::text IS DISTINCT FROM $3) OR ($4 AND ttl_seconds IS DISTINCT FROM $5::int) OR ($6::bool IS NOT NULL AND unlisted IS DISTINCT FROM $6)), name FROM channels WHERE community_id=$1 AND id=$2")
-            .bind(community_id.as_uuid()).bind(channel_id).bind(updates.visibility.as_deref())
-            .bind(updates.ttl_seconds.is_some()).bind(updates.ttl_seconds.flatten()).bind(updates.unlisted)
-            .fetch_one(tx.conn()).await
-            .map(|(changed, name)| (changed, Some(name)))?
-    } else {
-        (false, None)
-    };
     let result = q
         .execute(tx.conn())
         .await
@@ -1612,14 +1618,28 @@ async fn update_channel_on(
         return Err(DbError::ChannelNotFound(channel_id));
     }
     if policy_changed {
-        sqlx::query(
-            "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() \
-             WHERE id=$1 AND deletion_state = 'active'",
-        )
-        .bind(community_id.as_uuid())
-        .execute(tx.conn())
-        .await?;
+        stamp_community_policy_marker(tx.conn(), community_id).await?;
     }
+    Ok(())
+}
+
+/// Stamps the community's artifact-sync recovery marker, last in the channel
+/// transaction. This is a cross-scope write that stays for one release: a
+/// relay from before the channel marker reads only this column, and it could
+/// issue a checkpoint later than a channel-only write and then never show its
+/// client the policy change. The contract release stops this write, and a
+/// later one drops the column.
+pub(super) async fn stamp_community_policy_marker(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() \
+         WHERE id=$1 AND deletion_state = 'active'",
+    )
+    .bind(community_id.as_uuid())
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -2098,18 +2118,17 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
     }
     let channel_id = w.channel_id;
     let community_id = w.tx.community();
-    sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .execute(w.tx.conn())
-        .await?;
+    // A delete ends every reader's access, so it stamps the artifact-sync
+    // recovery marker on the channel row in the same statement.
     sqlx::query(
-        "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() \
-         WHERE id=$1 AND deletion_state = 'active'",
+        "UPDATE channels SET deleted_at = NOW(), artifact_policy_modified_at = clock_timestamp() \
+         WHERE community_id = $1 AND id = $2",
     )
     .bind(community_id.as_uuid())
+    .bind(channel_id)
     .execute(w.tx.conn())
     .await?;
+    stamp_community_policy_marker(w.tx.conn(), community_id).await?;
     Ok(())
 }
 
