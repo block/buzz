@@ -985,6 +985,30 @@ async fn type_page_tests_the_head_type_not_revision_tags() {
     assert_reads_heads_not_revision_tags(&plan);
 }
 
+/// An artifact page or count runs with a 2 s deadline and without JIT,
+/// whose compile time a short read cannot amortize.
+/// Mutation: drop `jit = off` from the query settings → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifact_query_settings_bound_the_statement_and_turn_off_jit() {
+    let f = Fixture::new().await;
+    let mut tx = f.db.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL jit = on")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql(super::artifact_query::QUERY_SETTINGS_SQL)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut settings = vec![];
+    for name in ["SHOW jit", "SHOW statement_timeout"] {
+        let value: String = sqlx::query_scalar(name).fetch_one(&mut *tx).await.unwrap();
+        settings.push(value);
+    }
+    assert_eq!(settings, ["off", "2s"]);
+}
+
 /// Accept a `buzz.task` and `edits` updates of it; return its head id.
 async fn edited_task(f: &Fixture, edits: usize) -> nostr::EventId {
     let d = Uuid::new_v4();

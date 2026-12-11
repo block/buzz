@@ -13,6 +13,12 @@ use uuid::Uuid;
 const EVENT_COLUMNS: &str =
     "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id FROM events e ";
 
+// A page or count is a short read that cannot amortize LLVM compilation: a
+// large plan cost turns on JIT, which can compile for most of the deadline
+// before the plan reads a row.
+pub(super) const QUERY_SETTINGS_SQL: &str =
+    "SET LOCAL statement_timeout = '2s'; SET LOCAL jit = off";
+
 /// A relay-asserted summary of one accepted revision.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -372,9 +378,7 @@ impl Db {
         let community = scope.community_key()?;
         let connection = read_connection(self).await?;
         let mut tx = sqlx::Transaction::begin(connection, None).await?;
-        sqlx::query("SET LOCAL statement_timeout='2s'")
-            .execute(&mut *tx)
-            .await?;
+        sqlx::raw_sql(QUERY_SETTINGS_SQL).execute(&mut *tx).await?;
         if count {
             // scope-lint: manual: predicates() -> push_scope() starts WHERE e.community_id = bind
             let mut qb = QueryBuilder::<Postgres>::new("SELECT count(*) AS count FROM events e ");
