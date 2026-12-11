@@ -17,7 +17,7 @@ impl Operation {
         match self.table {
             "api_tokens" | "relay_invites" | "product_feedback" | "push_wake_outbox" | "operator_listener_outbox" => ("id", "id>($3->>'id')::uuid"),
             "events" => ("created_at,id", "(created_at,id)>(($3->>'created_at')::timestamptz,decode($3->>'id','hex'))"),
-            "event_mentions" => ("pubkey_hex,event_id", "(pubkey_hex,event_id)>($3->>'pubkey_hex',decode($3->>'event_id','hex'))"),
+            "event_mentions" | "event_channel_mentions" => ("pubkey_hex,event_id", "(pubkey_hex,event_id)>($3->>'pubkey_hex',decode($3->>'event_id','hex'))"),
             "push_match_queue" => ("event_id", "event_id>decode($3->>'event_id','hex')"),
             "operator_listener_pubkeys" => ("listener_pubkey,target_pubkey", "(listener_pubkey,target_pubkey)>(decode($3->>'listener_pubkey','hex'),decode($3->>'target_pubkey','hex'))"),
             "channel_members" => ("channel_id,pubkey", "(channel_id,pubkey)>(($3->>'channel_id')::uuid,decode($3->>'pubkey','hex'))"),
@@ -119,6 +119,9 @@ pub(super) const OPERATIONS: &[Operation] = &[
     clear("pubkey_allowlist", "clear_added_by", "added_by=decode($2,'hex') AND pubkey<>decode($2,'hex')", BYTE_KEY, BYTE_MATCH, "UPDATE pubkey_allowlist SET added_by=NULL"),
     clear("archived_identities", "clear_replaced_by", "replaced_by=$2", TEXT_KEY, TEXT_MATCH, "UPDATE archived_identities SET replaced_by=NULL"),
     // Copies before their source, so interruption never loses attribution.
+    delete("event_channel_mentions", "pubkey_hex=$2",
+        "jsonb_build_object('pubkey_hex',pubkey_hex,'event_id',encode(event_id,'hex'))",
+        "pubkey_hex=$3->>'pubkey_hex' AND event_id=decode($3->>'event_id','hex')"),
     delete("event_mentions", personal_event_copy!(),
         "jsonb_build_object('pubkey_hex',pubkey_hex,'event_id',encode(event_id,'hex'))",
         "pubkey_hex=$3->>'pubkey_hex' AND event_id=decode($3->>'event_id','hex')"),

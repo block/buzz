@@ -632,3 +632,45 @@ async fn known_canvas_target_uses_canonical_replacement_lock() {
     assert_eq!(result.2, [true]);
     assert_eq!(counts(&db, community, &id).await.1, 0);
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn deleting_message_removes_channel_audience_only_in_its_tenant() {
+    let (db, community, channel) = fixture().await;
+    let (other, other_channel) = tenant(&db.pool).await;
+    let message = event(9, JAN, vec![]);
+    for (tenant, room) in [(community, channel), (other, other_channel)] {
+        seed(&db, tenant, &message, room).await;
+        sqlx::query("INSERT INTO event_channel_mentions (community_id,pubkey_hex,event_id,channel_id,event_created_at,received_at,audience) VALUES ($1,$2,$3,$4,$5,now(),'people')")
+            .bind(tenant.as_uuid()).bind("11".repeat(32)).bind(message.id.as_bytes().as_slice())
+            .bind(room).bind(timestamp(&message)).execute(&db.pool).await.unwrap();
+    }
+    db.insert_deletion_event(
+        Scope::Home(community),
+        &event(5, JAN + 1, vec![]),
+        None,
+        &[target(&message)],
+        &Keys::generate(),
+    )
+    .await
+    .unwrap();
+    for (tenant, expected) in [(community, 0_i64), (other, 1_i64)] {
+        let rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM event_channel_mentions WHERE community_id=$1")
+                .bind(tenant.as_uuid())
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, expected);
+    }
+    db.soft_delete_channel(Scope::Channel(other, other_channel))
+        .await
+        .unwrap();
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM event_channel_mentions WHERE community_id=$1")
+            .bind(other.as_uuid())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+}

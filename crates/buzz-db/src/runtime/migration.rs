@@ -1585,6 +1585,7 @@ mod postgres_tests {
             "personal_read_accounts",
             "personal_read_frontiers",
             "event_mentions",
+            "event_channel_mentions",
             "workflow_runs",
             "workflow_approvals",
             "scheduled_workflow_fires",

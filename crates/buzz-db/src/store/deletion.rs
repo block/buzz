@@ -116,6 +116,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "channels",
     "community_bans",
     "community_nip_fi_issuers",
+    "event_channel_mentions",
     "event_mentions",
     "events",
     "git_grants",
@@ -234,6 +235,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "thread_metadata",
     "moderation_actions",
     "workflows",
+    "event_channel_mentions",
     "event_mentions",
     "reactions",
     "push_match_queue",
@@ -12298,6 +12300,42 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             drift.contains("(missing=, unknown=delivery_log,subscriptions)"),
             "{drift}"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn channel_mention_evidence_is_fenced_and_purged() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let mut tx = crate::begin_community_write_transaction(
+            &db.pool,
+            community,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO event_channel_mentions (community_id,pubkey_hex,event_id,channel_id,event_created_at,received_at,audience) VALUES ($1,$2,$3,$4,now(),now(),'people')")
+            .bind(community.as_uuid()).bind("11".repeat(32)).bind(vec![1_u8;32])
+            .bind(Uuid::new_v4()).execute(tx.conn()).await.unwrap();
+        tx.commit().await.unwrap();
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        assert!(crate::begin_community_write_transaction(
+            &db.pool,
+            community,
+            crate::observability::WriterOperation::EventWrite
+        )
+        .await
+        .is_err());
+        let deleted = store.purge_postgres(&token).await.unwrap();
+        assert_eq!(deleted.get("event_channel_mentions"), Some(&1));
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM event_channel_mentions WHERE community_id=$1")
+                .bind(community.as_uuid())
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0);
     }
 
     /// Report-backed staff actions FK `moderation_reports`, and outbox rows FK

@@ -457,3 +457,28 @@ async fn frozen_scope_without_any_community_still_cleans_global_records() {
         0
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn account_deletion_removes_only_its_channel_recipient_evidence() {
+    let f = Fixture::new().await;
+    for (community, recipient) in [
+        (f.options.community, TARGET),
+        (f.options.community, OTHER_KEY),
+        (f.other, TARGET),
+    ] {
+        sqlx::query("INSERT INTO event_channel_mentions (community_id,pubkey_hex,event_id,channel_id,event_created_at,received_at,audience) VALUES ($1,$2,$3,$4,now(),now(),'people')")
+            .bind(community).bind(recipient).bind(vec![1_u8;32]).bind(uuid::Uuid::new_v4())
+            .execute(&f.pool).await.unwrap();
+    }
+    f.run(ExecutionMode::Delete, &mut Vec::new()).await.unwrap();
+    let rows: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT community_id,pubkey_hex FROM event_channel_mentions ORDER BY pubkey_hex",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&(f.options.community, OTHER_KEY.to_owned())));
+    assert!(rows.contains(&(f.other, TARGET.to_owned())));
+}

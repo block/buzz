@@ -69,6 +69,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/personal_read_frontiers.sql
 \i tables/public/events.sql
 \i tables/public/event_mentions.sql
+\i tables/public/event_channel_mentions.sql
 \i tables/public/workflows.sql
 \i tables/public/workflow_runs.sql
 \i tables/public/workflow_approvals.sql

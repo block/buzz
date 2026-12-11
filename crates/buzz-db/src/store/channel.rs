@@ -2098,6 +2098,11 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
     }
     let channel_id = w.channel_id;
     let community_id = w.tx.community();
+    sqlx::query("DELETE FROM event_channel_mentions WHERE community_id = $1 AND channel_id = $2")
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .execute(w.tx.conn())
+        .await?;
     sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
         .bind(community_id.as_uuid())
         .bind(channel_id)
