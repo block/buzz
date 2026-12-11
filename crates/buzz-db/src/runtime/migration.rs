@@ -53,8 +53,9 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
     // Tenant tables (0106, 0107, 0117, 20261209170202), operator-global NIP-FI disconnect
-    // tables indexed by 0117 (0114), and upload lease attribution (0111).
-    for version in [106, 107, 111, 114, 117, 20261209170202] {
+    // tables indexed by 0117 (0114), upload lease attribution (0111) and the
+    // outbox (20261209165600).
+    for version in [106, 107, 111, 114, 117, 20261209165600, 20261209170202] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1581,6 +1582,7 @@ mod postgres_tests {
             "search_index_generations",
             "nip_fi_command_replays",
             "nip_fi_disconnects",
+            "outbox",
             "scheduled_sends",
             "backfills",
             "backfill_audit",
@@ -2668,7 +2670,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,git_grants,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
+                "(missing=channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2729,7 +2731,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,git_grants,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
+                "(missing=channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );
