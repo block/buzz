@@ -180,9 +180,10 @@ async fn walks_every_event_through_the_bound_in_bounded_batches_and_changes_noth
 
     // The bound is a key fence, not a snapshot. An event written after
     // start in the lower-sorting community is inside it and gets walked; one
-    // in the bound's community is past it and does not.
+    // in the bound's community is past it and does not. The event past the
+    // fence has a 16-byte ID, so validation fails if it scans past the bound.
     event(&pool, a, 0, &random_id()).await;
-    event(&pool, b, 0, &random_id()).await;
+    event(&pool, b, 0, Uuid::new_v4().as_bytes()).await;
     let before = snapshot(&pool).await;
 
     assert_eq!(
