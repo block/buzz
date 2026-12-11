@@ -149,7 +149,7 @@ async fn an_operator_sets_an_agents_rate_tier_for_every_relay_instance() {
     );
     assert_eq!(
         agent_tier::agent_messages_per_min(&state_b, &agent).await,
-        limits.agent_elevated_messages_per_min
+        Ok(limits.agent_elevated_messages_per_min)
     );
 
     let reset = Some(json!({"tier": "standard"}));
@@ -161,6 +161,6 @@ async fn an_operator_sets_an_agents_rate_tier_for_every_relay_instance() {
     );
     assert_eq!(
         agent_tier::agent_messages_per_min(&state_a, &agent).await,
-        limits.agent_standard_messages_per_min
+        Ok(limits.agent_standard_messages_per_min)
     );
 }
