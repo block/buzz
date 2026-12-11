@@ -52,7 +52,7 @@ backdated, and the newest list the authority signed is simply the truth.
 | Kind | Name | Signer | Purpose |
 |------|------|--------|---------|
 | `9007` | Create group | creator | Gains a `membership_authority` tag |
-| `39000` | Group metadata | relay | Gains a `membership_authority` tag |
+| `39000` | Group metadata | relay | Gains `membership_authority` and `community` tags |
 | `39002` | Group members | **authority** | The member list, signed by the authority instead of the relay |
 | `9000`, `9001`, `9021`, `9022` | Put user, remove user, join, leave | requester | Become requests the relay stores but doesn't apply |
 | `9023` | Request decision | authority | Approves or declines a pending request |
@@ -85,7 +85,8 @@ out which key to trust:
   "tags": [
     ["d", "<channel id>"],
     ["name", "..."],
-    ["membership_authority", "<authority pubkey>"]
+    ["membership_authority", "<authority pubkey>"],
+    ["community", "<community UUID>"]
     // ...the usual group metadata tags
   ]
 }
@@ -110,7 +111,7 @@ one for this channel.
     ["d", "<channel id>"],
     ["t", "<channel type>"],
     ["P", "<creator pubkey>"],
-    ["community", "<community id>"],
+    ["community", "<community UUID>"],
     ["valid_until", "1770076400"],
     ["p", "<member pubkey>", "owner"],
     ["p", "<member pubkey>", "admin"],
@@ -127,8 +128,12 @@ one for this channel.
   channels. Label `t` tags are left off, because labels can change without
   the authority, and the relay can't re-sign the authority's list to
   follow them. Find these channels by label through kind:39000.
-- `community` binds the list to one community, so it can't be replayed into
-  another one on the same relay or a different relay.
+- `community` is the UUID of the community the channel belongs to, the same
+  value [NIP-GG](NIP-GG.md)'s `community` tag carries. It binds the list to
+  one community, so it can't be replayed into another one on the same relay
+  or a different relay. The relay repeats it on the channel's kind:39000 as
+  `["community", "<community UUID>"]`, which is how the authority learns it
+  when the channel is created.
 - Each `p` tag is one member, and its third element, the role, is
   required: `owner`, `admin`, `member`, `guest` or `bot`. Roles never come
   from channel settings such as `join_role`, so every reader gets the same
@@ -168,6 +173,7 @@ only when all of these hold:
    rejects the whole list and changes nothing.
 5. Its `created_at` is no more than 10 minutes ahead of the relay's clock,
    so one far-future list can't lock out every list after it.
+6. It names at least one `owner`.
 
 It MUST reject every other kind:39002 for the channel, from any signer.
 
@@ -197,8 +203,9 @@ anything else in the channel unless its own list makes it a member.
   that targets it. The authority changes membership only by publishing a
   newer list.
 
-- While a channel is archived, the relay accepts no new list or decision
-  and stores no new requests. Pending requests stay pending.
+- While a channel is archived, the relay stores no new requests and
+  accepts no decisions, and pending requests stay pending. It still accepts
+  new lists, so the authority can always remove someone.
 - When a channel is deleted, its pending requests go with it, and the relay
   stops serving its list.
 
@@ -227,7 +234,9 @@ is today. A request that passes is stored, and the relay answers `OK` true
 with a message that starts with `pending:`. That's not one of NIP-01's
 prefixes, so a client MUST read `true` here as "stored", not "applied". A
 relay MAY cap how many pending requests one key can have in a channel, and
-reject more with `rate-limited:`.
+reject more with `rate-limited:`. It MAY also drop requests that have been
+pending longer than it's willing to keep them; a dropped request is simply
+gone, neither approved nor declined.
 
 Leaving is a request too. That's deliberate: the list might mirror some
 outside source, such as a company directory, and a self-leave the authority
