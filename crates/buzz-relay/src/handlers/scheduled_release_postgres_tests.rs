@@ -756,7 +756,8 @@ async fn an_agents_release_uses_its_rate_tier() {
     )
     .await
     .expect("raise the tier");
-    pass(state, due + 1).await;
+    // The deferral holds the schedule until the minute's quota resets.
+    pass(state, due + 61).await;
     assert_eq!(outcome(&b, &address).await, sent(&message));
     agent_tier::set(
         &state.redis_pool,
