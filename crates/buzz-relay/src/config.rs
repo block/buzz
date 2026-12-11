@@ -196,6 +196,9 @@ pub struct Config {
     /// `BUZZ_CLIENT_IP_HEADER`: the request header whose IP access lines log
     /// as `client_ip`. `None` logs only the TCP `peer_addr`.
     pub client_ip_header: Option<axum::http::HeaderName>,
+    /// Opt in to bounded, untrusted search query IDs/attempts in access logs.
+    /// Raw query text is never logged. `BUZZ_LOG_SEARCH_CORRELATION`, default false.
+    pub log_search_correlation: bool,
     /// Authentication provider configuration.
     pub auth: buzz_auth::AuthConfig,
     /// Whether REST API requests must present a valid token. Independent of
@@ -1696,6 +1699,7 @@ impl Config {
             max_frame_bytes,
             slow_client_grace_limit,
             client_ip_header,
+            log_search_correlation: parse_bool("BUZZ_LOG_SEARCH_CORRELATION", false)?,
             auth,
             require_auth_token,
             buzz_v1_enabled,
@@ -2681,6 +2685,32 @@ mod tests {
             Err(ConfigError::InvalidValue(ref message))
                 if message.contains("BUZZ_PARTITION_MANAGER_CREATE_ENABLED")
         ));
+    }
+
+    #[test]
+    fn search_correlation_logging_defaults_off_and_parses_strictly() {
+        let _guards = env_guards();
+        let name = "BUZZ_LOG_SEARCH_CORRELATION";
+        let previous = std::env::var_os(name);
+        std::env::remove_var(name);
+        let default = Config::from_env().unwrap();
+        std::env::set_var(name, "true");
+        let enabled = Config::from_env().unwrap();
+        std::env::set_var(name, "false");
+        let disabled = Config::from_env().unwrap();
+        std::env::set_var(name, "perhaps");
+        let invalid = Config::from_env();
+        if let Some(value) = previous {
+            std::env::set_var(name, value);
+        } else {
+            std::env::remove_var(name);
+        }
+        assert!(!default.log_search_correlation);
+        assert!(enabled.log_search_correlation);
+        assert!(!disabled.log_search_correlation);
+        assert!(
+            matches!(invalid, Err(ConfigError::InvalidValue(message)) if message.contains(name))
+        );
     }
 
     #[test]
