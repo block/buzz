@@ -126,19 +126,25 @@ Membership is fixed at accept time. A person who joins later is not addressed;
 a person who leaves later does not undo an alert they already got. Evidence a
 reader MAY use:
 
-- **Live events.** For an event it receives on a live subscription while it is
-  a member, a reader MAY treat its current membership as membership at accept
-  time.
-- **History.** For an event read later from history, a reader MUST NOT alert.
-  It MAY count the event as a channel-wide mention (for example in unread
-  counts) only when it has evidence it was a member at accept time, such as a
-  NIP-CL `kind:44100` notice adding it that is older than the event with no
-  later `kind:44101` removing it before the event. Without that evidence it
-  treats the event as an ordinary channel message.
+- **Live events.** For an event newly accepted by the relay and delivered on
+  a live subscription while the reader is a member, the reader MAY treat its
+  current membership as membership at accept time. Events a subscription
+  returns as its initial or reconnect replay are history, not live events.
+- **History.** For any other event, including one read during catch-up, a
+  reader MUST NOT alert. It MAY count the event as a channel-wide mention (for
+  example in unread counts) only when it has authoritative evidence tying its
+  membership to this event's acceptance, such as a relay-derived recipient
+  record (see [Relay behavior](#relay-behavior)). Comparing the `created_at` of
+  membership notices with the event's is not such evidence: `created_at` is
+  signed by the author and need not match accept time, and NIP-CL notices are
+  hints. Without authoritative evidence, the reader treats the event as an
+  ordinary channel message.
 
 Until a reader knows the channel's type, it MUST treat the channel as not
-eligible. It MAY re-evaluate the event once the type is known, under the
-history rule above.
+eligible. A live event that arrives before the type is known is therefore not
+alerted; once the type is known, the reader MAY re-evaluate it under the
+history rule above. This is deliberately conservative: it can miss an alert,
+but never alerts in a channel that is not eligible.
 
 ### What an addressed reader does
 
@@ -204,7 +210,9 @@ not part of the event.
 Push delivery, live mention delivery and relay activity for marked events,
 including how a client discovers support, selects only channel-wide mentions,
 recovers after reconnect and mutes them per channel, are left to a later
-extension. That extension MUST keep the accept-time membership rule above.
+extension. That extension MUST keep the accept-time membership rule above,
+and MUST define when a reader may alert for an event it fetches after a push
+wake, since the history rule above otherwise forbids that alert.
 
 ## Compatibility
 
