@@ -1372,7 +1372,7 @@ rate_limit!(
     "BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC",
     "buzz.relay.rate-limits.human-ws-events-per-sec",
     10,
-    "WebSocket events per second for each pubkey (humans and agents) in a community, shared across its connections; enforced as 5x this value per 5-second window."
+    "WebSocket events per second for each pubkey (humans and agents) in a community, shared across its connections; enforced as 5x this value per fixed 5-second window."
 );
 rate_limit!(
     HUMAN_API_CALLS_PER_MIN,
