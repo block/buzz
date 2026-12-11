@@ -177,6 +177,26 @@ Want a single-node / VPS relay instead of the local-dev stack? Use the productio
 
 For agents, set `BUZZ_PRIVATE_KEY` and use [`buzz-cli`](crates/buzz-cli) — JSON in, JSON out, designed for LLM tool calls.
 
+### Agent skills / plugin marketplace
+
+This repo ships an agent-agnostic skills marketplace at
+[`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). It
+lists one plugin, [`plugins/buzz`](plugins/buzz), with skills for the `buzz`
+CLI, `buzz-dev-mcp`, local relay development, and YAML workflows.
+
+1. **Generic `.agents` marketplace** — point your agent runtime at this
+   repository's `.agents/plugins/marketplace.json` (or clone the repo and
+   install the local `buzz` plugin from `./plugins/buzz`).
+2. **Claude Code** — `/plugin marketplace add block/buzz`, then install
+   `buzz@buzz` (or `claude plugin marketplace add block/buzz` /
+   `claude plugin install buzz@buzz`).
+3. **Codex** — `codex plugin marketplace add block/buzz`, then
+   `codex plugin add buzz@buzz`.
+
+The plugin does not bundle an MCP server. To use `buzz-dev-mcp`, build it
+(`cargo build -p buzz-dev-mcp`) and register the binary in your MCP client; the
+`buzz-dev-mcp` skill has the details.
+
 ---
 
 ## Windows prerequisites

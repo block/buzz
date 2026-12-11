@@ -1,0 +1,21 @@
+{
+  "name": "buzz",
+  "version": "0.1.0",
+  "description": "Agent skills for Buzz: the buzz CLI, buzz-dev-mcp developer tools, local relay development, and YAML workflows.",
+  "author": {
+    "name": "Block, Inc.",
+    "url": "https://block.xyz"
+  },
+  "homepage": "https://github.com/block/buzz",
+  "repository": "https://github.com/block/buzz",
+  "license": "Apache-2.0",
+  "keywords": [
+    "buzz",
+    "nostr",
+    "relay",
+    "agents",
+    "mcp",
+    "cli",
+    "workflows"
+  ]
+}
