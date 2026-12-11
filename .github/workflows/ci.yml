@@ -213,7 +213,7 @@ jobs:
 
   postgres-domain:
     name: PostgreSQL Domain
-    needs: [changes]
+    needs: [changes, relay-artifacts-domain]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
     uses: $/.github/workflows/_ci-relay.yml
     with:
