@@ -105,7 +105,8 @@ pub struct EventQuery {
     /// Restrict results to events that, for every `(name, values)` entry,
     /// have a tag whose name is `name` and whose first value is one of
     /// `values` (NIP-01 tag matching), before SQL `LIMIT`. Entries with no
-    /// values are ignored.
+    /// values are ignored. Directory `#m` manager filters use this path so
+    /// older reports remain discoverable behind newer nonmatching events.
     pub tag_values: Vec<(String, Vec<String>)>,
     /// Restrict results to events in any of these channels. By default,
     /// channel-less global events are retained so this can enforce a viewer's

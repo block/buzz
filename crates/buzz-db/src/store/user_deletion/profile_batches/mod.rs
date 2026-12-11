@@ -8,6 +8,8 @@ use sqlx::{Connection, PgConnection};
 use std::io::Write;
 use uuid::Uuid;
 
+#[cfg(test)]
+mod directory_postgres_tests;
 mod events;
 mod ownership;
 mod plan;
@@ -144,7 +146,7 @@ impl UserDeletionStore {
         let signer = if delete && plan.ops.iter().any(|o| o.snapshot.is_some()) {
             Some(
                 nostr::Keys::parse(relay_secret.ok_or_else(|| {
-                    invalid("archive snapshot replacement requires BUZZ_RELAY_PRIVATE_KEY")
+                    invalid("profile replacement requires BUZZ_RELAY_PRIVATE_KEY")
                 })?)
                 .map_err(|_| invalid("invalid relay signing key"))?,
             )
@@ -164,7 +166,7 @@ impl UserDeletionStore {
         for (index, op) in plan.ops.iter().enumerate() {
             if op.cost() > usize::from(options.batch_size) {
                 return Err(invalid(
-                    "archive replacement needs batch-size of at least 2",
+                    "profile replacement needs batch-size of at least 2",
                 ));
             }
             if count + op.cost() > usize::from(options.batch_size) {
@@ -229,6 +231,27 @@ impl UserDeletionStore {
                     crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
                 }
                 tx.commit().await?;
+                let directory_published = batch
+                    .iter()
+                    .filter(|op| {
+                        op.snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.action() == "detach_directory_manager")
+                    })
+                    .count();
+                let directory_deleted = batch
+                    .iter()
+                    .filter(|op| {
+                        op.table.name == "events"
+                            && op.key["kind"].as_u64()
+                                == Some(u64::from(buzz_core::kind::KIND_DIRECTORY_PROFILE))
+                            && op.snapshot.is_none()
+                    })
+                    .count();
+                metrics::counter!("buzz_directory_events_published_total")
+                    .increment(directory_published as u64);
+                metrics::counter!("buzz_directory_events_deleted_total")
+                    .increment(directory_deleted as u64);
                 for op in *batch {
                     if op.table.name == "users" {
                         let key = op.key["pubkey"]

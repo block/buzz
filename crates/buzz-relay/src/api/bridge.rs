@@ -8026,6 +8026,8 @@ pub(crate) mod postgres_tests {
             issuer: "https://issuer.test".to_owned(),
             label: Some("Example".to_owned()),
             refresh_seconds: 3600,
+            directory_fields: vec![],
+            directory_community_fields: Default::default(),
         }];
         advertised.config = Arc::new(config);
         let advertised = Arc::new(advertised);

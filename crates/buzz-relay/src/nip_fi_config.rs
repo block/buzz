@@ -142,6 +142,12 @@ pub(super) struct IssuerEnvConfig {
     /// Operator opt-in for output-only verified profiles.
     #[serde(default)]
     pub public_profile: bool,
+    /// Output-only directory vocabulary allowlist; empty publishes nothing.
+    #[serde(default)]
+    pub directory_fields: Vec<String>,
+    /// Host-specific directory allowlists; a nonempty map denies unlisted hosts.
+    #[serde(default)]
+    pub directory_community_fields: std::collections::BTreeMap<String, Vec<String>>,
     /// Public display label, never an issuer URI.
     pub public_issuer_label: Option<String>,
     /// Seconds between unchanged-name refreshes (default one hour).
@@ -450,10 +456,22 @@ impl NipFiRelayConfig {
                         && *label != &entry.issuer
                 })
                 .cloned();
+            if entry
+                .directory_fields
+                .iter()
+                .chain(entry.directory_community_fields.values().flatten())
+                .any(|name| !buzz_auth::nip_fi::directory::valid_field_name(name))
+            {
+                return Err(ConfigError::InvalidValue(
+                    "directory_fields contains an invalid vocabulary field".into(),
+                ));
+            }
             profile_policies.push(buzz_db::verified_profiles::ProfilePolicy {
                 issuer: entry.issuer.clone(),
                 label,
                 refresh_seconds: i64::from(refresh),
+                directory_fields: entry.directory_fields.clone(),
+                directory_community_fields: entry.directory_community_fields.clone(),
             });
             policies.push(policy);
             jwks_configs.push(jwks_config);
@@ -1245,6 +1263,27 @@ mod tests {
             "maximum_command_age_seconds": 30,
             "authorized_principals": ["admin@issuer.test"]
         })
+    }
+
+    #[test]
+    fn directory_allowlists_default_empty_and_reject_reserved_fields() {
+        let _guard = super::NIP_FI_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = EnvGuard::new(NIP_FI_VARS);
+        std::env::set_var("BUZZ_NIP_FI_MODE", "enforce");
+        std::env::set_var("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS", "3600");
+        set_issuers(serde_json::json!([valid_enforce_issuer()]).to_string());
+        let cfg = NipFiRelayConfig::from_env().unwrap();
+        assert!(cfg.profile_policies[0]
+            .directory_fields_for_host("relay.test")
+            .is_empty());
+        for invalid in ["p", "m", "d", "x--field"] {
+            let mut issuer = valid_enforce_issuer();
+            issuer["directory_fields"] = serde_json::json!([invalid]);
+            set_issuers(serde_json::json!([issuer]).to_string());
+            assert!(NipFiRelayConfig::from_env().is_err());
+        }
     }
 
     #[test]

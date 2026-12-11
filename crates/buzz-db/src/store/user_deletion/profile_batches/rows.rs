@@ -25,7 +25,7 @@ impl Operation {
     }
     pub fn description(&self) -> Value {
         json!({"table":self.table.name,"key":self.key,
-            "action":if self.snapshot.is_some() {"replace_archive_snapshot"} else {"delete"}})
+            "action":self.snapshot.as_ref().map_or("delete",events::Snapshot::action)})
     }
 }
 
@@ -40,6 +40,12 @@ pub(super) const HEADS: Table = Table {
     key: "jsonb_build_object('pubkey',t.pubkey)",
     identity: "pubkey=$2->>'pubkey'",
     selector: "t.pubkey=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k)",
+};
+pub(super) const DIRECTORY_HEADS: Table = Table {
+    name: "nip_fi_directory_heads",
+    key: HEADS.key,
+    identity: HEADS.identity,
+    selector: HEADS.selector,
 };
 pub(super) const ARCHIVES: Table = Table {
     name: "archived_identities",

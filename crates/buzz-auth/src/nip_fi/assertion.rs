@@ -131,6 +131,7 @@ pub enum ActorClass {
 pub struct VerifiedAssertion {
     identity: FederatedIdentity,
     profile_assertion: Option<super::public_profile::ProfileAssertion>,
+    directory_assertion: Option<super::directory::DirectoryClaim>,
     asserted_key: Option<PublicKey>,
     owner: Option<PublicKey>,
     actor_class: ActorClass,
@@ -166,6 +167,7 @@ impl VerifiedAssertion {
         Self {
             identity: FederatedIdentity { issuer, subject },
             profile_assertion: None,
+            directory_assertion: None,
             asserted_key,
             owner,
             actor_class,
@@ -188,6 +190,19 @@ impl VerifiedAssertion {
         value: Option<super::public_profile::ProfileAssertion>,
     ) -> Self {
         self.profile_assertion = value;
+        self
+    }
+
+    /// Optional output-only directory evidence; absent for agents and OAuth clients.
+    pub fn directory_assertion(&self) -> Option<&super::directory::DirectoryClaim> {
+        self.directory_assertion.as_ref()
+    }
+
+    pub(super) fn with_directory_assertion(
+        mut self,
+        value: Option<super::directory::DirectoryClaim>,
+    ) -> Self {
+        self.directory_assertion = value;
         self
     }
 
@@ -316,6 +331,7 @@ impl VerifiedAssertion {
             },
             asserted_key,
             profile_assertion: None,
+            directory_assertion: None,
             owner: None,
             actor_class: ActorClass::Person,
             capabilities: CanonicalCapabilities::from_pairs(vec![]),
@@ -332,6 +348,13 @@ impl VerifiedAssertion {
                 },
             },
         }
+    }
+
+    /// Test-only: attach independently validated output-only directory evidence.
+    #[must_use]
+    pub fn with_directory_for_test(mut self, claim: super::directory::DirectoryClaim) -> Self {
+        self.directory_assertion = Some(claim);
+        self
     }
 
     /// Test-only: the same assertion as an agent assertion owned by `owner`.

@@ -716,6 +716,16 @@ impl Db {
                  WHERE d.retain_until_secs <= $1 \
                    AND (NOT d.is_active OR (d.until_secs, d.until_nanos) <= ($1, $2)) \
                    AND NOT EXISTS ( \
+                       SELECT 1 FROM nip_fi_directory_heads h \
+                       JOIN communities c ON c.id = h.community_id \
+                       WHERE c.deletion_state <> 'tombstone' AND h.event IS NOT NULL \
+                         AND d.mode = 'enforce' AND h.issuer = d.issuer \
+                         AND h.pubkey = encode(d.target_pubkey, 'hex') \
+                         AND (d.revoke_through IS NULL OR h.issued_at <= d.revoke_through::numeric*1000000000) \
+                         AND (EXTRACT(EPOCH FROM h.admitted_at)*1000000000 <= d.recorded_at_secs::numeric*1000000000+d.recorded_at_nanos \
+                           OR EXTRACT(EPOCH FROM h.admitted_at)*1000000000 < d.until_secs::numeric*1000000000+d.until_nanos) \
+                   ) \
+                   AND NOT EXISTS ( \
                        SELECT 1 FROM scheduled_sends s \
                        JOIN communities c ON c.id = s.community_id \
                        WHERE s.state = 'pending' \

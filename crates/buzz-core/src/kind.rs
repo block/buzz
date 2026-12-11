@@ -552,6 +552,9 @@ pub const KIND_DM_VISIBILITY: u32 = 30622;
 /// change it only through [`KIND_PIN_MESSAGE`] and [`KIND_UNPIN_MESSAGE`].
 pub const KIND_CHANNEL_PINS: u32 = 30623;
 
+/// Relay-signed company directory profile, addressed by the subject's pubkey.
+pub const KIND_DIRECTORY_PROFILE: u32 = 30624;
+
 /// Lower bound of the NIP-33 parameterized replaceable range (30000–39999).
 pub const PARAM_REPLACEABLE_KIND_MIN: u32 = 30000;
 /// Upper bound of the NIP-33 parameterized replaceable range (30000–39999).
@@ -854,6 +857,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_PRESENCE_SNAPSHOT,
     KIND_DM_VISIBILITY,
     KIND_CHANNEL_PINS,
+    KIND_DIRECTORY_PROFILE,
     KIND_DM_OPEN,
     KIND_DM_ADD_MEMBER,
     KIND_DM_HIDE,
@@ -1013,6 +1017,7 @@ pub const fn is_relay_only_kind(kind: u32) -> bool {
             | KIND_PRESENCE_SNAPSHOT
             | KIND_DM_VISIBILITY
             | KIND_CHANNEL_PINS
+            | KIND_DIRECTORY_PROFILE
             | KIND_THREAD_SUMMARY
             | KIND_WINDOW_BOUNDS
             | KIND_THREAD_WINDOW_BOUNDS

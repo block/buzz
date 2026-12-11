@@ -50,7 +50,7 @@ macro_rules! personal_events {
 /// SQL list of the kinds `purge_profile` inspects as profile records.
 macro_rules! profile_kinds {
     () => {
-        "0,10100,30177,30179,30382,9035,9036,8002,8003,13535"
+        "0,10100,30177,30179,30382,30624,9035,9036,8002,8003,13535"
     };
 }
 
@@ -158,7 +158,7 @@ mod tests {
         );
         assert_eq!(
             set(PROFILE),
-            set(&[0, 10100, 30177, 30179, 30382, 9035, 9036, 8002, 8003, 13535])
+            set(&[0, 10100, 30177, 30179, 30382, 30624, 9035, 9036, 8002, 8003, 13535])
         );
         assert_eq!(
             personal_events!(),

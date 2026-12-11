@@ -119,6 +119,7 @@ pub use config::Config;
 pub use error::{RelayError, Result};
 pub use state::AppState;
 
+mod directory_profiles;
 /// Optional relay-signed verified profiles.
 pub mod verified_profiles;
 

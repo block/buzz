@@ -27,6 +27,7 @@ pub(crate) fn admitted(
     tenant: &TenantContext,
     assertion: Option<&VerifiedAssertion>,
 ) {
+    let _ = crate::directory_profiles::admitted(state, tenant, assertion);
     let Some(assertion) = assertion else {
         return;
     };
@@ -95,6 +96,16 @@ pub(crate) fn admitted(
 /// Deliver once to local subscribers and other pods. Clients that miss it
 /// read the stored event on their next fetch.
 async fn deliver(state: &AppState, tenant: &TenantContext, event: &nostr::Event) {
+    let outcome = deliver_projection(state, tenant, event).await;
+    metrics::counter!("buzz_verified_profile_total", "outcome" => outcome).increment(1);
+}
+
+/// Shared projection fanout; each caller owns its metric namespace.
+pub(crate) async fn deliver_projection(
+    state: &AppState,
+    tenant: &TenantContext,
+    event: &nostr::Event,
+) -> &'static str {
     let community = tenant.community();
     state.mark_local_event(community, &event.id);
     let outcome = if state
@@ -112,7 +123,7 @@ async fn deliver(state: &AppState, tenant: &TenantContext, event: &nostr::Event)
     };
     let stored = StoredEvent::with_received_at(event.clone(), chrono::Utc::now(), None, true);
     crate::handlers::event::fan_out_event_to_local_subscribers(state, community, &stored).await;
-    metrics::counter!("buzz_verified_profile_total", "outcome" => outcome).increment(1);
+    outcome
 }
 
 /// Community-authorized, stable-key capability. Failure omits discovery.

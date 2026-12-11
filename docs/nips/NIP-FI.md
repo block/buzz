@@ -66,6 +66,7 @@ The assertion is a compact JWS carrying the following claims.
 | Claim | Type | Semantics |
 |---|---|---|
 | `nbf` | NumericDate | Not-before time.  When present, the relay enforces `nbf <= now + skew`. |
+| `directory` | object | Optional output-only company directory fields, parsed independently of identity/public-name claims. Only operator-allowlisted fields may appear in relay-signed kind:30624; see [directory profiles](../directory-profiles.md) and [FI-TRACE-PRIVACY-NONPUBLIC]. Invalid fields do not affect admission or valid siblings. |
 
 ### Token type
 
@@ -1031,7 +1032,17 @@ timing hint.  [FI-TRACE-DENIAL-ORACLE]
 
 Raw assertions, `iss`, `sub`, email, display name, and private claims MUST NOT
 appear in public events, tags, filters, discovery, logs, metrics, or traces,
-with two exceptions.  A relay's verified profile (kind:30382, signed by the
+with three exceptions. A relay-signed directory profile (kind:30624) MAY carry
+only the top-level `directory` fields explicitly named in the relay operator's
+allowlist for that issuer and community, as specified in
+[company directory profiles](../directory-profiles.md). This exception does not
+permit raw assertions, `iss`, `sub`, or other private claims, and does not change
+kind:30382 or its identity-only parser. Directory fields remain absent by default;
+clients MUST treat them as community-readable, including by agents and guests
+where permitted. This new directory privacy exception requires human protocol
+sign-off before rollout.
+
+A relay's verified profile (kind:30382, signed by the
 relay key; see [profile search](../profile-search.md)) MAY carry the fields the issuer
 marked publishable: exactly the fields that kind:30382 publishes on that
 relay.  A client MAY copy its own verified `username`,

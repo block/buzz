@@ -25,6 +25,7 @@
 mod backfills;
 mod communities;
 mod deletions;
+mod directory;
 mod media_backfill;
 mod membership_policy;
 mod nip_fi;
@@ -138,6 +139,11 @@ enum Command {
     Communities {
         #[command(subcommand)]
         command: communities::CommunitiesCommand,
+    },
+    /// Directory allowlist cleanup and explicitly gated staging seeds.
+    Directory {
+        #[command(subcommand)]
+        command: directory::Command,
     },
     /// NIP-FI community issuer bindings.
     NipFi {
@@ -278,6 +284,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::UserDeletions { command } => user_deletions::run(command).await,
         Command::SearchIndex { command } => search_index::run(command).await,
         Command::NipFi { command } => nip_fi::run(command).await,
+        Command::Directory { command } => directory::run(command).await,
         // Retain transport/file causes for this operator command without changing
         // the diagnostics of other admin commands. Key parse errors are redacted.
         Command::MembershipPolicy(args) => membership_policy::run(args)

@@ -62,6 +62,27 @@ impl FenceIdentity {
     }
 }
 
+/// Lock a human projection subject through publication and refuse durable deletion fences.
+/// The scoped check also refuses a key previously fenced as an agent here.
+pub(crate) async fn guard_directory_person(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    pubkey: PublicKey,
+) -> Result<bool> {
+    for identity in [
+        FenceIdentity::user(pubkey),
+        FenceIdentity::agent(community, pubkey),
+    ] {
+        sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+            .bind(identity.lock_key())
+            .execute(&mut *conn)
+            .await?;
+    }
+    let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_deletion_fences WHERE pubkey=$1 AND (scope_community_id IS NULL OR scope_community_id=$2))")
+        .bind(pubkey.to_hex()).bind(community.as_uuid()).fetch_one(conn).await?;
+    Ok(!blocked)
+}
+
 /// Durable evidence of the first restriction on an identity and scope.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub struct UserDeletionFence {
