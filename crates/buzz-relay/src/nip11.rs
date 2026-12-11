@@ -588,6 +588,7 @@ pub(crate) async fn nip11_document(
             "community_id": tenant.community().as_uuid(),
             "max_events": buzz_db::read_state::MAX_SNAPSHOT_EVENTS,
             "max_event_array_bytes": buzz_db::read_state::MAX_SNAPSHOT_BYTES,
+            "delta": 1,
         }));
         use crate::handlers::scheduled_send;
         if let Some(send_later) = scheduled_send::descriptor(state, tenant.community()) {
