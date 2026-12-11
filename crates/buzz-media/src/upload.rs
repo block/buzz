@@ -9,7 +9,7 @@ use crate::auth::verify_upload_hash_only;
 use crate::config::MediaConfig;
 use crate::error::MediaError;
 use crate::storage::{BlobMeta, MediaStorage};
-use crate::thumbnail::{generate_emoji_sync, generate_image_metadata_sync, Variant, EMOJI};
+use crate::thumbnail::{generate_image_metadata_sync, generate_variant_sync, Variant};
 use crate::types::BlobDescriptor;
 use crate::upload_record::{record_upload_event, UploadAttribution, UploadEventFacts};
 use crate::validation::{
@@ -516,7 +516,7 @@ async fn prepare_image_metadata(
     config: &MediaConfig,
     input: MetadataInput,
 ) -> Result<BlobMeta, MediaError> {
-    let mut meta = store_image_variants(
+    let mut meta = store_image_thumbnails(
         storage,
         config,
         &input.sha256,
@@ -529,10 +529,10 @@ async fn prepare_image_metadata(
     Ok(meta)
 }
 
-/// Generate an image's metadata and store the variants made at upload.
+/// Generate an image's metadata and store its thumbnails.
 ///
-/// Shared by the upload path and on-demand rebuilding of missing variants.
-pub async fn store_image_variants(
+/// Shared by the upload path and on-demand regeneration of missing thumbnails.
+pub async fn store_image_thumbnails(
     storage: &MediaStorage,
     config: &MediaConfig,
     sha256: &str,
@@ -546,31 +546,33 @@ pub async fn store_image_variants(
         mime.to_owned(),
         ext.to_owned(),
     );
-    let (meta, variants) = tokio::task::spawn_blocking(move || {
+    let (meta, thumbs) = tokio::task::spawn_blocking(move || {
         generate_image_metadata_sync(&cfg_ref, &sha256_ref, &body, &mime_ref, &ext_ref)
     })
     .await
     .map_err(|_| MediaError::Internal)??;
 
-    for (variant, bytes) in variants {
-        put_variant(storage, sha256, variant, &bytes).await?;
+    for (thumb, bytes) in thumbs {
+        put_variant(storage, sha256, thumb, &bytes).await?;
     }
 
     Ok(meta)
 }
 
-/// Build and store an image's emoji variant.
-pub async fn store_emoji(
+/// Build and store an image's emoji, medium or large variant, on its first
+/// request.
+pub async fn store_variant(
     storage: &MediaStorage,
     sha256: &str,
+    variant: Variant,
     body: Bytes,
     mime: &str,
 ) -> Result<(), MediaError> {
     let mime = mime.to_owned();
-    let webp = tokio::task::spawn_blocking(move || generate_emoji_sync(&body, &mime))
+    let webp = tokio::task::spawn_blocking(move || generate_variant_sync(&body, &mime, variant))
         .await
         .map_err(|_| MediaError::Internal)??;
-    put_variant(storage, sha256, EMOJI, &webp).await
+    put_variant(storage, sha256, variant, &webp).await
 }
 
 async fn put_variant(

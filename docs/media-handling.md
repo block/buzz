@@ -20,9 +20,9 @@ rules.
 - **The relay protects clients.** Caps on decoding exist so that one huge
   upload can't push a large file to everyone who sees it. An animation too
   large to resize as an emoji becomes a still frame, not the original.
-- **Degrade, don't break.** Every variant URL answers for every image.
-  Clients still work against relays that predate a variant by falling back
-  to the original.
+- **Degrade, don't break.** A variant URL answers with the variant or a
+  404, never a larger file. Clients fall back to the original on 404, which
+  also covers relays that predate a variant.
 
 ## Upload limits
 
@@ -48,14 +48,19 @@ suffixes:
 |---|---|---|---|---|---|
 | Thumbnail | `.thumb.webp` (`.thumb.jpg` for older clients) | 320 | always a still | at upload | avatars, composer previews, blurhash |
 | Emoji | `.emoji.webp` | 128 | kept | on first request | custom emoji |
-| Medium | `.medium.webp` | 1280 | original served | at upload | timeline images, mobile |
-| Large | `.large.webp` | 2560 | original served | at upload | gallery on high-density screens |
+| Medium | `.medium.webp` | 1280 | original served | on first request | timeline images, mobile |
+| Large | `.large.webp` | 2560 | original served | on first request | gallery on high-density screens |
 | Original | `.<ext>` | as uploaded | as uploaded | — | zoom, download |
 
-Images uploaded before a variant existed get it on first request. At most two
-are built at a time. A request that finds both slots busy gets 503 with
-`Retry-After`, not the original, so that overload never sends large files to
-clients.
+Uploads build only the thumbnails, so an upload doesn't pay for variants a
+client may never read. Other variants, and thumbnails missing from images
+uploaded before them, are built on first request. At most two are built at a
+time. A request that finds both slots busy gets:
+
+- **Thumbnails:** 404, as before variants. Shipped clients then try
+  `.thumb.jpg`, and show initials if that fails too.
+- **Other variants:** 503 with `Retry-After`. Falling back would fetch the
+  large file the variant exists to avoid.
 
 ### Rules for every variant
 
@@ -63,10 +68,10 @@ clients.
   variant URL serves the original's bytes and content type, and no copy is
   stored. Thumbnails are the exception: they are re-encoded at the
   original's size, because older clients expect a still WebP or JPEG there.
-- **A variant of an image never returns 404.** Only a missing original, a
-  file that isn't an image, or a reader without access does. When a variant
-  can't be built (the original fails to decode, or predates today's limits),
-  the URL serves the original.
+- **Never a larger file.** When a variant can't be built (the original fails
+  to decode, predates today's limits, or the write fails), its URL returns
+  404, not the original. A client that asked for a 320 px avatar must not
+  receive a 20 MB photo.
 - **Upright.** Variants apply the original's EXIF orientation.
 - **Same access as the original.** Private-media checks, deletion with the
   original, and the pixel limit apply to every variant.
@@ -83,16 +88,19 @@ The relay can't tell an emoji upload from a GIF attachment, so this variant
 is built only when someone requests it. In order:
 
 1. **128 px or smaller:** serve the original. Nothing is decoded.
-2. **More than 200 million pixels across all frames** (width × height ×
-   frames): serve a 128 px still of the first frame. The count runs while
-   decoding, so an oversized file stops early. Serving the original here
-   would push a large file to every client that draws the emoji.
+2. **More than 500 frames, or more than 200 million pixels across all
+   frames** (width × height × frames): serve a 128 px still of the first
+   frame. Both counts run while decoding, so an oversized file stops early.
+   Serving the original here would push a large file to every client that
+   draws the emoji.
 3. **Otherwise:** resize every frame to 128 and encode an animated WebP that
    keeps each frame's duration and the loop count. GIF frames of 10 ms or
    less play at 100 ms, as browsers play them.
 
-The decode cap bounds CPU at about 1.5 s per emoji. File size is not a
-useful cap: a 334 KB GIF can decode to 200 million pixels.
+The pixel cap bounds decoding at about 1.5 s per emoji. The frame cap bounds
+encoding near 1 s (about 2 ms a frame at 128 px) and the frames held in
+memory at 32 MB; a 2 MB GIF of small frames can hold 12,000 of them. File
+size is not a useful cap: a 334 KB GIF can decode to 200 million pixels.
 
 ## Loading media in clients
 
@@ -102,7 +110,8 @@ useful cap: a 334 KB GIF can decode to 200 million pixels.
 - **Read the content type, not the URL.** A variant URL can return the
   original's bytes, for example a GIF from `.emoji.webp`.
 - **Fall back to the original** when a variant returns 404. Relays without
-  variants still serve the thumbnail and the original.
+  variants still serve the thumbnail and the original. For emoji, a client
+  may show a placeholder instead.
 - **Retry on 503** after `Retry-After`. It means the variant is being built;
   falling back would fetch the large file the variant exists to avoid.
 - **Load only relay URLs as variants.** Images hosted elsewhere load as

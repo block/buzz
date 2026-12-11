@@ -38,7 +38,7 @@ pub const JPEG: Variant = Variant {
     edge: 320,
 };
 
-/// Custom emoji. Keeps animation, and is built only when first requested.
+/// Custom emoji. Keeps animation.
 pub const EMOJI: Variant = Variant {
     name: "emoji",
     ext: "webp",
@@ -68,7 +68,7 @@ pub const THUMBS: [Variant; 2] = [WEBP, JPEG];
 /// Every variant a `/media/` path can name.
 pub const VARIANTS: [Variant; 5] = [WEBP, JPEG, EMOJI, MEDIUM, LARGE];
 
-/// Variants written alongside an image, in the order they were made.
+/// Variants written together, in the order they were made.
 pub type VariantBytes = Vec<(Variant, Vec<u8>)>;
 
 /// libwebp quality: ~13 KB for a 320px transparent avatar, about JPEG's size.
@@ -77,10 +77,37 @@ const WEBP_QUALITY: f32 = 80.0;
 /// Large is opened to look closely, so it gets a little more detail.
 const LARGE_QUALITY: f32 = 82.0;
 
-/// Decoded pixels (width × height × frames) an animated emoji may span before
-/// it is served as a still. Bounds decode time at about 1.5 s; a small file
-/// can still expand to this many pixels, so file size is no guide.
-const EMOJI_MAX_FRAME_PIXELS: u64 = 200_000_000;
+/// How much of an animation an emoji build takes before settling for a still
+/// of its first frame. A small file can expand past either limit, so file size
+/// is no guide.
+#[derive(Clone, Copy)]
+struct FrameCap {
+    /// Decoded pixels across all frames (width × height × frames).
+    pixels: u64,
+    frames: usize,
+}
+
+/// 200 M pixels bound decoding at about 1.5 s. Each frame costs about 2 ms to
+/// encode at 128 px, so 500 frames bound encoding near 1 s and the resized
+/// frames held for it at 32 MB.
+const EMOJI_CAP: FrameCap = FrameCap {
+    pixels: 200_000_000,
+    frames: 500,
+};
+
+impl FrameCap {
+    /// Counts one more frame of `pixels`; false once the animation exceeds
+    /// the cap.
+    fn take(&mut self, pixels: u64) -> bool {
+        match (self.pixels.checked_sub(pixels), self.frames.checked_sub(1)) {
+            (Some(pixels), Some(frames)) => {
+                *self = Self { pixels, frames };
+                true
+            }
+            _ => false,
+        }
+    }
+}
 
 impl Variant {
     /// Storage key and `/media/` path segment for `sha256`'s variant.
@@ -129,8 +156,8 @@ pub fn is_animated(bytes: &[u8], mime: &str) -> bool {
     }
 }
 
-/// Generate an image's metadata and the variants stored at upload: the
-/// thumbnails, and medium and large for stills bigger than them.
+/// Generate an image's metadata and its thumbnails, the variants stored at
+/// upload.
 ///
 /// Returns no variants for non-images. Caller handles S3 writes after
 /// `spawn_blocking` returns.
@@ -149,25 +176,11 @@ pub fn generate_image_metadata_sync(
     let img = decode_upright(bytes)?;
     let (w, h) = (img.width(), img.height());
 
-    // Each step shrinks the previous one, so the full-size image is resized once.
-    let mut variants = Vec::new();
-    let mut smallest: Option<DynamicImage> = None;
-    if !is_animated(bytes, mime) {
-        for (variant, quality) in [(LARGE, LARGE_QUALITY), (MEDIUM, WEBP_QUALITY)] {
-            let source = smallest.as_ref().unwrap_or(&img);
-            if source.width().max(source.height()) > variant.edge {
-                let resized = source.thumbnail(variant.edge, variant.edge);
-                variants.push((variant, encode_webp(&resized, quality)?));
-                smallest = Some(resized);
-            }
-        }
-    }
-    let thumb = shrink(smallest.as_ref().unwrap_or(&img), WEBP.edge);
+    let thumb = shrink(&img, WEBP.edge);
     let rgba = thumb.to_rgba8();
-    variants.push((WEBP, encode_webp(&thumb, WEBP_QUALITY)?));
+    let webp = encode_webp(&thumb, WEBP_QUALITY)?;
     let mut jpeg = Vec::new();
     thumb.write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)?;
-    variants.push((JPEG, jpeg));
 
     // Blurhash from thumbnail (faster than full image)
     let bh =
@@ -183,28 +196,37 @@ pub fn generate_image_metadata_sync(
             size: bytes.len() as u64,
             ..BlobMeta::default() // uploaded_at set by caller (process_upload)
         },
-        variants,
+        vec![(WEBP, webp), (JPEG, jpeg)],
     ))
 }
 
-/// Build the emoji variant of an image bigger than [`EMOJI`]'s edge: an
-/// animated WebP for an animation within [`EMOJI_MAX_FRAME_PIXELS`], else a
-/// still of its first frame.
-pub fn generate_emoji_sync(bytes: &[u8], mime: &str) -> Result<Vec<u8>, MediaError> {
+/// Build `variant` (emoji, medium or large) of an image bigger than its edge.
+/// An animated emoji within [`EMOJI_CAP`] stays animated; everything else is a
+/// still of the first frame.
+pub fn generate_variant_sync(
+    bytes: &[u8],
+    mime: &str,
+    variant: Variant,
+) -> Result<Vec<u8>, MediaError> {
     crate::validation::check_image_pixels(bytes)?;
-    if is_animated(bytes, mime) {
-        if let Some(webp) = animated_emoji(bytes, mime, EMOJI_MAX_FRAME_PIXELS)? {
+    if variant == EMOJI && is_animated(bytes, mime) {
+        if let Some(webp) = animated_emoji(bytes, mime, EMOJI_CAP)? {
             return Ok(webp);
         }
     }
-    encode_webp(&shrink(&decode_upright(bytes)?, EMOJI.edge), WEBP_QUALITY)
+    let quality = if variant == LARGE {
+        LARGE_QUALITY
+    } else {
+        WEBP_QUALITY
+    };
+    encode_webp(&shrink(&decode_upright(bytes)?, variant.edge), quality)
 }
 
-/// `None` for a single frame, or when the frames exceed the pixel cap.
+/// `None` for a single frame, or when the animation exceeds `cap`.
 fn animated_emoji(
     bytes: &[u8],
     mime: &str,
-    max_pixels: u64,
+    mut cap: FrameCap,
 ) -> Result<Option<Vec<u8>>, MediaError> {
     let (frames, loops) = if mime == "image/gif" {
         let decoder = GifDecoder::new(Cursor::new(bytes))?;
@@ -215,23 +237,14 @@ fn animated_emoji(
         let loops = decoder.loop_count();
         (decoder.into_frames(), loops)
     };
-    let mut budget = max_pixels;
     let mut resized = Vec::new();
     for frame in frames {
         let frame = frame?;
-        let (numer, denom) = frame.delay().numer_denom_ms();
-        let mut ms = numer / denom.max(1);
-        // Browsers play GIF delays of 10 ms or less at 100 ms; WebP has no
-        // such rule, so keep the speed people saw.
-        if mime == "image/gif" && ms <= 10 {
-            ms = 100;
-        }
+        let ms = delay_ms(&frame, mime);
         let canvas = frame.into_buffer();
-        let pixels = u64::from(canvas.width()) * u64::from(canvas.height());
-        let Some(left) = budget.checked_sub(pixels) else {
+        if !cap.take(u64::from(canvas.width()) * u64::from(canvas.height())) {
             return Ok(None);
-        };
-        budget = left;
+        }
         resized.push((shrink_rgba(canvas, EMOJI.edge), ms));
     }
     if resized.len() < 2 {
@@ -242,6 +255,18 @@ fn animated_emoji(
         LoopCount::Finite(n) => i32::try_from(n.get()).unwrap_or(0),
     };
     crate::animated_webp::encode(&resized, loop_count, WEBP_QUALITY).map(Some)
+}
+
+/// How long `frame` shows, in milliseconds. Browsers play GIF delays of 10 ms
+/// or less at 100 ms; WebP has no such rule, so the speed people saw is kept.
+fn delay_ms(frame: &image::Frame, mime: &str) -> u32 {
+    let (numer, denom) = frame.delay().numer_denom_ms();
+    let ms = numer / denom.max(1);
+    if mime == "image/gif" && ms <= 10 {
+        100
+    } else {
+        ms
+    }
 }
 
 /// Decode, applying the EXIF orientation. Decoders return pixels as stored, so
@@ -387,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn a_photo_gets_large_medium_and_thumbnails_each_within_its_edge() {
+    fn an_upload_stores_only_its_thumbnails_within_their_edge() {
         let bytes = still(3000, 2000, ImageFormat::Jpeg);
         let (meta, variants) =
             generate_image_metadata_sync(&config(), &"a".repeat(64), &bytes, "image/jpeg", "jpg")
@@ -395,62 +420,36 @@ mod tests {
         assert_eq!(meta.dim, "3000x2000");
         assert_eq!(
             sizes(&variants),
-            [
-                ("large", "webp", (2560, 1707)),
-                ("medium", "webp", (1280, 854)),
-                ("thumb", "webp", (320, 214)),
-                ("thumb", "jpg", (320, 214)),
-            ]
+            [("thumb", "webp", (320, 213)), ("thumb", "jpg", (320, 213))]
         );
     }
 
     #[test]
-    fn no_variant_is_bigger_than_the_image() {
-        for (size, expected) in [
-            ((2000, 1000), vec!["medium", "thumb", "thumb"]),
-            ((100, 60), vec!["thumb", "thumb"]),
-        ] {
-            let bytes = still(size.0, size.1, ImageFormat::Png);
-            let (_, variants) = generate_image_metadata_sync(
-                &config(),
-                &"a".repeat(64),
-                &bytes,
-                "image/png",
-                "png",
-            )
-            .unwrap();
-            let found = sizes(&variants);
-            assert_eq!(
-                found.iter().map(|v| v.0).collect::<Vec<_>>(),
-                expected,
-                "{size:?}"
-            );
-            for (name, _, (w, h)) in found {
-                assert!(w <= size.0 && h <= size.1, "{size:?}: {name} is {w}x{h}");
-            }
-        }
-    }
-
-    #[test]
-    fn an_animation_keeps_its_original_for_medium_and_large() {
-        let (_, variants) = generate_image_metadata_sync(
-            &config(),
-            &"a".repeat(64),
-            &gif(1500, &[100, 100]),
-            "image/gif",
-            "gif",
-        )
-        .unwrap();
+    fn a_thumbnail_is_never_bigger_than_the_image() {
+        let bytes = still(100, 60, ImageFormat::Png);
+        let (_, variants) =
+            generate_image_metadata_sync(&config(), &"a".repeat(64), &bytes, "image/png", "png")
+                .unwrap();
         assert_eq!(
             sizes(&variants),
-            [("thumb", "webp", (320, 320)), ("thumb", "jpg", (320, 320))]
+            [("thumb", "webp", (100, 60)), ("thumb", "jpg", (100, 60))]
         );
+    }
+
+    #[test]
+    fn medium_and_large_fit_their_edge() {
+        let bytes = still(3000, 2000, ImageFormat::Jpeg);
+        for (variant, size) in [(MEDIUM, (1280, 853)), (LARGE, (2560, 1707))] {
+            let webp = generate_variant_sync(&bytes, "image/jpeg", variant).unwrap();
+            let img = image::load_from_memory(&webp).unwrap();
+            assert_eq!((img.width(), img.height()), size, "{}", variant.name);
+        }
     }
 
     #[test]
     fn an_animated_emoji_keeps_its_frames_timing_and_loop() {
         // Browsers play a 0 ms GIF frame at 100 ms, and the last frame holds.
-        let webp = generate_emoji_sync(&gif(512, &[0, 50, 1500]), "image/gif").unwrap();
+        let webp = generate_variant_sync(&gif(512, &[0, 50, 1500]), "image/gif", EMOJI).unwrap();
         assert!(is_animated(&webp, "image/webp"));
         let img = image::load_from_memory(&webp).unwrap();
         assert_eq!((img.width(), img.height()), (128, 128));
@@ -460,19 +459,23 @@ mod tests {
     }
 
     #[test]
-    fn an_animation_over_the_pixel_cap_becomes_a_still_emoji() {
+    fn an_animation_over_the_pixel_or_frame_cap_becomes_a_still_emoji() {
         let bytes = gif(512, &[50, 50, 50]);
-        assert!(animated_emoji(&bytes, "image/gif", 512 * 512 * 3)
-            .unwrap()
-            .is_some());
-        assert!(animated_emoji(&bytes, "image/gif", 512 * 512 * 3 - 1)
-            .unwrap()
-            .is_none());
+        let animated = |pixels, frames| {
+            animated_emoji(&bytes, "image/gif", FrameCap { pixels, frames })
+                .unwrap()
+                .is_some()
+        };
+        let pixels = 512 * 512 * 3;
+        assert!(animated(pixels, 3));
+        assert!(!animated(pixels - 1, 3));
+        assert!(!animated(pixels, 2));
     }
 
     #[test]
     fn a_still_emoji_is_a_128_webp() {
-        let webp = generate_emoji_sync(&still(512, 256, ImageFormat::Png), "image/png").unwrap();
+        let webp =
+            generate_variant_sync(&still(512, 256, ImageFormat::Png), "image/png", EMOJI).unwrap();
         assert!(!is_animated(&webp, "image/webp"));
         let img = image::load_from_memory(&webp).unwrap();
         assert_eq!((img.width(), img.height()), (128, 64));

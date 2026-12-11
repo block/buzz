@@ -1311,7 +1311,7 @@ pub(crate) async fn head_blob(
 }
 
 /// Concurrent variant builds per relay process. Each holds a full-size decode
-/// in memory, so excess requests get a 503 with `Retry-After` instead of waiting.
+/// in memory, so excess requests are turned away instead of waiting.
 static VARIANT_BUILDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// A stored object to serve for a media path.
@@ -1326,11 +1326,12 @@ struct Resolved {
 /// Callers have already passed the tenant and access gates. The sidecar is
 /// authoritative: it must exist, and an explicit extension must match it.
 ///
-/// An image variant is never missing (docs/media-handling.md). One not yet
-/// stored is built from the original, which also fills in variants for images
-/// uploaded before they existed. The original is served instead when it already
-/// fits the variant, when it is animated and the variant keeps animations
-/// whole, or when the variant can't be built.
+/// An image variant not yet stored is built from the original
+/// (docs/media-handling.md), which also fills in variants for images uploaded
+/// before they existed. The original is served instead when it already fits
+/// the variant, or is animated and the variant keeps animations whole. A
+/// variant that can't be built is missing, never the original, so a client
+/// that asked for a small file never gets a large one.
 async fn resolve_media(
     state: &AppState,
     tenant: &TenantContext,
@@ -1352,14 +1353,13 @@ async fn resolve_media(
     if !original.meta.mime_type.starts_with("image/") {
         return Ok(None);
     }
-    if original.needs_build(storage, variant).await?
-        && build_variant(state, &original, variant).await?
-    {
-        if let Some(resolved) = stored(storage, key, variant.mime).await? {
-            return Ok(Some(resolved));
-        }
+    if !original.needs_build(storage, variant).await? {
+        return original.resolve(storage).await;
     }
-    original.resolve(storage).await
+    if !build_variant(state, &original, variant).await? {
+        return Ok(None);
+    }
+    stored(storage, key, variant.mime).await
 }
 
 async fn stored(
@@ -1430,8 +1430,8 @@ impl<'a> Original<'a> {
 }
 
 /// Build and store `variant` from `original`. `Ok(false)` means the original
-/// is missing, over `max_image_bytes`, or failed to build; `VariantBusy` means
-/// every build slot is taken.
+/// is missing, over `max_image_bytes`, or failed to build, or every build slot
+/// is taken for a thumbnail; `VariantBusy` means they are for another variant.
 async fn build_variant(
     state: &AppState,
     original: &Original<'_>,
@@ -1447,14 +1447,19 @@ async fn build_variant(
         return Ok(false);
     }
     let Ok(_permit) = VARIANT_BUILDS.try_acquire() else {
-        return Err(MediaError::VariantBusy);
+        // Shipped clients move on to `.thumb.jpg`, then initials, only after
+        // a 404. Newer variants ask clients to retry rather than fetch the
+        // original.
+        return if variant.is_thumb() {
+            Ok(false)
+        } else {
+            Err(MediaError::VariantBusy)
+        };
     };
     let body = bytes::Bytes::from(storage.get(&original.key).await?);
     let (sha256, meta) = (original.sha256, &original.meta);
-    let built = if variant == buzz_media::thumbnail::EMOJI {
-        buzz_media::upload::store_emoji(storage, sha256, body, &meta.mime_type).await
-    } else {
-        buzz_media::upload::store_image_variants(
+    let built = if variant.is_thumb() {
+        buzz_media::upload::store_image_thumbnails(
             storage,
             &state.config.media,
             sha256,
@@ -1464,6 +1469,8 @@ async fn build_variant(
         )
         .await
         .map(drop)
+    } else {
+        buzz_media::upload::store_variant(storage, sha256, variant, body, &meta.mime_type).await
     };
     if let Err(e) = &built {
         tracing::warn!(sha256, variant = variant.name, error = %e, "variant build failed");
@@ -5026,10 +5033,10 @@ mod tests {
             }
 
             /// A missing variant writes nothing when it can't or needn't be built:
-            /// 404 without an image original, the original when one exists but
-            /// can't be built from (over `max_image_bytes` or 25 megapixels) or
-            /// already fits, and 503 with `Retry-After` while every build slot
-            /// is taken.
+            /// 404 without an image original or when the original can't be built
+            /// from (over `max_image_bytes` or 25 megapixels), the original when it
+            /// already fits, and while every build slot is taken, 404 for
+            /// thumbnails and 503 with `Retry-After` for other variants.
             #[test]
             #[ignore = "requires Postgres and MinIO"]
             fn missing_variant_is_not_built_when_unsafe_or_unneeded() {
@@ -5068,12 +5075,13 @@ mod tests {
 
                 // Original over the size cap.
                 let f = Fixture::new(|c| c.media.max_image_bytes = PNG.len() as u64 - 1);
-                all_thumbs(&f, "oversize", StatusCode::OK);
+                all_thumbs(&f, "oversize", StatusCode::NOT_FOUND);
 
                 // Original over the 25 MP pixel cap, within the byte cap.
                 let f =
                     Fixture::new(|_| {}).with_blob(&blank_png(5_001, 5_000), "png", "image/png");
-                all_thumbs(&f, "over 25 MP", StatusCode::OK);
+                all_thumbs(&f, "over 25 MP", StatusCode::NOT_FOUND);
+                assert_read(&f, "over 25 MP", "emoji.webp", StatusCode::NOT_FOUND);
 
                 // A small original already fits emoji, medium and large.
                 let f = Fixture::new(|_| {});
@@ -5082,17 +5090,19 @@ mod tests {
                 }
 
                 // No free build slot, then a free one.
+                let f = Fixture::new(|_| {}).with_blob(&blank_png(300, 300), "png", "image/png");
                 let held: Vec<_> =
                     std::iter::from_fn(|| VARIANT_BUILDS.try_acquire().ok()).collect();
                 assert!(!held.is_empty(), "fixture must hold a build slot");
-                all_thumbs(&f, "busy", StatusCode::SERVICE_UNAVAILABLE);
-                assert_eq!(f.read("GET", "thumb.webp").1["retry-after"], "1");
+                all_thumbs(&f, "busy", StatusCode::NOT_FOUND);
+                assert_read(&f, "busy", "emoji.webp", StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(f.read("GET", "emoji.webp").1["retry-after"], "1");
                 drop(held);
-                assert_eq!(
-                    f.read("GET", "thumb.webp").0,
-                    StatusCode::OK,
-                    "after release"
-                );
+                for variant in ["thumb.webp", "emoji.webp"] {
+                    let (status, headers, _) = f.read("GET", variant);
+                    assert_eq!(status, StatusCode::OK, "{variant} after release");
+                    assert_eq!(headers["content-type"], "image/webp", "{variant}");
+                }
             }
         }
     }
