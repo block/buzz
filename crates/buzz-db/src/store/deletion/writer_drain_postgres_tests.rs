@@ -12,8 +12,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::postgres_tests::{inventoried_request, store};
 use super::*;
 use crate::deletion::test_hooks;
+use sqlx::postgres::PgPoolOptions;
 
 /// A request that has been approved and claimed, with its community.
 async fn claimed(db: &Db, store: &DeletionStore) -> (DeletionRequest, LeaseToken) {

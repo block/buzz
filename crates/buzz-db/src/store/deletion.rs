@@ -5726,6 +5726,9 @@ pub(crate) mod owner_provenance_contract {
 }
 
 #[cfg(test)]
+mod writer_drain_postgres_tests;
+
+#[cfg(test)]
 pub(crate) mod postgres_tests {
     use super::*;
     use crate::test_support::ScratchDb;
@@ -5736,8 +5739,6 @@ pub(crate) mod postgres_tests {
     };
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
     use std::str::FromStr;
-
-    mod writer_drain_tests;
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
@@ -5849,7 +5850,7 @@ pub(crate) mod postgres_tests {
         tx.commit().await.unwrap();
     }
 
-    async fn store() -> (Db, DeletionStore) {
+    pub(super) async fn store() -> (Db, DeletionStore) {
         let db = Db::new(&DbConfig {
             database_url: crate::test_support::database_url(),
             max_connections: 5,
@@ -6321,7 +6322,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         }
     }
 
-    async fn inventoried_request(
+    pub(super) async fn inventoried_request(
         db: &Db,
         store: &DeletionStore,
     ) -> (DeletionRequest, FrozenInventory) {
