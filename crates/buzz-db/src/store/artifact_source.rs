@@ -111,8 +111,13 @@ impl Db {
             SourceCommand::Enroll {
                 namespace,
                 artifact_type,
-                allow_new,
-            } => enroll(&mut tx, scope, &namespace, &artifact_type, allow_new).await?,
+                allow_new: true,
+            } => enroll(&mut tx, scope, &namespace, &artifact_type).await?,
+            SourceCommand::Enroll {
+                namespace,
+                artifact_type,
+                allow_new: false,
+            } => enrollment_exists(&mut tx, scope, &namespace, &artifact_type).await?,
             _ => {
                 let Some(current) = load_scope(tx.conn(), scope, true).await? else {
                     return Ok(false);
@@ -150,27 +155,33 @@ async fn enroll(
     scope: SourceScope,
     namespace: &str,
     artifact_type: &str,
-    allow_new: bool,
 ) -> Result<bool> {
-    if allow_new {
-        lock_writer(tx, scope.owner, artifact_type, true).await?;
-        let matched: Option<bool> = sqlx::query_scalar(
-            "INSERT INTO artifact_source_scopes (community_id,scope_id,owner,channel_id,namespace,artifact_type)
-             VALUES ($1,$2,$3,$4,$5,$6)
-             ON CONFLICT DO NOTHING RETURNING true",
-        )
-        .bind(scope.community.as_uuid())
-        .bind(scope.id)
-        .bind(scope.owner.as_bytes())
-        .bind(scope.channel)
-        .bind(namespace)
-        .bind(artifact_type)
-        .fetch_optional(tx.conn())
-        .await?;
-        if matched.is_some() {
-            return Ok(true);
-        }
+    lock_writer(tx, scope.owner, artifact_type, true).await?;
+    let matched: Option<bool> = sqlx::query_scalar(
+        "INSERT INTO artifact_source_scopes (community_id,scope_id,owner,channel_id,namespace,artifact_type)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT DO NOTHING RETURNING true",
+    )
+    .bind(scope.community.as_uuid())
+    .bind(scope.id)
+    .bind(scope.owner.as_bytes())
+    .bind(scope.channel)
+    .bind(namespace)
+    .bind(artifact_type)
+    .fetch_optional(tx.conn())
+    .await?;
+    if matched.is_some() {
+        return Ok(true);
     }
+    enrollment_exists(tx, scope, namespace, artifact_type).await
+}
+
+async fn enrollment_exists(
+    tx: &mut CommunityTx,
+    scope: SourceScope,
+    namespace: &str,
+    artifact_type: &str,
+) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM artifact_source_scopes WHERE community_id=$1 AND scope_id=$2
          AND owner=$3 AND channel_id=$4 AND namespace=$5 AND artifact_type=$6)",

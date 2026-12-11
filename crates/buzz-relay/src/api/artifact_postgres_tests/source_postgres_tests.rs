@@ -95,6 +95,19 @@ impl SourceFixture {
         body["operation"].clone()
     }
 
+    async fn revoke_destination_membership(&self) {
+        sqlx::query(
+            "UPDATE channel_members SET removed_at=now()
+             WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3",
+        )
+        .bind(self.relay.community.as_uuid())
+        .bind(self.relay.private)
+        .bind(self.relay.owner.public_key().as_bytes())
+        .execute(&self.relay.pool)
+        .await
+        .unwrap();
+    }
+
     fn binding(&self) -> Binding {
         Binding {
             scope: self.scope,
@@ -286,6 +299,26 @@ async fn artifact_source_move_archive_visibility_and_stale_proof() {
         .request_as(&f.relay.peer, "/query", json!([f.filter()]))
         .await;
     assert_eq!(stranger, json!({"rows":[],"coverage":"incomplete"}));
+    f.revoke_destination_membership().await;
+    let restricted = f.inventory().await;
+    assert_eq!(
+        restricted,
+        json!({"rows":[],"coverage":"incomplete","generation":inventory["generation"]})
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifact_source_scope_proof_requires_unrelated_route_visibility() {
+    let f = SourceFixture::new().await;
+    let id = Uuid::new_v4();
+    let legacy = f.relay.revision(id, "create", None);
+    f.relay.publish(&legacy).await;
+    f.enroll().await;
+    let mut binding = f.binding();
+    binding.channel = f.relay.private;
+    let adoption = f.bound(f.relay.revision(id, "update", Some(&legacy)), &binding);
+    f.relay.publish(&adoption).await;
     sqlx::query(
         "UPDATE channels SET visibility='open',unlisted=true WHERE community_id=$1 AND id=$2",
     )
@@ -294,19 +327,11 @@ async fn artifact_source_move_archive_visibility_and_stale_proof() {
     .execute(&f.relay.pool)
     .await
     .unwrap();
-    sqlx::query(
-        "UPDATE channel_members SET removed_at=now()
-        WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3",
-    )
-    .bind(f.relay.community.as_uuid())
-    .bind(f.relay.private)
-    .bind(f.relay.owner.public_key().as_bytes())
-    .execute(&f.relay.pool)
-    .await
-    .unwrap();
-    let restricted = f.inventory().await;
+    let inventory = f.certify().await;
+    assert_eq!(inventory["rows"][0]["channel"], f.relay.private.to_string());
+    f.revoke_destination_membership().await;
     assert_eq!(
-        restricted,
+        f.inventory().await,
         json!({"rows":[],"coverage":"incomplete","generation":inventory["generation"]})
     );
     let unrelated = f.command(Command::Reserve {

@@ -69,6 +69,13 @@ pub(super) async fn query(
         .map_err(|_| unavailable())?;
         return Ok(Json(json!({"operation":result})));
     }
+    inventory(state, scope).await
+}
+
+async fn inventory(
+    state: &AppState,
+    scope: SourceScope,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let Ok(_permit) = SOURCE_WORK.try_acquire() else {
         return Ok(incomplete());
     };
