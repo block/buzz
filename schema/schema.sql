@@ -98,6 +98,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/search_backfill.sql
 \i tables/public/search_index_generations.sql
 \i tables/public/search_outbox.sql
+\i tables/public/outbox.sql
 \i tables/public/push_gateway_challenges.sql
 \i tables/public/push_gateway_installations.sql
 \i tables/public/push_gateway_delegations.sql
@@ -174,6 +175,10 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i seeds/nip_fi_command_replays.sql
 \i tables/public/nip_fi_disconnects.sql
 \i seeds/nip_fi_disconnects.sql
+\i tables/public/backfills.sql
+\i seeds/backfills.sql
+\i tables/public/backfill_audit.sql
+\i seeds/backfill_audit.sql
 
 \i tables/public/scheduled_sends.sql
 

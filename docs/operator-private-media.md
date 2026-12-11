@@ -110,9 +110,8 @@ kinds 9/40002/40008/45001/45003, a new CLI against an older relay aborts without
 old CLI against a new relay emits empty imeta and revokes attachments on all
 five kinds, including diff/forum attachments that previously remained readable.
 Other kinds use plain edits without a lookup or a relay-version dependency. The
-`buzz-dev-mcp` multicall named `buzz` delegates to the same CLI entrypoint. The
 PostgreSQL regression `cli_successive_edits_preserve_and_revoke_attachments`
-exercises that entrypoint through HTTP and checks GET/HEAD, removal, and
+exercises the CLI entrypoint through HTTP and checks GET/HEAD, removal, and
 mixed-case edit targets.
 
 **Remaining enforce blockers include the separate `block/buzz-app` MCP edit producer
@@ -322,7 +321,7 @@ Choose an environment that retained historical upload receipts. Confirm the
 database and bucket belong to that environment, then time a small first run:
 
 ```sh
-time buzz-admin media-backfill run "$id" --batch-size 10 --max-batches 1
+time buzz-admin media-backfill run "$id" --batch-size 10 --concurrency 4 --max-batches 1
 buzz-admin media-backfill inspect "$id"
 ```
 
@@ -333,7 +332,10 @@ that page before expanding the run. List the first ten versions under
 field in `inspect` gives the actual last key examined on a nonempty page.
 The storage service can include an opaque token in `key_marker`. If every
 community was unavailable, recheck the database and bucket before resuming.
-The default is 250 entries per S3 page.
+On each `run`, `--batch-size` sets the number of entries per S3 listing page
+(default 250), and `--concurrency` sets the maximum simultaneous receipt
+downloads within a community group (default 1). Both accept 1 through 250.
+You can change either when resuming the same request.
 Each community group commits its uploader rows and resume position together.
 
 A valid receipt supplies the uploader even if the upload returned an error after

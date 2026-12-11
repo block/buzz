@@ -125,6 +125,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "media_publications",
     "moderation_actions",
     "moderation_reports",
+    "outbox",
     "parameterized_event_watermarks",
     "personal_read_accounts",
     "personal_read_frontiers",
@@ -218,6 +219,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "scheduled_workflow_fires",
     "workflow_runs",
     "push_wake_outbox",
+    "outbox",
     "search_backfill",
     "search_outbox",
     "join_policy_acceptances",
@@ -3887,6 +3889,34 @@ pub(crate) async fn guard_community_write(
     tx: &mut Transaction<'_, Postgres>,
     community: CommunityId,
 ) -> Result<()> {
+    match community_write_admission(tx, community).await? {
+        CommunityAdmission::Active => Ok(()),
+        CommunityAdmission::Fenced(state) => Err(DbError::AccessDenied(format!(
+            "community {community} is write-fenced ({state})"
+        ))),
+        CommunityAdmission::Gone => Err(DbError::AccessDenied(format!(
+            "community {community} is missing or tombstoned"
+        ))),
+    }
+}
+
+/// Whether a community admits writes, read under the shared deletion lock.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CommunityAdmission {
+    /// `active` and not tombstoned.
+    Active,
+    /// Write-fenced by a deletion that may still be aborted.
+    Fenced(String),
+    /// Missing or tombstoned. Final.
+    Gone,
+}
+
+/// Take the shared community deletion lock and read whether `community`
+/// admits writes. The lock is held until the transaction ends.
+pub(crate) async fn community_write_admission(
+    tx: &mut Transaction<'_, Postgres>,
+    community: CommunityId,
+) -> Result<CommunityAdmission> {
     lock_community_deletion_shared(tx, community).await?;
     let state: Option<String> = sqlx::query_scalar(
         "SELECT deletion_state FROM communities WHERE id = $1 AND deleted_at IS NULL",
@@ -3894,15 +3924,11 @@ pub(crate) async fn guard_community_write(
     .bind(community.as_uuid())
     .fetch_optional(&mut **tx)
     .await?;
-    match state.as_deref() {
-        Some("active") => Ok(()),
-        Some(other) => Err(DbError::AccessDenied(format!(
-            "community {community} is write-fenced ({other})"
-        ))),
-        None => Err(DbError::AccessDenied(format!(
-            "community {community} is missing or tombstoned"
-        ))),
-    }
+    Ok(match state {
+        Some(state) if state == "active" => CommunityAdmission::Active,
+        Some(state) => CommunityAdmission::Fenced(state),
+        None => CommunityAdmission::Gone,
+    })
 }
 
 /// Take the shared community deletion lock before an admission read.
@@ -10867,6 +10893,141 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(queued(community).await, 0);
         assert_eq!(backfill(community).await, 0);
         assert_eq!(backfill(bystander).await, 1);
+    }
+
+    /// Once a community's deletion starts, its outbox admits no new item, a
+    /// claim made before the fence can no longer finish, a claim of a scope
+    /// the scan found before the fence takes nothing, prune leaves its done
+    /// records, and the purge removes all its rows and no one else's.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn outbox_is_fenced_and_purged() {
+        use crate::outbox::{self, Finish, Finished, NewOutboxItem};
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let bystander = db
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("bystander community")
+            .id;
+        let payload = serde_json::json!({});
+        let item = NewOutboxItem {
+            channel_id: None,
+            kind: "test.fence",
+            dedup_key: None,
+            payload: &payload,
+            max_attempts: 3,
+            run_after: Duration::ZERO,
+            expires_after: None,
+        };
+        let enqueue = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            let item = item.clone();
+            async move {
+                let mut tx = crate::begin_community_write_transaction(
+                    &pool,
+                    owner,
+                    crate::observability::WriterOperation::EventWrite,
+                )
+                .await?;
+                outbox::enqueue_in_transaction(&mut tx, &item).await?;
+                tx.commit().await
+            }
+        };
+        let queued = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE community_id = $1")
+                    .bind(owner.as_uuid())
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count outbox rows")
+            }
+        };
+        let lease = Duration::from_secs(300);
+        let claim = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                outbox::claim_due(&pool, owner, None, &["test.fence"], 10, lease)
+                    .await
+                    .expect("claim")
+                    .items
+            }
+        };
+
+        // A done record old enough to prune, a held claim, and a due item.
+        enqueue(community).await.expect("enqueue the done item");
+        let done = claim(community).await;
+        assert_eq!(done.len(), 1);
+        assert_eq!(
+            outbox::finish(&db.pool, &done[0], Finish::Done { keep: true })
+                .await
+                .expect("finish before fence"),
+            Finished::Done
+        );
+        enqueue(community).await.expect("enqueue the held item");
+        let claimed = claim(community).await;
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].community, community);
+        enqueue(community).await.expect("enqueue the due item");
+        enqueue(bystander).await.expect("enqueue bystander");
+        let found = outbox::due_scopes(&db.pool, &["test.fence"], &[], 10)
+            .await
+            .expect("scan before fence");
+        assert!(found.contains(&Scope::Home(community)), "{found:?}");
+
+        // The fence lands between the scan and the claim.
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        assert!(matches!(
+            enqueue(community).await,
+            Err(crate::DbError::AccessDenied(_))
+        ));
+        assert_eq!(queued(community).await, 3);
+        let fenced = outbox::claim_due(&db.pool, community, None, &["test.fence"], 10, lease)
+            .await
+            .expect("claim after fence");
+        assert_eq!(
+            fenced,
+            outbox::Claim {
+                refused: true,
+                ..outbox::Claim::default()
+            },
+            "a claim of a scope the scan found before the fence is refused"
+        );
+        assert_eq!(
+            outbox::finish(&db.pool, &claimed[0], Finish::Done { keep: false })
+                .await
+                .expect("finish after fence"),
+            Finished::Lost
+        );
+        let bystander_items = claim(bystander).await;
+        assert_eq!(bystander_items.len(), 1);
+        assert_eq!(bystander_items[0].community, bystander);
+        assert_eq!(
+            outbox::prune(
+                &db.pool,
+                community,
+                None,
+                "test.fence",
+                Duration::ZERO,
+                Duration::ZERO,
+                10
+            )
+            .await
+            .expect("prune"),
+            0,
+            "a fenced community keeps its done record until the purge"
+        );
+        assert_eq!(queued(community).await, 3);
+
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("outbox"), Some(&3));
+        assert_eq!(queued(community).await, 0);
+        assert_eq!(queued(bystander).await, 1);
     }
 
     /// Once a community is fenced for deletion it takes no new grant, and

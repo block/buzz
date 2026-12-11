@@ -47,7 +47,16 @@ async fn owner_is_frozen_in_ordinary_and_read_only_submissions() {
         .execute(&pool)
         .await
         .unwrap();
-    assert_ne!(store.generate_inventory(PUBKEY).await.unwrap(), preview);
+    let fresh = store.submit(PUBKEY, "operator", None).await.unwrap();
+    assert_ne!(fresh.id, saved.id);
+    assert_ne!(fresh.inventory_digest, saved.inventory_digest);
+    assert_eq!(
+        fresh.inventory_manifest,
+        Some(store.generate_inventory(PUBKEY).await.unwrap())
+    );
+    let fresh_preview = store.create_preview(fresh.id).await.unwrap();
+    assert_eq!(fresh_preview.inventory_manifest, fresh.inventory_manifest);
+    assert_eq!(fresh_preview.inventory_digest, fresh.inventory_digest);
     let (first, second) = tokio::try_join!(
         store.create_preview(saved.id),
         store.create_preview(saved.id)

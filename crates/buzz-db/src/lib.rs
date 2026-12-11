@@ -76,7 +76,7 @@ pub use runtime::{
 };
 
 /// Valid low-cardinality `(pool_role, operation)` pairs for pool-acquisition telemetry.
-pub const DB_POOL_ACQUIRE_VALID_PAIRS: [(&str, &str); 11] =
+pub const DB_POOL_ACQUIRE_VALID_PAIRS: [(&str, &str); 12] =
     runtime::observability::POOL_ACQUIRE_VALID_PAIRS;
 
 /// Raw Prometheus series ceiling per relay pod for the operation-aware contract.
@@ -84,15 +84,15 @@ pub const DB_POOL_ACQUIRE_RAW_SERIES_PER_POD: usize =
     runtime::observability::POOL_ACQUIRE_RAW_SERIES_PER_POD;
 
 /// Valid database connection role/step pairs with a start counter.
-pub const DB_CONNECTION_STARTED_STEPS: [(DbPoolRole, DbConnectionStep); 3] =
+pub const DB_CONNECTION_STARTED_STEPS: [(DbPoolRole, DbConnectionStep); 5] =
     runtime::CONNECTION_STARTED_STEPS;
 
 /// Valid database connection role/step pairs with a duration histogram.
-pub const DB_CONNECTION_DURATION_STEPS: [(DbPoolRole, DbConnectionStep); 3] =
+pub const DB_CONNECTION_DURATION_STEPS: [(DbPoolRole, DbConnectionStep); 5] =
     runtime::CONNECTION_DURATION_STEPS;
 
 /// Valid database connection role/step/outcome terminal combinations.
-pub const DB_CONNECTION_TERMINALS: [(DbPoolRole, DbConnectionStep, DbConnectionOutcome); 12] =
+pub const DB_CONNECTION_TERMINALS: [(DbPoolRole, DbConnectionStep, DbConnectionOutcome); 20] =
     runtime::CONNECTION_TERMINALS;
 
 /// Raw Prometheus series ceiling per pod for connection-step telemetry.
@@ -101,14 +101,14 @@ pub(crate) use runtime::{
     begin_community_event_write_transaction,
     begin_community_event_write_transaction_with_legacy_metrics, begin_community_sweep_transaction,
     begin_community_write_transaction, insert_mentions_in_transaction, observability, route_proof,
-    sweep_admitted_communities, ReadSessionInner, RouteDecision, RoutePredicate,
+    sweep_admitted_communities, LiveHistoryRoute, ReadSessionInner, RouteDecision, RoutePredicate,
 };
 pub use store::{
     activity, admin_moderation, allowlist, api_token, archived_identities, artifact, artifact_sync,
-    audit, audit_log, channel, channel_members, community, community_auth, deletion, dm,
+    audit, audit_log, backfill, channel, channel_members, community, community_auth, deletion, dm,
     entity_deletion, event, feed, git_evidence, git_grants, git_land, git_receipts, git_repo,
     git_visibility, governance, group_discovery, leader_lock, media, media_backfill,
-    membership_snapshot, moderation, nip_fi_binding, nip_fi_disconnect, operator_listener,
+    membership_snapshot, moderation, nip_fi_binding, nip_fi_disconnect, operator_listener, outbox,
     partition, personal_read, pins, product_feedback, push, reaction, read_state,
     relay_admin_actions, relay_invite, relay_members, relay_operators, reminder, replaceable,
     scheduled_send, search, search_backfill, search_index, search_outbox, storage_accounting,
@@ -136,6 +136,7 @@ pub use nip_fi_disconnect::{
 pub use reaction::ReactionEventInsertOutcome;
 pub use reminder::DueReminder;
 pub use search::SearchStore;
+pub use search_outbox::SearchIndexerPool;
 pub use store::{ArtifactSnapshot, SnapshotDenied};
 
 /// A value read from the database, with when its reading connection was

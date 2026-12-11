@@ -1,0 +1,393 @@
+//! The document shape of each mapping version this build supports.
+//!
+//! A [`Mapping`] owns everything that depends on how an index of one version
+//! stores a message: its analysis settings and field mapping, a document's source, the
+//! query a search sends and how a hit is read back. A [`super::SearchIndex`]
+//! aimed at a generation dispatches on that generation's version, so one
+//! relay can write a `building` generation of the newest version while it
+//! writes and searches an `active` one of the version before it.
+//!
+//! Every mapping keeps three things the version-agnostic paths rely on, which
+//! work on an index of any version, including one this build does not
+//! support: a `community` keyword field holding the community UUID, an
+//! `event_id` keyword field holding the lowercase hex event id, and the
+//! document id `community:event_id` (see `super::document_id`). Community
+//! purge scans and counts by `community`, pages by `event_id` and deletes by
+//! document id; deleting by id, `count_documents`, `retire` and `abort` need
+//! nothing else. A new mapping that changed any of them would leave
+//! community deletion unable to clear an index that a release dropped
+//! support for.
+
+use std::time::Duration;
+
+use buzz_core::CommunityId;
+use buzz_db::search_outbox::SearchDocument;
+use serde_json::{json, Value};
+
+use super::{relevance, MAPPING_VERSION};
+use crate::{AuthorKind, ChannelScope, SearchError, SearchHit, SearchQuery, SearchSort};
+
+/// The version number of the mapping only tests can select. It is far above
+/// any real version so it never collides with one; it says nothing about
+/// age. New generations are always built at [`MAPPING_VERSION`], so tests
+/// record a generation of this version by hand as the older (`N-1`) one.
+#[cfg(feature = "test-support")]
+pub const TEST_MAPPING_VERSION: i32 = 1_000;
+
+/// Every mapping version this build reads and writes. [`MAPPING_VERSION`],
+/// the newest, is the one new generations are built at.
+pub const SUPPORTED_MAPPING_VERSIONS: &[i32] = &[
+    MAPPING_VERSION as i32,
+    #[cfg(feature = "test-support")]
+    TEST_MAPPING_VERSION,
+];
+
+/// Whether this build reads and writes indexes of mapping `version`.
+pub fn supports_mapping_version(version: i32) -> bool {
+    Mapping::of(version).is_some()
+}
+
+/// [`SUPPORTED_MAPPING_VERSIONS`] as text, for error messages.
+pub(crate) fn supported_versions_text() -> String {
+    SUPPORTED_MAPPING_VERSIONS
+        .iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One supported mapping version's document shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mapping {
+    /// Version 4: word parts, accent folding, stems and recency (see
+    /// [`relevance`]), without the `content.prefix` subfield.
+    V4,
+    /// A test-only shape: renamed fields, plain standard analysis and a
+    /// plain match query, so tests can tell each index got its own shape.
+    #[cfg(feature = "test-support")]
+    Test,
+}
+
+/// A search request a mapping built.
+pub(crate) struct SearchRequest {
+    /// The request body.
+    pub body: Value,
+    /// When set, the time hits' age factor was computed from (see
+    /// [`relevance::age_factor`]).
+    pub age_at: Option<i64>,
+}
+
+const _: () = assert!(MAPPING_VERSION == 4, "add the new version to `Mapping`");
+
+impl Mapping {
+    /// The mapping of `version`, if this build supports it.
+    pub(crate) fn of(version: i32) -> Option<Self> {
+        match version {
+            4 => Some(Self::V4),
+            #[cfg(feature = "test-support")]
+            TEST_MAPPING_VERSION => Some(Self::Test),
+            _ => None,
+        }
+    }
+
+    /// Analysis settings, mapping and aliases of a new index: what is the
+    /// same in every environment. The per-environment `settings.index`
+    /// (shards, replicas, refresh interval) is added when the index is
+    /// created, from [`super::IndexSettings`].
+    pub(crate) fn index_definition(self, aliases: &[&str]) -> Value {
+        let aliases: serde_json::Map<String, Value> = aliases
+            .iter()
+            .map(|alias| ((*alias).to_string(), json!({})))
+            .collect();
+        let (settings, mappings) = match self {
+            Self::V4 => (
+                json!({ "analysis": relevance::analysis() }),
+                json!({
+                    "dynamic": "strict",
+                    "_source": { "excludes": ["content"] },
+                    "properties": {
+                        "community": { "type": "keyword" },
+                        "event_id": { "type": "keyword" },
+                        "kind": { "type": "integer" },
+                        "author": { "type": "keyword" },
+                        "channel": { "type": "keyword" },
+                        "channel_type": { "type": "keyword" },
+                        "author_is_agent": { "type": "boolean" },
+                        "author_owner": { "type": "keyword" },
+                        "thread_root": { "type": "keyword" },
+                        "mentions": { "type": "keyword" },
+                        "created_at": { "type": "date", "format": "epoch_second" },
+                        "content": relevance::content_mapping()
+                    }
+                }),
+            ),
+            #[cfg(feature = "test-support")]
+            Self::Test => (
+                json!({}),
+                json!({
+                    "dynamic": "strict",
+                    "_source": { "excludes": ["body"] },
+                    "properties": {
+                        "community": { "type": "keyword" },
+                        "event_id": { "type": "keyword" },
+                        "kind": { "type": "integer" },
+                        "pubkey": { "type": "keyword" },
+                        "channel": { "type": "keyword" },
+                        "from_agent": { "type": "boolean" },
+                        "sent_at": { "type": "date", "format": "epoch_second" },
+                        "body": { "type": "text", "analyzer": "standard" }
+                    }
+                }),
+            ),
+        };
+        json!({ "settings": settings, "mappings": mappings, "aliases": aliases })
+    }
+
+    /// The stored source of `document`.
+    pub(crate) fn document_source(
+        self,
+        community: CommunityId,
+        document: &SearchDocument,
+    ) -> Value {
+        match self {
+            Self::V4 => json!({
+                "community": community.as_uuid().to_string(),
+                "event_id": hex::encode(document.event_id),
+                "kind": document.kind,
+                "author": hex::encode(document.pubkey),
+                "channel": document.channel_id.map(|id| id.to_string()),
+                "channel_type": document.channel_type,
+                "author_is_agent": document.author_owner.is_some(),
+                "author_owner": document.author_owner.map(hex::encode),
+                "thread_root": document.thread_root.map(hex::encode),
+                "mentions": document.mentions,
+                "created_at": document.created_at.timestamp(),
+                "content": document.content,
+            }),
+            #[cfg(feature = "test-support")]
+            Self::Test => json!({
+                "community": community.as_uuid().to_string(),
+                "event_id": hex::encode(document.event_id),
+                "kind": document.kind,
+                "pubkey": hex::encode(document.pubkey),
+                "channel": document.channel_id.map(|id| id.to_string()),
+                "from_agent": document.author_owner.is_some(),
+                "sent_at": document.created_at.timestamp(),
+                "body": document.content,
+            }),
+        }
+    }
+
+    /// The request of a search for `text` (normalized), returning hits
+    /// `offset..offset + per_page`, or `None` when nothing can match or the
+    /// page is past what the mapping serves. `now` dates the age factor.
+    /// `timeout` bounds the search on the cluster.
+    pub(crate) fn search_request(
+        self,
+        query: &SearchQuery,
+        text: &str,
+        offset: i64,
+        per_page: u32,
+        now: i64,
+        timeout: Duration,
+    ) -> Option<SearchRequest> {
+        let relevance = query.sort == SearchSort::Relevance;
+        match self {
+            Self::V4 => {
+                let text = relevance::text_query(text, query.mode, relevance)?;
+                // Every relevance search stops at the rescore window so all
+                // relevance queries share the same depth and rescored pages
+                // never interleave with unscored hits past the window.
+                let size = if relevance {
+                    (relevance::RESCORE_WINDOW - offset).min(i64::from(per_page))
+                } else {
+                    i64::from(per_page)
+                };
+                let Ok(size @ 1..) = u32::try_from(size) else {
+                    return None;
+                };
+                let age_at =
+                    (relevance && query.since.is_none() && query.until.is_none()).then_some(now);
+                Some(SearchRequest {
+                    body: v4_search_body(query, text, offset, size, age_at, timeout),
+                    age_at,
+                })
+            }
+            #[cfg(feature = "test-support")]
+            Self::Test => {
+                let mut body = json!({
+                    "from": offset,
+                    "size": per_page,
+                    "track_total_hits": false,
+                    "timeout": format!("{}ms", timeout.as_millis()),
+                    "_source": ["event_id", "kind", "pubkey", "channel", "sent_at"],
+                    "query": { "bool": {
+                        "filter": filters(query, &TEST_FIELDS),
+                        "must": [{ "match": { "body": { "query": text, "operator": "and" } } }]
+                    } },
+                });
+                body["sort"] = if relevance {
+                    json!([{ "_score": "desc" }, { "sent_at": "desc" }, { "event_id": "asc" }])
+                } else {
+                    json!([{ "sent_at": "desc" }, { "event_id": "asc" }])
+                };
+                Some(SearchRequest { body, age_at: None })
+            }
+        }
+    }
+
+    /// One hit of a search this mapping built.
+    pub(crate) fn parse_hit(self, hit: &Value) -> Result<SearchHit, SearchError> {
+        let fields = match self {
+            Self::V4 => &V4_FIELDS,
+            #[cfg(feature = "test-support")]
+            Self::Test => &TEST_FIELDS,
+        };
+        let invalid = || SearchError::Engine("unexpected search hit shape".into());
+        let source = &hit["_source"];
+        let bytes32 = |value: &Value| -> Result<[u8; 32], SearchError> {
+            let bytes = hex::decode(value.as_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
+            bytes.try_into().map_err(|_| invalid())
+        };
+        let channel_id = match source["channel"].as_str() {
+            Some(id) => Some(id.parse().map_err(|_| invalid())?),
+            None => None,
+        };
+        Ok(SearchHit {
+            event_id: bytes32(&source["event_id"])?,
+            kind: source["kind"]
+                .as_i64()
+                .and_then(|kind| i32::try_from(kind).ok())
+                .ok_or_else(invalid)?,
+            pubkey: bytes32(&source[fields.author])?,
+            channel_id,
+            created_at: source[fields.created_at].as_i64().ok_or_else(invalid)?,
+            rank: hit["_score"].as_f64().unwrap_or(0.0) as f32,
+        })
+    }
+}
+
+/// Names of the fields a mapping renamed, which filters and hits read.
+struct Fields {
+    author: &'static str,
+    author_is_agent: &'static str,
+    created_at: &'static str,
+}
+
+const V4_FIELDS: Fields = Fields {
+    author: "author",
+    author_is_agent: "author_is_agent",
+    created_at: "created_at",
+};
+
+#[cfg(feature = "test-support")]
+const TEST_FIELDS: Fields = Fields {
+    author: "pubkey",
+    author_is_agent: "from_agent",
+    created_at: "sent_at",
+};
+
+/// A search's filters: the community first, then scope, kinds, authors and
+/// time.
+fn filters(query: &SearchQuery, fields: &Fields) -> Vec<Value> {
+    let mut filter =
+        vec![json!({ "term": { "community": query.community.as_uuid().to_string() } })];
+    let channels = |ids: &[uuid::Uuid]| json!({ "terms": { "channel": ids.iter().map(|id| id.to_string()).collect::<Vec<_>>() } });
+    let channel_less = json!({ "bool": { "must_not": { "exists": { "field": "channel" } } } });
+    match &query.channel_scope {
+        ChannelScope::Any => {}
+        ChannelScope::ChannelLessOnly => filter.push(channel_less),
+        ChannelScope::Channels(ids) => filter.push(channels(ids)),
+        ChannelScope::ChannelsOrChannelLess(ids) => filter.push(json!({
+            "bool": { "should": [channels(ids), channel_less], "minimum_should_match": 1 }
+        })),
+    }
+    if let Some(kinds) = query.kinds.as_ref().filter(|kinds| !kinds.is_empty()) {
+        filter.push(json!({ "terms": { "kind": kinds } }));
+    }
+    if let Some(authors) = query.authors.as_ref().filter(|authors| !authors.is_empty()) {
+        let authors: Vec<String> = authors.iter().map(hex::encode).collect();
+        filter.push(json!({ "terms": { fields.author: authors } }));
+    }
+    if let Some(from) = query.from {
+        let agent = [
+            json!({ "term": { fields.author_is_agent: true } }),
+            json!({ "term": { fields.author: hex::encode(from.relay) } }),
+        ];
+        filter.push(match from.kind {
+            AuthorKind::Person => json!({ "bool": { "must_not": agent } }),
+            AuthorKind::Agent => json!({ "bool": { "should": agent, "minimum_should_match": 1 } }),
+        });
+    }
+    let mut range = serde_json::Map::new();
+    if let Some(since) = query.since {
+        range.insert("gte".into(), since.into());
+    }
+    if let Some(until) = query.until {
+        range.insert("lte".into(), until.into());
+    }
+    if !range.is_empty() {
+        filter.push(json!({ "range": { fields.created_at: range } }));
+    }
+    filter
+}
+
+/// The request body of a version 4 search: `text` decides what matches and
+/// its Q. Relevance order multiplies Q by the age factor when `age_at` is
+/// `Some` (omitted when `since` or `until` is set); newest order is by time
+/// alone.
+fn v4_search_body(
+    query: &SearchQuery,
+    text: relevance::TextQuery,
+    offset: i64,
+    per_page: u32,
+    age_at: Option<i64>,
+    timeout: Duration,
+) -> Value {
+    let mut body = json!({
+        "from": offset,
+        "size": per_page,
+        // No hit count: counting would visit every match.
+        "track_total_hits": false,
+        "timeout": format!("{}ms", timeout.as_millis()),
+        "_source": ["event_id", "kind", "author", "channel", "created_at"],
+        "query": { "bool": { "filter": filters(query, &V4_FIELDS), "must": [text.matched.clone()] } },
+    });
+    match query.sort {
+        SearchSort::Relevance => {
+            if let Some(rescore) = relevance::rescore(&text, age_at) {
+                // A rescore cannot follow a sort, so ties keep the engine's order;
+                // without a date filter the age factor already puts the newer of
+                // two equal matches first.
+                body["rescore"] = rescore;
+            } else {
+                body["sort"] = json!([
+                    { "_score": "desc" },
+                    { "created_at": "desc" },
+                    { "event_id": "asc" }
+                ]);
+            }
+        }
+        // No scores: computing them made a common word's search six times
+        // slower on a million messages, and time alone orders the hits.
+        SearchSort::Newest => {
+            body["sort"] = json!([{ "created_at": "desc" }, { "event_id": "asc" }]);
+        }
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_supported_version_has_a_mapping_and_the_newest_is_supported() {
+        assert!(SUPPORTED_MAPPING_VERSIONS.contains(&(MAPPING_VERSION as i32)));
+        for version in SUPPORTED_MAPPING_VERSIONS {
+            assert!(supports_mapping_version(*version), "{version}");
+        }
+        assert!(!supports_mapping_version(MAPPING_VERSION as i32 - 1));
+        assert!(!supports_mapping_version(MAPPING_VERSION as i32 + 1));
+    }
+}

@@ -311,6 +311,41 @@ struct ClaimedRow {
     event_id: [u8; 32],
     event_created_at: DateTime<Utc>,
     generation: Option<i64>,
+    /// When the row was queued, on the Postgres clock (`created_at`).
+    queued_at: DateTime<Utc>,
+    /// The transaction that last wrote the row (`xmin`, as text).
+    xmin: String,
+}
+
+/// A message a batch indexes for the first time: its row is the one the
+/// transaction that stored the message queued, untouched since.
+///
+/// The row and the event share their `xmin`, the transaction that wrote
+/// both, which tells this row apart from every other kind: backfill and
+/// rows the indexer re-queues are queued by later transactions, an edit or
+/// an author's new owner queues an event stored earlier, and a row the indexer parks or narrows to one generation is
+/// updated, which changes its `xmin`. A row left untouched for a retry, as
+/// after a failed bulk write, is still new: its sample then covers the wait
+/// for the retry, as a user's search would. A deletion's event is in
+/// [`SearchOutboxBatch::removed`], never here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewMessage {
+    /// Event id.
+    pub event_id: [u8; 32],
+    /// How long before the claim the transaction that stored the message
+    /// started, on the Postgres clock (the row's `created_at`, which is that
+    /// transaction's `now()`). Neither the signed `created_at` nor a relay's
+    /// clock is involved.
+    pub age_at_claim: std::time::Duration,
+    /// When the claim read that age, on this process's monotonic clock.
+    pub claimed: std::time::Instant,
+}
+
+impl NewMessage {
+    /// How long ago the transaction that stored the message started.
+    pub fn age(&self) -> std::time::Duration {
+        self.age_at_claim + self.claimed.elapsed()
+    }
 }
 
 /// Per-generation outcomes for a batch's events, passed to
@@ -355,9 +390,18 @@ pub struct SearchOutboxBatch {
     pub idle_limit: Option<std::time::Duration>,
     /// Whether this batch was claimed from the parked lane (`parked_at IS NOT NULL`).
     parked: bool,
+    /// The documents this batch writes for the first time; see [`NewMessage`].
+    new_messages: Vec<NewMessage>,
 }
 
 impl SearchOutboxBatch {
+    /// The documents this batch writes for the first time, in event order:
+    /// messages whose row was queued by the transaction that stored them. A
+    /// parked batch has none.
+    pub fn new_messages(&self) -> &[NewMessage] {
+        &self.new_messages
+    }
+
     /// The community every row in the batch belongs to.
     pub fn community(&self) -> CommunityId {
         self.tx.community()
@@ -802,7 +846,15 @@ pub async fn claim_batch_share(
     skip: &[CommunityId],
     workers: usize,
 ) -> Result<Option<SearchOutboxBatch>> {
-    claim_batch_inner(pool, limit, skip, ClaimMode::Active { workers }, None).await
+    claim_batch_inner(
+        pool,
+        limit,
+        skip,
+        ClaimMode::Active { workers },
+        None,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await
 }
 
 /// [`claim_batch_share`] scoped to the leader's known writable `generations`.
@@ -822,6 +874,7 @@ pub async fn claim_batch_share_for(
         skip,
         ClaimMode::Active { workers },
         Some(generations),
+        crate::observability::WriterOperation::Maintenance,
     )
     .await
 }
@@ -838,7 +891,15 @@ pub async fn claim_parked_batch(
     cooldown: std::time::Duration,
     skip: &[CommunityId],
 ) -> Result<Option<SearchOutboxBatch>> {
-    claim_batch_inner(pool, limit, skip, ClaimMode::Parked { cooldown }, None).await
+    claim_batch_inner(
+        pool,
+        limit,
+        skip,
+        ClaimMode::Parked { cooldown },
+        None,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await
 }
 
 /// [`claim_parked_batch`] scoped to the leader's known writable `generations`.
@@ -855,6 +916,7 @@ pub async fn claim_parked_batch_for(
         skip,
         ClaimMode::Parked { cooldown },
         Some(generations),
+        crate::observability::WriterOperation::Maintenance,
     )
     .await
 }
@@ -886,6 +948,7 @@ async fn claim_batch_inner(
     skip: &[CommunityId],
     mode: ClaimMode,
     known_writable: Option<&[i64]>,
+    operation: crate::observability::WriterOperation,
 ) -> Result<Option<SearchOutboxBatch>> {
     let workers = match mode {
         ClaimMode::Active { workers } => i32::try_from(workers.max(1)).unwrap_or(CLAIM_PARTITIONS),
@@ -954,12 +1017,8 @@ async fn claim_batch_inner(
             return Ok(None);
         };
         let community = CommunityId::from_uuid(id);
-        let Some(mut tx) = crate::begin_community_sweep_transaction(
-            pool,
-            community,
-            crate::observability::WriterOperation::Maintenance,
-        )
-        .await?
+        let Some(mut tx) =
+            crate::begin_community_sweep_transaction(pool, community, operation).await?
         else {
             refused.push(id);
             candidate_attempts += 1;
@@ -1017,7 +1076,8 @@ async fn claim_batch_inner(
         }
         let claim_sql = match mode {
             ClaimMode::Active { .. } => format!(
-                "SELECT o.id, o.event_id, o.event_created_at, o.generation \
+                "SELECT o.id, o.event_id, o.event_created_at, o.generation, \
+                        o.created_at, o.xmin::text AS row_xmin \
                  FROM search_outbox o \
                  WHERE o.community_id = $1 AND o.parked_at IS NULL \
                    AND get_byte(o.event_id, 0) % $3 = ANY($4) \
@@ -1027,7 +1087,8 @@ async fn claim_batch_inner(
                  LIMIT $2"
             ),
             ClaimMode::Parked { .. } => format!(
-                "SELECT o.id, o.event_id, o.event_created_at, o.generation \
+                "SELECT o.id, o.event_id, o.event_created_at, o.generation, \
+                        o.created_at, o.xmin::text AS row_xmin \
                  FROM search_outbox o \
                  WHERE o.community_id = $1 AND o.parked_at IS NOT NULL \
                    AND o.parked_at <= now() - make_interval(secs => $5) \
@@ -1108,6 +1169,8 @@ async fn claim_batch_inner(
                 event_id: event,
                 event_created_at,
                 generation,
+                queued_at: row.try_get("created_at")?,
+                xmin: row.try_get("row_xmin")?,
             });
             queued.insert(event, event_created_at);
         }
@@ -1138,6 +1201,7 @@ async fn claim_batch_inner(
                     version: 0,
                     idle_limit: None,
                     parked: matches!(mode, ClaimMode::Parked { .. }),
+                    new_messages: Vec::new(),
                 }));
             }
             refused.push(id);
@@ -1145,22 +1209,29 @@ async fn claim_batch_inner(
             continue;
         }
 
-        let documents = read_documents(&mut tx, &queued).await?;
-        let (version, idle_limit_ms): (i64, i64) = sqlx::query_as(
+        let read = read_documents_with_xmin(&mut tx, &queued).await?;
+        let (version, idle_limit_ms, read_at): (i64, i64, DateTime<Utc>) = sqlx::query_as(
             "SELECT nextval('search_index_version'), \
                     (EXTRACT(EPOCH FROM current_setting('idle_in_transaction_session_timeout')::interval) \
-                     * 1000)::bigint",
+                     * 1000)::bigint, \
+                    clock_timestamp()",
         )
         .fetch_one(tx.conn())
         .await?;
+        let read_instant = std::time::Instant::now();
         let idle_limit = u64::try_from(idle_limit_ms)
             .ok()
             .filter(|limit| *limit > 0)
             .map(std::time::Duration::from_millis);
-        for document in &documents {
+        let mut documents = Vec::with_capacity(read.len());
+        let mut event_xmins = std::collections::HashMap::with_capacity(read.len());
+        for (document, xmin) in read {
             queued.remove(&document.event_id);
+            event_xmins.insert(document.event_id, xmin);
+            documents.push(document);
         }
         let removed = queued.into_keys().collect();
+        let new_messages = new_messages(&claimed, &event_xmins, read_at, read_instant);
         return Ok(Some(SearchOutboxBatch {
             tx,
             rows: claimed,
@@ -1169,17 +1240,45 @@ async fn claim_batch_inner(
             version,
             idle_limit,
             parked: matches!(mode, ClaimMode::Parked { .. }),
+            new_messages,
         }));
     }
     Ok(None)
 }
 
+/// The claimed rows queued by the transaction that stored their event and
+/// untouched since, whose event is written now (see [`NewMessage`]), in
+/// event order. `event_xmins` holds the `xmin` of each event written;
+/// `read_at` is the Postgres clock at the claim, read at `read_instant`.
+fn new_messages(
+    rows: &[ClaimedRow],
+    event_xmins: &std::collections::HashMap<[u8; 32], String>,
+    read_at: DateTime<Utc>,
+    read_instant: std::time::Instant,
+) -> Vec<NewMessage> {
+    let mut found = std::collections::BTreeMap::new();
+    for row in rows {
+        if event_xmins.get(&row.event_id) == Some(&row.xmin) {
+            found.insert(
+                row.event_id,
+                NewMessage {
+                    event_id: row.event_id,
+                    age_at_claim: (read_at - row.queued_at).to_std().unwrap_or_default(),
+                    claimed: read_instant,
+                },
+            );
+        }
+    }
+    found.into_values().collect()
+}
+
 /// Read the current state of each live, searchable queued event, with the
-/// text of its latest live edit in place of its own.
-async fn read_documents(
+/// text of its latest live edit in place of its own, each with the `xmin`
+/// of its event row, as text.
+async fn read_documents_with_xmin(
     tx: &mut CommunityTx,
     queued: &std::collections::BTreeMap<[u8; 32], DateTime<Utc>>,
-) -> Result<Vec<SearchDocument>> {
+) -> Result<Vec<(SearchDocument, String)>> {
     let community = tx.community();
     let ids: Vec<&[u8]> = queued.keys().map(|id| id.as_slice()).collect();
     let created: Vec<DateTime<Utc>> = queued.values().copied().collect();
@@ -1189,7 +1288,7 @@ async fn read_documents(
     // `idx_events_media_edit_target`, whose predicate needs the literal kind.
     // scope-lint: manual: every events, channels, users, thread_metadata join is on community_id = $1
     let sql = format!(
-        "SELECT e.id, e.kind, e.pubkey, e.channel_id, e.created_at, \
+        "SELECT e.id, e.kind, e.pubkey, e.channel_id, e.created_at, e.xmin::text AS event_xmin, \
                 COALESCE(edit.content, e.content) AS content, \
                 c.channel_type::text AS channel_type, \
                 u.agent_owner_pubkey AS author_owner, \
@@ -1224,7 +1323,7 @@ async fn read_documents(
         .await?;
     let mut documents = Vec::with_capacity(rows.len());
     for row in rows {
-        documents.push(SearchDocument {
+        let document = SearchDocument {
             event_id: bytes32(row.try_get("id")?)?,
             kind: row.try_get("kind")?,
             pubkey: bytes32(row.try_get("pubkey")?)?,
@@ -1241,7 +1340,8 @@ async fn read_documents(
                 .map(bytes32)
                 .transpose()?,
             mentions: row.try_get("mentions")?,
-        });
+        };
+        documents.push((document, row.try_get("event_xmin")?));
     }
     Ok(documents)
 }
@@ -1322,6 +1422,9 @@ pub struct PromoteOutboxStatus {
 #[derive(Debug, Clone)]
 pub struct SearchOutboxStore {
     pool: PgPool,
+    /// The pool and operation its checkouts are counted under: the serving
+    /// writer's maintenance, or the search indexer pool's.
+    operation: crate::observability::WriterOperation,
 }
 
 impl crate::Db {
@@ -1329,7 +1432,67 @@ impl crate::Db {
     pub fn search_outbox_store(&self) -> SearchOutboxStore {
         SearchOutboxStore {
             pool: self.pool.clone(),
+            operation: crate::observability::WriterOperation::Maintenance,
         }
+    }
+}
+
+/// The search indexer's own writer pool, so its claim transactions, which
+/// stay open for a whole OpenSearch bulk request, never take connections
+/// that serving writes need. Clone is cheap.
+///
+/// It opens no connection until the indexer first uses it, keeps no warm
+/// floor (`min_connections` 0), so idle connections close once the pool's
+/// reaper finds them past their max lifetime or idle timeout, and allows
+/// `workers + 2`: one per drain worker, one for the lease holder's queries
+/// between drains (generation reads, backfill, parked retries and gauges),
+/// and one for the outbox depth sampler. Only the lease holder uses it, so
+/// on every other relay it stays empty.
+#[derive(Debug, Clone)]
+pub struct SearchIndexerPool {
+    pub(crate) pool: PgPool,
+    workers: usize,
+}
+
+impl SearchIndexerPool {
+    /// Create the pool for `workers` (at least one) drain workers, without
+    /// connecting. An indexer given this pool runs that many workers, so the
+    /// pool and the workers are sized from one number. It gets the same
+    /// session timeouts and isolation checks as every writer pool (see
+    /// `Db::connect_writer_pool`), which the indexer relies on to size each
+    /// bulk request. `config`'s reader URL and pool sizes are not used.
+    /// Fails only if the database URL is invalid.
+    pub fn connect(config: &crate::DbConfig, workers: usize) -> Result<Self> {
+        let workers = workers.max(1);
+        let config = crate::DbConfig {
+            read_database_url: None,
+            max_connections: u32::try_from(workers).unwrap_or(u32::MAX).saturating_add(2),
+            min_connections: 0,
+            writer_pool_role: crate::DbPoolRole::SearchIndexer,
+            ..config.clone()
+        };
+        Ok(Self {
+            pool: crate::Db::connect_lazy_writer_pool(&config)?,
+            workers,
+        })
+    }
+
+    /// The drain workers this pool was sized for.
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+
+    /// The search outbox and backfill over this pool.
+    pub fn search_outbox_store(&self) -> SearchOutboxStore {
+        SearchOutboxStore {
+            pool: self.pool.clone(),
+            operation: crate::observability::WriterOperation::SearchIndexerMaintenance,
+        }
+    }
+
+    /// Pool utilisation, for the relay's pool metrics.
+    pub fn pool_stats(&self) -> crate::DbPoolStats {
+        crate::DbPoolStats::from_pool(&self.pool)
     }
 }
 
@@ -1341,7 +1504,15 @@ impl SearchOutboxStore {
         skip: &[CommunityId],
         workers: usize,
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_batch_share(&self.pool, limit, skip, workers).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Active { workers },
+            None,
+            self.operation,
+        )
+        .await
     }
 
     /// See [`claim_batch_share_for`].
@@ -1352,7 +1523,15 @@ impl SearchOutboxStore {
         workers: usize,
         generations: &[i64],
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_batch_share_for(&self.pool, limit, skip, workers, generations).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Active { workers },
+            Some(generations),
+            self.operation,
+        )
+        .await
     }
 
     /// See [`claim_parked_batch`].
@@ -1362,7 +1541,15 @@ impl SearchOutboxStore {
         cooldown: std::time::Duration,
         skip: &[CommunityId],
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_parked_batch(&self.pool, limit, cooldown, skip).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Parked { cooldown },
+            None,
+            self.operation,
+        )
+        .await
     }
 
     /// See [`claim_parked_batch_for`].
@@ -1373,7 +1560,15 @@ impl SearchOutboxStore {
         skip: &[CommunityId],
         generations: &[i64],
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_parked_batch_for(&self.pool, limit, cooldown, skip, generations).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Parked { cooldown },
+            Some(generations),
+            self.operation,
+        )
+        .await
     }
 
     /// See [`parked_counts`].
@@ -1463,7 +1658,8 @@ impl SearchOutboxStore {
         skip: &[CommunityId],
         generation: i64,
     ) -> Result<Option<crate::search_backfill::BackfillStep>> {
-        crate::search_backfill::step(&self.pool, limit, skip, generation).await
+        crate::search_backfill::step_counted_as(&self.pool, limit, skip, generation, self.operation)
+            .await
     }
 
     /// See [`crate::search_backfill::remaining`].

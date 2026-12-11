@@ -54,9 +54,18 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
     // Tenant tables (0106, 0107, 0117, 20261209170202), operator-global NIP-FI
     // disconnect tables indexed by 0117 (0114), upload lease attribution (0111),
-    // and the delivery table drop (20261209173346; the tables' fence triggers go
-    // with them).
-    for version in [106, 107, 111, 114, 117, 20261209170202, 20261209173346] {
+    // the outbox (20261209165600), and the delivery table drop (20261209173346;
+    // the tables' fence triggers go with them).
+    for version in [
+        106,
+        107,
+        111,
+        114,
+        117,
+        20261209165600,
+        20261209170202,
+        20261209173346,
+    ] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1583,7 +1592,10 @@ mod postgres_tests {
             "search_index_generations",
             "nip_fi_command_replays",
             "nip_fi_disconnects",
+            "outbox",
             "scheduled_sends",
+            "backfills",
+            "backfill_audit",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
@@ -1739,11 +1751,12 @@ mod postgres_tests {
                 );
             }
         }
-        // The name indexes (0083, 0122) are compared on their own for that
-        // reason.
+        // The name indexes (0083, 0122) and the default-channel index (20261209192103)
+        // are compared on their own for that reason.
         for (index, migration) in [
             ("idx_channels_listed_name", "0083"),
             ("idx_channels_group_name", "0122"),
+            ("idx_channels_auto_join", "20261209192103"),
         ] {
             let named = |shapes: Vec<(String, String, String)>| {
                 shapes
@@ -1780,6 +1793,8 @@ mod postgres_tests {
             "workflow_runs",
             "push_gateway_installations",
             "push_gateway_delegations",
+            "backfills",
+            "backfill_audit",
         ] {
             assert_eq!(
                 constraints(&desired, table).await,
@@ -2672,7 +2687,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,git_grants,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
+                "(missing=channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2734,7 +2749,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,git_grants,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
+                "(missing=channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );

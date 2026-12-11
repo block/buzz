@@ -178,6 +178,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
                     event_id: Some(event.id.to_hex()),
                     error: "lost acknowledgement".into(),
                     next_attempt_at: retry_at,
+                    renew_join: false,
                 },
                 next,
             )

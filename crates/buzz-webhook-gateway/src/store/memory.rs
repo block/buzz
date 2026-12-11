@@ -57,6 +57,7 @@ pub struct StoredMessage {
     pub received_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
     pub signed_at: Option<DateTime<Utc>>,
+    join_signed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
@@ -184,10 +185,12 @@ impl Store for MemoryStore {
                 (integration.community_host == community
                     && s.owners.get(&id) == Some(&owner)
                     && after.is_none_or(|cursor| id > cursor))
-                .then_some(OwnedIntegration {
+                .then(|| OwnedIntegration {
                     id,
                     source_agent,
                     provider: integration.provider,
+                    revision: integration.revision,
+                    config: integration.config.clone(),
                 })
             })
             .collect();
@@ -525,6 +528,7 @@ impl OutboxStore for MemoryStore {
                 received_at,
                 completed_at: (state != DeliveryState::Queued).then_some(now),
                 signed_at: None,
+                join_signed_at: None,
             };
             s.messages.entry(key).or_insert(stored);
         }
@@ -585,6 +589,7 @@ impl OutboxStore for MemoryStore {
             row.next_attempt_at = Some(now + lease);
             let signed_at = *row.signed_at.get_or_insert(now);
             claimed.push(ClaimedMessage {
+                caller_selected: row.required_author.is_some(),
                 signed_event: row.signed_event.clone(),
                 required_author: row.required_author.or(source_agent),
                 follow_up,
@@ -595,6 +600,7 @@ impl OutboxStore for MemoryStore {
                 received_at: row.received_at,
                 attempts: row.attempts,
                 signed_at,
+                join_signed_at: row.join_signed_at,
                 event_id: row.event_id.clone(),
                 key,
             });
@@ -661,7 +667,11 @@ impl OutboxStore for MemoryStore {
                 event_id,
                 error,
                 next_attempt_at,
+                renew_join,
             } => {
+                if renew_join {
+                    row.join_signed_at = Some(next_attempt_at);
+                }
                 row.event_id = event_id.or(row.event_id.take());
                 row.next_attempt_at = Some(next_attempt_at);
                 row.last_error = Some(storable(&error));
@@ -669,6 +679,7 @@ impl OutboxStore for MemoryStore {
             ForwardOutcome::Restamp { error } => {
                 row.event_id = None;
                 row.signed_at = None;
+                row.join_signed_at = None;
                 row.signed_event = None;
                 row.next_attempt_at = Some(now);
                 row.last_error = Some(storable(&error));

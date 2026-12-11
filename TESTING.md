@@ -323,91 +323,6 @@ header fallback. There is no REST API for fetching message threads — use
 
 ---
 
-## ACP Harness (optional, end-to-end with a real agent)
-
-`buzz-acp` connects an ACP-speaking agent (goose, codex, claude code,
-buzz-agent) to the relay. The harness listens for events, drives the
-agent over stdio, and the agent replies through MCP tools.
-
-Minimum recipe — assumes the relay from step 3 is running and the channel
-`$CHANNEL` from step 4 still exists. The agent identity must be **different**
-from the sender identity (`BUZZ_ACP_RESPOND_TO=anyone` still skips events
-the agent signed itself).
-
-```bash
-cargo build --release -p buzz-acp
-export PATH="$PWD/target/release:$PATH"
-
-# 1. Save your sender identity from step 4 — you'll need it to @mention the agent
-SENDER_SK="$BUZZ_PRIVATE_KEY"
-
-# 2. Mint a fresh agent identity and capture its pubkey
-AGENT_GEN=$(buzz-admin generate-key)
-AGENT_SK=$(echo "$AGENT_GEN" | awk '/Secret key:/ {print $3}')
-AGENT_PUBKEY=$(echo "$AGENT_GEN" | awk '/Public key:/ {print $3}')
-
-# 3. Add the agent as a member of $CHANNEL — still using the sender identity.
-#    Skip this and the agent boots to "discovered 0 channel(s) → agent will
-#    sit idle" and silently ignores every mention.
-buzz channels add-member --channel "$CHANNEL" --pubkey "$AGENT_PUBKEY" --role member
-
-# 4. Switch to the agent identity and start it.
-#    buzz-acp wants ws:// (not http://). If you set BUZZ_RELAY_URL to an
-#    http:// URL in step 3, set the ws:// equivalent here — same host/port.
-export BUZZ_PRIVATE_KEY="$AGENT_SK"
-export BUZZ_RELAY_URL=ws://localhost:3000   # match step 3 (e.g. ws://localhost:3030 if overridden)
-export BUZZ_ACP_RESPOND_TO=anyone           # default is owner-only; opens the gate for testing
-# NIP-AE core-memory prompt injection is on by default; set BUZZ_ACP_NO_MEMORY=true to opt out.
-export GOOSE_MODE=auto                        # must be 'auto' or goose hangs on prompts
-
-buzz-acp                                    # foreground; logs to stdout (run in a separate terminal)
-
-# Optional: turn on per-turn tracing if the default log is too quiet.
-# RUST_LOG=buzz_acp=debug buzz-acp
-```
-
-> **Using a different ACP agent?** The default recipe assumes `goose` is on
-> `$PATH` and configured (`goose --version` should print). For codex / claude
-> code / buzz-agent, set `BUZZ_ACP_AGENT_COMMAND` and `BUZZ_ACP_AGENT_ARGS`
-> accordingly — see `crates/buzz-acp/README.md`. Without these, buzz-acp
-> will fail to spawn the agent subprocess on startup.
-
-If you started the agent before adding it to the channel, just run the
-`add-member` afterwards — it picks up the membership notification live and
-subscribes without restart (`membership notification: subscribing to new channel …`).
-
-The justfile also ships `just goose key="$AGENT_NSEC"` (foreground) and
-`just goose-bg key="$AGENT_NSEC"` (background screen session) which set the
-same env. See `crates/buzz-acp/README.md` for parallel agents, heartbeats,
-respond-to gates, and forum subscriptions.
-
-To exercise deferred ACP startup, add `BUZZ_ACP_LAZY_POOL=true` before launching
-`buzz-acp`. The harness should connect, authenticate, subscribe, and publish
-online presence without starting the configured ACP child. The first accepted,
-flushable mention should start exactly one child and then dispatch the queued
-message. Automated coverage in `pool_lifecycle_state` pins single-wake,
-retry/backoff, and stale-result behavior; it does not replace this real
-relay/process smoke test.
-
-Send the agent a task — switch your shell back to the **sender** identity
-from step 4 and @mention the agent:
-
-```bash
-export BUZZ_PRIVATE_KEY=$SENDER_SK          # the key from step 4
-buzz messages send --channel "$CHANNEL" \
-  --content "Hey agent, reply PONG only."
-
-# Wait 10–90s, then read the channel — the agent's reply is a kind:9 from
-# AGENT_PUBKEY. The current ACP build is quiet on stdout during a turn, so
-# `buzz messages get` is how you confirm it ran.
-buzz messages get --channel "$CHANNEL" --limit 5 | jq '.[] | {pubkey, content}'
-```
-
-Replies are kind:9 in the same channel; `buzz messages thread --channel <id>
---event <event_id>` fetches the reply chain for a specific mention.
-
----
-
 ## Configuration reference
 
 The relay reads all configuration from environment variables. Defaults work
@@ -425,6 +340,7 @@ out of the box with `just setup` or `just relay`. Common overrides:
 | `BUZZ_REQUIRE_RELAY_MEMBERSHIP` | `false`                     | When true, only pubkeys in `relay_members` can connect to any community; an operator can also close one community with the membership-policy route |
 | `BUZZ_DRAIN_JITTER_MS`          | `0` (off)                   | Per-connection upper bound, in ms, for the random delay before each live WebSocket gets its `1012 Service Restart` close on graceful shutdown. `0` closes every socket at once (the previous behavior). A positive value spreads closes uniformly over `[1, value]` ms to avoid a reconnect thundering herd on rolling deploys. Values above `20000` are capped to `20000` (`MAX_DRAIN_JITTER_MS`) to leave close-frame delivery headroom under the relay's 30s hard-drain timeout. Empty or whitespace-only is treated as unset (off); a non-integer fails startup loudly. |
 | `BUZZ_AUDIT_ENABLED`            | `true`                      | Tamper-evident event/media audit log. Set `false`/`0`/`off` to skip its DB pool and writes. Does not disable the separate moderation audit trail. |
+| `BUZZ_GROUPS_ENABLED`           | `true`                      | Group creation (`channel_type = group`, NOSTR.md Groups). Set `false` to refuse group creates and leave `buzz-groups` out of NIP-11; existing groups keep every group rule. |
 | `BUZZ_WORKFLOW_AGENT_MENTIONS`  | `any`                       | `owner` turns on owner-only agent mentions: only runs the owner or a timer started can direct agents. Any value other than `any` or `owner` fails startup. See [docs/operator-workflow-agent-mentions.md](docs/operator-workflow-agent-mentions.md). |
 | `BUZZ_AUTO_MIGRATE`             | `false`                     | Opt in with `true`/`1`/`yes`/`on` to run embedded SQLx migrations on relay startup |
 | `RELAY_OWNER_PUBKEY`              | unset                       | Bootstrapped as `owner` in `relay_members` at first start |

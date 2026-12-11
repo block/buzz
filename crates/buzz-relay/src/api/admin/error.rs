@@ -15,6 +15,9 @@ pub struct ApiError {
 #[derive(Serialize)]
 struct ErrorEnvelope {
     error: ErrorBody,
+    /// Typed result fields an error answer carries beside the envelope.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -91,8 +94,10 @@ impl ApiError {
     }
 }
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
+impl ApiError {
+    /// The error envelope beside the typed result fields in `extra`, which
+    /// must not have an `error` key.
+    pub fn into_response_with(self, extra: serde_json::Map<String, serde_json::Value>) -> Response {
         let mut response = (
             self.status,
             Json(ErrorEnvelope {
@@ -101,6 +106,7 @@ impl IntoResponse for ApiError {
                     message: self.message,
                     request_id: uuid::Uuid::new_v4(),
                 },
+                extra,
             }),
         )
             .into_response();
@@ -114,6 +120,12 @@ impl IntoResponse for ApiError {
             );
         }
         response
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        self.into_response_with(serde_json::Map::new())
     }
 }
 
