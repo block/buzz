@@ -2474,11 +2474,6 @@ fn validate_event_reminder(event: &Event) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Resolve the `author_type` metric label (`"agent"` / `"human"`) for an
-/// event author, from `users.agent_owner_pubkey IS NOT NULL` via a
-/// per-community cache. Metric-labeling only — never used for authorization.
-/// Unknown pubkeys and lookup errors count as "human" (the label must not
-/// add a failure path to ingest).
 /// The bytes an author chose for an event: its content plus every tag
 /// string. The fixed-size envelope (id, pubkey, signature, kind and
 /// timestamp) is left out, so the value tracks what a client or integration
@@ -2493,6 +2488,11 @@ fn event_payload_bytes(event: &Event) -> usize {
             .sum::<usize>()
 }
 
+/// Resolve the `author_type` metric label (`"agent"` / `"human"`) for an
+/// event author, from `users.agent_owner_pubkey IS NOT NULL` via a
+/// per-community cache. Metric-labeling only — never used for authorization.
+/// Unknown pubkeys and lookup errors count as "human" (the label must not
+/// add a failure path to ingest).
 async fn author_type_label(
     state: &Arc<AppState>,
     tenant: &TenantContext,

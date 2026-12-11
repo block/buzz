@@ -543,10 +543,38 @@ mod tests {
         }
     }
 
+    /// A subscription source whose relay session is not ready yet.
+    struct NotReady;
+
+    #[async_trait::async_trait]
+    impl SubscriptionSource for NotReady {
+        async fn snapshot(
+            &self,
+            _: &str,
+            _: Uuid,
+            _: Option<nostr::PublicKey>,
+        ) -> Result<crate::channel_subscriptions::Snapshot, SignerError> {
+            Err(SignerError::Unavailable("not ready".into()))
+        }
+    }
+
+    fn queue_age(scrape: &str, outcome: &str, series: &str) -> Option<f64> {
+        let name = format!(
+            r#"webhook_gateway_queue_age_seconds_{series}{{stage="fanout",outcome="{outcome}"}} "#
+        );
+        scrape
+            .lines()
+            .find_map(|line| line.strip_prefix(name.as_str()))
+            .and_then(|value| value.parse().ok())
+    }
+
     #[tokio::test]
-    async fn a_settled_delivery_records_how_long_it_waited() {
-        fn twenty_seconds_later() -> DateTime<Utc> {
-            t0() + Duration::seconds(20)
+    async fn each_retry_and_settlement_records_how_long_the_delivery_waited() {
+        fn five_seconds_later() -> DateTime<Utc> {
+            t0() + Duration::seconds(5)
+        }
+        fn after_the_lease() -> DateTime<Utc> {
+            t0() + Duration::seconds(80)
         }
         let store = Arc::new(MemoryStore::default());
         let id = integration(&store, None, None).await;
@@ -560,28 +588,34 @@ mod tests {
             )
             .await;
         deliver(&store, id, "d-1", br#"{"action":"opened"}"#).await;
-        let fanout = Fanout {
-            store: store.clone(),
-            subscriptions: Arc::new(subscriptions),
-            concurrency: 1,
-            retry_max_age: Duration::hours(24),
-            now: twenty_seconds_later,
-        };
-
         let (recorder, handle) = crate::metrics::test_recorder();
         let _guard = metrics::set_default_local_recorder(&recorder);
-        assert_eq!(fanout.run_once().await.unwrap(), 1);
 
+        let deferred = Fanout {
+            store: store.clone(),
+            subscriptions: Arc::new(NotReady),
+            concurrency: 1,
+            retry_max_age: Duration::hours(24),
+            now: five_seconds_later,
+        };
+        assert_eq!(deferred.run_once().await.unwrap(), 1);
+        let settled = Fanout {
+            subscriptions: Arc::new(subscriptions),
+            now: after_the_lease,
+            ..deferred
+        };
+        assert_eq!(settled.run_once().await.unwrap(), 1);
+
+        // The webhook arrived at t0: the retry came 5 s later, the fan-out 80 s.
         let scrape = handle.render();
-        let series = r#"webhook_gateway_queue_age_seconds_bucket{stage="fanout",outcome="fanned""#;
-        assert!(
-            scrape.contains(&format!(r#"{series},le="15"}} 0"#)),
-            "{scrape}"
-        );
-        assert!(
-            scrape.contains(&format!(r#"{series},le="60"}} 1"#)),
-            "{scrape}"
-        );
+        for (outcome, seconds) in [("retry", 5.0), ("fanned", 80.0)] {
+            assert_eq!(
+                queue_age(&scrape, outcome, "sum"),
+                Some(seconds),
+                "{scrape}"
+            );
+            assert_eq!(queue_age(&scrape, outcome, "count"), Some(1.0), "{scrape}");
+        }
     }
 
     #[tokio::test]

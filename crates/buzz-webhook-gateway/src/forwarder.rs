@@ -135,13 +135,17 @@ impl Forwarder {
                         ForwardResult::Retry
                     }
                 };
-                record_queue_age(QueueStage::Forward, result.label(), message.received_at, now);
-                if let Err(error) = store
-                    .complete_message(&message, outcome, now)
-                    .await
-                {
-                    record_forwarder_failure();
-                    tracing::warn!(%error, "webhook gateway could not record send outcome");
+                match store.complete_message(&message, outcome, now).await {
+                    // Only a stored outcome counts: a lost claim or a store
+                    // error leaves the message queued for another attempt.
+                    Ok(true) => {
+                        record_queue_age(QueueStage::Forward, result.label(), message.received_at, now)
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        record_forwarder_failure();
+                        tracing::warn!(%error, "webhook gateway could not record send outcome");
+                    }
                 }
             });
         }

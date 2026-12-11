@@ -62,6 +62,8 @@ pub enum QueueStage {
 /// attempt settled it or put it back in the queue. The gateway keeps no
 /// queue-depth gauge, so this is the backlog signal: when the relay throttles
 /// an integration, the ages of its retries climb toward the retry budget.
+/// Callers record only outcomes the store applied: an attempt whose claim
+/// another worker took, or whose result could not be stored, records nothing.
 pub fn record_queue_age(
     stage: QueueStage,
     outcome: &'static str,
