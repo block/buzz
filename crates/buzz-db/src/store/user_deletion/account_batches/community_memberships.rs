@@ -123,7 +123,7 @@ async fn check_signer(
 ) -> Result<()> {
     let mismatch: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND kind=13534
-         AND channel_id IS NULL AND deleted_at IS NULL AND pubkey<>$2)",
+         AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND deleted_at IS NULL AND pubkey<>$2)",
     )
     .bind(community)
     .bind(signer.public_key().to_bytes().as_slice())

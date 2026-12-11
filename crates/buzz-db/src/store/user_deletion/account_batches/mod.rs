@@ -14,6 +14,7 @@ mod memberships;
 mod operations;
 mod ownership;
 mod scope;
+pub(super) use operations::remains;
 use operations::{Operation, GLOBAL_OPERATIONS, OPERATIONS};
 pub use scope::{AccountCommunityScope, AccountScope};
 

@@ -14,6 +14,8 @@ pub mod api_token;
 pub mod archived_identities;
 /// Per-community hash-chain audit log storage.
 pub mod audit_log;
+/// Durable data backfills: lifecycle, claims, fenced batches and validation.
+pub mod backfill;
 /// Channel lifecycle and metadata persistence.
 pub mod channel;
 /// Channel membership and roster persistence.
@@ -56,6 +58,9 @@ mod event_follow_up_postgres_tests;
 #[cfg(test)]
 mod event_floor_postgres_tests;
 
+#[cfg(test)]
+mod home_channel_postgres_tests;
+
 /// Home feed queries.
 pub mod feed;
 /// The governed Git land transaction.
@@ -73,6 +78,10 @@ pub mod membership_snapshot;
 pub mod moderation;
 /// Deployment-global operator-listener mention registrations and delivery queues.
 pub mod operator_listener;
+/// The generic transactional outbox.
+pub mod outbox;
+#[cfg(test)]
+mod outbox_postgres_tests;
 /// Monthly table partition management.
 pub mod partition;
 /// Private signer-owned accessory read progress.

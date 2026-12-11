@@ -1,7 +1,7 @@
 //! The document shape of each mapping version this build supports.
 //!
 //! A [`Mapping`] owns everything that depends on how an index of one version
-//! stores a message: its settings and field mapping, a document's source, the
+//! stores a message: its analysis settings and field mapping, a document's source, the
 //! query a search sends and how a hit is read back. A [`super::SearchIndex`]
 //! aimed at a generation dispatches on that generation's version, so one
 //! relay can write a `building` generation of the newest version while it
@@ -90,7 +90,10 @@ impl Mapping {
         }
     }
 
-    /// Settings, mapping and aliases of a new index.
+    /// Analysis settings, mapping and aliases of a new index: what is the
+    /// same in every environment. The per-environment `settings.index`
+    /// (shards, replicas, refresh interval) is added when the index is
+    /// created, from [`super::IndexSettings`].
     pub(crate) fn index_definition(self, aliases: &[&str]) -> Value {
         let aliases: serde_json::Map<String, Value> = aliases
             .iter()
@@ -98,10 +101,7 @@ impl Mapping {
             .collect();
         let (settings, mappings) = match self {
             Self::V4 => (
-                json!({
-                    "index": { "refresh_interval": "30s" },
-                    "analysis": relevance::analysis()
-                }),
+                json!({ "analysis": relevance::analysis() }),
                 json!({
                     "dynamic": "strict",
                     "_source": { "excludes": ["content"] },
@@ -123,7 +123,7 @@ impl Mapping {
             ),
             #[cfg(feature = "test-support")]
             Self::Test => (
-                json!({ "index": { "refresh_interval": "30s" } }),
+                json!({}),
                 json!({
                     "dynamic": "strict",
                     "_source": { "excludes": ["body"] },

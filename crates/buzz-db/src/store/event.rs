@@ -73,7 +73,8 @@ pub struct EventQuery {
     /// `created_at < until OR (created_at = until AND id > before_id)`.
     /// When set, `until` must also be set.
     pub before_id: Option<Vec<u8>>,
-    /// When true, restricts results to global events (`channel_id IS NULL`).
+    /// When true, restricts results to global events: `channel_id` NULL or
+    /// [`HOME_CHANNEL_ID`](crate::HOME_CHANNEL_ID).
     /// Use for endpoints that serve non-channel data (e.g. kind:1 notes) to
     /// defensively prevent leaking channel-scoped events if the ingest
     /// invariant (`is_global_only_kind`) ever changes.
@@ -852,7 +853,8 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         qb.push(format!(" AND {col_prefix}channel_id = "))
             .push_bind(ch);
     } else if q.global_only {
-        qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
+        qb.push(" AND ")
+            .push(crate::channel_less_sql(&format!("{col_prefix}channel_id")));
     }
 
     if let Some(ks) = q.kinds.as_deref().filter(|k| !k.is_empty()) {
@@ -1501,7 +1503,8 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
     };
     if ch_ids.is_empty() {
         if q.channel_ids_include_global {
-            qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
+            qb.push(" AND ")
+                .push(crate::channel_less_sql(&format!("{col_prefix}channel_id")));
         } else {
             qb.push(" AND FALSE");
         }
@@ -1509,7 +1512,8 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
     }
     qb.push(" AND (");
     if q.channel_ids_include_global {
-        qb.push(format!("{col_prefix}channel_id IS NULL OR "));
+        qb.push(crate::channel_less_sql(&format!("{col_prefix}channel_id")))
+            .push(" OR ");
     }
     qb.push(format!("{col_prefix}channel_id = ANY("))
         .push_bind(ch_ids.clone())
@@ -1599,7 +1603,7 @@ pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<S
     let sig_bytes: Vec<u8> = row.try_get("sig")?;
     let received_at: DateTime<Utc> = row.try_get("received_at")?;
 
-    let channel_id: Option<Uuid> = row.try_get("channel_id")?;
+    let channel_id = crate::channel_from_db(row.try_get("channel_id")?);
 
     // kind is stored as i32 (Postgres INT) but Nostr uses u16. Values > 65535 are corrupt.
     let kind_u16 = u16::try_from(kind_i32)
@@ -1735,7 +1739,8 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
         qb.push(format!(" AND {col_prefix}channel_id = "))
             .push_bind(ch);
     } else if q.global_only {
-        qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
+        qb.push(" AND ")
+            .push(crate::channel_less_sql(&format!("{col_prefix}channel_id")));
     }
 
     push_channel_scope(&mut qb, col_prefix, q);
@@ -1991,7 +1996,30 @@ pub(crate) async fn get_event_by_id_and_created_at_with_operation(
     }
 }
 
-/// Fetches the latest global (non-channel, `channel_id IS NULL`) replaceable event
+pub(crate) async fn live_event_exists(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    event: &Event,
+) -> Result<bool> {
+    let seconds = i64::try_from(event.created_at.as_secs())
+        .map_err(|_| DbError::InvalidTimestamp(i64::MAX))?;
+    let created_at =
+        DateTime::<Utc>::from_timestamp(seconds, 0).ok_or(DbError::InvalidTimestamp(seconds))?;
+    // Plan with the signed timestamp so Postgres can prune partitions before
+    // taking locks. A generic prepared plan would lock all partitions on PG16.
+    let row = sqlx::query(
+        "SELECT 1 FROM events WHERE community_id = $1 AND id = $2 AND created_at = $3 AND deleted_at IS NULL LIMIT 1",
+    )
+    .persistent(false)
+    .bind(community_id.as_uuid())
+    .bind(event.id.as_bytes().as_slice())
+    .bind(created_at)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// Fetches the latest global (channel-less) replaceable event
 /// for a (kind, pubkey) pair.
 ///
 /// Uses canonical NIP-16 ordering: `created_at DESC, id ASC LIMIT 1`.
@@ -2011,7 +2039,9 @@ pub async fn get_latest_global_replaceable(
     let row = sqlx::query(
         "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
          FROM events \
-         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id IS NULL AND deleted_at IS NULL \
+         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
+           AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) \
+           AND deleted_at IS NULL \
          ORDER BY created_at DESC, id ASC \
          LIMIT 1",
     )
@@ -2871,6 +2901,69 @@ impl Db {
             .await
     }
 
+    /// A subscription history read that must include every event committed
+    /// before the live interest it overlaps was confirmed at `live_since`.
+    ///
+    /// A replica may lag, and a read that misses an event committed before
+    /// the confirm would be followed by an EOSE that tells the client its
+    /// history is complete, and by no live copy: the event was published
+    /// before anything here listened. So the read is served only by a reader
+    /// session proved to have replayed a heartbeat sent after `live_since`
+    /// (see [`Db::route_live_history`]). With replica routing configured it
+    /// never falls back to the writer: when no such session is available in
+    /// time, or the replica page fails, it returns
+    /// [`crate::DbError::LiveHistoryUnavailable`] (or the replica's statement
+    /// cancel). Same caller-classification table as
+    /// [`Db::query_events_routed`].
+    ///
+    /// Scope: as [`Db::query_events`].
+    #[datastore_span(name = "query_events_live_history", system = "postgresql")]
+    pub async fn query_events_live_history(
+        &self,
+        scope: Scope,
+        path: &'static str,
+        q: &EventQuery,
+        live_since: std::time::Instant,
+    ) -> Result<Vec<StoredEvent>> {
+        check_query_scope(&scope, q)?;
+        if let Some(answer) = crate::event::answer_without_db(q) {
+            return answer;
+        }
+        if crate::event::requires_writer_for_schedule_kinds(q) || self.git_read_needs_primary(q) {
+            Self::record_route(path, "writer", "kind_requires_writer");
+            return self.query_events(scope, q).await;
+        }
+        match self.route_live_history(path, live_since).await? {
+            crate::LiveHistoryRoute::Writer => {
+                crate::event::query_events_with_operation(
+                    &self.pool,
+                    q,
+                    crate::observability::WriterOperation::SubscriptionHistory,
+                )
+                .await
+            }
+            crate::LiveHistoryRoute::Replica(mut tx) => {
+                match crate::event::query_events_on(&mut tx, q, crate::event::ReadDeadline::Session)
+                    .await
+                {
+                    Ok(events) => {
+                        Self::record_route(path, "replica", "sent_since");
+                        Ok(events)
+                    }
+                    Err(e) if e.is_statement_cancelled() => {
+                        Self::record_route(path, "replica", "statement_cancelled");
+                        Err(e)
+                    }
+                    Err(e) => {
+                        tracing::warn!(path, error_kind = %e.kind(), "live history replica read failed");
+                        Self::record_route(path, "rejected", "replica_error");
+                        Err(crate::DbError::LiveHistoryUnavailable("replica_error"))
+                    }
+                }
+            }
+        }
+    }
+
     /// [`Db::query_events_routed`] restricted to the BOUNDED arm — for
     /// reads whose result feeds a COUNT rather than a displayed page.
     ///
@@ -3211,6 +3304,21 @@ impl Db {
             crate::observability::WriterOperation::EventWrite,
         )
         .await
+    }
+
+    /// Checks the writer for a live event by its signed ID and timestamp.
+    #[datastore_span(name = "live_event_exists_for_event_write", system = "postgresql")]
+    pub async fn live_event_exists_for_event_write(
+        &self,
+        community_id: CommunityId,
+        event: &Event,
+    ) -> Result<bool> {
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        live_event_exists(&mut conn, community_id, event).await
     }
 
     /// Fetches a single event by its raw ID bytes, **including soft-deleted rows**.

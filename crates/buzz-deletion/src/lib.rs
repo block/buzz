@@ -1529,9 +1529,9 @@ fn validate_approved_schema(
     // The approved catalog binds exactly, with two bounded exceptions. A table
     // may join the catalog after approval if this binary purges and verifies
     // it: a migration added it, or an older release that did not list it froze
-    // the approval. A contract migration may drop a table listed in
-    // RETIRING_SCOPED_TABLES, which this binary purges and verifies only while
-    // it exists. The frozen manifest and its digest are never rewritten.
+    // the approval. And an approval from before migration 20261209173346 may freeze a
+    // table listed in DROPPED_SCOPED_TABLES, which that migration dropped. The
+    // frozen manifest and its digest are never rewritten.
     let frozen_tables = frozen
         .schema
         .scoped_tables
@@ -1543,7 +1543,7 @@ fn validate_approved_schema(
         .collect::<std::collections::BTreeSet<_>>();
     let removed = frozen_tables
         .difference(&live_tables)
-        .any(|table| !buzz_db::deletion::RETIRING_SCOPED_TABLES.contains(&table.as_str()));
+        .any(|table| !buzz_db::deletion::DROPPED_SCOPED_TABLES.contains(&table.as_str()));
     let unlisted_addition = live_tables.difference(&frozen_tables).any(|table| {
         !buzz_db::deletion::EXPECTED_SCOPED_TABLES
             .iter()
@@ -2304,13 +2304,13 @@ mod postgres_tests {
         assert!(resolve_submit_host(None, Some("not a URL")).is_err());
     }
 
-    /// An approved catalog tolerates a retiring table vanishing before
-    /// execution, and nothing else: any other frozen table that is gone, or a
-    /// table added after approval that this binary does not purge, is still
-    /// drift.
+    /// An approval from before migration 20261209173346 froze the tables it dropped, and
+    /// its catalog tolerates exactly those being gone: any other frozen table
+    /// that is gone, or a table added after approval that this binary does not
+    /// purge, is still drift.
     #[test]
-    fn approved_schema_tolerates_only_retiring_tables_vanishing() {
-        use buzz_db::deletion::{SchemaManifest, EXPECTED_SCOPED_TABLES, RETIRING_SCOPED_TABLES};
+    fn approved_schema_tolerates_only_dropped_tables_vanishing() {
+        use buzz_db::deletion::{SchemaManifest, DROPPED_SCOPED_TABLES, EXPECTED_SCOPED_TABLES};
 
         let manifest = |tables: &[String]| SchemaManifest {
             scoped_tables: tables.to_vec(),
@@ -2321,34 +2321,32 @@ mod postgres_tests {
             .iter()
             .map(|table| (*table).to_owned())
             .collect();
-        let mut with_retiring = required.clone();
-        with_retiring.extend(
-            RETIRING_SCOPED_TABLES
+        let mut with_dropped = required.clone();
+        with_dropped.extend(
+            DROPPED_SCOPED_TABLES
                 .iter()
                 .map(|table| (*table).to_owned()),
         );
         let frozen = FrozenInventory {
-            schema: manifest(&with_retiring),
+            schema: manifest(&with_dropped),
             storage: empty_storage_manifest(buzz_core::CommunityId::from_uuid(Uuid::new_v4())),
         };
 
-        validate_approved_schema(&manifest(&with_retiring), &frozen)
-            .expect("retiring tables still live");
         validate_approved_schema(&manifest(&required), &frozen)
-            .expect("every retiring table dropped after approval");
-        for kept in RETIRING_SCOPED_TABLES {
-            let partial: Vec<String> = with_retiring
+            .expect("every dropped table gone after approval");
+        for kept in DROPPED_SCOPED_TABLES {
+            let partial: Vec<String> = with_dropped
                 .iter()
                 .filter(|table| table.as_str() != *kept)
                 .cloned()
                 .collect();
             validate_approved_schema(&manifest(&partial), &frozen)
-                .expect("one retiring table dropped after approval");
+                .expect("one dropped table gone after approval");
         }
 
-        // A required table that is gone is drift, with or without the
-        // retiring tables beside it.
-        for live in [&with_retiring, &required] {
+        // A required table that is gone is drift, with or without the dropped
+        // tables beside it.
+        for live in [&with_dropped, &required] {
             let missing: Vec<String> = live
                 .iter()
                 .filter(|table| table.as_str() != "workflows")
@@ -2356,16 +2354,16 @@ mod postgres_tests {
                 .collect();
             assert!(validate_approved_schema(&manifest(&missing), &frozen).is_err());
         }
-        // An unlisted addition is drift, and a retiring table is not exempt
-        // from that when the approval never froze it.
+        // An unlisted addition is drift, and a dropped table coming back is not
+        // exempt from that when the approval never froze it.
         let mut unknown = required.clone();
         unknown.push("unknown_tenant_table".to_owned());
         assert!(validate_approved_schema(&manifest(&unknown), &frozen).is_err());
-        let without_retiring = FrozenInventory {
+        let without_dropped = FrozenInventory {
             schema: manifest(&required),
             storage: frozen.storage.clone(),
         };
-        assert!(validate_approved_schema(&manifest(&with_retiring), &without_retiring).is_err());
+        assert!(validate_approved_schema(&manifest(&with_dropped), &without_dropped).is_err());
     }
 
     pub(crate) fn empty_storage_manifest(community: buzz_core::CommunityId) -> StorageManifest {
@@ -3107,14 +3105,15 @@ mod postgres_tests {
         validate_approved_schema(&live, &decoded)
             .expect("legacy fence list is no longer structural");
 
-        // A retiring table the approval froze may be dropped before execution.
-        let mut dropped = live.clone();
-        dropped
-            .scoped_tables
-            .retain(|table| !buzz_db::deletion::RETIRING_SCOPED_TABLES.contains(&table.as_str()));
-        assert!(dropped.scoped_tables.len() < live.scoped_tables.len());
-        validate_approved_schema(&dropped, &decoded)
-            .expect("a dropped retiring table is not drift");
+        // An approval from before migration 20261209173346 froze the tables it dropped.
+        let mut approved_before_drop = decoded.clone();
+        approved_before_drop.schema.scoped_tables.extend(
+            buzz_db::deletion::DROPPED_SCOPED_TABLES
+                .iter()
+                .map(|table| (*table).to_owned()),
+        );
+        validate_approved_schema(&live, &approved_before_drop)
+            .expect("a table dropped by migration 20261209173346 is not drift");
 
         // A table this binary purges may appear after approval: an expand
         // migration added it, or the approving release did not list it. A
@@ -3446,8 +3445,8 @@ mod postgres_tests {
     /// tables are purged and verified and a bystander's survive. So does a
     /// request whose inventory an older release froze without a table this
     /// release requires. A table no list names is skipped and its rows stay.
-    /// A frozen table that is gone stops the request before fencing, unless it
-    /// is a retiring table.
+    /// A frozen table that is gone stops the request before fencing, unless
+    /// migration 20261209173346 dropped it.
     async fn approval_before_an_expand_migration_completes() {
         let redis_url = std::env::var("BUZZ_TEST_REDIS_URL")
             .or_else(|_| std::env::var("REDIS_URL"))
@@ -3617,13 +3616,19 @@ mod postgres_tests {
             .expect("load request");
         assert!(request.fence_generation.is_none());
 
-        // A retiring table the approval froze may be dropped before execution.
-        // The request is inventoried and approved while `delivery_log` and
-        // `subscriptions` exist, then the contract migration drops them, and
-        // the executor still advances through the Approved stage on the
-        // original digest.
+        // An approval from before migration 20261209173346 froze `delivery_log` and
+        // `subscriptions`, which are gone now. The executor still advances
+        // through the Approved stage on the original digest.
         let (db, services, claim) =
-            claimed_test_deletion_in(scratch.clone(), "deletion-retired").await;
+            claimed_test_deletion_with(scratch.clone(), "deletion-dropped", |inventory| {
+                inventory.schema.scoped_tables.extend(
+                    buzz_db::deletion::DROPPED_SCOPED_TABLES
+                        .iter()
+                        .map(|table| (*table).to_owned()),
+                );
+                inventory.schema.scoped_tables.sort();
+            })
+            .await;
         let services = services_with_infra(services);
         let request_id = claim.request.id;
         let approved_digest = claim
@@ -3632,19 +3637,11 @@ mod postgres_tests {
             .clone()
             .expect("approval froze an inventory digest");
         let frozen = validate_frozen_inventory(&claim.request).expect("frozen inventory");
-        for table in buzz_db::deletion::RETIRING_SCOPED_TABLES {
+        for table in buzz_db::deletion::DROPPED_SCOPED_TABLES {
             assert!(
-                frozen
-                    .schema
-                    .scoped_tables
-                    .iter()
-                    .any(|t| t.as_str() == *table),
+                frozen.schema.scoped_tables.iter().any(|t| t == table),
                 "approval froze {table}"
             );
-            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
-                .execute(db.pool())
-                .await
-                .expect("drop retiring table");
         }
         let output = execute_claim(&services, LoopMode::Run, claim, &CancellationToken::new())
             .await
@@ -3951,6 +3948,7 @@ mod postgres_tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: prefix,
+            index_settings: Default::default(),
         })
         .expect("create OpenSearch test client");
         index.ensure().await.expect("ensure test index");
@@ -4230,6 +4228,7 @@ mod postgres_tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: prefix,
+            index_settings: Default::default(),
         })
         .expect("construct SearchIndex");
         let generation = buzz_db::search_index::register_first(
@@ -4428,6 +4427,7 @@ mod postgres_tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: prefix,
+            index_settings: Default::default(),
         })
         .expect("construct SearchIndex");
 

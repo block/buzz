@@ -23,7 +23,7 @@ impl Indexer {
     /// tool entry points ([`Indexer::drain`] and [`Indexer::retry_parked`]).
     /// Never creates an index or waits.
     pub(super) async fn tool_targets(&self) -> Result<Vec<Target>, IndexerError> {
-        let mut writable = self.db.search_index_store().writable().await?;
+        let mut writable = self.generations.writable().await?;
         if !writable.iter().any(|g| g.state == IndexState::Active) {
             let adopted = self.adopt().await?.ok_or_else(|| {
                 SearchError::Engine("no search index is recorded or found to adopt".into())
@@ -74,8 +74,7 @@ impl Indexer {
             adopted.attach_write_alias().await?;
         }
         let active = self
-            .db
-            .search_index_store()
+            .generations
             .register_first(names, version, true)
             .await?;
         info!(index = %active.index_name, generation = active.generation, "recorded the search index");
@@ -121,7 +120,7 @@ impl Indexer {
         settled: &mut HashSet<i64>,
         building_backoff: &BuildingBackoff,
     ) -> Result<Result<Vec<Target>, PassOutcome>, IndexerError> {
-        let generations = self.db.search_index_store();
+        let generations = &self.generations;
         let mut writable = generations.writable().await?;
         building_backoff.retain_generations(&writable);
         if !writable.iter().any(|g| g.state == IndexState::Active) {
@@ -133,7 +132,7 @@ impl Indexer {
                 None => {
                     // First setup: no index to adopt. Any progress left
                     // from an index that went away described that one.
-                    let reset = self.db.search_outbox_store().backfill_reset().await?;
+                    let reset = self.outbox.backfill_reset().await?;
                     info!(
                         communities = reset,
                         "no search index recorded; creating the first and backfilling every community"
@@ -328,11 +327,7 @@ impl Indexer {
             // The index exists now: its settle time starts here. If the
             // generation is no longer writable (e.g. `abort` retired it while
             // we were creating the index), delete the orphan index and skip it.
-            let still_writable = self
-                .db
-                .search_index_store()
-                .mark_created(generation.generation)
-                .await?;
+            let still_writable = self.generations.mark_created(generation.generation).await?;
             if !still_writable {
                 warn!(
                     index = %generation.index_name,

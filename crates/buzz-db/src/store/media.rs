@@ -342,7 +342,7 @@ pub(super) fn media_reference_query(
     });
     query.push(
                 "e.content,e.sig,e.received_at,e.channel_id, \
-                 (e.deleted_at IS NULL AND (e.channel_id IS NULL OR EXISTS ( \
+                 (e.deleted_at IS NULL AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid OR EXISTS ( \
                      SELECT 1 FROM channels c WHERE c.community_id=e.community_id AND c.id=e.channel_id \
                      AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS ( \
                          SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id AND m.channel_id=c.id \

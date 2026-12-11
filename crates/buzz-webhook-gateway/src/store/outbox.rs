@@ -90,6 +90,8 @@ pub struct MessageKey {
 /// `attempts` already counts this attempt and fences its settlement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedMessage {
+    /// The destination came from the provider and needs a membership check before posting.
+    pub caller_selected: bool,
     /// A managed registration must publish as its bound agent in either routing mode.
     pub required_author: Option<nostr::PublicKey>,
     /// Set once the message's group has an accepted first message.
@@ -105,6 +107,9 @@ pub struct ClaimedMessage {
     /// The `created_at` every attempt signs with, set by the first claim and
     /// kept until [`ForwardOutcome::Restamp`] clears it.
     pub signed_at: DateTime<Utc>,
+    /// Timestamp for a replacement join after the relay stored an unapplied join.
+    /// The first join uses the post timestamp.
+    pub join_signed_at: Option<DateTime<Utc>>,
     /// Signed wire event committed before the first remote publication.
     pub signed_event: Option<nostr::Event>,
     /// The event an earlier attempt sent, if one reported back.

@@ -521,6 +521,8 @@ pub enum IngestError {
     AuthFailed(String),
     /// Server error — WS: OK false, HTTP: 500.
     Internal(String),
+    /// Shared migration admission refusal. HTTP returns 429 or 503 with Retry-After.
+    Migration(crate::admission::migration::Refusal),
     /// A durable community-ban refusal, or the failed lookup that decides
     /// one. This is an admission refusal, so HTTP answers a verified agent
     /// token with NIP-FI's fixed denial. WS and token-less HTTP get `legacy`
@@ -546,6 +548,7 @@ impl buzz_db::error::DatastoreSpanError for IngestError {
             Self::CanvasConflict(_) => "ingest_canvas_conflict",
             Self::AuthFailed(_) => "ingest_auth_failed",
             Self::Internal(_) => "ingest_internal",
+            Self::Migration(_) => "ingest_migration",
             Self::Ban { .. } => "ingest_ban",
             Self::NipFiDenied(_) => "ingest_nip_fi_denied",
         }
@@ -3069,6 +3072,8 @@ async fn ingest_event_in_mode(
     // (commands, feedback, reports, moderation) so no write returns ahead of it.
     enforce_write_restriction(state, tenant, kind_u32, auth.pubkey()).await?;
 
+    let migration_write = matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
+        && crate::admission::migration::is_labeled(&event);
     // Outer `kind:30360` instructions defer media checks to NIP-SL check 11
     // (`IngestMode::ScheduledCheck`) so NIP-SL checks 2 to 10 and NIP-FI fencing
     // run in spec order. Both check-only acceptance and scheduled release
@@ -3081,7 +3086,7 @@ async fn ingest_event_in_mode(
         IngestMode::ScheduledCheck | IngestMode::ScheduledRelease(_)
     ) {
         super::media_access::check_media_references_readonly(tenant, state, &event).await?;
-    } else {
+    } else if !migration_write {
         super::media_access::validate_media_references(tenant, state, &event).await?;
     }
 
@@ -3748,6 +3753,11 @@ async fn ingest_event_in_mode(
         }
 
         if let Some(client_uuid) = channel_id {
+            if migration_write && client_uuid.is_nil() {
+                return Err(IngestError::Rejected(
+                    "invalid: channel ID is reserved".into(),
+                ));
+            }
             let members = super::side_effects::initial_members(&event)
                 .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
             channel_create = Some(ChannelCreateRequest {
@@ -3895,6 +3905,11 @@ async fn ingest_event_in_mode(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
+    let migration_media = if migration_write {
+        Some(super::media_access::authorize_media_references(tenant, state, &event).await?)
+    } else {
+        None
+    };
     validate_event_imeta(tenant, state, &event, &tenant_media_base).await?;
 
     // A pin command's `e` tag names its target, not a thread parent.
@@ -3919,6 +3934,41 @@ async fn ingest_event_in_mode(
             accepted: true,
             message: String::new(),
         });
+    }
+
+    if let Some(hashes) = migration_media {
+        // Confirm a committed retry even when the migration budget is paused.
+        // The storage transactions still deduplicate concurrent arrivals.
+        if state
+            .db
+            .live_event_exists_for_event_write(tenant.community(), &event)
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+        {
+            if let Some(ch) = channel_id {
+                emit(
+                    tracer,
+                    TraceAction::WriteDuplicate {
+                        msg_id: msg_id_label(event.id.as_bytes()),
+                        channel: channel_label(ch),
+                        claimed_community: claimed_community_from_event(&event),
+                    },
+                    state_for_request(tenant, auth.pubkey()),
+                );
+            }
+            return Ok(IngestResult {
+                event_id: event_id_hex,
+                accepted: true,
+                message: "duplicate:".into(),
+            });
+        }
+        // Publication markers consume previews. Keep the authorization reads
+        // above and take a shared permit before writing any markers.
+        let transport = if auth.is_http() { "http" } else { "websocket" };
+        crate::admission::migration::admit_authorized_write(&state.redis_pool, transport)
+            .await
+            .map_err(IngestError::Migration)?;
+        super::media_access::record_media_publications(tenant, state, hashes).await?;
     }
 
     // Pre-validate kind:0 content before storage so we don't store an event
@@ -5487,6 +5537,38 @@ mod postgres_tests {
         );
         assert!(is_global_only_kind(KIND_PRIVATE_MANAGED_AGENT));
         assert!(!requires_h_channel_scope(KIND_PRIVATE_MANAGED_AGENT));
+    }
+
+    #[test]
+    fn every_admitted_kind_is_registered_and_classified_for_deletion() {
+        use buzz_db::user_deletion::event_kinds;
+        let dummy = make_dummy_event();
+        let admitted =
+            |kind: i32| required_scope_for_kind(u32::try_from(kind).unwrap(), &dummy).is_ok();
+        for kind in 0..=u32::from(u16::MAX) {
+            if required_scope_for_kind(kind, &dummy).is_ok() {
+                assert!(
+                    buzz_core::kind::ALL_KINDS.contains(&kind),
+                    "admitted kind {kind} is missing from buzz_core::kind::ALL_KINDS"
+                );
+            }
+        }
+        // User deletion's classification must match what users can actually publish.
+        for &kind in event_kinds::NOT_DELETED
+            .iter()
+            .chain(event_kinds::STORED_ELSEWHERE)
+        {
+            assert!(
+                admitted(kind),
+                "kind {kind} is listed as user-published but is rejected"
+            );
+        }
+        for &kind in event_kinds::RELAY_SIGNED {
+            assert!(
+                !admitted(kind),
+                "kind {kind} is listed as relay-signed but users can publish it"
+            );
+        }
     }
 
     #[test]

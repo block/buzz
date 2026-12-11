@@ -212,3 +212,45 @@ async fn membership_delete_removes_acceptance_recorded_after_acceptance_batch() 
     .unwrap();
     assert_eq!(member, 0);
 }
+
+/// A roster that stores the home id still pins the relay signing key.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn home_id_roster_pins_the_signing_key() {
+    let f = Fixture::new().await;
+    sqlx::query("DELETE FROM channel_members WHERE community_id=$1 AND pubkey=decode($2,'hex')")
+        .bind(f.options.community)
+        .bind(TARGET)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let signer = nostr::Keys::parse(&format!("{:064x}", 1)).unwrap();
+    let mut tx = crate::begin_community_event_write_transaction(
+        &f.pool,
+        crate::WriteScope::Community(CommunityId::from_uuid(f.options.community)),
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .unwrap();
+    crate::relay_members::write_nip43_membership_snapshot(&mut tx, &signer)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("UPDATE events SET channel_id=$2 WHERE community_id=$1 AND kind=13534")
+        .bind(f.options.community)
+        .bind(crate::HOME_CHANNEL_ID)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let before = f.snapshot().await;
+    let old_rosters = rosters(&f.pool).await;
+    let error = Db::from_pool(f.pool.clone())
+        .user_deletion_store()
+        .with_account_snapshot_signer(nostr::Keys::parse(&format!("{:064x}", 2)).unwrap())
+        .run_account_batches(&f.options, ExecutionMode::Delete, &mut Vec::new(), None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("relay signing key differs"));
+    assert_eq!(f.snapshot().await, before);
+    assert_eq!(rosters(&f.pool).await, old_rosters);
+}

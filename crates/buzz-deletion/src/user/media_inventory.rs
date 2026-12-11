@@ -25,6 +25,7 @@ struct Candidate {
 }
 
 pub(super) struct Inventory {
+    pub storage_versions_inspected: bool,
     candidates: BTreeMap<String, Candidate>,
     filenames: BTreeSet<(String, String)>,
     versions: BTreeMap<VersionKey, ObjectVersionEntry>,
@@ -43,6 +44,7 @@ impl Inventory {
 
     pub(super) fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
         Self {
+            storage_versions_inspected: false,
             candidates: BTreeMap::new(),
             filenames: BTreeSet::new(),
             versions: BTreeMap::new(),
@@ -112,6 +114,19 @@ impl Inventory {
             .collect())
     }
 
+    pub fn skip_candidate(&mut self, hash: &str) {
+        self.candidates.remove(hash);
+    }
+
+    pub fn versions_at_priority(
+        &self,
+        hash: &str,
+        priority: i64,
+    ) -> impl Iterator<Item = &ObjectVersionEntry> {
+        self.versions
+            .range((hash.to_owned(), priority, 0)..=(hash.to_owned(), priority, i64::MAX))
+            .map(|(_, version)| version)
+    }
     pub async fn contains(&mut self, hash: &str) -> Result<bool> {
         Ok(self.candidates.contains_key(hash))
     }
@@ -169,15 +184,28 @@ impl Inventory {
             .map(|(_, name)| name.clone()))
     }
 
-    pub async fn require_immutable_versions(&mut self) -> Result<()> {
+    pub fn validate_versions(&self, require_unique: bool) -> Result<()> {
+        let mut current_hash = "";
+        let mut seen = std::collections::HashSet::new();
         for ((hash, _, _), version) in &self.versions {
             if self
                 .candidates
                 .get(hash)
-                .is_some_and(|candidate| !candidate.shared)
-                && (version.version_id.is_empty() || version.version_id == "null")
+                .is_none_or(|candidate| candidate.shared)
             {
+                continue;
+            }
+            if version.version_id.is_empty() || version.version_id == "null" {
                 bail!("selected media has unversioned objects; immutable version IDs are required");
+            }
+            if require_unique {
+                if current_hash != hash {
+                    seen.clear();
+                    current_hash = hash;
+                }
+                if !seen.insert((&version.key, &version.version_id)) {
+                    bail!("duplicate version listed for {}", version.key);
+                }
             }
         }
         Ok(())
