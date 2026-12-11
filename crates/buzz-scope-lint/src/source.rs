@@ -30,6 +30,10 @@
 //! `concat!` with any other part is a dynamic site when it is the text of a
 //! `sqlx` query call or its first part looks like SQL.
 //!
+//! The walk also records every string literal, `include_str!` file and path
+//! segment it reads as a [`Mention`], whether or not it is SQL, for guards
+//! that ask which production code names a table.
+//!
 //! A function whose first statement is `scope.fleet_key()?;`, on a parameter
 //! of type `Scope` and with no attributes, has declared `Scope::Fleet` work,
 //! so its sites are marked [`Site::fleet`].
@@ -76,6 +80,33 @@ pub enum SiteKind {
     /// A call that builds SQL at run time: `AssertSqlSafe(…)` or a
     /// `QueryBuilder`. The lint cannot see the final text.
     Dynamic(&'static str),
+}
+
+/// A place production code names something by text: a string literal (an
+/// `include_str!` file is one, at the macro's line) or a segment of a path.
+///
+/// Test-only items are skipped, as for sites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mention {
+    pub file: PathBuf,
+    pub line: usize,
+    /// The innermost function, `const` or `static` it sits in; empty at
+    /// module level.
+    pub item: String,
+    /// The literal's text, or the path segment's identifier.
+    pub text: String,
+}
+
+impl Mention {
+    /// True when `word` appears in the text as a whole identifier, so
+    /// `list_relay_operators` does not name `relay_operators`.
+    pub fn names(&self, word: &str) -> bool {
+        let part_of_name = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        self.text.match_indices(word).any(|(at, _)| {
+            !part_of_name(self.text[..at].chars().next_back())
+                && !part_of_name(self.text[at + word.len()..].chars().next())
+        })
+    }
 }
 
 /// A `// scope-lint: <mark>: <reason>` comment.
@@ -138,6 +169,8 @@ impl Annotation {
 #[derive(Debug, Default)]
 pub struct Scan {
     pub sites: Vec<Site>,
+    /// Every literal and path segment in production code (see [`Mention`]).
+    pub mentions: Vec<Mention>,
     pub annotations: Vec<Annotation>,
     /// Problems with the source itself: unreadable files, malformed
     /// annotations.
@@ -178,6 +211,8 @@ pub fn scan(lib: &Path) -> Scan {
             file: file.clone(),
             dirs: vec![dir],
             sites: Vec::new(),
+            mentions: Vec::new(),
+            items: Vec::new(),
             spans: Vec::new(),
             tests: Vec::new(),
             modules: Vec::new(),
@@ -195,6 +230,7 @@ pub fn scan(lib: &Path) -> Scan {
         scan.annotations
             .extend(annotations(&file, &text, &walker, &mut scan.errors));
         scan.sites.extend(walker.sites);
+        scan.mentions.extend(walker.mentions);
         scan.errors.extend(walker.errors);
         queue.extend(walker.modules);
         executed.extend(walker.executed);
@@ -252,6 +288,10 @@ struct Walker {
     /// Directories that `mod x;` resolves against, innermost last.
     dirs: Vec<PathBuf>,
     sites: Vec<Site>,
+    mentions: Vec<Mention>,
+    /// The names of the functions, consts and statics being visited,
+    /// innermost last.
+    items: Vec<String>,
     spans: Vec<Range>,
     /// The line ranges of skipped test-only items: comments there are not
     /// read.
@@ -358,6 +398,15 @@ impl Walker {
                 _ => {}
             }
         }
+    }
+
+    fn mention(&mut self, span: Span, text: String) {
+        self.mentions.push(Mention {
+            file: self.file.clone(),
+            line: span.start().line,
+            item: self.items.last().cloned().unwrap_or_default(),
+            text,
+        });
     }
 
     fn site(&mut self, span: Span, kind: SiteKind) {
@@ -482,6 +531,7 @@ impl Walker {
     }
 
     fn literal(&mut self, span: Span, value: String) {
+        self.mention(span, value.clone());
         if self.fragment == 0 && is_sql(&value) {
             self.site(span, SiteKind::Sql(value));
         }
@@ -519,7 +569,9 @@ impl Walker {
             fleet: starts_with_fleet_key(sig, block),
             scopes: vec![params],
         });
+        self.items.push(sig.ident.to_string());
         visit(self);
+        self.items.pop();
         self.functions.pop();
     }
 
@@ -530,7 +582,10 @@ impl Walker {
             return;
         }
         match concat_text(tokens) {
-            Concat::Text(text) if executed => self.site(span, SiteKind::Sql(text)),
+            Concat::Text(text) if executed => {
+                self.mention(span, text.clone());
+                self.site(span, SiteKind::Sql(text))
+            }
             Concat::Text(text) => self.literal(span, text),
             Concat::Mixed(first) => {
                 if executed || first.as_deref().is_some_and(is_sql) {
@@ -980,12 +1035,28 @@ impl<'ast> Visit<'ast> for Walker {
         {
             self.migrator(segment.ident.span(), "a `Migrator`");
         }
+        if path.segments.len() > 1 {
+            for segment in &path.segments {
+                self.mention(segment.ident.span(), segment.ident.to_string());
+            }
+        }
         visit::visit_path(self, path);
     }
 
     fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
         self.opaque.insert(rename.rename.to_string());
+        self.mention(rename.ident.span(), rename.ident.to_string());
         visit::visit_use_rename(self, rename);
+    }
+
+    fn visit_use_path(&mut self, path: &'ast syn::UsePath) {
+        self.mention(path.ident.span(), path.ident.to_string());
+        visit::visit_use_path(self, path);
+    }
+
+    fn visit_use_name(&mut self, name: &'ast syn::UseName) {
+        self.mention(name.ident.span(), name.ident.to_string());
+        visit::visit_use_name(self, name);
     }
 
     fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
@@ -995,18 +1066,24 @@ impl<'ast> Visit<'ast> for Walker {
             && item.ident == "MIGRATOR"
             && matches!(item.vis, syn::Visibility::Inherited)
             && !mutable;
+        self.items.push(item.ident.to_string());
         visit::visit_item_static(self, item);
+        self.items.pop();
         self.in_migrator_static = false;
     }
 
     fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
         self.constant(&item.ident, &item.expr, false);
+        self.items.push(item.ident.to_string());
         visit::visit_item_const(self, item);
+        self.items.pop();
     }
 
     fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
         self.constant(&item.ident, &item.expr, false);
+        self.items.push(item.ident.to_string());
         visit::visit_impl_item_const(self, item);
+        self.items.pop();
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
@@ -1935,6 +2012,75 @@ mod tests {
             })
             .collect();
         assert_eq!(covered, [vec![4], vec![11]]);
+    }
+
+    #[test]
+    fn mentions_record_literals_includes_and_path_segments_with_their_item() {
+        let tree = Tree::new(
+            "mentions",
+            &[
+                (
+                    "src/lib.rs",
+                    concat!(
+                        "mod other;\n",
+                        "use crate::store::moved as m;\n",
+                        "const A: &str = \"not sql: moved\";\n",
+                        "fn f() { let _ = include_str!(\"x.sql\"); crate::store::moved::go(); }\n",
+                        "fn g() { let _ = concat!(\"a \", \"moved\"); }\n",
+                        "#[cfg(test)]\n",
+                        "fn t() { let _ = \"moved\"; }\n",
+                    ),
+                ),
+                ("src/x.sql", "SELECT 1 FROM moved"),
+                ("src/other.rs", "fn h() { let _ = \"moved\"; }\n"),
+            ],
+        );
+        let scan = tree.scan();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let mut found: Vec<(String, usize, String)> = scan
+            .mentions
+            .iter()
+            .filter(|mention| mention.names("moved"))
+            .map(|mention| {
+                (
+                    mention
+                        .file
+                        .file_name()
+                        .expect("file name")
+                        .to_string_lossy()
+                        .into_owned(),
+                    mention.line,
+                    mention.item.clone(),
+                )
+            })
+            .collect();
+        found.sort();
+        let at = |file: &str, line: usize, item: &str| (file.to_owned(), line, item.to_owned());
+        assert_eq!(
+            found,
+            [
+                at("lib.rs", 2, ""),
+                at("lib.rs", 3, "A"),
+                at("lib.rs", 4, "f"),
+                at("lib.rs", 4, "f"),
+                at("lib.rs", 5, "g"),
+                at("other.rs", 1, "h"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mention_names_whole_identifiers_only() {
+        let mention = |text: &str| Mention {
+            file: PathBuf::new(),
+            line: 1,
+            item: String::new(),
+            text: text.to_owned(),
+        };
+        assert!(mention("DELETE FROM moved WHERE").names("moved"));
+        assert!(mention("\"moved\" =>").names("moved"));
+        assert!(!mention("list_moved(").names("moved"));
+        assert!(!mention("moved_audit").names("moved"));
     }
 
     #[test]
