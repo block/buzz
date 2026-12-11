@@ -69,12 +69,12 @@ pub mod datastore_span;
 #[cfg(test)]
 mod test_support;
 
-pub(crate) use runtime::channel_less_sql;
 pub use runtime::{
     channel_from_db, migration, replica_fence, ColdStartError, CommunityTx, Db, DbConfig,
     DbConnectionOutcome, DbConnectionStep, DbPoolRole, DbPoolStats, DbReadinessOutcome,
     ReadSession, Scope, SessionIdentity, WriteScope, HOME_CHANNEL_ID,
 };
+pub(crate) use runtime::{channel_less_sql, channel_to_db};
 
 /// Valid low-cardinality `(pool_role, operation)` pairs for pool-acquisition telemetry.
 pub const DB_POOL_ACQUIRE_VALID_PAIRS: [(&str, &str); 12] =

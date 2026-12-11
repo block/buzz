@@ -24,6 +24,16 @@ pub fn channel_from_db(channel_id: Option<Uuid>) -> Option<Uuid> {
     channel_id.filter(|id| *id != HOME_CHANNEL_ID)
 }
 
+/// The `channel_id` to store for a row whose channel is `channel_id`:
+/// [`HOME_CHANNEL_ID`] for a channel-less row, so new rows never store NULL.
+///
+/// The inverse of [`channel_from_db`] for new rows. Writers keep `None` in
+/// Rust (lock keys, floor checks and fan-out keys are unchanged) and convert
+/// only where they bind the column.
+pub(crate) fn channel_to_db(channel_id: Option<Uuid>) -> Uuid {
+    channel_id.unwrap_or(HOME_CHANNEL_ID)
+}
+
 /// SQL that matches a channel-less row on `{column}`: NULL or
 /// [`HOME_CHANNEL_ID`]. For `QueryBuilder` callers; static queries spell the
 /// same test inline.

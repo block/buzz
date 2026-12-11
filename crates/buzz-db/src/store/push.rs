@@ -345,7 +345,7 @@ pub async fn accept_lease_event(
     let created_at = DateTime::from_timestamp(version.source_created_at, 0)
         .ok_or(crate::DbError::InvalidTimestamp(version.source_created_at))?;
     if let Err(error) = sqlx::query(
-        "INSERT INTO events (community_id,id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id,d_tag)          VALUES ($1,$2,$3,$4,30350,$5,$6,$7,now(),NULL,$8)",
+        "INSERT INTO events (community_id,id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id,d_tag)          VALUES ($1,$2,$3,$4,30350,$5,$6,$7,now(),'00000000-0000-0000-0000-000000000000'::uuid,$8)",
     )
     .bind(community.as_uuid())
     .bind(event.id.as_bytes().as_slice())
@@ -1982,6 +1982,19 @@ mod postgres_tests {
             .expect("query lease");
         let ids: Vec<_> = events.iter().map(|e| e.event.id).collect();
         assert_eq!(ids, vec![inactive.id]);
+
+        // The lease events are home rows: the writer stores the home id, not
+        // NULL, and the reader above still returns them as channel-less.
+        let stored: Vec<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT channel_id FROM events WHERE community_id = $1 AND kind = 30350",
+        )
+        .bind(community.as_uuid())
+        .fetch_all(&pool)
+        .await
+        .expect("read stored lease channels");
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().all(|c| *c == Some(crate::HOME_CHANNEL_ID)));
+        assert!(events.iter().all(|e| e.channel_id.is_none()));
     }
 
     #[tokio::test]

@@ -1004,6 +1004,30 @@ fn channel_cursor_predicate_is_not_budget_gated() {
     ));
 }
 
+/// Channel-less rows store the home id, and a home row skips the application
+/// floor check, so a read pinned to the home id is no covered-read proof.
+#[test]
+fn a_home_id_pin_is_no_covered_read_proof() {
+    let cursor = Some((chrono::Utc::now(), vec![1u8; 32]));
+    assert!(matches!(
+        RoutePredicate::from_channel_cursor(HOME_CHANNEL_ID, &cursor),
+        RoutePredicate::Bounded
+    ));
+
+    let mut q = EventQuery::for_community(CommunityId::from_uuid(Uuid::new_v4()));
+    q.until = Some(chrono::Utc::now());
+    q.channel_id = Some(HOME_CHANNEL_ID);
+    assert!(matches!(
+        RoutePredicate::for_query(&q, true),
+        RoutePredicate::Bounded
+    ));
+    q.channel_id = Some(Uuid::new_v4());
+    assert!(matches!(
+        RoutePredicate::for_query(&q, true),
+        RoutePredicate::BoundedOrCovered { .. }
+    ));
+}
+
 /// D5 wiring: `read_pool_stats().max` must be the READER pool's own
 /// ceiling, not the writer's — `buzz_db_read_pool_active / _max` is the
 /// operator's utilisation signal and inheriting the writer's max hides

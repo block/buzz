@@ -17,8 +17,8 @@ pub(crate) use connection_observability::{
     CONNECTION_DURATION_STEPS, CONNECTION_RAW_SERIES_PER_POD, CONNECTION_STARTED_STEPS,
     CONNECTION_TERMINALS,
 };
-pub(crate) use scope::channel_less_sql;
 pub use scope::{channel_from_db, Scope, WriteScope, HOME_CHANNEL_ID};
+pub(crate) use scope::{channel_less_sql, channel_to_db};
 
 use crate::{deletion, event, DbError, EventQuery, Result};
 use buzz_datastore_tracing::datastore_span;
@@ -160,7 +160,7 @@ pub(crate) async fn insert_mentions_in_transaction(
                 .push_bind(pubkey.as_str())
                 .push_bind(event_id_bytes.as_slice())
                 .push_bind(created_at)
-                .push_bind(channel_id)
+                .push_bind(channel_to_db(channel_id))
                 .push_bind(kind as i32)
                 .push_bind(received_at)
                 .push_bind(root_id.as_deref());
@@ -480,9 +480,11 @@ pub(crate) enum RouteDecision {
 pub(crate) mod route_proof {
     use uuid::Uuid;
 
-    /// Proof that a query/page can only return rows with
-    /// `channel_id IS NOT NULL` — the domain of the application floor check
-    /// (see [`replica_fence`]). `channel_ids` (retains channel-NULL rows) and
+    /// Proof that a query/page can only return rows with a real channel —
+    /// `channel_id` neither NULL nor [`HOME_CHANNEL_ID`](crate::HOME_CHANNEL_ID)
+    /// — the domain of the application floor check (see [`replica_fence`]).
+    /// A home row is channel-less and skips that check, so a pin on the home
+    /// id is no proof. `channel_ids` (retains channel-NULL rows) and
     /// `global_only = false` are explicitly NOT proofs.
     ///
     /// Each constructor keys off *how* its path proves channel-bearing-ness:
@@ -507,7 +509,9 @@ pub(crate) mod route_proof {
         /// and `channel_id = <uuid>` never matches NULL — the pin strictly
         /// narrows and cannot be widened back out to global rows.
         pub(crate) fn from_pinned_channel(q: &crate::event::EventQuery) -> Option<Self> {
-            q.channel_id.map(|_| ChannelScoped(()))
+            q.channel_id
+                .filter(|channel| *channel != crate::HOME_CHANNEL_ID)
+                .map(|_| ChannelScoped(()))
         }
 
         /// Constructor 2 (thread pages): the page is an inner JOIN from
@@ -524,8 +528,8 @@ pub(crate) mod route_proof {
         /// `Uuid` argument and the SQL binds it unconditionally
         /// (`e.channel_id = $2` in `get_channel_window_on`); every served
         /// row is channel-bearing. No `EventQuery` exists on this path.
-        pub(crate) fn from_channel_id(_channel_id: Uuid) -> Self {
-            ChannelScoped(())
+        pub(crate) fn from_channel_id(channel_id: Uuid) -> Option<Self> {
+            (channel_id != crate::HOME_CHANNEL_ID).then_some(ChannelScoped(()))
         }
     }
 }
@@ -616,12 +620,9 @@ impl RoutePredicate {
         channel_id: Uuid,
         cursor: &Option<(DateTime<Utc>, Vec<u8>)>,
     ) -> Self {
-        match cursor {
-            Some((ts, _)) => RoutePredicate::Covered {
-                upper: *ts,
-                proof: ChannelScoped::from_channel_id(channel_id),
-            },
-            None => RoutePredicate::Bounded,
+        match (cursor, ChannelScoped::from_channel_id(channel_id)) {
+            (Some((ts, _)), Some(proof)) => RoutePredicate::Covered { upper: *ts, proof },
+            _ => RoutePredicate::Bounded,
         }
     }
 
