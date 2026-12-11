@@ -6,7 +6,6 @@ use buzz_conformance::{
     discussion::{DeliveryPath, DiscussionAction, DiscussionStep, DISCUSSION_SCHEMA_VERSION},
     OpaqueId,
 };
-use buzz_core::governance::RepoCoordinate;
 use serde_json::{json, Value};
 use sqlx::{postgres::PgRow, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
@@ -103,21 +102,38 @@ pub(crate) fn stage_binding(tx: &mut CommunityTx, repo: &str, channel: Option<Uu
     }));
 }
 
-/// Deleting a channel unbinds every repository pinned to it: the read gate
-/// no longer finds the channel, so replay must not either.
+/// Deleting a channel unbinds every repository the read gate binds to it, by
+/// pin or by announcement tag, so replay must not hold it either. Runs before
+/// the delete, while `push_bindings` still resolves the channel. A 30618-only
+/// repository has no bind fact to clear.
+// scope-lint: manual: candidates filter on community_id = $1, and push_bindings joins on scoped.community_id
 pub(crate) async fn stage_channel_deleted(tx: &mut CommunityTx, channel: Uuid) -> Result<()> {
     if !enabled() {
         return Ok(());
     }
-    let pinned: Vec<(String, String)> = sqlx::query_as(
-        "SELECT owner_pubkey, repo_id FROM git_repo_names WHERE community_id = $1 AND channel_id = $2",
-    )
-    .bind(tx.community().as_uuid())
-    .bind(channel)
-    .fetch_all(tx.conn())
-    .await?;
-    for (owner, name) in pinned {
-        stage_binding(tx, &RepoCoordinate { owner, name }.to_string(), None);
+    let community = *tx.community().as_uuid();
+    let mut q = QueryBuilder::<Postgres>::new("SELECT scope.coordinate FROM (SELECT ");
+    q.push_bind(community).push(
+        "::uuid AS community_id) scoped CROSS JOIN LATERAL (
+           SELECT '30617:' || owner_pubkey || ':' || repo_id AS coordinate
+           FROM git_repo_names WHERE community_id = scoped.community_id AND channel_id = ",
+    );
+    q.push_bind(channel).push(
+        " UNION SELECT '30617:' || encode(pubkey, 'hex') || ':' || d_tag FROM events
+           WHERE community_id = scoped.community_id AND kind = 30617 AND d_tag IS NOT NULL
+             AND EXISTS (SELECT 1 FROM jsonb_array_elements(tags) tag
+               WHERE tag->>0 = 'buzz-channel' AND pg_input_is_valid(tag->>1, 'uuid')
+                 AND (tag->>1)::uuid = ",
+    );
+    q.push_bind(channel)
+        .push(")) scope WHERE EXISTS (SELECT 1 FROM (");
+    push_bindings(&mut q, "scoped");
+    q.push(") binding WHERE binding.channel_id = ")
+        .push_bind(channel)
+        .push(")");
+    let bound: Vec<String> = q.build_query_scalar().fetch_all(tx.conn()).await?;
+    for repo in bound {
+        stage_binding(tx, &repo, None);
     }
     Ok(())
 }

@@ -2158,12 +2158,12 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
     }
     let channel_id = w.channel_id;
     let community_id = w.tx.community();
+    crate::git_visibility::trace::stage_channel_deleted(w.tx, channel_id).await?;
     sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
         .bind(community_id.as_uuid())
         .bind(channel_id)
         .execute(w.tx.conn())
         .await?;
-    crate::git_visibility::trace::stage_channel_deleted(w.tx, channel_id).await?;
     sqlx::query(
         "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() \
          WHERE id=$1 AND deletion_state = 'active'",
