@@ -110,6 +110,8 @@ pub mod tenant;
 mod test_support;
 /// Relay-side tunnel session directory and routing.
 pub mod tunnel;
+/// Coalesces concurrent uncached channel-visibility lookups in flight.
+mod visibility_flights;
 /// Webhook secret generation and constant-time comparison.
 pub mod webhook_secret;
 /// Workflow action sink — relay-side implementation of [`buzz_workflow::ActionSink`].
