@@ -26,6 +26,46 @@ use crate::Result;
 /// between candidate selection and admission.
 const STEP_COMMUNITY_CANDIDATES: usize = 8;
 
+/// Test seam between candidate selection and admission. Task-local.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_hooks {
+    use std::sync::Arc;
+
+    use uuid::Uuid;
+
+    /// Each candidate a step chooses is sent on `chosen`, and the step waits
+    /// for a permit on `resume` before it admits the community.
+    #[derive(Clone)]
+    pub struct Pause {
+        /// The step sends every candidate here once it has chosen it.
+        pub chosen: tokio::sync::mpsc::UnboundedSender<Uuid>,
+        /// The step takes one permit per candidate before it continues.
+        pub resume: Arc<tokio::sync::Semaphore>,
+    }
+
+    tokio::task_local! {
+        static AFTER_CANDIDATE: Pause;
+    }
+
+    /// Run `future` so every backfill step pauses after it has chosen a
+    /// community and before it admits it.
+    pub async fn with_pause_after_candidate<F: std::future::Future>(
+        pause: Pause,
+        future: F,
+    ) -> F::Output {
+        AFTER_CANDIDATE.scope(pause, future).await
+    }
+
+    pub(super) async fn after_candidate(candidate: Uuid) {
+        if let Ok(pause) = AFTER_CANDIDATE.try_with(Clone::clone) {
+            let _ = pause.chosen.send(candidate);
+            if let Ok(permit) = pause.resume.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+}
+
 /// What one [`step`] queued for a community, and where its backfill stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackfillStep {
@@ -158,6 +198,8 @@ pub(crate) async fn step_counted_as(
             return Ok(None);
         };
         let community = CommunityId::from_uuid(id);
+        #[cfg(any(test, feature = "test-support"))]
+        test_hooks::after_candidate(id).await;
         let Some(mut tx) =
             crate::begin_community_sweep_transaction(pool, community, operation).await?
         else {

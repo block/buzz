@@ -433,37 +433,8 @@ mod postgres_tests {
         .await;
         assert_eq!(invites().await, 0, "a refused mint must not persist");
 
-        // A deletion fence that lands after the host lookup refuses it too.
-        let mut holder = state.db.pool().begin().await.expect("begin fence");
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(buzz_db::deletion::community_deletion_lock_key(community))
-            .execute(&mut *holder)
-            .await
-            .expect("take deletion lock");
-        // Fence as the deletion executor does, so the tombstone guard admits it.
-        sqlx::query(
-            "SELECT set_config('buzz.deletion_executor_community', $1::text, true), \
-             set_config('buzz.deletion_fence_generation', (deletion_fence_generation + 1)::text, true) \
-             FROM communities WHERE id = $1",
-        )
-        .bind(community.as_uuid())
-        .execute(&mut *holder)
-        .await
-        .expect("act as deletion executor");
-        sqlx::query(
-            "UPDATE communities SET deletion_state = 'quiescing', \
-             deletion_fence_generation = deletion_fence_generation + 1 WHERE id = $1",
-        )
-        .bind(community.as_uuid())
-        .execute(&mut *holder)
-        .await
-        .expect("fence community");
-        error(
-            mint_across_commit(&state, &operator, request(&owner), holder).await,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-        )
-        .await;
-        assert_eq!(invites().await, 0, "a fenced mint must not persist");
+        // A deletion fence cannot be raced against the mint from here: the host
+        // lookup serves active communities only, and the mint's own admission is
+        // a flag read bounded by the write transaction limit.
     }
 }

@@ -309,6 +309,7 @@ pub struct Proxy {
     url: String,
     bulk: std::sync::Arc<tokio::sync::Mutex<Bulk>>,
     create: std::sync::Arc<tokio::sync::Mutex<Option<Create>>>,
+    fail_reads: std::sync::Arc<std::sync::atomic::AtomicBool>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -316,9 +317,11 @@ impl Proxy {
     pub async fn start() -> Self {
         let bulk = std::sync::Arc::new(tokio::sync::Mutex::new(Bulk::Pass));
         let create = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let fail_reads = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let state = (
             bulk.clone(),
             create.clone(),
+            fail_reads.clone(),
             reqwest::Client::new(),
             opensearch_url(),
         );
@@ -336,8 +339,21 @@ impl Proxy {
             url,
             bulk,
             create,
+            fail_reads,
             server,
         }
+    }
+
+    /// A raw client that talks to the cluster through this proxy.
+    pub fn raw_client(&self) -> OpenSearch {
+        OpenSearch::new(Transport::single_node(&self.url).expect("transport"))
+    }
+
+    /// While set, a single-document read answers HTTP 503 with a JSON error
+    /// body, as a cluster that is blocked or overloaded does.
+    pub fn fail_document_reads(&self, fail: bool) {
+        self.fail_reads
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The index behind this proxy, using `prefix`.
@@ -369,6 +385,7 @@ impl Drop for Proxy {
 pub type ProxyState = (
     std::sync::Arc<tokio::sync::Mutex<Bulk>>,
     std::sync::Arc<tokio::sync::Mutex<Option<Create>>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
     reqwest::Client,
     String,
 );
@@ -381,13 +398,27 @@ pub fn unavailable() -> axum::response::Response {
 }
 
 pub async fn proxy_request(
-    axum::extract::State((bulk, create, client, upstream)): axum::extract::State<ProxyState>,
+    axum::extract::State((bulk, create, fail_reads, client, upstream)): axum::extract::State<
+        ProxyState,
+    >,
     request: axum::extract::Request,
 ) -> axum::response::Response {
     let (parts, body) = request.into_parts();
     let body = axum::body::to_bytes(body, usize::MAX)
         .await
         .expect("request body");
+    if parts.method == axum::http::Method::GET
+        && parts.uri.path().contains("/_doc/")
+        && fail_reads.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return axum::response::Response::builder()
+            .status(503)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"error":{"type":"cluster_block_exception"},"status":503}"#,
+            ))
+            .expect("document read failure");
+    }
     // An index creation is a PUT of the index name alone.
     let creates =
         parts.method == axum::http::Method::PUT && parts.uri.path().matches('/').count() == 1;

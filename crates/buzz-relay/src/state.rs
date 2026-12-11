@@ -4455,9 +4455,6 @@ pub(crate) mod tests {
     enum HeldAuditLock {
         /// The per-community audit-chain lock (`buzz_audit:<community>`).
         AuditChain,
-        /// The community deletion lock, held EXCLUSIVE as `begin_quiescing`,
-        /// `fence` and `abort` do; audit admission takes it SHARED first.
-        CommunityDeletion,
     }
 
     /// Which timeout cancels the audit append while it waits on the lock.
@@ -4473,14 +4470,6 @@ pub(crate) mod tests {
     async fn audit_worker_retries_lock_timeout_until_original_entry_is_appended_once() {
         assert_audit_worker_retries_lock_timeout(HeldAuditLock::AuditChain, AuditWaitTimeout::Lock)
             .await;
-    }
-
-    async fn audit_worker_retries_admission_lock_timeout_until_original_entry_is_appended_once() {
-        assert_audit_worker_retries_lock_timeout(
-            HeldAuditLock::CommunityDeletion,
-            AuditWaitTimeout::Lock,
-        )
-        .await;
     }
 
     async fn audit_worker_retries_statement_timeout_until_original_entry_is_appended_once() {
@@ -4553,14 +4542,6 @@ pub(crate) mod tests {
                     .execute(&mut *holder)
                     .await
             }
-            HeldAuditLock::CommunityDeletion => {
-                sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-                    .bind(buzz_db::deletion::community_deletion_lock_key(
-                        buzz_core::CommunityId::from_uuid(community_id),
-                    ))
-                    .execute(&mut *holder)
-                    .await
-            }
         }
         .expect("hold lock");
 
@@ -4607,14 +4588,6 @@ pub(crate) mod tests {
             HeldAuditLock::AuditChain => {
                 sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
                     .bind(&lock_key)
-                    .execute(&mut *holder)
-                    .await
-            }
-            HeldAuditLock::CommunityDeletion => {
-                sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
-                    .bind(buzz_db::deletion::community_deletion_lock_key(
-                        buzz_core::CommunityId::from_uuid(community_id),
-                    ))
                     .execute(&mut *holder)
                     .await
             }
@@ -5139,14 +5112,6 @@ pub(crate) mod tests {
         #[ignore = "requires Postgres"]
         async fn audit_worker_retries_lock_timeout_until_original_entry_is_appended_once() {
             super::audit_worker_retries_lock_timeout_until_original_entry_is_appended_once().await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Postgres"]
-        async fn audit_worker_retries_admission_lock_timeout_until_original_entry_is_appended_once()
-        {
-            super::audit_worker_retries_admission_lock_timeout_until_original_entry_is_appended_once()
-                .await;
         }
 
         #[tokio::test]

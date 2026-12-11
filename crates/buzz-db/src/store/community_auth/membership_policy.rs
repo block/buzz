@@ -48,7 +48,6 @@ impl Db {
         sqlx::query("SET LOCAL lock_timeout = '5s'")
             .execute(&mut *tx)
             .await?;
-        crate::deletion::lock_community_deletion_shared(&mut tx, community).await?;
         if desired {
             // Closing withdraws Git authority that rested on open admission:
             // take the Git community fence alone, as member removal does,
@@ -104,8 +103,8 @@ impl Db {
                 return Ok(MembershipPolicyOutcome::Refused("owner_required"));
             }
         }
-        // Lock order matches the NIP-FI policy write: deletion-shared,
-        // community row, host lease.
+        // Lock order matches the NIP-FI policy write: community row, host
+        // lease.
         let lease_host = buzz_core::tenant::normalize_host(&row.try_get::<String, _>("host")?);
         sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
             .bind(POLICY_LEASE_NAMESPACE)
@@ -115,7 +114,8 @@ impl Db {
         if desired {
             tokio::time::sleep(POLICY_LEASE_DRAIN).await;
         }
-        self.deletion_store()
+        let admission = self
+            .deletion_store()
             .guard_transaction(&mut tx, community)
             .await?;
         policy.policy_generation = old_generation + 1;
@@ -129,7 +129,7 @@ impl Db {
         .bind(desired)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
+        admission.commit(tx).await?;
         Ok(MembershipPolicyOutcome::Applied { previous, policy })
     }
 }

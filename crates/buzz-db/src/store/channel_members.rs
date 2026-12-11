@@ -5982,11 +5982,11 @@ mod postgres_tests {
         );
     }
 
-    /// Captured roster publication must hold the same shared community-deletion
-    /// lock as serving event writes so deletion fencing can serialize against it.
+    /// Captured roster publication is an admitted serving write: it ends through
+    /// the same bounded commit as every other one, so deletion's drain covers it.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn locked_member_snapshot_holds_shared_community_fence_lock() {
+    async fn locked_member_snapshot_release_is_bounded_by_the_write_limit() {
         let pool = setup_pool().await;
         let community_id = make_test_community(&pool).await;
         let community = CommunityId::from_uuid(community_id);
@@ -5994,7 +5994,7 @@ mod postgres_tests {
         let channel = create_test_channel(
             &pool,
             community_id,
-            "snapshot-community-fence-lock",
+            "snapshot-write-limit",
             ChannelType::Stream,
             ChannelVisibility::Open,
             None,
@@ -6003,37 +6003,40 @@ mod postgres_tests {
         )
         .await
         .expect("create channel");
-
-        let snapshot_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(std::time::Duration::from_secs(1))
-            .connect(&crate::test_support::database_url())
-            .await
-            .expect("connect one-connection pool");
         let relay_keys = Keys::generate();
+
         let snapshot = lock_member_snapshot(
-            &snapshot_pool,
+            &pool,
             community,
             channel.id,
             &relay_keys.public_key().to_bytes(),
         )
         .await
         .expect("capture locked roster");
+        snapshot
+            .release()
+            .await
+            .expect("a prompt publication commits");
 
-        let mut contender = pool.begin().await.expect("begin deletion contender");
-        let exclusive_taken: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(crate::deletion::community_deletion_lock_key(community))
-                .fetch_one(&mut *contender)
-                .await
-                .expect("try exclusive community deletion lock");
-        assert!(
-            !exclusive_taken,
-            "snapshot publication must hold a shared community deletion lock"
+        let mut snapshot = lock_member_snapshot(
+            &pool,
+            community,
+            channel.id,
+            &relay_keys.public_key().to_bytes(),
+        )
+        .await
+        .expect("capture locked roster again");
+        snapshot.tx.age_for_tests(
+            crate::deletion::WRITE_TRANSACTION_LIMIT + std::time::Duration::from_secs(1),
         );
-        contender.rollback().await.expect("rollback contender");
-
-        snapshot.release().await.expect("release snapshot fence");
+        let error = snapshot
+            .release()
+            .await
+            .expect_err("a publication past the write limit must not commit");
+        assert!(
+            matches!(error.driver(), Some(sqlx::Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut),
+            "{error:?}"
+        );
     }
 
     /// The lock must be shared with `remove_member`: a demotion racing an owner

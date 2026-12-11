@@ -173,18 +173,16 @@ pub(crate) enum LockType {
     Replacement,
     Membership,
     PushGate,
-    Deletion,
     MigrationSchemaSafety,
     PartitionMaintenance,
 }
 
 impl LockType {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Replacement,
         Self::Membership,
         Self::PushGate,
-        Self::Deletion,
         Self::MigrationSchemaSafety,
         Self::PartitionMaintenance,
     ];
@@ -194,7 +192,6 @@ impl LockType {
             Self::Replacement => "replacement",
             Self::Membership => "membership",
             Self::PushGate => "push_gate",
-            Self::Deletion => "deletion",
             Self::MigrationSchemaSafety => "migration_schema_safety",
             Self::PartitionMaintenance => "partition_maintenance",
         }
@@ -705,7 +702,6 @@ mod tests {
                 "replacement",
                 "membership",
                 "push_gate",
-                "deletion",
                 "migration_schema_safety",
                 "partition_maintenance",
             ]
@@ -1954,7 +1950,7 @@ mod tests {
         let mut waiter = pool.begin().await.expect("begin lock waiter");
         let waiter_task = tokio::spawn(async move {
             let result = observe_advisory_lock(
-                LockType::Deletion,
+                LockType::PushGate,
                 sqlx::query("SELECT pg_advisory_xact_lock($1)")
                     .bind(contention_key)
                     .execute(&mut *waiter),
@@ -2052,8 +2048,8 @@ mod tests {
             outcomes.contains_key(&("migration_schema_safety".to_owned(), "timeout".to_owned()))
         );
         let contention = outcomes
-            .get(&("deletion".to_owned(), "success".to_owned()))
-            .expect("deletion contention series");
+            .get(&("push_gate".to_owned(), "success".to_owned()))
+            .expect("contention series");
         assert!(
             contention.iter().any(|sample| *sample >= 0.04),
             "lock timer must include the holder wait: {contention:?}"

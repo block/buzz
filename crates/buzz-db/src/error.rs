@@ -155,6 +155,12 @@ pub enum DbError {
     #[error("deletion safety error: {0}")]
     DeletionSafety(String),
 
+    /// Transactions that began before a barrier are still open, or the probing
+    /// role cannot prove they are not. A retryable wait, not a safety
+    /// violation: nothing was destroyed or read on the strength of it.
+    #[error("writers admitted before the barrier have not drained: {0}")]
+    WritersNotDrained(String),
+
     /// An artifact sync page exceeds its resource limit.
     #[error("artifact sync limit exceeded")]
     ArtifactSyncLimit,
@@ -467,6 +473,7 @@ impl DatastoreSpanError for DbError {
             E::PartitionDroppedMidAudit(_) => "partition_dropped_mid_audit",
             E::ServingWritesNotDrained { .. } => "serving_writes_not_drained",
             E::DeletionSafety(_) => "deletion_safety",
+            E::WritersNotDrained(_) => "writers_not_drained",
             E::ArtifactSyncLimit => "artifact_sync_limit",
             E::ReadStateSnapshotTooLarge => "read_state_snapshot_too_large",
             E::MembershipSnapshotTooLarge => "membership_snapshot_too_large",

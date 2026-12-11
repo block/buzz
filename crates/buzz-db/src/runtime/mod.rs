@@ -172,8 +172,9 @@ pub(crate) async fn insert_mentions_in_transaction(
     Ok(())
 }
 
-/// Start a tenant-local write transaction and take the shared community
-/// deletion lock before any serving mutation.
+/// Start a tenant-local write transaction and admit it against the community's
+/// deletion state before any serving mutation. The transaction must commit
+/// within [`crate::deletion::WRITE_TRANSACTION_LIMIT`].
 async fn begin_community_write_transaction_with_metric_population(
     pool: &PgPool,
     scope: WriteScope,

@@ -40,6 +40,10 @@ pub struct NipFiBindingRecord {
 impl Db {
     /// Insert `issuers` for `community` inside the caller's transaction.
     /// Existing rows are left as they are. No-op for an empty list.
+    ///
+    /// The caller admits the transaction: each caller either created the
+    /// community in it or ran `guard_transaction` first, and ends it with the
+    /// resulting [`crate::deletion::WriteAdmission`] or a `CommunityTx`.
     pub(crate) async fn insert_nip_fi_issuers_in_transaction(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -49,9 +53,6 @@ impl Db {
         if issuers.is_empty() {
             return Ok(0);
         }
-        self.deletion_store()
-            .guard_transaction(tx, community)
-            .await?;
         let inserted = sqlx::query(
             r#"
             INSERT INTO community_nip_fi_issuers (community_id, issuer)
@@ -79,8 +80,8 @@ impl Db {
         )
         .await?;
         let mut tx = Transaction::begin(connection, None).await?;
-        // Deletion lock before the row lock, the order deletion takes them.
-        self.deletion_store()
+        let admission = self
+            .deletion_store()
             .guard_transaction(&mut tx, community)
             .await?;
         // Serializes with the backfill, which locks the same row.
@@ -91,7 +92,7 @@ impl Db {
         let inserted = self
             .insert_nip_fi_issuers_in_transaction(&mut tx, community, issuers)
             .await?;
-        tx.commit().await?;
+        admission.commit(tx).await?;
         Ok(inserted)
     }
 
@@ -119,7 +120,8 @@ impl Db {
         )
         .await?;
         let mut tx = Transaction::begin(connection, None).await?;
-        self.deletion_store()
+        let admission = self
+            .deletion_store()
             .guard_transaction(&mut tx, community)
             .await?;
         let requires_nip_fi: Option<bool> = sqlx::query_scalar(
@@ -150,7 +152,7 @@ impl Db {
             .await?;
             NipFiUnbind::Removed
         };
-        tx.commit().await?;
+        admission.commit(tx).await?;
         Ok(outcome)
     }
 
@@ -251,9 +253,9 @@ impl Db {
     }
 
     /// Bind `issuers` to each of `communities` that is still active and still
-    /// has no binding, in one statement. Takes each community's shared deletion
-    /// lock first, so a community whose deletion has started is skipped rather
-    /// than aborting the batch. The community rows are then locked, as
+    /// has no binding, in one statement. The statement itself requires each
+    /// community to be active, so a community whose deletion has started is
+    /// skipped rather than aborting the batch. The community rows are locked, as
     /// [`Db::bind_nip_fi_issuers`] does, so an operator bind that commits after
     /// the caller listed the community wins and the default is not added
     /// beside it. Required communities need explicit operator repair and are
@@ -272,26 +274,14 @@ impl Db {
             return Ok(0);
         }
         let ids: Vec<uuid::Uuid> = communities.iter().map(|id| *id.as_uuid()).collect();
-        // Lock in community-id order; `Uuid` and Postgres `uuid` both order bytewise.
-        let mut sorted = communities.to_vec();
-        sorted.sort_unstable();
-        let lock_keys: Vec<String> = sorted
-            .into_iter()
-            .map(crate::deletion::community_deletion_lock_key)
-            .collect();
         let connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
         let mut tx = Transaction::begin(connection, None).await?;
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock_shared(hashtextextended(key, 0)) \
-             FROM unnest($1::text[]) WITH ORDINALITY AS k(key, ord) ORDER BY ord",
-        )
-        .bind(&lock_keys)
-        .execute(&mut *tx)
-        .await?;
+        let admission = crate::deletion::WriteAdmission::of_open_transaction(&mut tx).await?;
+        // Community-id order, so two bulk binds cannot deadlock on the rows.
         sqlx::query("SELECT 1 FROM communities WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
             .bind(&ids)
             .execute(&mut *tx)
@@ -316,7 +306,7 @@ impl Db {
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        tx.commit().await?;
+        admission.commit(tx).await?;
         Ok(inserted)
     }
 
@@ -787,29 +777,32 @@ mod postgres_tests {
         }
     }
 
-    // Deletion takes its exclusive lock, then the community row. A bind that
-    // held the row while waiting for that lock would deadlock with it.
-    // Mutation: locking the row before `guard_transaction` in
-    // `bind_nip_fi_issuers` aborts one side with a deadlock.
+    // A bind admitted before a lifecycle change waits on the community row the
+    // change holds, then commits: it was admitted while the community was
+    // active and finishes inside the write transaction limit, which the drain
+    // outlasts. A bind that starts after the change is refused. Neither side
+    // takes an advisory lock, so there is nothing to deadlock on.
+    // Mutation: dropping `admission.commit` for a bare `tx.commit()` lets a
+    // bind that outlived the limit commit after the drain.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn operator_bind_takes_locks_in_deletion_order() {
+    async fn operator_bind_waits_on_the_community_row_then_commits_or_is_refused() {
         let db = setup_db().await;
         let id = db
             .ensure_configured_community(Scope::Fleet, &unique_host("lock-order"))
             .await
             .expect("seed")
             .id;
-        let mut deletion = db.pool.begin().await.expect("begin deletion");
-        let deletion_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *deletion)
+        let mut lifecycle = db.pool.begin().await.expect("begin lifecycle");
+        let lifecycle_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *lifecycle)
             .await
             .expect("pid");
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(crate::deletion::community_deletion_lock_key(id))
-            .execute(&mut *deletion)
+        sqlx::query("SELECT 1 FROM communities WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(id.as_uuid())
+            .execute(&mut *lifecycle)
             .await
-            .expect("exclusive deletion lock");
+            .expect("lifecycle takes the community row");
 
         let bind = tokio::spawn({
             let db = db.clone();
@@ -820,7 +813,7 @@ mod postgres_tests {
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
                  WHERE $1 = ANY(pg_blocking_pids(pid)))",
             )
-            .bind(deletion_pid)
+            .bind(lifecycle_pid)
             .fetch_one(&db.pool)
             .await
             .expect("observe bind blocked")
@@ -829,15 +822,18 @@ mod postgres_tests {
             }
         })
         .await
-        .expect("bind must wait for the deletion lock");
-
-        sqlx::query("SELECT 1 FROM communities WHERE id = $1 FOR UPDATE")
-            .bind(id.as_uuid())
-            .execute(&mut *deletion)
-            .await
-            .expect("deletion takes the community row");
-        deletion.commit().await.expect("commit deletion");
+        .expect("bind must wait for the community row");
+        lifecycle.commit().await.expect("commit lifecycle");
         assert_eq!(bind.await.expect("join").expect("bind"), 1);
+
+        crate::test_support::set_deletion_state(&db.pool, *id.as_uuid(), "quiescing").await;
+        let refused = db
+            .bind_nip_fi_issuers(Scope::Home(id), &["https://late.example".to_string()])
+            .await;
+        assert!(
+            matches!(refused, Err(crate::DbError::AccessDenied(_))),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]

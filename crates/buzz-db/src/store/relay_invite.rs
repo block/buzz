@@ -261,8 +261,8 @@ async fn mint(
 
     // Mint a v2 opaque invite inside the same lifecycle gate as every other
     // community-scoped database write. The app-side guard is the community
-    // fence: it holds the shared deletion lock and refuses quiescing writes
-    // before the insert.
+    // fence: it reads the deletion state and refuses quiescing writes before
+    // the insert.
     let mut tx = crate::begin_community_write_transaction(
         pool,
         community,

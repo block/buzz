@@ -136,10 +136,13 @@ not learn why a pod went away. Two consequences matter when reading state:
   moves and the request is never blocked.
 - Diagnose this from both sides. `buzz-admin deletions inspect <request-id>`
   shows a rising `attempts` with a flat `retry_count` and no `last_error`;
-  Kubernetes holds the reason. The chart labels the CronJob and the drain pods,
-  but not the generated Jobs, so find the attempts with
-  `kubectl get pods -n <namespace> -l app.kubernetes.io/component=deletion-drain`
-  and read the condition with `kubectl describe job <job-name>`.
+  Kubernetes holds the reason. The chart labels the CronJob, the Jobs it
+  generates and the drain pods with
+  `app.kubernetes.io/component=deletion-drain`, so find the attempts with
+  `kubectl get jobs,pods -n <namespace> -l app.kubernetes.io/component=deletion-drain`
+  and read the condition with `kubectl describe job <job-name>`. Jobs created
+  before the chart labelled them have no labels; find those by their owner
+  (`kubectl get jobs -n <namespace> -o custom-columns=NAME:.metadata.name,OWNER:.metadata.ownerReferences[0].name`).
 
 Size `activeDeadlineSeconds` for the longest single stage this community will
 run, not for the average run. To recover, either raise the deadline and let the

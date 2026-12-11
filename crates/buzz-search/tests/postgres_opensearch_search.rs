@@ -54,6 +54,7 @@ use std::time::Duration;
 
 use buzz_core::CommunityId;
 use buzz_db::event::ThreadMetadataParams;
+use buzz_db::search_backfill;
 use buzz_db::search_outbox::SearchDocument;
 use buzz_db::user_deletion::content_batches::ContentBatchOptions;
 use buzz_db::user_deletion::ExecutionMode;
@@ -955,6 +956,107 @@ async fn scrubbed_and_erased_messages_no_longer_match() {
     index.delete().await.expect("delete index");
 }
 
+/// An account deletion batch that decided "search is not maintained" just
+/// before an indexer switched indexing on can commit after the switch, and
+/// nothing queues its erasure. The indexer's first read waits for that batch,
+/// so the text it erases never reaches the index.
+///
+/// The batch pauses after its enablement check with its transaction open.
+/// The switch is made in the database only (as another process would make
+/// it), so this process's own decision stays "off" and the batch queues
+/// nothing, as the deletion CLI would not. Under nextest each test has its
+/// own process; in one shared process another test may have switched this
+/// one on, and the batch then queues its own erasure.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_first_index_read_waits_for_a_batch_that_began_before_indexing_was_on() {
+    let db = unsynced_db().await;
+    let (index, prefix) = sync_index().await;
+    let community = search_suite::mk_community(db.pool(), "firstread.example").await;
+    let leaving = Keys::generate();
+    let channel = channel(&db, community, &leaving).await;
+    let erased = channel_message(&leaving, channel, 9, "firstreadword alone", &[], -1);
+    db.insert_event(Scope::Channel(community, channel), &erased)
+        .await
+        .expect("insert");
+
+    let pause = search_outbox::test_hooks::Pause::default();
+    let batch = {
+        let db = db.clone();
+        let pubkey = leaving.public_key().to_hex();
+        tokio::spawn(
+            search_outbox::test_hooks::with_pause_after_enablement_check(
+                pause.clone(),
+                async move {
+                    db.user_deletion_store()
+                        .run_message_batches(
+                            &ContentBatchOptions {
+                                community: *community.as_uuid(),
+                                pubkey,
+                                relay_pubkey: None,
+                                batch_size: 100,
+                                max_items: 1000,
+                            },
+                            ExecutionMode::Delete,
+                            None,
+                            &mut Vec::new(),
+                        )
+                        .await
+                },
+            ),
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(30), pause.reached.notified())
+        .await
+        .expect("the batch reaches its pause");
+
+    // Indexing is switched on in the database while the batch is open.
+    sqlx::query("SELECT nextval('search_index_version')")
+        .execute(db.pool())
+        .await
+        .expect("mark the index as maintained");
+    let indexer = Indexer::new(db.clone(), index.clone()).with_new_index_settle(Duration::ZERO);
+    let refused = indexer.backfill().await.expect_err("the first read waits");
+    assert!(
+        matches!(
+            refused,
+            IndexerError::Outbox(buzz_db::DbError::WritersNotDrained(_))
+        ),
+        "unexpected error: {refused}"
+    );
+    let refused = indexer.drain().await.expect_err("a drain waits too");
+    assert!(
+        matches!(
+            refused,
+            IndexerError::Outbox(buzz_db::DbError::WritersNotDrained(_))
+        ),
+        "unexpected error: {refused}"
+    );
+
+    pause.resume.notify_one();
+    let summary = batch
+        .await
+        .expect("batch task")
+        .expect("delete the account's messages");
+    assert_eq!(summary.items, 1, "the message is erased");
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while indexer.backfill().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the backfill runs once the batch has ended");
+    drain(&indexer, &index).await;
+    // The index itself, read directly: the search service re-reads its hits
+    // from Postgres, which would hide a document that survived in the index.
+    assert!(
+        !indexed(&prefix, community, &erased).await,
+        "the erased message is not in the index"
+    );
+
+    index.delete().await.expect("delete index");
+}
+
 /// Keys queued in the outbox, newest event first.
 async fn queued_events(db: &Db) -> Vec<[u8; 32]> {
     sqlx::query_scalar::<_, Vec<u8>>(
@@ -1335,6 +1437,9 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
 /// A backfill that runs out of candidates, because each was fenced for
 /// deletion between being chosen and admitted, does not report every
 /// backfill complete while a later community still has messages to queue.
+///
+/// The backfill pauses after it has chosen each community and before it
+/// admits it; the test fences the first eight there.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn backfill_out_of_candidates_still_counts_the_rest() {
@@ -1362,61 +1467,36 @@ async fn backfill_out_of_candidates_still_counts_the_rest() {
     .await
     .expect("candidates");
     assert_eq!(order.len(), 9, "only this test's communities are pending");
-    let key = |id: Uuid| buzz_db::deletion::community_deletion_lock_key(CommunityId::from_uuid(id));
-    // Hold a community's deletion lock, as a deletion fencing it does.
-    let hold = |id: Uuid| {
-        let pool = db.pool().clone();
-        let key = key(id);
-        async move {
-            let mut tx = pool.begin().await.expect("begin");
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(key)
-                .execute(&mut *tx)
-                .await
-                .expect("deletion lock");
-            tx
-        }
-    };
-    let waiting_on = |id: Uuid| {
-        let pool = db.pool().clone();
-        let key = key(id);
-        async move {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
-                     AND NOT granted \
-                     AND (classid::bigint << 32 | objid::bigint) = hashtextextended($1, 0))",
-                )
-                .bind(&key)
-                .fetch_one(&pool)
-                .await
-                .expect("lock waiters")
-                {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("the backfill waits to admit the community");
-        }
-    };
 
-    let mut held = hold(order[0]).await;
+    let (chosen, mut choices) = tokio::sync::mpsc::unbounded_channel();
+    let resume = Arc::new(tokio::sync::Semaphore::new(0));
     let indexer = Indexer::new(db.clone(), index.clone());
-    let backfill = tokio::spawn(async move { indexer.backfill().await });
+    let backfill = tokio::spawn(search_backfill::test_hooks::with_pause_after_candidate(
+        search_backfill::test_hooks::Pause {
+            chosen,
+            resume: resume.clone(),
+        },
+        async move { indexer.backfill().await },
+    ));
     // Fence each of the first eight just after the backfill chose it.
-    for n in 0..8 {
-        waiting_on(order[n]).await;
+    for expected in &order[..8] {
+        let candidate = tokio::time::timeout(Duration::from_secs(30), choices.recv())
+            .await
+            .expect("the backfill chooses a community")
+            .expect("the backfill is running");
+        assert_eq!(candidate, *expected, "communities are chosen in order");
         sqlx::query("UPDATE communities SET deletion_state = 'quiescing' WHERE id = $1")
-            .bind(order[n])
-            .execute(&mut *held)
+            .bind(candidate)
+            .execute(db.pool())
             .await
             .expect("fence");
-        let next = hold(order[n + 1]).await;
-        held.commit().await.expect("commit fence");
-        held = next;
+        resume.add_permits(1);
     }
-    held.rollback().await.expect("release the ninth");
     assert_eq!(backfill.await.expect("join").expect("backfill"), 0);
+    assert!(
+        choices.try_recv().is_err(),
+        "the ninth is never chosen in this step"
+    );
     let remaining = scrape.render().lines().find_map(|line| {
         line.strip_prefix("buzz_search_backfill_remaining_communities ")
             .map(str::to_owned)
@@ -1429,18 +1509,82 @@ async fn backfill_out_of_candidates_still_counts_the_rest() {
     index.delete().await.expect("delete index");
 }
 
-/// Whether the index holds `event`'s document.
-async fn indexed(prefix: &str, community: CommunityId, event: &Event) -> bool {
-    let response = raw_client()
+/// Whether the index holds `event`'s document, read with `client`. Only a
+/// document-level `found` answers; any other response (an error status or
+/// body, an unreadable body) is an `Err`, never "absent".
+async fn document_found(
+    client: &opensearch::OpenSearch,
+    prefix: &str,
+    community: CommunityId,
+    event: &Event,
+) -> Result<bool, String> {
+    let response = client
         .get(GetParts::IndexId(
             &format!("{prefix}messages"),
             &format!("{}:{}", community.as_uuid(), event.id.to_hex()),
         ))
         .send()
         .await
-        .expect("get document");
-    let document: serde_json::Value = response.json().await.expect("document body");
-    document["found"] == true
+        .map_err(|err| format!("the document read failed: {err}"))?;
+    let status = response.status_code();
+    let body = response
+        .text()
+        .await
+        .map_err(|err| format!("the document body is unreadable (HTTP {status}): {err}"))?;
+    let document: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|err| format!("the document body is not JSON (HTTP {status}): {err}: {body}"))?;
+    match document["found"].as_bool() {
+        Some(found) => Ok(found),
+        None => Err(format!("no document-level `found` (HTTP {status}): {body}")),
+    }
+}
+
+/// Whether the index holds `event`'s document; fails the test when the
+/// cluster does not answer with a document-level `found`.
+async fn indexed(prefix: &str, community: CommunityId, event: &Event) -> bool {
+    document_found(&raw_client(), prefix, community, event)
+        .await
+        .unwrap_or_else(|err| panic!("{err}"))
+}
+
+/// An error from the cluster is not an absent document: the erasure
+/// assertions read absence through `document_found`, so a 503 (or a missing
+/// index) must surface as a failure, while a real miss and a real hit answer.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_document_read_that_errors_is_not_read_as_absent() {
+    let db = sync_db().await;
+    let (index, prefix) = sync_index().await;
+    let proxy = Proxy::start().await;
+    let community = search_suite::mk_community(db.pool(), "document-read.example").await;
+    let keys = Keys::generate();
+    let event = message(&keys, "documentword");
+
+    assert_eq!(
+        document_found(&proxy.raw_client(), &prefix, community, &event).await,
+        Ok(false),
+        "a document that was never indexed is absent"
+    );
+
+    proxy.fail_document_reads(true);
+    let failure = document_found(&proxy.raw_client(), &prefix, community, &event)
+        .await
+        .expect_err("a JSON 503 is not an absent document");
+    assert!(
+        failure.contains("503"),
+        "the failure names the status: {failure}"
+    );
+    proxy.fail_document_reads(false);
+
+    let missing_index = document_found(&raw_client(), "no-such-prefix-", community, &event)
+        .await
+        .expect_err("a missing index is not an absent document");
+    assert!(
+        missing_index.contains("404"),
+        "the failure names the status: {missing_index}"
+    );
+
+    index.delete().await.expect("delete index");
 }
 
 /// Throttling ends the pass as throttled, not failed, and keeps every row

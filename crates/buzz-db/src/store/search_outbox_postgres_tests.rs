@@ -555,16 +555,18 @@ async fn a_claim_looks_past_a_held_queue_head() {
     drop(first);
 }
 
-/// A claim reports the session's idle-transaction limit, which the indexer
-/// keeps its index write inside, and no limit when the session sets none.
+/// A claim reports the idle-transaction limit in force for its transaction,
+/// which the indexer keeps its index write inside: the session's limit, capped
+/// at the admission bound (60 s), and that bound when the session sets none.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_claim_reports_the_session_idle_limit() {
     let database_url = std::env::var("BUZZ_TEST_DATABASE_URL")
         .expect("Postgres wrapper must provide an isolated database URL");
     for (idle_txn_timeout_ms, expected) in [
-        (0, None),
-        (90_000, Some(std::time::Duration::from_secs(90))),
+        (0, Some(std::time::Duration::from_secs(60))),
+        (30_000, Some(std::time::Duration::from_secs(30))),
+        (90_000, Some(std::time::Duration::from_secs(60))),
     ] {
         let db = Db::new(&DbConfig {
             database_url: database_url.clone(),
@@ -587,7 +589,7 @@ async fn a_claim_reports_the_session_idle_limit() {
             .await
             .expect("claim")
             .expect("a batch");
-        // Mutation: report the raw setting without the zero filter → RED.
+        // Mutation: report the raw session setting, not the one in force → RED.
         assert_eq!(batch.idle_limit, expected, "{idle_txn_timeout_ms}");
         batch.complete().await.expect("complete");
     }
@@ -606,7 +608,7 @@ async fn the_indexer_pool_claims_under_the_writer_idle_limit() {
     let config = DbConfig {
         database_url: std::env::var("BUZZ_TEST_DATABASE_URL")
             .expect("Postgres wrapper must provide an isolated database URL"),
-        idle_txn_timeout_ms: 90_000,
+        idle_txn_timeout_ms: 30_000,
         ..DbConfig::default()
     };
     let indexer_pool = crate::SearchIndexerPool::connect(&config, 4).expect("indexer pool");
@@ -634,7 +636,7 @@ async fn the_indexer_pool_claims_under_the_writer_idle_limit() {
         .await
         .expect("claim")
         .expect("a batch");
-    assert_eq!(batch.idle_limit, Some(std::time::Duration::from_secs(90)));
+    assert_eq!(batch.idle_limit, Some(std::time::Duration::from_secs(30)));
     batch.complete().await.expect("complete");
     drop(recording);
 

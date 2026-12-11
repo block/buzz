@@ -149,8 +149,10 @@ impl Db {
         Ok(())
     }
 
-    /// After a failed group, checkpoint a lifecycle skip under the community
-    /// deletion lock. A storage or database error for an active community retries.
+    /// After a failed group, checkpoint a lifecycle skip when the community no
+    /// longer admits writes. A storage or database error for an active
+    /// community retries. The checkpoint row is operator-global and the flag
+    /// only moves forward, so the read needs no lock.
     pub async fn skip_unwritable_media_backfill_group(
         &self,
         scope: Scope,
@@ -159,8 +161,6 @@ impl Db {
     ) -> Result<Option<Request>> {
         scope.fleet_key()?;
         let mut tx = self.pool.begin().await?;
-        crate::deletion::lock_community_deletion_shared(&mut tx, CommunityId::from_uuid(community))
-            .await?;
         let writable: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM communities WHERE id=$1 AND deleted_at IS NULL AND deletion_state = 'active')",
         )

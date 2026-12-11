@@ -493,9 +493,20 @@ All database access. Uses `sqlx::query()` (runtime, not compile-time macros) —
 Relay-owned write APIs provide the supported mutation path for tenant data:
 
 - **Community fence:** supported serving writers admit each tenant transaction
-  through the runtime API, which takes one shared community deletion lock and
-  checks active, undeleted state. Deletion lifecycle transitions take the
-  matching exclusive lock. A serving transaction never spans communities.
+  through the runtime API, which reads the community's `deletion_state` in the
+  transaction (no advisory lock) and checks active, undeleted state. Every
+  admitted transaction must commit within `WRITE_TRANSACTION_LIMIT` (60 s) of
+  its start, measured by the database clock; `WriteAdmission::commit` and
+  `CommunityTx::commit` roll back and refuse a later commit. Deletion
+  lifecycle transitions serialize on the community row. Admission also bounds
+  the session's `idle_in_transaction_session_timeout` for the transaction, so a
+  stalled client is disconnected. After the fence flips, the executor samples
+  the database clock and waits until `pg_stat_activity` shows no client
+  transaction in this database that began before it (its role needs
+  `pg_read_all_stats`; sessions it cannot read block the deletion), before it
+  enumerates or destroys anything, so a write admitted before the flip either
+  commits first or is refused. A serving
+  transaction never spans communities.
   The universal per-table write-fence triggers and their functions have been
   retired after writer coverage and fleet gates. New tenant-owned tables rely
   on this admission alone.
@@ -614,7 +625,7 @@ Tamper-evident append-only log with SHA-256 hash chaining.
 
 **Hash covers:** seq (big-endian bytes), timestamp (RFC3339), event_id, event_kind (big-endian), actor_pubkey, action string, channel_id (16 bytes or 16 zero bytes if None), canonical metadata JSON (BTreeMap for deterministic key ordering), prev_hash.
 
-**Single-writer guarantee:** `buzz_db::AuditLog::append` runs each append in one transaction. It first passes community write admission (the shared community deletion lock plus the active/undeleted check), then takes a per-community `pg_advisory_xact_lock`, reads the chain head, and inserts the row that `buzz-audit` builds from it. Both locks release on commit or rollback, including a dropped future.
+**Single-writer guarantee:** `buzz_db::AuditLog::append` runs each append in one transaction. It first passes community write admission (the active/undeleted check and the write transaction limit), then takes a per-community `pg_advisory_xact_lock`, reads the chain head, and inserts the row that `buzz-audit` builds from it. The lock releases on commit or rollback, including a dropped future.
 
 **10 audit actions:** `EventCreated`, `EventDeleted`, `ChannelCreated`, `ChannelUpdated`, `ChannelDeleted`, `MemberAdded`, `MemberRemoved`, `AuthSuccess`, `AuthFailure`, `RateLimitExceeded`.
 

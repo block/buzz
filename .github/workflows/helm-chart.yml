@@ -95,6 +95,9 @@ jobs:
       - name: helm-unittest
         run: helm unittest deploy/charts/buzz
 
+      - name: Deletion drain runbook selects unlabelled Jobs
+        run: deploy/charts/buzz/tests/deletion-drain-runbook.sh
+
       - name: helm template (render every fixture)
         run: |
           set -euo pipefail

@@ -94,7 +94,7 @@ impl Fixture {
             .freeze_destructive_storage_manifest(&token, &empty_storage_manifest(fixture.target))
             .await
             .expect("freeze manifest");
-        store.mark_drained(&token).await.expect("drained");
+        store.mark_drained_for_tests(&token).await.expect("drained");
         store
             .mark_bindings_removed(&token, serde_json::json!({"deleted_keys": 0}))
             .await

@@ -438,9 +438,9 @@ impl Db {
             return Ok(PolicyOutcome::Refused(code));
         }
         let community = CommunityId::from_uuid(request.community_id);
-        crate::deletion::lock_community_deletion_shared(&mut tx, community).await?;
-        // Same order and lock strength as ownership transfer; archive/delete
-        // also take this row lock. Read ownership only after acquiring it.
+        // Same lock strength as ownership transfer; archive/delete and every
+        // deletion lifecycle transition also take this row lock. Read
+        // ownership only after acquiring it.
         let row = sqlx::query(
             "SELECT host, archived_at IS NULL AND deleted_at IS NULL
             AND deletion_state = 'active' AS active, requires_nip_fi, policy_generation
@@ -463,7 +463,7 @@ impl Db {
         if old_generation == i64::MAX {
             return Ok(PolicyOutcome::Refused("policy_generation_exhausted"));
         }
-        // Lock order: deletion-shared, community row, host lease. Fills take
+        // Lock order: community row, host lease. Fills take
         // only the shared host lease and never a community row lock. Derive
         // the key from the locked, validated row, not an earlier host snapshot.
         let lease_host = buzz_core::tenant::normalize_host(&row.try_get::<String, _>("host")?);
@@ -514,7 +514,8 @@ impl Db {
             }
         }
         // Admission is also required for this communities-row mutation.
-        self.deletion_store()
+        let admission = self
+            .deletion_store()
             .guard_transaction(&mut tx, community)
             .await?;
         let generation = old_generation + 1;
@@ -550,7 +551,7 @@ impl Db {
             .bind(request.operation_id)
             .fetch_one(&mut *tx)
             .await?;
-        tx.commit().await?;
+        admission.commit(tx).await?;
         Ok(PolicyOutcome::Accepted(Box::new(record)))
     }
 }

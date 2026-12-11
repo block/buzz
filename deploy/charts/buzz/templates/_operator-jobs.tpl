@@ -22,6 +22,13 @@ spec:
   successfulJobsHistoryLimit: {{ $job.successfulJobsHistoryLimit }}
   failedJobsHistoryLimit: {{ $job.failedJobsHistoryLimit }}
   jobTemplate:
+    metadata:
+      # The Jobs the CronJob creates carry the same selector labels as their
+      # pods, so `kubectl get jobs -l` finds them. Jobs created before this
+      # label existed have none; see the Upgrades section of the chart README.
+      labels:
+        {{- include "buzz.selectorLabels" $root | nindent 8 }}
+        app.kubernetes.io/component: deletion-drain
     spec:
       activeDeadlineSeconds: {{ $job.activeDeadlineSeconds }}
       backoffLimit: 0
