@@ -498,6 +498,13 @@ pub trait Store: OutboxStore + Send + Sync {
         integration_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<Vec<IntegrationSecret>, StoreError>;
+    /// Eligible intake secrets, bounded to at most `limit` rows.
+    async fn intake_verifying_secrets(
+        &self,
+        integration_id: Uuid,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<IntegrationSecret>, StoreError>;
     /// The idempotency record for `operation_id`, if it was ever applied.
     async fn applied_operation(
         &self,
