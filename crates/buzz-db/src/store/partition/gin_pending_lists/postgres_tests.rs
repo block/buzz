@@ -272,3 +272,31 @@ async fn rejects_unknown_non_gin_injection_and_invalid_timeout() {
         "invalid selections must never flush anything"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn refuses_the_whole_selection_when_any_leaf_is_unusable() {
+    let db = setup().await;
+    // A partition in another schema gets its leaf index there too.
+    sqlx::raw_sql(
+        "CREATE SCHEMA gin_clean_elsewhere; \
+         CREATE TABLE gin_clean_elsewhere.gin_clean_third PARTITION OF gin_clean_fixture FOR VALUES FROM (2000) TO (3000); \
+         INSERT INTO gin_clean_fixture SELECT n,jsonb_build_array('pending-'||n) FROM generate_series(2000,2099) n;",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let error = db.clean_gin_pending_lists(options()).await.unwrap_err();
+    assert!(matches!(error, DbError::InvalidData(_)), "{error}");
+    let first = db
+        .clean_gin_pending_lists(GinPendingListCleanOptions {
+            partition: Some("gin_clean_first".into()),
+            ..options()
+        })
+        .await
+        .unwrap();
+    assert!(
+        first.total_pages_cleaned > 0,
+        "a refused selection must not flush any leaf: {first:?}"
+    );
+}
