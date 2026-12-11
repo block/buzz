@@ -66,7 +66,7 @@ On creation or when changed from the previous accepted revision, `root` MUST ide
 
 Channel read permission governs every artifact read, including lookups, history, search, previews, counts, and live updates. Threads inherit their channel's audience. Membership and visibility changes take effect on subsequent reads and deliveries.
 
-Write permission means permission to post a kind-9 message in the channel, including authentication, token restrictions, moderation, and archive checks. Relays apply these checks the same way, and at the same point, as for a kind-9 message. This includes agents and, where channel policy permits, nonmembers of open channels. Artifact writes use `messages:write`, the scope that admits kind-9 posting.
+Write permission means permission to post a kind-9 message in the channel, including authentication, token restrictions, moderation, and archive checks. Relays apply these checks the same way, and at the same point, as for a kind-9 message. This includes agents and, where channel policy permits, nonmembers of open channels. Artifact writes use `messages:write`, the scope that admits kind-9 posting. A member with the write-only `writer` role may post a kind-9 message but holds no artifact permission: it cannot read the channel's artifacts and cannot create, update, delete, restore or move one, in a private or an open channel. Artifact writes need a role that may write the whole channel, which a guest or a writer lacks.
 
 | Operation | Required permission |
 | --- | --- |

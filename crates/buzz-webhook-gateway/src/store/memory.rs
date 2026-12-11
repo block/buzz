@@ -631,14 +631,14 @@ impl OutboxStore for MemoryStore {
         message: &ClaimedMessage,
         outcome: ForwardOutcome,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
         let Some(row) = s.messages.get_mut(&message.key).filter(|row| {
             row.state == DeliveryState::Queued
                 && row.attempts == message.attempts
                 && row.signed_at.is_some()
         }) else {
-            return Ok(());
+            return Ok(false);
         };
         match outcome {
             ForwardOutcome::Accepted { event_id } => {
@@ -685,7 +685,7 @@ impl OutboxStore for MemoryStore {
                 row.last_error = Some(storable(&error));
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

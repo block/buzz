@@ -92,7 +92,7 @@ fn push_scope(
         .push(")) AND ((c.visibility='open' AND (NOT c.unlisted OR c.id=ANY(")
         .push_bind(named_channels)
         .push("))) OR EXISTS (SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id AND m.channel_id=c.id AND m.pubkey=")
-        .push_bind(reader.to_vec()).push(" AND m.removed_at IS NULL)))");
+        .push_bind(reader.to_vec()).push(" AND m.removed_at IS NULL AND m.role::text <> 'writer')))");
     tag_predicates(qb, tags);
 }
 
@@ -402,7 +402,7 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         let readable: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM channels c WHERE c.community_id=$1 AND c.id=ANY($2) AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS (SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id AND m.channel_id=c.id AND m.pubkey=$3 AND m.removed_at IS NULL))",
+            "SELECT count(*) FROM channels c WHERE c.community_id=$1 AND c.id=ANY($2) AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS (SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id AND m.channel_id=c.id AND m.pubkey=$3 AND m.removed_at IS NULL AND m.role::text <> 'writer'))",
         )
         .bind(community.as_uuid())
         .bind(channels)

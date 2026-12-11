@@ -23,7 +23,9 @@ use crate::channel_subscriptions::{ChannelSubscriptions, RuleSet, SubscriptionSo
 use crate::filter::{
     compile_message_data_expr, compile_message_expr, Budget, CompileError, Delivery, EvalError,
 };
-use crate::metrics::{record_fanout, record_fanout_failure, FanoutResult};
+use crate::metrics::{
+    record_fanout, record_fanout_failure, record_queue_age, FanoutResult, QueueStage,
+};
 use crate::signer::SignerError;
 use crate::store::{
     storable, ClaimedDelivery, DeliveryMode, FanoutCommit, FanoutOutcome, MessageGroup, NewMessage,
@@ -312,6 +314,12 @@ async fn fan_out(
         Evaluation::Retry(error) => {
             // Leave the row leased; it returns when the lease ends.
             record_fanout(FanoutResult::Retry);
+            record_queue_age(
+                QueueStage::Fanout,
+                FanoutResult::Retry.label(),
+                received_at,
+                now(),
+            );
             tracing::warn!(%error, "webhook gateway fan-out deferred");
             return Ok(());
         }
@@ -323,11 +331,15 @@ async fn fan_out(
         FanoutOutcome::Directed { .. } => FanoutResult::Fanned(1),
         FanoutOutcome::Failed(_) => FanoutResult::Failed,
     };
+    let settled_at = now();
     match store
-        .complete_fanout(integration_id, &delivery_id, attempts, outcome, now())
+        .complete_fanout(integration_id, &delivery_id, attempts, outcome, settled_at)
         .await?
     {
-        FanoutCommit::Settled => record_fanout(result),
+        FanoutCommit::Settled => {
+            record_fanout(result);
+            record_queue_age(QueueStage::Fanout, result.label(), received_at, settled_at);
+        }
         FanoutCommit::Lost => {}
     }
     Ok(())
@@ -528,6 +540,81 @@ mod tests {
                 subscription_id,
             };
             assert_eq!(store.message(&key).unwrap().channel_id, channel_id);
+        }
+    }
+
+    /// A subscription source whose relay session is not ready yet.
+    struct NotReady;
+
+    #[async_trait::async_trait]
+    impl SubscriptionSource for NotReady {
+        async fn snapshot(
+            &self,
+            _: &str,
+            _: Uuid,
+            _: Option<nostr::PublicKey>,
+        ) -> Result<crate::channel_subscriptions::Snapshot, SignerError> {
+            Err(SignerError::Unavailable("not ready".into()))
+        }
+    }
+
+    fn queue_age(scrape: &str, outcome: &str, series: &str) -> Option<f64> {
+        let name = format!(
+            r#"webhook_gateway_queue_age_seconds_{series}{{stage="fanout",outcome="{outcome}"}} "#
+        );
+        scrape
+            .lines()
+            .find_map(|line| line.strip_prefix(name.as_str()))
+            .and_then(|value| value.parse().ok())
+    }
+
+    #[tokio::test]
+    async fn each_retry_and_settlement_records_how_long_the_delivery_waited() {
+        fn five_seconds_later() -> DateTime<Utc> {
+            t0() + Duration::seconds(5)
+        }
+        fn after_the_lease() -> DateTime<Utc> {
+            t0() + Duration::seconds(80)
+        }
+        let store = Arc::new(MemoryStore::default());
+        let id = integration(&store, None, None).await;
+        let mut subscriptions = TestSubscriptions::default();
+        subscriptions
+            .add(
+                id,
+                nostr::Keys::generate().public_key(),
+                Uuid::new_v4(),
+                "true",
+            )
+            .await;
+        deliver(&store, id, "d-1", br#"{"action":"opened"}"#).await;
+        let (recorder, handle) = crate::metrics::test_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let deferred = Fanout {
+            store: store.clone(),
+            subscriptions: Arc::new(NotReady),
+            concurrency: 1,
+            retry_max_age: Duration::hours(24),
+            now: five_seconds_later,
+        };
+        assert_eq!(deferred.run_once().await.unwrap(), 1);
+        let settled = Fanout {
+            subscriptions: Arc::new(subscriptions),
+            now: after_the_lease,
+            ..deferred
+        };
+        assert_eq!(settled.run_once().await.unwrap(), 1);
+
+        // The webhook arrived at t0: the retry came 5 s later, the fan-out 80 s.
+        let scrape = handle.render();
+        for (outcome, seconds) in [("retry", 5.0), ("fanned", 80.0)] {
+            assert_eq!(
+                queue_age(&scrape, outcome, "sum"),
+                Some(seconds),
+                "{scrape}"
+            );
+            assert_eq!(queue_age(&scrape, outcome, "count"), Some(1.0), "{scrape}");
         }
     }
 

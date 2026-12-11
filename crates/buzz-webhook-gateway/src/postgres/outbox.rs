@@ -213,7 +213,7 @@ impl OutboxStore for PostgresStore {
         message: &ClaimedMessage,
         outcome: ForwardOutcome,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let renew_join = matches!(
             outcome,
             ForwardOutcome::Retry {
@@ -245,7 +245,7 @@ impl OutboxStore for PostgresStore {
             }
         };
         let terminal = state != DeliveryState::Queued;
-        sqlx::query(
+        let settled = sqlx::query_scalar::<_, bool>(
             "WITH settled AS (
              UPDATE webhook_gateway_messages
              SET state = $5,
@@ -258,11 +258,13 @@ impl OutboxStore for PostgresStore {
                  completed_at = $9
              WHERE integration_id = $1 AND delivery_id = $2 AND subscription_id = $3
                AND state = 'queued' AND attempts = $4 AND signed_at IS NOT NULL
-             RETURNING group_id, state, event_id, signed_at)
+             RETURNING group_id, state, event_id, signed_at),
+             grouped AS (
              UPDATE webhook_gateway_message_groups g
              SET root_event_id = COALESCE(g.root_event_id, s.event_id),
                  last_signed_at = s.signed_at, updated_at = $9
-             FROM settled s WHERE s.state = 'accepted' AND g.id = s.group_id",
+             FROM settled s WHERE s.state = 'accepted' AND g.id = s.group_id)
+             SELECT EXISTS (SELECT 1 FROM settled)",
         )
         .bind(message.key.integration_id)
         .bind(&message.key.delivery_id)
@@ -275,9 +277,9 @@ impl OutboxStore for PostgresStore {
         .bind(terminal.then_some(now))
         .bind(restamp)
         .bind(renew_join)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(())
+        Ok(settled)
     }
 }
 
