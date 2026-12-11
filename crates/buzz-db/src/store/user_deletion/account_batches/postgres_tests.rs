@@ -20,6 +20,9 @@ mod community_memberships_postgres_tests;
 #[path = "ownership_postgres_tests.rs"]
 mod ownership_postgres_tests;
 
+#[path = "mentions_postgres_tests.rs"]
+mod mentions_postgres_tests;
+
 const TARGET: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 const TABLES: &[&str] = &[
     "api_tokens",

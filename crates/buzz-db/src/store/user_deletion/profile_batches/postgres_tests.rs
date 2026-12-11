@@ -195,6 +195,8 @@ async fn preview_delete_retry_preserve_other_identities_and_communities() {
             "nip_fi_profile_heads",
             "archived_identities",
             "event_mentions",
+            // Removing a mention row queues the cleanup of its index row.
+            "outbox",
         ]
         .contains(&table.as_str())
             && !table.starts_with("events_")
@@ -254,6 +256,73 @@ async fn preview_delete_retry_preserve_other_identities_and_communities() {
         .unwrap();
     assert_eq!(second.items, 0);
     assert_eq!(after, export(&f.pool).await);
+}
+
+/// Profile cleanup deletes the subject's `event_mentions` rows in a
+/// community-keyed transaction. The subject's `user_mentions` row is not
+/// deleted there: the transaction queues an item that names the subject, and
+/// the indexer removes the row in the subject's own transaction.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn profile_cleanup_queues_removal_of_the_subjects_index_row() {
+    let f = Fixture::new().await;
+    crate::user_mentions::activate(&f.pool).await.unwrap();
+    f.profiles().await;
+    let subject = f.human.public_key().to_hex();
+    let event: Vec<u8> =
+        sqlx::query_scalar("SELECT id FROM events WHERE community_id=$1 AND kind=30382")
+            .bind(f.community)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO user_mentions(community_id,pubkey_hex,event_id,event_created_at,channel_id,event_kind) VALUES($1,$2,$3,now(),$4,30382)")
+        .bind(f.community).bind(&subject).bind(&event).bind(crate::HOME_CHANNEL_ID)
+        .execute(&f.pool).await.unwrap();
+    let rows = |pool: PgPool| {
+        let subject = subject.clone();
+        let community = f.community;
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM user_mentions WHERE community_id=$1 AND pubkey_hex=$2",
+            )
+            .bind(community)
+            .bind(subject)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    f.store
+        .run_profile_batches(
+            &f.options(2),
+            true,
+            Some(&f.relay.secret_key().to_secret_hex()),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(f.pool.clone()).await,
+        1,
+        "the community-keyed transaction deletes no user row"
+    );
+    let db = crate::Db::from_pool(f.pool.clone());
+    let items = db
+        .outbox_store()
+        .claim_due(
+            &crate::Scope::Home(buzz_core::CommunityId::from_uuid(f.community)),
+            &[crate::user_mentions::OUTBOX_KIND],
+            100,
+            std::time::Duration::from_secs(300),
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].payload["recipients"], json!([subject]));
+    db.user_mention_indexer().apply(&items[0]).await.unwrap();
+    assert_eq!(rows(f.pool.clone()).await, 0);
 }
 
 #[tokio::test]

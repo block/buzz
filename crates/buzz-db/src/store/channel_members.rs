@@ -533,13 +533,18 @@ impl LockedMemberSnapshot {
         .await?;
         // A superseded roster is deleted, not soft-deleted.
         // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
-        sqlx::query(supersede_sql)
+        let retired = sqlx::query_as(supersede_sql)
             .bind(community_id.as_uuid())
             .bind(kind)
             .bind(pubkey.as_slice())
             .bind(channel_id)
-            .execute(self.tx.conn())
+            .fetch_all(self.tx.conn())
             .await?;
+        crate::user_mentions::stage_removed(
+            &mut self.tx,
+            &crate::user_mentions::removed_from_rows(retired),
+        )
+        .await?;
         let received_at = Utc::now();
         let sig = event.sig.serialize();
         let inserted = sqlx::query("INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")

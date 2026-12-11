@@ -946,6 +946,278 @@ mod postgres_tests {
         );
     }
 
+    /// A migrated database of its own, dropped with `WITH (FORCE)` when the
+    /// guard goes out of scope, including when the test panics. The relay under
+    /// test and the test's own sessions all use this database, so nothing a
+    /// test activates in it outlives the test.
+    struct ScratchDatabase {
+        admin_url: String,
+        name: String,
+        url: String,
+    }
+
+    impl ScratchDatabase {
+        fn migrated(runtime: &tokio::runtime::Runtime) -> Self {
+            use sqlx::Connection as _;
+            let admin_url = std::env::var("DATABASE_URL")
+                .expect("postgres lane provides DATABASE_URL for each test process");
+            let name = format!("boot_mentions_{}", uuid::Uuid::new_v4().simple());
+            // Replace only the database; query options such as `sslmode` stay.
+            let mut url = url::Url::parse(&admin_url).expect("database url");
+            url.set_path(&format!("/{name}"));
+            let url = String::from(url);
+            runtime.block_on(async {
+                let mut admin = sqlx::PgConnection::connect(&admin_url)
+                    .await
+                    .expect("connect admin database");
+                sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+                    .execute(&mut admin)
+                    .await
+                    .expect("create scratch database");
+                let _ = admin.close().await;
+            });
+            // The guard owns the database from here, so a failure below drops it.
+            let scratch = Self {
+                admin_url,
+                name,
+                url,
+            };
+            runtime.block_on(async {
+                let pool = sqlx::PgPool::connect(&scratch.url)
+                    .await
+                    .expect("connect scratch database");
+                buzz_db::migration::run_migrations(&pool)
+                    .await
+                    .expect("migrate scratch database");
+                pool.close().await;
+            });
+            scratch
+        }
+    }
+
+    impl Drop for ScratchDatabase {
+        fn drop(&mut self) {
+            use sqlx::Connection as _;
+            let (url, name) = (self.admin_url.clone(), self.name.clone());
+            let cleanup = thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())?
+                    .block_on(async {
+                        let mut connection = sqlx::PgConnection::connect(&url)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+                            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                        )))
+                        .execute(&mut connection)
+                        .await;
+                        let _ = connection.close().await;
+                        result.map(drop).map_err(|error| error.to_string())
+                    })
+            })
+            .join();
+            match cleanup {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("warning: failed to drop scratch database: {error}"),
+                Err(_) => eprintln!("warning: scratch database cleanup thread panicked"),
+            }
+        }
+    }
+
+    fn database_exists(runtime: &tokio::runtime::Runtime, name: &str) -> bool {
+        use sqlx::Connection as _;
+        let admin_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        runtime.block_on(async {
+            let mut admin = sqlx::PgConnection::connect(&admin_url)
+                .await
+                .expect("connect admin database");
+            let found: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
+                    .bind(name)
+                    .fetch_one(&mut admin)
+                    .await
+                    .expect("look up the database");
+            let _ = admin.close().await;
+            found
+        })
+    }
+
+    /// The scratch database is dropped when a test panics before its end.
+    #[test]
+    #[ignore = "requires PostgreSQL"]
+    fn a_scratch_database_is_dropped_after_an_early_panic() {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let name = std::sync::Mutex::new(String::new());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let scratch = ScratchDatabase::migrated(&runtime);
+            *name.lock().expect("name") = scratch.name.clone();
+            panic!("a test that fails before its cleanup");
+        }));
+        assert!(outcome.is_err(), "the closure panicked");
+        let name = name.into_inner().expect("name");
+        assert!(!name.is_empty(), "the database was created");
+        assert!(!database_exists(&runtime, &name), "{name} was dropped");
+    }
+
+    /// With `BUZZ_USER_MENTIONS_INDEX` on, activation waits behind a removal
+    /// transaction that holds the marker table, and the relay must still come
+    /// up: it turns ready while activation is blocked and the marker is unset.
+    /// Releasing the removal lets activation commit and the worker drain the
+    /// queue. This runs the real `run_relay_main`, so an activation awaited
+    /// on the startup path (the chart's startup probe would kill the pod)
+    /// fails it at the readiness check.
+    #[test]
+    #[ignore = "requires PostgreSQL"]
+    fn user_mentions_activation_behind_a_removal_does_not_block_relay_startup() {
+        use sqlx::Connection as _;
+
+        let redis_url = std::env::var("REDIS_URL")
+            .expect("the postgres lane runs alongside Redis and exports REDIS_URL");
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let scratch = ScratchDatabase::migrated(&runtime);
+
+        // A removal in flight: it holds ROW SHARE on the marker table.
+        let (mut holder, holder_backend) = runtime.block_on(async {
+            let mut holder = sqlx::PgConnection::connect(&scratch.url)
+                .await
+                .expect("connect holder");
+            sqlx::query("BEGIN")
+                .execute(&mut holder)
+                .await
+                .expect("begin");
+            sqlx::query("LOCK TABLE user_mentions_activation IN ROW SHARE MODE")
+                .execute(&mut holder)
+                .await
+                .expect("lock");
+            let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut holder)
+                .await
+                .expect("pid");
+            (holder, backend)
+        });
+
+        let metrics_port = reserve_closed_port().to_string();
+        let health_port = reserve_closed_port();
+        let health_port_value = health_port.to_string();
+        let bind_addr = format!("127.0.0.1:{}", reserve_closed_port());
+        let mut process = RelayProcess::spawn(&[
+            ("BUZZ_RELAY_PRIVATE_KEY", VALID_RELAY_PRIVATE_KEY),
+            ("BUZZ_METRICS_PORT", &metrics_port),
+            ("BUZZ_HEALTH_PORT", &health_port_value),
+            ("BUZZ_BIND_ADDR", &bind_addr),
+            ("DATABASE_URL", &scratch.url),
+            ("REDIS_URL", &redis_url),
+            ("BUZZ_GIT_CONFORMANCE_PROBE", "false"),
+            ("BUZZ_USER_MENTIONS_INDEX", "true"),
+        ]);
+        let ready = wait_for_readiness(&mut process, health_port);
+        assert!(
+            ready.starts_with("HTTP/1.1 200"),
+            "the relay must turn ready while activation waits behind a removal: {ready}"
+        );
+
+        // Activation is running and blocked on the removal; the marker is unset.
+        let db = runtime.block_on(async {
+            sqlx::PgPool::connect(&scratch.url)
+                .await
+                .expect("connect scratch database")
+        });
+        let blocked = |pool: &sqlx::PgPool| {
+            runtime.block_on(async {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE query LIKE 'LOCK TABLE user_mentions_activation IN EXCLUSIVE%' \
+                       AND $1 = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(holder_backend)
+                .fetch_one(pool)
+                .await
+                .expect("blocking pids")
+            })
+        };
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        while blocked(&db) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "activation never started behind the removal"
+            );
+            assert!(process.try_wait().is_none(), "the relay exited");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let marked = |pool: &sqlx::PgPool| -> bool {
+            runtime.block_on(async {
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM user_mentions_activation)")
+                    .fetch_one(pool)
+                    .await
+                    .expect("marker")
+            })
+        };
+        assert!(!marked(&db), "the marker waits for the removal");
+
+        // The removal ends: activation commits and the worker drains the queue.
+        runtime.block_on(async {
+            sqlx::query("COMMIT")
+                .execute(&mut holder)
+                .await
+                .expect("commit");
+        });
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        while !marked(&db) {
+            assert!(Instant::now() < deadline, "activation never committed");
+            assert!(process.try_wait().is_none(), "the relay exited");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let rows = runtime.block_on(async {
+            let community = uuid::Uuid::new_v4();
+            sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+                .bind(community)
+                .bind(format!("boot-{}.example", community.simple()))
+                .execute(&db)
+                .await
+                .expect("community");
+            let writer = buzz_db::Db::from_pool(db.clone());
+            let author = nostr::Keys::generate();
+            let who = nostr::Keys::generate();
+            let list = nostr::EventBuilder::new(nostr::Kind::ContactList, "")
+                .tags([nostr::Tag::parse(["p", who.public_key().to_hex().as_str()]).expect("tag")])
+                .sign_with_keys(&author)
+                .expect("event");
+            writer
+                .replace_addressable_event(
+                    buzz_db::Scope::Home(buzz_core::CommunityId::from_uuid(community)),
+                    &list,
+                )
+                .await
+                .expect("a write after activation");
+            for _ in 0..300 {
+                let rows: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM user_mentions WHERE community_id = $1",
+                )
+                .bind(community)
+                .fetch_one(&db)
+                .await
+                .expect("count");
+                if rows == 1 {
+                    return rows;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            0
+        });
+        let output = process.terminate();
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            rows, 1,
+            "the worker drains the queue once activated: {logs}"
+        );
+    }
+
     /// Polls `/_readiness` until it answers 200, the relay exits, or
     /// `CHILD_TIMEOUT` passes, and returns the last response.
     fn wait_for_readiness(process: &mut RelayProcess, health_port: u16) -> String {

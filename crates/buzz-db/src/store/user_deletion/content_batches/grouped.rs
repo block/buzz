@@ -120,19 +120,46 @@ pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
         } else if matches!(table, "workflow_runs" | "workflow_approvals") {
             workflows::scrub(tx, number, table, expected).await?;
         } else {
+            let mentions = table == "event_mentions";
+            let returning = if mentions {
+                " RETURNING t.event_id, t.event_created_at, t.channel_id, t.pubkey_hex"
+            } else {
+                ""
+            };
             let query = format!(
                 "DELETE FROM {table} t USING content_batch_work w
                 WHERE t.community_id=$1 AND w.table_name=$2 AND w.batch=$3 AND {pred}
-                  AND w.action='would_delete'"
+                  AND w.action='would_delete'{returning}"
             );
-            // scope-lint: manual: deletes from {table} WHERE t.community_id=$1; content_batch_work is not a tenant table
-            let affected = sqlx::query(sqlx::AssertSqlSafe(query))
-                .bind(community)
-                .bind(table)
-                .bind(number)
-                .execute(tx.conn())
-                .await?
-                .rows_affected();
+            let affected = if mentions {
+                // The mentioned users' index rows are not deleted here: that
+                // is another key. Queue the cleanup, carrying who each event
+                // mentioned, in this transaction.
+                // scope-lint: manual: deletes from event_mentions WHERE t.community_id=$1; content_batch_work is not a tenant table
+                let rows: Vec<crate::user_mentions::MentionRow> =
+                    sqlx::query_as(sqlx::AssertSqlSafe(query))
+                        .bind(community)
+                        .bind(table)
+                        .bind(number)
+                        .fetch_all(tx.conn())
+                        .await?;
+                let affected = rows.len() as u64;
+                crate::user_mentions::stage_removed(
+                    tx,
+                    &crate::user_mentions::removed_from_rows(rows),
+                )
+                .await?;
+                affected
+            } else {
+                // scope-lint: manual: deletes from {table} WHERE t.community_id=$1; content_batch_work is not a tenant table
+                sqlx::query(sqlx::AssertSqlSafe(query))
+                    .bind(community)
+                    .bind(table)
+                    .bind(number)
+                    .execute(tx.conn())
+                    .await?
+                    .rows_affected()
+            };
             if affected as usize != expected {
                 return Err(invalid(
                     "planned rows missing or unsupported action; current batch rolled back",

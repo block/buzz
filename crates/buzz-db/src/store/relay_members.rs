@@ -1238,11 +1238,13 @@ pub(crate) async fn write_nip43_membership_snapshot(
     let (_, supersede_sql) =
         replaceable::replacement_sql(false, replaceable::hard_deletes_superseded(kind_i32));
     // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
-    sqlx::query(supersede_sql)
+    let retired = sqlx::query_as(supersede_sql)
         .bind(community_id.as_uuid())
         .bind(kind_i32)
         .bind(pubkey_bytes.as_slice())
-        .execute(tx.conn())
+        .fetch_all(tx.conn())
+        .await?;
+    crate::user_mentions::stage_removed(tx, &crate::user_mentions::removed_from_rows(retired))
         .await?;
     sqlx::query(
         "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) \

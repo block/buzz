@@ -35,6 +35,9 @@ metrics     = { workspace = true }
 [dev-dependencies]
 # Shared SQL text helpers for the migration tests; the crate has no dependencies.
 buzz-migration-lint = { workspace = true }
+# The SQL source scanner the scope lint uses; guards that only one module
+# writes `user_mentions`.
+buzz-scope-lint = { path = "../buzz-scope-lint" }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
 metrics-util = { workspace = true }

@@ -20,6 +20,7 @@ buzz-core = { workspace = true, features = ["http-client"] }
 buzz-conformance = { workspace = true }
 buzz-git-gate = { path = "../buzz-git-gate" }
 buzz-db = { workspace = true }
+buzz-outbox = { workspace = true }
 # The relay chooses its flag provider at startup (BUZZ_FEATURE_FLAGS_PROVIDER),
 # so every build carries the LaunchDarkly adapter; it is inert unless selected.
 buzz-feature-flags = { workspace = true, features = ["launchdarkly"] }
