@@ -142,7 +142,7 @@ buzz-media          (Blossom/S3 media storage)
 buzz-cli            (agent-first CLI)
 buzz-admin          (operator CLI: relay membership + key generation)
 buzz-test-client    (integration test harness + manual CLI)
-buzz-outbox         (workers that drain the buzz-db outbox; not yet used by the relay)
+buzz-outbox         (workers that drain the buzz-db outbox; the relay runs the admin-delivery worker)
 ```
 
 **Key architectural principle:** The relay is the single source of truth. `buzz-relay` orchestrates all subsystems by calling them directly — it imports `buzz-db`, `buzz-auth`, `buzz-pubsub`, `buzz-search`, `buzz-audit`, and `buzz-workflow`. However, those subsystems are isolated from each other: `buzz-workflow` never calls `buzz-pubsub`, etc. The one sanctioned exception is `buzz-audit`, which stores its chain through `buzz_db::AuditLog`. `buzz-audit` computes and checks the hashes; `AuditLog` owns the audit pool and the chain's appends and reads. Every relay crate reaches Postgres through `buzz-db`. The standalone `buzz-push-gateway` and `buzz-webhook-gateway` services each own a separate database and connection pool. CI enforces this with `scripts/check-sqlx-boundary.py`: it fails when any other crate depends on SQLx, or turns on the `buzz-db` `test-support` feature, outside `[dev-dependencies]`. Cross-subsystem coordination happens only through the relay. In multi-community mode, the relay also owns propagation of `TenantContext`; service crates should receive community-scoped inputs rather than independently deriving tenancy from client-controlled event tags.
@@ -476,7 +476,7 @@ All database access. Uses `sqlx::query()` (runtime, not compile-time macros) —
 | `error.rs` | Database error types |
 
 **Channel types:** `Stream`, `Forum`, `Dm`, `Workflow`, `System`  
-**Member roles:** `Owner`, `Admin`, `Member`, `Guest`, `Bot`  
+**Member roles:** `Owner`, `Admin`, `Member`, `Guest`, `Bot`, `Writer` (write-only: posts chat, replies and reacts but cannot read; `channel_members` read queries exclude it, writes look the role up)  
 **Workflow statuses:** `Active`, `Disabled`, `Archived`  
 **Run statuses:** `Pending`, `Running`, `WaitingApproval`, `Completed`, `Failed`, `Cancelled`
 
@@ -653,8 +653,18 @@ out only for the rest of that tick. The crate has no SQL: `Queue` is the storage
 `buzz_db::outbox::OutboxStore` (from `Db::outbox_store()`) implements it. Metrics: `buzz_outbox_items_total{kind,outcome}` and
 `buzz_outbox_age_seconds{kind}`.
 
-**Does NOT:** run in the relay yet. The existing per-feature outboxes keep
-their own tables until each moves here in its own change.
+**In the relay:** the admin-delivery worker (`handlers/admin_outbox_worker.rs`)
+is the first. Finalizing a report enforcement queues its tombstone, kick
+notice and moderation notices as items of kind `relay_admin` in the same
+transaction, in the channel they are about or the community's home; the worker
+delivers them with five attempts and keeps done records for 30 days. Its
+legacy table, `relay_admin_outbox`, is drained but no longer written: relays
+that predate the generic outbox may queue there during a rolling deploy, so the
+relay also runs a drain of that table until a later release drops it.
+
+**Does NOT:** run the other per-feature outboxes (push wake and match queue,
+operator-listener mentions, search indexing). They keep their own tables until
+each moves here in its own change.
 
 ---
 

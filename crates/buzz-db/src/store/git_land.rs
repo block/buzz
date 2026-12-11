@@ -398,6 +398,7 @@ async fn facts(
     key: &[u8],
     lock_membership: bool,
 ) -> Result<Facts> {
+    // scope-lint: roster: returns the role; Git authority and governance deny a writer
     let row = sqlx::query(
         "SELECT \
            EXISTS (SELECT 1 FROM community_bans WHERE community_id = $1 AND pubkey = $3 \

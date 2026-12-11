@@ -25,7 +25,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use buzz_db::backfill::{
     AnyBackfill, BackfillId, BackfillState, BackfillStore, BatchOutcome, Claim, Control,
-    ExecutionLimits, ValidationOutcome,
+    EventsWalk, ExecutionLimits, ValidationOutcome,
 };
 use buzz_db::Db;
 use tokio::time::Instant;
@@ -34,6 +34,9 @@ use tracing::{info, warn};
 
 #[cfg(test)]
 mod postgres_tests;
+
+#[cfg(test)]
+mod tests;
 
 /// Mean wait between claim attempts when nothing is runnable or a store call
 /// failed. Each wait is jittered to 50–150% of this so a fleet restart does
@@ -56,8 +59,19 @@ pub struct Registration {
 }
 
 /// Every backfill definition this build runs. Add new definitions here.
-pub fn registrations() -> Vec<Registration> {
-    Vec::new()
+///
+/// `example` adds [`EventsWalk`], a read-only template definition, for
+/// operators who want to exercise the lifecycle (`BUZZ_EXAMPLE_BACKFILL`). It
+/// is never automatic.
+pub fn registrations(example: bool) -> Result<Vec<Registration>> {
+    let mut registrations = Vec::new();
+    if example {
+        registrations.push(Registration {
+            definition: Arc::new(EventsWalk::new()?),
+            automatic: false,
+        });
+    }
+    Ok(registrations)
 }
 
 /// Every definition this build runs and the startup mode: the registry the

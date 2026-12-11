@@ -51,6 +51,23 @@ The move to declarative, out-of-band schema changes is in progress. The last
 triggers, functions, and foreign keys are already dropped. Rules 1 and 2 keep
 new ones out, and CI enforces both.
 
+### Control-plane store
+
+Operator-global tables (the ones registered in `_operator_global_tables`) are
+moving behind one `buzz_db::ControlPlane` handle, so they can later sit in
+their own database while tenant data shards. Today the handle shares the
+relay's writer pool: it is the same database, with no new configuration. A
+`ControlPlane` method takes no `Scope`, because every call on it works across
+communities by design.
+
+A table that has moved MUST be named only by its owner file in
+`crates/buzz-db/src/store/`. Tenant code that still reads or writes it is a
+cross-store call; `crates/buzz-db/tests/control_plane_source.rs` lists those
+places by function or const and by number of references, and a new entry needs
+a reason a reviewer accepts. The test reads string literals, `include_str!`
+files and paths, so SQL kept in its own file counts. Moved so far:
+`relay_operators` and `relay_operator_audit`.
+
 ## Rules for changes now
 
 These rules apply to every change, starting now, including changes that touch
@@ -598,6 +615,18 @@ statement the lint cannot pass needs a comment with a reason:
   text a `sqlx` call sends is SQL as a whole when it resolves to static text (a
   literal, an `include_str!` file, a `concat!` of literals, a const, or a `let`
   of one); any other argument is a dynamic site.
+
+### 9. Membership reads name their roles
+
+A `writer` member may post in a channel but not read it, and its row is an
+active `channel_members` row like any other. So a statement that reads active
+membership (`removed_at IS NULL`) MUST also compare `role` in the same
+subquery or `UNION` arm, for example `role <> 'writer'` for read access;
+`role` in a SELECT list does not count. A statement that means every member,
+writers included (rosters, removals, write authority, DMs, which refuse
+writers), carries `// scope-lint: roster: <reason>` instead. The same
+`just scope-lint-check` checks this for static SQL; check dynamic SQL by hand
+under its `manual` comment.
 
 ## Review checklist
 

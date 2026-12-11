@@ -2125,6 +2125,7 @@ pub async fn soft_delete_channel_capturing_members(
     .bind(channel_id)
     .fetch_one(writer.tx.conn())
     .await?;
+    // scope-lint: roster: channel deletion captures every member, writers included, for removal notices
     let members: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL \
@@ -2658,7 +2659,9 @@ mod group_list_tag_tests {
             labels: vec!["news".into(), "team".into()],
             created_by: vec![0xab; 32],
         };
-        let roles = ["member", "owner", "guest", "admin", "bot", "unknown"];
+        let roles = [
+            "member", "owner", "guest", "admin", "bot", "unknown", "writer",
+        ];
         let members: Vec<_> = roles
             .iter()
             .enumerate()
@@ -2706,6 +2709,7 @@ mod group_list_tag_tests {
             tag(&["p", &"03".repeat(32), "", "admin"]),
             tag(&["p", &"04".repeat(32), "", "bot"]),
             tag(&["p", &"05".repeat(32), "", "unknown"]),
+            tag(&["p", &"06".repeat(32), "", "writer"]),
         ]);
         assert_eq!(
             raw(group_members_tags("group", Some(&identity), &members).unwrap()),
