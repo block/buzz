@@ -1223,3 +1223,24 @@ async fn historical_archive_request_replacement_blocks_after_unarchive() {
 async fn historical_archive_delta_replacement_blocks_after_unarchive() {
     historical_replacement_blocks_cleanup_after_unarchive(8002).await;
 }
+
+/// A profile row that stores the home id is channel-less, so profile
+/// cleanup runs instead of asking for content cleanup first.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn home_id_profiles_are_channel_less() {
+    let f = Fixture::new().await;
+    f.profiles().await;
+    sqlx::query("UPDATE events SET channel_id = $2 WHERE community_id = $1 AND channel_id IS NULL")
+        .bind(f.community)
+        .bind(crate::HOME_CHANNEL_ID)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let summary = f
+        .store
+        .run_profile_batches(&f.options(2), false, None, &mut Vec::new())
+        .await
+        .expect("home-id profiles are channel-less");
+    assert!(summary.items > 2);
+}

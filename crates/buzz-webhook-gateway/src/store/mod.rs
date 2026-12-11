@@ -3,7 +3,7 @@
 #[cfg(test)]
 pub(crate) mod grouping_tests;
 mod integration_config;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod memory;
 mod outbox;
 
@@ -11,8 +11,9 @@ pub use integration_config::{
     DeliveryMode, GroupKeyAction, IntegrationConfig, IntegrationExpressions,
 };
 
-#[cfg(test)]
-pub(crate) use memory::MemoryStore;
+/// The in-memory reference store, for tests here and in `tests/`. Not for production use.
+#[cfg(any(test, feature = "test-support"))]
+pub use memory::MemoryStore;
 pub(crate) use outbox::initial_state as initial_message_state;
 pub use outbox::{
     storable, ClaimedMessage, FanoutCommit, FanoutOutcome, FollowUp, MessageGroup, MessageKey,
@@ -697,6 +698,8 @@ pub enum ForwardOutcome {
         event_id: Option<String>,
         error: String,
         next_attempt_at: DateTime<Utc>,
+        /// Use a fresh join ID on the next try after confirming an accepted join did not take effect.
+        renew_join: bool,
     },
     /// The relay would now refuse `signed_at` as too old, and holds no event
     /// an earlier attempt sent. The row stays queued, due now, and its next

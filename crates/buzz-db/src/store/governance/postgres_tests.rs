@@ -631,3 +631,42 @@ async fn governance_routes_require_the_whole_owner_chain() {
         "top owner banned: floor, trusted and labels writes"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_writer_reads_and_manages_no_governance_even_with_its_owners_grant() {
+    let f = Fixture::new().await;
+    f.role(f.channel, &f.owner, Some("admin")).await;
+    f.only("manage", Some(&f.repo), 600).await;
+    f.role(f.channel, &f.agent, None).await;
+    f.check(true, true, "delegated manage, no own role").await;
+    // The channel made the agent write-only: the grant no longer lifts it.
+    f.role(f.channel, &f.agent, Some("writer")).await;
+    f.check(false, false, "writer with a manage grant").await;
+
+    // A writer role is no place in the community for community documents.
+    let key = Keys::generate();
+    let read = |key: Keys| {
+        let f = &f;
+        async move {
+            let mut tx =
+                f.db.begin_event_write_transaction(crate::WriteScope::Community(f.community))
+                    .await
+                    .expect("tx");
+            let ok = authorize_read(
+                &mut tx,
+                &DocumentId::Floor,
+                key.public_key().as_bytes(),
+                true,
+            )
+            .await
+            .is_ok();
+            tx.rollback().await.expect("rollback");
+            ok
+        }
+    };
+    f.role(f.channel, &key, Some("writer")).await;
+    assert!(!read(key.clone()).await, "a writer is no community member");
+    f.role(f.channel, &key, Some("guest")).await;
+    assert!(read(key).await, "a guest is");
+}

@@ -112,7 +112,7 @@ fn assert_push_lease_h(what: &str, id: Uuid) {
     assert_eq!(id.get_version_num(), 4, "{what} id {id} is not a UUIDv4");
 }
 
-/// Reports, audit rows, enforcement actions and their outbox rows.
+/// Reports, audit rows and enforcement actions.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn moderation_writers_bind_uuid_v7_ids() {
@@ -222,17 +222,6 @@ async fn moderation_writers_bind_uuid_v7_ids() {
     .expect("read back admin action");
     assert_eq!(stored, record.id, "claim_report returned a different id");
 
-    // Outbox row for that action.
-    relay_admin_actions::enqueue_outbox(
-        &f.pool,
-        record.id,
-        "notice",
-        serde_json::json!({}),
-        &format!("row-id-{}", Uuid::new_v4()),
-    )
-    .await
-    .expect("enqueue outbox");
-
     // Decision-only resolve (audit row), then reopen (reopen action row).
     let resolved_report = new_report(&f).await;
     assert!(relay_admin_actions::resolve_report_decision_atomic(
@@ -292,16 +281,6 @@ async fn moderation_writers_bind_uuid_v7_ids() {
     f.assert_all_v7("moderation_actions", "community_id").await;
     f.assert_all_v7("relay_admin_actions", "report_community_id")
         .await;
-    let (outbox, outbox_not_v7): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), count(*) FILTER (WHERE substr(o.id::text, 15, 1) <> '7') \
-         FROM relay_admin_outbox o JOIN relay_admin_actions a ON a.id = o.action_id \
-         WHERE a.report_community_id = $1",
-    )
-    .bind(f.community.as_uuid())
-    .fetch_one(&f.pool)
-    .await
-    .expect("outbox versions");
-    assert_eq!((outbox > 0, outbox_not_v7), (true, 0), "relay_admin_outbox");
 }
 
 /// Claim a report-backed action, drive it to the state `finalize_success`
@@ -364,8 +343,9 @@ async fn finalize_report_action(
     record.id
 }
 
-/// The outbox rows the production finalizer writes in its own transaction
-/// (tombstone, system message, reporter notice, affected-user notice).
+/// The generic outbox items the production finalizer writes in its own
+/// transaction (tombstone, system message, reporter notice, affected-user
+/// notice).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn finalizer_outbox_rows_bind_uuid_v7_ids() {
@@ -412,10 +392,13 @@ async fn finalizer_outbox_rows_bind_uuid_v7_ids() {
         ),
     ] {
         let rows: Vec<(String, Uuid)> = sqlx::query_as(
-            "SELECT task_type, id FROM relay_admin_outbox \
-             WHERE action_id = $1 ORDER BY task_type",
+            "SELECT payload->>'task_type' AS task_type, id FROM outbox \
+             WHERE community_id = $1 AND kind = $2 AND payload->>'action_id' = $3 \
+             ORDER BY task_type",
         )
-        .bind(action_id)
+        .bind(f.community.as_uuid())
+        .bind(relay_admin_actions::ADMIN_DELIVERY_KIND)
+        .bind(action_id.to_string())
         .fetch_all(&f.pool)
         .await
         .expect("read outbox rows");

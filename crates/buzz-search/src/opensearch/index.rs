@@ -10,7 +10,7 @@ use opensearch::indices::{
 use serde_json::{json, Value};
 
 use super::errors::{checked, transport_error};
-use super::{SearchIndex, MAPPING_VERSION};
+use super::{IndexSettings, Mapping, SearchIndex, MAPPING_VERSION};
 use crate::SearchError;
 
 /// Where an index's write alias stands.
@@ -206,7 +206,11 @@ impl SearchIndex {
             .client
             .indices()
             .create(IndicesCreateParts::Index(&self.index))
-            .body(mapping.index_definition(&[&self.write_alias, &stable_alias(&self.prefix)]))
+            .body(create_body(
+                mapping,
+                &self.index_settings,
+                &[&self.write_alias, &stable_alias(&self.prefix)],
+            ))
             .send()
             .await
             .map_err(transport_error)?;
@@ -300,4 +304,46 @@ impl SearchIndex {
 /// relay creates also carries; see the module docs.
 pub(super) fn stable_alias(prefix: &str) -> String {
     format!("{prefix}messages")
+}
+
+/// The body of a request creating an index of `mapping` with `settings` and
+/// `aliases`: the mapping's definition, which is the same in every
+/// environment, plus this environment's `settings.index`.
+fn create_body(mapping: Mapping, settings: &IndexSettings, aliases: &[&str]) -> Value {
+    let mut body = mapping.index_definition(aliases);
+    body["settings"]["index"] = settings.index_body();
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_body_carries_the_configured_index_settings() {
+        let body = create_body(Mapping::V4, &IndexSettings::default(), &["a"]);
+        assert_eq!(
+            body["settings"]["index"],
+            json!({ "refresh_interval": "30s" }),
+            "unset settings keep the refresh interval and the cluster's counts"
+        );
+        assert!(body["settings"]["analysis"].is_object());
+        assert_eq!(body["aliases"], json!({ "a": {} }));
+
+        let settings = IndexSettings {
+            shards: Some(3),
+            replicas: Some(2),
+            refresh_interval: "1s".into(),
+        };
+        let body = create_body(Mapping::V4, &settings, &["a"]);
+        assert_eq!(
+            body["settings"]["index"],
+            json!({
+                "refresh_interval": "1s",
+                "number_of_shards": 3,
+                "number_of_replicas": 2
+            })
+        );
+        assert!(body["settings"]["analysis"].is_object());
+    }
 }

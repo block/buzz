@@ -705,7 +705,7 @@ pub enum MessagesCmd {
         /// Attach file(s) — uploads and includes as imeta tags
         #[arg(long = "file")]
         files: Vec<String>,
-        /// Pubkey to mention (hex or npub; repeatable). Supplying any explicit identity permits unresolved or ambiguous @Name text as presentation-only; uniquely resolved member names still notify.
+        /// Pubkey to mention (hex or npub; repeatable). Write each recipient's tag in the text as `@username` (or the name `users get` shows): send refuses an @name that wouldn't show as their tag, and an untagged recipient beside an @name that matches no one or several members.
         #[arg(long = "mention")]
         mentions: Vec<String>,
     },
@@ -1200,8 +1200,17 @@ pub enum ChannelsCmd {
         /// File with one member pubkey per line (`-` reads stdin)
         #[arg(long)]
         pubkeys_file: Option<String>,
-        /// Role for everyone added (owner, admin, member, guest, bot); also
-        /// changes the role of people who are already members
+        /// Role for everyone added (owner, admin, member, guest, bot, writer);
+        /// also changes the role of people who are already members. `writer`
+        /// can post, reply and react in the channel but cannot read it; only
+        /// owners and admins grant it. A writer's key reads nothing, so in a
+        /// private channel every command that reads first fails for it:
+        /// `messages send` with an `@` in the text, `--mention` or
+        /// `--reply-to` (each reads the member list or the parent event),
+        /// `messages edit`, `messages delete` and `reactions remove`
+        /// (each looks up an event), and `reactions add` sends no `p` tag for
+        /// the target's author. A plain `messages send` works. See the
+        /// Writer role section of NOSTR.md.
         #[arg(long)]
         role: Option<String>,
     },
