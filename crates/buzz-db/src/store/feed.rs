@@ -64,11 +64,13 @@ const EVENT_COLS_UNALIASED: &str =
 /// means "global only", never "all channels".
 fn push_visible_channel_filter(qb: &mut QueryBuilder<sqlx::Postgres>, col: &str, ids: &[Uuid]) {
     if ids.is_empty() {
-        qb.push(format!(" AND {col} IS NULL"));
+        qb.push(" AND ").push(crate::channel_less_sql(col));
         return;
     }
 
-    qb.push(format!(" AND ({col} IS NULL OR {col} IN ("));
+    qb.push(" AND (")
+        .push(crate::channel_less_sql(col))
+        .push(format!(" OR {col} IN ("));
     let mut sep = qb.separated(", ");
     for id in ids {
         sep.push_bind(*id);
@@ -1250,7 +1252,7 @@ mod postgres_tests {
             "activity feed must bind the tenant community: {sql}"
         );
         assert!(
-            sql.contains("AND channel_id IS NULL"),
+            sql.contains("AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid)"),
             "empty accessible-channel list must mean global-only, not all tenant channels: {sql}"
         );
         assert!(
@@ -1269,7 +1271,9 @@ mod postgres_tests {
         let sql = sql_str.as_str();
 
         assert!(
-            sql.contains("AND (channel_id IS NULL OR channel_id IN ("),
+            sql.contains(
+                "AND ((channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) OR channel_id IN ("
+            ),
             "feed should include community-global events plus accessible channels: {sql}"
         );
     }

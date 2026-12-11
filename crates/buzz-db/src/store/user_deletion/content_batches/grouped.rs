@@ -275,7 +275,8 @@ async fn forget_activity_previews(
                 AND e.created_at = (w.row_key->>'created_at')::timestamptz
             WHERE w.table_name = 'events' AND w.batch = $2
                 AND w.action IN ('would_delete','would_scrub')
-                AND e.channel_id IS NOT NULL) gone
+                AND e.channel_id IS NOT NULL
+                AND e.channel_id <> '00000000-0000-0000-0000-000000000000'::uuid) gone
         WHERE h.community_id = $1 AND h.channel_id = gone.channel_id
             AND (h.head_id = gone.id OR h.head_edit_id = gone.id)",
     )

@@ -2,7 +2,9 @@
 //!
 //! See `docs/data-backfills.md`. PostgreSQL is the only authority: the
 //! durable lifecycle, claims, fencing, and checkpoints live in
-//! [`buzz_db::backfill`]. This module composes them with relay startup:
+//! [`buzz_db::backfill`]. This module composes them with relay startup.
+//! [`Catalog`] holds this build's definitions; the worker and the admin API
+//! (`api/admin/backfills.rs`) share it.
 //!
 //! 1. [`Backfills::prepare`] registers every definition this build knows. In
 //!    automatic mode it also closes the serving gate until PostgreSQL shows
@@ -15,7 +17,7 @@
 //!
 //! Completion is terminal, so the gate opens at most once per process.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,37 +60,17 @@ pub fn registrations() -> Vec<Registration> {
     Vec::new()
 }
 
-/// The relay's backfill worker.
-pub struct Backfills {
-    store: BackfillStore,
-    definitions: Vec<Arc<dyn AnyBackfill>>,
-    known: Vec<BackfillId>,
-    required: Vec<BackfillId>,
+/// Every definition this build runs and the startup mode: the registry the
+/// worker and the admin API share.
+pub struct Catalog {
+    registrations: Vec<Registration>,
+    automatic_mode: bool,
     limits: ExecutionLimits,
-    owner: String,
-    incomplete: Arc<AtomicBool>,
 }
 
-impl Backfills {
-    /// Register every definition and, in automatic mode, evaluate the serving
-    /// gate from PostgreSQL.
-    ///
-    /// `incomplete` is the serving gate the readiness probe reads. It is set
-    /// before this returns, so the probe never sees a ready interval while a
-    /// required backfill is unfinished. Duplicate stable IDs are a build
-    /// defect, and a registration failure is a schema-compatibility failure;
-    /// both fail startup. Starting is the worker's job, so a definition whose
-    /// start fails leaves a serving relay behind a closed gate.
-    pub async fn prepare(
-        db: &Db,
-        registrations: Vec<Registration>,
-        automatic_mode: bool,
-        incomplete: Arc<AtomicBool>,
-    ) -> Result<Self> {
-        let limits = ExecutionLimits::default()
-            .validated()
-            .context("backfill execution limits")?;
-        let store = db.backfill_store();
+impl Catalog {
+    /// Build the catalog. Duplicate stable IDs are a build defect and fail.
+    pub fn new(registrations: Vec<Registration>, automatic_mode: bool) -> Result<Self> {
         let mut seen = HashSet::new();
         for registration in &registrations {
             let id = registration.definition.id();
@@ -96,31 +78,93 @@ impl Backfills {
                 bail!("backfill {id} is registered twice");
             }
         }
-        for registration in &registrations {
+        Ok(Self {
+            registrations,
+            automatic_mode,
+            limits: ExecutionLimits::default()
+                .validated()
+                .context("backfill execution limits")?,
+        })
+    }
+
+    /// A catalog with no definitions.
+    pub fn empty() -> Self {
+        Self {
+            registrations: Vec::new(),
+            automatic_mode: false,
+            limits: ExecutionLimits::default(),
+        }
+    }
+
+    /// The definition for `id`, if this build has it.
+    pub fn definition(&self, id: &BackfillId) -> Option<&Arc<dyn AnyBackfill>> {
+        self.registrations
+            .iter()
+            .map(|r| &r.definition)
+            .find(|d| d.id() == id)
+    }
+
+    /// Whether `id` keeps this relay unready until it completes.
+    pub fn gates_readiness(&self, id: &BackfillId) -> bool {
+        self.automatic_mode
+            && self
+                .registrations
+                .iter()
+                .any(|r| r.automatic && r.definition.id() == id)
+    }
+
+    /// The execution limits every step runs under.
+    pub fn limits(&self) -> &ExecutionLimits {
+        &self.limits
+    }
+
+    fn ids(&self, required: bool) -> Vec<BackfillId> {
+        self.registrations
+            .iter()
+            .filter(|r| !required || self.gates_readiness(r.definition.id()))
+            .map(|r| r.definition.id().clone())
+            .collect()
+    }
+}
+
+/// The relay's backfill worker.
+pub struct Backfills {
+    store: BackfillStore,
+    catalog: Arc<Catalog>,
+    known: Vec<BackfillId>,
+    required: Vec<BackfillId>,
+    owner: String,
+    incomplete: Arc<AtomicBool>,
+}
+
+impl Backfills {
+    /// Register every definition in `catalog` and, in automatic mode,
+    /// evaluate the serving gate from PostgreSQL.
+    ///
+    /// `incomplete` is the serving gate the readiness probe reads. It is set
+    /// before this returns, so the probe never sees a ready interval while a
+    /// required backfill is unfinished. A registration failure is a
+    /// schema-compatibility failure and fails startup. Starting is the
+    /// worker's job, so a definition whose start fails leaves a serving relay
+    /// behind a closed gate.
+    pub async fn prepare(
+        db: &Db,
+        catalog: Arc<Catalog>,
+        incomplete: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let store = db.backfill_store();
+        for registration in &catalog.registrations {
             let definition = &registration.definition;
             store
                 .register(definition.id(), definition.description())
                 .await
                 .with_context(|| format!("register backfill {}", definition.id()))?;
         }
-        let required = if automatic_mode {
-            registrations
-                .iter()
-                .filter(|r| r.automatic)
-                .map(|r| r.definition.id().clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
         let backfills = Self {
             store,
-            known: registrations
-                .iter()
-                .map(|r| r.definition.id().clone())
-                .collect(),
-            definitions: registrations.into_iter().map(|r| r.definition).collect(),
-            required,
-            limits,
+            known: catalog.ids(false),
+            required: catalog.ids(true),
+            catalog,
             owner: format!("relay-{}", uuid::Uuid::new_v4()),
             incomplete,
         };
@@ -140,20 +184,36 @@ impl Backfills {
         if self.known.is_empty() {
             return;
         }
+        // IDs whose validation waits for an operator's, until when.
+        let mut deferred: HashMap<BackfillId, Instant> = HashMap::new();
         while !cancel.is_cancelled() {
             tokio::select! {
                 () = self.start_due() => {}
                 () = cancel.cancelled() => break,
             }
+            let now = Instant::now();
+            deferred.retain(|_, until| *until > now);
+            let claimable: Vec<BackfillId> = self
+                .known
+                .iter()
+                .filter(|id| !deferred.contains_key(*id))
+                .cloned()
+                .collect();
             let mut idle = false;
             match self
                 .store
-                .claim(&self.known, &self.owner, self.limits.lease)
+                .claim(&claimable, &self.owner, self.catalog.limits.lease)
                 .await
             {
                 Ok(Some(claim)) => {
                     tokio::select! {
-                        clean = self.drive(&claim, &cancel) => idle |= !clean,
+                        driven = self.drive(&claim, &cancel) => match driven {
+                            Driven::Done => {}
+                            Driven::Errored => idle = true,
+                            Driven::Busy => {
+                                deferred.insert(claim.id.clone(), Instant::now() + IDLE_INTERVAL);
+                            }
+                        },
                         () = cancel.cancelled() => {}
                     }
                     if let Err(error) = self.store.release(&claim).await {
@@ -193,44 +253,49 @@ impl Backfills {
             }
         };
         for id in due {
-            if let Some(definition) = self.definitions.iter().find(|d| d.id() == &id) {
-                start(&self.store, &self.limits, definition.as_ref()).await;
+            if let Some(definition) = self.catalog.definition(&id) {
+                start(&self.store, &self.catalog.limits, definition.as_ref()).await;
             }
         }
     }
 
     /// Run `claim` until it ends, goes stale, uses its slice, or `cancel`
-    /// fires. Returns `false` when a step returned a store error, so the
-    /// worker backs off instead of reclaiming at once.
-    async fn drive(&self, claim: &Claim, cancel: &CancellationToken) -> bool {
-        let Some(definition) = self.definitions.iter().find(|d| d.id() == &claim.id) else {
-            return true;
+    /// fires.
+    async fn drive(&self, claim: &Claim, cancel: &CancellationToken) -> Driven {
+        let Some(definition) = self.catalog.definition(&claim.id) else {
+            return Driven::Done;
         };
         let deadline = Instant::now() + CLAIM_SLICE;
         let mut state = claim.state;
         while state == BackfillState::Running && Instant::now() < deadline {
             if cancel.is_cancelled() {
-                return true;
+                return Driven::Done;
             }
-            let outcome = definition.run_batch(&self.store, claim, &self.limits).await;
+            let outcome = definition
+                .run_batch(&self.store, claim, &self.catalog.limits)
+                .await;
             record_batch(&claim.id, &outcome);
             state = match outcome {
                 Ok(BatchOutcome::Advanced { .. }) => BackfillState::Running,
                 Ok(BatchOutcome::ReachedBound { .. } | BatchOutcome::NeedsValidation) => {
                     BackfillState::Validating
                 }
-                Ok(BatchOutcome::Stale | BatchOutcome::Failed(_)) => return true,
-                Err(_) => return false,
+                Ok(BatchOutcome::Stale | BatchOutcome::Failed(_)) => return Driven::Done,
+                Err(_) => return Driven::Errored,
             };
         }
         if state == BackfillState::Validating && !cancel.is_cancelled() {
             let outcome = definition
-                .validate_and_complete(&self.store, claim, &self.limits)
+                .validate_and_complete(&self.store, claim, &self.catalog.limits)
                 .await;
             record_validation(&claim.id, &outcome);
-            return outcome.is_ok();
+            return match outcome {
+                Ok(ValidationOutcome::Busy) => Driven::Busy,
+                Ok(_) => Driven::Done,
+                Err(_) => Driven::Errored,
+            };
         }
-        true
+        Driven::Done
     }
 
     /// Open the gate once no required backfill is incomplete.
@@ -247,12 +312,27 @@ impl Backfills {
     }
 }
 
+/// How driving one claim ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Driven {
+    /// The claim ended, went stale or used its slice.
+    Done,
+    /// A step returned a store error: back off instead of reclaiming at once.
+    Errored,
+    /// An operator's validation of this backfill is running: leave it for
+    /// [`IDLE_INTERVAL`] and keep working on the others.
+    Busy,
+}
+
 /// Start `definition` if it is still due. A failed start is already
 /// recorded on its row, with its backoff.
 async fn start(store: &BackfillStore, limits: &ExecutionLimits, definition: &dyn AnyBackfill) {
     match definition.start_when_due(store, limits).await {
         Ok(Control::Applied(_)) => {
             info!(backfill = %definition.id(), "backfill started automatically");
+        }
+        Ok(Control::StartFailed { .. }) => {
+            warn!(backfill = %definition.id(), "automatic backfill start failed");
         }
         Ok(_) => {}
         Err(error) => {
@@ -291,6 +371,7 @@ fn record_validation(id: &BackfillId, outcome: &Result<ValidationOutcome, buzz_d
             "completed"
         }
         Ok(ValidationOutcome::Stale) => "stale",
+        Ok(ValidationOutcome::Busy) => "busy",
         Ok(ValidationOutcome::Failed(disposition)) => {
             warn!(backfill = %id, ?disposition, "backfill validation failed");
             "failed"

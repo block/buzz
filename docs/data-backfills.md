@@ -313,9 +313,25 @@ register the complete set of required stable IDs before evaluating that gate.
 A restart MUST reconstruct the gate from PostgreSQL; late discovery MUST NOT
 create a ready interval.
 
-The authorized deployment-admin boundary MUST remain reachable while the
-ordinary serving readiness gate is closed so operators can inspect and recover
-incomplete backfills.
+Operators MUST be able to inspect and recover incomplete backfills while the
+ordinary serving readiness gate is closed. The relay does not route admin
+traffic around readiness; recovery relies on the rollout keeping a ready pod:
+
+- A pod of the previous build does not register a definition that is new in
+  this build, so that definition does not gate it, and it stays ready.
+- `pause`, `resume`, and `retry` change only the shared PostgreSQL row, so an
+  operator sends them through the normal URL to any ready pod, including one
+  without the definition. A worker of the new build then picks the row up.
+- A rolling update that keeps old pods until new ones are ready (the chart's
+  `maxSurge: 1`, `maxUnavailable: 0`) therefore leaves the admin API
+  reachable, and the stalled rollout is the signal that a required backfill
+  needs attention.
+
+A deployment that replaces every pod at once (`Recreate`, or a
+`maxUnavailable` that removes every old pod) has no ready pod while a required
+backfill is incomplete. A failed required backfill then leaves the relay down,
+with the admin API unreachable, until the row is fixed in PostgreSQL. Such a
+deployment SHOULD use manual mode.
 
 In manual mode, incomplete backfills MUST NOT make the relay unready. This is
 safe only when application reads and writes work correctly before, during, and
@@ -380,10 +396,11 @@ The API MUST return exactly one of these typed outcomes:
 |---|---|
 | `success` | Validation ran and the postcondition held. |
 | `failure` | Validation ran and rejected the state, with a bounded diagnostic. |
-| `current-state` | Validation did not run or has no result yet; the response includes the lifecycle and reason without implying success or failure. |
+| `current_state` | Validation did not run or has no result yet; the response includes the lifecycle and reason without implying success or failure. |
 
-A `pending` row MUST return `current-state` without running validation. Any
-other row MAY be validated. When the row is `validating` and
+A row that never started, so has no captured bound, MUST return
+`current_state` without running validation. This includes a `pending` row and a
+`blocked` or `failed` row whose start failed. Any other row MAY be validated. When the row is `validating` and
 completion preconditions hold, the request MAY drive the same generation-fenced
 completion transition used by the lifecycle. In every other state, validation
 is diagnostic and MUST NOT change the lifecycle, bound, checkpoint, generation,
@@ -394,8 +411,8 @@ leaving immutable completion and progress unchanged.
 
 Only one validation invocation per stable ID MAY run at a time. Duplicate
 delivery of one logical request MUST return its original bounded outcome or a
-correlated `current-state` result. Concurrent requests MUST join the active
-invocation or return `current-state`. After a lost response, retrying the same
+correlated `current_state` result. Concurrent requests MUST join the active
+invocation or return `current_state`. After a lost response, retrying the same
 request MUST recover the outcome. The client MUST retry or refresh; it MUST NOT
 infer the outcome.
 
@@ -522,6 +539,89 @@ In automatic mode the readiness probe answers `503 {"status":
 Startup only registers definitions; the worker then starts automatic ones that
 are due, so a failing definition leaves a serving relay behind the closed gate.
 Workers run started work in both modes.
+
+### Relay admin API
+
+The relay serves the admin contract on the deployment admin API,
+`/api/admin/v1` on `BUZZ_ADMIN_HOST`, beside the moderation and staffing
+routes (see `docs/admin/README.md`). A relay without `BUZZ_ADMIN_HOST` does
+not serve it. Every route needs a NIP-98 signature from a relay operator:
+a key in `RELAY_OPERATOR_PUBKEYS` or a key granted Operator in the
+`relay_operators` roster. The implicit relay-owner fallback does not qualify
+on its own, as on the `/operator/*` management routes. A deployment that
+relies on the fallback either lists the owner key in
+`RELAY_OPERATOR_PUBKEYS` or has the owner grant Operator to another key. Moderators and
+community roles never pass, and `BUZZ_ADMIN_AUTH=disabled` refuses every
+route. JSON fields are camelCase,
+and errors use the admin envelope `{"error": {"code", "message",
+"requestId"}}`, whose `requestId` is the relay's own correlation ID.
+
+- `GET /backfills` lists every row. `GET /backfills/{id}` reads one, or
+  answers `404 backfill_not_found`. Each row carries its PostgreSQL state,
+  `retryEligible`, `validation` (the worker's completing validation, from
+  the row), `diagnosticValidation` (the latest diagnostic validation result
+  from the audit: `success`, `failure`, or an inconclusive `current_state`
+  with its reason; the row that binds a running validation's request and the
+  answer to a validation that found another one running are not results), and
+  two fields from the serving relay's own build and
+  configuration: `inBuild` (the build has the definition) and
+  `gatesReadiness` (the definition is automatic and automatic mode is on).
+  Pods in a mixed rollout can disagree on these two.
+- `POST /backfills/{id}/{action}` takes `{"requestId"}`, where `action` is
+  `start`, `pause`, `resume`, `retry`, or `validate` and `requestId` is a
+  client-generated UUID. The answer always carries `id`, `action`,
+  `requestId`, `outcome` (`applied`, `unchanged`, `conflict`, `missing`,
+  `failed`, `success`, `failure`, `current_state`, or `reused`), `replayed`,
+  a bounded `detail`, and the current row as `backfill`. `conflict` answers
+  `409 backfill_conflict`, `reused` answers `409 request_id_reused`, and
+  `missing` answers `404 backfill_not_found`, each with the error envelope
+  beside those fields; the rest answer `200`. `start` on a `running`,
+  `validating` or `completed` row is `unchanged`; on a `paused`, `blocked` or
+  `failed` row it is `conflict`, since those need `resume` or `retry`.
+  For a row whose definition this build lacks, `start` answers `conflict`
+  and `validate` answers `current_state`, each with the reason in `detail`.
+
+The store records each attempt in `backfill_audit`, in the transaction that
+settles it: actor, stable ID, request ID, action, prior and resulting state,
+generation, outcome, and detail. A request ID belongs to the actor, action and
+ID that settled it, or else that first used it. Repeating it replays the
+recorded outcome with `replayed: true` and writes nothing. Any other use
+answers `reused`, with the requested row, and is audited as a `reused` row. A
+`current_state` validation does not settle its request, so a retry runs
+validation again. Uses of one request ID are serial: each takes a per-request
+advisory lock before it reads the ID's owner and holds it until it commits, so
+the first use records its identity before a concurrent one can read it. The
+lock is held only briefly. A validation takes it first, in its own short
+transaction. A missing row or a row that never started is answered there. For
+a started row it records the ID's first use as a `current_state` row
+("validation started"), and takes the lock again after the callback to write
+its result.
+It never holds two database connections at once. A control that reuses the ID
+while the callback runs answers `reused`, and a retry of the running
+validation answers `current_state` at once instead of waiting.
+
+Validation, diagnostic or the worker's, holds a per-ID advisory lock from
+before the definition's callback until its result commits, and runs the
+callback in a read-only savepoint. A diagnostic validation that finds the lock
+busy, a row that never started, an error, or the step timeout answers
+`current_state`. A worker whose validation finds the lock busy leaves that
+backfill for one idle interval and keeps working on the others. A diagnostic
+result writes only its audit row; the row's `validation_*` columns belong to
+the worker's completing validation. Its audit row keeps the state and
+generation the callback evaluated, and its answer carries the row as it is
+when the result commits.
+
+Requests that fail operator authorization are recorded by the access log, not
+in `backfill_audit`: an unauthenticated caller must not be able to write rows.
+The access line carries the backfill ID the path names and the request ID the
+body names, when they are valid, as `backfill_id` and `backfill_request_id`.
+On a refused line they are the caller's unverified claims; `pubkey_verified`
+says whether the signer was verified.
+
+`buzz-admin backfills --origin <admin origin>` signs these calls: `list`,
+`show <id>`, and `start|pause|resume|retry|validate <id> [--request-id
+<uuid>]`. It prints the request ID before sending; after a lost response, run the same command with
+that `--request-id` to recover the outcome.
 
 ### Writing a definition
 

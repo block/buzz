@@ -19,10 +19,10 @@ use std::time::Duration;
 use buzz_db::{search_outbox, Db, Scope};
 use buzz_search::generations::{self, GenerationError, Retired};
 use buzz_search::indexer::{Indexer, UNAVAILABLE_GAUGE};
-use buzz_search::opensearch::{OpenSearchConfig, SearchIndex, MAPPING_VERSION};
+use buzz_search::opensearch::{IndexSettings, OpenSearchConfig, SearchIndex, MAPPING_VERSION};
 use buzz_search::SearchService;
 use nostr::Keys;
-use opensearch::indices::IndicesCreateParts;
+use opensearch::indices::{IndicesCreateParts, IndicesGetSettingsParts};
 use uuid::Uuid;
 
 use opensearch_support::{
@@ -65,6 +65,7 @@ async fn an_unsupported_mapping_version_behind_the_alias_is_refused() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix.clone(),
+        index_settings: Default::default(),
     })
     .expect("client");
 
@@ -165,6 +166,12 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix.clone(),
+        // Each generation the indexer creates gets the configured settings.
+        index_settings: IndexSettings {
+            shards: Some(2),
+            replicas: Some(0),
+            refresh_interval: "1s".into(),
+        },
     })
     .expect("client");
     let community = search_suite::mk_community(db.pool(), "remapped.example").await;
@@ -226,6 +233,29 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
     assert!(rewound
         .index_name()
         .starts_with(&format!("{prefix}messages-v{MAPPING_VERSION}-g2-")));
+    let settings: serde_json::Value = raw_client()
+        .indices()
+        .get_settings(IndicesGetSettingsParts::Index(&[rewound.index_name()]))
+        .send()
+        .await
+        .expect("get settings")
+        .json()
+        .await
+        .expect("settings body");
+    let settings = &settings[rewound.index_name()]["settings"]["index"];
+    assert_eq!(
+        (
+            &settings["number_of_shards"],
+            &settings["number_of_replicas"],
+            &settings["refresh_interval"],
+        ),
+        (
+            &serde_json::json!("2"),
+            &serde_json::json!("0"),
+            &serde_json::json!("1s")
+        ),
+        "{settings}"
+    );
 
     // Postgres is restored from before generation 2 was recorded, while the
     // cluster keeps generation 2's index, holding a message the restored

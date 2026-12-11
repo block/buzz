@@ -142,6 +142,7 @@ buzz-media          (Blossom/S3 media storage)
 buzz-cli            (agent-first CLI)
 buzz-admin          (operator CLI: relay membership + key generation)
 buzz-test-client    (integration test harness + manual CLI)
+buzz-outbox         (workers that drain the buzz-db outbox; not yet used by the relay)
 ```
 
 **Key architectural principle:** The relay is the single source of truth. `buzz-relay` orchestrates all subsystems by calling them directly — it imports `buzz-db`, `buzz-auth`, `buzz-pubsub`, `buzz-search`, `buzz-audit`, and `buzz-workflow`. However, those subsystems are isolated from each other: `buzz-workflow` never calls `buzz-pubsub`, etc. The one sanctioned exception is `buzz-audit`, which stores its chain through `buzz_db::AuditLog`. `buzz-audit` computes and checks the hashes; `AuditLog` owns the audit pool and the chain's appends and reads. Every relay crate reaches Postgres through `buzz-db`. The standalone `buzz-push-gateway` and `buzz-webhook-gateway` services each own a separate database and connection pool. CI enforces this with `scripts/check-sqlx-boundary.py`: it fails when any other crate depends on SQLx, or turns on the `buzz-db` `test-support` feature, outside `[dev-dependencies]`. Cross-subsystem coordination happens only through the relay. In multi-community mode, the relay also owns propagation of `TenantContext`; service crates should receive community-scoped inputs rather than independently deriving tenancy from client-controlled event tags.
@@ -471,6 +472,7 @@ All database access. Uses `sqlx::query()` (runtime, not compile-time macros) —
 | `reaction.rs` | Reaction storage and retrieval |
 | `thread.rs` | Thread/reply tracking |
 | `user.rs` | User profile storage |
+| `outbox.rs` | Generic transactional outbox: enqueue in an admitted transaction, scope scans, scope-keyed leased claims, lease-fenced finish, scope-keyed prune |
 | `error.rs` | Database error types |
 
 **Channel types:** `Stream`, `Forum`, `Dm`, `Workflow`, `System`  
@@ -603,6 +605,56 @@ script, which must happen before the emoji migration rollout.
 
 **Does NOT:** enforce channel membership or access control. Does NOT write
 events (indexing is the `search_tsv` generated column on the `events` insert).
+
+---
+
+### buzz-outbox — Outbox Workers
+
+Runs the generic transactional outbox in `buzz-db` (`store/outbox.rs`). A
+writer queues an item in the admitted transaction that makes the change, so
+the change and its follow-up work commit together. Every item belongs to one
+`buzz_db::Scope`, a channel or the community's home, and its dedup key is
+unique within that scope and kind. The writer's `CommunityTx` scope must
+cover the item's scope.
+
+A `Worker` for one kind scans for scopes with due items, the one read across
+scopes, and claims up to one batch from them in turn, each claim keyed by its
+scope. It runs its `Handler` on every item of the batch at once, starting
+each scope's items as soon as its claim returns, so the batch size is also
+the handler concurrency, and records each outcome: done
+(deleted, or kept as a record that holds its dedup key), retry with jittered
+exponential backoff, defer (due again later on the same attempt), or fail. A
+claim fails items that expired or used every attempt. Each claim's deadline
+is its lease, less a margin, from just before the claim. The worker abandons
+a handler still running at its deadline and retries the item, and starts no
+handler after it: an item from a claim that came back late is released at
+once, which hands back its attempt. A finish locks the item and changes it
+only while its claim still holds it and, except for a release, while the
+lease has not ended by the database clock at that moment, so a worker whose
+lease ended records no work, whether or not another claim took the item. A
+release lands after the lease only if no other claim took the item. A lease
+that ends without a finish or release counts as an attempt, the same as a
+crash; the worker releases a late batch at once, so this happens only when
+the release itself is delayed past the lease. Delivery is at least once
+while a worker reaches the database within its lease; an item with
+`max_attempts` 1 can be exhausted without a handler run if its worker stalls
+for a full lease. Each `Policy` sets a kind's batch, lease, poll interval,
+backoff and record retention, with floors on every interval and the lease; a
+deferral waits at least the poll interval. The worker prunes old records
+itself, one scope at a time.
+
+Every claim, finish and prune runs under community admission, so a community
+whose deletion has started is refused and its rows go with the deletion
+purge. The scans apply no admission; the worker leaves a community whose
+claim admission refuses out of its scans for a minute, and after a refusal
+scans again at once without it, so such rows cannot hide other scopes. Once
+shutdown starts the worker begins no new claim or prune round. A scope whose claim comes back empty without a refusal is left
+out only for the rest of that tick. The crate has no SQL: `Queue` is the storage seam, and
+`buzz_db::outbox::OutboxStore` (from `Db::outbox_store()`) implements it. Metrics: `buzz_outbox_items_total{kind,outcome}` and
+`buzz_outbox_age_seconds{kind}`.
+
+**Does NOT:** run in the relay yet. The existing per-feature outboxes keep
+their own tables until each moves here in its own change.
 
 ---
 
@@ -790,6 +842,7 @@ Subcommands:
 | `remove-member` | Remove a pubkey from the relay membership list (`--pubkey`, optional `--role` guard); publishes kind:13534 roster |
 | `list-members` | List all relay members |
 | `membership-policy` | Close, open or show one community's members-only setting through the signed operator route (`--origin`, `--key-file`, `--community-id`, `--host`, then `close`, `open` or `status`) |
+| `backfills` | List, show, start, pause, resume, retry, or validate operator-managed data backfills through the signed `/api/admin/v1/backfills` routes on the admin host (`--origin`, `--key-file`; see `docs/data-backfills.md`) |
 | `generate-key` | Generate a new Nostr keypair (for bootstrapping) |
 | `deletions` | Submit, inspect, approve, abort, unblock, run, or drain durable whole-community deletion requests |
 | `storage-snapshot` | Run one isolated S3 accounting scan and publish its complete Postgres snapshot |
@@ -919,7 +972,6 @@ Docker Compose provides the full local development stack. All services include h
 | `workflow_runs` | Execution records with trigger context and trace |
 | `workflow_approvals` | Approval gates (token stored as SHA-256 hash) |
 | `audit_log` | Hash-chain audit entries; per-community chain/head in multi-community mode |
-| `delivery_log` | Delivery tracking (partitioned; Rust module pending) |
 
 ### Redis Key Patterns
 

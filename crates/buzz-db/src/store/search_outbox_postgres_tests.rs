@@ -1270,3 +1270,36 @@ async fn promote_readiness_counts_tagged_rows_and_ignores_null_parked() {
         "expected ~120s lag (not 1h from parked NULL row), got {lag:?}"
     );
 }
+
+/// A claimed channel-less document with the home id has no channel.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn claim_reads_home_documents_as_channel_less() {
+    let db = connect().await;
+    let pool = db.pool();
+    search_outbox::enable(pool).await.expect("enable outbox");
+    let community = create_community(pool).await;
+    let author = Keys::generate();
+    let message = signed(&author, 9, "home message", vec![]);
+    event::insert_event(pool, community, &message, None)
+        .await
+        .expect("insert home message");
+    sqlx::query("UPDATE events SET channel_id = $3 WHERE community_id = $1 AND id = $2")
+        .bind(community.as_uuid())
+        .bind(message.id.as_bytes().as_slice())
+        .bind(crate::HOME_CHANNEL_ID)
+        .execute(pool)
+        .await
+        .expect("store the home id");
+
+    let batch = search_outbox::claim_batch(pool, 10, &[])
+        .await
+        .expect("claim")
+        .expect("a batch");
+    let doc = batch
+        .documents
+        .iter()
+        .find(|doc| doc.event_id == *message.id.as_bytes())
+        .expect("home document");
+    assert_eq!(doc.channel_id, None);
+}

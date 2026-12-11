@@ -8,13 +8,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_db::backfill::{
-    BackfillId, BackfillState, BackfillStore, BackfillTx, Batch, BatchProgress, BoxFuture, Control,
-    StepError, StepResult, Validation,
+    Audited, BackfillId, BackfillState, BackfillStore, BackfillTx, Batch, BatchProgress, BoxFuture,
+    Control, OperatorRequest, StepError, StepResult, Validation,
 };
 use buzz_db::{Db, DbConfig};
 use tokio_util::sync::CancellationToken;
 
-use super::{Backfills, Registration};
+use super::{Backfills, Catalog, Registration};
+
+fn catalog(registrations: Vec<Registration>, automatic: bool) -> Arc<Catalog> {
+    Arc::new(Catalog::new(registrations, automatic).expect("catalog"))
+}
+
+fn op() -> OperatorRequest {
+    OperatorRequest {
+        request_id: uuid::Uuid::new_v4(),
+        actor: [9; 32],
+    }
+}
 
 /// Covers positions `1..=total` without touching any table, so these tests
 /// exercise only the lifecycle, the worker, and the gate.
@@ -23,7 +34,13 @@ struct Counter {
     total: i64,
     /// Fail this many bound captures before succeeding.
     capture_failures: AtomicU32,
+    /// When set, validation signals `entered`, then waits for `release`.
+    hold: Option<Hold>,
 }
+
+/// Holds a validation open: (entered, release).
+#[derive(Clone)]
+struct Hold(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 impl buzz_db::backfill::Backfill for Counter {
     type Position = i64;
@@ -78,7 +95,13 @@ impl buzz_db::backfill::Backfill for Counter {
         _tx: &'a mut BackfillTx,
         _bound: Option<&'a i64>,
     ) -> BoxFuture<'a, StepResult<Validation>> {
-        Box::pin(async { Ok(Validation::Holds) })
+        Box::pin(async move {
+            if let Some(Hold(entered, release)) = &self.hold {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(Validation::Holds)
+        })
     }
 }
 
@@ -92,6 +115,7 @@ fn failing_counter(id: &str, total: i64, automatic: bool, capture_failures: u32)
             id: BackfillId::new(id).expect("valid id"),
             total,
             capture_failures: AtomicU32::new(capture_failures),
+            hold: None,
         }),
         automatic,
     }
@@ -138,8 +162,7 @@ async fn manual_mode_registers_without_starting_or_gating() {
     let gate = Arc::new(AtomicBool::new(false));
     Backfills::prepare(
         &db,
-        vec![counter("auto", 25, true)],
-        false,
+        catalog(vec![counter("auto", 25, true)], false),
         Arc::clone(&gate),
     )
     .await
@@ -160,8 +183,10 @@ async fn automatic_mode_starts_required_work_and_gates_until_completed() {
     let gate = Arc::new(AtomicBool::new(false));
     let backfills = Backfills::prepare(
         &db,
-        vec![counter("auto", 25, true), counter("later", 5, false)],
-        true,
+        catalog(
+            vec![counter("auto", 25, true), counter("later", 5, false)],
+            true,
+        ),
         Arc::clone(&gate),
     )
     .await
@@ -201,8 +226,7 @@ async fn restart_rebuilds_the_gate_from_postgres() {
     let first = Arc::new(AtomicBool::new(false));
     let backfills = Backfills::prepare(
         &db,
-        vec![counter("auto", 3, true)],
-        true,
+        catalog(vec![counter("auto", 3, true)], true),
         Arc::clone(&first),
     )
     .await
@@ -213,8 +237,7 @@ async fn restart_rebuilds_the_gate_from_postgres() {
     let second = Arc::new(AtomicBool::new(false));
     Backfills::prepare(
         &db,
-        vec![counter("auto", 3, true)],
-        true,
+        catalog(vec![counter("auto", 3, true)], true),
         Arc::clone(&second),
     )
     .await
@@ -232,24 +255,26 @@ async fn restart_rebuilds_the_gate_from_postgres() {
     let definition = Arc::clone(&registration.definition);
     Backfills::prepare(
         &db,
-        vec![registration],
-        true,
+        catalog(vec![registration], true),
         Arc::new(AtomicBool::new(false)),
     )
     .await
     .expect("prepare");
     definition
-        .start(&store, &buzz_db::backfill::ExecutionLimits::default())
+        .start(
+            &store,
+            &buzz_db::backfill::ExecutionLimits::default(),
+            &op(),
+        )
         .await
         .expect("start");
     assert!(matches!(
-        store.pause(&paused).await.expect("pause"),
-        Control::Applied(_)
+        store.pause(&paused, &op()).await.expect("pause"),
+        Audited::Fresh(Control::Applied(_))
     ));
     Backfills::prepare(
         &db,
-        vec![counter("paused", 3, true)],
-        true,
+        catalog(vec![counter("paused", 3, true)], true),
         Arc::clone(&third),
     )
     .await
@@ -268,15 +293,19 @@ async fn manual_mode_runs_operator_started_work_without_gating() {
     let gate = Arc::new(AtomicBool::new(false));
     let registration = counter("manual", 12, true);
     let definition = Arc::clone(&registration.definition);
-    let backfills = Backfills::prepare(&db, vec![registration], false, Arc::clone(&gate))
+    let backfills = Backfills::prepare(&db, catalog(vec![registration], false), Arc::clone(&gate))
         .await
         .expect("prepare");
 
     let control = definition
-        .start(&store, &buzz_db::backfill::ExecutionLimits::default())
+        .start(
+            &store,
+            &buzz_db::backfill::ExecutionLimits::default(),
+            &op(),
+        )
         .await
         .expect("operator start");
-    assert!(matches!(control, Control::Applied(_)));
+    assert!(matches!(control, Audited::Fresh(Control::Applied(_))));
 
     run_until(backfills, async || {
         state(&store, "manual").await == Some(BackfillState::Completed)
@@ -289,13 +318,10 @@ async fn manual_mode_runs_operator_started_work_without_gating() {
 #[ignore = "requires Postgres"]
 async fn duplicate_ids_fail_startup() {
     let db = db().await;
-    let result = Backfills::prepare(
-        &db,
+    let result = Catalog::new(
         vec![counter("twice", 1, true), counter("twice", 1, false)],
         true,
-        Arc::new(AtomicBool::new(false)),
-    )
-    .await;
+    );
     assert!(result.is_err(), "duplicate stable IDs are a build defect");
     assert_eq!(
         state(&db.backfill_store(), "twice").await,
@@ -312,8 +338,7 @@ async fn cancel_releases_the_claim() {
     // Large enough that the worker is still mid-work when cancelled.
     let backfills = Backfills::prepare(
         &db,
-        vec![counter("long", 10_000_000, true)],
-        true,
+        catalog(vec![counter("long", 10_000_000, true)], true),
         Arc::new(AtomicBool::new(false)),
     )
     .await
@@ -352,8 +377,7 @@ async fn a_failed_automatic_start_keeps_the_relay_up_behind_a_closed_gate() {
     let gate = Arc::new(AtomicBool::new(false));
     let backfills = Backfills::prepare(
         &db,
-        vec![failing_counter("auto", 25, true, 1)],
-        true,
+        catalog(vec![failing_counter("auto", 25, true, 1)], true),
         Arc::clone(&gate),
     )
     .await
@@ -396,4 +420,91 @@ async fn a_failed_automatic_start_keeps_the_relay_up_behind_a_closed_gate() {
     let completed = store.get(&id).await.expect("read").expect("row");
     assert_eq!(completed.state, BackfillState::Completed);
     assert_eq!(completed.last_error, None);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_validation_behind_an_operator_one_is_deferred_while_other_work_runs() {
+    let db = db().await;
+    let store = db.backfill_store();
+    let hold = Hold(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    // An empty source set: `held` goes straight to validation.
+    let held = Registration {
+        definition: Arc::new(Counter {
+            id: BackfillId::new("held").expect("valid id"),
+            total: 0,
+            capture_failures: AtomicU32::new(0),
+            hold: Some(hold.clone()),
+        }),
+        automatic: true,
+    };
+    let held_definition = Arc::clone(&held.definition);
+    let backfills = Backfills::prepare(
+        &db,
+        catalog(vec![held, counter("other", 25, true)], false),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .expect("prepare");
+    let limits = buzz_db::backfill::ExecutionLimits::default();
+    held_definition
+        .start(&store, &limits, &op())
+        .await
+        .expect("start held");
+    let other = backfills
+        .catalog
+        .definition(&BackfillId::new("other").expect("valid id"));
+    other
+        .expect("in catalog")
+        .start(&store, &limits, &op())
+        .await
+        .expect("start other");
+
+    // An operator's validation of `held` holds its validation lock.
+    let checking = {
+        let store = store.clone();
+        let definition = Arc::clone(&held_definition);
+        tokio::spawn(async move {
+            let limits = buzz_db::backfill::ExecutionLimits::default();
+            definition.check(&store, &limits, &op()).await
+        })
+    };
+    hold.0.notified().await;
+
+    let cancel = CancellationToken::new();
+    let worker = tokio::spawn(backfills.run(cancel.child_token()));
+    let completed = tokio::time::timeout(Duration::from_secs(30), async {
+        while state(&store, "other").await != Some(BackfillState::Completed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        completed.is_ok(),
+        "other work completes while held waits: {:?}",
+        store.list().await
+    );
+    // Each claim advances the generation. A worker that reclaimed the busy
+    // row at once would claim it many times a second.
+    let id = BackfillId::new("held").expect("valid id");
+    let before = store.get(&id).await.expect("read").expect("row").generation;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let after = store.get(&id).await.expect("read").expect("row");
+    assert!(
+        after.generation - before <= 1,
+        "the busy backfill is deferred, not reclaimed: {before} -> {}",
+        after.generation
+    );
+    assert_eq!(after.state, BackfillState::Validating);
+    cancel.cancel();
+    worker.await.expect("worker stops on cancel");
+
+    hold.1.notify_one();
+    assert!(matches!(
+        checking.await.expect("join").expect("check"),
+        Audited::Fresh(buzz_db::backfill::Checked::Success(_))
+    ));
 }

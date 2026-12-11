@@ -11,6 +11,9 @@ messages stored before it was set. Searches run on Postgres unless the
 | `BUZZ_OPENSEARCH_USERNAME`, `BUZZ_OPENSEARCH_PASSWORD` | Optional basic auth. Set both or neither. |
 | `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | Optional AWS SigV4 request signing, for Amazon OpenSearch Service: `es` for a managed domain, `aoss` for a Serverless collection. Unset turns signing off. Not combined with basic auth. |
 | `BUZZ_OPENSEARCH_AWS_REGION` | Region to sign for. Defaults to `AWS_REGION`, then `AWS_DEFAULT_REGION`. Signing needs one of them. |
+| `BUZZ_OPENSEARCH_INDEX_SHARDS` | `index.number_of_shards` of each index the relay creates: a positive integer. Unset leaves the cluster's default. Refused with `aoss` signing. See [Index settings](#index-settings). |
+| `BUZZ_OPENSEARCH_INDEX_REPLICAS` | `index.number_of_replicas` of each index the relay creates: a non-negative integer. Unset leaves the cluster's default. Refused with `aoss` signing. |
+| `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` | `index.refresh_interval` of each index the relay creates: a positive OpenSearch time value such as `30s`, `1s` or `500ms`; `-1` and zero are refused. Default `30s`. |
 | `BUZZ_SEARCH_INDEXER_WORKERS` | Indexer workers on the relay that holds the lease: 1 to 32, default 1. Each holds one connection, in an open transaction, for the length of a bulk request. The connections come from the indexer's own writer pool, not `BUZZ_DB_POOL_SIZE`, so a slow cluster never takes connections from serving writes. That pool allows the workers plus two (the lease holder's other queries and the outbox depth sampler) and opens connections only on the relay that holds the lease. A relay that loses the lease keeps its idle ones until the pool's reaper finds them older than `BUZZ_DB_MAX_LIFETIME_SECS` or idle for 10 minutes; the reaper runs every `BUZZ_DB_MAX_LIFETIME_SECS` or every 10 minutes, whichever is shorter, so with the default 300-second lifetime they close within about 10 minutes. Budget Postgres `max_connections` for up to that many writer connections beyond `BUZZ_DB_POOL_SIZE` on the lease holder, and on the previous one until its connections close. The `buzz.relay.search.indexer-workers` flag can lower the count while the relay runs, never raise it ([Controlling the indexer at runtime](#controlling-the-indexer-at-runtime)). |
 
 ## AWS request signing
@@ -28,6 +31,66 @@ When a load fails, the relay logs only the kind of error. For the cause, add
 `credential_process` helper printed, so make sure the helper prints no
 secrets. A helper should also bound its own run time: the relay gives up on a
 load that takes too long but does not stop a helper that hangs.
+
+## Index settings
+
+The mapping (analysis and fields) is part of the release and the same in
+every deployment. Three index settings depend on the cluster instead, so they
+come from the relay's environment and are added to the request that creates
+an index:
+
+| Setting | Variable | Unset |
+| --- | --- | --- |
+| `number_of_shards` | `BUZZ_OPENSEARCH_INDEX_SHARDS` | left out: the cluster's default |
+| `number_of_replicas` | `BUZZ_OPENSEARCH_INDEX_REPLICAS` | left out: the cluster's default |
+| `refresh_interval` | `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` | `30s` |
+
+With none set, the relay creates the same index it always has. Empty values
+count as unset. An invalid value, or any of them without
+`BUZZ_OPENSEARCH_URL`, stops the relay at startup. The relay that holds the
+indexer lease creates each new generation, including one an operator
+recorded with `buzz-admin search-index start` or `replace`, so set the same
+values on every relay.
+
+Choosing values:
+
+- **Shards** are fixed when an index is created. Set them before the first
+  index is built, or before the generation that should have them. Managed
+  services can default to a different shard count than upstream OpenSearch,
+  and cluster settings do not always report it, so check what an index the
+  cluster already created got (`GET /<index>/_settings`) rather than assume
+  it.
+- **Replicas** follow the cluster's layout: `0` on a single node, where `1`
+  can never be assigned and leaves the index yellow; `1` across two
+  availability zones; `2` across three zones with a standby zone.
+- **Refresh interval** bounds how long a new message takes to become
+  searchable. Shorter intervals cost the cluster more work per write. It
+  must be positive: OpenSearch takes `-1` (or zero) to turn periodic refresh
+  off, but the relay never changes the setting after it creates an index, so
+  a generation created that way would never make new messages searchable.
+  To turn refresh off for a bulk load, set it on the live index with
+  `PUT /<index>/_settings` (`{"index": {"refresh_interval": "-1"}}`) and set
+  it back when the load is done.
+
+On Amazon OpenSearch Serverless (`BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE=aoss`)
+the collection manages shards and replicas itself, so
+`BUZZ_OPENSEARCH_INDEX_SHARDS` and `BUZZ_OPENSEARCH_INDEX_REPLICAS` stop the
+relay at startup there. The relay still sends `refresh_interval` in the
+create request, as it does to every cluster, but Serverless refreshes on its
+own schedule, so the variable does not set how soon a new message becomes
+searchable there. Measure that with
+[`buzz_search_visibility_seconds`](#time-to-searchable).
+
+The relay applies these settings only when it creates an index and never
+reads or changes the settings of a live one; changing a variable affects the
+next generation only. To change a live index:
+
+- `refresh_interval` and `number_of_replicas`: set them on the index with
+  `PUT /<index>/_settings`, for example
+  `{"index": {"number_of_replicas": 1}}`, and set the variables to match so
+  the next generation gets them too.
+- `number_of_shards`: set the variable on every relay, then build a new
+  generation with the [blue/green rebuild](#bluegreen-rebuild-zero-downtime).
 
 ## Rollout order
 
@@ -453,8 +516,16 @@ The relay that holds the indexer lease samples it:
 
 The histogram has its own buckets, from 0.5 seconds to 10 minutes (0.5, 1, 2,
 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 600), and no community
-label. With refresh every 30 seconds, a healthy index records most samples
-between 1 and 30 seconds.
+label. The index refreshes every `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL`
+(default `30s`, see [Index settings](#index-settings)), so with the default a
+healthy index records most samples between 1 and 30 seconds; with another
+interval, most samples fall between 1 second and that interval. The 2-minute
+alert below assumes the default: with an interval above 2 minutes it would
+fire even on a healthy index, so raise its threshold to well above the
+interval. With an interval near or above 5 minutes, probes that start just
+after a refresh give up before the next one and count as `timed_out`, so the
+timed-out alert fires too. Serverless refreshes on its own
+schedule whatever the variable says.
 
 Suggested alerts:
 
@@ -536,8 +607,8 @@ from 3 characters, whereas OpenSearch matches whole words and stems without
 prefix expansion.
 
 A new message is searchable on OpenSearch only after the index refreshes:
-every 30 seconds on a self-hosted cluster, on its own schedule on
-Serverless. Postgres finds it as soon as it is stored.
+every `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` (default 30 seconds) on a
+self-hosted or managed cluster, on its own schedule on Serverless. Postgres finds it as soon as it is stored.
 
 ## Changing the mapping
 
