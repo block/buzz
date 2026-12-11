@@ -245,7 +245,7 @@ async fn home_id_roster_pins_the_signing_key() {
         .await
         .unwrap();
     let before = f.snapshot().await;
-    let old_rosters = rosters(&f.pool).await;
+    let old_rosters = rosters(&f).await;
     let error = Db::from_pool(f.pool.clone())
         .user_deletion_store()
         .with_account_snapshot_signer(nostr::Keys::parse(&format!("{:064x}", 2)).unwrap())
@@ -254,7 +254,7 @@ async fn home_id_roster_pins_the_signing_key() {
         .unwrap_err();
     assert!(error.to_string().contains("relay signing key differs"));
     assert_eq!(f.snapshot().await, before);
-    assert_eq!(rosters(&f.pool).await, old_rosters);
+    assert_eq!(rosters(&f).await, old_rosters);
 }
 
 /// Every owner-set change locks the community row. Owner removal holds that
