@@ -166,6 +166,31 @@ async fn set_deletion_state(pool: &PgPool, community: Uuid, state: &str) {
     tx.commit().await.unwrap();
 }
 
+/// The two moderation tables hold NULL channels from before the home id. The
+/// NOT NULL contract refuses them, so an upgrade repairs them first: migrate
+/// to the last migration before the contract, store the home id where a row
+/// has no channel (the `moderation.home_channel.v1` backfill has its own
+/// tests), then finish the migrations.
+async fn migrate_after_moderation_backfill(pool: &PgPool) {
+    crate::migration::run_migrations_through(pool, 20261209192103)
+        .await
+        .unwrap();
+    backfill_moderation_home_channel(pool).await;
+    crate::migration::run_migrations(pool).await.unwrap();
+}
+
+async fn backfill_moderation_home_channel(pool: &PgPool) {
+    for table in ["moderation_reports", "moderation_actions"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET channel_id = '00000000-0000-0000-0000-000000000000'::uuid \
+             WHERE channel_id IS NULL"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
 async fn legacy_fixture() -> (PgPool, Vec<LegacyInviteCase>) {
     let pool = PgPool::connect(&crate::test_support::database_url())
         .await
@@ -528,7 +553,7 @@ async fn apply_pgschema_to_existing_database(pool: &PgPool) {
 #[ignore = "requires Postgres"]
 async fn migration_schema_0075_adds_invite_columns_without_rewriting_history() {
     let (pool, cases) = legacy_fixture().await;
-    crate::migration::run_migrations(&pool).await.unwrap();
+    migrate_after_moderation_backfill(&pool).await;
     assert!(sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version=75 AND success)"
     )
@@ -583,7 +608,7 @@ async fn migration_schema_0075_adds_invite_columns_without_rewriting_history() {
 async fn migration_schema_legacy_claim_lazily_revokes_history_after_a_fenced_community_reactivates()
 {
     let (pool, cases) = legacy_fixture().await;
-    crate::migration::run_migrations(&pool).await.unwrap();
+    migrate_after_moderation_backfill(&pool).await;
 
     let community = cases[1].community;
     let token_hash = [2u8; 32];
@@ -670,6 +695,15 @@ async fn migration_schema_desired_pgschema_reconcile_matches_populated_upgrade()
     .execute(&pool)
     .await
     .unwrap();
+    // The desired state declares NOT NULL, so the backfill comes first. The
+    // old foreign keys, which migration 0102 drops, refuse the home id.
+    for fk in [
+        "ALTER TABLE moderation_reports DROP CONSTRAINT IF EXISTS moderation_reports_community_id_channel_id_fkey",
+        "ALTER TABLE moderation_actions DROP CONSTRAINT IF EXISTS moderation_actions_community_id_channel_id_fkey",
+    ] {
+        sqlx::raw_sql(fk).execute(&pool).await.unwrap();
+    }
+    backfill_moderation_home_channel(&pool).await;
     apply_pgschema_to_existing_database(&pool).await;
     assert_admission_column(&pool).await;
     assert_join_role_preserved(&pool, cases[0].community).await;

@@ -2585,7 +2585,7 @@ mod postgres_tests {
             INSERT INTO moderation_reports (
                 community_id, report_event_id, reporter_pubkey, target_kind,
                 target_pubkey, report_type
-            ) VALUES ($1, $2, $3, 'pubkey', $4, 'harassment')
+            , channel_id) VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid)
             RETURNING id
             "#,
         )

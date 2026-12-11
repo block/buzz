@@ -4745,8 +4745,8 @@ mod postgres_tests {
         let report_id = {
             let row = sqlx::query(
                 r#"
-                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type)
-                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment')
+                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type, channel_id)
+                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid)
                 RETURNING id
                 "#,
             )
@@ -4844,8 +4844,8 @@ mod postgres_tests {
         let report_id = {
             let row = sqlx::query(
                 r#"
-                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type)
-                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment')
+                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type, channel_id)
+                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid)
                 RETURNING id
                 "#,
             )
@@ -4947,8 +4947,8 @@ mod postgres_tests {
         let report_id = {
             let row = sqlx::query(
                 r#"
-                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type)
-                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment')
+                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type, channel_id)
+                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid)
                 RETURNING id
                 "#,
             )
@@ -5044,8 +5044,8 @@ mod postgres_tests {
         let report_id = {
             let row = sqlx::query(
                 r#"
-                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type)
-                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment')
+                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type, channel_id)
+                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid)
                 RETURNING id
                 "#,
             )
@@ -5163,7 +5163,7 @@ mod postgres_tests {
             INSERT INTO moderation_reports (
                 community_id, report_event_id, reporter_pubkey, target_kind,
                 target_pubkey, report_type, status
-            ) VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', $5)
+            , channel_id) VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', $5, '00000000-0000-0000-0000-000000000000'::uuid)
             RETURNING id
             "#,
         )
@@ -6109,8 +6109,8 @@ mod postgres_tests {
         let report_id = {
             let row = sqlx::query(
                 r#"
-                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type)
-                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment')
+                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type, channel_id)
+                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid)
                 RETURNING id
                 "#,
             )
@@ -6418,7 +6418,7 @@ mod postgres_tests {
             INSERT INTO moderation_reports (
                 community_id, report_event_id, reporter_pubkey, target_kind,
                 target_pubkey, report_type
-            ) VALUES ($1, $2, $3, 'pubkey', $4, 'harassment')
+            , channel_id) VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid)
             RETURNING id
             "#,
         )
@@ -8901,8 +8901,8 @@ mod postgres_tests {
         let report_id: uuid::Uuid = sqlx::query_scalar(
             r#"INSERT INTO moderation_reports
                (community_id, report_event_id, reporter_pubkey, target_kind,
-                target_pubkey, report_type)
-               VALUES ($1, $2, $3, 'pubkey', $4, 'harassment') RETURNING id"#,
+                target_pubkey, report_type, channel_id)
+               VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid) RETURNING id"#,
         )
         .bind(community_id)
         .bind(report_event_id_bytes.as_slice())
