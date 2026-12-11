@@ -191,6 +191,9 @@ This applies to:
 - COUNT and NIP-50 search; and
 - any relay-specific query API that does the same reads.
 
+[NIP-TK](NIP-TK.md) changes this rule for its own task reads: they also read
+the system channels that the reader is a member of.
+
 A filter **names** a channel when it has the channel ID in `#h`, or in `#d` on
 a filter whose kinds are all 39000–39003. This is the same for a system
 channel and for a type added later. Then the ordinary read rules apply: the
