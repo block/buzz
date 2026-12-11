@@ -13,7 +13,7 @@ use super::types::{
     BackfillId, Batch, BatchOutcome, BatchProgress, Claim, Control, ExecutionLimits, StepError,
     Validation, ValidationOutcome,
 };
-use super::BackfillStore;
+use super::{Audited, BackfillStore, Checked, OperatorRequest};
 use crate::{DbError, Result};
 
 /// A boxed, sendable future, so definitions can be stored as trait objects.
@@ -133,13 +133,23 @@ pub trait AnyBackfill: Send + Sync + 'static {
     /// Informational description.
     fn description(&self) -> &str;
 
-    /// `start`: capture the bound and begin execution. See
-    /// [`BackfillStore::start`].
+    /// `start`: capture the bound and begin execution, audited for
+    /// `request`. See [`BackfillStore::start`].
     fn start<'a>(
         &'a self,
         store: &'a BackfillStore,
         limits: &'a ExecutionLimits,
-    ) -> BoxFuture<'a, Result<Control>>;
+        request: &'a OperatorRequest,
+    ) -> BoxFuture<'a, Result<Audited<Control>>>;
+
+    /// `validate`: diagnostic validation, audited for `request`. See
+    /// [`BackfillStore::check`].
+    fn check<'a>(
+        &'a self,
+        store: &'a BackfillStore,
+        limits: &'a ExecutionLimits,
+        request: &'a OperatorRequest,
+    ) -> BoxFuture<'a, Result<Audited<Checked>>>;
 
     /// Start if due. See [`BackfillStore::start_when_due`].
     fn start_when_due<'a>(
@@ -179,8 +189,18 @@ impl<B: Backfill> AnyBackfill for B {
         &'a self,
         store: &'a BackfillStore,
         limits: &'a ExecutionLimits,
-    ) -> BoxFuture<'a, Result<Control>> {
-        Box::pin(store.start(self, limits))
+        request: &'a OperatorRequest,
+    ) -> BoxFuture<'a, Result<Audited<Control>>> {
+        Box::pin(store.start(self, limits, request))
+    }
+
+    fn check<'a>(
+        &'a self,
+        store: &'a BackfillStore,
+        limits: &'a ExecutionLimits,
+        request: &'a OperatorRequest,
+    ) -> BoxFuture<'a, Result<Audited<Checked>>> {
+        Box::pin(store.check(self, limits, request))
     }
 
     fn start_when_due<'a>(

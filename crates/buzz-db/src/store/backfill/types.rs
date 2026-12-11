@@ -424,8 +424,48 @@ pub enum Control {
     Unchanged(BackfillRecord),
     /// The current state does not allow the action.
     Conflict(BackfillRecord),
+    /// The relay refused the action for `reason`; nothing changed. Reported
+    /// as a conflict.
+    Refused {
+        /// The row as it is.
+        current: BackfillRecord,
+        /// Bounded reason.
+        reason: String,
+    },
     /// No backfill has this ID.
     Missing,
+    /// `start` could not capture the bound. The failure is recorded on the
+    /// row, which `current` shows after the write.
+    StartFailed {
+        /// The row after the failure was recorded.
+        current: BackfillRecord,
+        /// Bounded diagnostic of the failed capture.
+        diagnostic: String,
+    },
+}
+
+impl Control {
+    /// The stable audit name of this outcome.
+    pub(crate) fn outcome(&self) -> &'static str {
+        match self {
+            Self::Applied(_) => "applied",
+            Self::Unchanged(_) => "unchanged",
+            Self::Conflict(_) | Self::Refused { .. } => "conflict",
+            Self::Missing => "missing",
+            Self::StartFailed { .. } => "failed",
+        }
+    }
+
+    /// The row this outcome reports, if any.
+    pub fn record(&self) -> Option<&BackfillRecord> {
+        match self {
+            Self::Applied(record) | Self::Unchanged(record) | Self::Conflict(record) => {
+                Some(record)
+            }
+            Self::StartFailed { current, .. } | Self::Refused { current, .. } => Some(current),
+            Self::Missing => None,
+        }
+    }
 }
 
 /// What one batch attempt did.
@@ -471,6 +511,9 @@ pub enum ValidationOutcome {
     Failed(Disposition),
     /// The claim is no longer current. Nothing committed.
     Stale,
+    /// An operator's diagnostic validation of the row is running. Nothing
+    /// committed and the claim is kept: release it and try again later.
+    Busy,
 }
 
 #[cfg(test)]

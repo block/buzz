@@ -561,6 +561,18 @@ rejection, before authentication).
 - `DELETE /api/admin/v1/operators/:pubkey`
   Returns `409` if the target is config-backed.
 
+### Backfill routes (Operator only)
+
+Operator-managed data backfills; `docs/data-backfills.md` has the contract.
+Every route requires `nip98` mode and a configured or roster-granted
+Operator. The relay-owner fallback alone is refused: list the owner key in
+`RELAY_OPERATOR_PUBKEYS`, or grant Operator to another key.
+
+- `GET /api/admin/v1/backfills`
+- `GET /api/admin/v1/backfills/:id`
+- `POST /api/admin/v1/backfills/:id/{start|pause|resume|retry|validate}`
+  Body: `{"requestId": "<uuid>"}`. Repeating a request ID replays its outcome.
+
 Report reads accept optional `communityId`, `status`, `reportType`, `targetKind`,
 `after`, `before`, `scope`, and `limit` parameters. Limits are capped at 200. Feedback is
 a bounded newest-first summary from the existing product-feedback repository.
