@@ -29,8 +29,9 @@ use super::desktop;
 use super::identity::{self, Role};
 use super::net::{http_reason, Net};
 use super::scenario::{
-    AgentTurn, Community, CorpusMode, HumanProfile, Members, Scenario, WideSplit,
+    AgentTurn, Community, CorpusMode, HumanProfile, Members, Scenario, SearchProfile, WideSplit,
 };
+use super::search::{self, SearchContext, SearchRequest, SEARCH_SUB_PREFIX};
 use super::seed::{
     channel_creator, find_roots, hot_root_keys, reply_tags, HOT_ROOT_PREFIX, ROOT_PREFIX,
 };
@@ -469,7 +470,9 @@ fn live(
     subscribed: Instant,
     last_message: &mut Option<Seen>,
 ) -> Result<(), String> {
-    if subscription_of(message).is_some_and(|id| id.starts_with(HISTORY_PREFIX)) {
+    if subscription_of(message)
+        .is_some_and(|id| id.starts_with(HISTORY_PREFIX) || id.starts_with(SEARCH_SUB_PREFIX))
+    {
         return Ok(());
     }
     match message {
@@ -742,7 +745,19 @@ async fn human(shared: Arc<Shared>, global: usize) {
             }
         }
 
-        let mut activity = Activity::new(profile, &mut rng, split);
+        let peer_author_hex = peers
+            .first()
+            .copied()
+            .unwrap_or_else(|| keys.public_key())
+            .to_hex();
+        let mut activity = Activity::new(
+            profile,
+            &scenario.search,
+            &mut rng,
+            split,
+            peer_author_hex,
+            true,
+        );
         while ok && !stopped(&shared) {
             let wait = activity
                 .due()
@@ -824,6 +839,7 @@ pub(super) struct Activity {
     next_reaction: Option<Instant>,
     next_edit: Option<Instant>,
     next_delete: Option<Instant>,
+    next_search: Option<Instant>,
     session_end: Option<Instant>,
     /// Set when `population.wide_activity_share` applies to this member.
     split: Option<WideSplit>,
@@ -835,6 +851,13 @@ pub(super) struct Activity {
     last_sent: Option<(String, String)>,
     /// Monotonic counter for deterministic corpus generation on live writes.
     msg_seq: u64,
+    /// Monotonic counter for finite WebSocket search subscription IDs.
+    search_seq: u64,
+    /// Peer hex pubkey used by `search_by_author` and `search_filter_only`.
+    peer_author_hex: String,
+    /// Whether this client can run blocking WS `REQ` searches on its socket.
+    /// Desktop clients own their WS read loop and use HTTP `/query` instead.
+    allow_ws_search: bool,
     /// The bound of a reply's thread root lookup ([`roots`]); `None` for the
     /// basic human.
     pub(super) root_bound: Option<Duration>,
@@ -860,7 +883,14 @@ fn pick_channel(split: Option<WideSplit>, channels: &[String], rng: &mut Rng) ->
 impl Activity {
     /// Schedules from now, the first heartbeat at a random point within one
     /// interval so clients connecting together do not beat together.
-    pub(super) fn new(profile: &HumanProfile, rng: &mut Rng, split: Option<WideSplit>) -> Self {
+    pub(super) fn new(
+        profile: &HumanProfile,
+        search: &SearchProfile,
+        rng: &mut Rng,
+        split: Option<WideSplit>,
+        peer_author_hex: String,
+        allow_ws_search: bool,
+    ) -> Self {
         let interval = profile.presence_interval_secs;
         Self {
             interval,
@@ -870,6 +900,7 @@ impl Activity {
             next_reaction: rng.after(profile.reactions_per_hour),
             next_edit: rng.after(profile.edits_per_hour),
             next_delete: rng.after(profile.deletes_per_hour),
+            next_search: rng.after(search.queries_per_hour),
             session_end: (profile.mean_session_secs > 0.0)
                 .then(|| rng.after(3600.0 / profile.mean_session_secs))
                 .flatten(),
@@ -877,6 +908,9 @@ impl Activity {
             recent: [None, None],
             last_sent: None,
             msg_seq: 0,
+            search_seq: 0,
+            peer_author_hex,
+            allow_ws_search,
             root_bound: None,
         }
     }
@@ -890,6 +924,7 @@ impl Activity {
             self.next_reaction,
             self.next_edit,
             self.next_delete,
+            self.next_search,
             self.session_end,
         ]
         .into_iter()
@@ -1008,6 +1043,33 @@ impl Activity {
                     .sign_with_keys(keys);
                 answered = send(&shared.stats, conn, Op::PublishMessage, event).await?;
             }
+        } else if self.next_search.is_some_and(|t| t <= now) {
+            let sp = &shared.scenario.search;
+            self.next_search = rng.after(sp.queries_per_hour);
+            let is_wide = channels.len() >= sp.wide_scope_min_channels;
+            if let Some(cat) =
+                search::pick_category(&sp.weights, is_wide, self.allow_ws_search, rng.unit())
+            {
+                let ctx = SearchContext {
+                    channels,
+                    peer_author_hex: &self.peer_author_hex,
+                    now_secs: search::now_secs(),
+                };
+                let mut draw = |bound: usize| rng.below(bound);
+                match search::build_request(cat, &ctx, &mut draw) {
+                    SearchRequest::Http { op, filters } => {
+                        http::<Vec<Event>>(shared, op, keys, community, "/query", &filters, None)
+                            .await;
+                    }
+                    SearchRequest::WsReq { op, filter } => {
+                        let sub_id = format!("{SEARCH_SUB_PREFIX}{}", self.search_seq);
+                        self.search_seq = self.search_seq.wrapping_add(1);
+                        answered =
+                            ws_search(&shared.stats, conn, op, &sub_id, filter, last_message)
+                                .await?;
+                    }
+                }
+            }
         } else if self.session_end.is_some_and(|t| t <= now) {
             return Ok(Step::SessionEnd);
         }
@@ -1108,6 +1170,65 @@ async fn history(
         }
     }
     Ok(conn.send_raw(&json!(["CLOSE", id])).await?)
+}
+
+/// Runs a finite WebSocket NIP-50 search `REQ`, times until `EOSE`, and sends
+/// `CLOSE`. Live frames arriving while waiting are still observed for delivery
+/// latency and reaction targets.
+async fn ws_search(
+    stats: &Stats,
+    conn: &mut NostrWsConnection,
+    op: Op,
+    id: &str,
+    filter: Filter,
+    last_message: &mut Option<Seen>,
+) -> Result<bool, WsClientError> {
+    let pending = stats.begin(op);
+    if let Err(e) = send_req(conn, id, filter).await {
+        pending.forget();
+        return Err(e);
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut answered = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match conn.next_event(remaining).await {
+            Ok(RelayMessage::Eose { subscription_id }) if subscription_id == id => {
+                pending.ok();
+                answered = true;
+                break;
+            }
+            Ok(RelayMessage::Closed {
+                subscription_id,
+                message,
+            }) if subscription_id == id => {
+                pending.err(&message);
+                return Ok(true);
+            }
+            Ok(message) if subscription_of(&message) == Some(id) => {
+                answered = true;
+            }
+            Ok(message) => {
+                if !subscription_of(&message).is_some_and(|sub| {
+                    sub.starts_with(HISTORY_PREFIX) || sub.starts_with(SEARCH_SUB_PREFIX)
+                }) {
+                    if let Some(target) = observe(stats, &message) {
+                        *last_message = Some(target);
+                    }
+                }
+            }
+            Err(WsClientError::Timeout) => {
+                pending.err("EOSE timeout");
+                break;
+            }
+            Err(e) => {
+                pending.forget();
+                return Err(e);
+            }
+        }
+    }
+    conn.send_raw(&json!(["CLOSE", id])).await?;
+    Ok(answered)
 }
 
 /// Global `#p` events addressed to `me`. Real clients name kinds here; a

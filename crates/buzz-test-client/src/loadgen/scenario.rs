@@ -23,6 +23,8 @@ pub struct Scenario {
     pub desktop: DesktopProfile,
     #[serde(default)]
     pub corpus: Corpus,
+    #[serde(default)]
+    pub search: SearchProfile,
     pub ramp: Vec<RampStep>,
     #[serde(default)]
     pub abort: Abort,
@@ -378,6 +380,83 @@ impl Default for Corpus {
     }
 }
 
+/// NIP-50 message search workload configuration (`[search]` in TOML).
+/// Disabled while `queries_per_hour` is 0.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SearchProfile {
+    /// Mean search queries issued per connected human per hour (`0` disables).
+    pub queries_per_hour: f64,
+    /// Minimum number of channels a human must belong to before it draws
+    /// `wide_scope` queries (no `#h` filter).
+    pub wide_scope_min_channels: usize,
+    /// Relative weights across the 11 search categories.
+    pub weights: SearchWeights,
+}
+
+impl Default for SearchProfile {
+    fn default() -> Self {
+        Self {
+            queries_per_hour: 0.0,
+            wide_scope_min_channels: 100,
+            weights: SearchWeights::default(),
+        }
+    }
+}
+
+/// Relative weights for each search category (`[search.weights]` in TOML).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SearchWeights {
+    pub single_word: f64,
+    pub multi_word: f64,
+    pub in_channel: f64,
+    pub by_author: f64,
+    pub newest: f64,
+    pub entity: f64,
+    pub zero_hit: f64,
+    pub wide_scope: f64,
+    pub page2: f64,
+    pub ws_req: f64,
+    pub filter_only: f64,
+}
+
+impl Default for SearchWeights {
+    fn default() -> Self {
+        Self {
+            single_word: 0.20,
+            multi_word: 0.20,
+            in_channel: 0.14,
+            by_author: 0.09,
+            newest: 0.09,
+            entity: 0.07,
+            zero_hit: 0.05,
+            wide_scope: 0.05,
+            page2: 0.04,
+            ws_req: 0.04,
+            filter_only: 0.03,
+        }
+    }
+}
+
+impl SearchWeights {
+    fn named(&self) -> [(&'static str, f64); 11] {
+        [
+            ("search.weights.single_word", self.single_word),
+            ("search.weights.multi_word", self.multi_word),
+            ("search.weights.in_channel", self.in_channel),
+            ("search.weights.by_author", self.by_author),
+            ("search.weights.newest", self.newest),
+            ("search.weights.entity", self.entity),
+            ("search.weights.zero_hit", self.zero_hit),
+            ("search.weights.wide_scope", self.wide_scope),
+            ("search.weights.page2", self.page2),
+            ("search.weights.ws_req", self.ws_req),
+            ("search.weights.filter_only", self.filter_only),
+        ]
+    }
+}
+
 /// Maximum `corpus.seed_span_days` allowed (10 years).
 const MAX_SEED_SPAN_DAYS: u32 = 3_650;
 
@@ -622,6 +701,22 @@ impl Scenario {
             return Err(format!(
                 "corpus.seed_span_days must be at most {MAX_SEED_SPAN_DAYS}"
             ));
+        }
+        if !self.search.queries_per_hour.is_finite() || self.search.queries_per_hour < 0.0 {
+            return Err("search.queries_per_hour must be a finite number >= 0".into());
+        }
+        let mut weight_sum = 0.0;
+        for (name, w) in self.search.weights.named() {
+            if !w.is_finite() || w < 0.0 {
+                return Err(format!("{name} must be a finite number >= 0"));
+            }
+            weight_sum += w;
+        }
+        if self.search.queries_per_hour > 0.0 && weight_sum <= 0.0 {
+            return Err(
+                "search.weights must have at least one positive weight when search.queries_per_hour > 0"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -1154,6 +1249,33 @@ hold_secs = 10
             assert!(
                 Scenario::parse(&format!("{MINIMAL}\n{bad}")).is_err(),
                 "accepted invalid corpus: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_config_defaults_and_validation() {
+        let default = Scenario::parse(MINIMAL).unwrap();
+        assert_eq!(default.search.queries_per_hour, 0.0);
+        assert_eq!(default.search.wide_scope_min_channels, 100);
+
+        let enabled = Scenario::parse(&format!(
+            "{MINIMAL}\n[search]\nqueries_per_hour = 30.0\nwide_scope_min_channels = 200\n[search.weights]\nsingle_word = 0.5\n"
+        ))
+        .unwrap();
+        assert_eq!(enabled.search.queries_per_hour, 30.0);
+        assert_eq!(enabled.search.wide_scope_min_channels, 200);
+        assert!((enabled.search.weights.single_word - 0.5).abs() < 1e-9);
+
+        for bad in [
+            "[search]\nqueries_per_hour = -1.0\n",
+            "[search]\nqueries_per_hour = 10.0\n[search.weights]\nsingle_word = -0.1\n",
+            "[search]\nqueries_per_hour = 10.0\n[search.weights]\nsingle_word = 0.0\nmulti_word = 0.0\nin_channel = 0.0\nby_author = 0.0\nnewest = 0.0\nentity = 0.0\nzero_hit = 0.0\nwide_scope = 0.0\npage2 = 0.0\nws_req = 0.0\nfilter_only = 0.0\n",
+            "[search]\nextra_field = 1\n",
+        ] {
+            assert!(
+                Scenario::parse(&format!("{MINIMAL}\n{bad}")).is_err(),
+                "accepted invalid search config: {bad}"
             );
         }
     }

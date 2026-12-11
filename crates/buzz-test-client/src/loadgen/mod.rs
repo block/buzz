@@ -17,6 +17,7 @@ pub mod identity;
 pub mod net;
 pub mod run;
 pub mod scenario;
+pub mod search;
 pub mod seed;
 pub mod stats;
 pub mod teardown;
