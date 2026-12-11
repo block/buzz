@@ -1,11 +1,11 @@
 # Local search A/B smoke run against a local relay (`just search=1 relay`).
 #
 # Run Postgres FTS (backend=0) vs OpenSearch (backend=2) on the same fixture:
-#   BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=0 just search=1 relay
+#   BUZZ_FEATURE_FLAGS_PROVIDER=environment BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=0 just search=1 relay
 #   cargo run -p buzz-test-client --bin buzz-loadgen -- seed perf/scenarios/local-search.toml
 #   cargo run -p buzz-test-client --bin buzz-loadgen -- run perf/scenarios/local-search.toml --report /tmp/search-pg.json
 #
-#   BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=2 just search=1 relay
+#   BUZZ_FEATURE_FLAGS_PROVIDER=environment BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=2 just search=1 relay
 #   cargo run -p buzz-test-client --bin buzz-loadgen -- run perf/scenarios/local-search.toml --report /tmp/search-os.json
 run_id = "local-search"
 
@@ -47,7 +47,7 @@ observer_frames_per_hour = 60.0
 
 [corpus]
 mode = "zipf"
-seed_span_days = 60
+seed_span_secs = 600
 agent_share = 0.70
 
 [search]

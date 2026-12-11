@@ -1,7 +1,8 @@
 # Large-scale NIP-50 search A/B scenario (~650k Zipf messages across 1,200
 # private channels, including 500- and 1,000-channel power-user tiers).
 #
-# Intended for a dedicated Linux load-test host comparing:
+# Intended for a dedicated Linux load-test host comparing (with
+# BUZZ_FEATURE_FLAGS_PROVIDER=environment):
 #   BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=0  (Postgres FTS)
 #   BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=2  (OpenSearch 3.7.0)
 #
@@ -53,7 +54,7 @@ observer_frames_per_hour = 60.0
 
 [corpus]
 mode = "zipf"
-seed_span_days = 90
+seed_span_secs = 840
 agent_share = 0.70
 
 [search]

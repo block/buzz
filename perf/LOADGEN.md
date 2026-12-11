@@ -307,9 +307,12 @@ realistic term frequencies, message lengths, and timestamp distributions, enable
     vocabulary (hot, medium, rare tiers plus embedded URLs, filenames, ticket
     IDs, and code identifiers). Live messages keep the `lg:<micros>` prefix so
     `deliver` latency tracking continues to work.
-  - `seed_span_days` (default `0`, max `3650`): spreads seeded `created_at`
-    timestamps uniformly back from now so recency filters (`since`) and
-    `newest` sorting behave realistically.
+  - `seed_span_secs` (default `0`, max `840`): spreads seeded `created_at`
+    timestamps uniformly back from now within the relay's ±900 s live ingest
+    timestamp window so recency filters (`since`) and `newest` sorting filter
+    and order distinct timestamps. For multi-month spans on a dedicated test
+    database, shift `created_at` in Postgres after seeding and before running
+    the OpenSearch backfill.
   - `agent_share` (default `0.70`): fraction of seeded messages generated with
     the long agent length profile (~100–300 words vs ~5–40 words for humans).
 - **`[human]` live mutations**
@@ -340,14 +343,18 @@ For a local smoke comparison using `perf/scenarios/local-search.toml`:
 
 ```sh
 # 1. Start the relay with OpenSearch enabled (`just search=1 relay`) at backend=0
-BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=0 just search=1 relay
+BUZZ_FEATURE_FLAGS_PROVIDER=environment \
+  BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=0 \
+  just search=1 relay
 
 # 2. Seed once and benchmark Postgres FTS
 cargo run -p buzz-test-client --bin buzz-loadgen -- seed perf/scenarios/local-search.toml
 cargo run -p buzz-test-client --bin buzz-loadgen -- run perf/scenarios/local-search.toml --report /tmp/search-pg.json
 
 # 3. Restart the relay at backend=2 and benchmark OpenSearch on the same fixture
-BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=2 just search=1 relay
+BUZZ_FEATURE_FLAGS_PROVIDER=environment \
+  BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=2 \
+  just search=1 relay
 cargo run -p buzz-test-client --bin buzz-loadgen -- run perf/scenarios/local-search.toml --report /tmp/search-os.json
 ```
 

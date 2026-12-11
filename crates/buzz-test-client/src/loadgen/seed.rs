@@ -573,11 +573,11 @@ impl Post {
             }
         };
         let mut builder = EventBuilder::new(Kind::Custom(9), content).tags(tags);
-        if spread_ts && scenario.corpus.seed_span_days > 0 {
+        if spread_ts && scenario.corpus.seed_span_secs > 0 {
             let now = Timestamp::now().as_secs();
             let ts = corpus::seeded_timestamp(
                 now,
-                scenario.corpus.seed_span_days,
+                scenario.corpus.seed_span_secs,
                 &scenario.run_id,
                 self.community,
                 self.channel,
@@ -1432,7 +1432,7 @@ agents = 2
 channels_per_member = 1
 [corpus]
 mode = "zipf"
-seed_span_days = 60
+seed_span_secs = 600
 agent_share = 0.5
 [[ramp]]
 users = 1.0
@@ -1465,8 +1465,8 @@ hold_secs = 1
         let min_ts = *timestamps.iter().min().unwrap();
         let max_ts = *timestamps.iter().max().unwrap();
         assert!(
-            max_ts - min_ts > 30 * 86_400,
-            "expected timestamps spread over 60d window, got {}s",
+            max_ts - min_ts > 300,
+            "expected timestamps spread over 600s window, got {}s",
             max_ts - min_ts
         );
         // With agent_share = 0.5, we should see both short human and long agent messages.

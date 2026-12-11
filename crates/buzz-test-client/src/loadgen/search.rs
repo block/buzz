@@ -67,6 +67,8 @@ pub struct SearchContext<'a> {
     pub channels: &'a [String],
     pub peer_author_hex: &'a str,
     pub now_secs: u64,
+    /// Relative lookback window for `since` filters (seconds).
+    pub since_window_secs: u64,
 }
 
 /// A built search request ready to execute over HTTP `/query` or WS `REQ`.
@@ -172,7 +174,7 @@ pub fn build_request(
             if draw(2) == 0 {
                 obj.insert(
                     "since".into(),
-                    json!(ctx.now_secs.saturating_sub(7 * 86_400)),
+                    json!(ctx.now_secs.saturating_sub(ctx.since_window_secs)),
                 );
             }
             obj.insert("limit".into(), json!(60));
@@ -198,7 +200,7 @@ pub fn build_request(
             if draw(2) == 0 {
                 obj.insert(
                     "since".into(),
-                    json!(ctx.now_secs.saturating_sub(7 * 86_400)),
+                    json!(ctx.now_secs.saturating_sub(ctx.since_window_secs)),
                 );
             }
             obj.insert("limit".into(), json!(20));
@@ -246,7 +248,7 @@ pub fn build_request(
             }
             obj.insert(
                 "since".into(),
-                json!(ctx.now_secs.saturating_sub(7 * 86_400)),
+                json!(ctx.now_secs.saturating_sub(ctx.since_window_secs)),
             );
             obj.insert("limit".into(), json!(20));
         }
@@ -357,6 +359,7 @@ mod tests {
             channels: &channels,
             peer_author_hex: "0000000000000000000000000000000000000000000000000000000000000001",
             now_secs: 1_800_000_000,
+            since_window_secs: 300,
         };
         let mut step = 0usize;
         let mut draw = |bound: usize| {

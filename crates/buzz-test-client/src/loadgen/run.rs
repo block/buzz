@@ -1050,10 +1050,17 @@ impl Activity {
             if let Some(cat) =
                 search::pick_category(&sp.weights, is_wide, self.allow_ws_search, rng.unit())
             {
+                let span = u64::from(shared.scenario.corpus.seed_span_secs);
+                let since_window_secs = if span > 0 {
+                    (span / 2).max(1)
+                } else {
+                    7 * 86_400
+                };
                 let ctx = SearchContext {
                     channels,
                     peer_author_hex: &self.peer_author_hex,
                     now_secs: search::now_secs(),
+                    since_window_secs,
                 };
                 let mut draw = |bound: usize| rng.below(bound);
                 match search::build_request(cat, &ctx, &mut draw) {

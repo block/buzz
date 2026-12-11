@@ -362,9 +362,10 @@ pub enum CorpusMode {
 #[serde(default, deny_unknown_fields)]
 pub struct Corpus {
     pub mode: CorpusMode,
-    /// Spread seeded `created_at` timestamps across this many days back from
-    /// now (`0` keeps all seeded messages at current time).
-    pub seed_span_days: u32,
+    /// Spread seeded `created_at` timestamps across this many seconds back
+    /// from now (`0` keeps all seeded messages at current time; max `840` to
+    /// stay inside the relay's ±900 s live ingest timestamp window).
+    pub seed_span_secs: u32,
     /// Share of seeded messages authored with the long agent profile (`0..=1`).
     /// Only used when `mode = "zipf"`.
     pub agent_share: f64,
@@ -374,7 +375,7 @@ impl Default for Corpus {
     fn default() -> Self {
         Self {
             mode: CorpusMode::Legacy,
-            seed_span_days: 0,
+            seed_span_secs: 0,
             agent_share: 0.70,
         }
     }
@@ -457,8 +458,10 @@ impl SearchWeights {
     }
 }
 
-/// Maximum `corpus.seed_span_days` allowed (10 years).
-const MAX_SEED_SPAN_DAYS: u32 = 3_650;
+/// Maximum `corpus.seed_span_secs` allowed: 840 s (14 min), leaving a 60 s
+/// buffer inside the relay's ±900 s `MAX_TIMESTAMP_DRIFT_SECS` live ingest
+/// check.
+const MAX_SEED_SPAN_SECS: u32 = 840;
 
 /// Stop the ramp at the end of a step that crosses these limits.
 #[derive(Clone, Debug, Deserialize)]
@@ -697,9 +700,9 @@ impl Scenario {
                 return Err(format!("{name} must be between 0 and 1"));
             }
         }
-        if self.corpus.seed_span_days > MAX_SEED_SPAN_DAYS {
+        if self.corpus.seed_span_secs > MAX_SEED_SPAN_SECS {
             return Err(format!(
-                "corpus.seed_span_days must be at most {MAX_SEED_SPAN_DAYS}"
+                "corpus.seed_span_secs must be at most {MAX_SEED_SPAN_SECS}"
             ));
         }
         if !self.search.queries_per_hour.is_finite() || self.search.queries_per_hour < 0.0 {
@@ -1228,22 +1231,22 @@ hold_secs = 10
     fn corpus_config_defaults_and_validation() {
         let default = Scenario::parse(MINIMAL).unwrap();
         assert_eq!(default.corpus.mode, CorpusMode::Legacy);
-        assert_eq!(default.corpus.seed_span_days, 0);
+        assert_eq!(default.corpus.seed_span_secs, 0);
         assert!((default.corpus.agent_share - 0.70).abs() < 1e-9);
 
         let zipf = Scenario::parse(&format!(
-            "{MINIMAL}\n[corpus]\nmode = \"zipf\"\nseed_span_days = 60\nagent_share = 0.75\n"
+            "{MINIMAL}\n[corpus]\nmode = \"zipf\"\nseed_span_secs = 600\nagent_share = 0.75\n"
         ))
         .unwrap();
         assert_eq!(zipf.corpus.mode, CorpusMode::Zipf);
-        assert_eq!(zipf.corpus.seed_span_days, 60);
+        assert_eq!(zipf.corpus.seed_span_secs, 600);
         assert!((zipf.corpus.agent_share - 0.75).abs() < 1e-9);
 
         for bad in [
             "[corpus]\nmode = \"unknown\"\n",
             "[corpus]\nagent_share = -0.1\n",
             "[corpus]\nagent_share = 1.1\n",
-            "[corpus]\nseed_span_days = 4000\n",
+            "[corpus]\nseed_span_secs = 900\n",
             "[corpus]\nextra_field = 1\n",
         ] {
             assert!(

@@ -357,19 +357,19 @@ pub fn generate_message(run_id: &str, salt: u64, seq: u64, author: AuthorKind) -
 /// Returns `now_secs` unchanged when `span_days == 0`.
 pub fn seeded_timestamp(
     now_secs: u64,
-    span_days: u32,
+    span_secs: u32,
     run_id: &str,
     community: usize,
     channel: usize,
     seq: usize,
 ) -> u64 {
-    if span_days == 0 {
+    if span_secs == 0 {
         return now_secs;
     }
-    let span_secs = u64::from(span_days).saturating_mul(86_400);
+    let span = u64::from(span_secs);
     let salt = ((community as u64) << 32) ^ (channel as u64);
     let mut rng = Rng::seeded(run_id, salt.wrapping_add(0x5EED_71AE), seq as u64);
-    let offset = rng.next_u64() % (span_secs + 1);
+    let offset = rng.next_u64() % (span + 1);
     now_secs.saturating_sub(offset)
 }
 
@@ -460,17 +460,17 @@ mod tests {
         let now = 1_800_000_000u64;
         assert_eq!(seeded_timestamp(now, 0, "r", 0, 0, 1), now);
 
-        let span_days = 60u32;
-        let min_expected = now - u64::from(span_days) * 86_400;
+        let span_secs = 600u32;
+        let min_expected = now - u64::from(span_secs);
         let mut min_seen = u64::MAX;
         let mut max_seen = 0u64;
         for seq in 0..500 {
-            let ts = seeded_timestamp(now, span_days, "r", 0, 1, seq);
+            let ts = seeded_timestamp(now, span_secs, "r", 0, 1, seq);
             assert!((min_expected..=now).contains(&ts));
             min_seen = min_seen.min(ts);
             max_seen = max_seen.max(ts);
         }
-        // Should cover at least 80% of the 60-day window across 500 messages.
-        assert!(max_seen - min_seen > u64::from(span_days) * 86_400 * 8 / 10);
+        // Should cover at least 80% of the window across 500 messages.
+        assert!(max_seen - min_seen > u64::from(span_secs) * 8 / 10);
     }
 }
