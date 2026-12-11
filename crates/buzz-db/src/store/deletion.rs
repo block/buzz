@@ -5447,6 +5447,7 @@ pub(crate) mod postgres_tests {
             owner: nostr::Keys::generate().public_key(),
             channel: Uuid::new_v4(),
             id: Uuid::new_v4(),
+            epoch: Some(Uuid::new_v4()),
         };
         seed_source_admission(&db, scope).await;
         let reserve = SourceCommand::Reserve(Reservation {
@@ -5505,7 +5506,6 @@ pub(crate) mod postgres_tests {
                 SourceCommand::Enroll {
                     namespace: "example.integration".into(),
                     artifact_type: "example.item".into(),
-                    allow_new: true,
                 }
             )
             .await

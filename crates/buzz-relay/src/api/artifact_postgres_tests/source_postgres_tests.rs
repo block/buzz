@@ -16,13 +16,13 @@ impl SourceFixture {
             relay: Fixture::new().await,
             scope: Uuid::new_v4(),
         };
-        fixture.enable_enrollment(true);
+        fixture.set_epoch(Some(Uuid::new_v4()));
         fixture
     }
 
-    fn enable_enrollment(&mut self, enabled: bool) {
+    fn set_epoch(&mut self, epoch: Option<Uuid>) {
         let state = Arc::get_mut(&mut self.relay.state).unwrap();
-        Arc::make_mut(&mut state.config).artifact_source_enabled = enabled;
+        Arc::make_mut(&mut state.config).artifact_source_epoch = epoch;
     }
 
     fn enrollment(&self) -> Event {
@@ -39,15 +39,19 @@ impl SourceFixture {
 
     async fn certify(&self) -> Value {
         let prior = self.inventory().await;
-        let event = self.command(Command::Coverage {
-            scope: self.scope,
-            expected_generation: prior["generation"].as_i64().unwrap(),
-            complete: true,
-        });
+        let event = self.coverage(&prior, true);
         self.relay.publish(&event).await;
         let inventory = self.inventory().await;
         assert_eq!(inventory["coverage"], "complete");
         inventory
+    }
+
+    fn coverage(&self, prior: &Value, complete: bool) -> Event {
+        self.command(Command::Coverage {
+            scope: self.scope,
+            expected_generation: prior["generation"].as_i64().unwrap(),
+            complete,
+        })
     }
 
     fn command(&self, body: Command) -> Event {
@@ -387,22 +391,58 @@ async fn artifact_source_refuses_to_certify_a_diverged_head() {
 async fn artifact_source_rollout_gate_preserves_existing_scope_recovery() {
     let mut f = SourceFixture::new().await;
     let enrollment = f.enrollment();
-    f.enable_enrollment(false);
+    f.set_epoch(None);
     assert!(!f.relay.try_publish(&enrollment).await.0.is_success());
 
-    f.enable_enrollment(true);
+    f.set_epoch(Some(Uuid::new_v4()));
     f.relay.publish(&enrollment).await;
     let operation = Uuid::new_v4();
     f.relay
         .publish(&f.reserve(Mode::Dispatch, operation, None))
         .await;
 
-    f.enable_enrollment(false);
+    f.set_epoch(None);
     f.relay.publish(&enrollment).await;
     let legacy = f.relay.revision(Uuid::new_v4(), "create", None);
     assert!(!f.relay.try_publish(&legacy).await.0.is_success());
     f.relay.publish(&f.release(operation)).await;
     assert_eq!(f.operation(operation).await["held"], false);
+    let dispatch = f.reserve(Mode::Dispatch, Uuid::new_v4(), None);
+    assert!(!f.relay.try_publish(&dispatch).await.0.is_success());
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifact_source_new_epoch_requires_coverage_reconciliation() {
+    let mut f = SourceFixture::new().await;
+    f.enroll().await;
+    let original = f.certify().await;
+    let certify = f.coverage(&original, true);
+    let dispatch_id = Uuid::new_v4();
+    f.relay
+        .publish(&f.reserve(Mode::Dispatch, dispatch_id, None))
+        .await;
+
+    f.set_epoch(Some(Uuid::new_v4()));
+    let pending = f.inventory().await;
+    assert_eq!(pending["coverage"], "incomplete");
+    assert!(pending.get("proof").is_none());
+    assert!(!f.relay.try_publish(&certify).await.0.is_success());
+
+    let mut binding = f.binding();
+    binding.dispatch = Some(dispatch_id);
+    let proposed = f.bound(f.relay.revision(Uuid::new_v4(), "create", None), &binding);
+    assert!(!f.relay.try_publish(&proposed).await.0.is_success());
+    f.relay.publish(&f.release(dispatch_id)).await;
+
+    f.relay.publish(&f.coverage(&pending, false)).await;
+    assert!(!f.relay.try_publish(&certify).await.0.is_success());
+    let dispatch = f.reserve(Mode::Dispatch, Uuid::new_v4(), None);
+    assert!(!f.relay.try_publish(&dispatch).await.0.is_success());
+    f.certify().await;
+    let stale = f.reserve(Mode::Sweep, Uuid::new_v4(), Some(&original["proof"]));
+    assert!(!f.relay.try_publish(&stale).await.0.is_success());
+    f.relay.publish(&dispatch).await;
 }
 
 #[tokio::test]
@@ -417,12 +457,28 @@ async fn artifact_source_interrupted_inventory_requires_a_new_complete_read() {
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let request = f.relay.request("/query", json!([f.filter()]));
-    let interrupted = tokio::time::timeout(std::time::Duration::from_millis(100), request).await;
-    assert!(interrupted.is_err());
+    let interrupted = futures::future::join_all((0..4).map(|_| {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            f.relay.request("/query", json!([f.filter()])),
+        )
+    }))
+    .await;
+    assert!(interrupted.iter().all(Result::is_err));
+    assert_eq!(
+        f.inventory().await,
+        json!({"rows":[],"coverage":"incomplete"})
+    );
     blocker.rollback().await.unwrap();
 
-    let inventory = f.inventory().await;
-    assert_eq!(inventory["coverage"], "complete");
-    assert!(inventory.get("proof").is_some());
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if f.inventory().await.get("proof").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fresh inventory can complete after the canceled work drains");
 }

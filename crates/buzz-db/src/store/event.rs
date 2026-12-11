@@ -4217,6 +4217,7 @@ mod scope_rejection_tests {
                 &env,
                 None,
                 &keys,
+                None,
             )
             .await
             .expect_err("a scope for another channel is not the artifact home");

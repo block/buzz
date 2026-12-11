@@ -6,7 +6,7 @@ use buzz_core::{
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{pool::PoolConnection, Postgres, QueryBuilder, Row, Transaction};
+use sqlx::{pool::PoolConnection, PgConnection, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
 // scope-lint: manual: a prefix; every caller pushes predicates(), which filter on community_id
@@ -170,13 +170,18 @@ pub(super) async fn read_connection(db: &Db) -> Result<PoolConnection<Postgres>>
 pub(super) async fn read_snapshot(db: &Db) -> Result<Transaction<'static, Postgres>> {
     let connection = read_connection(db).await?;
     let mut tx = sqlx::Transaction::begin(connection, None).await?;
+    prepare_read_snapshot(&mut tx).await?;
+    Ok(tx)
+}
+
+pub(super) async fn prepare_read_snapshot(conn: &mut PgConnection) -> Result<()> {
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     sqlx::query("SET LOCAL statement_timeout='2s'")
-        .execute(&mut *tx)
+        .execute(conn)
         .await?;
-    Ok(tx)
+    Ok(())
 }
 
 /// Why a sync snapshot did not open.

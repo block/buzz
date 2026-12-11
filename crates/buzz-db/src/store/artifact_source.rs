@@ -26,6 +26,8 @@ pub struct SourceScope {
     pub channel: Uuid,
     /// Enrolled scope ID.
     pub id: Uuid,
+    /// Operator-configured epoch. None permits only recovery and reconciliation.
+    pub epoch: Option<Uuid>,
 }
 
 /// A validated artifact source command.
@@ -36,8 +38,6 @@ pub enum SourceCommand {
         namespace: String,
         /// Immutable artifact type.
         artifact_type: String,
-        /// Operator has enabled new enrollments after the rollout.
-        allow_new: bool,
     },
     /// Change coverage by compare-and-swap.
     Coverage {
@@ -80,6 +80,13 @@ struct ScopeState {
     complete: bool,
     coverage_generation: i64,
     generation: i64,
+    admission_epoch: Uuid,
+}
+
+impl ScopeState {
+    fn permits_new_admission(&self, epoch: Option<Uuid>) -> bool {
+        epoch == Some(self.admission_epoch) && (self.complete || self.coverage_generation == 0)
+    }
 }
 
 #[derive(FromRow)]
@@ -101,35 +108,38 @@ impl Db {
         let mut tx = self
             .begin_event_write_transaction(WriteScope::Channel(scope.community, scope.channel))
             .await?;
-        sqlx::query("SET LOCAL statement_timeout='2s'")
-            .execute(tx.conn())
-            .await?;
-        if !inventory::can_read(tx.conn(), scope, &[scope.channel]).await? {
-            return Ok(false);
-        }
-        let accepted = match command {
-            SourceCommand::Enroll {
-                namespace,
-                artifact_type,
-                allow_new: true,
-            } => enroll(&mut tx, scope, &namespace, &artifact_type).await?,
-            SourceCommand::Enroll {
-                namespace,
-                artifact_type,
-                allow_new: false,
-            } => enrollment_exists(&mut tx, scope, &namespace, &artifact_type).await?,
-            _ => {
-                let Some(current) = load_scope(tx.conn(), scope, true).await? else {
-                    return Ok(false);
-                };
-                apply_command(&mut tx, scope, current, command).await?
-            }
-        };
-        if accepted {
+        let result = run_command(&mut tx, scope, command).await;
+        if matches!(result, Ok(true)) {
             tx.commit().await?;
+        } else {
+            tx.rollback().await?;
         }
-        Ok(accepted)
+        result
     }
+}
+
+async fn run_command(
+    tx: &mut CommunityTx,
+    scope: SourceScope,
+    command: SourceCommand,
+) -> Result<bool> {
+    sqlx::query("SET LOCAL statement_timeout='2s'")
+        .execute(tx.conn())
+        .await?;
+    if !inventory::can_read(tx.conn(), scope, &[scope.channel]).await? {
+        return Ok(false);
+    }
+    if let SourceCommand::Enroll {
+        namespace,
+        artifact_type,
+    } = command
+    {
+        return enroll(tx, scope, &namespace, &artifact_type).await;
+    }
+    let Some(current) = load_scope(tx.conn(), scope, true).await? else {
+        return Ok(false);
+    };
+    apply_command(tx, scope, current, command).await
 }
 
 // The same lock orders enrollment against unannotated writes of this type,
@@ -156,10 +166,13 @@ async fn enroll(
     namespace: &str,
     artifact_type: &str,
 ) -> Result<bool> {
+    let Some(epoch) = scope.epoch else {
+        return enrollment_exists(tx, scope, namespace, artifact_type).await;
+    };
     lock_writer(tx, scope.owner, artifact_type, true).await?;
     let matched: Option<bool> = sqlx::query_scalar(
-        "INSERT INTO artifact_source_scopes (community_id,scope_id,owner,channel_id,namespace,artifact_type)
-         VALUES ($1,$2,$3,$4,$5,$6)
+        "INSERT INTO artifact_source_scopes (community_id,scope_id,owner,channel_id,namespace,artifact_type,admission_epoch)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)
          ON CONFLICT DO NOTHING RETURNING true",
     )
     .bind(scope.community.as_uuid())
@@ -168,6 +181,7 @@ async fn enroll(
     .bind(scope.channel)
     .bind(namespace)
     .bind(artifact_type)
+    .bind(epoch)
     .fetch_optional(tx.conn())
     .await?;
     if matched.is_some() {
@@ -202,9 +216,9 @@ async fn load_scope(
     scope: SourceScope,
     lock: bool,
 ) -> Result<Option<ScopeState>> {
-    const READ: &str = "SELECT complete,coverage_generation,generation
+    const READ: &str = "SELECT complete,coverage_generation,generation,admission_epoch
          FROM artifact_source_scopes WHERE community_id=$1 AND scope_id=$2 AND owner=$3 AND channel_id=$4";
-    const LOCK: &str = "SELECT complete,coverage_generation,generation
+    const LOCK: &str = "SELECT complete,coverage_generation,generation,admission_epoch
          FROM artifact_source_scopes WHERE community_id=$1 AND scope_id=$2 AND owner=$3 AND channel_id=$4 FOR UPDATE";
     Ok(sqlx::query_as(if lock { LOCK } else { READ })
         .bind(scope.community.as_uuid())
@@ -225,24 +239,7 @@ async fn apply_command(
         SourceCommand::Coverage {
             generation,
             complete,
-        } => {
-            if current.coverage_generation != generation {
-                return Ok(false);
-            }
-            if current.complete != complete {
-                sqlx::query(
-                    "UPDATE artifact_source_scopes SET complete=$3,generation=generation+1,
-                       coverage_generation=coverage_generation+1
-                     WHERE community_id=$1 AND scope_id=$2",
-                )
-                .bind(scope.community.as_uuid())
-                .bind(scope.id)
-                .bind(complete)
-                .execute(tx.conn())
-                .await?;
-            }
-            Ok(true)
-        }
+        } => set_coverage(tx, scope, current, generation, complete).await,
         SourceCommand::Reserve(reservation) => reserve(tx, scope, current, reservation).await,
         SourceCommand::Release(operation) => {
             let update = sqlx::query(
@@ -258,6 +255,37 @@ async fn apply_command(
         }
         SourceCommand::Enroll { .. } => Ok(false),
     }
+}
+
+async fn set_coverage(
+    tx: &mut CommunityTx,
+    scope: SourceScope,
+    current: ScopeState,
+    generation: i64,
+    complete: bool,
+) -> Result<bool> {
+    if current.coverage_generation != generation
+        || (complete && scope.epoch != Some(current.admission_epoch))
+    {
+        return Ok(false);
+    }
+    // The first coverage command after a rollback must open reconciliation.
+    // Changing the epoch invalidates both cached coverage commands and proofs.
+    let epoch = scope.epoch.unwrap_or(current.admission_epoch);
+    if (current.complete, current.admission_epoch) != (complete, epoch) {
+        sqlx::query(
+            "UPDATE artifact_source_scopes SET complete=$3,admission_epoch=$4,generation=generation+1,
+               coverage_generation=coverage_generation+1
+             WHERE community_id=$1 AND scope_id=$2",
+        )
+        .bind(scope.community.as_uuid())
+        .bind(scope.id)
+        .bind(complete)
+        .bind(epoch)
+        .execute(tx.conn())
+        .await?;
+    }
+    Ok(true)
 }
 
 async fn load_operation(
@@ -291,6 +319,9 @@ async fn reserve(
     let sweep = *mode == Mode::Sweep;
     if let Some(saved) = load_operation(tx.conn(), scope, *operation).await? {
         return Ok((saved.released, saved.sweep, &saved.resource) == (false, sweep, resource));
+    }
+    if !current.permits_new_admission(scope.epoch) {
+        return Ok(false);
     }
     if sweep && !inventory::proof_is_current(tx, scope, &current, &reservation).await? {
         return Ok(false);

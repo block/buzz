@@ -12,6 +12,7 @@ use nostr::{Event, PublicKey};
 use uuid::Uuid;
 
 const MAX_COMMAND_BYTES: usize = 4_096;
+const COMMAND_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(super) async fn accept(
     state: &AppState,
@@ -29,12 +30,13 @@ pub(super) async fn accept(
         owner: event.pubkey,
         channel,
         id: command.scope(),
+        epoch: state.config.artifact_source_epoch,
     };
     if scope.id.is_nil() {
         return Err(denied());
     }
     let action = parse_command(command, state, scope)?;
-    let _permit = match &action {
+    let permit = match &action {
         SourceCommand::Reserve(reservation) if reservation.mode == Mode::Sweep => {
             Some(SOURCE_WORK.try_acquire().map_err(|_| denied())?)
         }
@@ -46,12 +48,25 @@ pub(super) async fn accept(
             IngestError::Internal(_) => error,
             _ => denied(),
         })?;
-    let accepted = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        state.db.artifact_source_command(scope, action),
-    )
-    .await
-    .map_err(|_| IngestError::Internal("artifact source admission timed out".into()))?
+    let accepted = if let Some(permit) = permit {
+        let db = state.db.clone();
+        let worker = tokio::spawn(async move {
+            let _permit = permit;
+            db.artifact_source_command(scope, action).await
+        });
+        // Keep the work slot through transaction cleanup if the response is lost.
+        tokio::time::timeout(COMMAND_BUDGET, worker)
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(|error| IngestError::Internal(format!("artifact source worker: {error}")))?
+    } else {
+        tokio::time::timeout(
+            COMMAND_BUDGET,
+            state.db.artifact_source_command(scope, action),
+        )
+        .await
+        .map_err(|_| timed_out())?
+    }
     .map_err(|error| IngestError::Internal(format!("artifact source admission: {error}")))?;
     if !accepted {
         return Err(denied());
@@ -61,6 +76,10 @@ pub(super) async fn accept(
         accepted: true,
         message: String::new(),
     })
+}
+
+fn timed_out() -> IngestError {
+    IngestError::Internal("artifact source admission timed out".into())
 }
 
 fn command_channel(event: &Event) -> Result<Uuid, IngestError> {
@@ -98,7 +117,6 @@ fn parse_command(
             Ok(SourceCommand::Enroll {
                 namespace,
                 artifact_type,
-                allow_new: state.config.artifact_source_enabled,
             })
         }
         Command::Coverage {

@@ -103,6 +103,7 @@ impl Fixture {
                 &env,
                 source,
                 &self.relay,
+                None,
             )
             .await
             .unwrap()
@@ -585,6 +586,7 @@ async fn quiescing_community_rejects_artifact_at_admission_before_coordinate_loc
             &env,
             None,
             &f.relay,
+            None,
         ),
     )
     .await

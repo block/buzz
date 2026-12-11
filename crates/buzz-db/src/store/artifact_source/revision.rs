@@ -1,5 +1,5 @@
 //! Validate source membership under the same transaction as artifact CAS.
-use super::{has_blocking_binding, inventory, lock_writer, SourceScope};
+use super::{has_blocking_binding, inventory, lock_writer, ScopeState, SourceScope};
 use crate::{CommunityTx, Result};
 use buzz_core::{
     artifact::{self, ArtifactEnvelope, ArtifactOp},
@@ -24,6 +24,7 @@ pub(in crate::store) async fn admit_revision(
     event: &Event,
     env: &ArtifactEnvelope,
     declaration: Option<&Revision>,
+    epoch: Option<Uuid>,
 ) -> Result<bool> {
     let owner = event.pubkey;
     lock_writer(tx, owner, &env.artifact_type, false).await?;
@@ -45,6 +46,7 @@ pub(in crate::store) async fn admit_revision(
                     owner,
                     event_id: event.id.as_bytes(),
                     binding,
+                    epoch,
                 },
                 prior,
             )
@@ -69,6 +71,7 @@ struct Write<'a> {
     owner: PublicKey,
     event_id: &'a [u8],
     binding: &'a Binding,
+    epoch: Option<Uuid>,
 }
 
 struct BoundWrite<'a> {
@@ -90,6 +93,7 @@ impl<'a> BoundWrite<'a> {
             owner,
             event_id,
             binding,
+            epoch,
         } = write;
         let Ok(resource) = artifact::event_id(&binding.resource) else {
             return Ok(false);
@@ -101,8 +105,8 @@ impl<'a> BoundWrite<'a> {
             return Ok(false);
         }
         let community = tx.community();
-        let row: Option<(Uuid, bool)> = sqlx::query_as(
-            "SELECT channel_id,complete FROM artifact_source_scopes
+        let row = sqlx::query_as::<_, BoundScope>(
+            "SELECT channel_id,complete,coverage_generation,generation,admission_epoch FROM artifact_source_scopes
              WHERE community_id=$1 AND scope_id=$2 AND owner=$3 AND artifact_type=$4 FOR UPDATE",
         )
         .bind(community.as_uuid())
@@ -111,14 +115,15 @@ impl<'a> BoundWrite<'a> {
         .bind(&env.artifact_type)
         .fetch_optional(tx.conn())
         .await?;
-        let Some((channel, complete)) = row else {
+        let Some(BoundScope { channel_id, state }) = row else {
             return Ok(false);
         };
         let scope = SourceScope {
             community,
             owner,
-            channel,
+            channel: channel_id,
             id: binding.scope,
+            epoch,
         };
         let bound = Self {
             scope,
@@ -130,7 +135,10 @@ impl<'a> BoundWrite<'a> {
         if !bound.route_is_readable(tx, env.home).await? {
             return Ok(false);
         }
-        let transition = transition(env.op, binding, prior.as_ref(), complete);
+        let transition = transition(env.op, binding, prior.as_ref(), state.complete);
+        if matches!(transition, Admission::Dispatch(_)) && !state.permits_new_admission(epoch) {
+            return Ok(false);
+        }
         if !matches!(transition, Admission::Dispatch(_))
             && prior
                 .as_ref()
@@ -212,6 +220,13 @@ impl<'a> BoundWrite<'a> {
         .bind(self.scope.community.as_uuid()).bind(self.scope.id).execute(tx.conn()).await?;
         Ok(())
     }
+}
+
+#[derive(FromRow)]
+struct BoundScope {
+    channel_id: Uuid,
+    #[sqlx(flatten)]
+    state: ScopeState,
 }
 
 impl Membership {

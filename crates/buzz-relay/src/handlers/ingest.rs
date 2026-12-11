@@ -8240,6 +8240,7 @@ mod postgres_tests {
                     &env,
                     None,
                     &healthy.relay_keypair,
+                    None,
                 )
                 .await
                 .map_err(db_err)?;

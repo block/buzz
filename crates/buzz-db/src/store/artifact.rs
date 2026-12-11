@@ -112,6 +112,7 @@ impl Db {
         env: &ArtifactEnvelope,
         authorized_source: Option<Uuid>,
         relay_keys: &Keys,
+        source_epoch: Option<Uuid>,
     ) -> Result<ArtifactOutcome> {
         let (community, home) = scope.channel_key()?;
         if home != env.home {
@@ -205,7 +206,15 @@ impl Db {
             Ok(admission) => admission,
             Err(reason) => return Ok(ArtifactOutcome::Rejected(reason)),
         };
-        if !super::artifact_source::admit_revision(&mut tx, event, env, admission.as_ref()).await? {
+        if !super::artifact_source::admit_revision(
+            &mut tx,
+            event,
+            env,
+            admission.as_ref(),
+            source_epoch,
+        )
+        .await?
+        {
             return Ok(ArtifactOutcome::Conflict(
                 super::artifact_source::UNAVAILABLE,
             ));

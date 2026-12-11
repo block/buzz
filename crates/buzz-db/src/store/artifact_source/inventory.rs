@@ -1,12 +1,15 @@
 use super::{load_operation, load_scope, Reservation, ScopeState, SourceOperation, SourceScope};
-use crate::store::artifact_query::{push_channel_access, read_connection, read_snapshot};
+use crate::store::artifact_query::{
+    prepare_read_snapshot, push_channel_access, read_connection, read_snapshot,
+};
 use crate::{CommunityTx, Db, Result};
 use buzz_core::artifact_source::{
     Binding, Mode, MAX_INVENTORY, MAX_INVENTORY_BYTES, PROOF_SECONDS,
 };
 use serde::Serialize;
-use sqlx::{FromRow, PgConnection, Postgres, QueryBuilder};
+use sqlx::{FromRow, PgConnection, Postgres, QueryBuilder, Transaction};
 use std::collections::BTreeSet;
+use tokio::time::{timeout_at, Instant};
 use uuid::Uuid;
 
 const PAGE_ROWS: i64 = 100;
@@ -265,7 +268,7 @@ impl InventoryBuffer {
 }
 
 async fn refresh_access(
-    db: &Db,
+    conn: &mut PgConnection,
     scope: SourceScope,
     rows: &mut Vec<InventoryRow>,
 ) -> Result<Option<bool>> {
@@ -276,13 +279,17 @@ async fn refresh_access(
         .flat_map(|r| [r.home, r.channel])
         .chain([scope.channel])
         .collect();
-    let mut latest = read_connection(db).await?;
+    let mut latest = Transaction::begin(conn, None).await?;
+    sqlx::query("SET LOCAL statement_timeout='2s'")
+        .execute(&mut *latest)
+        .await?;
     let readable = readable_channels(
         &mut latest,
         scope,
         &channels.into_iter().collect::<Vec<_>>(),
     )
     .await?;
+    latest.commit().await?;
     if !readable.contains(&scope.channel) {
         return Ok(None);
     }
@@ -291,32 +298,49 @@ async fn refresh_access(
     Ok(Some(count == rows.len()))
 }
 
+async fn read_inventory(conn: &mut PgConnection, scope: SourceScope) -> Result<Option<Inventory>> {
+    let mut tx = Transaction::begin(&mut *conn, None).await?;
+    prepare_read_snapshot(&mut tx).await?;
+    let Some(current) = load_scope(&mut tx, scope, false).await? else {
+        return Ok(None);
+    };
+    if !can_read(&mut tx, scope, &[scope.channel]).await? {
+        return Ok(None);
+    }
+    let mut buffer = InventoryBuffer::default();
+    let accounted_for = scan(&mut tx, scope, |row| buffer.push(row)).await?;
+    tx.commit().await?;
+    let Some(visible) = refresh_access(conn, scope, &mut buffer.rows).await? else {
+        return Ok(None);
+    };
+    let complete = current.complete
+        && scope.epoch == Some(current.admission_epoch)
+        && accounted_for
+        && visible
+        && buffer.response_bytes <= MAX_INVENTORY_BYTES;
+    Ok(Some(Inventory {
+        complete_generation: complete.then_some(current.generation),
+        generation: current.coverage_generation,
+        rows: buffer.rows,
+    }))
+}
+
 impl Db {
-    /// Read one internally paged inventory. A partial HTTP response cannot
-    /// carry a usable terminal proof.
-    pub async fn artifact_source_inventory(&self, scope: SourceScope) -> Result<Option<Inventory>> {
-        let mut tx = read_snapshot(self).await?;
-        let Some(current) = load_scope(&mut tx, scope, false).await? else {
+    /// Read a bounded inventory and return its connection before releasing the work slot.
+    pub async fn artifact_source_inventory(
+        &self,
+        scope: SourceScope,
+        deadline: Instant,
+    ) -> Result<Option<Inventory>> {
+        let Ok(connection) = timeout_at(deadline, read_connection(self)).await else {
             return Ok(None);
         };
-        if !can_read(&mut tx, scope, &[scope.channel]).await? {
-            return Ok(None);
-        }
-        let mut buffer = InventoryBuffer::default();
-        let accounted_for = scan(&mut tx, scope, |row| buffer.push(row)).await?;
-        tx.commit().await?;
-        let Some(visible) = refresh_access(self, scope, &mut buffer.rows).await? else {
-            return Ok(None);
-        };
-        let complete = current.complete
-            && accounted_for
-            && visible
-            && buffer.response_bytes <= MAX_INVENTORY_BYTES;
-        Ok(Some(Inventory {
-            complete_generation: complete.then_some(current.generation),
-            generation: current.coverage_generation,
-            rows: buffer.rows,
-        }))
+        let mut connection = connection?;
+        let result = timeout_at(deadline, read_inventory(&mut connection, scope)).await;
+        // On interruption, SQLx has queued a rollback on this borrowed connection.
+        // Await its pool return so another scan cannot start while cleanup runs.
+        connection.return_to_pool().await;
+        result.unwrap_or(Ok(None))
     }
 
     /// Read the latest state of the specified operation under the owner's

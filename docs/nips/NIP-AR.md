@@ -407,9 +407,11 @@ The relay serializes dispatch and sweeps for that resource. It stores scope
 membership separately from the artifact home, so a move does not lose the binding.
 
 A relay advertises this extension as `artifacts.source.version = 1` in NIP-11,
-along with `command_kind`, `max_inventory`, `max_inventory_row_bytes`, and
-`proof_seconds`. Clients must require the extension before they send a guarded
-write. The authenticated relay host selects the community. The event signer
+along with `command_kind`, `enrollment_enabled`, `max_inventory`,
+`max_inventory_row_bytes`, and `proof_seconds`. Clients must require the
+extension before they send a guarded write. A relay in recovery mode advertises
+`enrollment_enabled: false`. Clients can still read and release held operations
+on existing scopes. The authenticated relay host selects the community. The event signer
 selects the owner. Hosts must grant automation access using runtime-issued
 installation provenance and bind the namespace to that grant. The relay cannot
 derive plugin provenance from a namespace string on its own.
@@ -446,19 +448,29 @@ artifact for every legacy worker, including workers that moved and dispatches
 that could still start. The relay cannot interpret the client's opaque history.
 Keep coverage incomplete when that history cannot be reconciled.
 
-Apply the schema before deploying the release. Keep `BUZZ_ARTIFACT_SOURCE_ENABLED`
-off while older relay writers or deletion executors can run. Upgrade every
+Apply the schema before deploying the release. Leave `BUZZ_ARTIFACT_SOURCE_EPOCH`
+unset while older relay writers or deletion executors can run. Upgrade every
 executor, including ad hoc drain jobs pinned to an older image, or suspend them
 and wait for in-flight work to finish. Drain older relay writers before enabling
-enrollment. Then set `BUZZ_ARTIFACT_SOURCE_ENABLED=true` on the serving relays and
-verify enrollment and deletion using a disposable community. Keep upgraded
-deletion executors in service on rollback while source records exist. Turning
-the flag off removes the NIP-11 advertisement and prevents new enrollments.
-Existing enrollments still enforce their guards and support recovery commands.
+enrollment. Set the same fresh UUID as `BUZZ_ARTIFACT_SOURCE_EPOCH` on all serving
+relays. Verify enrollment and deletion using a disposable community.
 
-The coverage command uses `generation` from an
-inventory read, even if that read is incomplete. Returning a scope to incomplete
-coverage preserves its fence and outstanding operations.
+Before rollback to a binary that does not enforce source admission, stop the
+source workflows and drain relays serving the old epoch. Leave the epoch unset
+on source-capable relays during rollback. They still enforce existing write
+guards and support recovery. Keep upgraded deletion executors in service while
+source records exist. Drain older writers before enabling source admission again
+and use a fresh epoch. Older writers can accept artifacts that the source index
+has never seen. Reusing the earlier epoch after rollback is unsafe.
+
+The coverage command uses `generation` from an inventory read, even if that read
+is incomplete. After an epoch change, first publish `complete: false` to open
+reconciliation under the new epoch. The relay preserves the scope's fence and
+held operations but refuses new reservations or worker admission. Reconcile
+legacy records and in-flight work, then read the new generation and publish
+`complete: true`. A delayed certification from before the epoch change cannot
+reopen admission. An initial enrollment still permits dispatch while its
+coverage is incomplete.
 
 ### Guard revisions
 

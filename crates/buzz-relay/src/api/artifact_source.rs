@@ -15,10 +15,11 @@ use std::time::Duration;
 const READ_BUDGET: Duration = Duration::from_secs(5);
 pub(crate) static SOURCE_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
-pub(crate) fn capability() -> Value {
+pub(crate) fn capability(enrollment_enabled: bool) -> Value {
     json!({
         "version": 1,
         "command_kind": KIND_ARTIFACT_SOURCE,
+        "enrollment_enabled": enrollment_enabled,
         "max_inventory": MAX_INVENTORY,
         "max_inventory_row_bytes": MAX_INVENTORY_BYTES,
         "proof_seconds": PROOF_SECONDS,
@@ -54,6 +55,7 @@ pub(super) async fn query(
         owner: *owner,
         id: canonical_uuid(scope).map_err(|_| invalid())?,
         channel: canonical_uuid(channel).map_err(|_| invalid())?,
+        epoch: state.config.artifact_source_epoch,
     };
     if let Some(operation) = object.get("operation") {
         let operation = operation
@@ -76,12 +78,17 @@ async fn inventory(
     state: &AppState,
     scope: SourceScope,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let Ok(_permit) = SOURCE_WORK.try_acquire() else {
+    let Ok(permit) = SOURCE_WORK.try_acquire() else {
         return Ok(incomplete());
     };
     let started_at = chrono::Utc::now().timestamp() as u64;
-    let result = tokio::time::timeout(READ_BUDGET, state.db.artifact_source_inventory(scope)).await;
-    let Ok(Ok(Some(inventory))) = result else {
+    let deadline = tokio::time::Instant::now() + READ_BUDGET;
+    let db = state.db.clone();
+    let worker = tokio::spawn(async move {
+        let _permit = permit;
+        db.artifact_source_inventory(scope, deadline).await
+    });
+    let Ok(Ok(Ok(Some(inventory)))) = tokio::time::timeout_at(deadline, worker).await else {
         return Ok(incomplete());
     };
     let Some(generation) = inventory.complete_generation else {

@@ -56,6 +56,7 @@ pub(crate) async fn accept(
             &env,
             source,
             &state.relay_keypair,
+            state.config.artifact_source_epoch,
         )
         .await
         .map_err(|e| IngestError::Internal(format!("artifact storage: {e}")))?;
