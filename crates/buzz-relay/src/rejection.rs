@@ -90,7 +90,7 @@ pub(crate) async fn enforce_ws_admission(
     if matches!(msg, ClientMessage::Event(event) if !buzz_core::kind::is_ephemeral(event.kind.as_u16() as u32))
     {
         let message_limit = if is_agent {
-            limits.agent_standard_messages_per_min
+            crate::admission::agent_tier::agent_messages_per_min(state, &pubkey).await
         } else {
             limits.human_messages_per_min
         };

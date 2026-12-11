@@ -254,3 +254,43 @@ async fn ephemeral_and_http_admission_still_fail_closed_when_redis_is_unavailabl
     );
     assert_metric(&recorder, "http", "unavailable", "api_calls", 1);
 }
+
+#[tokio::test]
+#[ignore = "requires explicit isolated BUZZ_TEST_REDIS_URL"]
+async fn an_agent_rate_tier_sets_its_message_limit_and_humans_ignore_it() {
+    use crate::admission::agent_tier::{self, AgentTier};
+
+    let mut state = state_with_limits(2, 3, 100).await;
+    let mut auth = state.auth.config().clone();
+    auth.rate_limits.agent_elevated_messages_per_min = 4;
+    auth.rate_limits.agent_platform_messages_per_min = 5;
+    state.auth = Arc::new(AuthService::new(auth));
+
+    // The limit each identity gets: standard agent, raised agents, and a human
+    // whose pubkey has a stored tier.
+    for (agent, tier, limit) in [
+        (true, AgentTier::Standard, 3),
+        (true, AgentTier::Elevated, 4),
+        (true, AgentTier::Platform, 5),
+        (false, AgentTier::Platform, 2),
+    ] {
+        let (conn, mut rx) = connection(agent);
+        agent_tier::set(&state.redis_pool, &pubkey(&conn), tier)
+            .await
+            .unwrap();
+        for _ in 0..limit {
+            assert!(enforce_ws_admission(&event(9), &conn, &state).await.is_ok());
+        }
+        let rejected = event(9);
+        assert!(
+            enforce_ws_admission(&rejected, &conn, &state)
+                .await
+                .is_err(),
+            "{tier:?} agent={agent} admitted more than {limit}"
+        );
+        assert_quota_frame(&read_frame(&mut rx), &rejected, 60);
+        agent_tier::set(&state.redis_pool, &pubkey(&conn), AgentTier::Standard)
+            .await
+            .unwrap();
+    }
+}

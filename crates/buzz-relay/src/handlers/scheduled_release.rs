@@ -1460,7 +1460,7 @@ async fn release_with_clock(
     // so `due_owner.is_some()` avoids querying `users` on every human release.
     let rates = &state.auth.config().rate_limits;
     let per_minute = if due_owner.is_some() {
-        rates.agent_standard_messages_per_min
+        crate::admission::agent_tier::agent_messages_per_min(state, &message.pubkey).await
     } else {
         rates.human_messages_per_min
     };

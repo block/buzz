@@ -597,10 +597,6 @@ fn rate_limit_config_from_env() -> Result<buzz_auth::RateLimitConfig, ConfigErro
             "BUZZ_RATE_LIMIT_AGENT_STANDARD_MESSAGES_PER_MIN",
             defaults.agent_standard_messages_per_min,
         )?,
-        agent_standard_api_calls_per_min: positive_u64_from_env(
-            "BUZZ_RATE_LIMIT_AGENT_STANDARD_API_CALLS_PER_MIN",
-            defaults.agent_standard_api_calls_per_min,
-        )?,
         agent_elevated_messages_per_min: positive_u64_from_env(
             "BUZZ_RATE_LIMIT_AGENT_ELEVATED_MESSAGES_PER_MIN",
             defaults.agent_elevated_messages_per_min,
