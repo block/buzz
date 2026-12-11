@@ -9,6 +9,7 @@ members = [
     "crates/buzz-webhook-gateway",
     "crates/buzz-db",
     "crates/buzz-migration-lint",
+    "crates/buzz-outbox",
     "crates/buzz-pubsub",
     "crates/buzz-auth",
     "crates/buzz-search",
@@ -90,7 +91,7 @@ thiserror = "2"
 anyhow    = "1"
 
 # Utilities
-uuid    = { version = "1", features = ["v4", "serde"] }
+uuid    = { version = "1", features = ["v4", "v7", "serde"] }
 chrono  = { version = "0.4", features = ["serde"] }
 httpdate = "1"
 
@@ -141,6 +142,7 @@ buzz-feature-flags = { path = "crates/buzz-feature-flags" }
 buzz-auth = { path = "crates/buzz-auth" }
 buzz-pubsub = { path = "crates/buzz-pubsub" }
 buzz-search = { path = "crates/buzz-search" }
+buzz-outbox = { path = "crates/buzz-outbox" }
 buzz-audit = { path = "crates/buzz-audit" }
 buzz-workflow = { path = "crates/buzz-workflow" }
 buzz-media = { path = "crates/buzz-media" }
@@ -153,17 +155,18 @@ buzz-datastore-tracing = { path = "crates/buzz-datastore-tracing" }
 lto = "thin"
 codegen-units = 4
 
-# CI profile — builds the relay for desktop e2e. Dependencies keep full
-# release optimization (warm from main's cache; they carry the runtime hot
-# path: tokio/sqlx/axum). Workspace crates build at opt-level 1 — enough for
-# stable e2e timing (PR #307 flakiness was opt-0 + debug-assertions) at
-# roughly half the codegen cost. Incremental stays disabled: rust-cache exports
-# CARGO_INCREMENTAL=0, and the CI compiler cache requires non-incremental units.
+# CI profile for the relay test binaries and nextest archives. Dependencies
+# keep full release optimization (warm from main's cache; they carry the
+# runtime hot path: tokio/sqlx/axum). Workspace crates build unoptimized: they
+# change on nearly every push, so their codegen is the critical path, and the
+# test timeouts tolerate it. Debug assertions stay off (inherited from
+# release). Incremental stays disabled: rust-cache exports CARGO_INCREMENTAL=0,
+# and the CI compiler cache requires non-incremental units.
 [profile.ci]
 inherits = "release"
 lto = false
 codegen-units = 16
-opt-level = 1
+opt-level = 0
 
 [profile.ci.package."*"]
 opt-level = 3

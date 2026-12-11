@@ -46,6 +46,9 @@
 //! values; it starts on the first read that allows indexing. A provider that
 //! panics leaves the settings last read in force for that pass, and a
 //! panic before any read leaves indexing paused.
+//!
+//! The lease holder also measures how long a sample of new messages takes to
+//! become searchable, refresh included (see the `visibility` module).
 
 mod prepare;
 
@@ -63,6 +66,12 @@ use tracing::{debug, error, info, warn};
 use crate::opensearch::{SearchIndex, BULK_TIMEOUT};
 use crate::SearchError;
 use buzz_core::CommunityId;
+
+mod visibility;
+
+pub use visibility::{
+    PROBE_DEADLINE, PROBE_SPACING, VISIBILITY_HISTOGRAM, VISIBILITY_PROBES_COUNTER,
+};
 
 /// Deployment-global advisory lock electing the indexing instance.
 const INDEXER_LOCK_KEY: i64 = 0x4255_5A5A_5345_4152;
@@ -286,18 +295,22 @@ enum PassOutcome {
 }
 
 /// Shared handle to the leader's session advisory lock so `pass()` and
-/// concurrent `drain_worker()` tasks can re-check liveness mid-pass.
+/// concurrent `drain_worker()` tasks can re-check liveness mid-pass. It also
+/// owns the lease holder's visibility probe, which stops with the lease.
 #[derive(Clone)]
 struct LeaseGuard {
     leader: Arc<tokio::sync::Mutex<buzz_db::SessionLeader>>,
     lost: Arc<AtomicBool>,
+    probe: Arc<visibility::ProbeSlot>,
 }
 
 impl LeaseGuard {
-    fn new(leader: buzz_db::SessionLeader) -> Self {
+    /// The lease `leader` holds, which owns `probe`.
+    fn new(leader: buzz_db::SessionLeader, probe: visibility::ProbeSlot) -> Self {
         Self {
             leader: Arc::new(tokio::sync::Mutex::new(leader)),
             lost: Arc::new(AtomicBool::new(false)),
+            probe: Arc::new(probe),
         }
     }
 
@@ -308,6 +321,9 @@ impl LeaseGuard {
         let live = self.leader.lock().await.is_live().await;
         if !live {
             self.lost.store(true, Ordering::Relaxed);
+            // The probe stops now, not when the pass ends, and no worker
+            // still running offers it another.
+            self.probe.close();
         }
         live
     }
@@ -375,6 +391,8 @@ pub struct Indexer {
     workers: usize,
     new_index_settle: Duration,
     pass_drain_budget: Duration,
+    probe_deadline: Duration,
+    probe_spacing: Duration,
     published_parked: Arc<Mutex<HashSet<CommunityId>>>,
     leading: Arc<AtomicBool>,
     flags: Option<IndexerFlags>,
@@ -397,6 +415,8 @@ impl Indexer {
             workers: 1,
             new_index_settle: NEW_INDEX_SETTLE,
             pass_drain_budget: PASS_DRAIN_BUDGET,
+            probe_deadline: PROBE_DEADLINE,
+            probe_spacing: PROBE_SPACING,
             published_parked: Arc::new(Mutex::new(HashSet::new())),
             leading: Arc::new(AtomicBool::new(false)),
             flags: None,
@@ -539,6 +559,21 @@ impl Indexer {
     /// after [`PASS_DRAIN_BUDGET`], and start the next pass.
     pub fn with_pass_drain_budget(mut self, budget: Duration) -> Self {
         self.pass_drain_budget = budget;
+        self
+    }
+
+    /// Give up a visibility probe after `deadline`, instead of after
+    /// [`PROBE_DEADLINE`]. For tests.
+    pub fn with_visibility_probe_deadline(mut self, deadline: Duration) -> Self {
+        self.probe_deadline = deadline;
+        self
+    }
+
+    /// Start visibility probes at least `spacing`, plus jitter, apart,
+    /// instead of [`PROBE_SPACING`]; zero lets a probe start as soon as the
+    /// last one ends. For tests.
+    pub fn with_visibility_probe_spacing(mut self, spacing: Duration) -> Self {
+        self.probe_spacing = spacing;
         self
     }
 
@@ -771,7 +806,14 @@ impl Indexer {
         };
         let mut report = DrainReport::default();
         let outcome = self
-            .apply_batch(batch, &mut report, None, &active_targets, building_backoff)
+            .apply_batch(
+                batch,
+                &mut report,
+                None,
+                &active_targets,
+                building_backoff,
+                None,
+            )
             .await;
         self.publish_parked_counts().await;
         match outcome? {
@@ -821,7 +863,14 @@ impl Indexer {
             };
             let community = batch.community();
             match self
-                .apply_batch(batch, report, Some(stop), &active_targets, building_backoff)
+                .apply_batch(
+                    batch,
+                    report,
+                    Some(stop),
+                    &active_targets,
+                    building_backoff,
+                    lease,
+                )
                 .await?
             {
                 BatchOutcome::Continue => {}
@@ -839,7 +888,9 @@ impl Indexer {
     /// within the batch's write budget), settle its outbox rows per
     /// generation (splitting on divergence, narrowing to newly writable
     /// generations, and clearing parked rows per generation), and update
-    /// metrics.
+    /// metrics. Under a `lease`, once the batch has committed, offer its
+    /// visibility probe the batch's first new message if the active
+    /// generation took it.
     async fn apply_batch(
         &self,
         batch: search_outbox::SearchOutboxBatch,
@@ -847,6 +898,7 @@ impl Indexer {
         stop: Option<&AtomicBool>,
         targets: &[Target],
         building_backoff: &BuildingBackoff,
+        lease: Option<&LeaseGuard>,
     ) -> Result<BatchOutcome, IndexerError> {
         let community = batch.community();
         if batch.is_empty() {
@@ -854,6 +906,9 @@ impl Indexer {
             return Ok(BatchOutcome::Continue);
         }
         let budget = write_budget(batch.idle_limit);
+        let probe = lease.map(|lease| &lease.probe);
+        let candidate = probe.and_then(|_| batch.new_messages().first().copied());
+        let mut sample = None;
 
         // One target's planned write and its result.
         struct TargetWriteResult {
@@ -1154,6 +1209,17 @@ impl Indexer {
                         metrics::counter!("buzz_search_index_version_conflicts_total")
                             .increment(outcome.conflicts as u64);
                     }
+                    if let Some(message) = candidate.filter(|message| {
+                        item.is_active
+                            && item.doc_ids.contains(&message.event_id)
+                            && !outcome.failed.contains(&message.event_id)
+                            && !outcome.rejected.contains(&message.event_id)
+                    }) {
+                        sample = targets
+                            .iter()
+                            .find(|t| t.generation.generation == item.generation)
+                            .map(|t| (t.index.clone(), item.generation, message));
+                    }
                     if outcome.throttled {
                         any_throttled = true;
                     } else if !outcome.failed.is_empty() {
@@ -1226,6 +1292,9 @@ impl Indexer {
         }
 
         batch.complete_for_generations(&gen_outcomes).await?;
+        if let (Some(probe), Some((index, generation, message))) = (probe, sample) {
+            probe.offer(index, generation, community, message);
+        }
         // Count the active generation only so throughput metrics do not double
         // while a building generation is dual-written.
         metrics::counter!("buzz_search_indexed_documents_total", "op" => "write")
@@ -1414,6 +1483,9 @@ impl Indexer {
             .ok_or_else(|| {
                 SearchError::Engine("no active search index generation prepared".into())
             })?;
+        // After a promote or replace, a probe of the old index measures an
+        // index searches no longer read.
+        lease.probe.keep_generation(active_generation);
         // Backfill the settled `building` generation when present; otherwise
         // `active`. If a `building` generation exists in Postgres but is still
         // settling (omitted from `targets`), `search_backfill::step`'s
@@ -1525,7 +1597,10 @@ impl Indexer {
                 match self.db.try_lock_session_leader(INDEXER_LOCK_KEY).await {
                     Ok(Some(acquired)) => {
                         info!("acquired the search indexer lease");
-                        leader = Some(LeaseGuard::new(acquired));
+                        leader = Some(LeaseGuard::new(
+                            acquired,
+                            visibility::ProbeSlot::new(self.probe_deadline, self.probe_spacing),
+                        ));
                         self.leading.store(true, Ordering::Relaxed);
                         settled.clear();
                         building_backoff.clear();
@@ -1557,6 +1632,8 @@ impl Indexer {
                     )
                     .await
                 } else {
+                    // A probe would record a sample the pause is not part of.
+                    guard.probe.abort();
                     self.publish_paused_gauges().await;
                     Ok(PassOutcome::Idle)
                 };
@@ -1651,6 +1728,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: "test-".into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let pool = SearchIndexerPool::connect(
@@ -1735,6 +1813,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: "unused-".into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let indexer = Indexer::new(Db::from_pool(pool), index).with_workers(4);

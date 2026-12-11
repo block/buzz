@@ -52,9 +52,20 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107, 0117, 20261209170202), operator-global NIP-FI disconnect
-    // tables indexed by 0117 (0114), and upload lease attribution (0111).
-    for version in [106, 107, 111, 114, 117, 20261209170202] {
+    // Tenant tables (0106, 0107, 0117, 20261209170202), operator-global NIP-FI
+    // disconnect tables indexed by 0117 (0114), upload lease attribution (0111),
+    // the outbox (20261209165600), and the delivery table drop (20261209173346;
+    // the tables' fence triggers go with them).
+    for version in [
+        106,
+        107,
+        111,
+        114,
+        117,
+        20261209165600,
+        20261209170202,
+        20261209173346,
+    ] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1575,13 +1586,19 @@ mod postgres_tests {
             "personal_read_frontiers",
             "event_mentions",
             "workflow_runs",
+            "workflow_approvals",
+            "scheduled_workflow_fires",
             "push_gateway_installations",
             "search_outbox",
             "search_backfill",
             "search_index_generations",
             "nip_fi_command_replays",
             "nip_fi_disconnects",
+            "outbox",
             "scheduled_sends",
+            "reactions",
+            "backfills",
+            "backfill_audit",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
@@ -1611,6 +1628,21 @@ mod postgres_tests {
             Vec::<String>::new(),
             "the migrations leave a trigger, function, rule or foreign key"
         );
+        // Migration 20261209173346 dropped the delivery enums, and schema/ declares none.
+        async fn delivery_types(pool: &PgPool) -> Vec<String> {
+            sqlx::query_scalar(
+                "SELECT t.typname::text FROM pg_type t \
+                 JOIN pg_namespace n ON n.oid = t.typnamespace \
+                 WHERE n.nspname = 'public' \
+                   AND t.typname IN ('delivery_method', 'subscription_status', 'pause_reason') \
+                 ORDER BY 1",
+            )
+            .fetch_all(pool)
+            .await
+            .expect("look up delivery enums")
+        }
+        assert_eq!(delivery_types(&desired).await, Vec::<String>::new());
+        assert_eq!(delivery_types(&migrated).await, Vec::<String>::new());
         async fn media_edit_index(pool: &PgPool) -> (String, String, String) {
             sqlx::query_as("SELECT pg_get_indexdef(indexrelid),indoption::text,pg_get_expr(indexprs,indrelid) FROM pg_index WHERE indexrelid='public.idx_events_media_edit_target'::regclass AND indisvalid AND indisready AND indislive")
                 .fetch_one(pool).await.expect("valid media edit index")
@@ -1765,6 +1797,8 @@ mod postgres_tests {
             "workflow_runs",
             "push_gateway_installations",
             "push_gateway_delegations",
+            "backfills",
+            "backfill_audit",
         ] {
             assert_eq!(
                 constraints(&desired, table).await,
@@ -1857,8 +1891,7 @@ mod postgres_tests {
         async fn catch_all_bounds(pool: &PgPool) -> Vec<(String, Option<String>)> {
             sqlx::query_as(
                 "SELECT relname::text, pg_get_expr(relpartbound, oid) FROM pg_class \
-                 WHERE relname IN ('events_p_future', 'delivery_log_p_future') \
-                 ORDER BY relname",
+                 WHERE relname = 'events_p_future'",
             )
             .fetch_all(pool)
             .await
@@ -1866,13 +1899,12 @@ mod postgres_tests {
         }
         let declared_bounds = catch_all_bounds(&pool).await;
         assert!(
-            declared_bounds.len() == 2 && declared_bounds.iter().all(|(_, bound)| bound.is_some()),
-            "reconcile did not attach both catch-alls: {declared_bounds:?}"
+            declared_bounds.len() == 1 && declared_bounds.iter().all(|(_, bound)| bound.is_some()),
+            "reconcile did not attach the catch-all: {declared_bounds:?}"
         );
 
         // The relay's default startup pass advances the `events` catch-all into
-        // dated monthlies schema/partitions/ does not declare. `delivery_log` is
-        // retired from partition management, so its catch-all stays as declared.
+        // dated monthlies schema/partitions/ does not declare.
         maintain_partitions(
             &pool,
             PARTITION_MANAGER_MONTHS_AHEAD,
@@ -1885,15 +1917,11 @@ mod postgres_tests {
         .expect("maintain partitions");
         let advanced_bounds = catch_all_bounds(&pool).await;
         assert!(
-            advanced_bounds.len() == 2 && advanced_bounds.iter().all(|(_, bound)| bound.is_some()),
-            "maintenance dropped or detached a catch-all: {advanced_bounds:?}"
+            advanced_bounds.len() == 1 && advanced_bounds.iter().all(|(_, bound)| bound.is_some()),
+            "maintenance dropped or detached the catch-all: {advanced_bounds:?}"
         );
         for (declared, advanced) in declared_bounds.iter().zip(&advanced_bounds) {
-            if declared.0 == "events_p_future" {
-                assert_ne!(declared, advanced, "catch-all did not advance");
-            } else {
-                assert_eq!(declared, advanced, "retired table was partition-managed");
-            }
+            assert_ne!(declared, advanced, "catch-all did not advance");
         }
         let children: Vec<(String, String)> = sqlx::query_as(
             "SELECT p.relname::text, c.relname::text FROM pg_inherits i \
@@ -1911,10 +1939,7 @@ mod postgres_tests {
                 child.starts_with(&format!("{parent}_p2")) && !declared.contains(child)
             })
             .collect();
-        for (catch_all, bound) in declared_bounds
-            .iter()
-            .filter(|(catch_all, _)| catch_all == "events_p_future")
-        {
+        for (catch_all, bound) in &declared_bounds {
             // The first month the declared catch-all served, from its
             // `FOR VALUES FROM ('YYYY-MM-01 ...')` lower bound.
             let parent = catch_all
@@ -2657,7 +2682,8 @@ mod postgres_tests {
             .to_string()
             .contains("migration 0111"));
         // Deletion needs every tenant table this binary purges, and tables
-        // added after the retirement are not there yet.
+        // added after the retirement are not there yet. The delivery tables
+        // that 20261209173346 drops are still there and no longer listed.
         let drift = store
             .validate_catalog()
             .await
@@ -2665,7 +2691,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,git_grants,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
+                "(missing=channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2718,7 +2744,8 @@ mod postgres_tests {
             .to_string()
             .contains("migration 0111"));
         // Deletion needs every tenant table this binary purges, and tables
-        // added after the retirement are not there yet.
+        // added after the retirement are not there yet. The delivery tables
+        // that 20261209173346 drops are still there and no longer listed.
         let drift = store
             .validate_catalog()
             .await
@@ -2726,7 +2753,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,git_grants,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
+                "(missing=channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );
@@ -2757,6 +2784,67 @@ mod postgres_tests {
             .contains("migration 0111"));
         run_migrations_through(&pool, 111).await.unwrap();
         store.validate_serving_catalog().await.unwrap();
+    }
+
+    /// 20261209173346 drops the delivery tables and their types with lock budgets and
+    /// without `CASCADE`, so an unexpected dependent fails the migration.
+    #[test]
+    fn migration_drops_delivery_tables_without_cascade() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 20261209173346)
+            .expect("migration 20261209173346 is embedded");
+        assert_eq!(migration.description, "drop delivery tables");
+        let sql = normalize_sql(migration.sql.as_ref());
+        assert!(sql.contains("set local lock_timeout = '300ms';"), "{sql}");
+        for statement in [
+            "drop table if exists delivery_log;",
+            "drop table if exists subscriptions;",
+            "drop type if exists delivery_method;",
+            "drop type if exists subscription_status;",
+            "drop type if exists pause_reason;",
+        ] {
+            assert!(sql.contains(statement), "{statement}");
+        }
+        assert!(!sql.contains("cascade"), "{sql}");
+    }
+
+    /// Migration 20261209173346 discards any rows in the delivery tables. No Buzz
+    /// release ever wrote them, but an operator copy (for example one made by
+    /// the legacy cutover script) may hold rows. The drop must not depend on
+    /// the tables being empty.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn migration_drops_populated_delivery_tables() {
+        let pool = connect_test_pool().await;
+        reset_public_schema(&pool).await;
+        run_migrations_through(&pool, 126)
+            .await
+            .expect("apply migrations through 0126");
+        let community = uuid::Uuid::new_v4();
+        for statement in [
+            "INSERT INTO subscriptions (community_id, id, owner_pubkey) \
+             VALUES ($1, 'legacy', decode(repeat('51', 32), 'hex'))",
+            "INSERT INTO delivery_log (community_id, subscription_id) VALUES ($1, 'legacy')",
+        ] {
+            sqlx::query(statement)
+                .bind(community)
+                .execute(&pool)
+                .await
+                .expect("seed delivery table");
+        }
+        run_migrations(&pool).await.expect("apply 20261209173346");
+        let present: (bool, bool, bool, bool, bool) = sqlx::query_as(
+            "SELECT to_regclass('delivery_log') IS NOT NULL, \
+             to_regclass('subscriptions') IS NOT NULL, \
+             to_regtype('delivery_method') IS NOT NULL, \
+             to_regtype('subscription_status') IS NOT NULL, \
+             to_regtype('pause_reason') IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("look up dropped objects");
+        assert_eq!(present, (false, false, false, false, false));
     }
 
     /// 0112 verifies a concurrently prebuilt revoked-invite index instead of

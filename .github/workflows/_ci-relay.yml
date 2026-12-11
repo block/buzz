@@ -21,11 +21,15 @@ on:
 env:
   CARGO_TERM_COLOR: always
   BUZZ_TEST_POSTGRES_PASSWORD: buzz_dev
+  # Unoptimized workspace code keeps larger futures on the stack; the default
+  # 2 MiB test thread overflows in the deepest relay handler tests.
+  RUST_MIN_STACK: "8388608"
 
 jobs:
-  # The relay binaries and the backend nextest archive compile independently,
-  # so they build in parallel; consumers download every relay-test-artifacts-*
-  # artifact into target/ci. PostgreSQL Tests builds its own archive.
+  # The relay binaries and the shared nextest archive compile independently,
+  # so they build in parallel. The archive holds the PostgreSQL, backend
+  # integration and relay e2e tests, so buzz-relay compiles for tests once;
+  # every consumer downloads what it needs into target/ci.
   relay-test-artifacts:
     name: Relay Test Artifacts (${{ matrix.artifact }})
     runs-on: ubuntu-26.04
@@ -39,13 +43,16 @@ jobs:
             paths: |
               target/ci/buzz-relay
               target/ci/git-credential-nostr
-          - artifact: backend-integration-tests
-            paths: target/ci/backend-integration-tests.tar.zst
+          - artifact: test-archive
+            paths: target/ci/test-archive.tar.zst
     permissions:
       contents: read
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_RW_MODE: ${{ github.event_name == 'push' && 'READ_WRITE' || 'READ_ONLY' }}
+      # The default 600 s idle timeout stops the server mid-build: one crate's
+      # compile sends it no requests for longer than that.
+      SCCACHE_IDLE_TIMEOUT: "0"
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: $/.github/actions/setup
@@ -58,17 +65,17 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ matrix.paths }}
-          key: relay-artifacts-${{ matrix.artifact }}-${{ runner.os }}-${{ hashFiles('crates/**', 'migrations/**', 'Dockerfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', '.config/nextest.toml', '.github/workflows/ci.yml', '.github/workflows/_ci-*.yml') }}
+          key: relay-artifacts-${{ matrix.artifact }}-${{ runner.os }}-${{ hashFiles('crates/**', 'migrations/**', 'Dockerfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', '.config/nextest.toml', 'scripts/postgres-test-packages.sh', 'scripts/check-postgres-test-discovery.py', '.github/workflows/ci.yml', '.github/workflows/_ci-*.yml') }}
       - uses: rui314/setup-mold@7e4f20ad28a2e8ca6fd0892ccf72e2abb706b9c3 # v1
         if: steps.relay-artifacts-cache.outputs.cache-hit != 'true'
-      # Every lane restores the shared Rust cache; only PostgreSQL Tests, which
-      # compiles the widest test graph, writes it, so a narrower lane cannot
+      # Both entries restore the shared Rust cache; only the test archive, which
+      # compiles the widest graph, writes it, so the narrower relay build cannot
       # save its smaller target dir under the same key.
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         if: steps.relay-artifacts-cache.outputs.cache-hit != 'true'
         with:
           shared-key: relay-test-artifacts
-          save-if: false
+          save-if: ${{ github.event_name == 'push' && matrix.artifact == 'test-archive' }}
       # Cache rustc outputs for unchanged workspace crates. Trusted pushes write;
       # pull requests and merge-queue runs only read.
       - name: Set up sccache
@@ -101,26 +108,29 @@ jobs:
         env:
           RUSTC_WRAPPER: ${{ steps.sccache.outputs.wrapper }}
         run: cargo build --profile ci -p buzz-relay -p git-credential-nostr
-      - name: Build backend integration test archive
-        if: steps.relay-artifacts-cache.outputs.cache-hit != 'true' && matrix.artifact == 'backend-integration-tests'
+      - name: Build test archive
+        if: steps.relay-artifacts-cache.outputs.cache-hit != 'true' && matrix.artifact == 'test-archive'
         env:
           RUSTC_WRAPPER: ${{ steps.sccache.outputs.wrapper }}
         run: |
+          package_args=()
+          while IFS= read -r package; do
+            package_args+=(-p "$package")
+          done < <(scripts/postgres-test-packages.sh)
+          if [[ "${#package_args[@]}" -eq 0 ]]; then
+            echo "no PostgreSQL test packages were discovered" >&2
+            exit 1
+          fi
+          # Backend Integration and Relay E2E also need these packages' tests.
           cargo nextest archive \
             --cargo-profile ci \
-            -p buzz-db \
-            -p buzz-deletion \
+            "${package_args[@]}" \
             -p buzz-pubsub \
-            -p buzz-relay \
             -p buzz-relay-mesh \
             -p buzz-test-client \
             --lib \
-            --test e2e_event_reminder \
-            --test e2e_author_only_deletion \
-            --test e2e_existence_oracle \
-            --test e2e_channel_pins \
-            --test e2e_human_edit_agent_content \
-            --archive-file target/ci/backend-integration-tests.tar.zst
+            --tests \
+            --archive-file target/ci/test-archive.tar.zst
       - name: Save relay artifacts cache
         # PR-scoped exact-source entries cannot warm main or other PRs and churn
         # the shared cache pool. sccache provides read-only PR reuse instead.
@@ -128,7 +138,7 @@ jobs:
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ matrix.paths }}
-          key: relay-artifacts-${{ matrix.artifact }}-${{ runner.os }}-${{ hashFiles('crates/**', 'migrations/**', 'Dockerfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', '.config/nextest.toml', '.github/workflows/ci.yml', '.github/workflows/_ci-*.yml') }}
+          key: relay-artifacts-${{ matrix.artifact }}-${{ runner.os }}-${{ hashFiles('crates/**', 'migrations/**', 'Dockerfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', '.config/nextest.toml', 'scripts/postgres-test-packages.sh', 'scripts/check-postgres-test-discovery.py', '.github/workflows/ci.yml', '.github/workflows/_ci-*.yml') }}
       - name: Upload relay artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -137,18 +147,16 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Builds its own archive instead of waiting for Relay Test Artifacts, and
-  # splits the tests across two runners. Each partition compiles the same
-  # archive from the shared caches, then runs half of it.
+  # Runs a quarter of the shared test archive on each of four runners.
   postgres-tests:
-    name: PostgreSQL Tests (${{ matrix.partition }}/2)
+    name: PostgreSQL Tests (${{ matrix.partition }}/4)
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     if: inputs.lane == 'postgres' && (github.event_name == 'push' || inputs.rust)
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2]
+        partition: [1, 2, 3, 4]
     permissions:
       contents: read
     services:
@@ -185,8 +193,6 @@ jobs:
       PGSCHEMA_PLAN_USER: buzz
       PGSCHEMA_PLAN_PASSWORD: buzz_dev
       BUZZ_TEST_OPENSEARCH_URL: http://localhost:9200
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_GHA_RW_MODE: ${{ github.event_name == 'push' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       # Started without waiting, so its boot overlaps the setup steps below.
       # Not a service container: those block the job until they are healthy.
@@ -197,7 +203,7 @@ jobs:
             --env DISABLE_SECURITY_PLUGIN=true \
             --env DISABLE_INSTALL_DEMO_CONFIG=true \
             --env OPENSEARCH_JAVA_OPTS="-Xms512m -Xmx512m" \
-            opensearchproject/opensearch:2.19.3@sha256:e96cc6ae1500a073d973c0906f30f7cf4d9c461f32f855f9242a2da933660cdd
+            opensearchproject/opensearch:3.7.0@sha256:44ba7ea58a319adf61c33ab16873f9ef5dbb30b291a832d375172f0b2d24e3c9
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: $/.github/actions/setup
       # pgschema has no --version; --help exits 0 once Hermit has fetched it.
@@ -222,49 +228,11 @@ jobs:
         uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
         with:
           tool: cargo-nextest@0.9.136
-      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - name: Download test archive
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          shared-key: relay-test-artifacts
-          save-if: ${{ github.event_name == 'push' && matrix.partition == 1 }}
-      # Cache rustc outputs for unchanged workspace crates. Trusted pushes write;
-      # pull requests and merge-queue runs only read.
-      - name: Set up sccache
-        uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.16.0
-      # The sccache server checks its GHA cache storage at startup and refuses to
-      # start when that fails (egress over the account limit, a failed read),
-      # which used to fail cargo's first `sccache rustc -vV` and the build.
-      # SCCACHE_IGNORE_SERVER_IO_ERROR doesn't cover startup in v0.16.0, so start
-      # it here and build with plain rustc if it won't start.
-      - name: Start sccache
-        id: sccache
-        run: |
-          if sccache --start-server; then
-            echo "wrapper=sccache" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::sccache did not start; building without it"
-            echo "wrapper=" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Build PostgreSQL test archive
-        env:
-          RUSTC_WRAPPER: ${{ steps.sccache.outputs.wrapper }}
-        run: |
-          postgres_package_args=()
-          while IFS= read -r package; do
-            postgres_package_args+=(-p "$package")
-          done < <(scripts/postgres-test-packages.sh)
-          if [[ "${#postgres_package_args[@]}" -eq 0 ]]; then
-            echo "no PostgreSQL test packages were discovered" >&2
-            exit 1
-          fi
-          cargo nextest archive \
-            --cargo-profile ci \
-            "${postgres_package_args[@]}" \
-            --lib \
-            --tests \
-            --archive-file target/ci/postgres-tests.tar.zst
+          name: relay-test-artifacts-test-archive
+          path: target/ci
       - name: Wait for OpenSearch
         run: |
           for _ in $(seq 1 60); do
@@ -281,8 +249,8 @@ jobs:
           PGPASSWORD: ${{ env.BUZZ_TEST_POSTGRES_PASSWORD }}
         run: |
           scripts/postgres-test-run.sh \
-            --archive-file target/ci/postgres-tests.tar.zst \
-            --partition count:${{ matrix.partition }}/2
+            --archive-file target/ci/test-archive.tar.zst \
+            --partition count:${{ matrix.partition }}/4
 
   backend-integration:
     name: Backend Integration (relay e2e)
@@ -383,7 +351,7 @@ jobs:
           BUZZ_TEST_S3_BUCKET: buzz-media
         run: |
           cargo nextest run \
-            --archive-file target/ci/backend-integration-tests.tar.zst \
+            --archive-file target/ci/test-archive.tar.zst \
             -E 'package(buzz-relay) and test(/api::git::settings::tests::external_infra::/)' \
             --run-ignored ignored-only
       - name: Admin attachment access-log regression
@@ -395,7 +363,7 @@ jobs:
           BUZZ_S3_BUCKET: buzz-media
         run: |
           cargo nextest run \
-            --archive-file target/ci/backend-integration-tests.tar.zst \
+            --archive-file target/ci/test-archive.tar.zst \
             -E 'package(buzz-relay) and test(/api::admin::postgres_tests::external_infra_minio_tests::/)' \
             --run-ignored ignored-only
       - name: Community deletion executor regressions
@@ -411,7 +379,7 @@ jobs:
           BUZZ_TEST_S3_BUCKET: buzz-media
         run: |
           cargo nextest run \
-            --archive-file target/ci/backend-integration-tests.tar.zst \
+            --archive-file target/ci/test-archive.tar.zst \
             -E 'package(buzz-deletion) and test(/^postgres_tests::external_infra_s3_tests::/)' \
             --run-ignored ignored-only
       - name: Media thumbnail regeneration regressions
@@ -423,7 +391,7 @@ jobs:
           BUZZ_S3_BUCKET: buzz-media
         run: |
           cargo nextest run \
-            --archive-file target/ci/backend-integration-tests.tar.zst \
+            --archive-file target/ci/test-archive.tar.zst \
             -E 'package(buzz-relay) and test(/^api::media::tests::postgres_tests::external_infra_minio_tests::/)' \
             --run-ignored ignored-only \
             --test-threads 1
@@ -432,7 +400,7 @@ jobs:
           BUZZ_TEST_REDIS_URL: redis://localhost:6379
         run: |
           cargo nextest run \
-            --archive-file target/ci/backend-integration-tests.tar.zst \
+            --archive-file target/ci/test-archive.tar.zst \
             -E 'package(buzz-relay) and (test(/^rejection::/) or test(/^admission::/))' \
             --run-ignored all
       - name: Mesh ready-registry index regressions
@@ -440,14 +408,14 @@ jobs:
           BUZZ_TEST_REDIS_URL: redis://localhost:6379
         run: |
           cargo nextest run \
-            --archive-file target/ci/backend-integration-tests.tar.zst \
+            --archive-file target/ci/test-archive.tar.zst \
             -E 'package(buzz-relay-mesh) and test(/^registry::tests::external_infra_redis::/)' \
             --run-ignored ignored-only
       - name: Pubsub subscriber reconciliation regression
         # Runs the live Redis subscriber; the test dials redis://127.0.0.1:6379.
         run: |
           cargo nextest run \
-            --archive-file target/ci/backend-integration-tests.tar.zst \
+            --archive-file target/ci/test-archive.tar.zst \
             -E 'package(buzz-pubsub) and test(=tests::live_subscriber_recovers_a_dropped_subscribe_hint)' \
             --run-ignored ignored-only
       - name: Workflow message provenance unit tests
@@ -456,7 +424,7 @@ jobs:
         # lane; keep the pure provenance cases covered here without duplication.
         run: |
           cargo nextest run \
-            --archive-file target/ci/backend-integration-tests.tar.zst \
+            --archive-file target/ci/test-archive.tar.zst \
             -E 'package(buzz-relay) and test(/workflow_sink/)'
       - name: Start relay
         run: |
@@ -493,7 +461,7 @@ jobs:
         # by the buzz-db migration.rs unit tests, not this suite.
         run: |
           cargo nextest run \
-            --archive-file target/ci/backend-integration-tests.tar.zst \
+            --archive-file target/ci/test-archive.tar.zst \
             -E 'binary(e2e_event_reminder) | binary(e2e_author_only_deletion) | binary(e2e_existence_oracle) | binary(e2e_channel_pins)' \
             --run-ignored ignored-only
         env:
@@ -506,7 +474,7 @@ jobs:
         # older ownership cases are not part of this lane.
         run: |
           cargo nextest run \
-            --archive-file target/ci/backend-integration-tests.tar.zst \
+            --archive-file target/ci/test-archive.tar.zst \
             -E 'binary(e2e_human_edit_agent_content) and test(/^edit_(requires_|with_one_target_)/)' \
             --run-ignored ignored-only
         env:
@@ -529,12 +497,13 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: $/.github/actions/setup
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
         with:
-          save-if: ${{ github.event_name != 'pull_request' }}
-      # Reuse the relay + git-credential-nostr built by Relay Test Artifacts
-      # instead of compiling them a second time.
-      - name: Download relay binary
+          tool: cargo-nextest@0.9.136
+      # Reuse the relay, git-credential-nostr and test archive built by Relay
+      # Test Artifacts instead of compiling them a second time.
+      - name: Download relay artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: relay-test-artifacts-*
@@ -548,18 +517,11 @@ jobs:
           ./scripts/start-relay-for-tests.sh --no-build
       - name: Relay E2E tests
         run: |
-          cargo test -p buzz-test-client --test e2e_persona --test e2e_team_catalog --test e2e_nostr_interop --test e2e_thread_roots --test e2e_project --test e2e_acceptance -- --ignored --nocapture
-          cargo test -p buzz-test-client --test e2e_relay invite -- --ignored --nocapture
-          cargo test -p buzz-test-client --test e2e_relay nip43_membership_snapshots_are_rejected -- --ignored --nocapture
-          cargo test -p buzz-test-client --test e2e_relay nip_ia_archive_snapshots_are_rejected -- --ignored --nocapture
-          cargo test -p buzz-test-client --test e2e_relay nip29_departure_wire -- --ignored --nocapture
-          cargo test -p buzz-test-client --test e2e_relay nip29_batch_put_user_wire -- --ignored --nocapture
-          cargo test -p buzz-test-client --test e2e_relay nip29_announce_channel_wire -- --ignored --nocapture
-          cargo test -p buzz-test-client --test e2e_relay nip29_unlisted_channel_wire -- --ignored --nocapture
-          cargo test -p buzz-test-client --test e2e_relay nip29_solo_share_and_convert_wire -- --ignored --nocapture
-          cargo test -p buzz-test-client --test e2e_relay nip29_member_raises_guest_agent -- --ignored --nocapture
-          cargo test -p buzz-test-client --test e2e_relay nip29_guest_is_read_only_in_normal_channel -- --ignored --nocapture
-          cargo test -p buzz-test-client --test e2e_relay nip29_relay_rejects_role_change_by_unprivileged_actor -- --ignored --nocapture
+          cargo nextest run \
+            --archive-file target/ci/test-archive.tar.zst \
+            -E 'binary(e2e_persona) | binary(e2e_team_catalog) | binary(e2e_nostr_interop) | binary(e2e_thread_roots) | binary(e2e_project) | binary(e2e_acceptance) | (binary(e2e_relay) & (test(invite) | test(nip43_membership_snapshots_are_rejected) | test(nip_ia_archive_snapshots_are_rejected) | test(nip29_departure_wire) | test(nip29_batch_put_user_wire) | test(nip29_announce_channel_wire) | test(nip29_unlisted_channel_wire) | test(nip29_solo_share_and_convert_wire) | test(nip29_member_raises_guest_agent) | test(nip29_guest_is_read_only_in_normal_channel) | test(nip29_relay_rejects_role_change_by_unprivileged_actor) | test(nip29_writer_role_wire)))' \
+            --run-ignored ignored-only \
+            --no-fail-fast
         env:
           RELAY_URL: ws://localhost:3000
           GIT_CREDENTIAL_NOSTR_BIN: ${{ github.workspace }}/target/ci/git-credential-nostr
@@ -569,10 +531,12 @@ jobs:
         # hash-scoped tokens. They were #[ignore]d and selected by no CI job, so
         # the lane never ran; select it here, where MinIO and the seeded
         # 'localhost:3000' community already exist.
-        # --no-fail-fast: without it cargo stops after the first failing binary,
-        # so one broken case hides every later binary's result.
         run: |
-          cargo test -p buzz-test-client --no-fail-fast --test e2e_media --test e2e_media_extended --test e2e_media_video -- --ignored --nocapture
+          cargo nextest run \
+            --archive-file target/ci/test-archive.tar.zst \
+            -E 'binary(e2e_media) | binary(e2e_media_extended) | binary(e2e_media_video)' \
+            --run-ignored ignored-only \
+            --no-fail-fast
         env:
           RELAY_URL: ws://localhost:3000
           RELAY_HTTP_URL: http://localhost:3000

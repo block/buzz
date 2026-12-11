@@ -308,10 +308,10 @@ async fn plan(
             let scrub = needed.contains(&id)
                 || crate::pins::keeps_replay_record(event.kind, event.created_at, now);
             scrubbed_events += usize::from(scrub);
-            output
-                .repairs
-                .push(json!({"event_id": id, "channel_id": event.channel_id,
-                "metadata": metadata.get(&id), "action": "preserve ancestry and update counts"}));
+            output.repairs.push(
+                json!({"event_id": id, "channel_id": crate::channel_from_db(event.channel_id),
+                "metadata": metadata.get(&id), "action": "preserve ancestry and update counts"}),
+            );
             output.add(
                 "events",
                 json!({"id": id, "created_at": event.created_at}),
@@ -386,3 +386,6 @@ mod search_postgres_tests;
 
 #[cfg(test)]
 mod activity_postgres_tests;
+
+#[cfg(test)]
+mod parent_locks_postgres_tests;

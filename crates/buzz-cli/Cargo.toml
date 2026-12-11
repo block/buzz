@@ -24,6 +24,8 @@ reqwest = { workspace = true, features = ["json"] }
 
 # Async runtime — tokio macros + multi-thread for reqwest
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# Bounded concurrent relay reads
+futures-util = { workspace = true }
 
 # Serialization — JSON body building and response passthrough
 serde = { workspace = true }
@@ -104,6 +106,5 @@ tempfile = "3"
 axum = { workspace = true }
 # A raw WebSocket relay for NIP-FI close-classification tests
 tokio-tungstenite = { workspace = true }
-futures-util = { workspace = true }
 # `test-util` enables paused-time control for deterministic timeout tests
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

@@ -35,6 +35,8 @@ metrics     = { workspace = true }
 [dev-dependencies]
 # Shared SQL text helpers for the migration tests; the crate has no dependencies.
 buzz-migration-lint = { workspace = true }
+# The source scan the control-plane guard test shares with the scope lint.
+buzz-scope-lint = { path = "../buzz-scope-lint" }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
 metrics-util = { workspace = true }

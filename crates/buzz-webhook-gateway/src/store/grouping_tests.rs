@@ -95,10 +95,10 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
     assert_eq!(reclaimed.len(), roots.len());
     let accepted = |id| ForwardOutcome::Accepted { event_id: id };
     for old in &roots {
-        store
+        assert!(!store
             .complete_message(old, accepted("stale".into()), later)
             .await
-            .unwrap();
+            .unwrap());
     }
     assert!(claim(later).await.unwrap().is_empty());
     let signer: Arc<dyn NostrSigner> = Arc::new(Keys::generate());
@@ -114,10 +114,10 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
             (root.key.integration_id, root.channel_id),
             event.id.to_hex(),
         );
-        store
+        assert!(store
             .complete_message(&root, accepted(event.id.to_hex()), later)
             .await
-            .unwrap();
+            .unwrap());
     }
     let replies = store
         .claim_due_messages(later, TimeDelta::seconds(2), 32)
@@ -178,6 +178,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
                     event_id: Some(event.id.to_hex()),
                     error: "lost acknowledgement".into(),
                     next_attempt_at: retry_at,
+                    renew_join: false,
                 },
                 next,
             )

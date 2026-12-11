@@ -69,10 +69,11 @@ pub mod datastore_span;
 #[cfg(test)]
 mod test_support;
 
+pub(crate) use runtime::channel_less_sql;
 pub use runtime::{
-    migration, replica_fence, ColdStartError, CommunityTx, Db, DbConfig, DbConnectionOutcome,
-    DbConnectionStep, DbPoolRole, DbPoolStats, DbReadinessOutcome, ReadSession, Scope,
-    SessionIdentity, WriteScope, HOME_CHANNEL_ID,
+    channel_from_db, migration, replica_fence, ColdStartError, CommunityTx, ControlPlane, Db,
+    DbConfig, DbConnectionOutcome, DbConnectionStep, DbPoolRole, DbPoolStats, DbReadinessOutcome,
+    ReadSession, Scope, SessionIdentity, WriteScope, HOME_CHANNEL_ID,
 };
 
 /// Valid low-cardinality `(pool_role, operation)` pairs for pool-acquisition telemetry.
@@ -105,10 +106,10 @@ pub(crate) use runtime::{
 };
 pub use store::{
     activity, admin_moderation, allowlist, api_token, archived_identities, artifact, artifact_sync,
-    audit, audit_log, channel, channel_members, community, community_auth, deletion, dm,
+    audit, audit_log, backfill, channel, channel_members, community, community_auth, deletion, dm,
     entity_deletion, event, feed, git_evidence, git_grants, git_land, git_receipts, git_repo,
     git_visibility, governance, group_discovery, leader_lock, media, media_backfill,
-    membership_snapshot, moderation, nip_fi_binding, nip_fi_disconnect, operator_listener,
+    membership_snapshot, moderation, nip_fi_binding, nip_fi_disconnect, operator_listener, outbox,
     partition, personal_read, pins, product_feedback, push, reaction, read_state,
     relay_admin_actions, relay_invite, relay_members, relay_operators, reminder, replaceable,
     scheduled_send, search, search_backfill, search_index, search_outbox, storage_accounting,

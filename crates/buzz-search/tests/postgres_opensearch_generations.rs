@@ -19,10 +19,10 @@ use std::time::Duration;
 use buzz_db::{search_outbox, Db, Scope};
 use buzz_search::generations::{self, GenerationError, Retired};
 use buzz_search::indexer::{Indexer, UNAVAILABLE_GAUGE};
-use buzz_search::opensearch::{OpenSearchConfig, SearchIndex, MAPPING_VERSION};
+use buzz_search::opensearch::{IndexSettings, OpenSearchConfig, SearchIndex, MAPPING_VERSION};
 use buzz_search::SearchService;
 use nostr::Keys;
-use opensearch::indices::IndicesCreateParts;
+use opensearch::indices::{IndicesCreateParts, IndicesGetSettingsParts};
 use uuid::Uuid;
 
 use opensearch_support::{
@@ -34,8 +34,8 @@ use opensearch_support::{
 /// A relay neither adopts, writes into nor searches the index behind the
 /// alias when it has a mapping version the relay does not support: `ensure`,
 /// which the indexer runs before every pass, refuses it and names the fix,
-/// and a search fails. Once that index is deleted, `ensure` creates this
-/// version's and indexing resumes.
+/// and a search fails. Once that index is deleted, `ensure` creates the
+/// configured one and indexing resumes.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn an_unsupported_mapping_version_behind_the_alias_is_refused() {
@@ -65,6 +65,7 @@ async fn an_unsupported_mapping_version_behind_the_alias_is_refused() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix.clone(),
+        index_settings: Default::default(),
     })
     .expect("client");
 
@@ -93,7 +94,7 @@ async fn an_unsupported_mapping_version_behind_the_alias_is_refused() {
         .send()
         .await
         .expect("delete unsupported index");
-    index.ensure().await.expect("create this version's index");
+    index.ensure().await.expect("create the configured index");
     db.insert_event(
         Scope::Home(community),
         &message(&Keys::generate(), "versioned"),
@@ -165,6 +166,12 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix.clone(),
+        // Each generation the indexer creates gets the configured settings.
+        index_settings: IndexSettings {
+            shards: Some(2),
+            replicas: Some(0),
+            refresh_interval: "1s".into(),
+        },
     })
     .expect("client");
     let community = search_suite::mk_community(db.pool(), "remapped.example").await;
@@ -226,6 +233,29 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
     assert!(rewound
         .index_name()
         .starts_with(&format!("{prefix}messages-v{MAPPING_VERSION}-g2-")));
+    let settings: serde_json::Value = raw_client()
+        .indices()
+        .get_settings(IndicesGetSettingsParts::Index(&[rewound.index_name()]))
+        .send()
+        .await
+        .expect("get settings")
+        .json()
+        .await
+        .expect("settings body");
+    let settings = &settings[rewound.index_name()]["settings"]["index"];
+    assert_eq!(
+        (
+            &settings["number_of_shards"],
+            &settings["number_of_replicas"],
+            &settings["refresh_interval"],
+        ),
+        (
+            &serde_json::json!("2"),
+            &serde_json::json!("0"),
+            &serde_json::json!("1s")
+        ),
+        "{settings}"
+    );
 
     // Postgres is restored from before generation 2 was recorded, while the
     // cluster keeps generation 2's index, holding a message the restored
@@ -328,13 +358,15 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
     active.delete().await.expect("delete index");
 }
 
+/// The index from before generations, `{prefix}messages-v4`, is searched
+/// until the indexer records it, and then kept as generation 1 at version 4.
 /// A recorded index that is lost, whether gone or created again under its
 /// old name by a relay from before generations (with only the alias
 /// `{prefix}messages`), is never recreated or replaced by the indexer: it
 /// reports the index unavailable and keeps the rows queued. Once the
-/// operator replaces it, the new generation is created and backfilled, the
-/// gauge clears, and the old relay's own check (the alias pointing only at
-/// its index) fails, so it stops writing.
+/// operator replaces it, the new generation is created at the newest
+/// version and backfilled, the gauge clears, and the old relay's own check
+/// (the alias pointing only at its index) fails, so it stops writing.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
@@ -385,11 +417,27 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
         index.clone(),
     )
     .with_index_registry(db.search_index_store());
+    // The name relays from before generations gave the index, whatever
+    // this build's newest mapping version.
+    let legacy = format!("{prefix}messages-v4");
+    assert_eq!(index.index_name(), legacy);
+    // Until the indexer records it, searches read it by that name.
+    assert!(search(&service, community, "takeword")
+        .await
+        .expect("a search before the index is recorded")
+        .hits
+        .is_empty());
     let indexer = start();
     wait_until_found(&db, &index, &service, community, "takeword", 3).await;
     gauge_reads("0").await;
-    let legacy = format!("{prefix}messages-v{MAPPING_VERSION}");
-    assert_eq!(active_index(&db, &index).await.index_name(), legacy);
+    let adopted = buzz_db::search_index::active(db.pool())
+        .await
+        .expect("read generations")
+        .expect("the indexer recorded the index");
+    assert_eq!(
+        (adopted.index_name.as_str(), adopted.mapping_version),
+        (legacy.as_str(), 4)
+    );
 
     // Its write alias moved to another index: reported, and new writes stay
     // queued until it points back.
