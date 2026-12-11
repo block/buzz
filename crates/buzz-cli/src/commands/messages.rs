@@ -722,8 +722,12 @@ async fn searched_members(
 /// can't be searched completely: profile search skips verified names under
 /// 3 characters, a hidden character after the `@` has none, and the relay
 /// may split or fold a non-ASCII word differently. A bare `@` reads as
-/// plain text, which a search can't vouch for.
+/// plain text, and a ` (<pubkey>)` qualifier can name a member the search
+/// missed, so neither can be vouched for.
 fn mention_queries(content: &str, limit: usize) -> Option<Vec<String>> {
+    if mention_render::has_qualifier(content) {
+        return None;
+    }
     let mut queries = Vec::new();
     let mut seen = HashSet::new();
     for start in mention_render::mention_starts(content) {
@@ -3024,7 +3028,7 @@ mod tests {
         let authority = Keys::generate();
         let keys: Vec<(&str, Keys)> = [
             "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R",
-            "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE",
+            "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF", "AG", "AH",
         ]
         .into_iter()
         .map(|k| (k, Keys::generate()))
@@ -3049,9 +3053,15 @@ mod tests {
             let content = json!({ "display_name": " ", "name": name }).to_string();
             signed(keys, 0, &content, vec![])
         };
+        // A kind:0 the relay's profile search can't find.
+        let hidden_kind0 = |k: &str, name: &str| {
+            let keys = &keys.iter().find(|(n, _)| *n == k).unwrap().1;
+            let content = json!({ "name": name }).to_string();
+            signed(keys, 0, &content, vec![vec!["x-unsearchable"]])
+        };
         let members: Vec<String> = [
             "A", "B", "C", "D", "E", "F", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R", "S",
-            "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE",
+            "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF", "AG", "AH",
         ]
         .map(hex)
         .to_vec();
@@ -3059,6 +3069,9 @@ mod tests {
         member_tags.extend(members.iter().map(|pk| vec!["p", pk.as_str()]));
         let events = vec![
             signed(&authority, 39002, "", member_tags),
+            hidden_kind0("AG", "Aquill-Bot X Jr"),
+            hidden_kind0("AH", "aquill sr"),
+            verified_profile(&authority, &hex("AF"), "aquill-b", "Aquill-Bot X"),
             kind0("A", "Ada"),
             kind0("B", "Ada Quill"),
             kind0("C", "Sam"),
@@ -3198,6 +3211,10 @@ mod tests {
             ("@Ada Quill please ({J}) review", &[], Ok(&["J"])),
             ("@AQUILL JR", &[], Ok(&["A"])),
             ("@Hal hi", &[], Ok(&["H"])),
+            // A search can miss a qualified namesake or a longer name, so
+            // only a clean verified username is read from its results.
+            ("@aquill sr ({AH})", &[], Ok(&["AH"])),
+            ("@Aquill-Bot X Jr hi", &[], Err("@Aquill-Bot X Jr ({AG})")),
             ("see @aquill.dev nostr:{npub C}", &["C"], Ok(&["C"])),
             (
                 "@aquill-bot hi",
@@ -3422,7 +3439,7 @@ mod tests {
                 signed(
                     &Keys::generate(),
                     0,
-                    &format!(r#"{{"name":"Ada {n}"}}"#),
+                    &format!(r#"{{"name":"Aquill {n}"}}"#),
                     vec![],
                 )
             })
@@ -3438,8 +3455,8 @@ mod tests {
         ];
         let mut unsearchable = advertising(&authority);
         unsearchable["federated_identity"]["public_profile"]["searchable"] = json!(false);
-        let full_page = events.iter().cloned().chain(crowd).collect();
         events.push(verified_profile(&authority, &a, "aquill", "Ada Quill"));
+        let full_page = events.iter().cloned().chain(crowd).collect();
         for (info, events) in [(unsearchable, events), (advertising(&authority), full_page)] {
             let (url, ..) = members_relay(info, events).await;
             let client = BuzzClient::new(
@@ -3450,7 +3467,7 @@ mod tests {
             let found = super::resolve_content_mentions(
                 &client,
                 SEND_TEST_CHANNEL,
-                "hi @Ada",
+                "hi @aquill",
                 true,
                 Some(&[]),
             )

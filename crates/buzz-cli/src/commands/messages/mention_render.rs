@@ -434,6 +434,12 @@ pub(super) fn word(c: char) -> bool {
 /// ` (` + 64 hex + `)`.
 const QUALIFIER_LEN: usize = 2 + 64 + 1;
 
+/// Whether `text` holds a ` (<64 hex>)` namesake qualifier anywhere.
+pub(super) fn has_qualifier(text: &str) -> bool {
+    text.match_indices(" (")
+        .any(|(at, _)| qualifier(&text[at..]).is_some())
+}
+
 /// The lowercase pubkey of a leading ` (<64 hex>)` namesake qualifier.
 fn qualifier(rest: &str) -> Option<String> {
     let hex = rest.strip_prefix(" (")?.get(..64)?;
