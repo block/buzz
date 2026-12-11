@@ -47,6 +47,8 @@ pub const BUDGET: Budget = Budget {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Evaluation {
     Settled(FanoutOutcome),
+    /// A caller-selected delivery whose expressions produced no message.
+    Unrendered(String),
     /// The evaluator itself was unavailable; the lease returns the delivery.
     Retry(String),
 }
@@ -79,7 +81,7 @@ fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>) -> Evaluation {
     match outcome {
         Ok(outcome) => Evaluation::Settled(outcome),
         Err(EvalError::Unavailable(error)) => Evaluation::Retry(error),
-        Err(error) => Evaluation::Settled(FanoutOutcome::Failed(storable(&error.to_string()))),
+        Err(error) => Evaluation::Unrendered(storable(&error.to_string())),
     }
 }
 
@@ -304,15 +306,20 @@ async fn fan_out(
         delivery.received_at,
         delivery.attempts,
     );
+    let mut unrendered = false;
     let outcome = match evaluate_delivery(delivery, subscriptions).await {
         Evaluation::Settled(outcome) => outcome,
+        Evaluation::Unrendered(reason) => {
+            unrendered = true;
+            FanoutOutcome::Failed(reason)
+        }
         Evaluation::Retry(error) if budget_spent(received_at, retry_max_age, now()) => {
             FanoutOutcome::Failed(format!("retry budget exhausted: {error}"))
         }
         Evaluation::Retry(error) => {
             // Leave the row leased; it returns when the lease ends.
             record_fanout(FanoutResult::Retry);
-            tracing::warn!(%error, "webhook gateway fan-out deferred");
+            tracing::warn!(%integration_id, %delivery_id, %error, outcome = "deferred", message_count = 0, error_class = "retryable", "webhook gateway delivery outcome");
             return Ok(());
         }
     };
@@ -323,11 +330,33 @@ async fn fan_out(
         FanoutOutcome::Directed { .. } => FanoutResult::Fanned(1),
         FanoutOutcome::Failed(_) => FanoutResult::Failed,
     };
+    // A successful fan-out queues messages; it does not imply relay acceptance.
+    let (class, message_count, error_class) = match &outcome {
+        FanoutOutcome::Fanned { messages } if messages.is_empty() => ("no_matching_rule", 0, None),
+        FanoutOutcome::Fanned { messages }
+            if messages.iter().any(|message| message.content.is_err()) =>
+        {
+            ("render_failed", messages.len(), Some("expression_failed"))
+        }
+        FanoutOutcome::Fanned { messages } => ("queued", messages.len(), None),
+        FanoutOutcome::Directed { .. } => ("queued", 1, None),
+        FanoutOutcome::Failed(_) if unrendered => ("render_failed", 0, Some("expression_failed")),
+        FanoutOutcome::Failed(_) => ("failed", 0, None),
+    };
     match store
         .complete_fanout(integration_id, &delivery_id, attempts, outcome, now())
         .await?
     {
-        FanoutCommit::Settled => record_fanout(result),
+        FanoutCommit::Settled => {
+            record_fanout(result);
+            if let Some(error_class) = error_class {
+                tracing::warn!(%integration_id, %delivery_id, outcome = class, message_count, error_class, "webhook gateway delivery outcome");
+            } else if class != "queued" {
+                tracing::warn!(%integration_id, %delivery_id, outcome = class, message_count, "webhook gateway delivery outcome");
+            } else {
+                tracing::info!(%integration_id, %delivery_id, outcome = class, message_count, "webhook gateway delivery outcome");
+            }
+        }
         FanoutCommit::Lost => {}
     }
     Ok(())
@@ -428,6 +457,122 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn settled_delivery_logs_outcomes_without_payloads() {
+        use std::sync::Mutex;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        struct LogWriter(Arc<Mutex<Vec<u8>>>);
+        impl<'a> MakeWriter<'a> for LogWriter {
+            type Writer = <Mutex<Vec<u8>> as MakeWriter<'a>>::Writer;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.0.make_writer()
+            }
+        }
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(LogWriter(logs.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let store = MemoryStore::default();
+        let mut subscriptions = TestSubscriptions::default();
+        let agent = nostr::Keys::generate().public_key();
+        let empty = integration(&store, None, None).await;
+        let queued = integration(&store, None, None).await;
+        let broken = integration(&store, Some("payload.missing"), None).await;
+        let invalid = integration(&store, None, None).await;
+        let directed = Uuid::new_v4();
+        store
+            .apply(
+                Operation {
+                    operation_id: Uuid::new_v4(),
+                    integration_id: directed,
+                    revision: 1,
+                    mutation: Mutation::CreateIntegration {
+                        registration: None,
+                        community_host: "acme.communities.example.org".to_owned(),
+                        provider: Provider::Github,
+                        config: IntegrationConfig {
+                            delivery_mode: DeliveryMode::CallerSelectsChannel,
+                            expressions: IntegrationExpressions {
+                                channel_expr: Some("payload.missing".to_owned()),
+                                ..Default::default()
+                            },
+                            ..IntegrationConfig::default()
+                        },
+                    },
+                },
+                t0(),
+            )
+            .await
+            .unwrap();
+        subscriptions
+            .add(empty, agent, Uuid::new_v4(), "false")
+            .await;
+        subscriptions
+            .add(invalid, agent, Uuid::new_v4(), "true")
+            .await;
+        subscriptions
+            .add(queued, agent, Uuid::new_v4(), "true")
+            .await;
+        subscriptions
+            .add(broken, agent, Uuid::new_v4(), "true")
+            .await;
+        for id in [empty, queued, broken, directed] {
+            deliver(&store, id, &id.to_string(), br#"{"secret":"do-not-log"}"#).await;
+        }
+        deliver(&store, invalid, &invalid.to_string(), b"not json").await;
+        for delivery in store.claim_due(t0(), CLAIM_LEASE, 10).await.unwrap() {
+            fan_out(
+                &store,
+                delivery,
+                Duration::hours(24),
+                one_second_later,
+                &subscriptions,
+            )
+            .await
+            .unwrap();
+        }
+        let bytes = logs.lock().unwrap();
+        let events: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(events.len(), 5);
+        for (id, class, count, level, error) in [
+            (empty, "no_matching_rule", 0, "WARN", None),
+            (queued, "queued", 1, "INFO", None),
+            (
+                broken,
+                "render_failed",
+                1,
+                "WARN",
+                Some("expression_failed"),
+            ),
+            (invalid, "failed", 0, "WARN", None),
+            (
+                directed,
+                "render_failed",
+                0,
+                "WARN",
+                Some("expression_failed"),
+            ),
+        ] {
+            let event = events
+                .iter()
+                .find(|event| event["fields"]["integration_id"] == id.to_string())
+                .unwrap();
+            assert_eq!(event["level"], level);
+            assert_eq!(event["fields"]["delivery_id"], id.to_string());
+            assert_eq!(event["fields"]["outcome"], class);
+            assert_eq!(event["fields"]["message_count"], count);
+            assert_eq!(event["fields"]["error_class"].as_str(), error);
+        }
+        assert!(!String::from_utf8_lossy(&bytes).contains("do-not-log"));
     }
 
     #[test]
