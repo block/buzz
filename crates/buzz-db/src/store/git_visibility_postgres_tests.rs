@@ -429,3 +429,96 @@ async fn deleted_binding_replays(released: bool) {
     };
     check_discussion_trace(&steps, coverage).unwrap();
 }
+
+// A pin outranks a stale announcement tag: deleting the tagged channel must
+// not unbind a repository the read gate still binds elsewhere.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn deleting_a_stale_tagged_channel_keeps_the_pinned_binding() {
+    use tracing_subscriber::prelude::*;
+
+    std::env::set_var("BUZZ_TRACE_DISCUSSION_AUDIENCE", "true");
+    let records = TraceRecords::default();
+    let _trace =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+    assert!(trace::enabled());
+
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "repo_stale_tag").await;
+    let db = Db::from_pool(pool.clone());
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+    let owner = Keys::generate();
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(community.as_uuid())
+        .bind(format!("repo-stale-tag-{}.example", community.as_uuid()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut channels = Vec::new();
+    for name in ["tagged", "pinned"] {
+        channels.push(
+            crate::channel::create_channel(
+                &pool,
+                community,
+                name,
+                crate::channel::ChannelType::Stream,
+                crate::channel::ChannelVisibility::Private,
+                None,
+                &owner.public_key().to_bytes(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap()
+            .id,
+        );
+    }
+    let (tagged, pinned) = (channels[0], channels[1]);
+    let repo = buzz_core::governance::RepoCoordinate {
+        owner: owner.public_key().to_hex(),
+        name: "example".into(),
+    };
+    sqlx::query(
+        "INSERT INTO git_repo_names (community_id, repo_id, owner_pubkey, channel_id) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(community.as_uuid())
+    .bind(&repo.name)
+    .bind(&repo.owner)
+    .bind(pinned)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let announcement = EventBuilder::new(Kind::Custom(30617), "")
+        .tags([
+            Tag::parse(["d", &repo.name]).unwrap(),
+            Tag::parse(["buzz-channel", &tagged.to_string()]).unwrap(),
+        ])
+        .sign_with_keys(&owner)
+        .unwrap();
+    assert!(
+        db.insert_event(Scope::Home(community), &announcement)
+            .await
+            .unwrap()
+            .1
+    );
+
+    assert!(
+        crate::channel::soft_delete_channel(&pool, community, tagged)
+            .await
+            .unwrap()
+    );
+    let unbinds: Vec<serde_json::Value> = records
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|record| serde_json::from_str::<serde_json::Value>(record).unwrap()["action"].clone())
+        .filter(|action| action["type"] == "bind" && action["channel"].is_null())
+        .collect();
+    assert!(
+        unbinds.is_empty(),
+        "deleting the stale tag's channel must not unbind: {unbinds:?}"
+    );
+}
