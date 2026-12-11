@@ -830,7 +830,15 @@ pub fn build_health_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Content-negotiated: NIP-11 JSON for plain HTTP, WebSocket upgrade otherwise.
+fn with_vary_accept(mut response: axum::response::Response) -> axum::response::Response {
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Accept"));
+    response
+}
+
+/// Content-negotiated: NIP-11 JSON for plain HTTP, HTML landing for browsers,
+/// WebSocket upgrade otherwise.
 async fn nip11_or_ws_handler(
     State(state): State<Arc<AppState>>,
     slot: crate::access::AccessSlot,
@@ -862,7 +870,7 @@ async fn nip11_or_ws_handler(
     }
 
     if accept.contains("application/nostr+json") {
-        return nip11_response(&state, raw_host).await;
+        return with_vary_accept(nip11_response(&state, raw_host).await);
     }
 
     // NIP-FI assertion gate at WebSocket upgrade.
@@ -1115,19 +1123,21 @@ async fn nip11_or_ws_handler(
                 .into_response()
         }
         Err(_) => {
-            // Browser requesting HTML and Git web GUI is enabled → serve SPA.
-            if state.config.serve_git_web_gui {
-                if let Some(ref dir) = state.config.web_dir {
-                    if accept.contains("text/html") {
+            if crate::root_landing::wants_html(accept) {
+                // Browser requesting HTML and Git web GUI is enabled → serve SPA.
+                if state.config.serve_git_web_gui {
+                    if let Some(ref dir) = state.config.web_dir {
                         let index = dir.join("index.html");
                         if let Ok(body) = tokio::fs::read(&index).await {
-                            return axum::response::Html(body).into_response();
+                            return with_vary_accept(axum::response::Html(body).into_response());
                         }
                     }
                 }
+                // Otherwise serve the built-in HTML landing page for this relay.
+                return with_vary_accept(crate::root_landing::response(&state, raw_host).await);
             }
             // Not a WS upgrade request — serve NIP-11 as fallback.
-            nip11_response(&state, raw_host).await
+            with_vary_accept(nip11_response(&state, raw_host).await)
         }
     }
 }
@@ -2471,6 +2481,149 @@ mod tests {
                 "{path} on the public host must keep its own headers"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn root_content_negotiation_serves_html_landing_for_browsers_and_nip11_for_clients() {
+        let admin_dir = tempfile::tempdir().expect("admin bundle dir");
+        let web_dir = tempfile::tempdir().expect("public bundle dir");
+        write_admin_bundle(admin_dir.path());
+        write_bundle(web_dir.path());
+
+        let base = spa_state(admin_dir.path(), web_dir.path()).await;
+        let mut inner = (*base).clone();
+        let mut config = (*inner.config).clone();
+        config.relay_url = "wss://seed.example".to_string();
+        config.require_relay_membership = true;
+        config.serve_git_web_gui = false;
+        config.web_dir = None;
+        let fast_pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(10))
+            .connect_lazy("postgres://buzz:buzz_dev@127.0.0.1:1/buzz") // sadscan:disable np.postgres.1 -- local test-only credentials on a closed port
+            .expect("lazy pg pool");
+        inner.db = buzz_db::Db::from_pool(fast_pool);
+        inner.config = Arc::new(config);
+        inner.tenant_host_cache.insert(
+            "community.example.org".into(),
+            (
+                buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::from_u128(42)),
+                std::time::Instant::now(),
+            ),
+        );
+        let state = Arc::new(inner);
+
+        let get_root = |state: Arc<AppState>, host: &str, accept: Option<&str>| {
+            let host = host.to_string();
+            let accept = accept.map(str::to_string);
+            async move {
+                let mut builder = Request::get("/").header(header::HOST, host);
+                if let Some(accept) = accept {
+                    builder = builder.header(header::ACCEPT, accept);
+                }
+                build_router(state)
+                    .oneshot(builder.body(Body::empty()).expect("request"))
+                    .await
+                    .expect("response")
+            }
+        };
+
+        // 1. Browser navigation Accept header -> built-in HTML landing page.
+        for accept in [
+            "text/html",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        ] {
+            let resp = get_root(state.clone(), "community.example.org", Some(accept)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "accept={accept}");
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                ct.starts_with("text/html"),
+                "expected text/html for accept={accept}, got {ct}"
+            );
+            assert!(
+                resp.headers()
+                    .get_all(header::VARY)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .any(|v| v.eq_ignore_ascii_case("accept")),
+                "expected Vary: Accept for accept={accept}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .expect("read body");
+            let html = std::str::from_utf8(&bytes).expect("utf8");
+            assert!(html.contains("<!doctype html>"), "{html}");
+            assert!(html.contains("community.example.org"), "{html}");
+            assert!(
+                html.contains("buzz://connect?relay=wss%3A%2F%2Fcommunity.example.org"),
+                "{html}"
+            );
+            assert!(html.contains("closed community"), "{html}");
+            assert!(html.contains("invite link"), "{html}");
+            assert!(!html.contains("seed.example"), "{html}");
+        }
+
+        // 2. Machine clients (missing Accept, */*, application/json, application/nostr+json)
+        //    continue to receive the NIP-11 JSON document.
+        for accept in [
+            None,
+            Some("*/*"),
+            Some("application/json"),
+            Some("application/json, */*"),
+            Some("application/nostr+json"),
+            Some("application/nostr+json, text/html"),
+            Some("text/html;q=0"),
+        ] {
+            let resp = get_root(state.clone(), "community.example.org", accept).await;
+            assert_eq!(resp.status(), StatusCode::OK, "accept={accept:?}");
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                ct.starts_with("application/json"),
+                "expected application/json for accept={accept:?}, got {ct}"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .expect("read body");
+            let json: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("valid NIP-11 JSON");
+            assert!(
+                json.get("supported_nips").is_some(),
+                "expected NIP-11 JSON for accept={accept:?}, got {json}"
+            );
+        }
+
+        // 3. Unknown/unmapped host fails closed with 404 even for Accept: text/html.
+        let resp = get_root(state.clone(), "unknown.example.org", Some("text/html")).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 4. When both serve_git_web_gui and web_dir are enabled, browser requests
+        //    at `/` still receive the SPA index.html.
+        let mut spa_inner = (*state).clone();
+        let mut spa_config = (*spa_inner.config).clone();
+        spa_config.serve_git_web_gui = true;
+        spa_config.web_dir = Some(web_dir.path().to_path_buf());
+        spa_inner.config = Arc::new(spa_config);
+        let spa_enabled = Arc::new(spa_inner);
+
+        let resp = get_root(spa_enabled, "community.example.org", Some("text/html")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .expect("read body");
+        assert_eq!(bytes.as_ref(), b"<!doctype html>");
     }
 
     #[test]

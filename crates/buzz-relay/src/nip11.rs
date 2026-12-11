@@ -455,11 +455,29 @@ pub(crate) async fn nip11_response(
     response
 }
 
+/// Resolved NIP-11 document together with the host-level metadata used by the
+/// root HTML landing page.
+pub(crate) struct ResolvedRelayInfo {
+    pub info: RelayInfo,
+    pub host: String,
+    pub members_only: bool,
+}
+
 #[allow(clippy::result_large_err)] // Axum responses carry the discovery denial contract.
 pub(crate) async fn nip11_document(
     state: &crate::state::AppState,
     raw_host: &str,
 ) -> Result<RelayInfo, axum::response::Response> {
+    resolve_nip11_document(state, raw_host)
+        .await
+        .map(|resolved| resolved.info)
+}
+
+#[allow(clippy::result_large_err)] // Axum responses carry the discovery denial contract.
+pub(crate) async fn resolve_nip11_document(
+    state: &crate::state::AppState,
+    raw_host: &str,
+) -> Result<ResolvedRelayInfo, axum::response::Response> {
     use axum::response::IntoResponse;
     let mut headers = axum::http::HeaderMap::new();
     if let Ok(host) = axum::http::HeaderValue::from_str(raw_host) {
@@ -614,7 +632,15 @@ pub(crate) async fn nip11_document(
             .push("buzz-push-v1".to_string());
         info.push = Some(push);
     }
-    Ok(info)
+    let host = tenant
+        .as_ref()
+        .map(|t| t.host().to_owned())
+        .unwrap_or_else(|| buzz_core::tenant::normalize_host(raw_host));
+    Ok(ResolvedRelayInfo {
+        info,
+        host,
+        members_only,
+    })
 }
 
 /// Fetch the icon for the same immutable tenant that supplied NIP-11 policy.
