@@ -2474,6 +2474,20 @@ fn validate_event_reminder(event: &Event) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The bytes an author chose for an event: its content plus every tag
+/// string. The fixed-size envelope (id, pubkey, signature, kind and
+/// timestamp) is left out, so the value tracks what a client or integration
+/// can grow.
+fn event_payload_bytes(event: &Event) -> usize {
+    event.content.len()
+        + event
+            .tags
+            .iter()
+            .flat_map(|tag| tag.as_slice())
+            .map(String::len)
+            .sum::<usize>()
+}
+
 /// Resolve the `author_type` metric label (`"agent"` / `"human"`) for an
 /// event author, from `users.agent_owner_pubkey IS NOT NULL` via a
 /// per-community cache. Metric-labeling only — never used for authorization.
@@ -2665,6 +2679,7 @@ pub(crate) async fn ingest_event_with_deferred_admission(
     // counter below is emitted at this shared seam so WebSocket and HTTP
     // transports are counted identically.
     let kind_label = super::event::bounded_kind_label(event_kind_u32(&event));
+    let payload_bytes = event_payload_bytes(&event);
     // Classify the authenticated principal, not the event envelope signer:
     // NIP-59 gift wraps deliberately use an unrelated ephemeral pubkey.
     let author_pubkey_bytes = auth.principal_pubkey_bytes();
@@ -2694,6 +2709,12 @@ pub(crate) async fn ingest_event_with_deferred_admission(
     if let Ok(r) = &result {
         if r.accepted {
             let author_type = author_type_label(state, tenant, author_pubkey_bytes).await;
+            metrics::histogram!(
+                "buzz_event_payload_bytes",
+                "kind" => kind_label.clone(),
+                "author_type" => author_type
+            )
+            .record(payload_bytes as f64);
             metrics::counter!(
                 "buzz_events_stored_total",
                 "kind" => kind_label,
