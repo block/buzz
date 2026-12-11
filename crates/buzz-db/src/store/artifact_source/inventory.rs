@@ -1,11 +1,11 @@
 use super::{load_operation, load_scope, Reservation, ScopeState, SourceOperation, SourceScope};
-use crate::store::artifact_query::{read_connection, read_snapshot};
+use crate::store::artifact_query::{push_channel_access, read_connection, read_snapshot};
 use crate::{CommunityTx, Db, Result};
 use buzz_core::artifact_source::{
     Binding, Mode, MAX_INVENTORY, MAX_INVENTORY_BYTES, PROOF_SECONDS,
 };
 use serde::Serialize;
-use sqlx::{FromRow, PgConnection};
+use sqlx::{FromRow, PgConnection, Postgres, QueryBuilder};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
@@ -55,13 +55,13 @@ struct Candidate {
     archived: bool,
     home: Option<Uuid>,
     revision: Option<Vec<u8>>,
-    anchor_exists: bool,
+    visible: bool,
 }
 
 impl Candidate {
-    fn visible(self, readable: &BTreeSet<Uuid>) -> Option<InventoryRow> {
+    fn into_visible_row(self) -> Option<InventoryRow> {
         let (home, revision) = (self.home?, self.revision?);
-        if !self.anchor_exists || ![home, self.channel].iter().all(|id| readable.contains(id)) {
+        if !self.visible {
             return None;
         }
         Some(InventoryRow {
@@ -83,17 +83,14 @@ async fn readable_channels(
     scope: SourceScope,
     channels: &[Uuid],
 ) -> Result<BTreeSet<Uuid>> {
-    let ids = sqlx::query_scalar(
-        "SELECT c.id FROM channels c WHERE c.community_id=$1 AND c.id=ANY($2)
-         AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS (
-            SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id AND m.channel_id=c.id
-            AND m.pubkey=$3 AND m.removed_at IS NULL AND m.role::text <> 'writer'))",
-    )
-    .bind(scope.community.as_uuid())
-    .bind(channels)
-    .bind(scope.owner.as_bytes())
-    .fetch_all(conn)
-    .await?;
+    let mut query = QueryBuilder::new("SELECT c.id FROM channels c WHERE c.community_id=");
+    query
+        .push_bind(scope.community.as_uuid())
+        .push(" AND c.id=ANY(")
+        .push_bind(channels)
+        .push(") AND ");
+    push_channel_access(&mut query, scope.owner.as_bytes(), &[scope.channel]);
+    let ids = query.build_query_scalar().fetch_all(conn).await?;
     Ok(ids.into_iter().collect())
 }
 
@@ -125,61 +122,82 @@ pub(super) async fn valid_root(
     .await?)
 }
 
-// Left joins keep missing or redacted heads in the scan so their absence
-// cannot turn restricted or damaged state into a complete inventory.
+// scope-lint: manual: caller supplies a fixed channel UUID expression from the scoped query.
+fn push_readable_channel(
+    query: &mut QueryBuilder<Postgres>,
+    scope: SourceScope,
+    channel: &'static str,
+) {
+    query
+        .push("EXISTS (SELECT 1 FROM channels c WHERE c.community_id=")
+        .push_bind(*scope.community.as_uuid())
+        .push(" AND c.id=")
+        .push(channel)
+        .push(" AND ");
+    push_channel_access(query, scope.owner.as_bytes(), &[scope.channel]);
+    query.push(")");
+}
+
+// scope-lint: manual: each event and head joins on community_id; bindings filter that key.
+fn push_candidate_visibility(query: &mut QueryBuilder<Postgres>, scope: SourceScope) {
+    query.push(
+        "(e.id IS NOT NULL AND (b.route_root IS NULL OR EXISTS (SELECT 1 FROM events root
+             WHERE root.community_id=b.community_id AND root.id=b.route_root
+               AND root.channel_id=b.route_channel AND root.deleted_at IS NULL
+               AND root.kind IN (9,40002,45001,45003))) AND ",
+    );
+    push_readable_channel(query, scope, "h.channel_id");
+    query.push(" AND ");
+    push_readable_channel(query, scope, "b.route_channel");
+    // Preserve missing or redacted heads so they always make the cut incomplete.
+    query.push(") AS visible FROM artifact_source_bindings b
+         LEFT JOIN artifact_heads h ON h.community_id=b.community_id AND h.artifact_id=b.artifact_id
+           AND h.event_id=b.event_id
+         LEFT JOIN events e ON e.community_id=h.community_id AND e.id=h.event_id AND e.channel_id=h.channel_id
+           AND e.kind=45010 AND e.deleted_at IS NULL
+         WHERE b.community_id=").push_bind(*scope.community.as_uuid())
+        .push(" AND b.scope_id=").push_bind(scope.id);
+}
+
 async fn page(
     conn: &mut PgConnection,
     scope: SourceScope,
-    after: Uuid,
-    resource: Option<&[u8]>,
+    after: Option<Uuid>,
 ) -> Result<Vec<Candidate>> {
-    Ok(sqlx::query_as(
+    let mut query = QueryBuilder::new(
         "SELECT b.artifact_id AS artifact,b.resource,b.source,b.worker,b.route_channel AS channel,b.route_root AS root,
-           b.archived,h.channel_id AS home,e.id AS revision,
-           (b.route_root IS NULL OR EXISTS(SELECT 1 FROM events root
-             WHERE root.community_id=b.community_id AND root.id=b.route_root
-               AND root.channel_id=b.route_channel AND root.deleted_at IS NULL)) AS anchor_exists
-         FROM artifact_source_bindings b
-         LEFT JOIN artifact_heads h USING (community_id,artifact_id)
-         LEFT JOIN events e ON e.community_id=h.community_id AND e.id=h.event_id AND e.channel_id=h.channel_id
-           AND e.deleted_at IS NULL
-         WHERE b.community_id=$1 AND b.scope_id=$2 AND b.artifact_id>$3
-           AND ($4::bytea IS NULL OR b.resource=$4)
-         ORDER BY b.artifact_id LIMIT $5",
-    )
-    .bind(scope.community.as_uuid()).bind(scope.id).bind(after).bind(resource).bind(PAGE_ROWS)
-    .fetch_all(conn).await?)
-}
-
-fn channels_in_page(candidates: &[Candidate]) -> Vec<Uuid> {
-    candidates
-        .iter()
-        .flat_map(|c| [Some(c.channel), c.home].into_iter().flatten())
-        .collect()
+           b.archived,h.channel_id AS home,e.id AS revision, ",
+    );
+    push_candidate_visibility(&mut query, scope);
+    if let Some(after) = after {
+        query.push(" AND b.artifact_id>").push_bind(after);
+    }
+    query
+        .push(" ORDER BY b.artifact_id LIMIT ")
+        .push_bind(PAGE_ROWS);
+    Ok(query.build_query_as().fetch_all(conn).await?)
 }
 
 async fn scan(
     conn: &mut PgConnection,
     scope: SourceScope,
-    resource: Option<&[u8]>,
     mut collect: impl FnMut(InventoryRow),
 ) -> Result<bool> {
-    let mut after = Uuid::nil();
+    let mut after = None;
     let mut total = 0;
     let mut complete = true;
     loop {
-        let candidates = page(conn, scope, after, resource).await?;
+        let candidates = page(conn, scope, after).await?;
         let Some(last) = candidates.last() else {
             return Ok(complete);
         };
-        after = last.artifact;
+        after = Some(last.artifact);
         total += candidates.len();
         if total > MAX_INVENTORY {
             return Ok(false);
         }
-        let readable = readable_channels(conn, scope, &channels_in_page(&candidates)).await?;
         for candidate in candidates {
-            match candidate.visible(&readable) {
+            match candidate.into_visible_row() {
                 Some(row) => collect(row),
                 None => complete = false,
             }
@@ -202,10 +220,22 @@ pub(super) async fn proof_is_current(
     if (current.complete, current.generation) != (true, generation) || !proof_is_fresh(started_at) {
         return Ok(false);
     }
-    // The generation fences all binding changes. Check the target's
-    // visibility and payload again because channel access and redaction can
-    // change independently of that generation.
-    scan(tx.conn(), scope, Some(&reservation.resource), |_| {}).await
+    // Access and redaction can change without advancing the generation. Check
+    // the whole bounded scope in one statement while holding its write lock.
+    let mut query = QueryBuilder::new("SELECT ");
+    push_readable_channel(&mut query, scope, "origin.id");
+    query
+        .push(" AND (SELECT count(*) <= ")
+        .push_bind(MAX_INVENTORY as i64)
+        .push(" AND COALESCE(bool_and(visible), true) FROM (SELECT ");
+    push_candidate_visibility(&mut query, scope);
+    query
+        .push(" ORDER BY b.artifact_id LIMIT ")
+        .push_bind(MAX_INVENTORY as i64 + 1)
+        .push(") checked) FROM (SELECT ")
+        .push_bind(scope.channel)
+        .push("::uuid AS id) origin");
+    Ok(query.build_query_scalar().fetch_one(tx.conn()).await?)
 }
 
 fn proof_is_fresh(started_at: u64) -> bool {
@@ -270,7 +300,7 @@ impl Db {
             return Ok(None);
         }
         let mut buffer = InventoryBuffer::default();
-        let accounted_for = scan(&mut tx, scope, None, |row| buffer.push(row)).await?;
+        let accounted_for = scan(&mut tx, scope, |row| buffer.push(row)).await?;
         tx.commit().await?;
         let Some(visible) = refresh_access(self, scope, &mut buffer.rows).await? else {
             return Ok(None);

@@ -1,4 +1,5 @@
 use super::ingest::{check_channel_write, IngestAuth, IngestError, IngestResult};
+use crate::api::artifact_source::SOURCE_WORK;
 use crate::state::AppState;
 use buzz_core::{
     artifact::{canonical_uuid, event_id, valid_artifact_type},
@@ -32,7 +33,13 @@ pub(super) async fn accept(
     if scope.id.is_nil() {
         return Err(denied());
     }
-    let action = parse_command(command, state.relay_keypair.public_key(), scope)?;
+    let action = parse_command(command, state, scope)?;
+    let _permit = match &action {
+        SourceCommand::Reserve(reservation) if reservation.mode == Mode::Sweep => {
+            Some(SOURCE_WORK.try_acquire().map_err(|_| denied())?)
+        }
+        _ => None,
+    };
     check_channel_write(tenant, state, auth, channel)
         .await
         .map_err(|error| match error {
@@ -73,7 +80,7 @@ fn command_channel(event: &Event) -> Result<Uuid, IngestError> {
 
 fn parse_command(
     command: Command,
-    relay: PublicKey,
+    state: &AppState,
     scope: SourceScope,
 ) -> Result<SourceCommand, IngestError> {
     match command {
@@ -91,6 +98,7 @@ fn parse_command(
             Ok(SourceCommand::Enroll {
                 namespace,
                 artifact_type,
+                allow_new: state.config.artifact_source_enabled,
             })
         }
         Command::Coverage {
@@ -108,7 +116,12 @@ fn parse_command(
             proof,
             ..
         } if !operation.is_nil() => {
-            let proof = reservation_proof(mode, proof.as_deref(), relay, scope)?;
+            let proof = reservation_proof(
+                mode,
+                proof.as_deref(),
+                state.relay_keypair.public_key(),
+                scope,
+            )?;
             let resource = event_id(&resource).map_err(|_| denied())?;
             Ok(SourceCommand::Reserve(Reservation {
                 operation,

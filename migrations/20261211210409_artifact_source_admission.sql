@@ -33,6 +33,7 @@ CREATE UNIQUE INDEX artifact_source_operations_held
 CREATE TABLE artifact_source_bindings (
     community_id UUID NOT NULL,
     artifact_id UUID NOT NULL,
+    event_id BYTEA NOT NULL CHECK (length(event_id) = 32),
     scope_id UUID NOT NULL,
     resource BYTEA NOT NULL CHECK (length(resource) = 32),
     source TEXT NOT NULL CHECK (octet_length(source) BETWEEN 1 AND 1024),

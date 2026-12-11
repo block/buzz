@@ -385,6 +385,9 @@ pub struct Config {
     /// enforcing every group rule on groups that already exist.
     pub groups_enabled: bool,
 
+    /// Advertise source admission and allow new enrollments. Defaults to false.
+    pub artifact_source_enabled: bool,
+
     /// Which workflow runs may direct agents. With `owner` (owner-only agent
     /// mentions), a workflow message carries `buzz:workflow-mention` tags only
     /// if its run was started by the workflow's owner or by a timer and every
@@ -1745,6 +1748,7 @@ impl Config {
             media_uploads_per_minute,
             audit_enabled,
             groups_enabled,
+            artifact_source_enabled: parse_bool("BUZZ_ARTIFACT_SOURCE_ENABLED", false)?,
             workflow_agent_mentions,
             workflow_allow_http_webhooks: parse_optional_bool("BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS")?,
             ephemeral_ttl_override,

@@ -12,19 +12,29 @@ struct SourceFixture {
 
 impl SourceFixture {
     async fn new() -> Self {
-        Self {
+        let mut fixture = Self {
             relay: Fixture::new().await,
             scope: Uuid::new_v4(),
-        }
+        };
+        fixture.enable_enrollment(true);
+        fixture
     }
 
-    async fn enroll(&self) {
-        let event = self.command(Command::Enroll {
+    fn enable_enrollment(&mut self, enabled: bool) {
+        let state = Arc::get_mut(&mut self.relay.state).unwrap();
+        Arc::make_mut(&mut state.config).artifact_source_enabled = enabled;
+    }
+
+    fn enrollment(&self) -> Event {
+        self.command(Command::Enroll {
             scope: self.scope,
             namespace: "example.integration".into(),
             artifact_type: "buzz.task".into(),
-        });
-        self.relay.publish(&event).await;
+        })
+    }
+
+    async fn enroll(&self) {
+        self.relay.publish(&self.enrollment()).await;
     }
 
     async fn certify(&self) -> Value {
@@ -199,10 +209,20 @@ async fn artifact_source_legacy_fence_and_immutable_adoption() {
 
     let binding = f.binding();
     let adopted = f.bound(f.relay.revision(id, "update", Some(&legacy)), &binding);
+    let dispatch = Uuid::new_v4();
+    f.relay
+        .publish(&f.reserve(Mode::Dispatch, dispatch, None))
+        .await;
+    assert!(!f.relay.try_publish(&adopted).await.0.is_success());
+    f.relay.publish(&f.release(dispatch)).await;
     f.relay.publish(&adopted).await;
     let mut rewritten = f.binding();
     rewritten.source = "a different resource reference".into();
     let edited = f.bound(f.relay.revision(id, "update", Some(&adopted)), &rewritten);
+    assert!(!f.relay.try_publish(&edited).await.0.is_success());
+    let mut replaced = f.binding();
+    replaced.worker = Keys::generate().public_key();
+    let edited = f.bound(f.relay.revision(id, "update", Some(&adopted)), &replaced);
     assert!(!f.relay.try_publish(&edited).await.0.is_success());
 
     let inventory = f.certify().await;
@@ -267,6 +287,14 @@ async fn artifact_source_move_archive_visibility_and_stale_proof() {
         .await;
     assert_eq!(stranger, json!({"rows":[],"coverage":"incomplete"}));
     sqlx::query(
+        "UPDATE channels SET visibility='open',unlisted=true WHERE community_id=$1 AND id=$2",
+    )
+    .bind(f.relay.community.as_uuid())
+    .bind(f.relay.private)
+    .execute(&f.relay.pool)
+    .await
+    .unwrap();
+    sqlx::query(
         "UPDATE channel_members SET removed_at=now()
         WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3",
     )
@@ -281,6 +309,75 @@ async fn artifact_source_move_archive_visibility_and_stale_proof() {
         restricted,
         json!({"rows":[],"coverage":"incomplete","generation":inventory["generation"]})
     );
+    let unrelated = f.command(Command::Reserve {
+        scope: f.scope,
+        operation: Uuid::new_v4(),
+        resource: "0000000000000000000000000000000000000000000000000000000000000002".into(),
+        mode: Mode::Sweep,
+        proof: serde_json::from_value(inventory["proof"].clone()).unwrap(),
+    });
+    assert!(!f.relay.try_publish(&unrelated).await.0.is_success());
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifact_source_refuses_to_certify_a_diverged_head() {
+    let f = SourceFixture::new().await;
+    let id = Uuid::new_v4();
+    let legacy = f.relay.revision(id, "create", None);
+    f.relay.publish(&legacy).await;
+    f.enroll().await;
+    let mut binding = f.binding();
+    binding.archived = true;
+    let adopted = f.bound(f.relay.revision(id, "update", Some(&legacy)), &binding);
+    f.relay.publish(&adopted).await;
+    let inventory = f.certify().await;
+
+    // Simulate a head change by a writer that did not update source membership.
+    sqlx::query("UPDATE artifact_heads SET event_id=$3 WHERE community_id=$1 AND artifact_id=$2")
+        .bind(f.relay.community.as_uuid())
+        .bind(id)
+        .bind(legacy.id.as_bytes())
+        .execute(&f.relay.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.inventory().await,
+        json!({
+            "rows":[],"coverage":"incomplete","generation":inventory["generation"]
+        })
+    );
+    let sweep = f.reserve(Mode::Sweep, Uuid::new_v4(), Some(&inventory["proof"]));
+    assert!(!f.relay.try_publish(&sweep).await.0.is_success());
+    let mut changed = binding;
+    changed.channel = f.relay.private;
+    let edit = f.bound(f.relay.revision(id, "update", Some(&legacy)), &changed);
+    assert!(!f.relay.try_publish(&edit).await.0.is_success());
+    let dispatch = f.reserve(Mode::Dispatch, Uuid::new_v4(), None);
+    assert!(!f.relay.try_publish(&dispatch).await.0.is_success());
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifact_source_rollout_gate_preserves_existing_scope_recovery() {
+    let mut f = SourceFixture::new().await;
+    let enrollment = f.enrollment();
+    f.enable_enrollment(false);
+    assert!(!f.relay.try_publish(&enrollment).await.0.is_success());
+
+    f.enable_enrollment(true);
+    f.relay.publish(&enrollment).await;
+    let operation = Uuid::new_v4();
+    f.relay
+        .publish(&f.reserve(Mode::Dispatch, operation, None))
+        .await;
+
+    f.enable_enrollment(false);
+    f.relay.publish(&enrollment).await;
+    let legacy = f.relay.revision(Uuid::new_v4(), "create", None);
+    assert!(!f.relay.try_publish(&legacy).await.0.is_success());
+    f.relay.publish(&f.release(operation)).await;
+    assert_eq!(f.operation(operation).await["held"], false);
 }
 
 #[tokio::test]

@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 const READ_BUDGET: Duration = Duration::from_secs(5);
+pub(crate) static SOURCE_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 pub(crate) fn capability() -> Value {
     json!({
@@ -68,10 +69,13 @@ pub(super) async fn query(
         .map_err(|_| unavailable())?;
         return Ok(Json(json!({"operation":result})));
     }
+    let Ok(_permit) = SOURCE_WORK.try_acquire() else {
+        return Ok(incomplete());
+    };
     let started_at = chrono::Utc::now().timestamp() as u64;
     let result = tokio::time::timeout(READ_BUDGET, state.db.artifact_source_inventory(scope)).await;
     let Ok(Ok(Some(inventory))) = result else {
-        return Ok(Json(json!({"rows":[],"coverage":"incomplete"})));
+        return Ok(incomplete());
     };
     let Some(generation) = inventory.complete_generation else {
         return Ok(Json(json!({
@@ -93,6 +97,10 @@ pub(super) async fn query(
     Ok(Json(json!({
         "rows":inventory.rows,"generation":inventory.generation,"coverage":"complete","proof":proof,
     })))
+}
+
+fn incomplete() -> Json<Value> {
+    Json(json!({"rows":[],"coverage":"incomplete"}))
 }
 
 fn invalid() -> (StatusCode, Json<Value>) {

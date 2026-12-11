@@ -36,6 +36,8 @@ pub enum SourceCommand {
         namespace: String,
         /// Immutable artifact type.
         artifact_type: String,
+        /// Operator has enabled new enrollments after the rollout.
+        allow_new: bool,
     },
     /// Change coverage by compare-and-swap.
     Coverage {
@@ -109,7 +111,8 @@ impl Db {
             SourceCommand::Enroll {
                 namespace,
                 artifact_type,
-            } => enroll(&mut tx, scope, &namespace, &artifact_type).await?,
+                allow_new,
+            } => enroll(&mut tx, scope, &namespace, &artifact_type, allow_new).await?,
             _ => {
                 let Some(current) = load_scope(tx.conn(), scope, true).await? else {
                     return Ok(false);
@@ -147,23 +150,26 @@ async fn enroll(
     scope: SourceScope,
     namespace: &str,
     artifact_type: &str,
+    allow_new: bool,
 ) -> Result<bool> {
-    lock_writer(tx, scope.owner, artifact_type, true).await?;
-    let matched: Option<bool> = sqlx::query_scalar(
-        "INSERT INTO artifact_source_scopes (community_id,scope_id,owner,channel_id,namespace,artifact_type)
-         VALUES ($1,$2,$3,$4,$5,$6)
-         ON CONFLICT DO NOTHING RETURNING true",
-    )
-    .bind(scope.community.as_uuid())
-    .bind(scope.id)
-    .bind(scope.owner.as_bytes())
-    .bind(scope.channel)
-    .bind(namespace)
-    .bind(artifact_type)
-    .fetch_optional(tx.conn())
-    .await?;
-    if matched.is_some() {
-        return Ok(true);
+    if allow_new {
+        lock_writer(tx, scope.owner, artifact_type, true).await?;
+        let matched: Option<bool> = sqlx::query_scalar(
+            "INSERT INTO artifact_source_scopes (community_id,scope_id,owner,channel_id,namespace,artifact_type)
+             VALUES ($1,$2,$3,$4,$5,$6)
+             ON CONFLICT DO NOTHING RETURNING true",
+        )
+        .bind(scope.community.as_uuid())
+        .bind(scope.id)
+        .bind(scope.owner.as_bytes())
+        .bind(scope.channel)
+        .bind(namespace)
+        .bind(artifact_type)
+        .fetch_optional(tx.conn())
+        .await?;
+        if matched.is_some() {
+            return Ok(true);
+        }
     }
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM artifact_source_scopes WHERE community_id=$1 AND scope_id=$2
@@ -278,16 +284,7 @@ async fn reserve(
     if sweep && !inventory::proof_is_current(tx, scope, &current, &reservation).await? {
         return Ok(false);
     }
-    let active: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM artifact_source_bindings WHERE community_id=$1 AND scope_id=$2
-         AND resource=$3 AND NOT archived)",
-    )
-    .bind(scope.community.as_uuid())
-    .bind(scope.id)
-    .bind(resource)
-    .fetch_one(tx.conn())
-    .await?;
-    if active {
+    if has_blocking_binding(tx, scope, resource).await? {
         return Ok(false);
     }
     let inserted = sqlx::query(
@@ -302,4 +299,24 @@ async fn reserve(
     .execute(tx.conn())
     .await?;
     Ok(inserted.rows_affected() == 1)
+}
+
+// A drifted head cannot substantiate an archived declaration. The caller
+// holds the scope lock for both a new reservation and its later consumption.
+async fn has_blocking_binding(
+    tx: &mut CommunityTx,
+    scope: SourceScope,
+    resource: &[u8],
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM artifact_source_bindings b
+         WHERE b.community_id=$1 AND b.scope_id=$2 AND b.resource=$3
+         AND (NOT b.archived OR NOT EXISTS (SELECT 1 FROM artifact_heads h
+           WHERE h.community_id=b.community_id AND h.artifact_id=b.artifact_id AND h.event_id=b.event_id)))",
+    )
+    .bind(scope.community.as_uuid())
+    .bind(scope.id)
+    .bind(resource)
+    .fetch_one(tx.conn())
+    .await?)
 }

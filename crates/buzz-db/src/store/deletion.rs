@@ -5505,6 +5505,7 @@ pub(crate) mod postgres_tests {
                 SourceCommand::Enroll {
                     namespace: "example.integration".into(),
                     artifact_type: "example.item".into(),
+                    allow_new: true,
                 }
             )
             .await
@@ -5520,11 +5521,12 @@ pub(crate) mod postgres_tests {
         assert!(db.artifact_source_command(scope, reserve).await.unwrap());
         sqlx::query(
             "INSERT INTO artifact_source_bindings
-             (community_id,artifact_id,scope_id,resource,source,worker,route_channel,archived)
-             VALUES ($1,$2,$3,$4,'example',$5,$6,false)",
+             (community_id,artifact_id,event_id,scope_id,resource,source,worker,route_channel,archived)
+             VALUES ($1,$2,$3,$4,$5,'example',$6,$7,false)",
         )
         .bind(scope.community.as_uuid())
         .bind(Uuid::new_v4())
+        .bind(vec![0_u8; 32])
         .bind(scope.id)
         .bind(vec![1_u8; 32])
         .bind(scope.owner.as_bytes())

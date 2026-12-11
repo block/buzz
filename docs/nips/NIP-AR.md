@@ -446,9 +446,17 @@ artifact for every legacy worker, including workers that moved and dispatches
 that could still start. The relay cannot interpret the client's opaque history.
 Keep coverage incomplete when that history cannot be reconciled.
 
-Apply the schema before the release that serves the extension. Drain all older
-relay binaries and legacy writers before recording complete coverage. Older
-relays do not enforce this fence. The coverage command uses `generation` from an
+Apply the schema before deploying the release. Keep `BUZZ_ARTIFACT_SOURCE_ENABLED`
+off while older relay writers or deletion executors can run. Upgrade every
+executor, including ad hoc drain jobs pinned to an older image, or suspend them
+and wait for in-flight work to finish. Drain older relay writers before enabling
+enrollment. Then set `BUZZ_ARTIFACT_SOURCE_ENABLED=true` on the serving relays and
+verify enrollment and deletion using a disposable community. Keep upgraded
+deletion executors in service on rollback while source records exist. Turning
+the flag off removes the NIP-11 advertisement and prevents new enrollments.
+Existing enrollments still enforce their guards and support recovery commands.
+
+The coverage command uses `generation` from an
 inventory read, even if that read is incomplete. Returning a scope to incomplete
 coverage preserves its fence and outstanding operations.
 
@@ -471,7 +479,9 @@ JSON object with these fields.
 A bound artifact's owner must annotate every revision. A bound deletion
 requires the worker to be archived first. The relay applies the source check to
 the same transaction that performs the usual `prev` comparison and commits the
-head. The dispatch operation can admit one artifact. Confirm its acceptance
+head. An ordinary update or move keeps the worker key. A new or reactivated
+worker needs a dispatch reservation. Legacy adoption requires the resource to
+have no held reservation. The dispatch operation can admit one artifact. Confirm its acceptance
 before publishing a worker-start signal. Duplicate revision acknowledgements
 report historical acceptance. They confer no new dispatch authority.
 
@@ -487,16 +497,20 @@ opaque source or task reference must treat coverage as incomplete.
 
 The relay reads bounded keyset pages within one writer snapshot and returns one
 response. An interrupted response must restart from the beginning. A missing
-head, a restricted home or route, a budget overrun, or uncertified legacy
+head, a head that differs from the bound revision, a restricted home or route,
+a budget overrun, or uncertified legacy
 coverage prevents completion. Restricted rows are omitted. The response gives
-no hidden identifiers or counts. An authorized `"coverage":"complete"` response
+no hidden identifiers or counts. Only the origin named by `#h` gets explicit
+channel access. Other homes and routes follow ordinary discovery rules. A head
+that has diverged from its binding requires operator reconciliation. The relay
+refuses a guarded update against that head. An authorized `"coverage":"complete"` response
 contains a relay-signed `proof` over the snapshot generation, owner, community,
 scope, origin and start time. Read and validate the whole response before using
 its proof. It represents state at the cut.
 
 Reserve with a new operation UUID and `mode` of `dispatch` or `sweep`. A sweep
 also includes the exact signed `proof` from the response. The relay checks its
-age and scope, current coverage and visibility, and any active or in-flight
+age and scope, current coverage and visibility across the full scope, and any active or in-flight
 dispatch before acquiring the reservation. A stale proof must be refreshed.
 A held sweep fences new worker admission until release.
 

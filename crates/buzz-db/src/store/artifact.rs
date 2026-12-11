@@ -205,9 +205,7 @@ impl Db {
             Ok(admission) => admission,
             Err(reason) => return Ok(ArtifactOutcome::Rejected(reason)),
         };
-        if !super::artifact_source::admit_revision(&mut tx, event.pubkey, env, admission.as_ref())
-            .await?
-        {
+        if !super::artifact_source::admit_revision(&mut tx, event, env, admission.as_ref()).await? {
             return Ok(ArtifactOutcome::Conflict(
                 super::artifact_source::UNAVAILABLE,
             ));

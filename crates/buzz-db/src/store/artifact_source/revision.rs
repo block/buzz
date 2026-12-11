@@ -1,17 +1,19 @@
 //! Validate source membership under the same transaction as artifact CAS.
-use super::{inventory, lock_writer, SourceScope};
+use super::{has_blocking_binding, inventory, lock_writer, SourceScope};
 use crate::{CommunityTx, Result};
 use buzz_core::{
     artifact::{self, ArtifactEnvelope, ArtifactOp},
     artifact_source::{Binding, Revision},
 };
-use nostr::PublicKey;
+use nostr::{Event, PublicKey};
 use sqlx::FromRow;
 use uuid::Uuid;
 
 #[derive(FromRow)]
 struct Membership {
     scope_id: Uuid,
+    event_id: Vec<u8>,
+    worker: Vec<u8>,
     resource: Vec<u8>,
     source: String,
     archived: bool,
@@ -19,14 +21,15 @@ struct Membership {
 
 pub(in crate::store) async fn admit_revision(
     tx: &mut CommunityTx,
-    owner: PublicKey,
+    event: &Event,
     env: &ArtifactEnvelope,
     declaration: Option<&Revision>,
 ) -> Result<bool> {
+    let owner = event.pubkey;
     lock_writer(tx, owner, &env.artifact_type, false).await?;
     let community = tx.community();
     let prior: Option<Membership> = sqlx::query_as(
-        "SELECT scope_id,resource,source,archived FROM artifact_source_bindings
+        "SELECT scope_id,event_id,worker,resource,source,archived FROM artifact_source_bindings
          WHERE community_id=$1 AND artifact_id=$2",
     )
     .bind(community.as_uuid())
@@ -40,6 +43,7 @@ pub(in crate::store) async fn admit_revision(
                 Write {
                     env,
                     owner,
+                    event_id: event.id.as_bytes(),
                     binding,
                 },
                 prior,
@@ -63,12 +67,14 @@ pub(in crate::store) async fn admit_revision(
 struct Write<'a> {
     env: &'a ArtifactEnvelope,
     owner: PublicKey,
+    event_id: &'a [u8],
     binding: &'a Binding,
 }
 
 struct BoundWrite<'a> {
     scope: SourceScope,
     artifact: Uuid,
+    event_id: &'a [u8],
     resource: Vec<u8>,
     binding: &'a Binding,
 }
@@ -82,6 +88,7 @@ impl<'a> BoundWrite<'a> {
         let Write {
             env,
             owner,
+            event_id,
             binding,
         } = write;
         let Ok(resource) = artifact::event_id(&binding.resource) else {
@@ -89,7 +96,7 @@ impl<'a> BoundWrite<'a> {
         };
         if prior
             .as_ref()
-            .is_some_and(|saved| !saved.matches(binding, &resource))
+            .is_some_and(|saved| !saved.matches(binding, &resource, env.prev.as_deref()))
         {
             return Ok(false);
         }
@@ -116,6 +123,7 @@ impl<'a> BoundWrite<'a> {
         let bound = Self {
             scope,
             artifact: env.id,
+            event_id,
             resource,
             binding,
         };
@@ -123,6 +131,13 @@ impl<'a> BoundWrite<'a> {
             return Ok(false);
         }
         let transition = transition(env.op, binding, prior.as_ref(), complete);
+        if !matches!(transition, Admission::Dispatch(_))
+            && prior
+                .as_ref()
+                .is_some_and(|saved| saved.worker != binding.worker.as_bytes())
+        {
+            return Ok(false);
+        }
         if !bound.admit(tx, transition).await? {
             return Ok(false);
         }
@@ -146,6 +161,9 @@ impl<'a> BoundWrite<'a> {
     }
 
     async fn consume_dispatch(&self, tx: &mut CommunityTx, operation: Uuid) -> Result<bool> {
+        if has_blocking_binding(tx, self.scope, &self.resource).await? {
+            return Ok(false);
+        }
         let updated = sqlx::query(
             "UPDATE artifact_source_operations SET artifact_id=$5
              WHERE community_id=$1 AND scope_id=$2 AND operation_id=$3 AND resource=$4 AND NOT sweep
@@ -162,10 +180,10 @@ impl<'a> BoundWrite<'a> {
     }
 
     async fn can_adopt(&self, tx: &mut CommunityTx) -> Result<bool> {
-        // Returning coverage to incomplete preserves any held sweep.
+        // Legacy admission cannot race either kind of reservation.
         Ok(sqlx::query_scalar(
             "SELECT NOT EXISTS(SELECT 1 FROM artifact_source_operations
-             WHERE community_id=$1 AND scope_id=$2 AND resource=$3 AND sweep AND NOT released)",
+             WHERE community_id=$1 AND scope_id=$2 AND resource=$3 AND NOT released)",
         )
         .bind(self.scope.community.as_uuid())
         .bind(self.scope.id)
@@ -177,13 +195,14 @@ impl<'a> BoundWrite<'a> {
     async fn persist(&self, tx: &mut CommunityTx) -> Result<()> {
         sqlx::query(
             "INSERT INTO artifact_source_bindings
-             (community_id,artifact_id,scope_id,resource,source,worker,route_channel,route_root,archived)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+             (community_id,artifact_id,event_id,scope_id,resource,source,worker,route_channel,route_root,archived)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
              ON CONFLICT (community_id,artifact_id) DO UPDATE SET
-               worker=EXCLUDED.worker,route_channel=EXCLUDED.route_channel,route_root=EXCLUDED.route_root,
+               event_id=EXCLUDED.event_id,worker=EXCLUDED.worker,
+               route_channel=EXCLUDED.route_channel,route_root=EXCLUDED.route_root,
                archived=EXCLUDED.archived",
         )
-        .bind(self.scope.community.as_uuid()).bind(self.artifact).bind(self.scope.id)
+        .bind(self.scope.community.as_uuid()).bind(self.artifact).bind(self.event_id).bind(self.scope.id)
         .bind(&self.resource).bind(&self.binding.source).bind(self.binding.worker.as_bytes())
         .bind(self.binding.channel).bind(self.binding.root.map(|root| root.to_bytes().to_vec()))
         .bind(self.binding.archived).execute(tx.conn()).await?;
@@ -196,12 +215,18 @@ impl<'a> BoundWrite<'a> {
 }
 
 impl Membership {
-    fn matches(&self, declaration: &Binding, resource: &[u8]) -> bool {
+    fn matches(&self, declaration: &Binding, resource: &[u8], previous: Option<&[u8]>) -> bool {
         (
+            Some(self.event_id.as_slice()),
             self.scope_id,
             self.resource.as_slice(),
             self.source.as_str(),
-        ) == (declaration.scope, resource, declaration.source.as_str())
+        ) == (
+            previous,
+            declaration.scope,
+            resource,
+            declaration.source.as_str(),
+        )
     }
 }
 
