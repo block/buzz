@@ -49,6 +49,10 @@ pub(crate) mod reference_check;
 pub mod user_deletion;
 /// Operator-global user restrictions and identity-lock primitives.
 pub mod user_deletion_fences;
+/// The per-user mentions index, written by an outbox worker.
+pub mod user_mentions;
+#[cfg(test)]
+mod user_mentions_postgres_tests;
 
 #[cfg(test)]
 mod event_follow_up_postgres_tests;

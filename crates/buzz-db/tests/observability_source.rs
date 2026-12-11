@@ -882,7 +882,7 @@ fn legacy_compatibility_metrics_remain_pinned_to_the_preexisting_event_write_ent
 ///
 /// A raw `&mut Transaction` or `&mut PgConnection` parameter is not a route:
 /// nothing about its type says the transaction was admitted.
-const GUARDED_TABLE_WRITE_MARKERS: [&str; 9] = [
+const GUARDED_TABLE_WRITE_MARKERS: [&str; 12] = [
     "INSERT INTO events",
     "UPDATE events",
     "DELETE FROM events",
@@ -892,6 +892,9 @@ const GUARDED_TABLE_WRITE_MARKERS: [&str; 9] = [
     "INSERT INTO event_mentions",
     "UPDATE event_mentions",
     "DELETE FROM event_mentions",
+    "INSERT INTO user_mentions",
+    "UPDATE user_mentions",
+    "DELETE FROM user_mentions",
 ];
 
 const COMMUNITY_CHOKEPOINT_MARKER: &str = "begin_community_event_write_transaction(";
@@ -917,7 +920,42 @@ const GUARDED_TX_ADAPTER_METHOD_PINS: [(&str, &str); 1] = [(
 fn production_contains_guarded_write(production_source: &str) -> bool {
     GUARDED_TABLE_WRITE_MARKERS
         .iter()
-        .any(|marker| production_source.contains(marker))
+        .any(|marker| contains_write_marker(production_source, marker))
+}
+
+/// Whether `source` holds `marker` as a whole table name: the next character
+/// is not part of an identifier, so `INSERT INTO user_mentions(` and
+/// `INSERT INTO user_mentions\n` match while `INSERT INTO
+/// user_mentions_activation` (another table) does not.
+fn contains_write_marker(source: &str, marker: &str) -> bool {
+    source.match_indices(marker).any(|(at, _)| {
+        !source[at + marker.len()..]
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_')
+    })
+}
+
+#[test]
+fn a_write_marker_matches_a_whole_table_name_only() {
+    let marker = "INSERT INTO user_mentions";
+    for write in [
+        "INSERT INTO user_mentions(community_id) VALUES ($1)",
+        "INSERT INTO user_mentions (community_id)",
+        "INSERT INTO user_mentions\n(community_id)",
+        "\"INSERT INTO user_mentions",
+        "INSERT INTO user_mentions_activation DEFAULT VALUES; INSERT INTO user_mentions(",
+    ] {
+        assert!(contains_write_marker(write, marker), "{write}");
+    }
+    for other in [
+        "INSERT INTO user_mentions_activation DEFAULT VALUES",
+        "INSERT INTO user_mentions_activation (singleton)",
+        "INSERT INTO user_mentions2 (a)",
+        "INSERT INTO events",
+    ] {
+        assert!(!contains_write_marker(other, marker), "{other}");
+    }
 }
 
 fn fn_signature_starts_here(trimmed_line: &str) -> bool {

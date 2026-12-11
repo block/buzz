@@ -27,7 +27,9 @@
 // scope-lint: manual: mention delete binds community_id = $1; every caller retire SQL does too
 /// Wrap `$retire`, an `UPDATE`/`DELETE` on `events` that retires a
 /// coordinate's previous head, so the same statement drops those rows' mention
-/// index entries. Mention-index reads (`#p` filters and feeds) never return a
+/// index entries. The statement returns each deleted mention row as
+/// `(event_id, event_created_at, channel_id, pubkey_hex)`, which the caller
+/// passes to `user_mentions::removed_from_rows` and queues. Mention-index reads (`#p` filters and feeds) never return a
 /// retired row, so its mention rows are dead weight they must walk and
 /// discard: one per member for every kind:39002 roster republish. `$1` must
 /// bind the community.
@@ -44,14 +46,16 @@ macro_rules! superseded_with_mentions_sql {
         concat!(
             "WITH superseded AS (",
             $retire,
-            " RETURNING id) \
-             DELETE FROM event_mentions mention USING superseded \
-             WHERE mention.community_id = $1 AND mention.event_id = superseded.id"
+            " RETURNING id, channel_id), \
+             gone AS (DELETE FROM event_mentions mention USING superseded \
+             WHERE mention.community_id = $1 AND mention.event_id = superseded.id \
+             RETURNING mention.event_id, mention.event_created_at, mention.channel_id, \
+             mention.pubkey_hex) \
+             SELECT event_id, event_created_at, channel_id, pubkey_hex FROM gone"
         )
     };
 }
 
-// `#[datastore_span]` names `::buzz_db::datastore_span`, including inside this crate.
 extern crate self as buzz_db;
 
 mod runtime;
@@ -113,7 +117,7 @@ pub use store::{
     partition, personal_read, pins, product_feedback, push, reaction, read_state,
     relay_admin_actions, relay_invite, relay_members, relay_operators, reminder, replaceable,
     scheduled_send, search, search_backfill, search_index, search_outbox, storage_accounting,
-    thread, thread_window, user, user_deletion, user_deletion_fences, workflow,
+    thread, thread_window, user, user_deletion, user_deletion_fences, user_mentions, workflow,
 };
 
 pub use allowlist::AllowlistEntry;

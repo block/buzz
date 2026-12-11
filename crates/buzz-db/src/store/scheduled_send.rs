@@ -20,6 +20,7 @@ use crate::observability::WriterOperation;
 use crate::store::nip_fi_disconnect::{
     lock_nip_fi_targets_shared, nip_fi_fence_sql, storage_clock_now_on, NipFiDisconnectMode,
 };
+use crate::user_mentions::MentionRow;
 use crate::{CommunityTx, Db, WriteScope};
 
 /// The stored head of one schedule address.
@@ -464,13 +465,30 @@ async fn delete_schedule_event(
     .execute(tx.conn())
     .await?;
     if kind == KIND_SCHEDULE_STATUS {
-        sqlx::query("DELETE FROM event_mentions WHERE community_id = $1 AND event_id = $2")
-            .bind(tx.community().as_uuid())
-            .bind(id)
-            .execute(tx.conn())
-            .await?;
+        let gone: Vec<MentionRow> = sqlx::query_as(
+            "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = $2 \
+             RETURNING event_id, event_created_at, channel_id, pubkey_hex",
+        )
+        .bind(tx.community().as_uuid())
+        .bind(id)
+        .fetch_all(tx.conn())
+        .await?;
+        stage_removed_status_events(tx, gone).await?;
     }
     Ok(())
+}
+
+/// Queue the per-user index cleanup of the status events whose mention rows
+/// were just deleted. Status events belong to no channel.
+async fn stage_removed_status_events(tx: &mut CommunityTx, gone: Vec<MentionRow>) -> Result<()> {
+    let removed: Vec<_> = crate::user_mentions::removed_from_rows(gone)
+        .into_iter()
+        .map(|removed| crate::user_mentions::Removed {
+            channel_id: None,
+            ..removed
+        })
+        .collect();
+    crate::user_mentions::stage_removed(tx, &removed).await
 }
 
 /// Set-based batch deletion of stored schedule events by `(community_id,
@@ -504,11 +522,15 @@ async fn delete_schedule_events_batch(
         .await?;
     }
     if kind == KIND_SCHEDULE_STATUS {
-        sqlx::query("DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)")
-            .bind(tx.community().as_uuid())
-            .bind(ids)
-            .execute(tx.conn())
-            .await?;
+        let gone: Vec<MentionRow> = sqlx::query_as(
+            "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2) \
+             RETURNING event_id, event_created_at, channel_id, pubkey_hex",
+        )
+        .bind(tx.community().as_uuid())
+        .bind(ids)
+        .fetch_all(tx.conn())
+        .await?;
+        stage_removed_status_events(tx, gone).await?;
     }
     Ok(())
 }

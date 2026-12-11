@@ -70,23 +70,9 @@ pub(crate) async fn insert_mentions_in_transaction(
 ) -> Result<()> {
     // scope-lint: manual: INSERT writes community_id (bound from tx) on every event_mentions row
     let community_id = tx.community();
-    let p_tags: Vec<&str> = event
-        .tags
-        .iter()
-        .filter_map(|tag| {
-            let tag_vec = tag.as_slice();
-            if tag_vec.len() >= 2
-                && tag_vec[0] == "p"
-                && !buzz_core::filter::is_workflow_owner_attribution(event, tag)
-            {
-                Some(tag_vec[1].as_str())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    if p_tags.is_empty() {
+    // Valid, lowercased p-tag pubkeys; malformed ones are logged and skipped.
+    let valid_pubkeys = crate::user_mentions::mentioned_pubkeys(event);
+    if valid_pubkeys.is_empty() {
         return Ok(());
     }
 
@@ -95,28 +81,6 @@ pub(crate) async fn insert_mentions_in_transaction(
     let created_at = DateTime::from_timestamp(created_at_secs, 0)
         .ok_or(crate::error::DbError::InvalidTimestamp(created_at_secs))?;
     let kind = event.kind.as_u16() as u32;
-
-    // Validate and normalize pubkeys, logging any malformed ones.
-    let valid_pubkeys: Vec<String> = p_tags
-        .into_iter()
-        .filter(|pk| {
-            if pk.len() != 64 || !pk.chars().all(|c| c.is_ascii_hexdigit()) {
-                tracing::debug!(
-                    event_id = %event.id,
-                    invalid_ptag = pk,
-                    "skipping malformed p-tag in insert_mentions"
-                );
-                false
-            } else {
-                true
-            }
-        })
-        .map(|pk| pk.to_ascii_lowercase())
-        .collect();
-
-    if valid_pubkeys.is_empty() {
-        return Ok(());
-    }
 
     // Multi-row INSERT ... ON CONFLICT DO NOTHING, chunked to stay under
     // Postgres's 65,535 bind-parameter statement cap (8 binds per row caps a
@@ -170,6 +134,9 @@ pub(crate) async fn insert_mentions_in_transaction(
 
         qb.build().execute(tx.conn()).await?;
     }
+    // The per-user index is written later by an outbox worker, never here:
+    // this transaction holds the event's key, not the mentioned users'.
+    crate::user_mentions::stage_add(tx, event, channel_id).await?;
     Ok(())
 }
 
