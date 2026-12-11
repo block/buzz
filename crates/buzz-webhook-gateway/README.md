@@ -123,8 +123,9 @@ that endpoint and keeps the public community URL for the Host header,
 identity assertion and NIP-42 proof. The private transport must encrypt
 and authenticate the connection between workloads.
 
-The public intake route has a per-process fail-fast concurrency limit
-(`BUZZ_WEBHOOK_INTAKE_CONCURRENCY`, default 32) and a whole-request deadline
+The public intake route has a per-process fail-fast limit on requests doing
+store work (`BUZZ_WEBHOOK_INTAKE_CONCURRENCY`, default 32, maximum 1024), taken
+once the body is read so a slow upload holds no slot, and a whole-request deadline
 (`BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS`, default 10000, range 1000–120000).
 Saturation and deadline expiry return HTTP 503 so senders can retry. `BUZZ_WEBHOOK_INTAKE_MAX_SECRETS` limits eligible verification keys (default 8,
 maximum 128); overflow fails closed with 503 and an operator error log. Confirm
