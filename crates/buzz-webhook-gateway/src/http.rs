@@ -51,7 +51,7 @@ impl AppState {
 pub struct IntakeLimits {
     /// Bodies above this are refused with 413 before any handler runs.
     pub max_body_bytes: usize,
-    /// Fail-fast process-wide request concurrency.
+    /// Fail-fast process-wide limit on requests doing store work.
     pub concurrency: usize,
     /// Deadline for the complete intake request.
     pub timeout: Duration,
@@ -127,17 +127,6 @@ async fn ready(State(state): State<AppState>) -> Response {
     error(StatusCode::SERVICE_UNAVAILABLE, "not_ready")
 }
 
-async fn limit_intake(
-    State(permits): State<Arc<Semaphore>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let Ok(_permit) = permits.try_acquire_owned() else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
-    };
-    next.run(request).await
-}
-
 /// Build the gateway router for the public listener.
 pub fn router(state: AppState) -> Router {
     let mut app = crate::intake::routes()
@@ -146,10 +135,11 @@ pub fn router(state: AppState) -> Router {
             StatusCode::SERVICE_UNAVAILABLE,
             state.intake.timeout,
         ))
-        .layer(middleware::from_fn_with_state(
-            Arc::new(Semaphore::new(state.intake.concurrency)),
-            limit_intake,
-        ));
+        // Shared by every clone of this router. The handler takes a permit
+        // once the body is read, so a slow upload costs only its connection.
+        .layer(Extension(Arc::new(Semaphore::new(
+            state.intake.concurrency,
+        ))));
     if state.user_management.is_some() {
         app = app.merge(crate::management::user::routes());
     }
@@ -303,52 +293,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn intake_deadline_and_concurrency_cover_streaming_body_across_clones() {
+    async fn stalled_bodies_time_out_without_holding_intake_permits() {
         use futures_util::stream;
         use std::convert::Infallible;
         let mut state = memory_state();
-        state.intake.concurrency = 2;
+        state.intake.concurrency = 1;
         state.intake.timeout = Duration::from_millis(200);
-        let public = router(state.clone());
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let private = private_router(state, recorder.handle());
-        let mut tasks = Vec::new();
-        for _ in 0..2 {
-            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            let stalled = stream::once(async move {
-                let _ = ready_tx.send(());
-                std::future::pending::<Result<axum::body::Bytes, Infallible>>().await
-            });
-            let request = Request::post("/v1/webhooks/00000000-0000-0000-0000-000000000001")
-                .body(Body::from_stream(stalled))
-                .unwrap();
-            tasks.push(tokio::spawn(public.clone().oneshot(request)));
-            ready_rx.await.unwrap();
-        }
+        let public = router(state);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let stalled = stream::once(async move {
+            let _ = ready_tx.send(());
+            std::future::pending::<Result<axum::body::Bytes, Infallible>>().await
+        });
+        let request = Request::post("/v1/webhooks/00000000-0000-0000-0000-000000000001")
+            .body(Body::from_stream(stalled))
+            .unwrap();
+        let stalled = tokio::spawn(public.clone().oneshot(request));
+        ready_rx.await.unwrap();
         let request = Request::post("/v1/webhooks/00000000-0000-0000-0000-000000000001")
             .body(Body::empty())
             .unwrap();
         assert_eq!(
-            tokio::time::timeout(Duration::from_millis(50), public.clone().oneshot(request))
+            tokio::time::timeout(Duration::from_millis(100), public.oneshot(request))
                 .await
                 .unwrap()
                 .unwrap()
                 .status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(get_response(private, "/_readiness").await.0, StatusCode::OK);
-        for task in tasks {
-            assert_eq!(
-                task.await.unwrap().unwrap().status(),
-                StatusCode::SERVICE_UNAVAILABLE
-            );
-        }
-        let request = Request::post("/v1/webhooks/00000000-0000-0000-0000-000000000001")
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            public.oneshot(request).await.unwrap().status(),
             StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), stalled)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 
@@ -366,13 +346,30 @@ mod tests {
             .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(port));
         let mut state = memory_state();
         state.store = Arc::new(crate::postgres::PostgresStore::new(pool));
+        state.intake.concurrency = 1;
         state.intake.timeout = Duration::from_millis(200);
-        let public = router(state);
+        let public = router(state.clone());
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let private = private_router(state, recorder.handle());
         let request = Request::post("/v1/webhooks/00000000-0000-0000-0000-000000000001")
             .body(Body::empty())
             .unwrap();
-        let request = tokio::spawn(public.oneshot(request));
+        let request = tokio::spawn(public.clone().oneshot(request));
         accepted_rx.await.unwrap();
+        // The blocked lookup holds the only permit, so a clone of the router
+        // refuses the next request at once; the private listener is unaffected.
+        let saturated = Request::post("/v1/webhooks/00000000-0000-0000-0000-000000000001")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(50), public.oneshot(saturated))
+                .await
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(get_response(private, "/_liveness").await.0, StatusCode::OK);
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(1), request)
                 .await
