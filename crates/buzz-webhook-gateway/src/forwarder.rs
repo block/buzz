@@ -33,7 +33,9 @@ pub use event::{
 };
 
 use crate::config::RelayScheme;
-use crate::metrics::{record_forward, record_forwarder_failure, ForwardResult};
+use crate::metrics::{
+    record_forward, record_forwarder_failure, record_queue_age, ForwardResult, QueueStage,
+};
 use crate::relay_client::{LookupResult, RelayClient, SubmitResult};
 use crate::signer::{Identity, MessageSigner, SignerError};
 use crate::store::{ClaimedMessage, ForwardOutcome, Store, StoreError};
@@ -125,8 +127,17 @@ impl Forwarder {
                     ),
                     outcome = send.attempt(&message) => outcome,
                 };
+                let now = (send.now)();
+                let result = match &outcome {
+                    ForwardOutcome::Accepted { .. } => ForwardResult::Accepted,
+                    ForwardOutcome::Failed { .. } => ForwardResult::Failed,
+                    ForwardOutcome::Retry { .. } | ForwardOutcome::Restamp { .. } => {
+                        ForwardResult::Retry
+                    }
+                };
+                record_queue_age(QueueStage::Forward, result.label(), message.received_at, now);
                 if let Err(error) = store
-                    .complete_message(&message, outcome, (send.now)())
+                    .complete_message(&message, outcome, now)
                     .await
                 {
                     record_forwarder_failure();

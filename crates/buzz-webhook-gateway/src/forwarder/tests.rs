@@ -457,6 +457,48 @@ async fn retry_keeps_message_queued_with_same_event_id_then_accepts() {
 }
 
 #[tokio::test]
+async fn each_attempt_records_how_long_the_message_waited() {
+    let (store, _) = seeded_store().await;
+    let relay = FakeRelay::new(vec![
+        SubmitResult::Retry("relay returned 429".to_owned()),
+        SubmitResult::Accepted,
+    ]);
+    let signer: Arc<dyn MessageSigner> = Arc::new(GatewayKeySigner::new(Keys::generate()));
+    fn five_minutes_later() -> DateTime<Utc> {
+        t0() + Duration::minutes(5)
+    }
+
+    let (recorder, handle) = crate::metrics::test_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let first = forwarder(
+        store.clone(),
+        relay.clone(),
+        signer.clone(),
+        one_second_later,
+    );
+    assert_eq!(first.run_once().await.unwrap(), 1);
+    let second = forwarder(store, relay, signer, five_minutes_later);
+    assert_eq!(second.run_once().await.unwrap(), 1);
+
+    // The webhook arrived at t0: the retry waited 1 s, the send 300 s.
+    let scrape = handle.render();
+    let retry = r#"webhook_gateway_queue_age_seconds_bucket{stage="forward",outcome="retry""#;
+    assert!(
+        scrape.contains(&format!(r#"{retry},le="1"}} 1"#)),
+        "{scrape}"
+    );
+    let accepted = r#"webhook_gateway_queue_age_seconds_bucket{stage="forward",outcome="accepted""#;
+    assert!(
+        scrape.contains(&format!(r#"{accepted},le="60"}} 0"#)),
+        "{scrape}"
+    );
+    assert!(
+        scrape.contains(&format!(r#"{accepted},le="300"}} 1"#)),
+        "{scrape}"
+    );
+}
+
+#[tokio::test]
 async fn an_expired_stamp_is_renewed_only_after_the_relay_lacks_the_earlier_send() {
     fn outage_over() -> DateTime<Utc> {
         t0() + Duration::minutes(40)

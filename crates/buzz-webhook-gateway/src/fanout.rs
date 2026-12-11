@@ -23,7 +23,9 @@ use crate::channel_subscriptions::{ChannelSubscriptions, RuleSet, SubscriptionSo
 use crate::filter::{
     compile_message_data_expr, compile_message_expr, Budget, CompileError, Delivery, EvalError,
 };
-use crate::metrics::{record_fanout, record_fanout_failure, FanoutResult};
+use crate::metrics::{
+    record_fanout, record_fanout_failure, record_queue_age, FanoutResult, QueueStage,
+};
 use crate::signer::SignerError;
 use crate::store::{
     storable, ClaimedDelivery, DeliveryMode, FanoutCommit, FanoutOutcome, MessageGroup, NewMessage,
@@ -312,6 +314,12 @@ async fn fan_out(
         Evaluation::Retry(error) => {
             // Leave the row leased; it returns when the lease ends.
             record_fanout(FanoutResult::Retry);
+            record_queue_age(
+                QueueStage::Fanout,
+                FanoutResult::Retry.label(),
+                received_at,
+                now(),
+            );
             tracing::warn!(%error, "webhook gateway fan-out deferred");
             return Ok(());
         }
@@ -323,11 +331,15 @@ async fn fan_out(
         FanoutOutcome::Directed { .. } => FanoutResult::Fanned(1),
         FanoutOutcome::Failed(_) => FanoutResult::Failed,
     };
+    let settled_at = now();
     match store
-        .complete_fanout(integration_id, &delivery_id, attempts, outcome, now())
+        .complete_fanout(integration_id, &delivery_id, attempts, outcome, settled_at)
         .await?
     {
-        FanoutCommit::Settled => record_fanout(result),
+        FanoutCommit::Settled => {
+            record_fanout(result);
+            record_queue_age(QueueStage::Fanout, result.label(), received_at, settled_at);
+        }
         FanoutCommit::Lost => {}
     }
     Ok(())
@@ -529,6 +541,47 @@ mod tests {
             };
             assert_eq!(store.message(&key).unwrap().channel_id, channel_id);
         }
+    }
+
+    #[tokio::test]
+    async fn a_settled_delivery_records_how_long_it_waited() {
+        fn twenty_seconds_later() -> DateTime<Utc> {
+            t0() + Duration::seconds(20)
+        }
+        let store = Arc::new(MemoryStore::default());
+        let id = integration(&store, None, None).await;
+        let mut subscriptions = TestSubscriptions::default();
+        subscriptions
+            .add(
+                id,
+                nostr::Keys::generate().public_key(),
+                Uuid::new_v4(),
+                "true",
+            )
+            .await;
+        deliver(&store, id, "d-1", br#"{"action":"opened"}"#).await;
+        let fanout = Fanout {
+            store: store.clone(),
+            subscriptions: Arc::new(subscriptions),
+            concurrency: 1,
+            retry_max_age: Duration::hours(24),
+            now: twenty_seconds_later,
+        };
+
+        let (recorder, handle) = crate::metrics::test_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        assert_eq!(fanout.run_once().await.unwrap(), 1);
+
+        let scrape = handle.render();
+        let series = r#"webhook_gateway_queue_age_seconds_bucket{stage="fanout",outcome="fanned""#;
+        assert!(
+            scrape.contains(&format!(r#"{series},le="15"}} 0"#)),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains(&format!(r#"{series},le="60"}} 1"#)),
+            "{scrape}"
+        );
     }
 
     #[tokio::test]

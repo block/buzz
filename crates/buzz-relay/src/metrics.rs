@@ -183,6 +183,20 @@ const SEARCH_VISIBILITY_BUCKETS_S: [f64; 16] = [
 /// Ratio buckets for the shadow search's top-hit overlap.
 const SEARCH_OVERLAP_BUCKETS: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
 
+/// Byte buckets for `buzz_event_payload_bytes`: a short chat message, a long
+/// one, rendered integration text, and the relay's default frame limit.
+const EVENT_PAYLOAD_BYTES_BUCKETS: [f64; 9] = [
+    256.0,
+    1024.0,
+    4.0 * 1024.0,
+    16.0 * 1024.0,
+    64.0 * 1024.0,
+    128.0 * 1024.0,
+    256.0 * 1024.0,
+    512.0 * 1024.0,
+    1024.0 * 1024.0,
+];
+
 /// Integer-count buckets for fan-out recipient histograms.
 const FANOUT_BUCKETS: [f64; 9] = [0.0, 1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0, 1000.0];
 
@@ -288,6 +302,10 @@ fn configured_prometheus_builder(
         .set_buckets_for_metric(
             Matcher::Full("buzz_fanout_recipients".to_owned()),
             &FANOUT_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("buzz_event_payload_bytes".to_owned()),
+            &EVENT_PAYLOAD_BYTES_BUCKETS,
         )?;
     Ok(builder)
 }

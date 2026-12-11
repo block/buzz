@@ -4,6 +4,7 @@
 //! integration id, delivery id, community host, or other request-scoped value
 //! is ever used as a label, so cardinality is bounded regardless of traffic.
 
+use chrono::{DateTime, Utc};
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
 
 /// Install the global metrics recorder and return the render handle.
@@ -11,16 +12,69 @@ use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, Promet
 /// The private listener uses the handle to serve `GET /metrics`.
 /// Must be called at most once per process, from within a Tokio runtime.
 pub fn install() -> Result<PrometheusHandle, BuildError> {
+    builder()?.install_recorder()
+}
+
+/// The exporter with every histogram's buckets, shared by [`install`] and tests.
+fn builder() -> Result<PrometheusBuilder, BuildError> {
     PrometheusBuilder::new()
         .set_buckets_for_metric(
             Matcher::Full("webhook_gateway_forward_seconds".to_owned()),
             &FORWARD_LATENCY_BUCKETS_S,
         )?
-        .install_recorder()
+        .set_buckets_for_metric(Matcher::Full(QUEUE_AGE.to_owned()), &QUEUE_AGE_BUCKETS_S)
+}
+
+/// A local recorder with the production buckets, for tests that drive a worker.
+#[cfg(test)]
+pub(crate) fn test_recorder() -> (
+    metrics_exporter_prometheus::PrometheusRecorder,
+    PrometheusHandle,
+) {
+    let recorder = builder()
+        .expect("valid gateway metric buckets")
+        .build_recorder();
+    let handle = recorder.handle();
+    (recorder, handle)
 }
 
 const FORWARD_LATENCY_BUCKETS_S: [f64; 10] =
     [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+
+const QUEUE_AGE: &str = "webhook_gateway_queue_age_seconds";
+
+/// From a prompt send to the default 24-hour retry budget, after which an
+/// item fails instead of retrying.
+const QUEUE_AGE_BUCKETS_S: [f64; 9] = [
+    1.0, 5.0, 15.0, 60.0, 300.0, 900.0, 3_600.0, 14_400.0, 86_400.0,
+];
+
+/// The worker that settled or re-queued an item.
+#[derive(Debug, Clone, Copy)]
+pub enum QueueStage {
+    /// Turning a verified delivery into channel messages.
+    Fanout,
+    /// Sending one channel message to its relay.
+    Forward,
+}
+
+/// Record how long an item had waited since its webhook arrived when an
+/// attempt settled it or put it back in the queue. The gateway keeps no
+/// queue-depth gauge, so this is the backlog signal: when the relay throttles
+/// an integration, the ages of its retries climb toward the retry budget.
+pub fn record_queue_age(
+    stage: QueueStage,
+    outcome: &'static str,
+    received_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) {
+    let stage = match stage {
+        QueueStage::Fanout => "fanout",
+        QueueStage::Forward => "forward",
+    };
+    let seconds = (now - received_at).num_milliseconds().max(0) as f64 / 1000.0;
+    metrics::histogram!(QUEUE_AGE, "stage" => stage, "outcome" => outcome).record(seconds);
+}
 
 /// How one forward attempt ended.
 #[derive(Debug, Clone, Copy)]
@@ -30,15 +84,21 @@ pub enum ForwardResult {
     Retry,
 }
 
+impl ForwardResult {
+    /// The `outcome` label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Failed => "failed",
+            Self::Retry => "retry",
+        }
+    }
+}
+
 /// Record one forward attempt and, when the relay was contacted, its
 /// round-trip latency.
 pub fn record_forward(result: ForwardResult, seconds: Option<f64>) {
-    let label = match result {
-        ForwardResult::Accepted => "accepted",
-        ForwardResult::Failed => "failed",
-        ForwardResult::Retry => "retry",
-    };
-    metrics::counter!("webhook_gateway_forward_total", "outcome" => label).increment(1);
+    metrics::counter!("webhook_gateway_forward_total", "outcome" => result.label()).increment(1);
     if let Some(seconds) = seconds {
         metrics::histogram!("webhook_gateway_forward_seconds").record(seconds);
     }
@@ -53,17 +113,23 @@ pub enum FanoutResult {
     Retry,
 }
 
+impl FanoutResult {
+    /// The `outcome` label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fanned(_) => "fanned",
+            Self::Failed => "failed",
+            Self::Retry => "retry",
+        }
+    }
+}
+
 /// Record one delivery fan-out.
 pub fn record_fanout(result: FanoutResult) {
-    let label = match result {
-        FanoutResult::Fanned(messages) => {
-            metrics::counter!("webhook_gateway_fanout_messages_total").increment(messages);
-            "fanned"
-        }
-        FanoutResult::Failed => "failed",
-        FanoutResult::Retry => "retry",
-    };
-    metrics::counter!("webhook_gateway_fanout_total", "outcome" => label).increment(1);
+    if let FanoutResult::Fanned(messages) = result {
+        metrics::counter!("webhook_gateway_fanout_messages_total").increment(messages);
+    }
+    metrics::counter!("webhook_gateway_fanout_total", "outcome" => result.label()).increment(1);
 }
 
 /// Record a fan-out poll or settlement that could not reach the store.
@@ -150,6 +216,13 @@ mod tests {
         record_fanout_failure();
         record_fanout(FanoutResult::Fanned(2));
         record_fanout(FanoutResult::Retry);
+        let t0 = DateTime::<Utc>::UNIX_EPOCH;
+        record_queue_age(
+            QueueStage::Forward,
+            "retry",
+            t0,
+            t0 + chrono::Duration::seconds(2),
+        );
         let rendered = handle.render();
         for needle in [
             "webhook_gateway_readiness_failures_total",
@@ -158,6 +231,7 @@ mod tests {
             "webhook_gateway_forward_total",
             "webhook_gateway_forward_seconds",
             "webhook_gateway_forwarder_failures_total",
+            "webhook_gateway_queue_age_seconds",
             "webhook_gateway_fanout_failures_total",
             "webhook_gateway_fanout_total",
             "webhook_gateway_fanout_messages_total",
