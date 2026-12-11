@@ -153,7 +153,8 @@ impl SubscriptionScope {
     }
 
     fn add_channel(&mut self, channel_id: Uuid) {
-        // Sorted, so equal sets compare equal whatever the request order.
+        // Sorted, so equal sets compare equal whatever the request order and
+        // `matches_channel` can binary-search in O(log C).
         if let Err(at) = self.channels.binary_search(&channel_id) {
             self.channels.insert(at, channel_id);
         }
@@ -179,7 +180,8 @@ impl SubscriptionScope {
                 .addressed
                 .as_ref()
                 .is_some_and(|access| access.permits(channel_id));
-        let named = route.reaches_channel_scopes() && self.channels.contains(&channel_id);
+        let named =
+            route.reaches_channel_scopes() && self.channels.binary_search(&channel_id).is_ok();
         // Fail closed: a delivery any addressed scope makes is gated.
         (addressed || named).then_some(addressed)
     }
@@ -665,10 +667,9 @@ impl SubscriptionRegistry {
                     .iter()
                     .filter_map(|(sub_id, subscription)| {
                         (subscription.community_id == community_id
-                            && subscription
-                                .filters
-                                .iter()
-                                .any(|(_, scope)| scope.channel_ids().contains(&channel_id)))
+                            && subscription.filters.iter().any(|(_, scope)| {
+                                scope.channel_ids().binary_search(&channel_id).is_ok()
+                            }))
                         .then_some(sub_id.clone())
                     })
                     .collect()
@@ -4080,5 +4081,42 @@ mod tests {
         assert!(registry.remove_holder(conn, "m", current).is_some());
         assert!(registry.addressed_subscriptions().is_empty());
         assert!(registry.addressed_index.is_empty());
+    }
+
+    #[test]
+    fn scope_inserted_in_descending_order_stays_sorted_across_matches_and_removals() {
+        let ids: Vec<Uuid> = (1..=7u128).rev().map(Uuid::from_u128).collect();
+        let mut scope = SubscriptionScope::channels(ids.iter().copied());
+        assert!(scope.channel_ids().windows(2).all(|w| w[0] < w[1]));
+        for &id in &ids {
+            assert_eq!(
+                scope.matches_channel(Some(id), FanoutRoute::Channel),
+                Some(false)
+            );
+        }
+        assert_eq!(
+            scope.matches_channel(Some(Uuid::from_u128(99)), FanoutRoute::Channel),
+            None
+        );
+
+        for &drop_id in &[Uuid::from_u128(4), Uuid::from_u128(7), Uuid::from_u128(1)] {
+            assert!(scope.remove_channel(drop_id));
+            assert_eq!(
+                scope.matches_channel(Some(drop_id), FanoutRoute::Channel),
+                None
+            );
+            assert!(scope.channel_ids().windows(2).all(|w| w[0] < w[1]));
+        }
+        for &keep_id in &[
+            Uuid::from_u128(2),
+            Uuid::from_u128(3),
+            Uuid::from_u128(5),
+            Uuid::from_u128(6),
+        ] {
+            assert_eq!(
+                scope.matches_channel(Some(keep_id), FanoutRoute::Channel),
+                Some(false)
+            );
+        }
     }
 }
