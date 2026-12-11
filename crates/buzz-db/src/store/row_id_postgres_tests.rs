@@ -106,6 +106,12 @@ fn assert_v7(what: &str, id: Uuid) {
     assert_eq!(id.get_version_num(), 7, "{what} id {id} is not a UUIDv7");
 }
 
+/// Channel and DM ids must stay UUIDv4: the relay rejects any other version
+/// as a push lease `#h` value.
+fn assert_push_lease_h(what: &str, id: Uuid) {
+    assert_eq!(id.get_version_num(), 4, "{what} id {id} is not a UUIDv4");
+}
+
 /// Reports, audit rows, enforcement actions and their outbox rows.
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -423,8 +429,8 @@ async fn finalizer_outbox_rows_bind_uuid_v7_ids() {
     }
 }
 
-/// Invites, API tokens, channels, direct messages, workflows and runs. The
-/// last four already bound their ids (as UUIDv4); they now share the helper.
+/// Invites, API tokens, workflows and runs bind UUIDv7 ids. Channels and
+/// direct messages keep UUIDv4: push leases accept only v4 `#h` values.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn tenant_writers_bind_uuid_v7_ids() {
@@ -486,14 +492,14 @@ async fn tenant_writers_bind_uuid_v7_ids() {
     )
     .await
     .expect("create channel");
-    assert_v7("channel", channel.id);
+    assert_push_lease_h("channel", channel.id);
 
     let allow: crate::dm::AgentAddPolicy<'static> = &|_: &str, _: &[u8]| Ok(());
     let (dm_channel, created) = dm::open_dm(&f.pool, f.community, &[&peer], &owner, false, allow)
         .await
         .expect("open dm");
     assert!(created);
-    assert_v7("dm channel", dm_channel.id);
+    assert_push_lease_h("dm channel", dm_channel.id);
 
     let workflow_id = workflow::create_workflow(
         &f.pool,
@@ -523,7 +529,4 @@ async fn tenant_writers_bind_uuid_v7_ids() {
     f.assert_all_v7("api_tokens", "community_id").await;
     f.assert_all_v7("workflows", "community_id").await;
     f.assert_all_v7("workflow_runs", "community_id").await;
-    // Creating a community-less pair of DM/channel rows does not add other
-    // channels, so every channel in this community was written by the test.
-    f.assert_all_v7("channels", "community_id").await;
 }

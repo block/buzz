@@ -13,6 +13,11 @@
 //!
 //! Tokens, nonces and claim handles that must not be guessable do not use
 //! this function: they keep `Uuid::new_v4()` (122 random bits).
+//!
+//! Channel and DM ids also keep `Uuid::new_v4()` for now. They appear as `#h`
+//! values in push leases, and the relay accepts only v4 there (`h_grammar`,
+//! see docs/buzz-push.md) until mobile builds that parse only that grammar
+//! have drained.
 
 use uuid::Uuid;
 
