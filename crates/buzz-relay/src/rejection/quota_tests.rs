@@ -2,8 +2,8 @@
 //! disposable identities and expiring keys, never FLUSHDB or a shared identity.
 
 use super::*;
+use crate::settings::flags::Value;
 use axum::extract::ws::Message as WsMessage;
-use buzz_feature_flags::Value;
 use buzz_pubsub::rate_limiter::RedisRateLimiter;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use nostr::{EventBuilder, Keys, Kind};
@@ -16,7 +16,7 @@ async fn state_with_limits(messages: u64, agent_messages: u64, ws: u64) -> AppSt
     let url = std::env::var("BUZZ_TEST_REDIS_URL").expect("explicit isolated BUZZ_TEST_REDIS_URL");
     let mut state = (*crate::state::tests::test_state().await).clone();
     let int = |limit: u64| Value::Int(i64::try_from(limit).unwrap());
-    state.feature_flags = Arc::new(crate::feature_flags::FeatureFlags::fixed([
+    state.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([
         (crate::settings::HUMAN_MESSAGES_PER_MIN.key, int(messages)),
         (
             crate::settings::AGENT_STANDARD_MESSAGES_PER_MIN.key,

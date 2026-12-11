@@ -1,6 +1,6 @@
 # Relay settings
 
-Generated from `crates/buzz-relay/src/settings.rs` by `just relay-settings-doc`; do not edit.
+Generated from `crates/buzz-relay/src/settings/mod.rs` by `just relay-settings-doc`; do not edit.
 
 ## Live settings
 

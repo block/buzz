@@ -10,8 +10,10 @@ use super::*;
 
 use std::sync::Arc;
 
+use crate::settings::{
+    flags::EvaluationContext, flags::StaticEvaluator, registry::Live, registry::Settings,
+};
 use buzz_core::CommunityId;
-use buzz_feature_flags::{EvaluationContext, Live, Settings, StaticEvaluator};
 
 /// Every env var `Config::from_env` reads. Each scenario starts from all of
 /// them unset.

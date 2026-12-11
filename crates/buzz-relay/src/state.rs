@@ -1973,7 +1973,7 @@ pub struct AppState {
 
     /// The process feature flags. Declared defaults until `main.rs` installs
     /// the provider chosen at startup.
-    pub feature_flags: Arc<crate::feature_flags::FeatureFlags>,
+    pub feature_flags: Arc<crate::settings::provider::FeatureFlags>,
 }
 
 impl AppState {
@@ -2249,9 +2249,9 @@ impl AppState {
             nip_fi_command_replay,
             nip_fi_publish_tasks: tokio_util::task::TaskTracker::new(),
             nip_fi_shadow_sessions: Arc::default(),
-            feature_flags: Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+            feature_flags: Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
                 "static",
-                Arc::new(buzz_feature_flags::StaticEvaluator),
+                Arc::new(crate::settings::flags::StaticEvaluator),
             )),
         };
         (

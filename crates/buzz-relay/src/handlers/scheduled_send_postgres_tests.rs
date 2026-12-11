@@ -4,10 +4,10 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+use crate::settings::{flags::EvaluationContext, flags::FlagEvaluator, registry::Live};
 use buzz_auth::Scope;
 use buzz_core::kind::KIND_SCHEDULE_INSTRUCTION;
 use buzz_db::scheduled_send::{ActiveSchedule, InstructionOutcome, ScheduleInstruction};
-use buzz_feature_flags::{EvaluationContext, FlagEvaluator, Live};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use serde_json::json;
 use uuid::Uuid;
@@ -62,7 +62,7 @@ pub(super) struct Bench {
 pub(super) fn switch(state: &mut Arc<AppState>, switches: &Arc<Switches>) {
     Arc::get_mut(state)
         .expect("the test owns its state")
-        .feature_flags = Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+        .feature_flags = Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
         "test",
         switches.clone(),
     ));

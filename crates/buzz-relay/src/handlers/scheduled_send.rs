@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
+use crate::settings::{flags::EvaluationContext, registry::Live};
 use buzz_core::kind::KIND_SCHEDULE_STATUS;
 use buzz_core::{CommunityId, StoredEvent, TenantContext};
 use buzz_db::scheduled_send::{
     ActiveSchedule, InstructionOutcome, NipFiAdmissionContext, OwnerProvenance, ScheduleInstruction,
 };
-use buzz_feature_flags::{EvaluationContext, Live};
 use buzz_pubsub::EventTopic;
 use nostr::{Event, EventBuilder, Keys, Kind, PublicKey, Tag, Timestamp};
 use serde::Deserialize;

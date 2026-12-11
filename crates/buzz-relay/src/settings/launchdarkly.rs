@@ -1,4 +1,12 @@
-use http::{uri::Authority, Uri};
+//! LaunchDarkly-backed evaluator.
+//!
+//! A community evaluation sends kind `community` plus optional kind `pubkey`;
+//! a process evaluation sends one kind `relay` context keyed `relay`. A
+//! percentage rollout must set `contextKind` to one of those kinds: one that
+//! omits it buckets on `user`, which Buzz never sends. LaunchDarkly numbers are
+//! `f64`; an integer setting accepts only values that convert to `i64` exactly.
+
+use axum::http::{uri::Authority, Uri};
 use launchdarkly_server_sdk::{
     BuildError, Client, ConfigBuildError, ConfigBuilder, Context, ContextBuilder,
     MultiContextBuilder,
@@ -6,7 +14,7 @@ use launchdarkly_server_sdk::{
 use std::time::Duration;
 use thiserror::Error;
 
-use crate::{EvaluationContext, FlagEvaluator};
+use super::flags::{EvaluationContext, FlagEvaluator};
 
 const COMMUNITY_CONTEXT_KIND: &str = "community";
 const PUBKEY_CONTEXT_KIND: &str = "pubkey";
@@ -359,7 +367,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_flag_missing_from_launchdarkly_falls_back_to_env_then_default() {
-        use crate::settings::{EnvSnapshot, Live, Registry, Scope, Settings};
+        use crate::settings::registry::{EnvSnapshot, Live, Registry, Scope, Settings};
         use std::sync::Arc;
         static ENABLED: Live<bool> = Live {
             env: "TEST_ENABLED",
@@ -435,7 +443,14 @@ mod tests {
         .expect("valid preconfigured weighted rollout flag")
     }
 
+    /// The SDK's HTTP client needs a process rustls provider, and the relay
+    /// compiles in several, so tests install ring as `main` does.
+    fn install_ring() {
+        let _already_installed = rustls::crypto::ring::default_provider().install_default();
+    }
+
     fn test_config(test_data: &TestData) -> Config {
+        install_ring();
         ConfigBuilder::new("sdk-key")
             .data_source(test_data)
             .event_processor(&NullEventProcessorBuilder::new())
@@ -444,6 +459,7 @@ mod tests {
     }
 
     fn default_test_config(test_data: &TestData) -> Config {
+        install_ring();
         ConfigBuilder::new("sdk-key")
             .data_source(test_data)
             .build()
@@ -599,6 +615,7 @@ mod tests {
             "https://relay.internal:8443/path-prefix",
         ];
 
+        install_ring();
         for endpoint in valid_cases {
             let result = LaunchDarklyEvaluator::from_runtime_config(
                 LaunchDarklyRuntimeConfig::new("sdk-key").with_relay_proxy_endpoint(endpoint),

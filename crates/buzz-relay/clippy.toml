@@ -46,12 +46,12 @@ disallowed-methods = [
 
     # BEGIN buzz-relay env-read ban
     # Settings. Every env var the relay reads is declared in
-    # crates/buzz-relay/src/settings.rs and read from the startup snapshot, so a
+    # crates/buzz-relay/src/settings/mod.rs and read from the startup snapshot, so a
     # raw read is an undeclared, undocumented setting.
-    { path = "std::env::var", reason = "declare the variable in crates/buzz-relay/src/settings.rs and read it from the EnvSnapshot" },
-    { path = "std::env::var_os", reason = "declare the variable in crates/buzz-relay/src/settings.rs and read it from the EnvSnapshot" },
-    { path = "std::env::vars", reason = "declare each variable in crates/buzz-relay/src/settings.rs and read it from the EnvSnapshot" },
-    { path = "std::env::vars_os", reason = "declare each variable in crates/buzz-relay/src/settings.rs and read it from the EnvSnapshot" },
+    { path = "std::env::var", reason = "declare the variable in crates/buzz-relay/src/settings/mod.rs and read it from the EnvSnapshot" },
+    { path = "std::env::var_os", reason = "declare the variable in crates/buzz-relay/src/settings/mod.rs and read it from the EnvSnapshot" },
+    { path = "std::env::vars", reason = "declare each variable in crates/buzz-relay/src/settings/mod.rs and read it from the EnvSnapshot" },
+    { path = "std::env::vars_os", reason = "declare each variable in crates/buzz-relay/src/settings/mod.rs and read it from the EnvSnapshot" },
     # END buzz-relay env-read ban
 ]
 

@@ -241,10 +241,7 @@ test-unit:
         # hand-maintained allowlist here.
         cargo nextest run --workspace --profile unit-ci
         # Feature-gated suites that --workspace default features do not cover.
-        # buzz-feature-flags is excluded from unit-ci because --workspace
-        # unifies rustls `ring` + `aws-lc-rs`, and runs here with LaunchDarkly.
         cargo nextest run -p buzz-core --features http-client
-        cargo nextest run -p buzz-feature-flags --features launchdarkly
         cargo nextest run -p buzz-push-gateway --features personal-dev-app-attest
         # Under `--workspace`, `buzz-relay` unifies `buzz-workflow`'s `reqwest`
         # feature; keep checking `buzz-workflow` without `reqwest` so its
@@ -488,7 +485,7 @@ clean:
 check-compile:
     cargo check --workspace --all-targets
 
-# Regenerate docs/relay-settings.md from crates/buzz-relay/src/settings.rs
+# Regenerate docs/relay-settings.md from crates/buzz-relay/src/settings/mod.rs
 relay-settings-doc:
     BUZZ_WRITE_SETTINGS_DOC=1 cargo test -p buzz-relay --lib -- --exact settings::tests::relay_settings_doc_is_current
 
