@@ -392,22 +392,22 @@ The `payload` string is this JSON object:
 
 | Field | Rule |
 |-------|------|
-| `app` | Exactly `xyz.block.buzz.remote-agents`. |
-| `version` | `1`. _target_ MUST reject any other value. |
-| `agents` | An array of 1 to 10 entries. |
-| `pubkey` | The agent's public key. No two entries share one. |
-| `nsec` | The agent's private key. It MUST derive `pubkey`. |
-| `auth` | A NIP-OA `auth` tag for `pubkey`, as a JSON array. Every entry's tag is signed by the same owner. |
-| `name` | 1 to 64 bytes of UTF-8 with no control characters. |
-| `tool` | One of `buzz.goose/goose`, `buzz.codex/codex` or `buzz.claude-code/claude-code`. |
+| `app` | MUST be `xyz.block.buzz.remote-agents`. |
+| `version` | MUST be `1`. |
+| `agents` | MUST be an array of 1 to 10 entries. |
+| `pubkey` | The agent's public key, 64-char lowercase hex. Entries MUST NOT repeat one. |
+| `nsec` | The agent's private key, `nsec1...` bech32. It MUST derive `pubkey`. |
+| `auth` | A NIP-OA `auth` tag for `pubkey`, as a JSON array. Every entry's tag MUST be signed by the same owner. |
+| `name` | MUST be 1 to 64 bytes of UTF-8 with no control characters. |
+| `tool` | MUST be one of `buzz.goose/goose`, `buzz.codex/codex` or `buzz.claude-code/claude-code`. |
 
-Every field is required, and _target_ MUST reject an object with a field this section does not define, at either level. The decrypted plaintext of the `payload` message MUST NOT exceed 8,192 bytes. Ten entries with empty `conditions` take about 5,200 bytes; _source_ MUST NOT send a batch over the cap, and _target_ MUST reject one. An 8,192-byte plaintext encrypts to an event of about 11.5 KiB, so a pairing relay carrying this payload MUST accept messages of at least 16 KiB.
+Every field is required, and _target_ MUST reject an object with a field this section does not define, at either level. _target_ MUST reject a payload that breaks any rule in this table. The whole decrypted plaintext of the `payload` message, including its outer `{"type":"payload",...}` envelope (see §Step 4), MUST NOT exceed 8,192 bytes; _target_ checks this before it extracts or parses the inner `payload` string. Ten entries with empty `conditions` take about 5,200 bytes; _source_ MUST NOT send a batch over the cap, and _target_ MUST reject one. An 8,192-byte plaintext encrypts to an event of about 11.5 KiB, so a pairing relay carrying this payload MUST accept messages of at least 16 KiB.
 
-**Ordering.** _source_ creates the keys and signs the tags only after both users have confirmed the SAS (Step 3), then sends them in one `payload` message.
+**Ordering.** _source_ MUST create the keys and sign the tags only after its user confirms the SAS (Step 3), then sends `sas-confirm` and one `payload` message. _target_ buffers the payload until its own user confirms, as Step 3 requires.
 
 **All or nothing.** NIP-AB carries one payload and ends with one `complete`, so a batch succeeds or fails as a whole. _target_ checks every entry before it stores anything: the rules above, that the NIP-OA signature is valid, and any local policy (for example, that the owner matches the owner of the agents it already runs, or that no `pubkey` is already present). If any check fails, or storing any entry fails, _target_ removes every entry of the batch it stored and sends `complete` with `success: false`. Otherwise it sends `complete` with `success: true`.
 
-**Result.** On `success: true`, _source_ may publish the agents' listings and configuration. On `success: false`, no agent of the batch exists on _target_. If no `complete` arrives, _source_ cannot know the outcome, and SHOULD tell the user to check _target_ rather than assume either result.
+**Result.** _source_ MAY publish the agents' listings and configuration only on `complete` with `success: true`. On `success: false`, no agent of the batch exists on _target_. _source_ MUST revoke or clean up the batch's keys only on an explicit `complete` with `success: false`, or on a failure before it sent `payload`. If no `complete` arrives, the outcome is unknown: _source_ MUST NOT publish or revoke anything for the batch, and SHOULD tell the user to check _target_.
 
 **Key handling.** _source_ MUST NOT persist any `nsec` and MUST erase every key it created on every outcome: success, failure, abort or timeout. _target_ holds the only copy and stores it in secure storage (see §Secure Storage).
 
