@@ -115,6 +115,7 @@ crates/
   buzz-search         # Postgres FTS and OpenSearch message search + indexer
   buzz-audit          # Hash-chain audit log
   buzz-media          # Blossom/S3 media storage
+  buzz-outbox         # Workers for the generic transactional outbox in buzz-db
   # Agent surface
   buzz-persona        # Agent persona packs
   buzz-workflow       # YAML-as-code workflow engine (evalexpr conditions)
