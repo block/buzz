@@ -279,7 +279,7 @@ async fn refresh_access(
         .flat_map(|r| [r.home, r.channel])
         .chain([scope.channel])
         .collect();
-    let mut latest = Transaction::begin(conn, None).await?;
+    let mut latest = Transaction::<Postgres>::begin(conn, None).await?;
     sqlx::query("SET LOCAL statement_timeout='2s'")
         .execute(&mut *latest)
         .await?;
@@ -299,7 +299,7 @@ async fn refresh_access(
 }
 
 async fn read_inventory(conn: &mut PgConnection, scope: SourceScope) -> Result<Option<Inventory>> {
-    let mut tx = Transaction::begin(&mut *conn, None).await?;
+    let mut tx = Transaction::<Postgres>::begin(&mut *conn, None).await?;
     prepare_read_snapshot(&mut tx).await?;
     let Some(current) = load_scope(&mut tx, scope, false).await? else {
         return Ok(None);
