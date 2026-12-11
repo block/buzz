@@ -2521,6 +2521,7 @@ pub async fn get_member_counts_bulk(
     )
     .await?;
 
+    // scope-lint: roster: the member counts include writers, as in get_member_count
     let rows = sqlx::query(
         "SELECT channel_id, COUNT(*) as cnt FROM channel_members \
          WHERE community_id = $1 AND removed_at IS NULL AND channel_id = ANY($2) \
