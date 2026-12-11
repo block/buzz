@@ -354,6 +354,21 @@ async fn deleted_binding_replays(released: bool) {
             .unwrap()
             .1
     );
+    // A `d` that is not a repository name reads as the repository through the
+    // coordinate split, so the delete must not unbind it as a second repo.
+    let not_a_name = EventBuilder::new(Kind::Custom(30617), "")
+        .tags([
+            Tag::parse(["d", &format!("{}:extra", repo.name)]).unwrap(),
+            Tag::parse(["buzz-channel", &channel.to_string()]).unwrap(),
+        ])
+        .sign_with_keys(&owner)
+        .unwrap();
+    assert!(
+        db.insert_event(Scope::Home(community), &not_a_name)
+            .await
+            .unwrap()
+            .1
+    );
     let issue = EventBuilder::new(Kind::Custom(1621), "Example issue")
         .tag(Tag::parse(["a", &repo.to_string()]).unwrap())
         .sign_with_keys(&owner)
