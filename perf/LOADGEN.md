@@ -341,9 +341,11 @@ realistic term frequencies, message lengths, and timestamp distributions, enable
   - `[search.visibility]`: optional end-to-end visibility lag probe (runs on
     shard 0 while `probes_per_minute > 0`). Publishes a unique `kind:9` message
     (`search_visibility_publish`), optionally edits it with `kind:40003`
-    (`search_visibility_edit` when `check_edits = true`), and deletes it with
-    `kind:5` (`search_visibility_delete`), polling `/query` every
-    `poll_interval_secs` up to `timeout_secs`. Judged against
+    (`search_visibility_edit` when `check_edits = true`, which requires an
+    OpenSearch-backed relay because Postgres FTS does not reindex `kind:40003`
+    edits into `kind:9` full-text; set `check_edits = false` for Postgres-only
+    runs), and deletes it with `kind:5` (`search_visibility_delete`), polling
+    `/query` every `poll_interval_secs` up to `timeout_secs`. Judged against
     `abort.max_visibility_p95_ms` (default `120000.0` ms = 2 minutes) instead
     of request latency ceilings.
 

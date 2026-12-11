@@ -525,7 +525,11 @@ async fn publish(
     let pending = stats.begin(op);
     match conn.send_event(event).await {
         Ok(ok) if ok.accepted => pending.ok(),
-        Ok(ok) if op == Op::PublishReaction && ok.message.contains("reaction already exists") => {
+        Ok(ok)
+            if op == Op::PublishReaction
+                && (ok.message.contains("reaction already exists")
+                    || ok.message.contains("reaction target event not found")) =>
+        {
             pending.ok()
         }
         Ok(ok) => pending.err(&ok.message),
