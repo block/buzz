@@ -123,12 +123,24 @@ async fn exercise(store: Arc<dyn Store>) {
     }
     assert_eq!(fanout.run_once().await.unwrap(), 6);
     assert_eq!(fanout.run_once().await.unwrap(), 0);
-    let relay = FakeRelay::new(vec![SubmitResult::Accepted; 3]);
-    relay
-        .memberships
-        .lock()
-        .unwrap()
-        .extend([(first, false), (second, true)]);
+    let relay = FakeRelay::new(vec![SubmitResult::Accepted; 2]);
+    relay.memberships.lock().unwrap().extend([
+        (
+            first,
+            [
+                Ok(false),
+                Err("roster unavailable".into()), // accepted join, unknown membership
+                Ok(false),                        // lost join acknowledgment
+                Ok(false),
+                Ok(false), // accepted join without membership
+                Ok(false),
+                Ok(true),  // replacement join takes effect
+                Ok(false), // refused join in a later delivery
+            ]
+            .into(),
+        ),
+        (second, [Ok(true)].into()),
+    ]);
     let mut sender = Forwarder {
         store: store.clone(),
         client: relay.clone(),
@@ -139,11 +151,41 @@ async fn exercise(store: Arc<dyn Store>) {
         now: one_second_later,
     };
     assert_eq!(sender.run_once().await.unwrap(), 2);
+    // Neither an unavailable roster nor a missing acknowledgment establishes membership.
+    assert_eq!(sender.run_once().await.unwrap(), 0);
+    relay
+        .responses
+        .lock()
+        .unwrap()
+        .push(SubmitResult::Retry("lost join acknowledgment".into()));
+    sender.now = || t0() + Duration::seconds(2);
+    assert_eq!(sender.run_once().await.unwrap(), 1);
+    relay.responses.lock().unwrap().push(SubmitResult::Accepted);
+    sender.now = || t0() + Duration::seconds(7);
+    assert_eq!(sender.run_once().await.unwrap(), 1);
+    {
+        let seen = relay.seen.lock().unwrap();
+        let joins: Vec<_> = seen
+            .iter()
+            .filter(|(_, e, _)| e.kind.as_u16() == 9021)
+            .collect();
+        assert_eq!(seen.len(), 4, "only the existing member could post");
+        assert_eq!(joins.len(), 3);
+        assert!(joins.iter().all(|(_, event, _)| event.id == joins[0].1.id));
+    }
+    // The accepted-but-unapplied join needs a different ID. Only the join is restamped.
+    relay
+        .responses
+        .lock()
+        .unwrap()
+        .extend([SubmitResult::Accepted, SubmitResult::Accepted]);
+    sender.now = || t0() + Duration::seconds(37);
+    assert_eq!(sender.run_once().await.unwrap(), 1);
     {
         let seen = relay.seen.lock().unwrap();
         let mut expected = std::collections::HashSet::from([first.to_string(), second.to_string()]);
-        assert_eq!(seen.len(), 3);
-        let mut joined_first = false;
+        assert_eq!(seen.len(), 6);
+        let mut join_ids = Vec::new();
         for (_, event, request_key) in seen.iter() {
             event.verify().unwrap();
             assert_eq!(
@@ -155,13 +197,21 @@ async fn exercise(store: Arc<dyn Store>) {
                     event.tags.first().unwrap().as_slice(),
                     ["h", &first.to_string()]
                 );
-                assert!(!joined_first);
-                joined_first = true;
+                join_ids.push(event.id);
                 continue;
             }
             if event.tags.first().unwrap().content() == Some(first.to_string().as_str()) {
-                assert!(joined_first, "join before posting");
+                assert_eq!(
+                    join_ids.len(),
+                    4,
+                    "confirmed replacement join before posting"
+                );
+                assert_ne!(join_ids[2], join_ids[3]);
             }
+            assert_eq!(
+                event.created_at.as_secs(),
+                one_second_later().timestamp() as u64
+            );
             assert_eq!(event.content, message);
             assert_eq!(event.kind, CHANNEL_MESSAGE_KIND);
             let h = event.tags.iter().find(|t| t.as_slice()[0] == "h").unwrap();
@@ -182,7 +232,7 @@ async fn exercise(store: Arc<dyn Store>) {
     assert_eq!(sender.run_once().await.unwrap(), 1);
     {
         let seen = relay.seen.lock().unwrap();
-        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.len(), 7);
         assert_eq!(seen.last().unwrap().1.kind.as_u16(), 9021);
     }
     // The configured key cannot use its own posting rights for this agent.
@@ -193,7 +243,7 @@ async fn exercise(store: Arc<dyn Store>) {
     assert_eq!(fanout.run_once().await.unwrap(), 1);
     sender.signer = Arc::new(GatewayKeySigner::new(Keys::generate()));
     assert_eq!(sender.run_once().await.unwrap(), 1);
-    assert_eq!(relay.seen.lock().unwrap().len(), 4);
+    assert_eq!(relay.seen.lock().unwrap().len(), 7);
     assert!(relay.asked.lock().unwrap().is_empty());
     let mut unbound_delivery = delivery("unbound", payload(first));
     unbound_delivery.integration_id = unbound_id;

@@ -93,6 +93,13 @@ pub struct Forwarder {
 impl Forwarder {
     /// Claim one batch and send it. Returns how many messages were claimed.
     pub async fn run_once(&self) -> Result<usize, StoreError> {
+        // The store dates the lease from this poll, including the time it takes to claim.
+        // A shared socket may already be writing when its publisher is cancelled.
+        // Reserve its write timeout and five more seconds to settle the claim.
+        let lease = std::time::Duration::from_secs(CLAIM_LEASE.num_seconds() as u64);
+        let deadline = tokio::time::Instant::now() + lease
+            - crate::relay_ws::WRITE_TIMEOUT
+            - std::time::Duration::from_secs(5);
         let now = (self.now)();
         let batch = self
             .store
@@ -111,7 +118,13 @@ impl Forwarder {
                 now: self.now,
             };
             tasks.spawn(async move {
-                let outcome = send.attempt(&message).await;
+                let outcome = tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => send.retry_or_fail(
+                        &message, None, "forwarding attempt reached its lease deadline".into(), None,
+                    ),
+                    outcome = send.attempt(&message) => outcome,
+                };
                 if let Err(error) = store
                     .complete_message(&message, outcome, (send.now)())
                     .await
@@ -175,6 +188,7 @@ impl Sender {
             event_id,
             error,
             next_attempt_at: next_attempt(message.attempts, now),
+            renew_join: false,
         }
     }
 
@@ -244,15 +258,15 @@ impl Sender {
         let mut count = events.clone();
         count.set_path("/count");
         let retry = |reason| self.retry_or_fail(message, None, reason, None);
-        if self
-            .client
-            .is_member(&count, message.channel_id, agent, author)
-            .await
-            .map_err(retry)?
-        {
+        let is_member = || {
+            self.client
+                .is_member(&count, message.channel_id, agent, author)
+        };
+        if is_member().await.map_err(retry)? {
             return Ok(());
         }
-        let at = nostr::Timestamp::from_secs((self.now)().timestamp().max(0) as u64);
+        let stamp = message.join_signed_at.unwrap_or(message.signed_at);
+        let at = nostr::Timestamp::from_secs(stamp.timestamp().max(0) as u64);
         let join = author
             .sign_join(message.channel_id, at)
             .await
@@ -261,7 +275,17 @@ impl Sender {
                 SignerError::Unconfigured(_) => failed(None, e.to_string()),
             })?;
         match self.client.submit(events, &join, author).await {
-            SubmitResult::Accepted => Ok(()),
+            SubmitResult::Accepted => {
+                if is_member().await.map_err(retry)? {
+                    return Ok(());
+                }
+                // Replaying a stored 9021 skips its membership write on the relay.
+                let mut outcome = retry("agent still absent after accepted channel join".into());
+                if let ForwardOutcome::Retry { renew_join, .. } = &mut outcome {
+                    *renew_join = true;
+                }
+                Err(outcome)
+            }
             SubmitResult::Rejected(reason) => {
                 Err(failed(None, format!("channel join rejected: {reason}")))
             }

@@ -285,8 +285,13 @@ delivery and records the error in its timeline. Before posting, the gateway
 checks whether the registered agent belongs to that channel. If absent, it
 submits a signed NIP-29 join request (kind 9021) as the agent. The relay's
 ordinary self-join and posting rules apply. A private channel therefore needs
-to invite the agent first. A refused join fails the message. Transient
-failures retry through the outbox.
+to invite the agent first. A refused join fails the message.
+
+The gateway confirms membership before sending the post. A lost join
+acknowledgment or an unavailable roster read retries through the outbox with
+the same join timestamp. If the relay accepts the join and the agent is
+still absent, the next attempt uses a fresh join timestamp so the relay can
+apply the membership write. The post retains its own signing timestamp.
 
 Caller-selected routing requires a source-agent registration. In both routing modes,
 a registered integration publishes with its bound agent’s key. The person who
@@ -314,8 +319,9 @@ The gateway sends JSON POST requests relative to the configured directory:
 
 For a missing membership, the gateway calls `sign-join`. The signed event must
 be an empty kind 9021 with the requested `created_at` and exactly one `h` tag
-naming the requested channel. Remote custodians need this endpoint to support
-joining provider-selected destinations.
+naming the requested channel. A repeated request for the same agent, channel
+and timestamp must produce the same event ID. Remote custodians need this
+endpoint to support joining provider-selected destinations.
 
 The post carries a channel `h` tag and a `nonce` containing the operation UUID
 or its lowercase SHA-256 digest. Grouped replies also send `post.root_event_id`.
