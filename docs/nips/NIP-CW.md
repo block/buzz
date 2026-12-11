@@ -13,7 +13,7 @@ Channel and Thread Windows
 This NIP defines two relay-computed, cursor-paged views served as ordinary signed Nostr events through extended NIP-01 filters:
 
 - **channel mode** pages a channel's top-level timeline;
-- **thread mode** pages one root's descendants newest-first.
+- **thread mode** pages one root's descendants newest-first, or oldest-first on request.
 
 Both modes use stable keyset order and explicit relay-signed exhaustion bounds. A channel-mode request may also include the aux closure and thread-summary overlays:
 
@@ -37,7 +37,7 @@ A relay that computes thread structure at ingest already knows which events are 
 
 This NIP does not change ingest, storage, or fan-out. Rows returned in a window are ordinary stored events; the overlays are computed per query and never stored.
 
-This NIP does not define around-target retrieval or cross-page snapshot isolation. It defines protocol compatibility and fallback rules, but the Buzz thread-mode implementation ships no client opt-in or fallback implementation. Thread mode starts at the newest reply and continues toward older replies.
+This NIP does not define around-target retrieval or cross-page snapshot isolation. It defines protocol compatibility and fallback rules, but the Buzz thread-mode implementation ships no client opt-in or fallback implementation. Thread mode starts at the newest reply and continues toward older replies, or starts at the oldest reply, or at a cursor, and continues toward newer replies.
 
 This NIP does not require WebSocket REQ support. A relay MAY serve window filters only on an HTTP query surface and ignore the extension fields on REQ (see §Degradation).
 
@@ -245,7 +245,7 @@ difference is intended.
 
 ## Thread Mode
 
-`thread_window: true` requests a newest-first page of replies to one root. It is
+`thread_window: true` requests a page of replies to one root, newest-first by default or oldest-first with `direction: "newer"`. It is
 served through Buzz's NIP-98-authenticated `POST /query`; channel mode,
 `kind:39006`, and the legacy oldest-first thread path are unchanged. The response
 is a flat array of reply events, optional auxiliary events, and exactly one
@@ -273,7 +273,10 @@ four entries from `9`, `40002`, `45001`, and `45003`; relays normalize them to
 a sorted, distinct list. `limit` defaults to 50 and MUST be 1–200;
 `depth_limit` defaults to 100 and MUST be 1–100; `include_aux` defaults to
 false. A continuation MUST provide both `until` and `before_id`, or neither for
-the head page. Unknown fields, malformed values, and mixing thread windows with
+the head page. `direction` is `"older"` (the default) or `"newer"`. A newer
+window continues with `since` and `after_id` instead, and MUST NOT carry
+`until` or `before_id`; an older window MUST NOT carry `since` or `after_id`.
+Unknown fields, malformed values, and mixing thread windows with
 another query mode MUST be rejected. A query MAY contain at most four window
 filters.
 
@@ -289,7 +292,12 @@ For an authorized request the relay MUST:
 2. Select non-deleted replies in that channel at depths 1 through
    `depth_limit`, restricted by `kinds`, ordered by `created_at DESC, id ASC`.
    A continuation retains rows where `created_at < until OR (created_at = until
-   AND id > before_id)`.
+   AND id > before_id)`. A newer window walks the exact reverse order,
+   `created_at ASC, id DESC`, and a continuation retains rows where
+   `created_at > since OR (created_at = since AND id < after_id)`. One reply's
+   position therefore splits the thread exactly between the two directions.
+   Because a newer page ends at the newest reply, a relay MUST read it from
+   the primary: even a recently checked replica can miss a committed reply.
 3. Evaluate `limit + 1` after all predicates. Discard the extra row and set
    `has_more`; when more rows exist, `next_cursor` is the last retained scan
    candidate, captured before event reconstruction. Otherwise it is `null`.
@@ -358,8 +366,11 @@ The binding is SHA-256 over compact UTF-8 JSON of this ordered array:
 `host` is the server-resolved normalized authority and `reader` is the
 authenticated lowercase pubkey. Clients MUST verify the expected relay signer
 and signature, exact tags and request binding, version, direction, and
-`next_cursor == null` iff `has_more == false`. Only validated bounds determine
-exhaustion; clients MUST echo `next_cursor` as `until` and `before_id`.
+`next_cursor == null` iff `has_more == false`. `direction` and the binding's
+third element are the request's direction, `"older"` or `"newer"`. Only
+validated bounds determine exhaustion; clients MUST echo `next_cursor` as
+`until` and `before_id` for an older window, or as `since` and `after_id` for a
+newer one.
 
 An extension-unaware relay may return legacy oldest-first history without
 bounds. A client that explicitly falls back MUST restart with clean legacy
