@@ -1974,6 +1974,17 @@ pub struct AppState {
     /// The process feature flags. Declared defaults until `main.rs` installs
     /// the provider chosen at startup.
     pub feature_flags: Arc<crate::feature_flags::FeatureFlags>,
+
+    /// Declarative event-kind registry (Seam A), built once per process via
+    /// `buzz_kinds::KindRegistry::builtin`. The ingest write path resolves
+    /// each kind's base scope and channel scoping through this registry
+    /// instead of the former inline `required_scope_for_kind` match plus the
+    /// `is_global_only_kind` / `requires_h_channel_scope` boolean allowlists.
+    /// `'static` because it is the same process-wide singleton that
+    /// `shared_lookups::lookup_key` and the `handlers::ingest` test adapters
+    /// consult outside any `AppState`; see `crates/buzz-kinds` and
+    /// `handlers::ingest`.
+    pub kind_registry: &'static buzz_kinds::KindRegistry,
 }
 
 impl AppState {
@@ -2253,6 +2264,7 @@ impl AppState {
                 "static",
                 Arc::new(buzz_feature_flags::StaticEvaluator),
             )),
+            kind_registry: buzz_kinds::KindRegistry::builtin(),
         };
         (
             state,

@@ -12,34 +12,22 @@ use uuid::Uuid;
 use buzz_auth::Scope;
 use buzz_core::kind::{
     event_kind_u32, is_identity_archive_request_kind, is_parameterized_replaceable,
-    is_relay_admin_kind, KIND_AGENT_ENGRAM, KIND_AGENT_PROFILE, KIND_AGENT_TURN_METRIC,
-    KIND_APPROVAL_DENY, KIND_APPROVAL_GRANT, KIND_AUTH, KIND_BOOKMARK_LIST, KIND_BOOKMARK_SET,
-    KIND_CANVAS, KIND_CONTACT_LIST, KIND_DELETION, KIND_DM_ADD_MEMBER, KIND_DM_HIDE, KIND_DM_OPEN,
-    KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET, KIND_EVENT_REMINDER, KIND_FOLLOW_SET,
-    KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_GIFT_WRAP, KIND_GIT_ISSUE,
-    KIND_GIT_PATCH, KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST, KIND_GIT_REPO_ANNOUNCEMENT,
-    KIND_GIT_REPO_STATE, KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT, KIND_GIT_STATUS_MERGED,
-    KIND_GIT_STATUS_OPEN, KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES,
-    KIND_HUDDLE_PARTICIPANT_JOINED, KIND_HUDDLE_PARTICIPANT_LEFT, KIND_HUDDLE_STARTED,
-    KIND_IA_ARCHIVE_REQUEST, KIND_IA_UNARCHIVE_REQUEST, KIND_LONG_FORM, KIND_MANAGED_AGENT,
-    KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_MODERATION_BAN,
-    KIND_MODERATION_RESOLVE_REPORT, KIND_MODERATION_TIMEOUT, KIND_MODERATION_UNBAN,
-    KIND_MODERATION_UNTIMEOUT, KIND_MUTE_LIST, KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT,
-    KIND_NIP29_DELETE_GROUP, KIND_NIP29_EDIT_METADATA, KIND_NIP29_JOIN_REQUEST,
-    KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
-    KIND_NIP43_LEAVE_REQUEST, KIND_NIP65_RELAY_LIST_METADATA, KIND_PERSONA, KIND_PIN_LIST,
-    KIND_PIN_MESSAGE, KIND_PRESENCE_UPDATE, KIND_PRIVATE_MANAGED_AGENT, KIND_PRODUCT_FEEDBACK,
-    KIND_PROFILE, KIND_PROJECT, KIND_REACTION, KIND_READ_STATE, KIND_REPORT, KIND_SOLO_MEMBER_ROLE,
-    KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_BOOKMARKED, KIND_STREAM_MESSAGE_DIFF,
-    KIND_STREAM_MESSAGE_EDIT, KIND_STREAM_MESSAGE_PINNED, KIND_STREAM_MESSAGE_SCHEDULED,
-    KIND_STREAM_MESSAGE_V2, KIND_STREAM_REMINDER, KIND_TEAM, KIND_TEAM_CATALOG, KIND_TEXT_NOTE,
-    KIND_UNPIN_MESSAGE, KIND_USER_STATUS, KIND_WORKFLOW_DEF, KIND_WORKFLOW_TRIGGER,
-    RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
-    RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    is_relay_admin_kind, KIND_AGENT_ENGRAM, KIND_AGENT_TURN_METRIC, KIND_AUTH, KIND_CANVAS,
+    KIND_DELETION, KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET, KIND_EVENT_REMINDER,
+    KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_GIFT_WRAP,
+    KIND_GIT_REPO_ANNOUNCEMENT, KIND_HUDDLE_ENDED, KIND_HUDDLE_STARTED,
+    KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_CREATE_GROUP,
+    KIND_NIP29_DELETE_EVENT, KIND_NIP29_DELETE_GROUP, KIND_NIP29_EDIT_METADATA,
+    KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
+    KIND_NIP43_LEAVE_REQUEST, KIND_PERSONA, KIND_PIN_MESSAGE, KIND_PRESENCE_UPDATE,
+    KIND_PRODUCT_FEEDBACK, KIND_PROFILE, KIND_PROJECT, KIND_REACTION, KIND_REPORT,
+    KIND_SOLO_MEMBER_ROLE, KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_DIFF, KIND_STREAM_MESSAGE_EDIT,
+    KIND_STREAM_MESSAGE_V2, KIND_TEAM_CATALOG, KIND_UNPIN_MESSAGE,
 };
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
 use buzz_core::CommunityId;
+use buzz_kinds::{KindRegistry, RequiredScope, Scoping};
 use nostr::Event;
 
 use crate::state::AppState;
@@ -642,124 +630,33 @@ fn map_push_accept_error(error: super::push_lease::AcceptError) -> IngestError {
 
 /// Determine the required scope for a given event kind.
 ///
-/// Returns `Err` for unknown kinds — the relay rejects them.
+/// Seam A: resolves the base write-scope through the declarative kind
+/// registry (`buzz-kinds`) instead of an inline match. A registry miss
+/// reproduces the former terminal `_ => Err("restricted: unknown event
+/// kind")` arm verbatim.
+///
+/// `KIND_PUSH_LEASE` (30350) is not registered (see `buzz_kinds::registry`
+/// module docs) and keeps its former inline special case here, since it flows
+/// through this resolution before its dedicated handler further below.
 fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static str> {
-    match kind {
-        buzz_core::kind::KIND_GOVERNANCE_COMMAND
-        | buzz_core::kind::KIND_GIT_EVIDENCE
-        | buzz_core::kind::KIND_GIT_GRANT => Ok(Scope::ReposWrite),
-        KIND_PROFILE => Ok(Scope::UsersWrite),
-        KIND_TEXT_NOTE | KIND_LONG_FORM | buzz_core::kind::KIND_ARTIFACT => Ok(Scope::MessagesWrite),
-        KIND_CONTACT_LIST | KIND_READ_STATE | KIND_USER_STATUS | KIND_AGENT_ENGRAM
-        | KIND_EVENT_REMINDER | KIND_PERSONA | KIND_TEAM | KIND_MANAGED_AGENT
-        | KIND_PRIVATE_MANAGED_AGENT | KIND_TEAM_CATALOG | super::push_lease::KIND_PUSH_LEASE
-        | buzz_core::kind::KIND_SCHEDULE_INSTRUCTION => Ok(Scope::UsersWrite),
-        // NIP-AM: agent turn metrics are agent-authored global events (encrypted to owner).
-        KIND_AGENT_TURN_METRIC => Ok(Scope::MessagesWrite),
-        // NIP-56 reports are ordinary member writes into the mod-only queue.
-        // Ingest persists them to `moderation_reports` and suppresses public
-        // storage/fanout; reports are signals, never enforcement triggers.
-        KIND_REPORT | KIND_PRODUCT_FEEDBACK => Ok(Scope::MessagesWrite),
-        // Community moderation commands are direct, mod-authz-gated writes.
-        // Scope only proves the transport can submit message writes; the
-        // command handler owns role/capability authorization.
-        k if buzz_core::kind::is_moderation_command_kind(k) => Ok(Scope::MessagesWrite),
-        // NIP-51 standard lists and NIP-65 relay list — user-owned global state,
-        // same ownership shape as kind:3 (contacts) and kind:0 (profile).
-        KIND_MUTE_LIST
-        | KIND_PIN_LIST
-        | KIND_NIP65_RELAY_LIST_METADATA
-        | KIND_BOOKMARK_LIST
-        | KIND_FOLLOW_SET
-        | KIND_BOOKMARK_SET
-        // NIP-30/NIP-51: per-user custom emoji set (30030) and emoji list (10030).
-        // User-owned global state, keyed by (pubkey, kind[, d_tag]); the workspace
-        // palette is the client-side union of every member's own set.
-        | KIND_EMOJI_SET
-        | KIND_EMOJI_LIST
-        // One entry per emoji (30180), keyed by (pubkey, kind, d_tag).
-        | KIND_EMOJI_ENTRY
-        | KIND_AGENT_PROFILE => Ok(Scope::UsersWrite),
-        KIND_DELETION
-        | KIND_REACTION
-        | KIND_GIFT_WRAP
-        | KIND_STREAM_MESSAGE
-        | KIND_STREAM_MESSAGE_V2
-        | KIND_NIP29_DELETE_EVENT
-        | KIND_STREAM_MESSAGE_EDIT
-        | KIND_STREAM_MESSAGE_PINNED
-        | KIND_STREAM_MESSAGE_BOOKMARKED
-        | KIND_STREAM_MESSAGE_SCHEDULED
-        | KIND_STREAM_REMINDER
-        | KIND_STREAM_MESSAGE_DIFF
-        | KIND_PIN_MESSAGE
-        | KIND_UNPIN_MESSAGE
-        | KIND_FORUM_POST
-        | KIND_FORUM_VOTE
-        | KIND_FORUM_COMMENT => Ok(Scope::MessagesWrite),
-        KIND_NIP29_PUT_USER | KIND_NIP29_REMOVE_USER | KIND_NIP29_DELETE_GROUP
-        | KIND_SOLO_MEMBER_ROLE => {
-            Ok(Scope::AdminChannels)
+    if kind == super::push_lease::KIND_PUSH_LEASE {
+        return Ok(Scope::UsersWrite);
+    }
+    let descriptor = KindRegistry::builtin()
+        .get(kind)
+        .ok_or("restricted: unknown event kind")?;
+    match &descriptor.required_scope {
+        RequiredScope::Static(scope) => Ok(scope.clone()),
+        RequiredScope::Dynamic => {
+            // Dynamic-scope kinds resolve their scope from the event via the
+            // kind's extension (the NIP-29 edit-metadata archive/auto-join
+            // split). Fail closed if a `Dynamic` descriptor somehow has no
+            // extension wired.
+            let Some(extension) = descriptor.extension else {
+                return Err("restricted: event kind has no scope resolver");
+            };
+            Ok(extension.required_scope(event))
         }
-        // NIP-43: relay membership admin commands (9030–9032) + Buzz
-        // workspace-profile command (9033).
-        k if k == RELAY_ADMIN_ADD_MEMBER
-            || k == RELAY_ADMIN_REMOVE_MEMBER
-            || k == RELAY_ADMIN_CHANGE_ROLE
-            || k == RELAY_ADMIN_SET_WORKSPACE_PROFILE =>
-        {
-            Ok(Scope::AdminUsers)
-        }
-        // NIP-IA: identity archive/unarchive requests (9035/9036).
-        // Scope is intentionally UsersWrite, not AdminUsers: NIP-IA's self and
-        // owner-of-agent paths are open to ordinary users (a user retiring their
-        // own key, or an owner archiving their agent). Real authorization is the
-        // consent-path check inside handle_identity_archive_event — the relay
-        // verifies self / admin-role / owner-via-live-kind:0 there. This gate
-        // only ensures the actor can write user-scoped state, which any
-        // profile-publishing user already holds.
-        KIND_IA_ARCHIVE_REQUEST | KIND_IA_UNARCHIVE_REQUEST => Ok(Scope::UsersWrite),
-        KIND_NIP29_EDIT_METADATA => {
-            // kind:9002 scope split: archived or auto_join tag → AdminChannels,
-            // else ChannelsWrite
-            let has_admin_tag = event.tags.iter().any(|t| {
-                let k = t.kind().to_string();
-                k == "archived" || k == "auto_join"
-            });
-            if has_admin_tag {
-                Ok(Scope::AdminChannels)
-            } else {
-                Ok(Scope::ChannelsWrite)
-            }
-        }
-        KIND_NIP29_CREATE_GROUP | KIND_CANVAS => Ok(Scope::ChannelsWrite),
-        KIND_NIP29_JOIN_REQUEST | KIND_NIP29_LEAVE_REQUEST | KIND_NIP43_LEAVE_REQUEST => {
-            Ok(Scope::ChannelsRead)
-        }
-        // Huddle lifecycle events + guidelines
-        KIND_HUDDLE_STARTED
-        | KIND_HUDDLE_PARTICIPANT_JOINED
-        | KIND_HUDDLE_PARTICIPANT_LEFT
-        | KIND_HUDDLE_ENDED
-        | KIND_HUDDLE_GUIDELINES => Ok(Scope::ChannelsWrite),
-        // NIP-34: Git repository events
-        KIND_GIT_REPO_ANNOUNCEMENT | KIND_GIT_REPO_STATE => Ok(Scope::ReposWrite),
-        // NIP-MP: a project is repository metadata — grouping repositories needs
-        // the same scope as announcing them.
-        KIND_PROJECT => Ok(Scope::ReposWrite),
-        KIND_GIT_PATCH
-        | KIND_GIT_PULL_REQUEST
-        | KIND_GIT_PR_UPDATE
-        | KIND_GIT_ISSUE
-        | KIND_GIT_STATUS_OPEN
-        | KIND_GIT_STATUS_MERGED
-        | KIND_GIT_STATUS_CLOSED
-        | KIND_GIT_STATUS_DRAFT => Ok(Scope::MessagesWrite),
-        // Command kinds — DM management, workflows, approvals
-        KIND_DM_OPEN | KIND_DM_ADD_MEMBER | KIND_DM_HIDE => Ok(Scope::MessagesWrite),
-        KIND_WORKFLOW_DEF | KIND_WORKFLOW_TRIGGER => Ok(Scope::MessagesWrite),
-        KIND_APPROVAL_GRANT | KIND_APPROVAL_DENY => Ok(Scope::MessagesWrite),
-        _ => Err("restricted: unknown event kind"),
     }
 }
 
@@ -849,128 +746,34 @@ pub(crate) async fn derive_reaction_channel(
 /// which means a stray `h` tag can still match `#h` queries. This is a known
 /// limitation affecting all global-only kinds and should be addressed in the
 /// filter layer as a follow-up.
+///
+/// Seam A: resolves the kind's `Scoping` through the registry instead of an
+/// inline allowlist. `KIND_PUSH_LEASE` is not registered (see
+/// `buzz_kinds::registry` module docs) and keeps its former inline special
+/// case: author-owned addressable global state, same as every other
+/// registered global-only kind.
+///
+/// Not `#[cfg(test)]`: `shared_lookups::lookup_key` calls this in production
+/// to decide whether a latest-state-by-author read is safe to share across
+/// concurrent identical requests, with no per-request `AppState` in hand —
+/// see `KindRegistry::builtin`.
 pub(crate) fn is_global_only_kind(kind: u32) -> bool {
-    matches!(
-        kind,
-        KIND_PROFILE
-            | KIND_TEXT_NOTE
-            | KIND_CONTACT_LIST
-            | KIND_LONG_FORM
-            | KIND_USER_STATUS
-            | KIND_READ_STATE
-            // NIP-51 standard lists + sets and NIP-65 relay list — user-owned global state.
-            // Same as kind:3 (contacts): keyed by (pubkey, kind) or (pubkey, kind, d_tag),
-            // never channel-scoped. A stray `h` tag must not channel-scope them.
-            | KIND_MUTE_LIST
-            | KIND_PIN_LIST
-            | KIND_NIP65_RELAY_LIST_METADATA
-            | KIND_BOOKMARK_LIST
-            | KIND_FOLLOW_SET
-            | KIND_BOOKMARK_SET
-            // NIP-30 custom emoji set (30030) + emoji list (10030): user-owned,
-            // keyed by (pubkey, kind[, d_tag]). A stray `h` tag must not channel-scope them.
-            | KIND_EMOJI_SET
-            | KIND_EMOJI_LIST
-            // Custom emoji entry (30180): same ownership shape, never channel-scoped.
-            | KIND_EMOJI_ENTRY
-            // NIP-AE agent engrams are addressed by (pubkey_a, kind, d_tag); never channel-scoped.
-            | KIND_AGENT_ENGRAM
-            // NIP-ER event reminders are addressed by (pubkey, kind, d_tag); never channel-scoped.
-            | KIND_EVENT_REMINDER
-            // Agent profile (10100): user-owned replaceable, keyed by pubkey.
-            | KIND_AGENT_PROFILE
-            // NIP-AP: persona definitions (30175): owner-authored, keyed by (pubkey, kind, d_tag).
-            | KIND_PERSONA
-            // NIP-AP: team (30176) + managed-agent (30177) definitions and the
-            // team-catalog projection (30178): owner-authored, keyed by
-            // (pubkey, kind, d_tag). A stray `h` tag must not channel-scope them.
-            | KIND_TEAM
-            | KIND_MANAGED_AGENT
-            | KIND_PRIVATE_MANAGED_AGENT
-            | KIND_TEAM_CATALOG
-            // NIP-34: git events use `a` tags (repo reference), not `h` tags (channel scope).
-            // Parameterized replaceable kinds are keyed by (pubkey, kind, d_tag).
-            | KIND_GIT_REPO_ANNOUNCEMENT
-            | KIND_GIT_REPO_STATE
-            | KIND_GIT_PATCH
-            | KIND_GIT_PULL_REQUEST
-            | KIND_GIT_PR_UPDATE
-            | KIND_GIT_ISSUE
-            | KIND_GIT_STATUS_OPEN
-            | KIND_GIT_STATUS_MERGED
-            | KIND_GIT_STATUS_CLOSED
-            | KIND_GIT_STATUS_DRAFT
-            // NIP-MP: projects are addressed by (pubkey, kind, d_tag). The
-            // `buzz-channel` tag is a metadata reference, not a routing directive,
-            // so a project's state is never channel-scoped.
-            | KIND_PROJECT
-            // Community moderation commands (9040–9044): community-global
-            // direct commands, same model as the NIP-43 9030-series. A stray
-            // `h` tag must never channel-scope them (pinned contract —
-            // handlers/moderation_commands.rs routing docs).
-            | buzz_core::kind::KIND_GOVERNANCE_COMMAND
-            | buzz_core::kind::KIND_GIT_EVIDENCE
-            | buzz_core::kind::KIND_GIT_GRANT
-            | KIND_MODERATION_BAN
-            | KIND_MODERATION_UNBAN
-            | KIND_MODERATION_TIMEOUT
-            | KIND_MODERATION_UNTIMEOUT
-            | KIND_MODERATION_RESOLVE_REPORT
-            // NIP-43: relay admin commands and leave requests are global — they
-            // must never be channel-scoped, even if the event carries a stray `h` tag.
-            | RELAY_ADMIN_ADD_MEMBER
-            | RELAY_ADMIN_REMOVE_MEMBER
-            | RELAY_ADMIN_CHANGE_ROLE
-            | RELAY_ADMIN_SET_WORKSPACE_PROFILE
-            | KIND_NIP43_LEAVE_REQUEST
-            // NIP-IA: identity archive/unarchive requests drive relay-global
-            // archive state (8002/8003/13535) and are audited as global request
-            // events. A stray `h` tag must not channel-scope them.
-            | KIND_IA_ARCHIVE_REQUEST
-            | KIND_IA_UNARCHIVE_REQUEST
-            // NIP-AM: agent turn metrics are owner-scoped global events.
-            // Channel identity is encrypted inside the payload — no `h` tag.
-            | KIND_AGENT_TURN_METRIC
-            // NIP-PL leases are author-owned, addressable global state.
-            | super::push_lease::KIND_PUSH_LEASE
-            // NIP-SL instructions are author-owned and carry no `h` tag.
-            | buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
-    )
+    if kind == super::push_lease::KIND_PUSH_LEASE {
+        return true;
+    }
+    KindRegistry::builtin()
+        .get(kind)
+        .is_some_and(|descriptor| matches!(descriptor.scoping, Scoping::Global))
 }
 
 /// Kinds that require an `h` tag for channel scoping.
+///
+/// Seam A: resolves the kind's `Scoping` through the registry instead of an
+/// inline allowlist.
 pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
-    matches!(
-        kind,
-        KIND_STREAM_MESSAGE
-            | KIND_STREAM_MESSAGE_V2
-            | KIND_STREAM_MESSAGE_EDIT
-            | KIND_STREAM_MESSAGE_PINNED
-            | KIND_STREAM_MESSAGE_BOOKMARKED
-            | KIND_STREAM_MESSAGE_SCHEDULED
-            | KIND_STREAM_REMINDER
-            | KIND_STREAM_MESSAGE_DIFF
-            | KIND_PIN_MESSAGE
-            | KIND_UNPIN_MESSAGE
-            | KIND_CANVAS
-            | KIND_FORUM_POST
-            | KIND_FORUM_VOTE
-            | KIND_FORUM_COMMENT
-            // NIP-29 admin kinds (except CREATE_GROUP which creates the channel)
-            | KIND_NIP29_PUT_USER
-            | KIND_NIP29_REMOVE_USER
-            | KIND_NIP29_EDIT_METADATA
-            | KIND_NIP29_DELETE_EVENT
-            | KIND_NIP29_DELETE_GROUP
-            | KIND_NIP29_LEAVE_REQUEST
-            | KIND_SOLO_MEMBER_ROLE
-            // Huddle lifecycle events + guidelines
-            | KIND_HUDDLE_STARTED
-            | KIND_HUDDLE_PARTICIPANT_JOINED
-            | KIND_HUDDLE_PARTICIPANT_LEFT
-            | KIND_HUDDLE_ENDED
-            | KIND_HUDDLE_GUIDELINES
-    )
+    KindRegistry::builtin()
+        .get(kind)
+        .is_some_and(|descriptor| matches!(descriptor.scoping, Scoping::ChannelRequired))
 }
 
 /// Which channel-write rule an event must pass.
@@ -4583,8 +4386,12 @@ mod postgres_tests {
     use super::*;
     use buzz_conformance::{TraceStep, Tracer};
     use buzz_core::kind::{
-        KIND_CANVAS, KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_LONG_FORM,
-        KIND_MANAGED_AGENT, KIND_PERSONA, KIND_PRESENCE_UPDATE, KIND_STREAM_MESSAGE,
+        KIND_AGENT_PROFILE, KIND_BOOKMARK_LIST, KIND_BOOKMARK_SET, KIND_CANVAS, KIND_FOLLOW_SET,
+        KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_IA_ARCHIVE_REQUEST,
+        KIND_IA_UNARCHIVE_REQUEST, KIND_LONG_FORM, KIND_MANAGED_AGENT, KIND_MODERATION_BAN,
+        KIND_MODERATION_RESOLVE_REPORT, KIND_MODERATION_TIMEOUT, KIND_MODERATION_UNBAN,
+        KIND_MODERATION_UNTIMEOUT, KIND_MUTE_LIST, KIND_NIP65_RELAY_LIST_METADATA, KIND_PERSONA,
+        KIND_PIN_LIST, KIND_PRESENCE_UPDATE, KIND_PRIVATE_MANAGED_AGENT, KIND_STREAM_MESSAGE,
         KIND_STREAM_MESSAGE_DIFF, KIND_TEAM, KIND_USER_STATUS,
     };
     use nostr::{EventBuilder, Kind};
