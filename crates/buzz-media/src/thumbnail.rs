@@ -7,7 +7,9 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::metadata::LoopCount;
-use image::{AnimationDecoder, DynamicImage, Frames, ImageDecoder as _, ImageFormat, RgbaImage};
+use image::{
+    AnimationDecoder, DynamicImage, Frames, ImageDecoder as _, ImageFormat, Limits, RgbaImage,
+};
 
 use crate::config::MediaConfig;
 use crate::error::MediaError;
@@ -278,7 +280,19 @@ fn frames<'a>(bytes: &'a [u8], mime: &str) -> Result<(Frames<'a>, LoopCount), Me
     }
     let cursor = Cursor::new(bytes);
     Ok(match mime {
-        "image/gif" => split(GifDecoder::new(cursor)?),
+        "image/gif" => {
+            // GifDecoder allocates each frame at its declared size before
+            // compositing it onto the canvas, and a frame can claim up to
+            // 65535 × 65535 inside a canvas that passed the pixel check. WebP
+            // and APNG decoders already refuse frames outside their canvas.
+            let mut decoder = GifDecoder::new(cursor)?;
+            let (width, height) = decoder.dimensions();
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(width);
+            limits.max_image_height = Some(height);
+            decoder.set_limits(limits)?;
+            split(decoder)
+        }
         "image/png" => split(PngDecoder::new(cursor)?.apng()?),
         _ => split(WebPDecoder::new(cursor)?),
     })
@@ -376,6 +390,30 @@ mod tests {
     }
 
     /// A looping GIF whose frames last `delays` milliseconds.
+    #[test]
+    fn a_gif_frame_larger_than_its_canvas_is_refused_and_the_emoji_is_a_still() {
+        let mut bytes = Vec::new();
+        {
+            // The encoder sizes the canvas from the first frame.
+            let mut encoder = GifEncoder::new(&mut bytes);
+            for size in [129, 600] {
+                let img = RgbaImage::from_pixel(size, size, Rgba([255, 0, 0, 255]));
+                let delay = Delay::from_numer_denom_ms(50, 1);
+                encoder
+                    .encode_frame(Frame::from_parts(img, 0, 0, delay))
+                    .unwrap();
+            }
+        }
+        let (mut decoded, _) = frames(&bytes, "image/gif").unwrap();
+        assert!(decoded.next().unwrap().is_ok());
+        assert!(matches!(
+            decoded.next().unwrap(),
+            Err(image::ImageError::Limits(_))
+        ));
+        let webp = generate_variant_sync(&bytes, "image/gif", EMOJI).unwrap();
+        assert!(!is_animated(&webp, "image/webp"));
+    }
+
     fn gif(size: u32, delays: &[u32]) -> Vec<u8> {
         let mut bytes = Vec::new();
         {
