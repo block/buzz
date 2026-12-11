@@ -26,6 +26,8 @@ pub const CONTENT: &[i32] = &[
     // to `channels` and `channel_members` on ingest; nothing reads the stored
     // event afterwards, so removing it leaves the channel in place.
     9007, 9021, 9022,
+    // NIP-22 comments, deleted like the user's own notes and reactions.
+    1111,
 ];
 
 /// SQL list of the personal-state kinds `purge_account` deletes.
