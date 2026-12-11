@@ -316,10 +316,12 @@ realistic term frequencies, message lengths, and timestamp distributions, enable
   - `agent_share` (default `0.70`): fraction of seeded messages generated with
     the long agent length profile (~100–300 words vs ~5–40 words for humans).
 - **`[human]` live mutations**
-  - `edits_per_hour` (default `0`): publishes kind:40008 edits targeting the
-    client's most recent sent message to exercise live search index updates.
-  - `deletes_per_hour` (default `0`): publishes kind:5 deletions targeting the
-    client's most recent sent message to exercise live search index removals.
+  - `edits_per_hour` (default `0`): publishes kind:40003 edits
+    (`publish_edit_ok`) targeting the client's most recent sent message to
+    exercise live search index updates.
+  - `deletes_per_hour` (default `0`): publishes kind:5 deletions
+    (`publish_delete_ok`) targeting the client's most recent sent message to
+    exercise live search index removals.
 - **`[search]`**
   - `queries_per_hour` (default `0`): Poisson rate of search queries per
     connected human.

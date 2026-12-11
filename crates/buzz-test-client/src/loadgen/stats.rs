@@ -14,6 +14,8 @@ pub enum Op {
     History,
     PublishEphemeral,
     PublishMessage,
+    PublishEdit,
+    PublishDelete,
     Deliver,
     HttpQuery,
     HttpEvents,
@@ -60,11 +62,13 @@ pub enum Op {
 }
 
 impl Op {
-    pub const ALL: [Op; 40] = [
+    pub const ALL: [Op; 42] = [
         Op::WsConnect,
         Op::History,
         Op::PublishEphemeral,
         Op::PublishMessage,
+        Op::PublishEdit,
+        Op::PublishDelete,
         Op::Deliver,
         Op::HttpQuery,
         Op::HttpEvents,
@@ -109,6 +113,8 @@ impl Op {
             Op::History => "history_eose",
             Op::PublishEphemeral => "publish_ephemeral_ok",
             Op::PublishMessage => "publish_message_ok",
+            Op::PublishEdit => "publish_edit_ok",
+            Op::PublishDelete => "publish_delete_ok",
             Op::Deliver => "deliver",
             Op::HttpQuery => "http_query",
             Op::HttpEvents => "http_events",
@@ -527,7 +533,8 @@ mod tests {
             stats.ok(Op::HttpQuery, Duration::from_millis(ms));
         }
         let base = Snapshot::default();
-        let summary = stats.snapshot().since(&base)[5].1;
+        let window = stats.snapshot().since(&base);
+        let summary = window.iter().find(|(o, _)| *o == Op::HttpQuery).unwrap().1;
         assert_eq!(summary.count, 100);
         assert!((summary.p50_ms - 50.0).abs() <= 1.1, "{summary:?}");
         assert!((summary.p99_ms - 99.0).abs() <= 2.0, "{summary:?}");

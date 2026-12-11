@@ -43,6 +43,8 @@ presence_interval_secs = 60.0
 typing_per_hour = 20.0
 messages_per_hour = 15.0
 reactions_per_hour = 10.0
+# Intentionally heavy mutation stress mix (12 edits + 6 deletes vs 15 messages/hr)
+# to exercise live OpenSearch reindex and removal paths under load, not typical traffic.
 edits_per_hour = 12.0
 deletes_per_hour = 6.0
 history_limit = 20

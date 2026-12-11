@@ -187,16 +187,23 @@ async fn post_all(
             let mut previous: Option<String> = None;
             for post in chain {
                 let community = &communities[post.community];
-                let Some((keys, event)) = post.build(scenario, members, roots, previous.as_deref())
-                else {
-                    stats.err(Op::Seed, "thread parent missing");
-                    previous = None;
-                    continue;
-                };
-                match paced(Some(stats), || net.submit(&keys, community, &event, None)).await {
+                let mut built_id = None;
+                let result = paced(Some(stats), || {
+                    let built = post.build(scenario, members, roots, previous.as_deref());
+                    if let Some((_, ref ev)) = built {
+                        built_id = Some(ev.id.to_hex());
+                    }
+                    async move {
+                        let (keys, event) =
+                            built.ok_or_else(|| anyhow::anyhow!("thread parent missing"))?;
+                        net.submit(&keys, community, &event, None).await
+                    }
+                })
+                .await;
+                match result {
                     Ok(latency) => {
                         stats.ok(Op::Seed, latency);
-                        let id = event.id.to_hex();
+                        let id = built_id.expect("successful post was built");
                         accepted.push(((post.community, post.channel, post.seq), id.clone()));
                         previous = Some(id);
                     }

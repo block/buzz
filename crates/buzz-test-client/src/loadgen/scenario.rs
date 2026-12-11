@@ -162,7 +162,7 @@ pub struct HumanProfile {
     pub typing_per_hour: f64,
     pub messages_per_hour: f64,
     pub reactions_per_hour: f64,
-    /// Optional kind:40008 edits per hour targeting this client's most recent
+    /// Optional kind:40003 edits per hour targeting this client's most recent
     /// published message (`0` disables).
     pub edits_per_hour: f64,
     /// Optional kind:5 deletions per hour targeting this client's most recent

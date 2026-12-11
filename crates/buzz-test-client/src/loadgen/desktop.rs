@@ -1276,7 +1276,7 @@ impl Client {
             &mut self.rng,
             self.split,
             peer_author_hex,
-            false,
+            None,
         );
         activity.root_bound = Some(HTTP_TIMEOUT);
         let tick_every = Duration::from_secs_f64(profile.tick_secs);
@@ -1526,6 +1526,7 @@ impl Client {
                     }
                 }
                 Ok(Step::SessionEnd) => break End::Dropped,
+                Ok(Step::LiveClosed) => break End::Failed,
                 Err(e) => break disconnected(e),
             }
 
