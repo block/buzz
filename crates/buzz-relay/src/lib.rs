@@ -51,8 +51,6 @@ pub mod conformance;
 pub mod connection;
 /// Relay error types.
 pub mod error;
-/// The feature-flag provider, chosen once at startup.
-pub mod feature_flags;
 /// WebSocket message handlers for NIP-01 client commands.
 pub mod handlers;
 /// Stateless HMAC-signed relay invite tokens (mint/verify).

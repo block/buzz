@@ -115,7 +115,7 @@ test("classification follows each runner's test file layout", () => {
     assert.equal(classify(file), runner, file);
   for (const file of [
     "crates/buzz-core/Cargo.toml",
-    "crates/buzz-feature-flags/tests/fixtures/relay-feature-selection/src/main.rs",
+    "crates/buzz-workflow/tests/fixtures/reqwest-selection/src/main.rs",
     "crates/buzz-core/build.rs",
     "scripts/flake-check.test.mjs",
     "web/src/x.test.mjs",
@@ -340,14 +340,14 @@ test("Rust files build only the targets they can be part of, merged per package 
     );
   assert.deepEqual(
     [
-      "crates/buzz-feature-flags/src/launchdarkly.rs::tests::a",
+      "crates/buzz-workflow/src/http.rs::tests::a",
       "crates/buzz-push-gateway/src/lib.rs::tests::b",
       "crates/buzz-core/src/filter.rs::tests::c",
       "crates/buzz-audit/src/lib.rs::tests::c",
       "crates/buzz-test-client/tests/e2e_relay.rs::d",
     ].map((entry) => graphs([entry])),
     [
-      ["-p buzz-feature-flags --lib --bins --features launchdarkly"],
+      ["-p buzz-workflow --lib --bins --features reqwest"],
       [
         "-p buzz-push-gateway --lib --bins",
         "-p buzz-push-gateway --lib --bins --features personal-dev-app-attest",
@@ -809,7 +809,7 @@ function repeatWithFakeCargo(entries, tests) {
       join(dir, "scripts/flake-check.mjs"),
     );
     for (const [crateDir, name] of [
-      ["crates/buzz-feature-flags", "buzz-feature-flags"],
+      ["crates/buzz-workflow", "buzz-workflow"],
       ["crates/buzz-push-gateway", "buzz-push-gateway"],
     ]) {
       mkdirSync(join(dir, crateDir, "src"), { recursive: true });
@@ -906,33 +906,33 @@ test("feature-gated Rust tests repeat in every graph the regular lanes test them
   const targets = (call) =>
     call.filter((arg) => arg === "--lib" || arg === "--bins").join(" ");
   const flags = {
-    pkg: "buzz-feature-flags",
-    binary: "buzz-feature-flags",
-    binaryName: "buzz_feature_flags",
+    pkg: "buzz-workflow",
+    binary: "buzz-workflow",
+    binaryName: "buzz_workflow",
   };
   const root = repeatWithFakeCargo(
     [
-      "crates/buzz-feature-flags/src/lib.rs::tests::plain",
-      "crates/buzz-feature-flags/src/launchdarkly.rs::tests::null_events",
+      "crates/buzz-workflow/src/lib.rs::tests::plain",
+      "crates/buzz-workflow/src/http.rs::tests::null_events",
     ],
     [
       { ...flags, name: "tests::plain" },
       {
         ...flags,
-        name: "launchdarkly::tests::null_events",
-        feature: "launchdarkly",
+        name: "http::tests::null_events",
+        feature: "reqwest",
       },
     ],
   );
   assert.equal(root.status, 0, root.summary);
-  // buzz-feature-flags is only tested with LaunchDarkly, so it is listed and
-  // run in that graph alone.
+  // buzz-workflow is only tested with reqwest, so it is listed and run in
+  // that graph alone.
   assert.deepEqual(
     root.calls.map((call) => [call[1], features(call)]),
     [
-      ["list", "launchdarkly"],
-      ["run", "launchdarkly"],
-      ["run", "launchdarkly"],
+      ["list", "reqwest"],
+      ["run", "reqwest"],
+      ["run", "reqwest"],
     ],
   );
   assert.match(
@@ -941,11 +941,11 @@ test("feature-gated Rust tests repeat in every graph the regular lanes test them
   );
   assert.match(
     root.summary,
-    /\| buzz-feature-flags launchdarkly::tests::null_events \[launchdarkly\] \| ✅ \| ✅ \| 0\/2 \|/,
+    /\| buzz-workflow http::tests::null_events \[reqwest\] \| ✅ \| ✅ \| 0\/2 \|/,
   );
   assert.match(
     root.summary,
-    /\| buzz-feature-flags tests::plain \[launchdarkly\] \| ✅ \| ✅ \| 0\/2 \|/,
+    /\| buzz-workflow tests::plain \[reqwest\] \| ✅ \| ✅ \| 0\/2 \|/,
   );
 
   // buzz-push-gateway is tested without and with personal-dev-app-attest, and

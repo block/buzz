@@ -686,8 +686,8 @@ fn ensure_git_path(
 }
 
 /// Reads the process environment once against the relay registry, logging its warnings.
-pub fn load_env() -> Result<std::sync::Arc<buzz_feature_flags::EnvSnapshot>, ConfigError> {
-    let env = buzz_feature_flags::EnvSnapshot::load(&settings::RELAY_SETTINGS)
+pub fn load_env() -> Result<std::sync::Arc<crate::settings::registry::EnvSnapshot>, ConfigError> {
+    let env = crate::settings::registry::EnvSnapshot::load(&settings::RELAY_SETTINGS)
         .map_err(ConfigError::InvalidValue)?;
     for warning in env.warnings() {
         warn!("{warning}");
@@ -702,7 +702,9 @@ impl Config {
     }
 
     /// Builds the config from the startup snapshot.
-    pub fn from_snapshot(env: &buzz_feature_flags::EnvSnapshot) -> Result<Self, ConfigError> {
+    pub fn from_snapshot(
+        env: &crate::settings::registry::EnvSnapshot,
+    ) -> Result<Self, ConfigError> {
         let get = |error: String| ConfigError::InvalidValue(error);
         let bind_addr = env
             .get(&settings::BIND_ADDR)
@@ -1196,7 +1198,9 @@ impl Config {
 }
 
 /// The deployment-admin surface; absent when `BUZZ_ADMIN_HOST` is unset.
-fn admin_config(env: &buzz_feature_flags::EnvSnapshot) -> Result<Option<AdminConfig>, ConfigError> {
+fn admin_config(
+    env: &crate::settings::registry::EnvSnapshot,
+) -> Result<Option<AdminConfig>, ConfigError> {
     let get = |error: String| ConfigError::InvalidValue(error);
     let token_set = env.get(&settings::ADMIN_TOKEN).map_err(get)?;
     let token_warning = || {
@@ -1648,8 +1652,8 @@ mod tests {
         );
     }
 
-    fn snapshot(pairs: &[(&str, &str)]) -> buzz_feature_flags::EnvSnapshot {
-        buzz_feature_flags::EnvSnapshot::from_pairs(
+    fn snapshot(pairs: &[(&str, &str)]) -> crate::settings::registry::EnvSnapshot {
+        crate::settings::registry::EnvSnapshot::from_pairs(
             &settings::RELAY_SETTINGS,
             pairs.iter().copied(),
         )
@@ -1657,8 +1661,8 @@ mod tests {
     }
 
     /// The process environment, as the relay snapshots it.
-    fn snapshot_env() -> buzz_feature_flags::EnvSnapshot {
-        buzz_feature_flags::EnvSnapshot::load(&settings::RELAY_SETTINGS).expect("snapshot")
+    fn snapshot_env() -> crate::settings::registry::EnvSnapshot {
+        crate::settings::registry::EnvSnapshot::load(&settings::RELAY_SETTINGS).expect("snapshot")
     }
 
     fn warned(pairs: &[(&str, &str)]) -> Vec<String> {
@@ -2716,11 +2720,11 @@ mod tests {
             ("BUZZ_RATE_LIMIT_HUMAN_API_CALLS_PER_MIN", "1002"),
             ("BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC", "1003"),
         ]));
-        let settings = buzz_feature_flags::Settings::new(
+        let settings = crate::settings::registry::Settings::new(
             env,
-            std::sync::Arc::new(buzz_feature_flags::StaticEvaluator),
+            std::sync::Arc::new(crate::settings::flags::StaticEvaluator),
         );
-        let context = buzz_feature_flags::EvaluationContext::for_community(
+        let context = crate::settings::flags::EvaluationContext::for_community(
             buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
         );
         assert_eq!(
@@ -2743,7 +2747,7 @@ mod tests {
 
     #[test]
     fn rate_limit_overrides_reject_zero() {
-        let result = buzz_feature_flags::EnvSnapshot::from_pairs(
+        let result = crate::settings::registry::EnvSnapshot::from_pairs(
             &settings::RELAY_SETTINGS,
             [("BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC", "0")],
         );

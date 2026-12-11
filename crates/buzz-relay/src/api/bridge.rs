@@ -7348,9 +7348,9 @@ pub(crate) mod postgres_tests {
         let host = with_community(&base).await;
 
         let mut quota = (*base).clone();
-        quota.feature_flags = Arc::new(crate::feature_flags::FeatureFlags::fixed([(
+        quota.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([(
             crate::settings::HUMAN_API_CALLS_PER_MIN.key,
-            buzz_feature_flags::Value::Int(1),
+            crate::settings::flags::Value::Int(1),
         )]));
         // A limit of one: the first query spends it, the second is refused.
         let quota = Arc::new(quota);

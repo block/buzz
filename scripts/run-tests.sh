@@ -221,11 +221,6 @@ run_unit_tests() {
   run_test_step "buzz-webhook-gateway tests" \
     cargo test -p buzz-webhook-gateway -- --nocapture
 
-  # Keep fallback parity with `just test-unit`: one LaunchDarkly-feature run
-  # exercises both default and feature-gated buzz-feature-flags tests.
-  run_test_step "buzz-feature-flags tests (launchdarkly)" \
-    cargo test -p buzz-feature-flags --features launchdarkly -- --nocapture
-
   # Mirror the relay filters from `just test-unit`: the three handler modules,
   # storage-snapshot helpers, readiness and router unit suites, and the single
   # scoped admission regression in state::tests, plus the REQ lifecycle tests.

@@ -1,7 +1,7 @@
 //! The relay's live settings and their flag provider, chosen once at startup.
 //!
 //! `BUZZ_FEATURE_FLAGS_PROVIDER` selects exactly one provider for the life of
-//! the process (see `crates/buzz-feature-flags/README.md`):
+//! the process:
 //!
 //! | Value | Provider |
 //! |-------|----------|
@@ -19,17 +19,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use buzz_core::CommunityId;
-use buzz_feature_flags::launchdarkly::{LaunchDarklyEvaluator, LaunchDarklyRuntimeConfig};
-use buzz_feature_flags::{
-    EnvSnapshot, EvaluationContext, FlagEvaluator, Live, LiveValue, Settings, Startup,
-    StaticEvaluator,
-};
+use super::flags::{EvaluationContext, FlagEvaluator, StaticEvaluator};
 #[cfg(test)]
-use buzz_feature_flags::{FixedValues, Value};
+use super::flags::{FixedValues, Value};
+use super::launchdarkly::{LaunchDarklyEvaluator, LaunchDarklyRuntimeConfig};
+use super::registry::{EnvSnapshot, Live, LiveValue, Settings, Startup};
+use buzz_core::CommunityId;
 use tracing::{info, warn};
 
-use crate::settings::{self as declared, RELAY_SETTINGS};
+use super::{self as declared, RELAY_SETTINGS};
 
 /// How long startup waits for LaunchDarkly's first flag data before serving
 /// on env values and defaults.
@@ -348,7 +346,7 @@ mod tests {
         assert_eq!(
             flags.settings().get(
                 &declared::AUTH_CAP,
-                &buzz_feature_flags::EvaluationContext::for_process()
+                &crate::settings::flags::EvaluationContext::for_process()
             ),
             0,
             "an uninitialized provider serves the default"
@@ -381,7 +379,7 @@ mod tests {
         // An evaluation queues an analytics event for the final flush.
         flags.settings().get(
             &declared::AUTH_CAP,
-            &buzz_feature_flags::EvaluationContext::for_process(),
+            &crate::settings::flags::EvaluationContext::for_process(),
         );
 
         let started = std::time::Instant::now();

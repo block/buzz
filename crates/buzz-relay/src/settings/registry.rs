@@ -14,7 +14,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use crate::{EvaluationContext, FlagEvaluator};
+use super::flags::{EvaluationContext, FlagEvaluator};
 
 /// Which evaluation context a live setting is read with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -379,7 +379,10 @@ impl fmt::Debug for EnvSnapshot {
 impl EnvSnapshot {
     /// Read every declared var from the process environment.
     pub fn load(registry: &'static Registry) -> Result<Self, String> {
-        #[allow(clippy::disallowed_methods)] // the one place settings read the environment
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the one place settings read the environment"
+        )]
         Self::from_lookup(registry, |name| std::env::var_os(name))
     }
 
@@ -696,7 +699,7 @@ impl<E: SettingEnum> LiveValue for Choice<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FixedValues, Value};
+    use crate::settings::flags::{FixedValues, Value};
 
     static LIMIT: Live<u64> = Live {
         env: "TEST_LIMIT",

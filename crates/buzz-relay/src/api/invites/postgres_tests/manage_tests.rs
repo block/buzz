@@ -419,9 +419,9 @@ mod postgres_tests {
         let revoke_body = serde_json::json!({ "id": invite["invite_id"] }).to_string();
 
         let mut quota = (*state).clone();
-        quota.feature_flags = Arc::new(crate::feature_flags::FeatureFlags::fixed([(
+        quota.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([(
             crate::settings::HUMAN_API_CALLS_PER_MIN.key,
-            buzz_feature_flags::Value::Int(1),
+            crate::settings::flags::Value::Int(1),
         )]));
         let quota = Arc::new(quota);
         // A limit of one, already spent by the mint above, so every route

@@ -1,22 +1,9 @@
-#![deny(unsafe_code)]
-#![warn(missing_docs)]
-//! Declared settings and the flag providers that can override them, for Buzz
-//! server components.
-
-// Test code may use the production bans in clippy.toml.
-#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+//! The provider contract: what a flag provider is asked and how it targets.
+//!
+//! Context inputs are server-resolved (community, optional actor), never
+//! client-supplied attributes.
 
 use buzz_core::{CommunityId, PublicKey};
-
-pub mod settings;
-pub use settings::{
-    Choice, EnvSnapshot, Live, LiveValue, Parse, Registry, Retired, Scope, SettingEnum, Settings,
-    Startup, StartupSetting,
-};
-
-#[cfg(feature = "launchdarkly")]
-/// LaunchDarkly-backed evaluator adapter.
-pub mod launchdarkly;
 
 /// Stable targeting context: one Buzz community and an optional actor, or the
 /// relay process itself.

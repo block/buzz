@@ -1,19 +1,38 @@
-//! Every environment variable the relay reads, declared once.
+//! Every environment variable the relay reads, declared once, and the
+//! machinery that serves them.
 //!
-//! Startup settings are read from the [`EnvSnapshot`] taken at config load
+//! Startup settings are read from the [`registry::EnvSnapshot`] taken at config load
 //! and never change. Live settings are layered: a valid provider value wins,
 //! then the env value, then the default. `docs/relay-settings.md` is generated
 //! from this registry.
+//!
+//! - [`registry`]: the `Startup`/`Live` types, the registry, the env snapshot
+//!   and [`registry::Settings`].
+//! - [`flags`]: the [`flags::FlagEvaluator`] contract any provider implements.
+//! - [`launchdarkly`]: the LaunchDarkly evaluator.
+//! - [`provider`]: picks the provider from `BUZZ_FEATURE_FLAGS_PROVIDER`.
+//!
+//! Guardrails for live settings: a flag may only choose between equivalent
+//! implementations, tighten an operational limit below a startup ceiling, or
+//! pause background work whose queue is durable. It must never weaken
+//! authorization, tenant isolation, ordering or consistency, so access-control
+//! settings stay startup-only, and no safety invariant may depend on the
+//! provider being reachable.
 
 // Each static documents itself in its `doc` field, which the generated
 // reference renders.
 #![allow(missing_docs)]
 
+pub mod flags;
+pub mod launchdarkly;
+pub mod provider;
+pub mod registry;
+
 use std::borrow::Cow;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
-use buzz_feature_flags::settings::parse::{exact, positive, positive_trimmed, trimmed};
-use buzz_feature_flags::{
+use registry::parse::{exact, positive, positive_trimmed, trimmed};
+use registry::{
     Choice, Live, Parse, Registry, Retired, Scope, SettingEnum, Startup, StartupSetting,
 };
 
@@ -1181,7 +1200,7 @@ pub static HISTORY_READS_CAP: Live<i64> = Live {
     key: "buzz.relay.concurrency.history-reads",
     default: 0,
     scope: Scope::Process,
-    check: buzz_feature_flags::settings::any,
+    check: crate::settings::registry::any,
     group: CONCURRENCY,
     doc: "Concurrent history reads; 0 or below is unlimited.",
 };
@@ -1191,7 +1210,7 @@ pub static AUTH_CAP: Live<i64> = Live {
     key: "buzz.relay.concurrency.auth",
     default: 0,
     scope: Scope::Process,
-    check: buzz_feature_flags::settings::any,
+    check: crate::settings::registry::any,
     group: CONCURRENCY,
     doc: "Concurrent auth checks; 0 or below is unlimited.",
 };
@@ -1201,7 +1220,7 @@ pub static STRONG_READS_CAP: Live<i64> = Live {
     key: "buzz.relay.concurrency.strong-reads",
     default: 0,
     scope: Scope::Process,
-    check: buzz_feature_flags::settings::any,
+    check: crate::settings::registry::any,
     group: CONCURRENCY,
     doc: "Concurrent strongly consistent reads; 0 or below is unlimited.",
 };
@@ -1211,7 +1230,7 @@ pub static SCHEDULED_SENDS_ENABLED: Live<bool> = Live {
     key: "buzz.relay.scheduled-sends.enabled",
     default: false,
     scope: Scope::Community,
-    check: buzz_feature_flags::settings::any,
+    check: crate::settings::registry::any,
     group: SCHEDULED,
     doc: "Release scheduled messages.",
 };
@@ -1221,7 +1240,7 @@ pub static SCHEDULED_SENDS_ACCEPTING: Live<bool> = Live {
     key: "buzz.relay.scheduled-sends.accepting",
     default: false,
     scope: Scope::Community,
-    check: buzz_feature_flags::settings::any,
+    check: crate::settings::registry::any,
     group: SCHEDULED,
     doc: "Accept new scheduled messages.",
 };
@@ -1267,7 +1286,7 @@ pub static SEARCH_BACKEND_MODE: Live<Choice<BackendMode>> = Live {
     key: "buzz.relay.search.backend-mode",
     default: Choice(BackendMode::Postgres),
     scope: Scope::Process,
-    check: buzz_feature_flags::settings::any,
+    check: crate::settings::registry::any,
     group: SEARCH,
     doc: "Search backend: postgres, shadow or opensearch (0, 1, 2 also accepted).",
 };
@@ -1277,7 +1296,7 @@ pub static SEARCH_SHADOW_SAMPLE_PERCENT: Live<i64> = Live {
     key: "buzz.relay.search.shadow-sample-percent",
     default: 100,
     scope: Scope::Process,
-    check: buzz_feature_flags::settings::any,
+    check: crate::settings::registry::any,
     group: SEARCH,
     doc: "Percent of searches mirrored in shadow mode, clamped to 0..=100.",
 };
@@ -1288,7 +1307,7 @@ pub static SEARCH_INDEXER_WORKER_LIMIT: Live<i64> = Live {
     key: "buzz.relay.search.indexer-workers",
     default: 0,
     scope: Scope::Process,
-    check: buzz_feature_flags::settings::any,
+    check: crate::settings::registry::any,
     group: SEARCH,
     doc: "Lowers the indexer's drain workers below BUZZ_SEARCH_INDEXER_WORKERS; 0 or below means that count.",
 };
@@ -1299,7 +1318,7 @@ pub static SEARCH_BACKFILL_ENABLED: Live<bool> = Live {
     key: "buzz.relay.search.backfill-enabled",
     default: true,
     scope: Scope::Process,
-    check: buzz_feature_flags::settings::any,
+    check: crate::settings::registry::any,
     group: SEARCH,
     doc: "false pauses search backfill; new messages still index.",
 };
@@ -1310,7 +1329,7 @@ pub static SEARCH_INDEXER_ENABLED: Live<bool> = Live {
     key: "buzz.relay.search.indexer-enabled",
     default: true,
     scope: Scope::Process,
-    check: buzz_feature_flags::settings::any,
+    check: crate::settings::registry::any,
     group: SEARCH,
     doc: "false pauses all search indexing; the outbox keeps its rows.",
 };
@@ -1859,7 +1878,7 @@ mod tests {
                 .map(|v| ("BUZZ_MAX_COMMUNITIES_PER_OWNER", v))
                 .into_iter()
                 .collect();
-            buzz_feature_flags::EnvSnapshot::from_pairs(&RELAY_SETTINGS, pairs)
+            crate::settings::registry::EnvSnapshot::from_pairs(&RELAY_SETTINGS, pairs)
                 .unwrap()
                 .get(&MAX_COMMUNITIES_PER_OWNER)
                 .unwrap()
@@ -1876,7 +1895,7 @@ mod tests {
     fn reference() -> String {
         RELAY_SETTINGS.render_reference(
             "Relay settings",
-            "Generated from `crates/buzz-relay/src/settings.rs` by `just relay-settings-doc`; do not edit.",
+            "Generated from `crates/buzz-relay/src/settings/mod.rs` by `just relay-settings-doc`; do not edit.",
         )
     }
 

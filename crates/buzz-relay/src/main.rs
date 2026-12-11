@@ -353,8 +353,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     );
 
     // Before the database: a provider misconfiguration fails startup at once.
-    let feature_flags =
-        Arc::new(buzz_relay::feature_flags::FeatureFlags::from_snapshot(Arc::clone(&env)).await?);
+    let feature_flags = Arc::new(
+        buzz_relay::settings::provider::FeatureFlags::from_snapshot(Arc::clone(&env)).await?,
+    );
 
     let db_defaults = DbConfig::default();
     let db_config = DbConfig {
@@ -2620,8 +2621,8 @@ async fn join_workers(
 
 /// A process setting's value: its `process_env` parser never fails.
 fn process_setting<T: Clone>(
-    env: &buzz_feature_flags::EnvSnapshot,
-    setting: &buzz_feature_flags::Startup<T>,
+    env: &buzz_relay::settings::registry::EnvSnapshot,
+    setting: &buzz_relay::settings::registry::Startup<T>,
 ) -> T {
     env.get(setting)
         .unwrap_or_else(|error| unreachable!("process settings always parse: {error}"))
@@ -2750,11 +2751,11 @@ mod tests {
 
     struct Uninitialized;
 
-    impl buzz_feature_flags::FlagEvaluator for Uninitialized {
+    impl buzz_relay::settings::flags::FlagEvaluator for Uninitialized {
         fn bool_value(
             &self,
             _: &str,
-            _: &buzz_feature_flags::EvaluationContext,
+            _: &buzz_relay::settings::flags::EvaluationContext,
             _: bool,
         ) -> Option<bool> {
             None
@@ -2762,7 +2763,7 @@ mod tests {
         fn int_value(
             &self,
             _: &str,
-            _: &buzz_feature_flags::EvaluationContext,
+            _: &buzz_relay::settings::flags::EvaluationContext,
             _: i64,
         ) -> Option<i64> {
             None
@@ -2770,7 +2771,7 @@ mod tests {
         fn str_value(
             &self,
             _: &str,
-            _: &buzz_feature_flags::EvaluationContext,
+            _: &buzz_relay::settings::flags::EvaluationContext,
             _: &str,
         ) -> Option<String> {
             None
@@ -2782,14 +2783,14 @@ mod tests {
 
     #[test]
     fn indexer_flags_getter_waits_for_the_provider() {
-        let flags = |evaluator: Arc<dyn buzz_feature_flags::FlagEvaluator>| {
-            Arc::new(buzz_relay::feature_flags::FeatureFlags::from_evaluator(
-                "test", evaluator,
-            ))
+        let flags = |evaluator: Arc<dyn buzz_relay::settings::flags::FlagEvaluator>| {
+            Arc::new(
+                buzz_relay::settings::provider::FeatureFlags::from_evaluator("test", evaluator),
+            )
         };
         assert!(super::search_indexer_flags_getter(&flags(Arc::new(Uninitialized)))().is_none());
         let served = super::search_indexer_flags_getter(&flags(Arc::new(
-            buzz_feature_flags::StaticEvaluator,
+            buzz_relay::settings::flags::StaticEvaluator,
         )))()
         .expect("the static provider is always initialized");
         assert!(served.indexing);
@@ -4489,8 +4490,10 @@ mod composition_tests {
 }
 
 /// Load the environment once; config and settings both read this snapshot.
-fn load_config(
-) -> Result<(Arc<buzz_feature_flags::EnvSnapshot>, Config), buzz_relay::config::ConfigError> {
+fn load_config() -> Result<
+    (Arc<buzz_relay::settings::registry::EnvSnapshot>, Config),
+    buzz_relay::config::ConfigError,
+> {
     let env = buzz_relay::config::load_env()?;
     let config = Config::from_snapshot(&env)?;
     Ok((env, config))
@@ -4499,7 +4502,7 @@ fn load_config(
 /// Read the live indexer settings at the start of each indexer pass, or
 /// nothing while the flag provider has not initialized.
 fn search_indexer_flags_getter(
-    feature_flags: &Arc<buzz_relay::feature_flags::FeatureFlags>,
+    feature_flags: &Arc<buzz_relay::settings::provider::FeatureFlags>,
 ) -> buzz_search::indexer::IndexerFlagsGetter {
     use settings::{SEARCH_BACKFILL_ENABLED, SEARCH_INDEXER_ENABLED, SEARCH_INDEXER_WORKER_LIMIT};
     let flags = Arc::clone(feature_flags);
@@ -4508,7 +4511,7 @@ fn search_indexer_flags_getter(
         if !settings.provider_initialized() {
             return None;
         }
-        let context = buzz_feature_flags::EvaluationContext::for_process();
+        let context = buzz_relay::settings::flags::EvaluationContext::for_process();
         Some(buzz_search::indexer::IndexerFlags {
             indexing: settings.get(&SEARCH_INDEXER_ENABLED, &context),
             backfill: settings.get(&SEARCH_BACKFILL_ENABLED, &context),
@@ -4519,12 +4522,12 @@ fn search_indexer_flags_getter(
 
 /// Read the live search backend mode and shadow sample percent on each query.
 fn search_backend_getter(
-    feature_flags: &Arc<buzz_relay::feature_flags::FeatureFlags>,
+    feature_flags: &Arc<buzz_relay::settings::provider::FeatureFlags>,
 ) -> buzz_search::BackendGetter {
     use settings::{BackendMode, SEARCH_BACKEND_MODE, SEARCH_SHADOW_SAMPLE_PERCENT};
     let flags = Arc::clone(feature_flags);
     Arc::new(move || {
-        let context = buzz_feature_flags::EvaluationContext::for_process();
+        let context = buzz_relay::settings::flags::EvaluationContext::for_process();
         let settings = flags.settings();
         let mode = match settings.get(&SEARCH_BACKEND_MODE, &context).0 {
             BackendMode::Postgres => buzz_search::BackendSetting::Postgres,

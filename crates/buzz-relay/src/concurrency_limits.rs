@@ -30,12 +30,12 @@
 
 use std::time::Duration;
 
+use crate::settings::{flags::EvaluationContext, registry::Live};
 use buzz_db::ConcurrencyGate;
-use buzz_feature_flags::{EvaluationContext, Live};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
-use crate::feature_flags::FeatureFlags;
+use crate::settings::provider::FeatureFlags;
 
 /// How often the flags are re-read.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -136,10 +136,10 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buzz_feature_flags::FlagEvaluator;
+    use crate::settings::flags::FlagEvaluator;
     use std::sync::Arc;
 
-    use buzz_feature_flags::{FixedValues, Value};
+    use crate::settings::{flags::FixedValues, flags::Value};
 
     use crate::settings::{AUTH_CAP, HISTORY_READS_CAP};
 

@@ -769,13 +769,13 @@ mod tests {
     }
 
     /// The flags that are on.
-    struct On(&'static [&'static buzz_feature_flags::Live<bool>]);
+    struct On(&'static [&'static crate::settings::registry::Live<bool>]);
 
-    impl buzz_feature_flags::FlagEvaluator for On {
+    impl crate::settings::flags::FlagEvaluator for On {
         fn bool_value(
             &self,
             key: &str,
-            _: &buzz_feature_flags::EvaluationContext,
+            _: &crate::settings::flags::EvaluationContext,
             _: bool,
         ) -> Option<bool> {
             Some(self.0.iter().any(|on| on.key == key))
@@ -784,7 +784,7 @@ mod tests {
         fn int_value(
             &self,
             _: &str,
-            _: &buzz_feature_flags::EvaluationContext,
+            _: &crate::settings::flags::EvaluationContext,
             _: i64,
         ) -> Option<i64> {
             None
@@ -793,7 +793,7 @@ mod tests {
         fn str_value(
             &self,
             _: &str,
-            _: &buzz_feature_flags::EvaluationContext,
+            _: &crate::settings::flags::EvaluationContext,
             _: &str,
         ) -> Option<String> {
             None
@@ -857,7 +857,7 @@ mod tests {
             config.relay_private_key = None;
             no_self.config = std::sync::Arc::new(config);
             no_self.feature_flags =
-                std::sync::Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+                std::sync::Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
                     "test",
                     std::sync::Arc::new(On(&[ACCEPTING_FLAG, ENABLED_FLAG])),
                 ));
@@ -873,7 +873,7 @@ mod tests {
             assert!(!extensions.contains(&serde_json::json!("nip-sl")));
         }
 
-        const CASES: [(&[&buzz_feature_flags::Live<bool>], Option<bool>); 4] = [
+        const CASES: [(&[&crate::settings::registry::Live<bool>], Option<bool>); 4] = [
             (&[], None),
             (&[ENABLED_FLAG], Some(false)),
             (&[ACCEPTING_FLAG], Some(true)),
@@ -885,7 +885,7 @@ mod tests {
             config.relay_private_key = Some(state.relay_keypair.secret_key().to_secret_hex());
             state.config = std::sync::Arc::new(config);
             state.feature_flags =
-                std::sync::Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+                std::sync::Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
                     "test",
                     std::sync::Arc::new(On(on)),
                 ));

@@ -111,7 +111,7 @@ impl ResolverBounds {
     /// Read the tunable bounds from the environment, defaulting unset ones,
     /// and keep `max_inflight` below `db_pool_size` (at least 1).
     pub fn from_snapshot(
-        env: &buzz_feature_flags::EnvSnapshot,
+        env: &crate::settings::registry::EnvSnapshot,
         db_pool_size: u32,
     ) -> Result<Self, ConfigError> {
         let d = Self::default();

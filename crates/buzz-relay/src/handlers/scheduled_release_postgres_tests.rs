@@ -1371,9 +1371,9 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use crate::settings::{flags::EvaluationContext, flags::FlagEvaluator};
     use buzz_auth::NipFiMode;
     use buzz_core::CommunityId;
-    use buzz_feature_flags::{EvaluationContext, FlagEvaluator};
     use buzz_pubsub::rate_limiter::RedisRateLimiter;
 
     use super::scheduled_release::{
@@ -1420,7 +1420,7 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
     }
 
     let mut runner_state = (*enabled.f.state).clone();
-    runner_state.feature_flags = Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+    runner_state.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
         "test-cursor",
         Arc::new(OnlyCommunityEnabled(enabled_community)),
     ));
