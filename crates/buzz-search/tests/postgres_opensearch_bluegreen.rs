@@ -66,6 +66,7 @@ async fn bootstrap_bluegreen_active_at(
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix.clone(),
+        index_settings: Default::default(),
     })
     .expect("OpenSearch client");
     let names1 = if version == MAPPING_VERSION as i32 {

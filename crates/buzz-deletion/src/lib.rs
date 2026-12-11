@@ -3951,6 +3951,7 @@ mod postgres_tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: prefix,
+            index_settings: Default::default(),
         })
         .expect("create OpenSearch test client");
         index.ensure().await.expect("ensure test index");
@@ -4230,6 +4231,7 @@ mod postgres_tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: prefix,
+            index_settings: Default::default(),
         })
         .expect("construct SearchIndex");
         let generation = buzz_db::search_index::register_first(
@@ -4428,6 +4430,7 @@ mod postgres_tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: prefix,
+            index_settings: Default::default(),
         })
         .expect("construct SearchIndex");
 

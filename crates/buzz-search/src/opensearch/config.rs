@@ -1,7 +1,9 @@
 //! How to reach an OpenSearch cluster: its address, basic credentials or
-//! AWS SigV4 signing, read from the environment.
+//! AWS SigV4 signing, and the settings of the indexes the relay creates
+//! there, read from the environment.
 
 use opensearch::http::Url;
+use serde_json::{json, Value};
 
 use super::DEFAULT_INDEX_PREFIX;
 
@@ -18,6 +20,126 @@ pub struct OpenSearchConfig {
     /// Prefix of the alias and index names. The relay always uses
     /// [`DEFAULT_INDEX_PREFIX`]; tests set their own to share a cluster.
     pub index_prefix: String,
+    /// Settings of each index the relay creates on this cluster.
+    pub index_settings: IndexSettings,
+}
+
+/// The `refresh_interval` of a new index when none is configured.
+const DEFAULT_REFRESH_INTERVAL: &str = "30s";
+
+/// Per-environment settings of a new message index. Unlike the mapping,
+/// which is the same everywhere, they depend on the cluster: its size, its
+/// layout and how fresh searches must be.
+///
+/// They apply when an index is created and never to a live one: an operator
+/// changes `refresh_interval` and `number_of_replicas` on a live index with
+/// `PUT /<index>/_settings`, and a different shard count needs a new index.
+/// Amazon OpenSearch Serverless manages shards and replicas itself, so the
+/// counts are refused when signing for `aoss`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexSettings {
+    /// `index.number_of_shards`; `None` leaves the cluster's default.
+    pub shards: Option<u32>,
+    /// `index.number_of_replicas`; `None` leaves the cluster's default.
+    pub replicas: Option<u32>,
+    /// `index.refresh_interval`, a positive OpenSearch time value such as
+    /// `30s`. Never `-1` or zero: the relay sets it once and never changes
+    /// it, so an index created without periodic refresh would never make new
+    /// messages searchable.
+    pub refresh_interval: String,
+}
+
+impl Default for IndexSettings {
+    fn default() -> Self {
+        Self {
+            shards: None,
+            replicas: None,
+            refresh_interval: DEFAULT_REFRESH_INTERVAL.to_string(),
+        }
+    }
+}
+
+impl IndexSettings {
+    /// The `settings.index` object of a create-index request. An unset
+    /// count is left out, so the cluster's default applies.
+    pub(crate) fn index_body(&self) -> Value {
+        let mut index = json!({ "refresh_interval": self.refresh_interval });
+        if let Some(shards) = self.shards {
+            index["number_of_shards"] = json!(shards);
+        }
+        if let Some(replicas) = self.replicas {
+            index["number_of_replicas"] = json!(replicas);
+        }
+        index
+    }
+
+    /// Parse `BUZZ_OPENSEARCH_INDEX_SHARDS` (a positive integer),
+    /// `BUZZ_OPENSEARCH_INDEX_REPLICAS` (a non-negative integer) and
+    /// `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` (a positive OpenSearch time
+    /// value).
+    /// Empty values count as unset. Returns `None` when all are unset.
+    fn parse(
+        shards: Option<String>,
+        replicas: Option<String>,
+        refresh_interval: Option<String>,
+    ) -> Result<Option<Self>, String> {
+        let set = |value: Option<String>| {
+            value
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        let (shards, replicas, refresh_interval) =
+            (set(shards), set(replicas), set(refresh_interval));
+        if shards.is_none() && replicas.is_none() && refresh_interval.is_none() {
+            return Ok(None);
+        }
+        let shards = shards
+            .map(|raw| match raw.parse::<u32>() {
+                Ok(shards) if shards > 0 => Ok(shards),
+                _ => Err(format!(
+                    "BUZZ_OPENSEARCH_INDEX_SHARDS must be a positive integer, got {raw:?}"
+                )),
+            })
+            .transpose()?;
+        let replicas = replicas
+            .map(|raw| {
+                raw.parse::<u32>().map_err(|_| {
+                    format!(
+                        "BUZZ_OPENSEARCH_INDEX_REPLICAS must be a non-negative integer, got {raw:?}"
+                    )
+                })
+            })
+            .transpose()?;
+        let refresh_interval = match refresh_interval {
+            Some(raw) if is_time_value(&raw) => raw,
+            Some(raw) => {
+                return Err(format!(
+                    "BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL must be a positive OpenSearch time value such as 30s, 1s or 500ms (not -1 or zero: the relay never changes it after creating an index); got {raw:?}"
+                ));
+            }
+            None => DEFAULT_REFRESH_INTERVAL.to_string(),
+        };
+        Ok(Some(Self {
+            shards,
+            replicas,
+            refresh_interval,
+        }))
+    }
+}
+
+/// Whether `value` is a positive OpenSearch time value: a whole number
+/// above zero with a unit. OpenSearch also accepts `-1` and zero, which turn
+/// periodic refresh off; they are refused here.
+fn is_time_value(value: &str) -> bool {
+    ["nanos", "micros", "ms", "s", "m", "h", "d"]
+        .iter()
+        .any(|unit| {
+            value.strip_suffix(unit).is_some_and(|number| {
+                !number.is_empty()
+                    && number.bytes().all(|byte| byte.is_ascii_digit())
+                    && number.bytes().any(|byte| byte != b'0')
+            })
+        })
 }
 
 impl std::fmt::Debug for OpenSearchConfig {
@@ -30,6 +152,7 @@ impl std::fmt::Debug for OpenSearchConfig {
             )
             .field("aws_sigv4", &self.aws_sigv4)
             .field("index_prefix", &self.index_prefix)
+            .field("index_settings", &self.index_settings)
             .finish()
     }
 }
@@ -92,6 +215,7 @@ impl OpenSearchConfig {
             basic_auth,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.to_string(),
+            index_settings: IndexSettings::default(),
         }))
     }
 
@@ -139,13 +263,47 @@ impl OpenSearchConfig {
         Ok(Some(opensearch))
     }
 
+    /// Add the settings of new indexes (see [`IndexSettings`]):
+    /// `BUZZ_OPENSEARCH_INDEX_SHARDS`, `BUZZ_OPENSEARCH_INDEX_REPLICAS` and
+    /// `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL`. Empty values count as unset,
+    /// unset ones keep the defaults, and an invalid one is refused, as is any
+    /// of them without `BUZZ_OPENSEARCH_URL`.
+    ///
+    /// Call it after [`OpenSearchConfig::with_aws_sigv4`]: when signing is
+    /// for `aoss`, Amazon OpenSearch Serverless manages shards and replicas
+    /// itself, so `BUZZ_OPENSEARCH_INDEX_SHARDS` and
+    /// `BUZZ_OPENSEARCH_INDEX_REPLICAS` are refused.
+    pub fn with_index_settings(
+        opensearch: Option<Self>,
+        shards: Option<String>,
+        replicas: Option<String>,
+        refresh_interval: Option<String>,
+    ) -> Result<Option<Self>, String> {
+        let Some(settings) = IndexSettings::parse(shards, replicas, refresh_interval)? else {
+            return Ok(opensearch);
+        };
+        let Some(mut opensearch) = opensearch else {
+            return Err("BUZZ_OPENSEARCH_INDEX_SHARDS, BUZZ_OPENSEARCH_INDEX_REPLICAS and BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL need BUZZ_OPENSEARCH_URL".into());
+        };
+        let serverless = opensearch
+            .aws_sigv4
+            .as_ref()
+            .is_some_and(|sigv4| sigv4.service == "aoss");
+        if serverless && (settings.shards.is_some() || settings.replicas.is_some()) {
+            return Err("BUZZ_OPENSEARCH_INDEX_SHARDS and BUZZ_OPENSEARCH_INDEX_REPLICAS cannot be set with BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE=aoss: OpenSearch Serverless manages shards and replicas itself".into());
+        }
+        opensearch.index_settings = settings;
+        Ok(Some(opensearch))
+    }
+
     /// Parse OpenSearch connection settings from process environment variables.
     ///
     /// Reads `BUZZ_OPENSEARCH_URL`, `BUZZ_OPENSEARCH_USERNAME`,
-    /// `BUZZ_OPENSEARCH_PASSWORD`, `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE`, and
+    /// `BUZZ_OPENSEARCH_PASSWORD`, `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE`,
     /// `BUZZ_OPENSEARCH_AWS_REGION` (falling back to `AWS_REGION`, then
-    /// `AWS_DEFAULT_REGION`). Returns `Ok(None)` when `BUZZ_OPENSEARCH_URL` is
-    /// unset or empty.
+    /// `AWS_DEFAULT_REGION`), and the index settings read by
+    /// [`OpenSearchConfig::with_index_settings`]. Returns `Ok(None)` when
+    /// `BUZZ_OPENSEARCH_URL` is unset or empty.
     pub fn from_env() -> Result<Option<Self>, String> {
         let env = |name: &str| std::env::var(name).ok();
         let opensearch = Self::parse_parts(
@@ -157,11 +315,17 @@ impl OpenSearchConfig {
             Some(region) if !region.trim().is_empty() => Some(region),
             _ => env("AWS_DEFAULT_REGION"),
         };
-        Self::with_aws_sigv4(
+        let opensearch = Self::with_aws_sigv4(
             opensearch,
             env("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE"),
             env("BUZZ_OPENSEARCH_AWS_REGION"),
             aws_region,
+        )?;
+        Self::with_index_settings(
+            opensearch,
+            env("BUZZ_OPENSEARCH_INDEX_SHARDS"),
+            env("BUZZ_OPENSEARCH_INDEX_REPLICAS"),
+            env("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL"),
         )
     }
 }
@@ -290,6 +454,99 @@ mod tests {
                 OpenSearchConfig::with_aws_sigv4(opensearch, service, region, aws_region).is_err(),
                 "{why}"
             );
+        }
+    }
+
+    #[test]
+    fn opensearch_index_settings_default_and_validated() {
+        let some = |value: &str| Some(value.to_string());
+        let cluster = || {
+            OpenSearchConfig::parse_parts(some("https://search.example.org"), None, None).unwrap()
+        };
+        let settings = |shards, replicas, refresh| {
+            OpenSearchConfig::with_index_settings(cluster(), shards, replicas, refresh)
+                .map(|config| config.unwrap().index_settings)
+        };
+
+        assert_eq!(
+            settings(None, None, None).unwrap(),
+            IndexSettings::default()
+        );
+        assert_eq!(
+            settings(some(""), some(" "), some("")).unwrap(),
+            IndexSettings::default()
+        );
+        assert_eq!(
+            settings(some("3"), some("0"), None).unwrap(),
+            IndexSettings {
+                shards: Some(3),
+                replicas: Some(0),
+                refresh_interval: "30s".into(),
+            }
+        );
+        for refresh in ["1s", "500ms", "2m", "10s"] {
+            assert_eq!(
+                settings(None, None, some(refresh))
+                    .unwrap()
+                    .refresh_interval,
+                refresh
+            );
+        }
+        assert!(
+            OpenSearchConfig::with_index_settings(None, None, None, some(""))
+                .unwrap()
+                .is_none()
+        );
+
+        for (shards, replicas, refresh, why) in [
+            (some("0"), None, None, "zero shards"),
+            (some("-1"), None, None, "negative shards"),
+            (some("two"), None, None, "shards not a number"),
+            (None, some("-1"), None, "negative replicas"),
+            (None, some("1.5"), None, "fractional replicas"),
+            (None, None, some("30"), "refresh without unit"),
+            (None, None, some("1.5s"), "fractional refresh"),
+            (None, None, some("-2s"), "negative refresh"),
+            (None, None, some("-1"), "refresh off"),
+            (None, None, some("0"), "zero refresh"),
+            (None, None, some("0s"), "zero refresh with unit"),
+            (None, None, some("00ms"), "zero refresh with leading zeros"),
+            (None, None, some("30 seconds"), "unknown unit"),
+        ] {
+            assert!(settings(shards, replicas, refresh).is_err(), "{why}");
+        }
+        assert!(
+            OpenSearchConfig::with_index_settings(None, some("1"), None, None).is_err(),
+            "without a URL"
+        );
+
+        let signed = |service: &str| {
+            OpenSearchConfig::with_aws_sigv4(cluster(), some(service), some("us-east-1"), None)
+                .unwrap()
+        };
+        let on = |service: &str, shards, replicas, refresh| {
+            OpenSearchConfig::with_index_settings(signed(service), shards, replicas, refresh)
+                .map(|config| config.unwrap().index_settings)
+        };
+        assert_eq!(
+            on("es", some("3"), some("1"), None).unwrap(),
+            IndexSettings {
+                shards: Some(3),
+                replicas: Some(1),
+                refresh_interval: "30s".into(),
+            },
+            "a managed domain takes the counts"
+        );
+        assert_eq!(
+            on("aoss", None, None, some("5s")).unwrap().refresh_interval,
+            "5s",
+            "Serverless takes the refresh interval"
+        );
+        for (shards, replicas, why) in [
+            (some("3"), None, "shards on Serverless"),
+            (None, some("0"), "replicas on Serverless"),
+        ] {
+            assert!(on("aoss", shards, replicas, None).is_err(), "{why}");
         }
     }
 }
