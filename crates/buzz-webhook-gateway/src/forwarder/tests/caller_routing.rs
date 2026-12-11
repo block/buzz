@@ -135,7 +135,8 @@ async fn exercise(store: Arc<dyn Store>) {
                 Ok(false), // accepted join without membership
                 Ok(false),
                 Ok(true),  // replacement join takes effect
-                Ok(false), // refused join in a later delivery
+                Ok(false), // a private channel's roster has not published an invitation yet
+                Ok(true),  // the invited agent becomes visible on retry
             ]
             .into(),
         ),
@@ -225,7 +226,7 @@ async fn exercise(store: Arc<dyn Store>) {
         "restricted: channel is private".into(),
     ));
     store
-        .insert_delivery(delivery("join-refused", payload(first)))
+        .insert_delivery(delivery("private-invite", payload(first)))
         .await
         .unwrap();
     assert_eq!(fanout.run_once().await.unwrap(), 1);
@@ -235,6 +236,13 @@ async fn exercise(store: Arc<dyn Store>) {
         assert_eq!(seen.len(), 7);
         assert_eq!(seen.last().unwrap().1.kind.as_u16(), 9021);
     }
+    relay.responses.lock().unwrap().push(SubmitResult::Accepted);
+    sender.now = || t0() + Duration::seconds(38);
+    assert_eq!(sender.run_once().await.unwrap(), 1);
+    assert_eq!(
+        relay.seen.lock().unwrap().last().unwrap().1.kind,
+        CHANNEL_MESSAGE_KIND
+    );
     // The configured key cannot use its own posting rights for this agent.
     store
         .insert_delivery(delivery("wrong-signer", payload(first)))
@@ -243,7 +251,7 @@ async fn exercise(store: Arc<dyn Store>) {
     assert_eq!(fanout.run_once().await.unwrap(), 1);
     sender.signer = Arc::new(GatewayKeySigner::new(Keys::generate()));
     assert_eq!(sender.run_once().await.unwrap(), 1);
-    assert_eq!(relay.seen.lock().unwrap().len(), 7);
+    assert_eq!(relay.seen.lock().unwrap().len(), 8);
     assert!(relay.asked.lock().unwrap().is_empty());
     let mut unbound_delivery = delivery("unbound", payload(first));
     unbound_delivery.integration_id = unbound_id;
@@ -276,8 +284,8 @@ async fn exercise(store: Arc<dyn Store>) {
     assert_eq!(timeline.len(), 9);
     for row in timeline {
         match row.delivery_id.as_str() {
-            "first" | "second" => assert_eq!(row.messages.accepted, 1),
-            "wrong-signer" | "join-refused" => assert_eq!(row.messages.failed, 1),
+            "first" | "second" | "private-invite" => assert_eq!(row.messages.accepted, 1),
+            "wrong-signer" => assert_eq!(row.messages.failed, 1),
             _ => {
                 assert_eq!(row.state, DeliveryState::Failed);
                 assert!(row.last_error.is_some());

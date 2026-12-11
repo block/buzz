@@ -286,6 +286,11 @@ impl Sender {
                 }
                 Err(outcome)
             }
+            // The relay refuses private self-joins even for an invited member
+            // whose roster entry has not been published yet.
+            SubmitResult::Rejected(reason) if reason == "restricted: channel is private" => {
+                Err(retry(format!("channel join rejected: {reason}")))
+            }
             SubmitResult::Rejected(reason) => {
                 Err(failed(None, format!("channel join rejected: {reason}")))
             }

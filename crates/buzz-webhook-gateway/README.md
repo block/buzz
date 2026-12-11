@@ -285,9 +285,13 @@ delivery and records the error in its timeline. Before posting, the gateway
 checks whether the registered agent belongs to that channel. If absent, it
 submits a signed NIP-29 join request (kind 9021) as the agent. The relay's
 ordinary self-join and posting rules apply. A private channel therefore needs
-to invite the agent first. A refused join fails the message.
+to invite the agent first.
 
-The gateway confirms membership before sending the post. A lost join
+The gateway checks the relay's published kind-39002 roster before sending the post.
+The relay updates that roster separately from its membership table, so it can lag
+a join or removal. A private-channel self-join refusal retries within the delivery
+budget to allow an invitation to appear in the roster. Other explicit join refusals
+fail the message. A lost join
 acknowledgment or an unavailable roster read retries through the outbox with
 the same join timestamp. If the relay accepts the join and the agent is
 still absent, the next attempt uses a fresh join timestamp so the relay can
