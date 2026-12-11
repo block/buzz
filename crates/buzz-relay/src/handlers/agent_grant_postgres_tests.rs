@@ -542,8 +542,9 @@ async fn use_grants_stack_and_give_no_placement() {
 }
 
 /// Plan test 7. A retirement must name the current grant: a losing
-/// same-second retirement, and one naming a grant that was re-granted since,
-/// are refused and not acked as duplicates.
+/// same-second retirement, one naming a grant that was re-granted since, and
+/// an active grant that loses a same-second tie are refused and not acked as
+/// duplicates.
 /// Mutation: store retirements unconditionally, or map a refused replace to
 /// a duplicate → RED.
 #[tokio::test]
@@ -568,6 +569,19 @@ async fn a_retirement_must_name_the_current_grant() {
     assert!(
         admin_may_place(&grants, &agent).await,
         "a stale retirement revoked"
+    );
+
+    let tie = grants.signed(&grants.grant(&agent, "admin", grants.group));
+    let twin = with_client_tag(&tie, &grants.owner);
+    let (kept, lost) = if tie.id < twin.id {
+        (tie, twin)
+    } else {
+        (twin, tie)
+    };
+    grants.stored(kept).await;
+    assert_refused(
+        grants.publish(lost).await,
+        "a newer grant for this agent, role and group is current",
     );
 }
 

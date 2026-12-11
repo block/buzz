@@ -485,7 +485,7 @@ pub struct Config {
     pub nip_fi_changes: bool,
 
     /// Accept new (active) NIP-OA kind:30181 agent role grants; retirements are always accepted (`BUZZ_AGENT_BINDINGS`).
-    /// Default off (see `docs/agent-group-binding-deployment.md`).
+    /// Default off (see `docs/agent-role-grant-deployment.md`).
     pub agent_bindings: bool,
 
     /// Database resolver bounds (`BUZZ_NIP_FI_RESOLVER_*`,
