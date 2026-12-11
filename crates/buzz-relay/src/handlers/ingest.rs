@@ -763,6 +763,28 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
     }
 }
 
+/// Refuse an event whose `h` tag names the all-zero UUID.
+///
+/// The all-zero UUID is the relay's home id: the value stored for rows that
+/// belong to no channel. It is never a channel a client can name, so an `h`
+/// tag carrying it must not reach the store, where it would read back as a
+/// channel-less row.
+fn reject_home_id_h_tag(event: &Event) -> Result<(), IngestError> {
+    let names_home_id = event.tags.iter().any(|tag| {
+        tag.kind().to_string() == "h"
+            && tag
+                .content()
+                .and_then(|val| val.parse::<Uuid>().ok())
+                .is_some_and(|id| id.is_nil())
+    });
+    if names_home_id {
+        return Err(IngestError::Rejected(
+            "invalid: channel ID is reserved".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Extract a channel UUID from the `"h"` NIP-29 group tag.
 pub(crate) fn extract_channel_id(event: &Event) -> Option<Uuid> {
     for tag in event.tags.iter() {
@@ -3064,6 +3086,10 @@ async fn ingest_event_in_mode(
         return Err(IngestError::Rejected("restricted: relay-only kind".into()));
     }
 
+    // Before any store read or write: the all-zero id marks channel-less rows,
+    // so a client may not name it as a channel.
+    reject_home_id_h_tag(&event)?;
+
     // Scheduled inner messages were already verified by `open_scheduled_message`;
     // skip a second Schnorr verification on the check and release paths.
     let event = if matches!(mode, IngestMode::Live) {
@@ -3877,11 +3903,6 @@ async fn ingest_event_in_mode(
         }
 
         if let Some(client_uuid) = channel_id {
-            if migration_write && client_uuid.is_nil() {
-                return Err(IngestError::Rejected(
-                    "invalid: channel ID is reserved".into(),
-                ));
-            }
             let members = super::side_effects::initial_members(&event)
                 .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
             channel_create = Some(ChannelCreateRequest {
