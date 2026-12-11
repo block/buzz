@@ -734,9 +734,9 @@ unavailable; rows stay queued, so no write is lost once it is upgraded.
 
 | Change | How |
 | --- | --- |
-| `refresh_interval`, `number_of_replicas` | In place, on the live index, with `PUT /<index>/_settings`. No relay change or release. See [Index settings](#index-settings). |
+| `refresh_interval`, `number_of_replicas` | In place, on the live index, with `PUT /<index>/_settings`, and set `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` or `BUZZ_OPENSEARCH_INDEX_REPLICAS` to match so the next generation gets it. No release. The variable takes only a positive interval, so turning refresh off (`-1`) is a live-index change only, undone after the load. Serverless manages replicas itself and refreshes on its own schedule. See [Index settings](#index-settings). |
 | Analyzers, field types, field renames, `_source`, anything else that changes how a stored document looks | A new mapping version and the [blue/green rebuild](#bluegreen-rebuild-zero-downtime), as above. |
-| Shard count, fixed when an index is created | A new generation through the blue/green rebuild, at the same mapping version unless the release also brings a new one. |
+| Shard count, fixed when an index is created | Set `BUZZ_OPENSEARCH_INDEX_SHARDS` on every relay, then build a new generation through the blue/green rebuild, at the same mapping version unless the release also brings a new one. Not on Serverless, which manages shards itself. |
 | A new field | A new mapping version, for now. |
 
 Why a new field is not added to a live index:
