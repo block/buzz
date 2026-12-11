@@ -9,7 +9,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::{header::USER_AGENT, HeaderMap, HeaderValue};
 use tokio_tungstenite::{
-    client_async, connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream,
+    client_async, client_async_tls, connect_async, tungstenite::Message, MaybeTlsStream,
+    WebSocketStream,
 };
 use tracing::debug;
 
@@ -87,6 +88,58 @@ impl NostrWsConnection {
         headers: HeaderMap,
     ) -> Result<Self, WsClientError> {
         let mut conn = Self::connect_with_headers(url, headers).await?;
+        conn.authenticate(signer, auth_tag).await?;
+        Ok(conn)
+    }
+
+    /// [`Self::connect_authenticated_with_headers`], for upgrade headers that
+    /// are still being produced, such as a NIP-FI assertion an issuer is
+    /// minting.
+    ///
+    /// The host is resolved and TCP opened while `headers` runs. TLS, the
+    /// upgrade carrying the headers and NIP-42 AUTH follow once both are
+    /// ready, through the same TLS path as [`Self::connect_with_headers`].
+    /// Whichever side fails first is returned at once and the other is
+    /// dropped: a failed `headers` closes the open socket, and a failed TCP
+    /// connect stops waiting for `headers`. Like the other constructors, it
+    /// has no timeout of its own.
+    pub async fn connect_authenticated_with_pending_headers<S, H>(
+        url: &str,
+        signer: &S,
+        auth_tag: Option<&Tag>,
+        headers: H,
+    ) -> Result<Self, WsClientError>
+    where
+        S: NostrSigner,
+        H: std::future::Future<Output = Result<HeaderMap, WsClientError>>,
+    {
+        let parsed = url
+            .parse::<url::Url>()
+            .map_err(|e| WsClientError::Url(e.to_string()))?;
+        let mut request = upgrade_request(&parsed, HeaderMap::new())?;
+        let host = match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain.to_string(),
+            Some(url::Host::Ipv4(ip)) => ip.to_string(),
+            Some(url::Host::Ipv6(ip)) => ip.to_string(),
+            None => return Err(WsClientError::Url(format!("no host in {url}"))),
+        };
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| WsClientError::Url(format!("no port for {url}")))?;
+        let tcp = async {
+            tokio::net::TcpStream::connect((host.as_str(), port))
+                .await
+                .map_err(|e| WsClientError::WebSocket(e.into()))
+        };
+        let (tcp, headers) = tokio::try_join!(tcp, headers)?;
+        request.headers_mut().extend(headers);
+        let (ws, _response) = client_async_tls(request, tcp)
+            .await
+            .map_err(WsClientError::WebSocket)?;
+
+        debug!("connected to relay at {url}");
+
+        let mut conn = Self::from_stream(ws, url);
         conn.authenticate(signer, auth_tag).await?;
         Ok(conn)
     }
@@ -539,6 +592,150 @@ mod tests {
                 "via_addr={via_addr}"
             );
         }
+    }
+
+    /// A pending-headers connect to `url`, whose headers are what `headers`
+    /// resolves to.
+    fn connect_pending(
+        url: String,
+        headers: impl std::future::Future<Output = Result<HeaderMap, WsClientError>> + Send + 'static,
+    ) -> tokio::task::JoinHandle<Result<NostrWsConnection, WsClientError>> {
+        tokio::spawn(async move {
+            NostrWsConnection::connect_authenticated_with_pending_headers(
+                &url,
+                &nostr::Keys::generate(),
+                None,
+                headers,
+            )
+            .await
+        })
+    }
+
+    fn ws_url(listener: &tokio::net::TcpListener) -> String {
+        format!("ws://{}", listener.local_addr().unwrap())
+    }
+
+    /// The relay's side of a connect: accepts within a bound, so a client
+    /// that has not opened TCP fails the test rather than hanging it.
+    async fn accept_soon(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the client opened TCP")
+            .unwrap()
+            .0
+    }
+
+    // The handshake callback's `Result<Response, ErrorResponse>` is fixed by tungstenite.
+    #[allow(clippy::result_large_err)]
+    #[tokio::test]
+    async fn pending_headers_open_tcp_first_then_upgrade_with_them_and_authenticate() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (send_headers, headers) = tokio::sync::oneshot::channel::<HeaderMap>();
+        let client = connect_pending(ws_url(&listener), async move { Ok(headers.await.unwrap()) });
+
+        // Accepted while the headers are still pending.
+        let stream = accept_soon(&listener).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "Nostr-Federated-Identity",
+            HeaderValue::from_static("Bearer header.payload.signature"),
+        );
+        send_headers.send(headers).unwrap();
+
+        let mut received = None;
+        let mut ws =
+            tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response: Response| {
+                received = request.headers().get("nostr-federated-identity").cloned();
+                Ok(response)
+            })
+            .await
+            .unwrap();
+        ws.send(Message::Text(r#"["AUTH","challenge"]"#.into()))
+            .await
+            .unwrap();
+        let auth = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+        let Ok(Some(Ok(Message::Text(auth)))) = auth else {
+            panic!("no AUTH from the client");
+        };
+        let auth: Value = serde_json::from_str(&auth).unwrap();
+        assert_eq!(auth[0], "AUTH");
+        let ok = json!(["OK", auth[1]["id"], true, ""]).to_string();
+        ws.send(Message::Text(ok.into())).await.unwrap();
+
+        client.await.unwrap().unwrap();
+        assert_eq!(
+            received,
+            Some(HeaderValue::from_static("Bearer header.payload.signature"))
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_pending_headers_close_the_open_socket() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (fail, failed) = tokio::sync::oneshot::channel::<()>();
+        let client = connect_pending(ws_url(&listener), async move {
+            failed.await.unwrap();
+            Err(WsClientError::AuthFailed("no assertion".into()))
+        });
+
+        let mut stream = accept_soon(&listener).await;
+        fail.send(()).unwrap();
+
+        let err = client.await.unwrap().err().unwrap();
+        assert!(
+            matches!(&err, WsClientError::AuthFailed(m) if m == "no assertion"),
+            "{err:?}"
+        );
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut [0; 1]))
+            .await
+            .expect("the client closed the socket")
+            .unwrap();
+        assert_eq!(read, 0);
+    }
+
+    #[tokio::test]
+    async fn a_wss_url_starts_tls_once_the_pending_headers_resolve() {
+        use tokio::io::AsyncReadExt;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}", listener.local_addr().unwrap());
+        let client = connect_pending(url, async { Ok(HeaderMap::new()) });
+
+        let mut stream = accept_soon(&listener).await;
+        let mut first = [0; 1];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut first))
+            .await
+            .expect("the client wrote")
+            .unwrap();
+        assert_eq!(first[0], 0x16, "a TLS handshake record");
+        client.abort();
+    }
+
+    #[tokio::test]
+    async fn a_refused_connect_does_not_wait_for_pending_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        drop(listener);
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            NostrWsConnection::connect_authenticated_with_pending_headers(
+                &url,
+                &nostr::Keys::generate(),
+                None,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("returned without the headers")
+        .err()
+        .unwrap();
+        assert!(matches!(err, WsClientError::WebSocket(_)), "{err:?}");
     }
 
     /// A relay that answers NIP-42 AUTH by closing with `code`, as the relay

@@ -2052,6 +2052,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "nostr 0.44.7",
+ "rustls",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
