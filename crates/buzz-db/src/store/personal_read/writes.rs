@@ -309,7 +309,12 @@ async fn write(
 /// moves back, so nothing before the message is read by it: a position
 /// already earlier, or never set, stays as it is. Messages that share its
 /// arrival stamp are unread with it, as they are read with it. Mentions read
-/// on their own from that message on are unread again.
+/// on their own from that message on are unread again. A position it moves
+/// back records the message and that position (`unread_from_message_id`,
+/// `unread_from_at`): where every device draws the "New messages" line. They
+/// are not cleared: a read shows the message only while the position is still
+/// that one, with no anchor (`through_message_id`), so any later move, by any
+/// relay build, hides it.
 async fn before(
     tx: &mut CommunityTx,
     account: Account<'_>,
@@ -325,6 +330,10 @@ async fn before(
          ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE
          SET through_message_id=CASE WHEN f.through_timestamp > $5
                 THEN NULL ELSE f.through_message_id END,
+            unread_from_message_id=CASE WHEN f.through_timestamp > $5
+                THEN $7 ELSE f.unread_from_message_id END,
+            unread_from_at=CASE WHEN f.through_timestamp > $5
+                THEN $5 ELSE f.unread_from_at END,
             through_timestamp=CASE WHEN f.through_timestamp > $5
                 THEN $5 ELSE f.through_timestamp END,
             marked_unread=true, seq=EXCLUDED.seq",
@@ -335,6 +344,7 @@ async fn before(
     .bind(context.root)
     .bind(position)
     .bind(account.seq)
+    .bind(msg.id.as_slice())
     .execute(tx.conn())
     .await?;
     // The mentions of the messages `anchor` accepts for this context: a

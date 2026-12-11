@@ -451,6 +451,7 @@ mod tests {
             }),
             unread: true,
             state: "default",
+            anchor: None,
             sort_at: 1_700_000_000_000_000 - i as i64,
         }
     }
@@ -514,7 +515,20 @@ mod tests {
     fn largest_write_response_fits_the_response_limit() {
         // A control character is the longest a preview character serializes.
         let text = "\u{1}".repeat(activity::PREVIEW_CHARS);
-        let rows: Vec<Row> = (0..MAX_INTENTS).map(|i| row(i, &text)).collect();
+        // Every conversation row can carry both ids of its read anchor.
+        let anchor = activity::Anchor {
+            read_through: Some(activity::ReadThrough {
+                id: Some("ab".repeat(32)),
+                at: i64::MIN,
+            }),
+            unread_from: Some("ab".repeat(32)),
+        };
+        let rows: Vec<Row> = (0..MAX_INTENTS)
+            .map(|i| Row {
+                anchor: Some(anchor.clone()),
+                ..row(i, &text)
+            })
+            .collect();
         let outcomes = vec![json!({"status":"unknown","retryable":true}); MAX_INTENTS];
         let body = json!({ "outcomes": outcomes, "rows": rows });
         let bytes = serde_json::to_vec(&body).unwrap().len();
