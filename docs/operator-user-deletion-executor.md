@@ -313,9 +313,13 @@ and automatic retries.
 Each call sends the request ID and the saved target key. The block response
 must match both and confirm that the login was blocked and access revoked.
 The final response must match the request ID and key and confirm account deletion.
-The operator's cleanup verification stays local to Buzz. If a call has an uncertain
-outcome, the worker saves an inspection marker and stops. Check the original
-account before taking further action. If a saved stage is unrecognized or the block receipt cannot be tied to the
+The operator's cleanup verification stays local to Buzz. An uncertain access block
+leaves an inspection marker. An unconfirmed final deletion records a failed stage
+and a retry deadline. Once due, an explicit `--delete --cleanup-verified` retries
+the original request and key at the recorded provider. Verify that the key still
+identifies the original account or that the adapter can confirm its absence.
+Prevent reassignment during the attempt if the adapter does not bind requests to
+an immutable account. If a saved stage is unrecognized or the block receipt cannot be tied to the
 configured provider, the worker stops before contacting the provider again.
 A saved `delete_account` result with a matching deletion receipt advances to
 final review without another call.
@@ -331,8 +335,7 @@ transition to media resume from their saved position.
 
 The routing requires saved gate success before media, and saved media success
 before community cleanup. For a stage with a scheduled retry, fix its reported error and rerun
-the same request after its retry deadline. An uncertain identity-provider outcome
-requires inspection of the original account and stays paused. Reuse the same report path to append the next attempt.
+the same request after its retry deadline. An uncertain access block stays paused for inspection. Reuse the same report path to append the next attempt.
 
 ```bash
 ./target/debug/buzz-admin user-deletions run "$REQUEST_ID" --delete --write-row-ids rows.ndjson

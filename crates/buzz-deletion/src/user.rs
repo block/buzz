@@ -66,7 +66,7 @@ pub enum Command {
         /// Block the login and execute the approved deletion.
         #[arg(long)]
         delete: bool,
-        /// Confirm that Buzz cleanup was independently verified for this request.
+        /// Confirm Buzz cleanup was verified and any provider retry can only affect the original account.
         #[arg(long, requires = "delete")]
         cleanup_verified: bool,
         /// Copy the original inventory to a fresh preview and return its ID in the result JSON. Pass a preview ID to resume it.
