@@ -162,14 +162,11 @@ codegen-units = 4
 # test timeouts tolerate it. Debug assertions stay off (inherited from
 # release). Incremental stays disabled: rust-cache exports CARGO_INCREMENTAL=0,
 # and the CI compiler cache requires non-incremental units.
-
 [profile.ci]
-
 inherits = "release"
 lto = false
 codegen-units = 16
 opt-level = 0
-
 
 [profile.ci.package."*"]
 opt-level = 3
