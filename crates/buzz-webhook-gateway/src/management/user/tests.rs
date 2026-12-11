@@ -728,8 +728,36 @@ impl Harness {
         let agent = Keys::generate();
         let owner = Keys::generate();
         let profile = profile(&owner, &agent, "");
+        Self::serving(owner, agent, profile, HashMap::new()).await
+    }
+
+    /// `caller` signs requests; the shared agent's profile names no owner.
+    async fn shared(caller: Keys, agent: Keys, shared: SharedSources) -> Self {
+        let profile = EventBuilder::new(Kind::Metadata, "{}")
+            .tag(nostr::Tag::hashtag("buzz:integration-source"))
+            .sign_with_keys(&agent)
+            .unwrap();
+        Self::serving(
+            caller,
+            agent,
+            profile,
+            HashMap::from([(String::new(), shared)]),
+        )
+        .await
+    }
+
+    async fn serving(
+        owner: Keys,
+        agent: Keys,
+        profile: Event,
+        mut shared: HashMap<String, SharedSources>,
+    ) -> Self {
         let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = relay.local_addr().unwrap().to_string();
+        // Shared sources are keyed by the relay host, which is only known now.
+        if let Some(entry) = shared.remove("") {
+            shared.insert(address.clone(), entry);
+        }
         let relay = tokio::spawn(async move {
             let router = Router::new().route(
                 "/query",
@@ -752,7 +780,8 @@ impl Harness {
                     RelayScheme::Http,
                     Arc::new(GatewayKeySigner::new(Keys::generate())),
                 )
-                .unwrap(),
+                .unwrap()
+                .with_shared_sources(shared),
             )),
             intake: IntakeLimits {
                 max_body_bytes: 1024,
@@ -780,7 +809,10 @@ impl Harness {
         path: &str,
         body: &serde_json::Value,
     ) -> (StatusCode, serde_json::Value) {
-        let body = serde_json::to_vec(body).unwrap();
+        let body = match body {
+            serde_json::Value::Null => Vec::new(),
+            body => serde_json::to_vec(body).unwrap(),
+        };
         let header = signed_header(&self.owner, method, &format!("{ORIGIN}{path}"), Some(&body));
         let request = Request::builder()
             .method(method)
@@ -924,4 +956,77 @@ async fn owner_edits_validate_expressions_and_keep_the_delivery_mode() {
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["channel_expr"], "payload.destination");
     assert_eq!(updated["delivery_mode"], "caller_selects_channel");
+}
+
+#[tokio::test]
+async fn listed_admin_manages_a_shared_agent_as_its_registered_owner() {
+    let admin = Keys::generate();
+    let agent = Keys::generate();
+    let shared = SharedSources {
+        agents: [agent.public_key()].into(),
+        admins: [admin.public_key()].into(),
+    };
+    let h = Harness::shared(admin.clone(), agent.clone(), shared.clone()).await;
+    let (status, created) = h
+        .save("POST", "/v1/integrations", &h.configure("pagerduty", 1))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    let owned = h
+        .store
+        .owned_integrations(
+            &h.store
+                .integration(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .community_host,
+            admin.public_key(),
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(owned.len(), 1);
+    assert_eq!(owned[0].source_agent, agent.public_key());
+
+    let (status, page) = h
+        .save("GET", "/v1/integrations", &serde_json::json!(null))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["integrations"][0]["id"], id.to_string());
+    let path = format!("/v1/integrations/{id}");
+    let edit = serde_json::json!({
+        "operation_id": Uuid::new_v4(), "revision": 2, "message_expr": "payload.updated",
+    });
+    let (status, updated) = h.save("PUT", &path, &edit).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let (status, deleted) = h
+        .save("POST", &format!("{path}/delete"), &serde_json::json!(null))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+
+    // Neither an unlisted caller nor an unlisted agent passes.
+    let stranger = Harness::shared(Keys::generate(), agent.clone(), shared).await;
+    let (status, refused) = stranger
+        .save(
+            "POST",
+            "/v1/integrations",
+            &stranger.configure("pagerduty", 1),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let other_agent = SharedSources {
+        agents: [Keys::generate().public_key()].into(),
+        admins: [admin.public_key()].into(),
+    };
+    let unlisted = Harness::shared(admin, agent, other_agent).await;
+    let (status, refused) = unlisted
+        .save(
+            "POST",
+            "/v1/integrations",
+            &unlisted.configure("pagerduty", 1),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
 }

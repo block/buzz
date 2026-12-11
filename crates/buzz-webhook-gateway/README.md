@@ -116,6 +116,18 @@ Each registration binds the source agent’s `agent_pubkey` to the individual’
 Configure clients with the gateway’s external HTTPS origin. Use the same origin
 when signing requests to the owner API.
 
+An agent that no individual owns, such as one run for a whole team, can be
+registered by an operator-listed admin. Set `BUZZ_WEBHOOK_SHARED_SOURCES` to a JSON
+map from community relay hosts to the shared agents and the admins allowed to
+register them, for example
+`{"community.example.org":{"agents":["<agent hex or npub>"],"admins":["<admin hex or npub>"]}}`.
+The agent must still sign its current profile with `["t","buzz:integration-source"]`,
+but the profile needs no `auth` tag. The admin who creates the registration is
+recorded as its owner, so only that admin can list, edit or delete it. Removing
+the admin or agent from the setting stops that admin managing it, but deliveries
+continue until the registration is deleted. This allowlist is a stopgap until
+the gateway can check the agent's admins on the relay.
+
 For custody-backed relays behind an encrypted private transport, set
 `BUZZ_WEBHOOK_RELAY_WS_CONNECT_ADDR` to its trusted endpoint, such as
 `relay.internal.example.org:80`. The gateway uses plaintext WebSockets to

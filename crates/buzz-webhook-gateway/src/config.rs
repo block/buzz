@@ -1,8 +1,13 @@
 //! Process configuration, read from `BUZZ_WEBHOOK_*` environment variables.
 use axum::http::uri::Authority;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use nostr::Keys;
-use std::{collections::HashMap, net::SocketAddr, num::NonZeroU16};
+use nostr::{Keys, PublicKey};
+use serde::Deserialize;
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    num::NonZeroU16,
+};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -18,6 +23,14 @@ pub enum ConfigError {
 pub struct KeyConfig {
     pub id: String,
     pub key: Vec<u8>,
+}
+
+/// Agents no individual owns that listed admins may register as integration sources.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedSources {
+    pub agents: HashSet<PublicKey>,
+    pub admins: HashSet<PublicKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +56,8 @@ pub struct Config {
     pub relay_auth_scheme: Option<RelayScheme>,
     /// External management HTTPS origins mapped to trusted community relay hosts.
     pub management_origins: HashMap<String, String>,
+    /// Shared source agents and their admins, keyed by community relay host.
+    pub shared_sources: HashMap<String, SharedSources>,
     /// Scheme of the URL providers deliver to, reported as `delivery_url`.
     pub public_scheme: RelayScheme,
     /// Optional hostname for every integration's public delivery URL.
@@ -205,8 +220,20 @@ impl Config {
                 return Err(ConfigError::Invalid("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS"));
             }
         }
+        let shared_sources: HashMap<String, SharedSources> = env
+            .get("BUZZ_WEBHOOK_SHARED_SOURCES")
+            .map(|value| serde_json::from_str(value))
+            .transpose()
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_SHARED_SOURCES"))?
+            .unwrap_or_default();
+        if shared_sources.iter().any(|(host, shared)| {
+            !valid_community_host(host) || shared.agents.is_empty() || shared.admins.is_empty()
+        }) {
+            return Err(ConfigError::Invalid("BUZZ_WEBHOOK_SHARED_SOURCES"));
+        }
         Ok(Self {
             management_origins,
+            shared_sources,
             listen_addr,
             private_addr,
             database_url: req(env, "DATABASE_URL")?.to_owned(),
@@ -329,6 +356,7 @@ fn scheme(env: &HashMap<String, String>, name: &'static str) -> Result<RelaySche
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr::ToBech32;
 
     const SIGNING_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 
@@ -366,6 +394,42 @@ mod tests {
         assert_eq!(c.retention_days, 14);
         assert_eq!(c.rate_limit_per_minute, 600);
         assert_eq!(c.secret_keyring.len(), 1);
+        assert!(c.shared_sources.is_empty());
+    }
+
+    #[test]
+    fn shared_sources_are_keyed_by_community_and_need_agents_and_admins() {
+        let key = "BUZZ_WEBHOOK_SHARED_SOURCES";
+        let agent = Keys::generate().public_key();
+        let admin = Keys::generate().public_key();
+        let mut env = base();
+        env.insert(
+            key.into(),
+            serde_json::json!({"acme.example.org": {"agents": [agent], "admins": [admin.to_bech32().unwrap()]}})
+                .to_string(),
+        );
+        let shared = Config::from_map(&env).unwrap().shared_sources;
+        assert_eq!(
+            shared["acme.example.org"],
+            SharedSources {
+                agents: HashSet::from([agent]),
+                admins: HashSet::from([admin]),
+            }
+        );
+        for bad in [
+            serde_json::json!({"Acme.example.org": {"agents": [agent], "admins": [admin]}}),
+            serde_json::json!({"acme.example.org": {"agents": [], "admins": [admin]}}),
+            serde_json::json!({"acme.example.org": {"agents": [agent]}}),
+            serde_json::json!({"acme.example.org": {"agents": ["not-a-key"], "admins": [admin]}}),
+            serde_json::json!({"acme.example.org": {"agents": [agent], "admins": [admin], "owners": []}}),
+        ] {
+            env.insert(key.into(), bad.to_string());
+            assert_eq!(
+                Config::from_map(&env).unwrap_err(),
+                ConfigError::Invalid(key),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
