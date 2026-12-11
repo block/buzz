@@ -27,12 +27,11 @@ use std::sync::Arc;
 
 use buzz_core::channel::{ChannelType, MemberRole};
 use buzz_core::kind::{
-    KIND_AGENT_DELEGATION, KIND_DELETION, KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT,
-    KIND_NIP29_DELETE_GROUP, KIND_NIP29_EDIT_METADATA, KIND_NIP29_JOIN_REQUEST,
-    KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
+    KIND_DELETION, KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT, KIND_NIP29_DELETE_GROUP,
+    KIND_NIP29_EDIT_METADATA, KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST,
+    KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
 };
-use buzz_core::{CommunityId, TenantContext};
-use buzz_db::agent_binding::BindingChange;
+use buzz_core::CommunityId;
 use nostr::Event;
 
 use crate::state::AppState;
@@ -148,27 +147,6 @@ pub(crate) async fn require_people(
         anyhow::bail!(GROUP_PEOPLE_ONLY);
     }
     Ok(())
-}
-
-/// After a group archive, restore or delete commits, fan out each changed
-/// binding's kind:39011. A lapsed grant leaves the agent's sessions alone.
-pub(crate) async fn publish_binding_changes(
-    tenant: &TenantContext,
-    state: &Arc<AppState>,
-    changes: &[BindingChange],
-) {
-    let relay_hex = state.relay_keypair.public_key().to_hex();
-    for change in changes {
-        crate::handlers::event::dispatch_persistent_event(
-            tenant,
-            state,
-            &change.receipt,
-            KIND_AGENT_DELEGATION,
-            &relay_hex,
-            None,
-        )
-        .await;
-    }
 }
 
 #[cfg(test)]

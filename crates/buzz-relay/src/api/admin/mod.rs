@@ -9789,14 +9789,11 @@ mod postgres_tests {
             .expect("count discovery")
         };
         assert!(live_discovery().await > 0, "stale discovery seeded");
-        assert!(buzz_db::channel::soft_delete_channel(
-            &pool,
-            cid,
-            channel_id,
-            &nostr::Keys::generate()
-        )
-        .await
-        .expect("delete channel"));
+        assert!(
+            buzz_db::channel::soft_delete_channel(&pool, cid, channel_id)
+                .await
+                .expect("delete channel")
+        );
         let mut barrier = crate::handlers::side_effects::notice_barrier::install(&target);
         let batch = buzz_db::relay_admin_actions::claim_stranded_action_batch(
             &pool,

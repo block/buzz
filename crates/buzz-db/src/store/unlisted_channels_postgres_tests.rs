@@ -475,10 +475,7 @@ async fn cached_channel_sets_match_the_uncached_named_only_read() {
     ] {
         assert!(f
             .db
-            .soft_delete_channel(
-                Scope::Channel(f.community, deleted),
-                &nostr::Keys::generate()
-            )
+            .soft_delete_channel(Scope::Channel(f.community, deleted))
             .await
             .expect("delete channel"));
     }

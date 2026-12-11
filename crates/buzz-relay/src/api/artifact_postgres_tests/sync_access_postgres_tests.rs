@@ -308,16 +308,33 @@ async fn incremental_resets_when_a_move_source_loses_access() {
     let _guard = SERIAL.lock().await;
     for delete_channel in [false, true] {
         let f = fixture().await;
-        let (id, checkpoint) = move_artifact_after_peer_checkpoint(&f).await;
-        if delete_channel {
-            assert!(buzz_db::channel::soft_delete_channel(
-                &f.pool,
-                f.community,
-                f.home,
-                &nostr::Keys::generate()
+        let id = Uuid::new_v4();
+        let first = f.revision(id, "create", None);
+        accept(&f, &first).await;
+        let (_, read) = f
+            .request_as(
+                &f.peer,
+                "/query",
+                json!([{"artifact":"incremental","query":query()}]),
             )
-            .await
-            .unwrap());
+            .await;
+        let moved = f.revision_as(&f.owner, f.private, id, "move", Some(&first));
+        accept(&f, &moved).await;
+        let heads: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM artifact_heads WHERE community_id=$1 AND channel_id=$2",
+        )
+        .bind(f.community.as_uuid())
+        .bind(f.home)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(heads, 0);
+        if delete_channel {
+            assert!(
+                buzz_db::channel::soft_delete_channel(&f.pool, f.community, f.home)
+                    .await
+                    .unwrap()
+            );
         } else {
             buzz_db::channel::update_channel(
                 &f.pool,
@@ -336,7 +353,7 @@ async fn incremental_resets_when_a_move_source_loses_access() {
             .request_as(
                 &f.peer,
                 "/query",
-                json!([{"artifact":"incremental","query":query(),"checkpoint":checkpoint}]),
+                json!([{"artifact":"incremental","query":query(),"checkpoint":read["checkpoint"]}]),
             )
             .await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -355,34 +372,6 @@ async fn incremental_resets_when_a_move_source_loses_access() {
             json!([{"type":"remove","artifactId":id}])
         );
     }
-}
-
-async fn move_artifact_after_peer_checkpoint(f: &Fixture) -> (Uuid, String) {
-    let id = Uuid::new_v4();
-    let first = f.revision(id, "create", None);
-    accept(f, &first).await;
-    let (status, read) = f
-        .request_as(
-            &f.peer,
-            "/query",
-            json!([{"artifact":"incremental","query":query()}]),
-        )
-        .await;
-    assert!(status.is_success(), "{status}: {read}");
-    let checkpoint = read["checkpoint"].as_str().expect("peer checkpoint");
-
-    let moved = f.revision_as(&f.owner, f.private, id, "move", Some(&first));
-    accept(f, &moved).await;
-    let heads: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM artifact_heads WHERE community_id=$1 AND channel_id=$2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.home)
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert_eq!(heads, 0);
-    (id, checkpoint.to_owned())
 }
 
 #[tokio::test]

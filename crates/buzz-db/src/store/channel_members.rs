@@ -1011,7 +1011,7 @@ pub(super) async fn channel_invite_refusals(
         }
     }
     let delegated =
-        crate::agent_binding::lock_agent_admin_grants(tx, actor, &needs_delegation).await?;
+        crate::agent_grant::lock_agent_admin_grants(tx, actor, &needs_delegation).await?;
     refusals.extend(
         needs_delegation
             .into_iter()
@@ -1323,8 +1323,7 @@ async fn delegated_channel_removal(
     {
         return Ok(false);
     }
-    let grants =
-        crate::agent_binding::lock_agent_admin_grants(tx, actor, &[agent.to_vec()]).await?;
+    let grants = crate::agent_grant::lock_agent_admin_grants(tx, actor, &[agent.to_vec()]).await?;
     Ok(grants.contains(agent))
 }
 
@@ -5245,15 +5244,12 @@ mod postgres_tests {
                             None,
                             community,
                             channel_id,
-                            crate::channel::ChannelMetadataEvent {
-                                event: &edit_event,
-                                edit: crate::channel::ChannelMetadataEdit {
-                                    columns: updates,
-                                    ..Default::default()
-                                },
-                                system_messages: &[],
+                            &edit_event,
+                            crate::channel::ChannelMetadataEdit {
+                                columns: updates,
+                                ..Default::default()
                             },
-                            &Keys::generate(),
+                            &[],
                         )
                         .await?;
                         assert!(write.inserted, "the kind:9002 event must be stored");

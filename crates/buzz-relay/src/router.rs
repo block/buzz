@@ -560,10 +560,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(api::invites::accept_policy),
         )
         .route("/api/invites/claim", post(api::invites::claim_invite))
-        .route(
-            api::agent_bindings::PATH,
-            post(api::agent_bindings::bind_agent),
-        )
         // NIP-FI admin command API — authenticated by signed command JWT,
         // NOT by NIP-98.  Self-contained auth inside the handler.
         .route("/api/nip-fi/disconnect", post(api::nip_fi::disconnect))

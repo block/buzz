@@ -475,9 +475,8 @@ pub struct Config {
     /// recovery/status remain available (`BUZZ_NIP_FI_CHANGES`).
     pub nip_fi_changes: bool,
 
-    /// Serve `POST /agent-bindings` (`BUZZ_AGENT_BINDINGS`). Default off: turn
-    /// it on only after every relay and deletion executor that can run knows
-    /// the bindings table (see `docs/agent-group-binding-deployment.md`).
+    /// Accept new (active) NIP-OA kind:30181 agent role grants; retirements are always accepted (`BUZZ_AGENT_BINDINGS`).
+    /// Default off (see `docs/agent-group-binding-deployment.md`).
     pub agent_bindings: bool,
 
     /// Database resolver bounds (`BUZZ_NIP_FI_RESOLVER_*`,

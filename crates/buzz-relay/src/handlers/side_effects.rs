@@ -2624,12 +2624,9 @@ pub(crate) async fn persist_edit_metadata(
         .db
         .apply_channel_metadata_event(
             Scope::Channel(tenant.community(), channel_id),
-            buzz_db::channel::ChannelMetadataEvent {
-                event,
-                edit,
-                system_messages: &system_messages,
-            },
-            &state.relay_keypair,
+            event,
+            edit,
+            &system_messages,
         )
         .await?;
     if !write.inserted {
@@ -2668,7 +2665,6 @@ pub(crate) async fn persist_edit_metadata(
     if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
         warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
     }
-    super::groups::publish_binding_changes(tenant, state, &write.binding_changes).await;
 
     Ok((write.stored, true))
 }
@@ -3061,14 +3057,13 @@ async fn handle_delete_group(
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
     let actor_bytes = event.pubkey.to_bytes().to_vec();
-    let scope = Scope::Channel(tenant.community(), channel_id);
 
     // Soft-delete the channel, capturing its members under the same lock so a
     // concurrent join is either included or refused (and cancelling any pending
     // NIP-SL scheduled sends for this channel).
     let deleted = state
         .db
-        .soft_delete_channel_capturing_members(scope.clone(), &state.relay_keypair)
+        .soft_delete_channel_capturing_members(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|e| anyhow::anyhow!("soft_delete_channel failed: {e}"))?;
 
@@ -3079,7 +3074,10 @@ async fn handle_delete_group(
     // Clean up NIP-29 discovery events for the deleted group.
     if let Err(e) = state
         .db
-        .soft_delete_discovery_events(scope, state.relay_keypair.public_key().as_bytes())
+        .soft_delete_discovery_events(
+            Scope::Channel(tenant.community(), channel_id),
+            state.relay_keypair.public_key().as_bytes(),
+        )
         .await
     {
         warn!(channel = %channel_id, error = %e, "failed to clean up NIP-29 discovery events");
@@ -3098,7 +3096,6 @@ async fn handle_delete_group(
     // reads, so a large channel neither holds the OK nor depends on the
     // system message below.
     if let Some(deleted) = deleted {
-        super::groups::publish_binding_changes(tenant, state, &deleted.binding_changes).await;
         let (tenant, state, actor_bytes) = (tenant.clone(), state.clone(), actor_bytes.clone());
         tokio::spawn(async move {
             use futures_util::stream::{self, StreamExt};

@@ -92,123 +92,104 @@ Clients MUST NOT display owner provenance when the `auth` tag is invalid.
 
 A relay MAY let an agent's recorded owner delegate a role on the agent to a group.
 The owner is the key in the agent's `auth` tag, which the relay records the first time the agent authenticates with it.
-Delegation does not change the owner; the relay records a binding and signs a receipt.
+The owner signs a kind `30181` grant, and the signed grant is the record.
+A grant never changes the agent's owner or its sessions.
 
-There are two roles: `admin` and `use`.
-An agent has one non-retired (active or suspended) binding per role in a community.
-One group MAY hold both roles, and one group MAY hold roles on many agents.
+There are two roles: `admin` and `use`, and `admin` covers `use`.
+An agent MAY have active `use` grants for many groups, but an active `admin` grant for at most one group.
 The agent's host enforces what each role allows within the agent.
-Under an agent's `owner_only` channel-add policy, its recorded owner or a
-current roster member of its active `admin` binding MAY add it through a kind
-`9000` invite or as an initial member in kind `9007`.
-A current roster member of its active `admin` binding MAY also remove the agent
-with kind `9001` if they are an active member of the destination channel.
-The `use` role grants no placement authority on the relay.
-The destination channel's normal access rules still apply, and the
-`nobody` policy still blocks third-party additions.
+The relay enforces only channel placement by the `admin` group (see [Placement](#placement)).
 
-### Binding Request
-
-The agent's recorded owner signs a kind `24246` request.
-It is ephemeral: the relay never stores or fans it out.
+### Grant
 
 ```json
 {
-  "kind": 24246,
+  "kind": 30181,
   "pubkey": "<owner pubkey>",
   "content": "",
   "tags": [
-    ["op", "bind"],
+    ["d", "<agent pubkey>:admin:<group id>"],
     ["p", "<agent pubkey>"],
-    ["a", "39000:<relay pubkey>:<group id>"],
     ["role", "admin"],
-    ["u", "https://<community host>/agent-bindings"],
-    ["ref", "<opaque reference>"]
+    ["a", "39000:<relay pubkey>:<group id>"],
+    ["state", "active"]
   ]
 }
 ```
 
-`a` names the group by the address of its relay-signed kind `39000` event.
+`d` is `<agent pubkey>:<role>:<group id>`, so the address `(30181, <owner pubkey>, d)` holds one grant per agent, role and group.
+`p` is the agent's pubkey in hex.
 `role` is `admin` or `use`.
-`u` names the endpoint, which ties the request to one community.
-`ref` is optional, 1 to 256 bytes, and stored without interpretation.
-Each tag appears at most once, and `created_at` MUST be within 300 seconds of the relay's clock.
+`a` names the group by the address of its relay-signed kind `39000` event on this relay.
+`state` is `active` or `retired`.
+Each of these tags MUST appear exactly once, and `content` MUST be empty.
+Relays ignore other tags.
+Publishers SHOULD sign with a `created_at` later than the grant they replace.
 
-To retire a binding, the owner signs the same kind with `["op", "retire"]` and `["binding", "<binding id>"]` in place of `ref`.
-Naming the binding means a delayed retire cannot retire a later binding of the same role.
+### Retire
 
-The request is submitted as `{"request": <request>}` to `POST /agent-bindings` on the community host.
-The NIP-98 header MUST carry a `payload` tag with the SHA-256 of the body, and the relay checks it against its replay set.
-The route uses the community's normal HTTP admission.
-A bind is proven by the agent key: its `p` MUST equal the NIP-98 signer.
-The agent MAY send its `auth` tag in the `x-auth-tag` header, which records its owner during admission, before the bind runs.
-A retire is proven by the owner key: the request's signer MUST equal the NIP-98 signer.
-
-### Relay Checks
-
-The relay checks, in one transaction:
-
-1. The request's signer is the agent's recorded owner.
-2. The group is a live group in this community: not archived and not deleted.
-3. The role is free, or already bound to the same group.
-
-A new binding returns `201`.
-Binding the same role to the same group again returns `200` with the same binding and receipt, even for a new request.
-Retiring returns `200` with the retired binding, and so does retrying the retire.
-Refusals carry an `error` code:
-
-| Status | Code | Meaning |
-|---|---|---|
-| 403 | `not_agent_owner` | The signer is not the agent's recorded owner |
-| 403 | `group_unavailable` | The group is missing, archived or deleted |
-| 404 | `binding_not_found` | No binding of this agent, role and group has the named id |
-| 409 | `binding_conflict` | The role is bound to another group |
-
-### Receipt
-
-The relay signs a kind `39011` receipt, replaceable by `d`.
-Only the relay may publish kind `39011`.
+To revoke a grant, the owner publishes the same `d` with `state` `retired` and an `e` tag naming the id of the grant it retires.
+An active grant MUST NOT carry an `e` tag.
 
 ```json
 {
-  "kind": 39011,
-  "pubkey": "<relay pubkey>",
+  "kind": 30181,
+  "pubkey": "<owner pubkey>",
   "content": "",
   "tags": [
-    ["d", "<agent pubkey>:admin"],
+    ["d", "<agent pubkey>:admin:<group id>"],
     ["p", "<agent pubkey>"],
-    ["a", "39000:<relay pubkey>:<group id>"],
     ["role", "admin"],
-    ["state", "active"],
-    ["binding", "<binding id>"],
-    ["rev", "1"],
-    ["creator", "<owner pubkey>"],
-    ["e", "<request id>"],
-    ["ref", "<opaque reference>"],
-    ["-"]
+    ["a", "39000:<relay pubkey>:<group id>"],
+    ["state", "retired"],
+    ["e", "<id of the current grant>"]
   ]
 }
 ```
 
-`creator` is the signer of the kind `24246` request, which is the agent's recorded owner.
-For a personal agent, that is the person who runs it.
-For an agent run by a hosting service, it is the host's owner key, not the person who asked the host for the agent.
-`e` is the request that created the binding, and `ref` is that request's `ref`, present only when it had one.
+Naming the grant means a delayed or retried retirement cannot retire a newer grant.
+Granting the same group again publishes a new active grant at the same `d`.
+To move `admin` from group A to group B, the owner retires A's grant and then grants B, so for a moment no group holds `admin`.
 
-Community members read one role with `{"kinds":[39011],"#d":["<agent pubkey>:<role>"]}`, an agent's roles with `#p`, and a group's bindings with `{"kinds":[39011],"#a":["39000:<relay pubkey>:<group id>"]}`.
-A `#a` read also returns retired receipts until their role is refilled, so readers MUST check `state`.
-Verifiers SHOULD check the signature against the relay's NIP-11 `self` key.
+### Relay Checks
 
-### Lifecycle
+The relay checks a grant in the transaction that stores it:
 
-`state` is `active`, `suspended` or `retired`.
-Archiving the group suspends its bindings, and restoring it makes them active again.
-Deleting the group, or the owner retiring a binding, retires it and frees the role for a new binding.
-Each change increments `rev` and replaces the receipt.
-`binding` stays the same for the life of a binding; a new binding of the role gets a new id.
-A binding's state never changes the agent's owner or its sessions.
-Losing the grant removes the roster's authority to place or remove the agent.
+1. The tags are as above, and `a` names this relay's key.
+2. The signer is the agent's recorded owner.
+3. For an active grant, the group exists in this community, is a group, and is neither archived nor deleted.
+   A retirement skips this check, so the owner can still revoke a grant whose group is gone.
+4. For an active `admin` grant, no other group holds an active `admin` grant for the agent.
+5. For a retirement, `e` names the current grant at its address.
+
+A refused grant gets `OK false` with `invalid: kind 30181: <reason>`.
+So does a grant that loses a same-second tie with the current grant at its address.
+Only an exact resend of the current grant is acknowledged as a duplicate.
+
+A relay MAY stop accepting new active grants.
+It MUST still accept retirements, so an owner can always revoke.
+Grants a relay already stored keep their effect until the owner retires them.
+A NIP-09 deletion of a grant also removes its effect.
+
+Community members read an agent's grants with `{"kinds":[30181],"#p":["<agent pubkey>"]}` and a group's grants with `{"kinds":[30181],"#a":["39000:<relay pubkey>:<group id>"]}`.
+Readers MUST use the current grant at an address and check its `state`.
+
+### Placement
+
+Under an agent's `owner_only` channel-add policy, its recorded owner, or a current roster member of the group holding its active `admin` grant, MAY add it through a kind `9000` invite or as an initial member in kind `9007`.
+Such a roster member MAY also remove the agent with kind `9001` if they are an active member of the destination channel.
+The `use` role grants no placement.
+The destination channel's normal access rules still apply, and the `nobody` policy still blocks third-party additions.
+
+The relay reads the current `admin` grant, its group and the actor's roster row inside the membership write's transaction, and holds them until the write commits.
+A retirement, archive or roster removal that commits first therefore always takes effect.
+
+Archiving or deleting a group writes nothing to its grants.
+While a group is archived or deleted, its grants give no placement.
+Restoring the group brings placement back only while its current grant is still active.
 Existing channel memberships follow the channel's normal rules.
+
+A host that gates on a role, such as a mention by a `use` group's members, SHOULD check the current grant, then its `state`, then the group's live roster, without caching rosters.
 
 ## Security Properties
 

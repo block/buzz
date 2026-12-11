@@ -689,10 +689,7 @@ async fn activity_threads_and_mentions_follow_the_thread_position() {
     assert_eq!(f.list().await.totals.expect("totals").mention, 1);
     assert!(f
         .db
-        .soft_delete_channel(
-            crate::Scope::Channel(f.community, f.channel),
-            &nostr::Keys::generate(),
-        )
+        .soft_delete_channel(crate::Scope::Channel(f.community, f.channel))
         .await
         .expect("delete channel"));
     let page = f.list().await;

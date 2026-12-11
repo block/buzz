@@ -52,9 +52,9 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107, 0117, 20261209170202, 20261209180420), operator-global NIP-FI disconnect
+    // Tenant tables (0106, 0107, 0117, 20261209170202), operator-global NIP-FI disconnect
     // tables indexed by 0117 (0114), and upload lease attribution (0111).
-    for version in [106, 107, 111, 114, 117, 20261209170202, 20261209180420] {
+    for version in [106, 107, 111, 114, 117, 20261209170202] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1582,7 +1582,6 @@ mod postgres_tests {
             "nip_fi_command_replays",
             "nip_fi_disconnects",
             "scheduled_sends",
-            "agent_group_bindings",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
@@ -2665,7 +2664,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_group_bindings,channel_heads,git_grants,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
+                "(missing=channel_heads,git_grants,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2726,7 +2725,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_group_bindings,channel_heads,git_grants,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
+                "(missing=channel_heads,git_grants,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );

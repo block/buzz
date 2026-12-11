@@ -268,10 +268,7 @@ async fn an_archived_channel_keeps_its_name_until_it_is_deleted() {
 
     assert!(f
         .db
-        .soft_delete_channel(
-            Scope::Channel(f.community, archived),
-            &nostr::Keys::generate()
-        )
+        .soft_delete_channel(Scope::Channel(f.community, archived))
         .await
         .expect("delete"));
     f.open("square-ios").await;

@@ -831,17 +831,6 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         return;
     }
 
-    if kind_u32 == buzz_core::kind::KIND_AGENT_BINDING_REQUEST {
-        reject("invalid");
-        write.ok(
-            &conn,
-            &event_id_hex,
-            false,
-            super::ingest::BINDING_REQUEST_BODY_ONLY,
-        );
-        return;
-    }
-
     // Observer frames and ephemeral kinds return before ingest, so they take
     // the ban / timeout write-block here. Persistent kinds get the same check
     // in ingest, and so does NIP-43 leave (28936), which is ephemeral-range but
