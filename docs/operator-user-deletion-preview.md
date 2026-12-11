@@ -23,7 +23,7 @@ jq -r 'select(.record != "attempt") | [.stage, (.community // "global"), .action
 jq '.stage_history[] | {stage, target_community_id, result: .metadata_json.result}' "$OUT/preview.json"
 ```
 
-Reconcile the counts with each handler's result. Content and account report selected items. A profile archive snapshot replacement occupies one line and counts as two writes. For media, count file decisions separately from version entries. Check selected hashes, object keys, and version IDs against the versioned bucket. In a seeded test, compare the selected keys and actions with the fixture expectations to catch missing or extra records.
+Reconcile the counts with each handler's result. Content and account report selected items. A profile archive snapshot replacement occupies one line and counts as two writes. The default media preview reports one decision per file hash. A `delete` decision marks a candidate. Execution rebuilds the candidate list and keeps a file if an upload receipt or the final database check identifies another uploader. With full S3 discovery enabled, it also reports versions. Count those entries separately and compare their object keys and version IDs with the versioned bucket. In a seeded test, compare the selected keys and actions with the fixture expectations to catch missing or extra records.
 
 If you have a verified reference file from the same fixture and bucket, set `EXPECTED_ROWS` to its path. You can concatenate verified per-step NDJSON files to produce that reference. Compare every entry, keeping duplicate counts and ignoring only the IDs generated for each run. An empty diff means the keys, proposed actions, communities, media versions, and stage names all match.
 

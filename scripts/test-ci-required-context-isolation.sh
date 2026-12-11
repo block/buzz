@@ -34,8 +34,8 @@ relay_e2e_job=$(extract_job relay-e2e "$relay_workflow")
   fail "relay artifacts, required checks, and PostgreSQL tests must use isolated calls"
 [[ "$relay_call" == *'needs: [changes, relay-artifacts-domain]'* ]] ||
   fail "required relay checks must wait for the artifact producer"
-[[ "$postgres_call" == *'needs: [changes, relay-artifacts-domain]'* ]] ||
-  fail "PostgreSQL tests must wait for the artifact producer"
+[[ "$postgres_call" == *'needs: [changes]'* ]] ||
+  fail "PostgreSQL tests build their own archive and must not wait for the artifact producer"
 
 grep -Fq "inputs.lane == 'cross-compile'" "$rust_workflow" ||
   fail "Rust cross-compiles must be selected by their isolated lane"

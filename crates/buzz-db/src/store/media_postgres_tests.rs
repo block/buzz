@@ -607,9 +607,22 @@ async fn media_reference_full_query_plans() {
             );
             let mut statement = builder.build();
             let args = statement.take_arguments().unwrap().unwrap();
+            let statement_sql = statement.sql();
+            let (candidates, verification) = statement_sql.as_str().split_once(") SELECT").unwrap();
+            assert!(candidates.starts_with("WITH matched AS MATERIALIZED ("));
+            assert!(!candidates.contains("EXISTS"), "{candidates}");
+            if probe != 2 {
+                assert_eq!(candidates.matches("e.tags @> ANY(").count(), 1);
+                assert!(!candidates.contains(" OR "), "{candidates}");
+                assert!(verification.contains("EXISTS"), "{verification}");
+            }
+            if !readable_only {
+                assert!(!verification.contains("FROM channels"), "{verification}");
+                assert!(!verification.contains("FROM events"), "{verification}");
+            }
             let sql = format!(
                 "EXPLAIN (ANALYZE, BUFFERS, COSTS ON) {}",
-                statement.sql().as_str()
+                statement_sql.as_str()
             );
             // Only the production QueryBuilder SQL is prefixed; all values stay bound.
             let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
@@ -622,7 +635,23 @@ async fn media_reference_full_query_plans() {
                 .map(|row| row.get::<String, _>(0))
                 .collect::<Vec<_>>()
                 .join("\n");
-            if readable_only && probe < 2 {
+            assert!(
+                plan.contains("CTE Scan on matched"),
+                "candidate materialization fence absent: {plan}"
+            );
+            if probe != 2 {
+                let names: Vec<String> = sqlx::query_scalar("SELECT c.relname::text FROM pg_inherits h JOIN pg_class c ON c.oid=h.inhrelid WHERE h.inhparent='media_access_plan.media_access_plan_tags'::regclass")
+                    .fetch_all(&mut *tx).await.unwrap();
+                // Every populated partition must discover candidates through GIN,
+                // not just one partition while the others scan the tenant B-tree.
+                for name in names {
+                    assert!(
+                        plan.contains(&format!("Bitmap Index Scan on {name}")),
+                        "candidate GIN bitmap scan absent for {name}: {plan}"
+                    );
+                }
+            }
+            if readable_only && (probe < 2 || probe == 3) {
                 let names: Vec<String> = sqlx::query_scalar("SELECT c.relname::text FROM pg_inherits h JOIN pg_class c ON c.oid=h.inhrelid WHERE h.inhparent='media_access_plan.idx_events_media_edit_target'::regclass")
                 .fetch_all(&mut *tx).await.unwrap();
                 assert!(

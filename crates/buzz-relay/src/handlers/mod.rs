@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod addressed_postgres_tests;
 /// NIP-42 authentication handler.
 pub mod admin_action_worker;
 #[cfg(test)]
@@ -69,6 +71,8 @@ pub mod multinode_fanout;
 mod nip34_visibility_postgres_tests;
 #[cfg(test)]
 mod observer_postgres_tests;
+#[cfg(test)]
+mod payload_metrics_postgres_tests;
 mod pins;
 #[cfg(test)]
 mod pins_postgres_tests;

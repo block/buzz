@@ -374,7 +374,7 @@ async fn select_aux(
          octet_length(content) + octet_length(tags::text) AS payload_bytes \
          FROM events WHERE community_id = ");
     q.push_bind(query.community.as_uuid())
-        .push(" AND ((channel_id IS NULL AND kind IN (5, 9005)) OR channel_id = ANY(")
+        .push(" AND (((channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND kind IN (5, 9005)) OR channel_id = ANY(")
         .push_bind(query.accessible)
         .push("))")
         .push(" AND kind = ANY(")

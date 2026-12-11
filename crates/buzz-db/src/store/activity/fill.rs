@@ -153,23 +153,20 @@ impl Wanting {
     }
 }
 
-/// The person's joined channels and listed threads whose shared row is missing,
-/// behind the log, or names a deleted message. `only_*` restrict the check to
-/// named rows.
-pub(super) async fn wanting(
+/// The person's joined channels whose shared row is missing, behind the log,
+/// or names a deleted message; `only` restricts the check to those channels.
+pub(super) async fn wanting_channels(
     conn: &mut PgConnection,
     community: CommunityId,
     actor: &[u8; 32],
-    only_channels: Option<&[Uuid]>,
-    only_roots: Option<&[Vec<u8>]>,
-) -> Result<Wanting> {
-    let mut wanting = Wanting::default();
+    only: Option<&[Uuid]>,
+) -> Result<Vec<Uuid>> {
     // scope-lint: manual: cm, c, h on community_id = $1; channel_wanting() probes key on c.community_id
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"SELECT c.id FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
             LEFT JOIN channel_heads h ON h.community_id = c.community_id AND h.channel_id = c.id
-            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
                 AND c.deleted_at IS NULL AND {legacy}
                 AND ($3::uuid[] IS NULL OR c.id = ANY($3))
                 AND {wanting}
@@ -179,13 +176,21 @@ pub(super) async fn wanting(
     )))
     .bind(community.as_uuid())
     .bind(actor.as_slice())
-    .bind(only_channels)
+    .bind(only)
     .bind(MAX_WANTING)
     .fetch_all(&mut *conn)
     .await?;
-    for row in rows {
-        wanting.channels.push(row.try_get("id")?);
-    }
+    rows.iter().map(|row| Ok(row.try_get("id")?)).collect()
+}
+
+/// The person's listed threads whose shared row is missing, behind the log,
+/// or names a deleted message; `only` restricts the check to those roots.
+pub(super) async fn wanting_threads(
+    conn: &mut PgConnection,
+    community: CommunityId,
+    actor: &[u8; 32],
+    only: Option<&[Vec<u8>]>,
+) -> Result<Vec<(Uuid, Vec<u8>)>> {
     // scope-lint: manual: f, cm, c, h on community_id = $1; thread_wanting() probes bind community_id = $1
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"SELECT f.channel_id, f.root_id FROM (
@@ -195,7 +200,7 @@ pub(super) async fn wanting(
                 -- Ranked only among threads the read lists, so a left or
                 -- deleted channel's threads take no probe and are not rebuilt.
                 JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
-                    AND cm.pubkey = $2 AND cm.removed_at IS NULL
+                    AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
                 JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id
                     AND c.deleted_at IS NULL AND {legacy}
                 WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
@@ -213,18 +218,15 @@ pub(super) async fn wanting(
     )))
     .bind(community.as_uuid())
     .bind(actor.as_slice())
-    .bind(only_roots)
+    .bind(only)
     .bind(MAX_WANTING)
     .bind(HORIZON_SECONDS as f64)
     .bind(MAX_THREAD_PROBES)
     .fetch_all(&mut *conn)
     .await?;
-    for row in rows {
-        wanting
-            .threads
-            .push((row.try_get("channel_id")?, row.try_get("root_id")?));
-    }
-    Ok(wanting)
+    rows.iter()
+        .map(|row| Ok((row.try_get("channel_id")?, row.try_get("root_id")?)))
+        .collect()
 }
 
 impl Db {

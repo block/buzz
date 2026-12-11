@@ -437,7 +437,16 @@ rebuildable from the log in every case (Limits).
   get a turn, are served as stored, and the next read continues. A
   conversation not yet rebuilt is still listed, with no preview and placed by
   its creation time; it is not shown as unread for messages older than the
-  account's start, which is all a rebuild could add.
+  account's start, which is all a rebuild could add. The check for rows
+  behind the log is best effort too: when one of its two queries (channels,
+  then threads) passes its 3-second statement timeout, loses a lock wait or
+  deadlocks, the read serves the rows as stored rather than failing, and the
+  next read checks again. Any other error, including no connection in time,
+  still fails the read. Either way, the channels the check found before it
+  stopped are rebuilt. A stored row whose message or latest edit has been
+  deleted then shows no preview, so a deleted text is never returned
+  (`Db::start_and_repair` and `conversations_sql` in
+  `crates/buzz-db/src/store/activity/read.rs`).
 - **On an intent.** The person's account row is locked and its counter
   incremented; the scope's row is stamped with it. Counter order is therefore
   commit order, which is what makes the personal half of `since` exact.
@@ -464,7 +473,11 @@ few.
 `buzz_db_activity_repairs_skipped_total` and
 `buzz_db_activity_repairs_unfinished_total` count reads that could not get a
 turn to rebuild, or ran out of time; both are expected while a deployment's
-rows are first being built.
+rows are first being built. `buzz_db_activity_freshness_check_seconds` times
+the check that comes before the rebuild, labelled `outcome`: `checked`,
+`timed_out`, `busy` or `error`. A read whose check timed out or was busy
+served its rows as stored, so those should stay rare; one with `error`
+failed.
 
 ### Limits
 

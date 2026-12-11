@@ -1,0 +1,361 @@
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+//! Pins which store code may name a table that lives on the control plane.
+//!
+//! A moved table has one owner file. Any other production code that names it
+//! is tenant code reaching into the control plane. The scan is the one the
+//! scope lint uses (`buzz_scope_lint::source`): it follows `mod` declarations,
+//! skips test code, and reads every string literal, `concat!` text and
+//! `include_str!` file, so SQL kept in its own file is found too. It also
+//! reads path segments and `use` names, so calling the owner module directly
+//! (`crate::store::relay_operators::...`) is found.
+//!
+//! The places that still reach a moved table are listed in `EXCEPTIONS`, each
+//! pinned to one function or const and to an exact number of references. A
+//! reference in any other place, or one more in a listed place, fails the
+//! test; so does a listed reference that went away, so the list can only
+//! shrink. Each entry is a cross-store call that has to become idempotent
+//! steps before the control plane can sit in its own database.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use buzz_scope_lint::source::scan;
+
+/// A place that names a moved table: the file, the function or const it is
+/// in (empty for module level), and how many references it holds.
+struct Exception {
+    file: &'static str,
+    item: &'static str,
+    references: usize,
+}
+
+/// A control-plane table, its owner file, and the places outside the owner
+/// that still name it.
+struct Moved {
+    table: &'static str,
+    owner: &'static str,
+    exceptions: &'static [Exception],
+}
+
+const MOVED: &[Moved] = &[
+    Moved {
+        table: "relay_operators",
+        owner: "src/store/relay_operators.rs",
+        exceptions: &[
+            // The module is re-exported from the crate root.
+            Exception {
+                file: "src/lib.rs",
+                item: "",
+                references: 1,
+            },
+            // Removing an operator key runs through the deployment-global
+            // account batches: `run_global_account_batches` passes
+            // `community: None` and an explicit audit actor, and nothing in
+            // the tenant batches selects this table. That path is separate
+            // from the tenant deletes. Inside it, `run_batches` takes the
+            // roster lock and `mutate` calls the audited removal helper, all
+            // in the transaction of that one global batch. It is still a
+            // tenant-store file reaching a control-plane table, so a later
+            // slice moves it onto `ControlPlane`.
+            //
+            // `run_batches`: the table name test, and the roster lock call.
+            Exception {
+                file: "src/store/user_deletion/account_batches/mod.rs",
+                item: "run_batches",
+                references: 2,
+            },
+            // `mutate`: the table name test, and the removal helper call.
+            Exception {
+                file: "src/store/user_deletion/account_batches/mod.rs",
+                item: "mutate",
+                references: 2,
+            },
+            // The key column and cursor for the global selector.
+            Exception {
+                file: "src/store/user_deletion/account_batches/operations.rs",
+                item: "pagination",
+                references: 1,
+            },
+            // The global selector itself.
+            Exception {
+                file: "src/store/user_deletion/account_batches/operations.rs",
+                item: "GLOBAL_OPERATIONS",
+                references: 1,
+            },
+        ],
+    },
+    Moved {
+        table: "relay_operator_audit",
+        owner: "src/store/relay_operators.rs",
+        exceptions: &[],
+    },
+];
+
+/// Every place outside the owner that names a moved table, as problems:
+/// places that are not listed, and listed places with a different count.
+fn problems(lib: &Path, moved: &[Moved]) -> Vec<String> {
+    let root = lib
+        .parent()
+        .and_then(Path::parent)
+        .expect("lib.rs sits in <crate>/src");
+    let scanned = scan(lib);
+    let mut problems = scanned.errors.clone();
+
+    for moved in moved {
+        let mut found: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+        for mention in &scanned.mentions {
+            if !mention.names(moved.table) {
+                continue;
+            }
+            let file = mention
+                .file
+                .strip_prefix(root)
+                .unwrap_or(&mention.file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if file == moved.owner {
+                continue;
+            }
+            found
+                .entry((file, mention.item.clone()))
+                .or_default()
+                .push(mention.line);
+        }
+
+        for ((file, item), lines) in &found {
+            let allowed = moved
+                .exceptions
+                .iter()
+                .find(|e| e.file == file && e.item == item)
+                .map(|e| e.references);
+            if allowed != Some(lines.len()) {
+                problems.push(format!(
+                    "`{}` is a control-plane table: {file} `{item}` names it {} time(s) at \
+                     line(s) {lines:?}, {} allowed. Use `ControlPlane`; do not add references \
+                     to a store file.",
+                    moved.table,
+                    lines.len(),
+                    allowed.unwrap_or(0),
+                ));
+            }
+        }
+        for exception in moved.exceptions {
+            let listed =
+                found.contains_key(&(exception.file.to_owned(), exception.item.to_owned()));
+            if !listed {
+                problems.push(format!(
+                    "`{}` no longer appears in {} `{}`: drop the exception",
+                    moved.table, exception.file, exception.item
+                ));
+            }
+        }
+    }
+    problems
+}
+
+#[test]
+fn only_the_owner_and_listed_places_name_a_moved_table() {
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+    let problems = problems(&lib, MOVED);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// A small crate on disk, scanned from `src/lib.rs`.
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new(name: &str, files: &[(&str, &str)]) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "control-plane-source-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        for (path, text) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+            fs::write(path, text).expect("write fixture");
+        }
+        Self(root)
+    }
+
+    fn problems(&self, moved: &[Moved]) -> Vec<String> {
+        problems(&self.0.join("src/lib.rs"), moved)
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const FIXTURE_MOVED: &[Moved] = &[Moved {
+    table: "moved_table",
+    owner: "src/store/owner.rs",
+    exceptions: &[Exception {
+        file: "src/store/allowed.rs",
+        item: "allowed",
+        references: 1,
+    }],
+}];
+
+const LIB: &str = "mod store;\n";
+const STORE: &str = "mod owner;\nmod allowed;\nmod added;\n";
+const OWNER: &str = "pub fn own() -> &'static str { \"DELETE FROM moved_table\" }\n";
+const ALLOWED: &str =
+    "pub fn allowed() -> &'static str { \"DELETE FROM moved_table WHERE a = $1\" }\n";
+
+#[test]
+fn the_fixture_with_only_the_owner_and_the_listed_place_passes() {
+    let tree = Tree::new(
+        "clean",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            ("src/store/allowed.rs", ALLOWED),
+            ("src/store/added.rs", "pub fn added() {}\n"),
+        ],
+    );
+    assert_eq!(tree.problems(FIXTURE_MOVED), Vec::<String>::new());
+}
+
+#[test]
+fn sql_pulled_in_with_include_str_from_a_new_file_fails() {
+    let tree = Tree::new(
+        "include",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            ("src/store/allowed.rs", ALLOWED),
+            (
+                "src/store/added.rs",
+                "pub fn added() { let _ = include_str!(\"added.sql\"); }\n",
+            ),
+            ("src/store/added.sql", "DELETE FROM moved_table"),
+        ],
+    );
+    let problems = tree.problems(FIXTURE_MOVED);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("src/store/added.rs `added`"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_second_reference_inside_a_listed_function_fails() {
+    let tree = Tree::new(
+        "second",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            (
+                "src/store/allowed.rs",
+                concat!(
+                    "pub fn allowed() -> (&'static str, &'static str) {\n",
+                    "    (\"DELETE FROM moved_table WHERE a = $1\",\n",
+                    "     \"SELECT 1 FROM moved_table\")\n",
+                    "}\n",
+                ),
+            ),
+            ("src/store/added.rs", "pub fn added() {}\n"),
+        ],
+    );
+    let problems = tree.problems(FIXTURE_MOVED);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("src/store/allowed.rs `allowed` names it 2 time(s)"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_new_function_in_a_listed_file_fails() {
+    let tree = Tree::new(
+        "sibling",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            (
+                "src/store/allowed.rs",
+                concat!(
+                    "pub fn allowed() -> &'static str { \"DELETE FROM moved_table\" }\n",
+                    "pub fn other() -> &'static str { \"DELETE FROM moved_table\" }\n",
+                ),
+            ),
+            ("src/store/added.rs", "pub fn added() {}\n"),
+        ],
+    );
+    let problems = tree.problems(FIXTURE_MOVED);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("src/store/allowed.rs `other`"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn calling_the_owner_module_by_path_from_a_new_file_fails() {
+    let tree = Tree::new(
+        "path",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            ("src/store/allowed.rs", ALLOWED),
+            (
+                "src/store/added.rs",
+                "pub fn added() { crate::store::moved_table::go(); }\n",
+            ),
+        ],
+    );
+    let problems = tree.problems(FIXTURE_MOVED);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("src/store/added.rs `added`"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_listed_reference_that_went_away_fails() {
+    let tree = Tree::new(
+        "stale",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            (
+                "src/store/allowed.rs",
+                "pub fn allowed() -> &'static str { \"SELECT 1\" }\n",
+            ),
+            ("src/store/added.rs", "pub fn added() {}\n"),
+        ],
+    );
+    let problems = tree.problems(FIXTURE_MOVED);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("drop the exception"), "{problems:?}");
+}
+
+#[test]
+fn a_whole_identifier_match_ignores_longer_names() {
+    let tree = Tree::new(
+        "identifier",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            ("src/store/allowed.rs", ALLOWED),
+            (
+                "src/store/added.rs",
+                "pub fn added() { list_moved_tables(); let _ = \"moved_table_audit\"; }\n",
+            ),
+        ],
+    );
+    assert_eq!(tree.problems(FIXTURE_MOVED), Vec::<String>::new());
+}

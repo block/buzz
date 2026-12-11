@@ -308,6 +308,8 @@ impl ResolveOutcome {
 #[derive(Debug, Default)]
 pub struct ReplicaFence {
     inner: Mutex<FenceInner>,
+    /// Woken after every recorded entry, for readers waiting on a newer beat.
+    recorded: tokio::sync::Notify,
 }
 
 impl ReplicaFence {
@@ -351,7 +353,34 @@ impl ReplicaFence {
             committed_at,
             fence_wall,
         });
+        drop(inner);
+        self.recorded.notify_waiters();
         RecordOutcome::Recorded
+    }
+
+    /// Wait until the fence holds a heartbeat sent at or after `since`, or
+    /// until `deadline`. Returns whether it does. Wakes on each recorded
+    /// beat rather than polling, so a reconnect wave of waiters costs no
+    /// work between beats.
+    pub async fn wait_for_beat_sent_since(&self, since: Instant, deadline: Instant) -> bool {
+        loop {
+            let recorded = self.recorded.notified();
+            tokio::pin!(recorded);
+            // Register before checking, so a beat recorded in between wakes us.
+            recorded.as_mut().enable();
+            if self
+                .newest()
+                .is_some_and(|entry| entry.committed_at >= since)
+            {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline.into(), recorded)
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
     }
 
     /// Resolve the strongest proof a reader session's observation supports:
@@ -434,6 +463,8 @@ impl ReplicaFence {
             committed_at,
             fence_wall: ts,
         });
+        drop(inner);
+        self.recorded.notify_waiters();
     }
 }
 

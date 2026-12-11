@@ -58,7 +58,8 @@ pub(super) fn trace_authority(
             Some(MemberRole::Owner | MemberRole::Admin) => trace::Role::Admin,
             Some(MemberRole::Bot | MemberRole::Member) => trace::Role::Member,
             Some(MemberRole::Guest) => trace::Role::Guest,
-            None => trace::Role::None,
+            // A writer may not read the channel, so it ranks as no role.
+            Some(MemberRole::Writer) | None => trace::Role::None,
         }
     }
     trace::Authority::Read {

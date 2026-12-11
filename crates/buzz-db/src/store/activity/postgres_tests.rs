@@ -8,7 +8,7 @@ use crate::{
     personal_read::{IntentOutcome, ReadIntent, ReadState, ReadTarget, DEFAULT_RETENTION_SECONDS},
     Db,
 };
-use buzz_core::CommunityId;
+use buzz_core::{channel::MemberRole, CommunityId};
 use chrono::DateTime;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
@@ -233,6 +233,21 @@ impl Fixture {
         self.row(&self.channel.to_string()).await
     }
 
+    /// Change my role in the fixture's channel; returns the role written.
+    async fn put_my_role(&self, role: MemberRole) -> String {
+        self.db
+            .put_member(
+                crate::Scope::Channel(self.community, self.channel),
+                &self.me.public_key().to_bytes(),
+                Some(role),
+                // The channel's creator, its owner, makes the change.
+                Some(&self.other.public_key().to_bytes()),
+            )
+            .await
+            .expect("change my role")
+            .role
+    }
+
     fn target(&self, root: Option<&Event>) -> ReadTarget {
         ReadTarget {
             channel_id: self.channel,
@@ -369,9 +384,10 @@ impl Fixture {
         )
         .bind(self.community.as_uuid())
         .bind(self.channel)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .expect("head text")
+        .flatten()
     }
 
     /// Erase messages as a user deletion does: forget the previews that show
@@ -903,6 +919,42 @@ async fn activity_pages_cover_every_row_once_in_order() {
         [newest_thread.as_str(), f.channel.to_string().as_str()]
     );
     assert!(named.totals.is_none());
+}
+
+/// Mentions in the home, stored with either channel-less form, take no part
+/// of a scan's budget: the unread total and the feed still reach the
+/// channel mention behind a full scan of them.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_mention_scans_skip_home_mentions() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let ping = f.event(&f.other, 9, "ping", 20, vec![f.tag_me()]);
+    f.store(&ping, f.channel, Some((&root, false))).await;
+    for home in [None, Some(crate::HOME_CHANNEL_ID)] {
+        sqlx::query(
+            "INSERT INTO event_mentions (community_id, pubkey_hex, event_id, event_created_at, \
+                channel_id, event_kind, received_at) \
+             SELECT $1, $2, sha256((n::text || $3::text)::bytea), now(), $4, 9, \
+                now() + n * interval '1 microsecond' \
+             FROM generate_series(1, $5) AS n",
+        )
+        .bind(f.community.as_uuid())
+        .bind(f.me.public_key().to_hex())
+        .bind(home.is_some().to_string())
+        .bind(home)
+        .bind(MENTION_SCAN)
+        .execute(&f.pool)
+        .await
+        .expect("add home mentions");
+    }
+    let totals = f.list().await.totals.expect("totals");
+    assert_eq!(totals.mention, 1);
+    let feed = f.mentions(None, 2, false).await;
+    let ids: Vec<&str> = feed.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, [ping.id.to_hex().as_str()]);
+    assert!(feed.next.is_none());
 }
 
 /// A `since` read returns what changed after its marker, and what left.
@@ -1570,16 +1622,14 @@ async fn activity_read_finds_a_lost_message_signed_in_the_heads_second() {
 
     // The rebuild clears the check: the next read finds nothing to repair.
     let mut conn = f.pool.acquire().await.expect("connection");
-    let wanting = super::fill::wanting(
-        &mut conn,
-        f.community,
-        &f.me.public_key().to_bytes(),
-        None,
-        None,
-    )
-    .await
-    .expect("wanting");
-    assert!(wanting.is_empty());
+    let me = f.me.public_key().to_bytes();
+    let channels = super::fill::wanting_channels(&mut conn, f.community, &me, None)
+        .await
+        .expect("wanting channels");
+    let threads = super::fill::wanting_threads(&mut conn, f.community, &me, None)
+        .await
+        .expect("wanting threads");
+    assert!(channels.is_empty() && threads.is_empty());
 }
 
 /// Every writer of the activity tables goes through community admission: once
@@ -2023,6 +2073,91 @@ async fn activity_late_write_applies_no_deleted_edit() {
     };
     super::writer::write_late_for_test(&f.pool, f.community, f.channel, late).await;
     assert_eq!(f.head_text().await.as_deref(), Some("kept"));
+}
+
+/// A read whose check for rows behind the log passes its statement timeout
+/// serves the rows as stored instead of failing, and still shows no deleted
+/// edit; one whose check fails as a bug would fails; either way, what the
+/// check found before it stopped is rebuilt.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_read_serves_stored_rows_when_the_freshness_check_times_out() {
+    let f = fixture().await;
+    f.list().await;
+    let kept = f.post(&f.other, "kept", 50).await;
+    let fix = f.event(
+        &f.other,
+        40003,
+        "deleted fix",
+        60,
+        vec![Tag::parse(["e", &kept.id.to_hex()]).expect("tag")],
+    );
+    f.store(&fix, f.channel, None).await;
+    assert_eq!(preview_text(&f.conversation().await), Some("deleted fix"));
+    // The edit is deleted behind the row's back: the row still holds its
+    // text, as when the deletion's upkeep has not reached it yet.
+    sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(fix.id.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .expect("delete the edit");
+    assert_eq!(f.head_text().await.as_deref(), Some("deleted fix"));
+
+    use super::test_hooks::{set_freshness, Freshness, Query};
+    set_freshness(f.community, Some(Freshness::Stalls(Query::Channels)));
+    let row = f.conversation().await;
+    assert_eq!(row.preview, None, "a deleted edit's text was shown");
+    assert!(
+        row.unread,
+        "the message under the deleted edit still counts"
+    );
+    assert_eq!(f.head_text().await.as_deref(), Some("deleted fix"));
+    // A missing row is served as stored too: the conversation, no preview.
+    f.forget().await;
+    assert_eq!(f.conversation().await.preview, None);
+
+    // A check that stops at its second query still rebuilds the channels its
+    // first one found.
+    set_freshness(f.community, Some(Freshness::Stalls(Query::Threads)));
+    assert_eq!(preview_text(&f.conversation().await), Some("kept"));
+
+    // A check that fails as a bug would fails the read: it is not hidden
+    // behind stale rows.
+    set_freshness(f.community, Some(Freshness::Breaks(Query::Channels)));
+    let broken =
+        f.db.activity(
+            f.community,
+            &f.me.public_key(),
+            DEFAULT_RETENTION_SECONDS,
+            &all(),
+        )
+        .await;
+    assert!(
+        matches!(broken, Err(crate::DbError::InvalidData(_))),
+        "{broken:?}"
+    );
+
+    // One that fails at its second query still rebuilds what the first
+    // found before failing.
+    f.forget().await;
+    set_freshness(f.community, Some(Freshness::Breaks(Query::Threads)));
+    let broken =
+        f.db.activity(
+            f.community,
+            &f.me.public_key(),
+            DEFAULT_RETENTION_SECONDS,
+            &all(),
+        )
+        .await;
+    assert!(
+        matches!(broken, Err(crate::DbError::InvalidData(_))),
+        "{broken:?}"
+    );
+    assert_eq!(f.head_text().await.as_deref(), Some("kept"));
+
+    set_freshness(f.community, None);
+    assert_eq!(preview_text(&f.conversation().await), Some("kept"));
 }
 
 /// Reading one message on one device holds on every device: a mention read
@@ -2626,4 +2761,51 @@ async fn activity_carry_closes_on_any_mark_or_unread_and_on_nothing_else() {
         );
         assert!(!carry_open_then_reopen(&f).await, "{intent:?} left it open");
     }
+}
+
+/// A `writer` reads nothing in its channels, so its list holds none of their
+/// rows. Demoting a member to `writer` reports the conversation as left, and
+/// promoting it back lists it again.
+///
+/// Mutation: drop the `role <> 'writer'` filter from the list, mention or
+/// removal queries and a writer sees the channel's rows or is never told the
+/// conversation is gone.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_leaves_out_a_writers_channels() {
+    let f = fixture().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let ping = f.event(&f.other, 9, "ping", 20, vec![f.tag_me()]);
+    f.store(&ping, f.channel, Some((&root, false))).await;
+    assert_eq!(f.list().await.rows.len(), 2);
+    assert_eq!(f.mention_ids(false).await.len(), 1);
+    let since = |marker: Marker| Query {
+        select: Select::Since(marker),
+        ..all()
+    };
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+
+    assert_eq!(f.put_my_role(MemberRole::Writer).await, "writer");
+    let page = f.read(&since(marker)).await;
+    assert_eq!(
+        page.removed,
+        [Removed {
+            kind: RowKind::Channel,
+            id: f.channel.to_string()
+        }]
+    );
+    assert!(page.rows.is_empty(), "{page:?}");
+    let marker = page.marker.expect("marker");
+    let page = f.list().await;
+    assert!(page.rows.is_empty(), "{page:?}");
+    assert_eq!(page.totals.expect("totals"), Totals::default());
+    assert!(f.mention_ids(false).await.is_empty());
+
+    f.age().await;
+    f.put_my_role(MemberRole::Member).await;
+    let page = f.read(&since(marker)).await;
+    assert!(page.removed.is_empty(), "{page:?}");
+    assert!(page.rows.iter().any(|row| row.id == f.channel.to_string()));
+    assert_eq!(f.mention_ids(false).await.len(), 1);
 }
