@@ -12,6 +12,8 @@ pub mod api_token;
 pub mod archived_identities;
 /// Per-community hash-chain audit log storage.
 pub mod audit_log;
+/// Durable data backfills: lifecycle, claims, fenced batches and validation.
+pub mod backfill;
 /// Channel lifecycle and metadata persistence.
 pub mod channel;
 /// Channel membership and roster persistence.

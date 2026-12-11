@@ -515,6 +515,30 @@ impl AdminAccess {
             ))
         }
     }
+
+    /// The management check: a signed Operator granted by
+    /// `RELAY_OPERATOR_PUBKEYS` or the `relay_operators` roster, like
+    /// [`is_explicit_relay_operator`]. The implicit relay-owner fallback
+    /// does not qualify on its own.
+    pub async fn explicit_operator(
+        self,
+        state: &AppState,
+        slot: &AccessSlot,
+    ) -> Result<AdminPrincipal, ApiError> {
+        let principal = self.operator(slot)?;
+        if principal.source != AdminSource::OwnerFallback {
+            return Ok(principal);
+        }
+        match lookup_explicit_principal(state, principal.pubkey).await? {
+            Some(explicit) if explicit.role == AdminRole::Operator => Ok(explicit),
+            _ => {
+                slot.finish(AuthResult::Denied(AuthReason::NotOperator));
+                Err(ApiError::forbidden_with_message(
+                    "this endpoint requires a configured or roster-granted operator",
+                ))
+            }
+        }
+    }
 }
 
 /// Require exactly one `Authorization: Nostr <base64 event>` header, verify
