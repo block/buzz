@@ -10,7 +10,7 @@ use uuid::Uuid;
 mod inventory;
 mod revision;
 pub use inventory::{Inventory, InventoryRow};
-pub(super) use revision::admit_revision;
+pub(super) use revision::check_revision;
 
 /// A refusal that discloses no state outside the owner's authorized scope.
 pub const UNAVAILABLE: &str = "artifact source admission unavailable";
@@ -239,7 +239,7 @@ async fn apply_command(
         SourceCommand::Coverage {
             generation,
             complete,
-        } => set_coverage(tx, scope, current, generation, complete).await,
+        } => set_coverage(tx, scope, current, (generation, complete)).await,
         SourceCommand::Reserve(reservation) => reserve(tx, scope, current, reservation).await,
         SourceCommand::Release(operation) => {
             let update = sqlx::query(
@@ -261,12 +261,12 @@ async fn set_coverage(
     tx: &mut CommunityTx,
     scope: SourceScope,
     current: ScopeState,
-    generation: i64,
-    complete: bool,
+    (generation, complete): (i64, bool),
 ) -> Result<bool> {
-    if current.coverage_generation != generation
-        || (complete && scope.epoch != Some(current.admission_epoch))
-    {
+    if current.coverage_generation != generation {
+        return Ok(false);
+    }
+    if complete && scope.epoch != Some(current.admission_epoch) {
         return Ok(false);
     }
     // The first coverage command after a rollback must open reconciliation.

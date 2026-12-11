@@ -1,11 +1,12 @@
 //! Validate source membership under the same transaction as artifact CAS.
-use super::{has_blocking_binding, inventory, lock_writer, ScopeState, SourceScope};
+use super::{has_blocking_binding, inventory, lock_writer, ScopeState, SourceScope, UNAVAILABLE};
+use crate::artifact::{ArtifactOutcome, ArtifactWrite};
 use crate::{CommunityTx, Result};
 use buzz_core::{
     artifact::{self, ArtifactEnvelope, ArtifactOp},
     artifact_source::{Binding, Revision},
 };
-use nostr::{Event, PublicKey};
+use nostr::PublicKey;
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -19,13 +20,29 @@ struct Membership {
     archived: bool,
 }
 
-pub(in crate::store) async fn admit_revision(
+pub(in crate::store) async fn check_revision(
     tx: &mut CommunityTx,
-    event: &Event,
-    env: &ArtifactEnvelope,
+    write: &ArtifactWrite<'_>,
+) -> Result<Option<ArtifactOutcome>> {
+    let declaration = match Revision::decode(write.event, write.relay_keys) {
+        Ok(declaration) => declaration,
+        Err(reason) => return Ok(Some(ArtifactOutcome::Rejected(reason))),
+    };
+    let admitted = admit_revision(tx, write, declaration.as_ref()).await?;
+    Ok((!admitted).then_some(ArtifactOutcome::Conflict(UNAVAILABLE)))
+}
+
+async fn admit_revision(
+    tx: &mut CommunityTx,
+    write: &ArtifactWrite<'_>,
     declaration: Option<&Revision>,
-    epoch: Option<Uuid>,
 ) -> Result<bool> {
+    let ArtifactWrite {
+        event,
+        envelope: env,
+        source_epoch: epoch,
+        ..
+    } = *write;
     let owner = event.pubkey;
     lock_writer(tx, owner, &env.artifact_type, false).await?;
     let community = tx.community();
@@ -136,17 +153,13 @@ impl<'a> BoundWrite<'a> {
             return Ok(false);
         }
         let transition = transition(env.op, binding, prior.as_ref(), state.complete);
-        if matches!(transition, Admission::Dispatch(_)) && !state.permits_new_admission(epoch) {
-            return Ok(false);
-        }
-        if !matches!(transition, Admission::Dispatch(_))
-            && prior
+        let allowed = match transition {
+            Admission::Dispatch(_) => state.permits_new_admission(epoch),
+            _ => prior
                 .as_ref()
-                .is_some_and(|saved| saved.worker != binding.worker.as_bytes())
-        {
-            return Ok(false);
-        }
-        if !bound.admit(tx, transition).await? {
+                .is_none_or(|saved| saved.worker == binding.worker.as_bytes()),
+        };
+        if !allowed || !bound.admit(tx, transition).await? {
             return Ok(false);
         }
         bound.persist(tx).await?;

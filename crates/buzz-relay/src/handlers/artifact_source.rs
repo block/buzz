@@ -36,19 +36,30 @@ pub(super) async fn accept(
         return Err(denied());
     }
     let action = parse_command(command, state, scope)?;
-    let permit = match &action {
-        SourceCommand::Reserve(reservation) if reservation.mode == Mode::Sweep => {
-            Some(SOURCE_WORK.try_acquire().map_err(|_| denied())?)
-        }
-        _ => None,
-    };
     check_channel_write(tenant, state, auth, channel)
         .await
         .map_err(|error| match error {
             IngestError::Internal(_) => error,
             _ => denied(),
         })?;
-    let accepted = if let Some(permit) = permit {
+    if !submit(state, scope, action).await? {
+        return Err(denied());
+    }
+    Ok(IngestResult {
+        event_id: event.id.to_hex(),
+        accepted: true,
+        message: String::new(),
+    })
+}
+
+async fn submit(
+    state: &AppState,
+    scope: SourceScope,
+    action: SourceCommand,
+) -> Result<bool, IngestError> {
+    let result = if matches!(&action, SourceCommand::Reserve(reservation) if reservation.mode == Mode::Sweep)
+    {
+        let permit = SOURCE_WORK.try_acquire().map_err(|_| denied())?;
         let db = state.db.clone();
         let worker = tokio::spawn(async move {
             let _permit = permit;
@@ -66,16 +77,8 @@ pub(super) async fn accept(
         )
         .await
         .map_err(|_| timed_out())?
-    }
-    .map_err(|error| IngestError::Internal(format!("artifact source admission: {error}")))?;
-    if !accepted {
-        return Err(denied());
-    }
-    Ok(IngestResult {
-        event_id: event.id.to_hex(),
-        accepted: true,
-        message: String::new(),
-    })
+    };
+    result.map_err(|error| IngestError::Internal(format!("artifact source admission: {error}")))
 }
 
 fn timed_out() -> IngestError {

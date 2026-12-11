@@ -43,11 +43,13 @@ async fn accept(f: &Fixture, event: &Event) {
             .db
             .accept_artifact(
                 Scope::Channel(f.community, envelope.home),
-                event,
-                &envelope,
-                source,
-                &f.state.relay_keypair,
-                None,
+                buzz_db::artifact::ArtifactWrite {
+                    event,
+                    envelope: &envelope,
+                    authorized_source: source,
+                    relay_keys: &f.state.relay_keypair,
+                    source_epoch: None,
+                },
             )
             .await
             .unwrap(),

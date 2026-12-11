@@ -8236,11 +8236,13 @@ mod postgres_tests {
                 .db
                 .accept_artifact(
                     buzz_db::Scope::Channel(community, env.home),
-                    &create,
-                    &env,
-                    None,
-                    &healthy.relay_keypair,
-                    None,
+                    buzz_db::artifact::ArtifactWrite {
+                        event: &create,
+                        envelope: &env,
+                        authorized_source: None,
+                        relay_keys: &healthy.relay_keypair,
+                        source_epoch: None,
+                    },
                 )
                 .await
                 .map_err(db_err)?;

@@ -3,7 +3,7 @@ use super::ingest::{IngestAuth, IngestError, IngestResult};
 use crate::state::AppState;
 use buzz_core::artifact::ArtifactOp;
 use buzz_core::{StoredEvent, TenantContext};
-use buzz_db::artifact::ArtifactOutcome;
+use buzz_db::artifact::{ArtifactOutcome, ArtifactWrite};
 use buzz_db::Scope;
 use nostr::Event;
 use std::sync::Arc;
@@ -52,11 +52,13 @@ pub(crate) async fn accept(
         .db
         .accept_artifact(
             Scope::Channel(tenant.community(), env.home),
-            event,
-            &env,
-            source,
-            &state.relay_keypair,
-            state.config.artifact_source_epoch,
+            ArtifactWrite {
+                event,
+                envelope: &env,
+                authorized_source: source,
+                relay_keys: &state.relay_keypair,
+                source_epoch: state.config.artifact_source_epoch,
+            },
         )
         .await
         .map_err(|e| IngestError::Internal(format!("artifact storage: {e}")))?;

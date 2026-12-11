@@ -283,8 +283,10 @@ async fn sync_http_reads_and_capability_are_available() {
         .await
         .unwrap();
     let info: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(info["artifacts"]["source"]["version"], 1);
-    assert_eq!(info["artifacts"]["source"]["enrollment_enabled"], false);
+    assert_eq!(
+        info["artifacts"]["source"],
+        crate::api::artifact_source::capability(false)
+    );
     assert_eq!(
         info["artifacts"]["sync"],
         json!({"version":1,"max_events":4096})

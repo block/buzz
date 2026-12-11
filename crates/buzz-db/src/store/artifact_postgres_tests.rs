@@ -99,11 +99,13 @@ impl Fixture {
         self.db
             .accept_artifact(
                 Scope::Channel(self.community, env.home),
-                e,
-                &env,
-                source,
-                &self.relay,
-                None,
+                crate::artifact::ArtifactWrite {
+                    event: e,
+                    envelope: &env,
+                    authorized_source: source,
+                    relay_keys: &self.relay,
+                    source_epoch: None,
+                },
             )
             .await
             .unwrap()
@@ -582,11 +584,13 @@ async fn quiescing_community_rejects_artifact_at_admission_before_coordinate_loc
         std::time::Duration::from_secs(5),
         f.db.accept_artifact(
             Scope::Channel(f.community, env.home),
-            &create,
-            &env,
-            None,
-            &f.relay,
-            None,
+            crate::artifact::ArtifactWrite {
+                event: &create,
+                envelope: &env,
+                authorized_source: None,
+                relay_keys: &f.relay,
+                source_epoch: None,
+            },
         ),
     )
     .await
