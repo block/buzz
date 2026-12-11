@@ -90,19 +90,24 @@ pub(crate) async fn enforce_ws_admission(
     if matches!(msg, ClientMessage::Event(event) if !buzz_core::kind::is_ephemeral(event.kind.as_u16() as u32))
     {
         let message_limit = if is_agent {
-            limits.agent_standard_messages_per_min
+            crate::admission::agent_tier::agent_messages_per_min(state, &pubkey).await
         } else {
-            limits.human_messages_per_min
+            Ok(limits.human_messages_per_min)
         };
-        let message_result = crate::admission::check_principal(
-            state.admission_rate_limiter.as_ref(),
-            &conn.tenant,
-            &pubkey,
-            LimitType::Messages,
-            60,
-            message_limit,
-        )
-        .await;
+        let message_result = match message_limit {
+            Ok(limit) => {
+                crate::admission::check_principal(
+                    state.admission_rate_limiter.as_ref(),
+                    &conn.tenant,
+                    &pubkey,
+                    LimitType::Messages,
+                    60,
+                    limit,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         // Only persistable EVENT attempts consume the minute quota. Ephemeral activity
         // still passes the shared WS flood limit above and normal event auth.
         send_admission_result(conn, state, message_result, msg, "messages").await?;

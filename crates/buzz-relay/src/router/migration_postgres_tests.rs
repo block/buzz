@@ -28,11 +28,11 @@ use crate::{
     state::tests::build_test_state,
 };
 
-const ADMIN_HOST: &str = "admin.example.org";
+pub(super) const ADMIN_HOST: &str = "admin.example.org";
 const LIMIT_PATH: &str = "/api/admin/v1/migration-write-limit";
 const TEST_LIMIT_KEY: &str = "buzz:ratelimit:migration_writes";
 
-fn signed_request(
+pub(super) fn signed_request(
     host: &str,
     method: Method,
     path: &str,
@@ -65,7 +65,7 @@ fn signed_request(
     request.body(Body::from(body)).unwrap()
 }
 
-async fn request_json(
+pub(super) async fn request_json(
     app: &Router,
     request: Request<Body>,
 ) -> (StatusCode, axum::http::HeaderMap, Value) {

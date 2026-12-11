@@ -1322,6 +1322,8 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
 }
 
 #[cfg(test)]
+mod agent_tier_postgres_tests;
+#[cfg(test)]
 mod migration_postgres_tests;
 
 #[cfg(test)]
