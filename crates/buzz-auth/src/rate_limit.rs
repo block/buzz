@@ -104,6 +104,10 @@ pub struct RateLimitConfig {
     /// default for every agent. Default: 120.
     #[serde(default = "default_agent_std_msg")]
     pub agent_standard_messages_per_min: u64,
+    /// Maximum HTTP API calls per minute for standard-tier agent tokens.
+    /// Default: 600. The relay does not enforce this setting.
+    #[serde(default = "default_agent_std_api")]
+    pub agent_standard_api_calls_per_min: u64,
     /// Maximum messages per minute for an agent an operator put in the
     /// elevated tier. Default: 300.
     #[serde(default = "default_agent_elev_msg")]
@@ -129,6 +133,9 @@ fn default_human_ws() -> u64 {
 fn default_agent_std_msg() -> u64 {
     120
 }
+fn default_agent_std_api() -> u64 {
+    600
+}
 fn default_agent_elev_msg() -> u64 {
     300
 }
@@ -144,6 +151,7 @@ impl Default for RateLimitConfig {
             human_api_calls_per_min: default_human_api(),
             human_ws_events_per_sec: default_human_ws(),
             agent_standard_messages_per_min: default_agent_std_msg(),
+            agent_standard_api_calls_per_min: default_agent_std_api(),
             agent_elevated_messages_per_min: default_agent_elev_msg(),
             agent_platform_messages_per_min: default_agent_plat_msg(),
         }

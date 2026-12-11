@@ -1462,18 +1462,23 @@ async fn release_with_clock(
     let per_minute = if due_owner.is_some() {
         crate::admission::agent_tier::agent_messages_per_min(state, &message.pubkey).await
     } else {
-        rates.human_messages_per_min
+        Ok(rates.human_messages_per_min)
     };
-    crate::admission::check_principal(
-        state.admission_rate_limiter.as_ref(),
-        &tenant,
-        &message.pubkey,
-        LimitType::Messages,
-        60,
-        per_minute,
-    )
-    .await
-    .map_err(|e| match e {
+    let admitted = match per_minute {
+        Ok(limit) => {
+            crate::admission::check_principal(
+                state.admission_rate_limiter.as_ref(),
+                &tenant,
+                &message.pubkey,
+                LimitType::Messages,
+                60,
+                limit,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    admitted.map_err(|e| match e {
         crate::admission::AdmissionError::Exceeded { reset_in_secs } => {
             ReleaseDeferral::RateLimited(reset_in_secs)
         }

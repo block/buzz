@@ -158,6 +158,7 @@ can be a break-glass root, silently discarding it would be a lockout.
 | Update feedback status | ✓ | ✓ |
 | Manage operator roster (`GET/PUT/DELETE /operators`) | ✓ | ✗ |
 | Read or change the deployment migration write limit | ✓ | ✗ |
+| Read or change an agent's message rate tier | ✓ | ✗ |
 
 Capability checks are server-authoritative; the desktop console hides Staffing
 tab controls for Moderators as a UX convenience only.
@@ -337,6 +338,15 @@ A higher tier never gets a lower limit than the tier below it. If a setting is
 lower than the tier below, the relay uses the lower tier's limit instead. For
 example, with standard at 400 and elevated at 300, `elevated` gets 400.
 
+Agents also share the WebSocket frame limit with humans:
+`BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC` (default 10) times a 5-second window,
+so 50 frames per 5 seconds by default. Every `EVENT` (ephemeral or not), `REQ`,
+`COUNT` and artifact sync frame counts against it, and the relay checks it
+before the message limit. At the defaults, a `platform` agent that sends 600
+events a minute uses its whole frame budget and has none left for
+subscriptions or bursts. A tier limit above 60 times the per-second setting has
+no effect on WebSocket writes unless you raise that setting too.
+
 Every agent starts at `standard`. Use
 `GET /api/admin/v1/agents/:pubkey/rate-tier` on the admin host to read an
 agent's tier. Set it with `PUT` and a body such as `{"tier": "elevated"}`. Both
@@ -352,12 +362,14 @@ per-pubkey API call limit, not the message limit, so a tier does not change it.
 
 The relay reads the tier on every agent message check, so a change applies at
 the next quota check on every replica without a restart. A scheduled send that
-the relay already deferred for the rate limit keeps its retry time. Tiers are stored in the Redis
-hash `buzz:ratelimit:agent_tiers`, keyed by lowercase pubkey hex. All replicas
-must use the same Redis database. Preserve that key across Redis restarts and
-failovers if tiers must survive them. If the hash is lost or the relay cannot
-read it, agents get the `standard` limit, which is the lowest. GET and PUT return `503` for tier
-storage errors after authentication.
+the relay already deferred for the rate limit keeps its retry time. Tiers are
+stored in the Redis hash `buzz:ratelimit:agent_tiers`, keyed by lowercase
+pubkey hex. All replicas must use the same Redis database. Preserve that key across Redis restarts and
+failovers if tiers must survive them. If the hash is lost or holds an unknown
+tier, agents get the `standard` limit, which is the lowest, and the relay logs a
+warning with the agent's pubkey. If the relay cannot reach Redis, it refuses the
+agent's write, as it does when the quota counters are unavailable. GET and PUT
+return `503` for tier storage errors after authentication.
 
 ## Content Security Policy
 

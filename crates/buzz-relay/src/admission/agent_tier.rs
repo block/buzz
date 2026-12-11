@@ -11,7 +11,7 @@ use nostr::PublicKey;
 use redis::RedisResult;
 use serde::{Deserialize, Serialize};
 
-use crate::state::AppState;
+use crate::{admission::AdmissionError, state::AppState};
 
 /// Redis hash of agent pubkey (lowercase hex) to tier name. Standard agents
 /// have no field.
@@ -61,14 +61,19 @@ impl AgentTier {
     }
 }
 
-/// Reads `pubkey`'s tier. A pubkey with no stored tier is standard.
-pub(crate) async fn read(redis: &RedisConnection, pubkey: &PublicKey) -> RedisResult<AgentTier> {
-    let stored: Option<String> = redis::cmd("HGET")
+/// The tier name stored for `pubkey`, if any.
+async fn stored(redis: &RedisConnection, pubkey: &PublicKey) -> RedisResult<Option<String>> {
+    redis::cmd("HGET")
         .arg(KEY)
         .arg(pubkey.to_hex())
         .query_async(&mut redis.clone())
-        .await?;
-    match stored {
+        .await
+}
+
+/// Reads `pubkey`'s tier. A pubkey with no stored tier is standard. An unknown
+/// stored value is an error.
+pub(crate) async fn read(redis: &RedisConnection, pubkey: &PublicKey) -> RedisResult<AgentTier> {
+    match stored(redis, pubkey).await? {
         None => Ok(AgentTier::Standard),
         Some(value) => AgentTier::parse(&value).ok_or_else(|| {
             redis::RedisError::from((
@@ -86,30 +91,57 @@ pub(crate) async fn set(
     pubkey: &PublicKey,
     tier: AgentTier,
 ) -> RedisResult<()> {
-    let mut command = match tier {
-        AgentTier::Standard => redis::cmd("HDEL"),
-        _ => redis::cmd("HSET"),
-    };
-    command.arg(KEY).arg(pubkey.to_hex());
-    if tier != AgentTier::Standard {
-        command.arg(tier.as_str());
+    let mut connection = redis.clone();
+    match tier {
+        AgentTier::Standard => {
+            redis::cmd("HDEL")
+                .arg(KEY)
+                .arg(pubkey.to_hex())
+                .query_async(&mut connection)
+                .await
+        }
+        _ => {
+            redis::cmd("HSET")
+                .arg(KEY)
+                .arg(pubkey.to_hex())
+                .arg(tier.as_str())
+                .query_async(&mut connection)
+                .await
+        }
     }
-    command.query_async::<()>(&mut redis.clone()).await
 }
 
 /// The message limit per minute for the agent `pubkey`.
 ///
-/// If the tier cannot be read, the agent gets the standard limit. That is the
-/// lowest agent limit (see [`AgentTier::messages_per_min`]), so a failed read
-/// never raises an agent's quota.
-pub(crate) async fn agent_messages_per_min(state: &AppState, pubkey: &PublicKey) -> u64 {
-    let tier = read(&state.redis_pool, pubkey)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "agent rate tier unavailable; using the standard tier");
+/// An unknown stored tier gives the standard limit. That is the lowest agent
+/// limit (see [`AgentTier::messages_per_min`]), so a bad value never raises an
+/// agent's quota. A Redis error is [`AdmissionError::Unavailable`]: the quota
+/// counters use the same Redis, so the write fails closed now instead of
+/// waiting for a second timeout in the quota check.
+pub(crate) async fn agent_messages_per_min(
+    state: &AppState,
+    pubkey: &PublicKey,
+) -> Result<u64, AdmissionError> {
+    let tier = match stored(&state.redis_pool, pubkey).await {
+        Ok(None) => AgentTier::Standard,
+        Ok(Some(value)) => AgentTier::parse(&value).unwrap_or_else(|| {
+            tracing::warn!(
+                agent_pubkey = %pubkey.to_hex(),
+                stored = %value,
+                "unknown agent rate tier; using the standard tier",
+            );
             AgentTier::Standard
-        });
-    tier.messages_per_min(&state.auth.config().rate_limits)
+        }),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                agent_pubkey = %pubkey.to_hex(),
+                "agent rate tier unavailable",
+            );
+            return Err(AdmissionError::Unavailable);
+        }
+    };
+    Ok(tier.messages_per_min(&state.auth.config().rate_limits))
 }
 
 #[cfg(test)]
@@ -121,15 +153,6 @@ mod tests {
         let url =
             std::env::var("BUZZ_TEST_REDIS_URL").expect("explicit isolated BUZZ_TEST_REDIS_URL");
         buzz_pubsub::redis_connection(&url).unwrap()
-    }
-
-    async fn stored(redis: &RedisConnection, pubkey: &PublicKey) -> Option<String> {
-        redis::cmd("HGET")
-            .arg(KEY)
-            .arg(pubkey.to_hex())
-            .query_async(&mut redis.clone())
-            .await
-            .unwrap()
     }
 
     #[test]
@@ -193,11 +216,14 @@ mod tests {
 
         set(&redis, &pubkey, AgentTier::Platform).await.unwrap();
         assert_eq!(read(&redis, &pubkey).await.unwrap(), AgentTier::Platform);
-        assert_eq!(stored(&redis, &pubkey).await.as_deref(), Some("platform"));
+        assert_eq!(
+            stored(&redis, &pubkey).await.unwrap().as_deref(),
+            Some("platform")
+        );
 
         set(&redis, &pubkey, AgentTier::Standard).await.unwrap();
         assert_eq!(read(&redis, &pubkey).await.unwrap(), AgentTier::Standard);
-        assert_eq!(stored(&redis, &pubkey).await, None);
+        assert_eq!(stored(&redis, &pubkey).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -223,12 +249,23 @@ mod tests {
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
         let mut state = (*crate::state::tests::build_test_state(config, pool).await).clone();
         state.redis_pool = redis.clone();
-        let fallback = agent_messages_per_min(&state, &pubkey).await;
+        let fallback = agent_messages_per_min(&state, &pubkey).await.unwrap();
         let limits = &state.auth.config().rate_limits;
         assert_eq!(fallback, 400);
         for tier in [AgentTier::Elevated, AgentTier::Platform] {
             assert!(fallback <= tier.messages_per_min(limits));
         }
         set(&redis, &pubkey, AgentTier::Standard).await.unwrap();
+    }
+
+    /// Mutation: fall back to the standard limit on a Redis error → RED.
+    #[tokio::test]
+    async fn an_unreachable_tier_store_fails_closed() {
+        let state = crate::state::tests::test_state().await;
+        let pubkey = Keys::generate().public_key();
+        assert_eq!(
+            agent_messages_per_min(&state, &pubkey).await,
+            Err(AdmissionError::Unavailable)
+        );
     }
 }
