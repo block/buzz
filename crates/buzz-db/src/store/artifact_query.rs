@@ -48,27 +48,57 @@ pub(super) fn predicates(
         ArtifactView::Head => {
             qb.push("JOIN artifact_heads a ON a.community_id=e.community_id AND a.event_id=e.id ");
         }
-        ArtifactView::History => {}
+        ArtifactView::History => {
+            push_scope(
+                qb,
+                community,
+                reader,
+                &query.tags,
+                named_channels(&query.tags),
+            );
+            return;
+        }
     }
     push_scope(
         qb,
         community,
         reader,
-        &query.tags,
+        &without_type(&query.tags),
         named_channels(&query.tags),
     );
-    if query.view != ArtifactView::History {
-        for (_, values) in query.tags.iter().filter(|(name, _)| name == "d") {
-            qb.push(" AND a.artifact_id=ANY(")
-                .push_bind(
-                    values
-                        .iter()
-                        .filter_map(|id| id.parse::<Uuid>().ok())
-                        .collect::<Vec<_>>(),
-                )
-                .push(")");
-        }
+    push_head_types(qb, &query.tags);
+    for (_, values) in query.tags.iter().filter(|(name, _)| name == "d") {
+        qb.push(" AND a.artifact_id=ANY(")
+            .push_bind(
+                values
+                    .iter()
+                    .filter_map(|id| id.parse::<Uuid>().ok())
+                    .collect::<Vec<_>>(),
+            )
+            .push(")");
     }
+}
+
+// scope-lint: manual: pushes tests on the joined head after push_scope(), which binds e.community_id
+/// Test `#type` on the joined `artifact_heads a`, in place of the event-tag
+/// test that [`without_type`] leaves out. The type is immutable and is the
+/// head event's one `type` tag, so the result is the same, but the planner
+/// can then start from the matching heads. A tag test would make it read
+/// every revision of that type, so the cost would grow with edits.
+fn push_head_types(qb: &mut QueryBuilder<Postgres>, tags: &[(String, Vec<String>)]) {
+    for (_, values) in tags.iter().filter(|(name, _)| name == "type") {
+        qb.push(" AND a.artifact_type=ANY(")
+            .push_bind(values.clone())
+            .push(")");
+    }
+}
+
+/// `tags` without `#type`, for a query that calls [`push_head_types`].
+fn without_type(tags: &[(String, Vec<String>)]) -> Vec<(String, Vec<String>)> {
+    tags.iter()
+        .filter(|(name, _)| name != "type")
+        .cloned()
+        .collect()
 }
 
 // scope-lint: manual: pushes WHERE e.community_id = <bound community>; channels and channel_members join on community_id
@@ -134,6 +164,22 @@ fn named_channels(tags: &[(String, Vec<String>)]) -> Vec<Uuid> {
         .collect()
 }
 
+// scope-lint: manual: predicates() -> push_scope() starts WHERE e.community_id = bind
+/// The page statement [`Db::query_artifacts`] runs.
+pub(super) fn push_page_query(
+    qb: &mut QueryBuilder<Postgres>,
+    community: CommunityId,
+    reader: &[u8],
+    query: &ArtifactQuery,
+) {
+    qb.push(EVENT_COLUMNS);
+    predicates(qb, community, reader, query);
+    qb.push(" ORDER BY e.received_at DESC,e.id ASC LIMIT ")
+        .push_bind(query.limit)
+        .push(" OFFSET ")
+        .push_bind(query.offset);
+}
+
 fn rows_to_events(rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec<StoredEvent>> {
     let mut events = vec![];
     for row in rows {
@@ -195,9 +241,10 @@ impl ArtifactSnapshot {
             &mut qb,
             self.community,
             &self.reader,
-            tags,
+            &without_type(tags),
             self.channels.clone(),
         );
+        push_head_types(&mut qb, tags);
         if let Some(after) = self.after {
             qb.push(" AND a.artifact_id>").push_bind(after);
         }
@@ -328,22 +375,17 @@ impl Db {
         sqlx::query("SET LOCAL statement_timeout='2s'")
             .execute(&mut *tx)
             .await?;
-        // scope-lint: manual: predicates() -> push_scope() starts WHERE e.community_id = bind
-        let mut qb = QueryBuilder::<Postgres>::new(if count {
-            "SELECT count(*) AS count FROM events e "
-        } else {
-            EVENT_COLUMNS
-        });
-        predicates(&mut qb, community, reader, query);
         if count {
+            // scope-lint: manual: predicates() -> push_scope() starts WHERE e.community_id = bind
+            let mut qb = QueryBuilder::<Postgres>::new("SELECT count(*) AS count FROM events e ");
+            predicates(&mut qb, community, reader, query);
             let n: i64 = qb.build_query_scalar().fetch_one(&mut *tx).await?;
             tx.commit().await?;
             return Ok((vec![], n));
         }
-        qb.push(" ORDER BY e.received_at DESC,e.id ASC LIMIT ")
-            .push_bind(query.limit)
-            .push(" OFFSET ")
-            .push_bind(query.offset);
+        // scope-lint: manual: push_page_query() -> predicates() -> push_scope() starts WHERE e.community_id = bind
+        let mut qb = QueryBuilder::<Postgres>::new("");
+        push_page_query(&mut qb, community, reader, query);
         let events = rows_to_events(qb.build().fetch_all(&mut *tx).await?)?;
         tx.commit().await?;
         Ok((events, 0))
