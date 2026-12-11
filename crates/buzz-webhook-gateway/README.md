@@ -118,8 +118,8 @@ when signing requests to the owner API.
 
 An agent that no individual owns, such as one run for a whole team, can be
 registered by an operator-listed admin. Set `BUZZ_WEBHOOK_SHARED_SOURCES` to a JSON
-map from community relay hosts to the shared agents and the admins allowed to
-register them, for example
+map from community relay hosts, as they appear in `BUZZ_WEBHOOK_MANAGEMENT_ORIGINS`,
+to the shared agents and the admins allowed to register them, for example
 `{"community.example.org":{"agents":["<agent hex or npub>"],"admins":["<admin hex or npub>"]}}`.
 The agent must still sign its current profile with `["t","buzz:integration-source"]`,
 but the profile needs no `auth` tag. The admin who creates the registration is

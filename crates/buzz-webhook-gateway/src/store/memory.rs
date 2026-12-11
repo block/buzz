@@ -4,7 +4,7 @@ use super::{
     ClaimedMessage, DeliveryPage, DeliveryState, DeliverySummary, FanoutCommit, FanoutOutcome,
     FollowUp, ForwardOutcome, InsertOutcome, Integration, IntegrationSecret, IntegrationView,
     MessageCounts, MessageGroup, MessageKey, NewDelivery, Operation, OutboxStore, OwnedIntegration,
-    Store, StoreError,
+    Store, StoreError, VerifiedOwner,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -150,23 +150,25 @@ impl Store for MemoryStore {
         Ok(s.integrations.get(&id).cloned())
     }
 
-    async fn individual_source_agent(
+    async fn individual_binding(
         &self,
         id: Uuid,
         community: &str,
-    ) -> Result<Option<nostr::PublicKey>, StoreError> {
+    ) -> Result<Option<VerifiedOwner>, StoreError> {
         let s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        if s.integrations
-            .get(&id)
-            .is_some_and(|i| i.community_host == community)
-            && s.owners.contains_key(&id)
-        {
-            return Ok(s
-                .bindings
-                .iter()
-                .find_map(|(agent, bound)| (*bound == id).then_some(*agent)));
-        }
-        Ok(None)
+        let Some(&owner) = s.owners.get(&id).filter(|_| {
+            s.integrations
+                .get(&id)
+                .is_some_and(|i| i.community_host == community)
+        }) else {
+            return Ok(None);
+        };
+        Ok(s.bindings.iter().find_map(|(agent, bound)| {
+            (*bound == id).then_some(VerifiedOwner {
+                agent: *agent,
+                owner,
+            })
+        }))
     }
 
     async fn owned_integrations(

@@ -227,7 +227,9 @@ impl Config {
             .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_SHARED_SOURCES"))?
             .unwrap_or_default();
         if shared_sources.iter().any(|(host, shared)| {
-            !valid_community_host(host) || shared.agents.is_empty() || shared.admins.is_empty()
+            !management_origins.values().any(|managed| managed == host)
+                || shared.agents.is_empty()
+                || shared.admins.is_empty()
         }) {
             return Err(ConfigError::Invalid("BUZZ_WEBHOOK_SHARED_SOURCES"));
         }
@@ -398,11 +400,15 @@ mod tests {
     }
 
     #[test]
-    fn shared_sources_are_keyed_by_community_and_need_agents_and_admins() {
+    fn shared_sources_name_managed_communities_with_agents_and_admins() {
         let key = "BUZZ_WEBHOOK_SHARED_SOURCES";
         let agent = Keys::generate().public_key();
         let admin = Keys::generate().public_key();
         let mut env = base();
+        env.insert(
+            "BUZZ_WEBHOOK_MANAGEMENT_ORIGINS".into(),
+            serde_json::json!({"https://gateway.example.org": "acme.example.org"}).to_string(),
+        );
         env.insert(
             key.into(),
             serde_json::json!({"acme.example.org": {"agents": [agent], "admins": [admin.to_bech32().unwrap()]}})
@@ -417,7 +423,7 @@ mod tests {
             }
         );
         for bad in [
-            serde_json::json!({"Acme.example.org": {"agents": [agent], "admins": [admin]}}),
+            serde_json::json!({"other.example.org": {"agents": [agent], "admins": [admin]}}),
             serde_json::json!({"acme.example.org": {"agents": [], "admins": [admin]}}),
             serde_json::json!({"acme.example.org": {"agents": [agent]}}),
             serde_json::json!({"acme.example.org": {"agents": ["not-a-key"], "admins": [admin]}}),

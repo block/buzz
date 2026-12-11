@@ -291,7 +291,7 @@ async fn list_current(
         after = candidates.last().map(|entry| entry.id);
         let verified = stream::iter(candidates)
             .map(|entry| async move {
-                match verify_source(request, entry.source_agent).await {
+                match verify_source(request, entry.source_agent, Some(request.owner)).await {
                     Ok(_) => Ok(Some(entry)),
                     Err(Reject::NotIntegrationOwner | Reject::InvalidSourceProfile) => Ok(None),
                     Err(err) => Err(err),
@@ -410,7 +410,7 @@ async fn create(
     {
         return invalid();
     }
-    let binding = match verify_source(&user, request.source_agent).await {
+    let binding = match verify_source(&user, request.source_agent, None).await {
         Ok(binding) => binding,
         Err(err) => return err.into_response(),
     };
@@ -452,7 +452,12 @@ async fn create(
     .await
 }
 
-async fn verify_source(user: &UserRequest<'_>, agent: PublicKey) -> Result<VerifiedOwner, Reject> {
+/// `registered` is the owner already recorded for an existing integration.
+async fn verify_source(
+    user: &UserRequest<'_>,
+    agent: PublicKey,
+    registered: Option<PublicKey>,
+) -> Result<VerifiedOwner, Reject> {
     let query = Url::parse(&format!(
         "{}/query",
         user.management.relay_scheme.origin(user.community, false)
@@ -463,11 +468,12 @@ async fn verify_source(user: &UserRequest<'_>, agent: PublicKey) -> Result<Verif
         .current_profile(&query, agent)
         .await
         .map_err(|_| Reject::OwnershipUnavailable)?;
-    // An operator-listed admin manages a shared agent without owning it. The
-    // caller is still recorded as the registration's owner.
-    let shared = user
-        .management
-        .shared_admin(user.community, agent, user.owner);
+    // An operator-listed admin registers a shared agent without owning it and is
+    // recorded as its owner. Other listed admins cannot take the registration over.
+    let shared = registered.is_none_or(|owner| owner == user.owner)
+        && user
+            .management
+            .shared_admin(user.community, agent, user.owner);
     let Some(profile) = profile.filter(|p| {
         individual_owner(p, agent, user.timestamp) == Some(user.owner)
             || (shared && agent_profile(p, agent))
@@ -494,13 +500,13 @@ async fn verify_bound_source(
     id: Uuid,
     user: &UserRequest<'_>,
 ) -> Result<VerifiedOwner, Reject> {
-    let agent = state
+    let bound = state
         .store
-        .individual_source_agent(id, user.community)
+        .individual_binding(id, user.community)
         .await
         .map_err(Reject::Store)?
         .ok_or(Reject::NotFound)?;
-    verify_source(user, agent).await
+    verify_source(user, bound.agent, Some(bound.owner)).await
 }
 
 /// An owner edit resolves the source agent from the community-scoped binding and
