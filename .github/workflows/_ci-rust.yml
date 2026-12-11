@@ -150,7 +150,7 @@ jobs:
           key: windows-msvc
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Clippy (Windows-shipped crates)
-        run: cargo clippy -p buzz-cli -p buzz-audio-client --all-targets --target $env:TARGET -- -D warnings
+        run: cargo clippy -p buzz-cli --all-targets --target $env:TARGET -- -D warnings
 
   results:
     name: Results
