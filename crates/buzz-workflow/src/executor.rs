@@ -101,7 +101,7 @@ pub fn resolve_template(
             }
         };
 
-        let expr = remaining[..end].trim();
+        let expr = &remaining[..end];
         remaining = &remaining[end + 2..];
 
         // Split on `|` to extract filters.
@@ -1645,8 +1645,13 @@ mod tests {
     #[test]
     fn resolve_unknown_variable_left_literal() {
         let ctx = make_trigger();
-        let out = resolve_template("{{unknown.var}}", &ctx, &HashMap::new()).unwrap();
-        assert_eq!(out, "{{unknown.var}}");
+        let out = resolve_template(
+            "{{ trigger.emoji | truncate(2) }} {{  unknown.var | truncate(2)  }}",
+            &ctx,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(out, "fi {{  unknown.var | truncate(2)  }}");
     }
 
     #[test]
