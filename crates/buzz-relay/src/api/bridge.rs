@@ -2756,6 +2756,22 @@ async fn count_member_events(
 
     let mut total: u64 = 0;
     for (raw, filter) in raw.iter().zip(&filters) {
+        if let Some(channel) =
+            crate::handlers::count::self_membership_channel(filter, &authed_pubkey_hex)
+        {
+            let n = crate::handlers::count::self_membership_count(
+                state,
+                tenant.community(),
+                channel,
+                &pubkey_bytes,
+            )
+            .await
+            .map_err(|e| internal_error(&format!("self membership lookup: {e}")))?;
+            if n > 0 {
+                total += n;
+                continue;
+            }
+        }
         let accessible_channels = crate::handlers::system_channels::filter_channel_scope(
             filter,
             &accessible_channels,

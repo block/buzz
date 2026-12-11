@@ -5436,6 +5436,47 @@ async fn test_nip29_writer_role_wire_private_channel() {
         );
     }
 
+    // A writer may count its own entry in the member list, and nothing more,
+    // so an integration can check its membership before it posts. The list
+    // itself stays unreadable, and so does anyone else's entry.
+    let d = SingleLetterTag::lowercase(Alphabet::D);
+    let p = SingleLetterTag::lowercase(Alphabet::P);
+    let own_entry = |keys: &Keys| {
+        Filter::new()
+            .kind(Kind::Custom(39002))
+            .custom_tag(d, channel_id.as_str())
+            .custom_tag(p, keys.public_key().to_hex())
+    };
+    assert_eq!(
+        count_filter_lenient(&url, &writer, own_entry(&writer)).await,
+        1,
+        "a writer counts its own entry over COUNT"
+    );
+    let body = serde_json::json!([own_entry(&writer)]).to_string();
+    let response = invite_post(&writer, "/count", &body).await;
+    assert!(response.status().is_success(), "{}", response.status());
+    let counted: serde_json::Value = response.json().await.expect("count body");
+    assert_eq!(
+        counted["count"], 1,
+        "a writer counts its own entry over /count"
+    );
+    assert!(
+        read_filter_lenient(&url, &writer, own_entry(&writer))
+            .await
+            .is_empty(),
+        "a writer still cannot read its own entry"
+    );
+    assert_eq!(
+        count_filter_lenient(&url, &writer, own_entry(&member)).await,
+        0,
+        "a writer cannot count someone else's entry"
+    );
+    assert_eq!(
+        count_filter_lenient(&url, &other, own_entry(&other)).await,
+        0,
+        "a non-member counts no entry of its own"
+    );
+
     // Live fan-out: a writer receives nothing the channel says afterwards.
     // Demoting a member closes its open subscription.
     let demoted = Keys::generate();
@@ -5572,6 +5613,18 @@ async fn test_nip29_writer_role_wire_private_channel() {
     );
     let (accepted, _) = post_ws(&url, &channel_id, &writer, "after leaving").await;
     assert!(!accepted, "a writer that left must not post");
+    let own_entry = Filter::new()
+        .kind(Kind::Custom(39002))
+        .custom_tag(SingleLetterTag::lowercase(Alphabet::D), channel_id.as_str())
+        .custom_tag(
+            SingleLetterTag::lowercase(Alphabet::P),
+            writer.public_key().to_hex(),
+        );
+    assert_eq!(
+        count_filter_lenient(&url, &writer, own_entry).await,
+        0,
+        "a writer that left no longer counts its own entry"
+    );
 }
 
 /// In an open channel a writer reads what any non-member reads and keeps the
