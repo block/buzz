@@ -697,6 +697,8 @@ pub enum ForwardOutcome {
         event_id: Option<String>,
         error: String,
         next_attempt_at: DateTime<Utc>,
+        /// Use a fresh join ID on the next try after confirming an accepted join did not take effect.
+        renew_join: bool,
     },
     /// The relay would now refuse `signed_at` as too old, and holds no event
     /// an earlier attempt sent. The row stays queued, due now, and its next
