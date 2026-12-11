@@ -239,7 +239,30 @@ async fn apply_command(
         SourceCommand::Coverage {
             generation,
             complete,
-        } => set_coverage(tx, scope, current, (generation, complete)).await,
+        } => {
+            if current.coverage_generation != generation {
+                return Ok(false);
+            }
+            if complete && scope.epoch != Some(current.admission_epoch) {
+                return Ok(false);
+            }
+            // Opening reconciliation under a new epoch invalidates old coverage commands and proofs.
+            let epoch = scope.epoch.unwrap_or(current.admission_epoch);
+            if (current.complete, current.admission_epoch) != (complete, epoch) {
+                sqlx::query(
+                    "UPDATE artifact_source_scopes SET complete=$3,admission_epoch=$4,generation=generation+1,
+                       coverage_generation=coverage_generation+1
+                     WHERE community_id=$1 AND scope_id=$2",
+                )
+                .bind(scope.community.as_uuid())
+                .bind(scope.id)
+                .bind(complete)
+                .bind(epoch)
+                .execute(tx.conn())
+                .await?;
+            }
+            Ok(true)
+        }
         SourceCommand::Reserve(reservation) => reserve(tx, scope, current, reservation).await,
         SourceCommand::Release(operation) => {
             let update = sqlx::query(
@@ -255,37 +278,6 @@ async fn apply_command(
         }
         SourceCommand::Enroll { .. } => Ok(false),
     }
-}
-
-async fn set_coverage(
-    tx: &mut CommunityTx,
-    scope: SourceScope,
-    current: ScopeState,
-    (generation, complete): (i64, bool),
-) -> Result<bool> {
-    if current.coverage_generation != generation {
-        return Ok(false);
-    }
-    if complete && scope.epoch != Some(current.admission_epoch) {
-        return Ok(false);
-    }
-    // The first coverage command after a rollback must open reconciliation.
-    // Changing the epoch invalidates both cached coverage commands and proofs.
-    let epoch = scope.epoch.unwrap_or(current.admission_epoch);
-    if (current.complete, current.admission_epoch) != (complete, epoch) {
-        sqlx::query(
-            "UPDATE artifact_source_scopes SET complete=$3,admission_epoch=$4,generation=generation+1,
-               coverage_generation=coverage_generation+1
-             WHERE community_id=$1 AND scope_id=$2",
-        )
-        .bind(scope.community.as_uuid())
-        .bind(scope.id)
-        .bind(complete)
-        .bind(epoch)
-        .execute(tx.conn())
-        .await?;
-    }
-    Ok(true)
 }
 
 async fn load_operation(

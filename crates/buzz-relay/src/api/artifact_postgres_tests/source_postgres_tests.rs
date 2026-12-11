@@ -465,10 +465,10 @@ async fn artifact_source_interrupted_inventory_requires_a_new_complete_read() {
     }))
     .await;
     assert!(interrupted.iter().all(Result::is_err));
-    assert_eq!(
-        f.inventory().await,
-        json!({"rows":[],"coverage":"incomplete"})
-    );
+    let refused = tokio::time::timeout(std::time::Duration::from_millis(300), f.inventory())
+        .await
+        .expect("the work limit must refuse immediately while the table is locked");
+    assert_eq!(refused, json!({"rows":[],"coverage":"incomplete"}));
     blocker.rollback().await.unwrap();
 
     tokio::time::timeout(std::time::Duration::from_secs(3), async {

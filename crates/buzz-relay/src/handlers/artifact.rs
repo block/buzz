@@ -1,7 +1,7 @@
 //! NIP-AR lifecycle entry point.
 use super::ingest::{IngestAuth, IngestError, IngestResult};
 use crate::state::AppState;
-use buzz_core::artifact::ArtifactOp;
+use buzz_core::artifact::{ArtifactEnvelope, ArtifactOp};
 use buzz_core::{StoredEvent, TenantContext};
 use buzz_db::artifact::{ArtifactOutcome, ArtifactWrite};
 use buzz_db::Scope;
@@ -30,24 +30,7 @@ pub(crate) async fn accept(
         ));
     }
     verify_revision_auth(event)?;
-    let source = if env.op == ArtifactOp::Move {
-        let source = state
-            .db
-            .artifact_home(Scope::Community(tenant.community()), env.id)
-            .await
-            .map_err(|e| IngestError::Internal(format!("artifact storage: {e}")))?
-            .ok_or_else(head_unavailable)?;
-        // A source the sender cannot write answers like a missing artifact.
-        super::ingest::check_channel_write(tenant, state, auth, source)
-            .await
-            .map_err(|e| match e {
-                IngestError::Internal(_) => e,
-                _ => head_unavailable(),
-            })?;
-        Some(source)
-    } else {
-        None
-    };
+    let source = authorize_move_source(state, tenant, auth, &env).await?;
     let outcome = state
         .db
         .accept_artifact(
@@ -81,6 +64,31 @@ pub(crate) async fn accept(
         accepted: true,
         message: String::new(),
     })
+}
+
+async fn authorize_move_source(
+    state: &AppState,
+    tenant: &TenantContext,
+    auth: &IngestAuth,
+    env: &ArtifactEnvelope,
+) -> Result<Option<uuid::Uuid>, IngestError> {
+    if env.op != ArtifactOp::Move {
+        return Ok(None);
+    }
+    let source = state
+        .db
+        .artifact_home(Scope::Community(tenant.community()), env.id)
+        .await
+        .map_err(|e| IngestError::Internal(format!("artifact storage: {e}")))?
+        .ok_or_else(head_unavailable)?;
+    // A source the sender cannot write answers like a missing artifact.
+    super::ingest::check_channel_write(tenant, state, auth, source)
+        .await
+        .map_err(|e| match e {
+            IngestError::Internal(_) => e,
+            _ => head_unavailable(),
+        })?;
+    Ok(Some(source))
 }
 
 fn head_unavailable() -> IngestError {
