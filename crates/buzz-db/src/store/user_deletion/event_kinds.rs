@@ -116,10 +116,14 @@ pub const NOT_DELETED: &[i32] = &[
     45010, 1059,
 ];
 
-/// Kinds users can publish that are kept outside `events`: reports go to
-/// `moderation_reports`, and product feedback to `product_feedback`, which
-/// account cleanup deletes.
-pub const STORED_ELSEWHERE: &[i32] = &[1984, 42000];
+/// Kinds users can publish that the relay handles outside `events`.
+pub const STORED_ELSEWHERE: &[i32] = &[
+    // Reports and product feedback have dedicated moderation and feedback tables.
+    1984, 42000,
+    // Source admission stores scope, binding and operation state. Community
+    // deletion purges that state. The signed command itself is transient.
+    45012,
+];
 
 /// Ephemeral kinds (NIP-01: 20000–29999). The relay never stores them.
 pub const NOT_STORED: &[i32] = &[
