@@ -368,6 +368,49 @@ NIP-AB does not provide a mechanism for _target_ to reject a `custom` payload ba
 
 For `nsec` payloads using [NIP-49](49.md) `ncryptsec` format, clients SHOULD set `KEY_SECURITY_BYTE = 0x02` (client does not track provenance) unless the client can positively assert the key has never been handled insecurely, in which case `0x01` MAY be used.
 
+### Remote-Agent Payload
+
+A `custom` payload that hands a batch of agent identities from the owner's app (_source_) to a server that runs them (_target_). The owner creates each agent key on _source_, signs its [NIP-OA](NIP-OA.md) `auth` tag, and sends both to _target_, which then connects to the relay as each agent.
+
+The `payload` string is this JSON object:
+
+```jsonc
+{
+  "app": "xyz.block.buzz.remote-agents",
+  "version": 1,
+  "agents": [
+    {
+      "pubkey": "<agent pubkey, 64-char lowercase hex>",
+      "nsec": "<agent private key, nsec1... bech32>",
+      "auth": ["auth", "<owner-pubkey-hex>", "<conditions>", "<sig-hex>"],
+      "name": "<display name>",
+      "tool": "<harness type key>"
+    }
+  ]
+}
+```
+
+| Field | Rule |
+|-------|------|
+| `app` | Exactly `xyz.block.buzz.remote-agents`. |
+| `version` | `1`. _target_ MUST reject any other value. |
+| `agents` | An array of 1 to 10 entries. |
+| `pubkey` | The agent's public key. No two entries share one. |
+| `nsec` | The agent's private key. It MUST derive `pubkey`. |
+| `auth` | A NIP-OA `auth` tag for `pubkey`, as a JSON array. Every entry's tag is signed by the same owner. |
+| `name` | 1 to 64 bytes of UTF-8 with no control characters. |
+| `tool` | One of `buzz.goose/goose`, `buzz.codex/codex` or `buzz.claude-code/claude-code`. |
+
+Every field is required, and _target_ MUST reject an object with a field this section does not define, at either level. The decrypted plaintext of the `payload` message MUST NOT exceed 8,192 bytes. Ten entries with empty `conditions` take about 5,200 bytes; _source_ MUST NOT send a batch over the cap, and _target_ MUST reject one. An 8,192-byte plaintext encrypts to an event of about 11.5 KiB, so a pairing relay carrying this payload MUST accept messages of at least 16 KiB.
+
+**Ordering.** _source_ creates the keys and signs the tags only after both users have confirmed the SAS (Step 3), then sends them in one `payload` message.
+
+**All or nothing.** NIP-AB carries one payload and ends with one `complete`, so a batch succeeds or fails as a whole. _target_ checks every entry before it stores anything: the rules above, that the NIP-OA signature is valid, and any local policy (for example, that the owner matches the owner of the agents it already runs, or that no `pubkey` is already present). If any check fails, or storing any entry fails, _target_ removes every entry of the batch it stored and sends `complete` with `success: false`. Otherwise it sends `complete` with `success: true`.
+
+**Result.** On `success: true`, _source_ may publish the agents' listings and configuration. On `success: false`, no agent of the batch exists on _target_. If no `complete` arrives, _source_ cannot know the outcome, and SHOULD tell the user to check _target_ rather than assume either result.
+
+**Key handling.** _source_ MUST NOT persist any `nsec` and MUST erase every key it created on every outcome: success, failure, abort or timeout. _target_ holds the only copy and stores it in secure storage (see §Secure Storage).
+
 ### Step 5: Completion
 
 _target_ decrypts the payload, imports the secret into secure storage, and SHOULD publish a `complete` event:
@@ -610,7 +653,7 @@ An independent security audit of this protocol is planned. Until an audit is com
 
 ## Formal Verification
 
-A Tamarin model of the protocol lives at [NIP-AB.spthy](NIP-AB.spthy). The model focuses on the security-critical core of the protocol:
+A Tamarin model of the protocol lives at [NIP-AB.spthy](../../crates/buzz-core/src/pairing/NIP-AB.spthy). The model focuses on the security-critical core of the protocol:
 
 - QR distribution of `session_secret` and `source_ephemeral_pubkey`
 - `offer` authentication via possession of the QR secret

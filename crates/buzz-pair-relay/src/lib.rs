@@ -64,9 +64,10 @@ pub(crate) const CONN_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONNS: u32 = 128;
 const CHANNEL_CAP: usize = 4;
 const KIND_PAIR: u64 = 24134;
-/// Max WebSocket frame/message size. NIP-AB handshake payloads are small
-/// (ephemeral pubkeys + encrypted session data), well under 4 KiB.
-const MAX_FRAME: usize = 4096;
+/// Max WebSocket frame/message size. Handshake messages are small; the
+/// largest message is a NIP-AB remote-agent payload of up to 10 agents,
+/// whose 8 KiB plaintext cap encrypts to about 11.5 KiB on the wire.
+const MAX_FRAME: usize = 16 * 1024;
 const RATE_WINDOW: Duration = Duration::from_secs(10);
 const RATE_MSG_MAX: u32 = 20;
 const RATE_EVENT_MAX: u32 = 10;
