@@ -20,7 +20,7 @@ A provider value wins when it passes the setting's check, then the env var, then
 | `BUZZ_SEARCH_INDEXER_ENABLED` (legacy alias `BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_INDEXER_ENABLED`) | `buzz.relay.search.indexer-enabled` | Process | bool | `true` | false pauses all search indexing; the outbox keeps its rows. |
 | `BUZZ_RATE_LIMIT_HUMAN_MESSAGES_PER_MIN` | `buzz.relay.rate-limits.human-messages-per-min` | Community | positive integer | `60` | Messages per minute per human pubkey. |
 | `BUZZ_RATE_LIMIT_AGENT_STANDARD_MESSAGES_PER_MIN` | `buzz.relay.rate-limits.agent-standard-messages-per-min` | Community | positive integer | `120` | Messages per minute per standard agent. |
-| `BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC` | `buzz.relay.rate-limits.human-ws-events-per-sec` | Community | positive integer | `10` | WebSocket events per second for each pubkey (humans and agents) in a community, shared across its connections; enforced as 5x this value per 5-second window. |
+| `BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC` | `buzz.relay.rate-limits.human-ws-events-per-sec` | Community | positive integer | `10` | WebSocket events per second for each pubkey (humans and agents) in a community, shared across its connections; enforced as 5x this value per fixed 5-second window. |
 | `BUZZ_RATE_LIMIT_HUMAN_API_CALLS_PER_MIN` | `buzz.relay.rate-limits.human-api-calls-per-min` | Community | positive integer | `300` | REST API calls per minute for each pubkey (humans and agents) in a community. |
 | `BUZZ_RATE_LIMIT_GIF_SEARCHES_PER_MIN` | `buzz.relay.rate-limits.gif-searches-per-min` | Community | positive integer | `30` | GIF searches per minute per pubkey. |
 
