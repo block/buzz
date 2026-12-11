@@ -30,7 +30,8 @@ async fn tier(
 /// An operator sets an agent's tier on one relay instance, and every instance
 /// then reads it and applies its limit.
 /// Mutation: let a moderator set tiers → RED (403 expected). Store the tier
-/// per instance → RED (instance B still reads standard).
+/// per instance → RED (instance B still reads standard). Stop passing the PUT
+/// body to NIP-98 verification → RED (the swapped body sets the tier).
 #[tokio::test]
 #[ignore = "requires Postgres and Redis — runs in postgres-ci nextest lane"]
 async fn an_operator_sets_an_agents_rate_tier_for_every_relay_instance() {
@@ -108,6 +109,18 @@ async fn an_operator_sets_an_agents_rate_tier_for_every_relay_instance() {
         .await
         .0,
         StatusCode::NOT_FOUND
+    );
+    // The operator signs one body and the request carries another.
+    let signed = json!({"tier": "standard"}).to_string().into_bytes();
+    let (parts, _) =
+        signed_request(ADMIN_HOST, Method::PUT, &path, Some(&operator), signed).into_parts();
+    let swapped = axum::http::Request::from_parts(
+        parts,
+        axum::body::Body::from(json!({"tier": "platform"}).to_string()),
+    );
+    assert_eq!(
+        request_json(&app_a, swapped).await.0,
+        StatusCode::UNAUTHORIZED
     );
     assert_eq!(
         tier(&app_b, Method::GET, Some(&operator), &path, None).await,

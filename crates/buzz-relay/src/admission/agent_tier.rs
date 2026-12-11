@@ -24,9 +24,9 @@ pub(crate) enum AgentTier {
     /// The default tier: `agent_standard_messages_per_min`.
     #[default]
     Standard,
-    /// `agent_elevated_messages_per_min`.
+    /// `agent_elevated_messages_per_min`, floored at the standard limit.
     Elevated,
-    /// `agent_platform_messages_per_min`.
+    /// `agent_platform_messages_per_min`, floored at the elevated limit.
     Platform,
 }
 
@@ -46,11 +46,17 @@ impl AgentTier {
     }
 
     /// The tier's message limit per minute under `limits`.
+    ///
+    /// Each tier is floored at the tier below it, so the limits never descend
+    /// even when the configured values do. Standard is then always the lowest
+    /// limit, which keeps the standard fallback for an unreadable tier safe.
     pub(crate) fn messages_per_min(self, limits: &RateLimitConfig) -> u64 {
+        let standard = limits.agent_standard_messages_per_min;
+        let elevated = limits.agent_elevated_messages_per_min.max(standard);
         match self {
-            Self::Standard => limits.agent_standard_messages_per_min,
-            Self::Elevated => limits.agent_elevated_messages_per_min,
-            Self::Platform => limits.agent_platform_messages_per_min,
+            Self::Standard => standard,
+            Self::Elevated => elevated,
+            Self::Platform => limits.agent_platform_messages_per_min.max(elevated),
         }
     }
 }
@@ -93,17 +99,17 @@ pub(crate) async fn set(
 
 /// The message limit per minute for the agent `pubkey`.
 ///
-/// If the tier cannot be read, the agent gets the standard limit: the lowest
-/// agent limit, never a higher one.
+/// If the tier cannot be read, the agent gets the standard limit. That is the
+/// lowest agent limit (see [`AgentTier::messages_per_min`]), so a failed read
+/// never raises an agent's quota.
 pub(crate) async fn agent_messages_per_min(state: &AppState, pubkey: &PublicKey) -> u64 {
-    let limits = &state.auth.config().rate_limits;
-    match read(&state.redis_pool, pubkey).await {
-        Ok(tier) => tier.messages_per_min(limits),
-        Err(error) => {
+    let tier = read(&state.redis_pool, pubkey)
+        .await
+        .unwrap_or_else(|error| {
             tracing::warn!(%error, "agent rate tier unavailable; using the standard tier");
-            limits.agent_standard_messages_per_min
-        }
-    }
+            AgentTier::Standard
+        });
+    tier.messages_per_min(&state.auth.config().rate_limits)
 }
 
 #[cfg(test)]
@@ -137,6 +143,30 @@ mod tests {
         assert_eq!(AgentTier::Standard.messages_per_min(&limits), 1);
         assert_eq!(AgentTier::Elevated.messages_per_min(&limits), 2);
         assert_eq!(AgentTier::Platform.messages_per_min(&limits), 3);
+    }
+
+    /// Mutation: return each configured limit raw → RED (elevated and
+    /// platform fall below standard, so the standard fallback would raise them).
+    #[test]
+    fn out_of_order_limits_are_floored_at_the_tier_below() {
+        let limits = RateLimitConfig {
+            agent_standard_messages_per_min: 400,
+            agent_elevated_messages_per_min: 300,
+            agent_platform_messages_per_min: 200,
+            ..RateLimitConfig::default()
+        };
+        assert_eq!(AgentTier::Standard.messages_per_min(&limits), 400);
+        assert_eq!(AgentTier::Elevated.messages_per_min(&limits), 400);
+        assert_eq!(AgentTier::Platform.messages_per_min(&limits), 400);
+
+        let limits = RateLimitConfig {
+            agent_standard_messages_per_min: 10,
+            agent_elevated_messages_per_min: 50,
+            agent_platform_messages_per_min: 20,
+            ..RateLimitConfig::default()
+        };
+        assert_eq!(AgentTier::Elevated.messages_per_min(&limits), 50);
+        assert_eq!(AgentTier::Platform.messages_per_min(&limits), 50);
     }
 
     #[test]
@@ -184,13 +214,21 @@ mod tests {
             .unwrap();
         assert!(read(&redis, &pubkey).await.is_err());
 
-        let mut state = (*crate::state::tests::test_state().await).clone();
+        // Standard configured above elevated: the fallback must not raise an
+        // elevated agent whose stored tier became unreadable.
+        let mut config = crate::config::Config::for_test();
+        config.redis_url = "redis://127.0.0.1:1".to_string();
+        config.auth.rate_limits.agent_standard_messages_per_min = 400;
+        config.auth.rate_limits.agent_elevated_messages_per_min = 300;
+        let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
+        let mut state = (*crate::state::tests::build_test_state(config, pool).await).clone();
         state.redis_pool = redis.clone();
+        let fallback = agent_messages_per_min(&state, &pubkey).await;
         let limits = &state.auth.config().rate_limits;
-        assert_eq!(
-            agent_messages_per_min(&state, &pubkey).await,
-            limits.agent_standard_messages_per_min
-        );
+        assert_eq!(fallback, 400);
+        for tier in [AgentTier::Elevated, AgentTier::Platform] {
+            assert!(fallback <= tier.messages_per_min(limits));
+        }
         set(&redis, &pubkey, AgentTier::Standard).await.unwrap();
     }
 }
