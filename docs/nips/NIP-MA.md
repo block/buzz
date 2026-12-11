@@ -205,7 +205,9 @@ anything else in the channel unless its own list makes it a member.
 
 - While a channel is archived, the relay stores no new requests and
   accepts no decisions, and pending requests stay pending. It still accepts
-  new lists, so the authority can always remove someone.
+  a new list that only removes people or keeps them as they are, so the
+  authority can always remove someone. A list that adds someone or changes
+  a role waits until the channel is unarchived.
 - When a channel is deleted, its pending requests go with it, and the relay
   stops serving its list.
 
@@ -227,7 +229,10 @@ them**.
 | `9001` remove user | Applied | Stored as pending |
 | `9022` leave | Applied | Stored as pending |
 
-Before storing a request, the relay applies the checks it would apply to the
+When it stores a kind:9000 that names someone without a role, the relay
+records the role that person would get (the channel's `join_role` at that
+moment), so a later settings change can't change what the request asked
+for. Before storing a request, the relay applies the checks it would apply to the
 same event in any channel (for example, `admin_adds` still limits who can
 send a kind:9000). A request that would fail those checks is rejected as it
 is today. A request that passes is stored, and the relay answers `OK` true
@@ -247,7 +252,8 @@ community can read them in an open channel, and only members can read them
 in a private one. The requester can always read their own.
 
 A request is settled by the authority's kind:9023 decision, or withdrawn
-by the requester with a NIP-09 kind:5. A request stays pending until one of
+by the requester with a NIP-09 kind:5. Nobody else can remove a pending
+request: the relay refuses a kind:9005 that targets one. A request stays pending until one of
 those happens; a client never guesses from timestamps whether a list
 "reflects" a request.
 
@@ -285,10 +291,11 @@ way to ask, not the only way in.
 A relay MUST reject a kind:9023 that isn't signed by the channel's
 membership authority, whose `e` doesn't name a pending request in that
 channel, or whose `p` tags don't match the request's targets. When anything
-is approved, it MUST also reject one whose `a` doesn't name, by event id, a
-list it has accepted for the channel that carries every approved change: the
-person present at the requested role for an add or join, absent for a
-removal or leave.
+is approved, it MUST also reject one whose `a` doesn't name, by event id,
+the channel's current list (the newest it has accepted, not an older one),
+or whose list doesn't carry every approved change: the
+person present at the requested role for an add, present at any role for a
+join, and absent for a removal or leave.
 
 The requester and every target can always read a decision that names them,
 even after it removes them from a private channel.
