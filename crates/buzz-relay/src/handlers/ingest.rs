@@ -3530,11 +3530,11 @@ async fn ingest_event_in_mode(
             }
         }
 
-        // Metadata edits and Solo member role changes decide the
-        // archive state under the channel row lock, after its duplicate
-        // check, so a resend that races the first commit is a duplicate.
-        let checks_archive_in_write =
-            matches!(kind_u32, KIND_NIP29_EDIT_METADATA | KIND_SOLO_MEMBER_ROLE);
+        // Kinds in `archive_gate_exempt` are not decided here: 9002/9050
+        // decide the archive state under the channel row lock after the
+        // duplicate check, and 9008 must reach its owner check so an archived
+        // channel can be deleted. Every other kind stays refused while archived.
+        let checks_archive_in_write = crate::handlers::side_effects::archive_gate_exempt(kind_u32);
 
         // A member may still leave an archived channel by themselves.
         let is_self_departure = crate::handlers::side_effects::is_self_departure(&event);

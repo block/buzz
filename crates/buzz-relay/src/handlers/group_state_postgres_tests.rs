@@ -1737,3 +1737,83 @@ async fn a_relay_operator_may_not_rename_an_unlisted_channel() {
         assert_eq!(after.name, before.name, "{label}");
     }
 }
+
+/// BUZZ-070 R2: archiving keeps the channel read-only for ordinary conversation
+/// and membership writes. Both gates stay closed for every non-exempt kind:
+/// a `9` post is refused by the generic write gate, and a `9001` removal is
+/// refused by `validate_admin_event`'s archive check before its target logic.
+/// Mutation: widen the exempt set beyond `{9002, 9050, 9008}`, or drop an
+/// archive check -> RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_archived_channel_still_refuses_a_post_and_a_membership_write() {
+    let state = state().await;
+    let tenant = community(&state, "group-state-archived-refusal").await;
+    let owner = Keys::generate();
+    let member = Keys::generate();
+    let channel_id = create_channel(
+        &state,
+        &tenant,
+        &owner,
+        &[&["p", &member.public_key().to_hex()]],
+    )
+    .await;
+    state
+        .db
+        .archive_channel(buzz_db::Scope::Channel(tenant.community(), channel_id))
+        .await
+        .expect("archive");
+
+    let post = EventBuilder::new(Kind::Custom(9), "refused on an archived channel")
+        .tags([Tag::parse(["h", &channel_id.to_string()]).unwrap()])
+        .sign_with_keys(&member)
+        .expect("sign post");
+    match ingest_event(&state, &tenant, post, http_auth(&member)).await {
+        Err(IngestError::Rejected(message)) => {
+            assert_eq!(message, "invalid: channel is archived")
+        }
+        Err(other) => panic!("post: expected the archive refusal, got {other:?}"),
+        Ok(result) => panic!("post: expected a refusal, got {:?}", result.message),
+    }
+
+    let removal = EventBuilder::new(Kind::Custom(9001), "")
+        .tags([
+            Tag::parse(["h", &channel_id.to_string()]).unwrap(),
+            Tag::parse(["p", &member.public_key().to_hex()]).unwrap(),
+        ])
+        .sign_with_keys(&owner)
+        .expect("sign removal");
+    match ingest_event(&state, &tenant, removal, http_auth(&owner)).await {
+        Err(IngestError::Rejected(message)) => {
+            assert_eq!(message, "invalid: channel is archived")
+        }
+        Err(other) => panic!("membership write: expected the archive refusal, got {other:?}"),
+        Ok(result) => panic!(
+            "membership write: expected a refusal, got {:?}",
+            result.message
+        ),
+    }
+
+    let channel = state
+        .db
+        .get_channel(buzz_db::Scope::Channel(tenant.community(), channel_id))
+        .await
+        .expect("channel");
+    assert!(
+        channel.archived_at.is_some(),
+        "both refusals keep it archived"
+    );
+    assert_eq!(
+        state
+            .db
+            .get_member_role(
+                buzz_db::Scope::Channel(tenant.community(), channel_id),
+                &member.public_key().to_bytes()
+            )
+            .await
+            .expect("member role")
+            .as_deref(),
+        Some("member"),
+        "the refused removal leaves the member in place"
+    );
+}
