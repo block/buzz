@@ -131,6 +131,8 @@ pub mod workflow;
 
 /// NIP-AR artifact lifecycle and durable delivery.
 pub mod artifact;
+/// Owner-scoped source admission for NIP-AR artifacts.
+pub mod artifact_source;
 
 mod artifact_query;
 /// Timestamp-based incremental artifact reads.

@@ -1,4 +1,5 @@
 //! NIP-AR envelope validation; client-defined payloads and annotations are opaque.
+use crate::artifact_source;
 use nostr::Event;
 use uuid::Uuid;
 /// Maximum artifact tags, including the envelope.
@@ -76,6 +77,18 @@ pub fn event_id(value: &str) -> Result<Vec<u8>, &'static str> {
     }
     hex::decode(value).map_err(|_| "invalid event ID")
 }
+/// Whether a string is a canonical NIP-AR artifact type.
+pub fn valid_artifact_type(value: &str) -> bool {
+    value.len() <= 128
+        && value.contains('.')
+        && value.split('.').all(|c| {
+            !c.is_empty()
+                && c.as_bytes()[0].is_ascii_lowercase()
+                && c.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        })
+}
+
 /// Validate the complete envelope, leaving auth-tag verification to the relay.
 pub fn validate(event: &Event) -> Result<ArtifactEnvelope, &'static str> {
     if event.kind.as_u16() != 45010 {
@@ -84,7 +97,17 @@ pub fn validate(event: &Event) -> Result<ArtifactEnvelope, &'static str> {
     if event.tags.len() > MAX_TAGS {
         return Err("too many tags");
     }
-    let names = ["ar", "d", "h", "type", "title", "op", "root", "prev"];
+    let names = [
+        "ar",
+        "d",
+        "h",
+        "type",
+        "title",
+        "op",
+        "root",
+        "prev",
+        artifact_source::TAG,
+    ];
     let mut fields = std::collections::HashMap::new();
     let mut bytes = 0;
     for tag in event.tags.iter() {
@@ -122,15 +145,7 @@ pub fn validate(event: &Event) -> Result<ArtifactEnvelope, &'static str> {
     let id = canonical_uuid(field("d")?)?;
     let home = canonical_uuid(field("h")?)?;
     let artifact_type = field("type")?;
-    if artifact_type.len() > 128
-        || !artifact_type.contains('.')
-        || !artifact_type.split('.').all(|c| {
-            !c.is_empty()
-                && c.as_bytes()[0].is_ascii_lowercase()
-                && c.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-        })
-    {
+    if !valid_artifact_type(artifact_type) {
         return Err("invalid namespaced artifact type");
     }
     let op = ArtifactOp::parse(field("op")?).ok_or("invalid artifact operation")?;

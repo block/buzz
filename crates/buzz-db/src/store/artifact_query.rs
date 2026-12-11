@@ -147,13 +147,25 @@ fn rows_to_events(rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec<StoredEvent>> 
 /// Read-only: a plain writer-pool connection, labeled as the history read it
 /// is, so it neither takes community admission nor counts as an event write.
 /// The writer is always at least as fresh as every accepted change.
-async fn read_connection(db: &Db) -> Result<PoolConnection<Postgres>> {
+pub(super) async fn read_connection(db: &Db) -> Result<PoolConnection<Postgres>> {
     crate::observability::acquire_writer(
         &db.pool,
         crate::observability::WriterOperation::SubscriptionHistory,
     )
     .await
     .map_err(Into::into)
+}
+
+pub(super) async fn read_snapshot(db: &Db) -> Result<Transaction<'static, Postgres>> {
+    let connection = read_connection(db).await?;
+    let mut tx = sqlx::Transaction::begin(connection, None).await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout='2s'")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
 }
 
 /// Why a sync snapshot did not open.
@@ -393,14 +405,7 @@ impl Db {
         reader: &[u8],
     ) -> Result<std::result::Result<ArtifactSnapshot, SnapshotDenied>> {
         let (community, channels) = scope.channels_key()?;
-        let connection = read_connection(self).await?;
-        let mut tx = sqlx::Transaction::begin(connection, None).await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SET LOCAL statement_timeout='2s'")
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = read_snapshot(self).await?;
         let readable: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM channels c WHERE c.community_id=$1 AND c.id=ANY($2) AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS (SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id AND m.channel_id=c.id AND m.pubkey=$3 AND m.removed_at IS NULL AND m.role::text <> 'writer'))",
         )

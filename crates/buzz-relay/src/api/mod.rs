@@ -961,6 +961,7 @@ mod parse_query_tests {
 }
 
 mod artifact;
+pub(crate) mod artifact_source;
 pub(crate) mod artifact_sync;
 
 #[cfg(test)]

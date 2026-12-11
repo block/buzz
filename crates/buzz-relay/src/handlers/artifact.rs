@@ -18,6 +18,17 @@ pub(crate) async fn accept(
 ) -> Result<IngestResult, IngestError> {
     let env = buzz_core::artifact::validate(event)
         .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+    if auth.channel_ids().is_some()
+        && event.tags.iter().any(|tag| {
+            tag.as_slice()
+                .first()
+                .is_some_and(|name| name == buzz_core::artifact_source::TAG)
+        })
+    {
+        return Err(IngestError::AuthFailed(
+            "restricted: artifact source admission requires an unscoped credential".into(),
+        ));
+    }
     verify_revision_auth(event)?;
     let source = if env.op == ArtifactOp::Move {
         let source = state

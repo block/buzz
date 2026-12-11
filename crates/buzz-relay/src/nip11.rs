@@ -540,6 +540,7 @@ pub(crate) async fn nip11_document(
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;
     info.artifacts["incremental"] = crate::api::artifact_sync::capability();
     info.artifacts["summary"] = serde_json::json!({ "version": 1 });
+    info.artifacts["source"] = crate::api::artifact_source::capability();
     if let Some(tenant) = tenant.as_ref() {
         if let Some(profile) = crate::verified_profiles::discovery(state, tenant).await {
             if let Some(fi) = info.federated_identity.as_mut() {

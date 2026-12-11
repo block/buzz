@@ -672,6 +672,8 @@ pub const KIND_FORUM_POST: u32 = 45001;
 pub const KIND_ARTIFACT: u32 = 45010;
 /// Relay-authenticated artifact removal.
 pub const KIND_ARTIFACT_REMOVAL: u32 = 45011;
+/// Private, owner-signed NIP-AR source admission command.
+pub const KIND_ARTIFACT_SOURCE: u32 = 45012;
 /// A vote on a forum post.
 pub const KIND_FORUM_VOTE: u32 = 45002;
 /// A comment reply on a forum post.
@@ -874,6 +876,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_FORUM_POST,
     KIND_ARTIFACT,
     KIND_ARTIFACT_REMOVAL,
+    KIND_ARTIFACT_SOURCE,
     KIND_FORUM_VOTE,
     KIND_FORUM_COMMENT,
     KIND_WORKFLOW_TRIGGER,

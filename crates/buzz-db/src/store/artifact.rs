@@ -5,6 +5,7 @@
 //! compares the expected head.
 use crate::{Db, DbError, Result, Scope};
 use buzz_core::artifact::{ArtifactEnvelope, ArtifactOp};
+use buzz_core::artifact_source::Revision;
 use buzz_core::StoredEvent;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use sqlx::Row;
@@ -199,6 +200,17 @@ impl Db {
                     ));
                 }
             }
+        }
+        let admission = match Revision::decode(event, relay_keys) {
+            Ok(admission) => admission,
+            Err(reason) => return Ok(ArtifactOutcome::Rejected(reason)),
+        };
+        if !super::artifact_source::admit_revision(&mut tx, event.pubkey, env, admission.as_ref())
+            .await?
+        {
+            return Ok(ArtifactOutcome::Conflict(
+                super::artifact_source::UNAVAILABLE,
+            ));
         }
         sqlx::query(
             "INSERT INTO artifact_revisions (community_id,event_id,artifact_id,source_channel_id,modified_at) VALUES ($1,$2,$3,$4,clock_timestamp())",
