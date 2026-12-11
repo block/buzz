@@ -618,6 +618,64 @@ mod tests {
         bytes
     }
 
+    /// A 640x320 JPEG, red on its stored left half and blue on its right,
+    /// tagged with EXIF `orientation`.
+    fn jpeg_with_orientation(orientation: u8) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(640, 320, |x, _| {
+            image::Rgb(if x < 320 { [255, 0, 0] } else { [0, 0, 255] })
+        });
+        let mut jpeg = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        // APP1 Exif: little-endian TIFF with one IFD0 entry, Orientation
+        // (0x0112), a SHORT holding `orientation`, and no next IFD.
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+        exif.extend_from_slice(&[0x12, 0x01, 0x03, 0x00, 0x01, 0, 0, 0, orientation, 0, 0, 0]);
+        exif.extend_from_slice(&[0, 0, 0, 0]);
+        let mut tagged = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        tagged.extend_from_slice(&(exif.len() as u16 + 2).to_be_bytes());
+        tagged.extend_from_slice(&exif);
+        tagged.extend_from_slice(&jpeg[2..]);
+        tagged
+    }
+
+    #[test]
+    fn image_thumbnails_and_dimensions_follow_exif_orientation() {
+        // Orientation 6 turns the picture a quarter clockwise, so the stored
+        // left (red) edge is the top; 8 turns it counterclockwise, so blue is
+        // on top; 3 turns it half way, so blue is on the left.
+        for (orientation, dim, size, first, last) in [
+            (1, "640x320", (320, 160), "red", "blue"),
+            (3, "640x320", (320, 160), "blue", "red"),
+            (6, "320x640", (160, 320), "red", "blue"),
+            (8, "320x640", (160, 320), "blue", "red"),
+        ] {
+            let (meta, thumbs) = generate_image_metadata_sync(
+                &test_config(),
+                &"a".repeat(64),
+                &jpeg_with_orientation(orientation),
+                "image/jpeg",
+                "jpg",
+            )
+            .unwrap();
+            assert_eq!(meta.dim, dim, "orientation {orientation}");
+            let color = |pixel: &image::Rgb<u8>| if pixel[0] > pixel[2] { "red" } else { "blue" };
+            for thumb in thumbs.unwrap() {
+                let thumb = image::load_from_memory(&thumb).unwrap().to_rgb8();
+                let (width, height) = thumb.dimensions();
+                assert_eq!((width, height), size, "orientation {orientation}");
+                let edges = (
+                    color(thumb.get_pixel(0, 0)),
+                    color(thumb.get_pixel(width - 1, height - 1)),
+                );
+                assert_eq!(edges, (first, last), "orientation {orientation}");
+            }
+        }
+    }
+
     #[test]
     fn image_thumbnails_are_alpha_webp_and_jpeg() {
         for (format, mime, ext) in [

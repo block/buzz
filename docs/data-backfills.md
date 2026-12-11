@@ -137,11 +137,11 @@ One state machine governs automatic and manual execution:
 
 | State | Meaning | Next states |
 |---|---|---|
-| `pending` | Registered but not started; no bound exists. | `running` |
+| `pending` | Registered but not started; no bound exists. A failed start stays here during its retry backoff. | `running`, `validating`, `blocked`, `failed` |
 | `running` | Started and eligible for a worker claim, subject to retry backoff. | `paused`, `blocked`, `failed`, `validating` |
 | `paused` | Operator intent prevents claims and fences current work. | `running`, `validating` |
-| `blocked` | A prerequisite or data condition needs operator remediation. | `running`, `validating` |
-| `failed` | Execution exhausted bounded retries, or validation failed. | `running`, `validating` |
+| `blocked` | A prerequisite or data condition needs operator remediation. | `pending`, `running`, `validating` |
+| `failed` | Execution exhausted bounded retries, or validation failed. | `pending`, `running`, `validating` |
 | `validating` | Mutation reached the bound and is eligible for validation. | `paused`, `completed`, `failed`, `blocked` |
 | `completed` | Validation succeeded. This state is terminal. | none |
 
@@ -149,10 +149,10 @@ The supported operator actions are:
 
 | Action | Contract |
 |---|---|
-| `start` | From `pending`, atomically capture the upper bound and enter `running` before dispatching work. |
+| `start` | From `pending`, atomically capture the upper bound and enter `running` (or `validating` for an empty source set) before dispatching work. A failed capture is classified like an execution error: the row stays `pending` with backoff, or enters `blocked` or `failed`. |
 | `pause` | From `running` or `validating`, atomically enter `paused`, advance the generation, and invalidate the claim. |
 | `resume` | From `paused`, enter `running`, or `validating` when no admitted work remains. |
-| `retry` | From `blocked` or `failed`, enter `running`, or `validating` when no admitted work remains, at the existing bound and checkpoint. |
+| `retry` | From `blocked` or `failed`, enter `running`, or `validating` when no admitted work remains, at the existing bound and checkpoint. A row whose start failed has no bound and returns to `pending`, so its bound is captured at its first successful start. |
 | `validate` | For `pending`, return `current-state`. For any other row, use the read-only validation contract below. |
 
 Repeated `pause` and `resume` requests MUST converge on the requested state.
@@ -169,6 +169,9 @@ The engine MUST durably classify an execution error before reporting it as
 handled. Retryable errors remain `running` without a claim until bounded
 backoff permits another claim. Automatic retries MUST be bounded and
 end in a terminal `failed` or `blocked` disposition instead of a hot loop.
+A deferral is a refusal that ends on its own, such as a community whose
+deletion has write-fenced it: it waits the longest backoff and counts no
+attempt, so a slow deletion cannot fail the row.
 
 An unmet prerequisite or data invariant enters `blocked` with a bounded,
 actionable diagnostic. Exhausted execution errors enter `failed`. Validation
@@ -499,13 +502,51 @@ losing and stale commits are observed rather than inferred from timing.
 
 | Responsibility | Buzz component |
 |---|---|
-| Stable-ID registration, lifecycle, durable store, claims, fencing, checkpoints, retry, and validation | The new `buzz-backfill` crate owns the domain and persistence. |
-| Database and transaction primitives for atomic mutation and checkpoint progress | `buzz-db` provides narrow primitives. It does not own backfill records, policy, or orchestration, and it does not expose its connection pool. |
-| Discovery, automatic execution, configuration, startup ordering, and readiness | `buzz-relay` composes the engine with startup and serving coordination. |
+| Stable-ID registration, lifecycle, durable store, claims, fencing, checkpoints, retry, validation, and the definition contract | `buzz_db::backfill` in `buzz-db`. Only `buzz-db` may use SQLx (`scripts/check-sqlx-boundary.py`), so the store and every definition that runs SQL live there, beside the tables they repair. The store owns each step's transaction; definitions never commit and never see the connection pool. |
+| Discovery, automatic execution, configuration, startup ordering, and readiness | `buzz-relay` (`crates/buzz-relay/src/backfill.rs`) lists the definitions, starts automatic ones, runs one worker per process, and owns the readiness gate. |
 | Authorized reads, lifecycle actions, validation, audit, conflicts, and diagnostics | Relay deployment-admin interfaces expose the contract; tools use them instead of accessing tables. |
 | List, detail, progress, diagnostics, readiness, and controls | The desktop/admin client projects relay state and never stores another lifecycle. |
 
-This keeps the repository's focused-crate architecture: the relay orchestrates,
-the backfill crate owns its domain, and the database crate provides general
-transaction infrastructure. Backfill administration remains an operator admin
-concern; it does not add a Nostr event or NIP.
+This follows the repository's community-deletion split: `buzz-db` owns the
+durable record and its transactions, and the relay orchestrates. Backfill
+administration remains an operator admin concern; it does not add a Nostr
+event or NIP.
+
+### Relay configuration
+
+`BUZZ_AUTOMATIC_BACKFILLS` (default `false`) selects automatic mode. It is
+independent of `BUZZ_AUTO_MIGRATE`. Each definition declares whether it is
+automatic; a definition that ships with its prerequisite write path is not.
+In automatic mode the readiness probe answers `503 {"status":
+"backfills_incomplete"}` until every automatic definition is `completed`.
+Startup only registers definitions; the worker then starts automatic ones that
+are due, so a failing definition leaves a serving relay behind the closed gate.
+Workers run started work in both modes.
+
+### Writing a definition
+
+This section is non-normative.
+
+1. Implement `buzz_db::backfill::Backfill` in `buzz-db`, beside the tables
+   it repairs. Choose a stable ID such as `search.reindex.v1`. A later
+   change to the source set, ordering, mutation, or validation gets a new ID.
+2. `capture_bound` returns the greatest source position that exists now.
+   `run_batch` repairs positions after `batch.after` through at most
+   `batch.through`, up to `batch.limit` items, in order, and returns the
+   last position it covered. `validate` only reads, and checks every
+   position through the bound.
+3. Use a `Position` with a total, stable order: a compound key such as
+   `(created_at, id)` when the natural key is not unique.
+4. Call `BackfillTx::admit_community` for each community whose rows a batch
+   changes. `false` means the community is gone for good: skip its rows. A
+   community that is being deleted returns a retryable error: return it, so
+   the batch rolls back and runs again later.
+5. Make each batch idempotent. A batch that fails, times out, or loses its
+   claim rolls back and runs again.
+6. Add the definition to `buzz_relay::backfill::registrations()`. Set
+   `automatic: false` when it ships in the same release as its
+   prerequisite write path.
+
+Test the definition with the Postgres lane: batches stay bounded, rows past
+the bound are untouched, a rerun is a no-op, and validation fails when a row
+is left unrepaired.

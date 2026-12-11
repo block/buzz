@@ -1793,6 +1793,10 @@ pub struct AppState {
     pub audio_rooms: Arc<AudioRoomManager>,
     /// Set to `true` on SIGTERM — readiness probe returns 503.
     pub shutting_down: Arc<AtomicBool>,
+    /// `true` while a required automatic backfill is incomplete — readiness
+    /// probe returns 503. Set before the health listener binds and cleared
+    /// once by [`crate::backfill::Backfills`]; never set in manual mode.
+    pub backfills_incomplete: Arc<AtomicBool>,
     /// Cached shared-dependency evaluation behind the diagnostic `/_status`
     /// endpoint, owned by [`crate::readiness::run_dependency_sampler`]. Never
     /// consulted by a Kubernetes probe, and never evaluated by a request.
@@ -2164,6 +2168,7 @@ impl AppState {
             git_pack_cache,
             audio_rooms: Arc::new(AudioRoomManager::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            backfills_incomplete: Arc::new(AtomicBool::new(false)),
             dependency_diagnostics: Arc::new(crate::readiness::DependencyDiagnostics::default()),
             dependency_sampler_cancel: CancellationToken::new(),
             dependency_completion_publisher_cancel: CancellationToken::new(),
