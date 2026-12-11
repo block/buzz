@@ -122,8 +122,8 @@ pub(crate) async fn stage_channel_deleted(tx: &mut CommunityTx, channel: Uuid) -
         " UNION SELECT '30617:' || encode(pubkey, 'hex') || ':' || d_tag FROM events
            WHERE community_id = scoped.community_id AND kind = 30617 AND d_tag IS NOT NULL
              AND EXISTS (SELECT 1 FROM jsonb_array_elements(tags) tag
-               WHERE tag->>0 = 'buzz-channel' AND pg_input_is_valid(tag->>1, 'uuid')
-                 AND (tag->>1)::uuid = ",
+               WHERE tag->>0 = 'buzz-channel'
+                 AND CASE WHEN pg_input_is_valid(tag->>1, 'uuid') THEN (tag->>1)::uuid END = ",
     );
     q.push_bind(channel)
         .push(")) scope WHERE EXISTS (SELECT 1 FROM (");

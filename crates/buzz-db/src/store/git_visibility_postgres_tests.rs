@@ -340,6 +340,20 @@ async fn deleted_binding_replays(released: bool) {
             1
         );
     }
+    // An unrelated announcement whose malformed tag the delete must not cast.
+    let malformed = EventBuilder::new(Kind::Custom(30617), "")
+        .tags([
+            Tag::parse(["d", "malformed"]).unwrap(),
+            Tag::parse(["buzz-channel", "not-a-uuid"]).unwrap(),
+        ])
+        .sign_with_keys(&owner)
+        .unwrap();
+    assert!(
+        db.insert_event(Scope::Home(community), &malformed)
+            .await
+            .unwrap()
+            .1
+    );
     let issue = EventBuilder::new(Kind::Custom(1621), "Example issue")
         .tag(Tag::parse(["a", &repo.to_string()]).unwrap())
         .sign_with_keys(&owner)
@@ -380,11 +394,18 @@ async fn deleted_binding_replays(released: bool) {
         "repo": blake3::hash(repo.to_string().as_bytes()).to_hex().to_string(),
         "channel": null,
     });
-    assert!(
-        records.0.lock().unwrap().iter().any(|record| {
-            serde_json::from_str::<serde_json::Value>(record).unwrap()["action"] == unbound
-        }),
-        "the delete must trace bind {{channel: null}}"
+    let unbinds: Vec<serde_json::Value> = records
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|record| serde_json::from_str::<serde_json::Value>(record).unwrap()["action"].clone())
+        .filter(|action| action["type"] == "bind" && action["channel"].is_null())
+        .collect();
+    assert_eq!(
+        unbinds,
+        [unbound],
+        "the delete must trace exactly one bind {{channel: null}}"
     );
     let kinds = ["visibility", "bind", "stamp", "deliver", "pass"];
     let coverage = Coverage {
