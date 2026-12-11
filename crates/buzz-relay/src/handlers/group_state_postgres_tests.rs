@@ -84,7 +84,7 @@ pub(crate) async fn try_make_group(
     creator: &Keys,
     name: &str,
     members: &[&Keys],
-) -> Result<Uuid, String> {
+) -> Result<Uuid, IngestError> {
     let id = Uuid::new_v4();
     let mut tags = vec![
         Tag::parse(["h", &id.to_string()]).unwrap(),
@@ -98,11 +98,13 @@ pub(crate) async fn try_make_group(
         .tags(tags)
         .sign_with_keys(creator)
         .expect("sign 9007");
-    match ingest_event(state, tenant, event, http_auth(creator)).await {
-        Ok(result) if result.accepted => Ok(id),
-        Ok(result) => Err(result.message),
-        Err(error) => Err(format!("{error:?}")),
-    }
+    let result = ingest_event(state, tenant, event, http_auth(creator)).await?;
+    assert!(
+        result.accepted,
+        "kind:9007 not accepted: {}",
+        result.message
+    );
+    Ok(id)
 }
 
 /// [`try_make_group`] with a fresh name, which must succeed.
@@ -295,13 +297,14 @@ async fn creator_tag_survives_ownership_transfer() {
 }
 
 /// Ingest a kind:9002 that `keys` signs for `channel_id` with `tags`.
-pub(crate) async fn edit_channel(
+/// `Err` is ingest's refusal.
+pub(crate) async fn try_edit_channel(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     keys: &Keys,
     channel_id: Uuid,
     tags: &[&[&str]],
-) -> Result<(), String> {
+) -> Result<(), IngestError> {
     let mut built = vec![Tag::parse(["h", &channel_id.to_string()]).unwrap()];
     for tag in tags {
         built.push(Tag::parse(tag.iter().copied()).unwrap());
@@ -310,11 +313,26 @@ pub(crate) async fn edit_channel(
         .tags(built)
         .sign_with_keys(keys)
         .expect("sign 9002");
-    match ingest_event(state, tenant, event, http_auth(keys)).await {
-        Ok(result) if result.accepted => Ok(()),
-        Ok(result) => Err(result.message),
-        Err(error) => Err(format!("{error:?}")),
-    }
+    let result = ingest_event(state, tenant, event, http_auth(keys)).await?;
+    assert!(
+        result.accepted,
+        "kind:9002 not accepted: {}",
+        result.message
+    );
+    Ok(())
+}
+
+/// [`try_edit_channel`] with the refusal as its `Debug` text.
+pub(crate) async fn edit_channel(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    keys: &Keys,
+    channel_id: Uuid,
+    tags: &[&[&str]],
+) -> Result<(), String> {
+    try_edit_channel(state, tenant, keys, channel_id, tags)
+        .await
+        .map_err(|error| format!("{error:?}"))
 }
 
 /// The `t` values of a group-state event, in tag order.

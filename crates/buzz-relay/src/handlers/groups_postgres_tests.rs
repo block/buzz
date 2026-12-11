@@ -12,13 +12,13 @@ use uuid::Uuid;
 
 use super::group_state_postgres_tests::{
     community, create_channel, edit_channel, group_state_tags, http_auth, make_group,
-    metadata_event_id, req_event_ids, state, try_make_group,
+    metadata_event_id, req_event_ids, state, try_edit_channel, try_make_group,
 };
 use super::groups::{
     GROUP_ADMIN_ADDS_REQUIRED, GROUP_CREATION_OFF, GROUP_MUST_BE_LISTED, GROUP_MUST_BE_OPEN,
     GROUP_NEVER_EXPIRES, GROUP_PEOPLE_ONLY, GROUP_TAKES_NO_POSTS,
 };
-use crate::handlers::ingest::ingest_event;
+use crate::handlers::ingest::{ingest_event, IngestError};
 use crate::state::AppState;
 
 /// Ingest an event that `keys` signs; `Err` carries the refusal.
@@ -493,17 +493,18 @@ async fn group_names_are_unique_among_groups() {
         let refused = try_make_group(&state, &tenant, &owner, &taken, &[])
             .await
             .expect_err("a second group with the name");
-        assert!(
-            refused.contains(&format!(
-                "Rejected(\"invalid: a group named \\\"{taken}\\\""
-            )),
-            "{refused}"
+        let IngestError::Rejected(message) = refused else {
+            panic!("a second group with the name: {refused:?}");
+        };
+        assert_eq!(
+            message,
+            format!("invalid: a group named \"{taken}\" already exists")
         );
     }
 
     let other = make_group(&state, &tenant, &owner, &[]).await;
     let renamed = name.to_uppercase();
-    let refused = edit_channel(
+    let refused = try_edit_channel(
         &state,
         &tenant,
         &owner,
@@ -513,9 +514,12 @@ async fn group_names_are_unique_among_groups() {
     .await
     .expect_err("rename to a taken group name");
     // A client refusal, not an internal error that happens to name the group.
-    assert!(
-        refused.contains("Rejected(\"invalid: a group named") && refused.contains(&renamed),
-        "{refused}"
+    let IngestError::Rejected(message) = refused else {
+        panic!("rename to a taken group name: {refused:?}");
+    };
+    assert_eq!(
+        message,
+        format!("invalid: a group named \"{renamed}\" already exists")
     );
 
     let stream = Uuid::new_v4().to_string();

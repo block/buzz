@@ -393,10 +393,9 @@ so a client still reads the type from the first `t` tag.
 A relay that creates groups advertises `buzz-groups` in NIP-11
 `supported_extensions`. A relay that does not refuses a kind:9007 with
 `["channel_type", "group"]` with an `invalid:` reason, and still enforces
-every group rule on groups it already holds. An operator turns creation off
-with `BUZZ_GROUPS_ENABLED=false`; the reason is then `invalid: group creation
-is turned off on this relay`. A client offers groups, creating, listing and
-managing them, only on a relay that advertises `buzz-groups`.
+every group rule on groups it already holds. A client offers groups,
+creating, listing and managing them, only on a relay that advertises
+`buzz-groups`.
 
 The CLI manages groups with `buzz groups create|list|get|update|add|remove`.
 
