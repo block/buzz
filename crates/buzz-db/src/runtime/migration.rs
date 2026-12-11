@@ -1588,6 +1588,8 @@ mod postgres_tests {
             "personal_read_frontiers",
             "event_mentions",
             "workflow_runs",
+            "workflow_approvals",
+            "scheduled_workflow_fires",
             "push_gateway_installations",
             "search_outbox",
             "search_backfill",
