@@ -10,7 +10,7 @@ Extensible, Post-Quantum Owner Attestation and Agent Grants
 
 ## Abstract
 
-NIP-OA v2 replaces the inline signature in NIP-OA v1's 4-element `auth` tag with a stored **Agent Grant event (`kind:4610`)**, a **Grant Revocation event (`kind:4611`)**, and a short ~160-byte **`["auth", "v2", "<root_issuer>", "<grant_id>", "<aud>"]`** pointer tag carried on agent events.
+NIP-OA v2 replaces the inline signature in NIP-OA v1's 4-element `auth` tag with a stored **Agent Grant event (`kind:4610`)**, a **Grant Revocation event (`kind:4611`)**, and a short \~160-byte **`["auth", "v2", "<root_issuer>", "<grant_id>", "<aud>"]`** pointer tag carried on agent events.
 
 Instead of pasting an owner's full cryptographic signature onto every chat message an agent sends, the owner publishes one signed `kind:4610` grant event and the agent points to that event's hash (`grant_id`). Verifiers fetch and check the grant once, then cache the result by `grant_id`. Moving the signature onto a standard Nostr event lets grants use classical `NIP-01` (`v0`) or post-quantum `NIP-PQ` (`v1`) signatures without bloating chat messages, gives every grant a stable ID for immediate revocation and bounded child-agent delegation, scopes each grant to an explicit relay audience and purpose list, and separates *who owns an agent* from *who holds owner authority in authorization decisions*.
 
@@ -18,7 +18,7 @@ Instead of pasting an owner's full cryptographic signature onto every chat messa
 
 In NIP-OA v1 (`["auth", "<owner-pubkey>", "<conditions>", "<sig-hex>"]`), the `auth` tag on a message is the entire credential: the owner signs a short string naming the agent's key and optional `kind=` or `created_at` bounds, and the agent copies that full signature onto every event it publishes. There is no separate record of the authorization and no identifier for it. As agents began operating under post-quantum signatures (`NIP-PQ`), enterprise federated identity (`NIP-FI`), and multi-agent delegation, five limitations in that inline design became clear.
 
-First, putting the signature inline on every message locks NIP-OA v1 to small 64-byte `secp256k1` Schnorr signatures. Under `NIP-PQ`, a single `ML-DSA-65` (`0x01`) or hybrid `secp256k1+ML-DSA-65` (`0x02`) signature witness is roughly 7 KB on the wire, and future hash-based or multi-party `NIP-PQ` suites are larger still. Repeating multi-kilobyte signatures inside every chat message would inflate routine traffic for no security gain, whereas signing a single `kind:4610` event once keeps every chat message at ~160 bytes regardless of signature algorithm.
+First, putting the signature inline on every message locks NIP-OA v1 to small 64-byte `secp256k1` Schnorr signatures. Under `NIP-PQ`, a single `ML-DSA-65` (`0x01`) or hybrid `secp256k1+ML-DSA-65` (`0x02`) signature witness is roughly 7 KB on the wire, and future hash-based or multi-party `NIP-PQ` suites are larger still. Repeating multi-kilobyte signatures inside every chat message would inflate routine traffic for no security gain, whereas signing a single `kind:4610` event once keeps every chat message at \~160 bytes regardless of signature algorithm.
 
 Second, because a v1 tag has no identifier, an owner who hands one out—especially with empty conditions (`""`), as existing desktop runtimes do—cannot revoke it early and cannot distinguish a leaf agent from an orchestrator allowed to spawn child agents. Revoking a compromised v1 credential requires either waiting for a `created_at<` timestamp to pass or removing the owner's own account from the relay, and adding recursive delegation lookup to existing v1 tags would silently expand authority that owners never meant to grant. Giving each v2 grant its own `grant_id = event.id` enables immediate per-grant (and subtree) revocation via `kind:4611`, as well as explicit `parent_grant` chains with a countdown depth budget (`max_delegation_depth`).
 
@@ -39,7 +39,7 @@ This specification inherits **`v0` event**, **`v1` event**, **`base64url`**, **`
 - **Subject (`subject`)**: The 32-byte Nostr pubkey (`v0` or `v1`) of the agent receiving the grant.
 - **Audience (`aud`)**: Either a canonical community origin URI `https://host[:port]` (lowercase scheme, lowercase ASCII A-label host or bracketed RFC 5952 IPv6 address, default port `443` omitted, and no path, query, fragment, or trailing slash—matching `NIP-FI` and `NIP-FA`) or `"*"` for public, relay-agnostic agents.
 - **Purposes (`purposes`)**: A non-empty set of permitted uses for the grant. Core values are `"provenance"` (displaying who the agent acts for) and `"admission"` (`NIP-AA` virtual relay login). Owner authority to command an agent or approve privileged actions is never a NIP-OA purpose.
-- **Lineage chain**: An ordered chain of grants $[G_0, G_1, \dots, G_d]$ of depth $0 \le d \le \text{MAX\_DELEGATION\_DEPTH}$ (where `MAX_DELEGATION_DEPTH = 4`), in which $G_0$ is the root grant (`parent_grant == null`) and each child grant $G_i$ ($i \ge 1$) sets `parent_grant = G_{i-1}.id` and is signed by the parent's subject key ($G_{i-1}.\text{subject}$).
+- **Lineage chain**: An ordered chain of grants `[G_0, G_1, ..., G_d]` of depth `0 <= d <= MAX_DELEGATION_DEPTH` (where `MAX_DELEGATION_DEPTH = 4`), in which `G_0` is the root grant (`parent_grant == null`) and each child grant `G_i` (`i >= 1`) sets `parent_grant = G_{i-1}.id` and is signed by the parent's subject key (`G_{i-1}.subject`).
 - **Critical extension**: A policy entry in `critical_extensions` that a verifier MUST understand and enforce; any unrecognized key causes verification to fail closed.
 - **Issuer profile (`issuer_profile`)**: A named rule set telling verifiers how to check who may mint grants for `issuer`, who may revoke them, and whether `issuer` counts as an active relay member.
 
@@ -116,7 +116,7 @@ A `kind:4611` event revokes grant `G` if and only if all three conditions hold:
 
 1. Its `id` and `sig` verify under `NIP-01` (`v0`) or `NIP-PQ` (`v1`), and use a post-quantum `v1` signature whenever community or profile policy sets `pq_only`.
 2. It carries exactly one `["v", "2"]` tag, one `e` tag equal to `["e", G.id, "", "revoke"]`, and one `p` tag equal to `["p", G.subject]`, so lookups by either `#e` or `#p` find it reliably.
-3. `revocation.pubkey` is currently authorized to revoke `G` under `G.issuer_profile`, or is currently authorized under `G_j.issuer_profile` to revoke an ancestor grant $G_j$ ($0 \le j < i$) in `G`'s chain. Under `"key"`, this means `revocation.pubkey` equals `G.pubkey` (or `G_j.pubkey`).
+3. `revocation.pubkey` is currently authorized to revoke `G` under `G.issuer_profile`, or is currently authorized under `G_j.issuer_profile` to revoke an ancestor grant `G_j` (`0 <= j < i`) in `G`'s chain. Under `"key"`, this means `revocation.pubkey` equals `G.pubkey` (or `G_j.pubkey`).
 
 Revocation scope and historical semantics:
 
@@ -140,7 +140,7 @@ An event MAY carry zero or one `auth` tag; if more than one `auth` tag is presen
 
 Relays store `kind:4610` grants and `kind:4611` revocations as normal queryable events (`ids`, `#p`, `#P`, `#e`) rather than embedding grant payloads inside user profiles. Agents SHOULD, however, attach the 5-element `["auth", "v2", ...]` pointer tag to their `kind:0` profile event (and include `0` in `constraints.kinds`), because UI profile badges, owner message-management actions, and external services such as webhook gateways read the agent's `kind:0` profile to learn which `grant_id` to look up and check for revocation.
 
-Owners SHOULD publish `kind:4610` to the target relay when creating the agent so `grant_id` is already stored before the agent connects. HTTP clients authenticating with `NIP-98` (`kind:27235`) or Blossom (`kind:24242`) can then pass the ~160-byte v2 `auth` tag either inside the signed auth event or in a single `x-auth-tag` HTTP header (rejecting requests with repeated `x-auth-tag` headers) without pushing HTTP headers past reverse-proxy size limits.
+Owners SHOULD publish `kind:4610` to the target relay when creating the agent so `grant_id` is already stored before the agent connects. HTTP clients authenticating with `NIP-98` (`kind:27235`) or Blossom (`kind:24242`) can then pass the \~160-byte v2 `auth` tag either inside the signed auth event or in a single `x-auth-tag` HTTP header (rejecting requests with repeated `x-auth-tag` headers) without pushing HTTP headers past reverse-proxy size limits.
 
 When an agent connects over `NIP-42` (`kind:22242`) to a verifier that may not yet have cached its grant chain, it MAY attach at most one `["oa_chain", "<base64url(UTF-8 JSON)>"]` tag encoding `{"grants": [G_0, ..., G_d], "profile_proof": ...}` within `MAX_OA_CHAIN_BYTES` (`131072` bytes RECOMMENDED). `oa_chain` is strictly a transport cache-fill: verifiers validate every grant in `oa_chain` identically to stored grants, MUST still check local `kind:4611` revocations for every grant in the chain, and MUST NOT treat in-band delivery as bypassing `NIP-FI` authenticated grant enrollment. Protocols verified completely offline without relay access—such as `NIP-GS` Git commit signing—require a companion `NIP-GS` `v=2` envelope specification with its own size budget to bundle `[G_0, ..., G_d]` directly.
 
@@ -149,27 +149,28 @@ When an agent connects over `NIP-42` (`kind:22242`) to a verifier that may not y
 Let `MAX_DELEGATION_DEPTH = 4` be the protocol-wide maximum delegation depth and `MAX_GRANT_BYTES = 65536` be the maximum byte size of a single `kind:4610` event.
 
 Each registered `issuer_profile` supplies three checks to the core verifier:
+
 1. `verify_grant_authority(G)` — confirms `G.pubkey` was authorized to mint `G` for `G.issuer` and returns a handle to any live profile state that can later invalidate `G`;
 2. `verify_revocation_authority(G, R)` — confirms `kind:4611` event `R` is authorized under current profile state to revoke `G`; and
 3. `is_owner_active_member(G, member_store)` — confirms `G.issuer` counts as an active relay member for `NIP-AA` login.
 
 ### Checking a single grant `G`
 
-1. Confirm `G.kind == 4610`, byte length $\le \text{MAX\_GRANT\_BYTES}$, and valid `id` and `sig` under `NIP-01` (`v0`) or `NIP-PQ` (`v1`). If local policy requires `pq_only`, require both `G` and `G.subject` to use `NIP-PQ` `v1` keys.
+1. Confirm `G.kind == 4610`, byte length `<= MAX_GRANT_BYTES`, and valid `id` and `sig` under `NIP-01` (`v0`) or `NIP-PQ` (`v1`). If local policy requires `pq_only`, require both `G` and `G.subject` to use `NIP-PQ` `v1` keys.
 2. Parse `G.content` strictly; confirm `version == 2`, exact tag counts and tag-to-JSON equality, valid `aud` syntax, `subject != issuer`, `subject != G.pubkey`, and `0 <= max_delegation_depth <= 4`.
 3. If `G.parent_grant == null` (a root grant), confirm `G.issuer` is not itself a delegated agent key (any key with a recorded owner on the verifier MUST NOT issue a root grant, preventing a leaf agent with `max_delegation_depth == 0` from resetting its depth budget).
 4. Check every entry in `G.critical_extensions`, failing immediately on any unknown key or failed check.
 5. Run `verify_grant_authority(G)` for `G.issuer_profile` (under `"key"`, confirm `G.pubkey == G.issuer`; reject unsupported profiles).
 6. Confirm `G.id` has not been revoked by a valid `kind:4611` event or profile state update.
 
-### Checking a delegation chain $[G_0, \dots, G_d]$ on an event `E`
+### Checking a delegation chain `[G_0, ..., G_d]` on an event `E`
 
 A verifier checks `E` against a configured `expected_aud` (the verifier's canonical `https://host[:port]` community URI, or `null` only in relay-agnostic contexts) and a required `purpose` (`"provenance"` or `"admission"`):
 
 1. Verify `E`'s own Nostr `id` and `sig` before inspecting its `auth` tag (requiring a `v1` signature on `E` when `pq_only` is active).
-2. Confirm $0 \le d \le 4$, no repeated `grant_id` or pubkeys anywhere in the chain (no cycles), `G_0.parent_grant == null`, `G_0.issuer == E.auth.root_issuer`, `G_d.id == E.auth.grant_id`, `G_d.subject == E.pubkey`, and `G_d.aud == E.auth.aud`.
-3. Run the single-grant check above on each grant $G_0 \dots G_d$.
-4. For every parent-to-child link $(G_{i-1}, G_i)$ ($1 \le i \le d$), confirm that permissions only stay the same or narrow:
+2. Confirm `0 <= d <= 4`, no repeated `grant_id` or pubkeys anywhere in the chain (no cycles), `G_0.parent_grant == null`, `G_0.issuer == E.auth.root_issuer`, `G_d.id == E.auth.grant_id`, `G_d.subject == E.pubkey`, and `G_d.aud == E.auth.aud`.
+3. Run the single-grant check above on each grant `G_0 ... G_d`.
+4. For every parent-to-child link `(G_{i-1}, G_i)` (`1 <= i <= d`), confirm that permissions only stay the same or narrow:
    - `G_i.parent_grant == G_{i-1}.id` (v1 tags can never be parents);
    - `G_i.issuer_profile == "key"` and `G_i.pubkey == G_{i-1}.subject` (only the parent's agent key may delegate further, unless a profile explicitly defines sub-delegation);
    - `G_{i-1}.max_delegation_depth > 0` and `G_i.max_delegation_depth < G_{i-1}.max_delegation_depth` (strictly shrinking depth counter);
@@ -177,7 +178,7 @@ A verifier checks `E` against a configured `expected_aud` (the verifier's canoni
    - `G_i.purposes` is a subset of `G_{i-1}.purposes`;
    - if `G_{i-1}.constraints.kinds` is non-null, `G_i.constraints.kinds` is also non-null and a subset of it; and
    - if `G_{i-1}` sets `not_before`, `G_i` sets `not_before >= G_{i-1}.not_before`; if `G_{i-1}` sets `not_after`, `G_i` sets `not_after <= G_{i-1}.not_after`.
-5. Confirm `G_d.aud` matches `expected_aud` (or `G_d.aud == "*"` when the verifier allows wildcard audiences), `purpose` is in `G_d.purposes`, `E.created_at` satisfies `[G_d.not_before, G_d.not_after)`, and **every** critical extension declared in any grant $G_0 \dots G_d$ succeeds. When checking `"provenance"`, `E.kind` MUST also be permitted by `G_d.constraints.kinds`.
+5. Confirm `G_d.aud` matches `expected_aud` (or `G_d.aud == "*"` when the verifier allows wildcard audiences), `purpose` is in `G_d.purposes`, `E.created_at` satisfies `[G_d.not_before, G_d.not_after)`, and **every** critical extension declared in any grant `G_0 ... G_d` succeeds. When checking `"provenance"`, `E.kind` MUST also be permitted by `G_d.constraints.kinds`.
 
 Clients displaying provenance for a delegated agent MUST show `E.pubkey` as the message author while clearly distinguishing the root owner (`G_0.issuer`) from intermediate parent agents (`G_0.subject ... G_{d-1}.subject`).
 
@@ -188,7 +189,7 @@ When a relay verifies `"admission"` on a `NIP-42` (`kind:22242`) login or an aut
 - Having `"admission"` in `purposes` authorizes the login handshake or HTTP auth proof itself even if `22242`, `27235`, or `24242` is omitted from `constraints.kinds`, provided the auth event's `created_at` falls within both the relay's freshness window and `[G_d.not_before, G_d.not_after)`, and `is_owner_active_member(G_0, member_store)` succeeds.
 - Once connected, the relay MUST enforce `G_d.constraints.kinds`, `[G_d.not_before, G_d.not_after)`, and all chain critical extensions on every `EVENT` the virtual member publishes, and MUST close the WebSocket session when `G_d.not_after` is reached.
 - On an `agent_pubkey`'s first authenticated login, the relay MUST pin `(agent_pubkey -> root_issuer)` as that agent's recorded owner for quota aggregation, push and membership checks, owner-managed channel or message actions, and scheduled-send release checks (which MUST re-verify `kind:4611` and profile revocation before releasing a queued message). For non-key extension profiles, owner-management actions check the profile's active authorized principals rather than comparing a user's pubkey directly to `root_issuer`. Later grant renewals with a new `grant_id` under the **same** `root_issuer` are allowed, while claims naming a different `root_issuer` MUST be rejected. Relays MUST NOT pin `agent_pubkey` from an unauthenticated `kind:4610` upload alone, so a bystander cannot claim someone else's agent key before the agent proves possession of it.
-- Virtual membership grants relay access only to `E.pubkey` (never inheriting the owner's private channels or admin roles), and relays MUST track every intermediate key in $[G_0, \dots, G_d]$ so banning, removing, or revoking any ancestor immediately disconnects the child agent.
+- Virtual membership grants relay access only to `E.pubkey` (never inheriting the owner's private channels or admin roles), and relays MUST track every intermediate key in `[G_0, ..., G_d]` so banning, removing, or revoking any ancestor immediately disconnects the child agent.
 
 ## Ownership versus authorization and `NIP-FI`
 
@@ -209,7 +210,7 @@ In communities enforcing `NIP-FI`, an offline signature alone MUST NOT create, r
 1. **Reject v1 tags and wildcard audiences:** Relays and harnesses in `NIP-FI` communities MUST reject legacy 4-element NIP-OA v1 `auth` tags altogether (including for passive owner recording), reject wildcard `aud = "*"` v2 grants, and require `grant.aud` to equal the community's `https://host[:port]` `NIP-FI` audience URI.
 2. **Authenticated grant publication:** A `NIP-FI` relay accepts a root `kind:4610` grant (`parent_grant == null`) only over a connection authenticated with a human/principal `NIP-FI` assertion (`typ == "nip-fi+jwt"`, or an authorized `at+jwt` resource-owner token—never `nip-fi-agent+jwt`) for `grant.pubkey`. A child `kind:4610` grant (`parent_grant != null`) is accepted over the parent agent's active `NIP-FI`-authenticated session when the parent's enrolled grant has `max_delegation_depth > 0`.
 3. **Grant enforcement on the `NIP-FI` token path and `NIP-FA` coordination:** On `NIP-FI` relays, presenting `nip-fi-agent+jwt` proves federated identity pairing, while the relay MUST still resolve the agent's enrolled `kind:4610` lineage and enforce its `constraints`, `critical_extensions`, and `kind:4611` revocations rather than bypassing grant checks when `token_owner` is present. Supporting headless and delegated agents in `NIP-FA` requires a companion `NIP-FA` amendment so `/v1/nip-fi/agent-grant` accepts a `kind:4610` grant (or a parent `agent_grant` plus child `kind:4610`) with a body size limit accommodating `NIP-PQ` witnesses, permits re-enrollment under a new `grant_id` after per-grant rotation, and synchronizes `/v1/nip-fi/agent-revoke` with `kind:4611`.
-4. **Disconnect cascades across chains:** When an identity issuer calls `NIP-FI`'s `/api/nip-fi/disconnect` endpoint for `(iss, target_pubkey)`, the relay MUST close live sessions and fence pending deferred actions whenever `target_pubkey` matches the agent itself, its `nostr_owner_pubkey`, or any `root_issuer` or intermediate subject key in its NIP-OA v2 lineage $[G_0, \dots, G_d]$.
+4. **Disconnect cascades across chains:** When an identity issuer calls `NIP-FI`'s `/api/nip-fi/disconnect` endpoint for `(iss, target_pubkey)`, the relay MUST close live sessions and fence pending deferred actions whenever `target_pubkey` matches the agent itself, its `nostr_owner_pubkey`, or any `root_issuer` or intermediate subject key in its NIP-OA v2 lineage `[G_0, ..., G_d]`.
 
 ## Built-in `"key"` profile and extensibility
 
