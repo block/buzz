@@ -30,7 +30,8 @@ use buzz_relay::telemetry;
 use buzz_workflow::WorkflowEngine;
 use tokio_util::sync::CancellationToken;
 
-fn buzz_auto_migrate_enabled(value: Option<&str>) -> bool {
+/// Parses an opt-in boolean environment flag: off unless set to true/1/yes/on.
+fn opt_in_flag(value: Option<&str>) -> bool {
     value.map(str::trim).is_some_and(|value| {
         matches!(
             value.to_ascii_lowercase().as_str(),
@@ -390,8 +391,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("Postgres connected");
     }
 
-    let auto_migrate =
-        buzz_auto_migrate_enabled(std::env::var("BUZZ_AUTO_MIGRATE").ok().as_deref());
+    let auto_migrate = opt_in_flag(std::env::var("BUZZ_AUTO_MIGRATE").ok().as_deref());
     if auto_migrate {
         let step = StepTimer::start(StartupStep::DbMigrate);
         db.migrate().await.map_err(|e| {
@@ -1539,6 +1539,26 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         ));
     }
 
+    // Data backfills (docs/data-backfills.md). Registration and, in automatic
+    // mode, the readiness gate are settled before the health listener binds,
+    // so a required backfill never has a ready interval.
+    let backfill_cancel = CancellationToken::new();
+    let backfill_worker = {
+        let automatic = opt_in_flag(std::env::var("BUZZ_AUTOMATIC_BACKFILLS").ok().as_deref());
+        let backfills = buzz_relay::backfill::Backfills::prepare(
+            &state.db,
+            buzz_relay::backfill::registrations(),
+            automatic,
+            Arc::clone(&state.backfills_incomplete),
+        )
+        .await
+        .map_err(|e| {
+            error!("Backfill startup failed: {e:#}");
+            anyhow::anyhow!("Backfill startup failed: {e:#}")
+        })?;
+        tokio::spawn(backfills.run(backfill_cancel.child_token()))
+    };
+
     let router = build_router(Arc::clone(&state));
     let health_router = build_health_router(Arc::clone(&state));
 
@@ -1664,6 +1684,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         Arc::clone(&state),
         jwks_refresh_cancel,
         jwks_refresh_handle,
+        backfill_cancel.clone(),
     )
     .await?;
     state.push_cancel.cancel();
@@ -1695,6 +1716,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
     state.community_revalidator_cancel.cancel();
     concurrency_limits_cancel.cancel();
+    // The shutdown handler cancelled the backfill worker when draining
+    // began (this covers any other exit path); wait for it to give its
+    // claim back so another relay takes over at once.
+    backfill_cancel.cancel();
+    match tokio::time::timeout(std::time::Duration::from_secs(5), backfill_worker).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "backfill worker ended abnormally"),
+        Err(_) => tracing::warn!("backfill worker did not stop within 5s"),
+    }
     state.dependency_sampler_cancel.cancel();
     state.dependency_completion_publisher_cancel.cancel();
 
@@ -2319,6 +2349,7 @@ async fn serve(
     state: Arc<AppState>,
     jwks_refresh_cancel: CancellationToken,
     jwks_refresh_handle: Option<tokio::task::JoinHandle<()>>,
+    shutdown_backfills: CancellationToken,
 ) -> anyhow::Result<()> {
     let config = &state.config;
 
@@ -2367,6 +2398,9 @@ async fn serve(
     let shutdown_handle = tokio::spawn(async move {
         shutdown_signal().await;
         shutdown_state.begin_shutdown();
+        // Stop claiming and running backfill batches while the pod drains.
+        // An in-flight batch rolls back.
+        shutdown_backfills.cancel();
         info!("Shutdown signal received — readiness now returns 503");
         // 5s grace: let K8s stop routing new traffic before we close listeners.
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -2665,11 +2699,10 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        buzz_auto_migrate_enabled, counted_partition_audit, idle_timeout_secs,
-        jwks_next_retry_after_failed_refresh, nip_fi_jwks_refresh_loop,
-        refresh_legacy_active_gauge_recency, relay_keypair_from_config,
-        run_jwks_refresh_supervisor, run_periodic_until_cancelled, startup_partition_audit,
-        PartitionAuditSchedule,
+        counted_partition_audit, idle_timeout_secs, jwks_next_retry_after_failed_refresh,
+        nip_fi_jwks_refresh_loop, opt_in_flag, refresh_legacy_active_gauge_recency,
+        relay_keypair_from_config, run_jwks_refresh_supervisor, run_periodic_until_cancelled,
+        startup_partition_audit, PartitionAuditSchedule,
     };
     use metrics::GaugeFn;
     use metrics_util::{
@@ -2954,18 +2987,18 @@ mod tests {
     }
 
     #[test]
-    fn buzz_auto_migrate_is_opt_in() {
-        assert!(!buzz_auto_migrate_enabled(None));
-        assert!(!buzz_auto_migrate_enabled(Some("")));
-        assert!(!buzz_auto_migrate_enabled(Some("false")));
-        assert!(!buzz_auto_migrate_enabled(Some("0")));
-        assert!(!buzz_auto_migrate_enabled(Some("no")));
+    fn opt_in_flags_default_off() {
+        assert!(!opt_in_flag(None));
+        assert!(!opt_in_flag(Some("")));
+        assert!(!opt_in_flag(Some("false")));
+        assert!(!opt_in_flag(Some("0")));
+        assert!(!opt_in_flag(Some("no")));
 
-        assert!(buzz_auto_migrate_enabled(Some("true")));
-        assert!(buzz_auto_migrate_enabled(Some("TRUE")));
-        assert!(buzz_auto_migrate_enabled(Some(" 1 ")));
-        assert!(buzz_auto_migrate_enabled(Some("yes")));
-        assert!(buzz_auto_migrate_enabled(Some("on")));
+        assert!(opt_in_flag(Some("true")));
+        assert!(opt_in_flag(Some("TRUE")));
+        assert!(opt_in_flag(Some(" 1 ")));
+        assert!(opt_in_flag(Some("yes")));
+        assert!(opt_in_flag(Some("on")));
     }
 
     #[test]
