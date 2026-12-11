@@ -1270,16 +1270,40 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         tokio::spawn(sample_search_outbox(pool.search_outbox_store(), leading));
     }
 
-    // Admin outbox delivery worker — drives `relay_admin_outbox` rows.
-    // Uses DB-level leases (held_by / lease_expires_at) so multiple pods can
-    // run the worker concurrently without double-delivery.
-    {
-        let outbox_state = Arc::clone(&state);
+    // Outbox workers share one stop signal and one drain deadline: shutdown
+    // cancels `outbox_shutdown` however `serve` ends, then joins every handle
+    // in `outbox_workers` by one deadline. A worker added later pushes its
+    // handle here and is stopped and joined with the rest.
+    let outbox_shutdown = CancellationToken::new();
+    let mut outbox_workers: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
+
+    // Admin delivery worker: drives the generic outbox items that finalizing an
+    // enforcement queues (tombstones and notices). Items are leased in the
+    // database, so any number of pods may run it. Delivery is at least once:
+    // a delivery stores each event once (the same id on every retry), but a
+    // worker that stores and publishes and then loses its finish write is
+    // retried, and the retry publishes again, so live fan-out and DM dispatch
+    // are retryable and clients dedupe by event id. On shutdown the items it
+    // has not started are released without spending an attempt.
+    outbox_workers.push((
+        "admin outbox worker",
         tokio::spawn(
-            async move { buzz_relay::handlers::admin_outbox_worker::run(outbox_state).await },
-        );
-        info!("Admin outbox delivery worker started");
-    }
+            buzz_relay::handlers::admin_outbox_worker::worker(&state).run(outbox_shutdown.clone()),
+        ),
+    ));
+    info!("Admin outbox delivery worker started");
+
+    // Relays that predate the generic outbox queued deliveries in
+    // `relay_admin_outbox`, and may still do so during a rolling deploy. Drain
+    // what is left there until a later release drops the table.
+    outbox_workers.push((
+        "legacy admin outbox drain",
+        tokio::spawn(buzz_relay::handlers::admin_outbox_worker::run_legacy_drain(
+            Arc::clone(&state),
+            outbox_shutdown.clone(),
+        )),
+    ));
+    info!("Legacy admin outbox drain started");
 
     // Action recovery worker: re-drives stranded relay_admin_actions rows whose
     // action lease expired before the enforcement state machine completed.
@@ -1693,7 +1717,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
-    serve(
+    // Whatever ends `serve`, an error included, the workers stop and drain
+    // below; its result is returned last.
+    let served = serve(
         router,
         health_router,
         Arc::clone(&state),
@@ -1701,7 +1727,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         jwks_refresh_handle,
         backfill_cancel.clone(),
     )
-    .await?;
+    .await;
+    outbox_shutdown.cancel();
+    let outbox_drain_deadline = tokio::time::Instant::now() + OUTBOX_DRAIN_TIMEOUT;
     state.push_cancel.cancel();
     state.scheduled_release_cancel.cancel();
     state.db.cancel_push_enqueue();
@@ -1713,6 +1741,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             }
         }
     }
+    // Each worker releases the items it has not started and finishes the rest
+    // before their leases end. Join them all by the one deadline; a worker
+    // still running at it is aborted, and its leases expire on their own.
+    join_workers(outbox_workers, outbox_drain_deadline).await;
     if let Some(handle) = scheduled_release_worker {
         match tokio::time::timeout(std::time::Duration::from_secs(10), handle).await {
             Ok(Ok(())) => {}
@@ -1760,7 +1792,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         }
     }
 
-    Ok(())
+    served
 }
 
 /// Cadence state after a failed JWKS refresh (no live snapshot exists).
@@ -2574,6 +2606,32 @@ fn reminder_to_event(reminder: &buzz_db::event::DueReminder) -> nostr::Event {
     serde_json::from_value(event_json).expect("valid event JSON from DB row")
 }
 
+/// How long shutdown waits for the outbox workers to stop.
+const OUTBOX_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Join `workers` by `deadline`. A worker that has not stopped by then is
+/// aborted rather than detached, so it cannot keep claiming work.
+async fn join_workers(
+    workers: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+    deadline: tokio::time::Instant,
+) {
+    for (name, mut handle) in workers {
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, worker = name, "worker failed during shutdown")
+            }
+            Err(_) => {
+                handle.abort();
+                tracing::warn!(
+                    worker = name,
+                    "worker still running at the shutdown deadline, aborted"
+                );
+            }
+        }
+    }
+}
+
 /// Return the usage poll interval, with a floor that prevents a busy loop.
 fn usage_metrics_interval_secs() -> u64 {
     std::env::var("BUZZ_USAGE_METRICS_INTERVAL_SECS")
@@ -2714,16 +2772,54 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        counted_partition_audit, idle_timeout_secs, jwks_next_retry_after_failed_refresh,
-        nip_fi_jwks_refresh_loop, opt_in_flag, refresh_legacy_active_gauge_recency,
-        relay_keypair_from_config, run_jwks_refresh_supervisor, run_periodic_until_cancelled,
-        startup_partition_audit, PartitionAuditSchedule,
+        counted_partition_audit, idle_timeout_secs, join_workers,
+        jwks_next_retry_after_failed_refresh, nip_fi_jwks_refresh_loop, opt_in_flag,
+        refresh_legacy_active_gauge_recency, relay_keypair_from_config,
+        run_jwks_refresh_supervisor, run_periodic_until_cancelled, startup_partition_audit,
+        PartitionAuditSchedule,
     };
     use metrics::GaugeFn;
     use metrics_util::{
         debugging::DebugValue,
         registry::{GenerationalAtomicStorage, Registry},
     };
+
+    /// Workers that watch one shared token stop when it is cancelled and are
+    /// joined within the deadline. A worker that ignores it is aborted at the
+    /// deadline rather than detached, and joining the others is not held up
+    /// past that one deadline.
+    #[tokio::test(start_paused = true)]
+    async fn join_workers_stops_the_stragglers_at_one_shared_deadline() {
+        let shutdown = CancellationToken::new();
+        let mut workers: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
+        for name in ["first", "second"] {
+            let stop = shutdown.clone();
+            workers.push((name, tokio::spawn(async move { stop.cancelled().await })));
+        }
+        // Holds a sender that is dropped only when the task is dropped.
+        let (alive, gone) = tokio::sync::oneshot::channel::<()>();
+        workers.push((
+            "stuck",
+            tokio::spawn(async move {
+                let _alive = alive;
+                std::future::pending::<()>().await;
+            }),
+        ));
+
+        shutdown.cancel();
+        let start = tokio::time::Instant::now();
+        join_workers(workers, start + Duration::from_secs(10)).await;
+
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(10),
+            "the stuck worker is waited for until the deadline, once"
+        );
+        assert!(
+            gone.await.is_err(),
+            "a worker still running at the deadline is aborted, not detached"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn periodic_loop_exits_immediately_on_cancellation() {
