@@ -36,7 +36,7 @@ jobs:
       - uses: $/.github/actions/setup
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Format check
         run: just fmt-check
       - name: Clippy
@@ -65,7 +65,7 @@ jobs:
           # with shared-key set, rust-cache ignores `key`, so the cache-bust
           # suffix lives here. Bump it to discard every saved cache.
           shared-key: unit-tests-sherpa-cache-v1
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Install cargo-nextest
         uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
         with:
@@ -107,7 +107,7 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
           key: cross-${{ matrix.target }}
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Install cross
         uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
         with:
@@ -144,7 +144,7 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
           key: windows-msvc
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Clippy (Windows-shipped crates)
         run: cargo clippy -p buzz-cli -p buzz-audio-client --all-targets --target $env:TARGET -- -D warnings
 

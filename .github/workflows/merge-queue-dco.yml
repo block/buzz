@@ -1,0 +1,24 @@
+name: Merge Queue DCO
+
+# GitHub applies the same required checks to merge queue commits as to pull
+# requests, so "DCO Check" must report on every queue commit. Block's DCO app
+# subscribes only to pull_request events and never reports there. Sign-offs
+# are checked on the pull request by the app, and a pull request can't join
+# the queue until that check passes, so this job always passes.
+#
+# This workflow triggers only on merge_group. A job here that ran or skipped
+# on pull requests would add a passing "DCO Check" that hides a failing app
+# check.
+on:
+  merge_group:
+
+permissions: {}
+
+jobs:
+  dco:
+    name: DCO Check
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Pass, since the DCO app checked sign-offs on the pull request
+        run: echo "Commits were checked for sign-off on their pull request."

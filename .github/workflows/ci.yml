@@ -3,6 +3,7 @@ on:
   push:
     branches: [main, release]
   pull_request:
+  merge_group:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
@@ -37,8 +38,11 @@ jobs:
       # still leaves the rest of the job inside the 10-minute cap.
       - name: Fetch Hermit tools
         run: scripts/ci-hermit-retry.sh sh -c './bin/node --version && ./bin/just --version'
+      # The merge queue runs every suite; ci-runtime-selection.mjs selects
+      # them all without filter outputs.
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
+        if: github.event_name != 'merge_group'
         with:
           # PR files come from GitHub's PR diff. A tokenless comparison uses the
           # checked-out merge commit and can include newer, unrelated base changes.
@@ -192,10 +196,11 @@ jobs:
       git_gate: ${{ needs.changes.outputs.git-gate == 'true' }}
       lane: required
 
+  # Not a required check, so the merge queue skips its release-link builds.
   rust-cross-compile-domain:
     name: Rust Cross-Compile
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    if: github.event_name != 'merge_group' && (github.event_name == 'push' || needs.changes.outputs.rust == 'true')
     uses: $/.github/workflows/_ci-rust.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
