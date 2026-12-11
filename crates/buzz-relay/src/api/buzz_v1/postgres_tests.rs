@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tower::ServiceExt;
 
+mod agent_directory_postgres_tests;
+
 fn proof(key: &Keys, host: &str, path: &str, method: &str, body: Option<&[u8]>) -> String {
     let mut tags = vec![
         Tag::parse(["u", &format!("https://{host}{path}")]).unwrap(),

@@ -1,5 +1,6 @@
 //! Private accessory API. Conversation authority remains signed Nostr events.
 
+mod agents;
 mod auth;
 mod handlers;
 
@@ -19,6 +20,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/me/activity", get(handlers::activity))
         .route("/me/mentions", get(handlers::mentions))
         .route("/me/read-state", post(handlers::write))
+        .route("/community/agents", get(agents::list))
         .fallback(|| async { auth::Error::new(axum::http::StatusCode::NOT_FOUND, "not_found") })
         .with_state(state)
 }
