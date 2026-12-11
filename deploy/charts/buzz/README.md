@@ -783,7 +783,7 @@ default so long-lived WebSocket connections have time to drain.
 
 ## Upgrades
 
-Schema migrations are embedded in the relay binary via `sqlx::migrate!` and run at startup, gated by `BUZZ_AUTO_MIGRATE` (default `true`). Multiple replicas race-safely behind a Postgres advisory lock. Outside the required stop below, `helm upgrade` is the entire upgrade procedure.
+Schema migrations are embedded in the relay binary via `sqlx::migrate!` and run at startup, gated by `BUZZ_AUTO_MIGRATE` (default `true`). Multiple replicas race-safely behind a Postgres advisory lock. Outside the required stops below, `helm upgrade` is the entire upgrade procedure.
 
 **Required stop before migrations 0089–0091, 0095 and 0096.** These migrations drop database triggers whose work the relay now does in application code. Before you upgrade to a build that contains any of them, every relay pod, job and rollback target must run a stop build. An older relay that keeps serving after they run can write data the dropped triggers used to refuse, and some older builds refuse to start without the 0032 roster trigger or the community tombstone trigger. [`docs/trigger-retirement-deployment.md`](../../../docs/trigger-retirement-deployment.md) names the stop build and gives the procedure and rollback.
 
@@ -820,6 +820,10 @@ WHERE ch.deleted_at IS NULL
 ```
 
 Zero means nothing needs repair. The sweep skips archived, deleted and mid-deletion communities, so their channels can still count. A wide sweep reads the channel table once per page of 200 repaired channels, so its run time grows with the square of the number of affected channels. With many affected channels, expect it to run for a long time after each restart until you remove the wide lookback.
+
+**Required stop before migration 20261209173346.** Migration 20261209173346 drops the unused `delivery_log` and `subscriptions` tables. Builds before commit `7e94503f` (#9746) still use them. On those builds community deletion fails its catalog check and startup partition maintenance logs errors. Builds after `relay-v0.3.0` also fail user deletion. These failures lose no data. Migration 20261209173346 discards any rows in these unused tables; export them first if you need them. Before you upgrade to a build that contains 20261209173346, move every relay pod, job and rollback target to a build that contains both #9746 and migration 0113. A build between `sha-7e94503` and 0113 is not enough: it serves, but its exact deletion catalog rejects the search tables from migrations 0106 and 0107, so community deletion stops. To roll back after 20261209173346 has run, set `migrate.autoMigrate=false` first, then roll back to that build.
+
+**Writer role (migration `20261209173555_member_role_writer`).** Grant the channel `writer` role only after every relay pod runs a release that has it. An older pod reads a writer row as an ordinary member and lets the writer read the channel. For the same reason, don't roll the relay back past that release while any writer rows exist: remove them first, or make those members something else.
 
 Apply migrations before rolling the relay; for large installations, prefer a controlled `buzz-admin migrate` job with PostgreSQL lock monitoring before the code rollout.
 

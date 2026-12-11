@@ -102,8 +102,8 @@ pub const PURGE_BATCH_ROWS: i64 = 5_000;
 /// [`DeletionStore::validate_catalog`], runs in CI against the fully migrated
 /// schema, so a migration that adds a tenant table must add it here and to
 /// [`PURGE_SCOPED_TABLES`], or to [`EXCLUDED_SCOPED_TABLES`], in the same PR.
-/// [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] are accepted present
-/// or absent and are not listed here.
+/// [`PENDING_SCOPED_TABLES`] are accepted present or absent and are not listed
+/// here.
 pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "nip_fi_profile_heads",
     "api_tokens",
@@ -148,24 +148,18 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "workflows",
 ];
 
-/// Tenant tables a later contract migration drops.
+/// Tenant tables that migration 20261209173346 dropped, kept only for frozen approvals.
 ///
-/// Nothing reads or writes these tables any more, but they still exist until
-/// that migration runs. Like [`PENDING_SCOPED_TABLES`], the catalog accepts each
-/// one present or absent; when present, the purge deletes its rows and
-/// verification proves it empty. That keeps community deletion working before
-/// the drop, after it, in a mixed fleet, and for a request approved before the
-/// drop and executed after it: `validate_approved_schema` in `buzz-deletion`
-/// accepts a frozen table from this list that is no longer live, and no other.
-///
-/// The list is separate from [`PENDING_SCOPED_TABLES`] because the two
-/// lifecycles differ: a pending table is absent now and may appear after an
-/// approval, while a retiring table is live now and may vanish after one. They are purged ahead of [`PURGE_SCOPED_TABLES`],
-/// which satisfies the foreign key from `subscriptions` to `users`;
-/// `delivery_log` has no foreign key to another tenant table. Once the
-/// migration that drops a table has shipped everywhere and its approvals have
-/// drained, remove it from this list.
-pub const RETIRING_SCOPED_TABLES: &[&str] = &["delivery_log", "subscriptions"];
+/// No database has these tables at this version: deployments apply migrations
+/// before code, and auto-migration runs before the relay serves. A live table
+/// with one of these names is an unlisted tenant table: the exact
+/// [`DeletionStore::validate_catalog`] check reports it, and deletion skips it
+/// like any other unlisted table. The one use is `validate_approved_schema` in
+/// `buzz-deletion`: a deletion request approved before migration 20261209173346 froze an
+/// inventory that lists these tables, and its executor must still accept that
+/// they are gone. Remove this list once no approval from before migration 20261209173346
+/// can remain.
+pub const DROPPED_SCOPED_TABLES: &[&str] = &["delivery_log", "subscriptions"];
 
 /// Tenant tables that a later release's expand migration adds.
 ///
@@ -2499,7 +2493,6 @@ impl DeletionStore {
                 action: PurgeAction::ClearProvenance { clear },
                 table,
                 predicate: format!("{column} = $1"),
-                optional: false,
                 // Feedback is written without the fence.
                 lock_rows: true,
                 checkpoint: format!("clear_provenance:{table}"),
@@ -2508,11 +2501,11 @@ impl DeletionStore {
                 .await?;
         }
 
-        let optional = {
+        let pending = {
             let mut tx = self.begin_purge_batch(token, generation, &skipped).await?;
-            let optional = live_optional_tables_on(&mut tx).await?;
+            let pending = live_pending_tables_on(&mut tx).await?;
             tx.commit().await?;
-            optional
+            pending
         };
         // Staff enforcement rows are operator-global, so the scoped loop never
         // sees them. They go before moderation_reports (child before parent),
@@ -2524,26 +2517,22 @@ impl DeletionStore {
         // all other writes to the scoped tables, so their batches do not lock.
         let units = RELAY_ADMIN_TABLES
             .iter()
-            .map(|(table, predicate)| (*table, *predicate, false, true))
+            .map(|(table, predicate)| (*table, *predicate, true))
             .chain(
-                optional
+                pending
                     .iter()
-                    .map(|table| (*table, "community_id = $1", true, false)),
+                    .map(|table| (*table, "community_id = $1", false)),
             )
-            .chain(PURGE_SCOPED_TABLES.iter().map(|table| {
-                (
-                    *table,
-                    "community_id = $1",
-                    false,
-                    *table == "search_backfill",
-                )
-            }));
-        for (table, predicate, optional, lock_rows) in units {
+            .chain(
+                PURGE_SCOPED_TABLES
+                    .iter()
+                    .map(|table| (*table, "community_id = $1", *table == "search_backfill")),
+            );
+        for (table, predicate, lock_rows) in units {
             let unit = PurgeUnit {
                 action: PurgeAction::Delete,
                 table,
                 predicate: predicate.to_owned(),
-                optional,
                 lock_rows,
                 checkpoint: format!("purge:{table}"),
             };
@@ -2653,8 +2642,7 @@ impl DeletionStore {
     /// batch adds its rows to the unit's checkpoint. A batch that changed
     /// rows clears the request's retry streak and marks the attempt as one
     /// that made progress (see `record_retry`). The unit is done, and its
-    /// checkpoint completed, when the sweep finishes or an optional table is
-    /// gone.
+    /// checkpoint completed, when the sweep finishes.
     async fn purge_in_batches(
         &self,
         token: &LeaseToken,
@@ -2668,7 +2656,6 @@ impl DeletionStore {
             action,
             table,
             predicate,
-            optional,
             lock_rows,
             checkpoint,
         } = unit;
@@ -2686,50 +2673,41 @@ impl DeletionStore {
         loop {
             let started = std::time::Instant::now();
             let mut tx = self.begin_purge_batch(token, generation, skipped).await?;
-            // A contract migration may drop a retiring table between batches.
-            let present = !optional
-                || sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
-                    .bind(format!("public.{table}"))
-                    .fetch_one(&mut *tx)
-                    .await?;
-            let mut picked = 0_usize;
             let mut changed = 0_u64;
             let mut last_key = None;
-            if present {
-                let (sql, cursor) = match (&walking, &walk) {
-                    (Some(None), Some((first, _))) => (first, None),
-                    (Some(Some(cursor)), Some((_, next))) => (next, Some(cursor)),
-                    _ => (&sweep, None),
-                };
-                let mut query = sqlx::query_as::<_, (String, String, Option<serde_json::Value>)>(
-                    AssertSqlSafe(sql.clone()),
+            let (sql, cursor) = match (&walking, &walk) {
+                (Some(None), Some((first, _))) => (first, None),
+                (Some(Some(cursor)), Some((_, next))) => (next, Some(cursor)),
+                _ => (&sweep, None),
+            };
+            let mut query = sqlx::query_as::<_, (String, String, Option<serde_json::Value>)>(
+                AssertSqlSafe(sql.clone()),
+            )
+            .bind(token.community_id.as_uuid())
+            .bind(batch_rows);
+            if let Some(cursor) = cursor {
+                query = query.bind(cursor);
+            }
+            let rows = query.fetch_all(&mut *tx).await?;
+            let picked = rows.len();
+            let mut by_relation: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (relation, ctid, key) in rows {
+                by_relation.entry(relation).or_default().push(ctid);
+                last_key = key;
+            }
+            for (relation, ctids) in by_relation {
+                changed += change_picked_rows(
+                    &mut tx,
+                    *action,
+                    &relation,
+                    predicate,
+                    token.community_id.as_uuid(),
+                    ctids,
                 )
-                .bind(token.community_id.as_uuid())
-                .bind(batch_rows);
-                if let Some(cursor) = cursor {
-                    query = query.bind(cursor);
-                }
-                let rows = query.fetch_all(&mut *tx).await?;
-                picked = rows.len();
-                let mut by_relation: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                for (relation, ctid, key) in rows {
-                    by_relation.entry(relation).or_default().push(ctid);
-                    last_key = key;
-                }
-                for (relation, ctids) in by_relation {
-                    changed += change_picked_rows(
-                        &mut tx,
-                        *action,
-                        &relation,
-                        predicate,
-                        token.community_id.as_uuid(),
-                        ctids,
-                    )
-                    .await?;
-                }
+                .await?;
             }
             let full = picked >= limit;
-            let done = !present || (walking.is_none() && !full);
+            let done = walking.is_none() && !full;
             lock_lease_for_commit(&mut tx, token, generation).await?;
             if changed > 0 {
                 reset_retry_streak_tx(&mut tx, token).await?;
@@ -2819,10 +2797,10 @@ impl DeletionStore {
                 token.community_id
             )));
         }
-        let optional = live_optional_tables_on(&mut tx).await?;
+        let pending = live_pending_tables_on(&mut tx).await?;
         let scoped = EXPECTED_SCOPED_TABLES
             .iter()
-            .chain(&optional)
+            .chain(&pending)
             .map(|table| (*table, "community_id = $1"));
         for (table, predicate) in scoped.chain(RELAY_ADMIN_TABLES.iter().copied()) {
             // scope-lint: manual: every table uses community_id = $1 or a relay-admin predicate
@@ -4006,7 +3984,7 @@ async fn lock_schema_destruction_shared(conn: &mut PgConnection) -> Result<()> {
 /// Live scoped tables compared with this binary's catalog.
 struct CatalogDrift {
     /// Live tables this binary purges: [`EXPECTED_SCOPED_TABLES`] plus the
-    /// [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] that exist.
+    /// [`PENDING_SCOPED_TABLES`] that exist.
     known: BTreeSet<String>,
     /// [`EXPECTED_SCOPED_TABLES`] that do not exist.
     missing: Vec<String>,
@@ -4038,7 +4016,6 @@ async fn catalog_drift_on(conn: &mut PgConnection) -> Result<CatalogDrift> {
             EXPECTED_SCOPED_TABLES
                 .iter()
                 .chain(PENDING_SCOPED_TABLES)
-                .chain(RETIRING_SCOPED_TABLES)
                 .any(|listed| listed == table)
         });
     Ok(CatalogDrift {
@@ -4117,14 +4094,12 @@ async fn purge_catalog_on(conn: &mut PgConnection, skipped: &[String]) -> Result
     }
 }
 
-/// The [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] that exist.
-/// Call under the shared schema/destruction lock so the answer holds until the
-/// transaction ends.
-async fn live_optional_tables_on(conn: &mut PgConnection) -> Result<Vec<&'static str>> {
+/// The [`PENDING_SCOPED_TABLES`] that exist. Call under the shared
+/// schema/destruction lock so the answer holds until the transaction ends.
+async fn live_pending_tables_on(conn: &mut PgConnection) -> Result<Vec<&'static str>> {
     let live = live_scoped_tables_on(conn).await?;
     Ok(PENDING_SCOPED_TABLES
         .iter()
-        .chain(RETIRING_SCOPED_TABLES)
         .copied()
         .filter(|table| live.contains(*table))
         .collect())
@@ -4576,8 +4551,6 @@ struct PurgeUnit<'a> {
     table: &'a str,
     /// SQL condition on `table` that binds the community as `$1`.
     predicate: String,
-    /// A pending or retiring table, which a migration may drop mid-purge.
-    optional: bool,
     /// Lock picked rows, for a table that someone writes without the fence.
     lock_rows: bool,
     checkpoint: String,
@@ -4917,18 +4890,6 @@ mod tests {
             Vec::<&&&str>::new(),
             "in EXPECTED_SCOPED_TABLES but not in PURGE_SCOPED_TABLES"
         );
-    }
-
-    /// A retiring table is optional everywhere: never required by the catalog
-    /// or the fixed purge list, never also pending, and never added after an
-    /// approval.
-    #[test]
-    fn retiring_scoped_tables_are_only_optional() {
-        for table in RETIRING_SCOPED_TABLES {
-            assert!(!EXPECTED_SCOPED_TABLES.contains(table), "{table}");
-            assert!(!PURGE_SCOPED_TABLES.contains(table), "{table}");
-            assert!(!PENDING_SCOPED_TABLES.contains(table), "{table}");
-        }
     }
 
     fn empty_prefix(prefix: &str) -> PrefixManifest {
@@ -5576,11 +5537,6 @@ pub(crate) mod postgres_tests {
             .chain(COMMUNITY_SCOPED_CONTROL_PLANE_TABLES.iter())
             .map(|table| (*table).to_owned())
             .collect::<BTreeSet<_>>();
-        // Retiring tables are accepted present or absent.
-        let live = live
-            .into_iter()
-            .filter(|table| !RETIRING_SCOPED_TABLES.contains(&table.as_str()))
-            .collect::<BTreeSet<_>>();
         let unlisted = live.difference(&accounted).collect::<Vec<_>>();
         assert!(
             unlisted.is_empty(),
@@ -5672,7 +5628,6 @@ DROP TRIGGER IF EXISTS community_write_fence_channel_members ON channel_members;
 DROP TRIGGER IF EXISTS community_write_fence_channels ON channels;
 DROP TRIGGER IF EXISTS community_write_fence_community_bans ON community_bans;
 DROP TRIGGER IF EXISTS community_write_fence_community_nip_fi_issuers ON community_nip_fi_issuers;
-DROP TRIGGER IF EXISTS community_write_fence_delivery_log ON delivery_log;
 DROP TRIGGER IF EXISTS community_write_fence_event_mentions ON event_mentions;
 DROP TRIGGER IF EXISTS community_write_fence_events ON events;
 DROP TRIGGER IF EXISTS community_write_fence_git_repo_names ON git_repo_names;
@@ -5690,7 +5645,6 @@ DROP TRIGGER IF EXISTS community_write_fence_reactions ON reactions;
 DROP TRIGGER IF EXISTS community_write_fence_relay_invites ON relay_invites;
 DROP TRIGGER IF EXISTS community_write_fence_relay_members ON relay_members;
 DROP TRIGGER IF EXISTS community_write_fence_scheduled_workflow_fires ON scheduled_workflow_fires;
-DROP TRIGGER IF EXISTS community_write_fence_subscriptions ON subscriptions;
 DROP TRIGGER IF EXISTS community_write_fence_thread_metadata ON thread_metadata;
 DROP TRIGGER IF EXISTS community_write_fence_users ON users;
 DROP TRIGGER IF EXISTS community_write_fence_workflow_approvals ON workflow_approvals;
@@ -5720,12 +5674,7 @@ DROP FUNCTION community_deletion_lock_key(UUID);
             .expect("readiness");
             store.validate_catalog().await.expect("deletion catalog");
             let inventory = store.inventory_schema(community).await.expect("inventory");
-            let required = inventory
-                .scoped_tables
-                .iter()
-                .filter(|table| !RETIRING_SCOPED_TABLES.contains(&table.as_str()))
-                .count();
-            assert_eq!(required, EXPECTED_SCOPED_TABLES.len());
+            assert_eq!(inventory.scoped_tables.len(), EXPECTED_SCOPED_TABLES.len());
             assert!(inventory.fenced_tables.is_empty());
             let lease = store
                 .acquire_serving_write_lease(
@@ -9849,16 +9798,16 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(first["media_publications"], 1);
         assert_eq!(first["channel_heads"], 1);
         assert_eq!(first["thread_heads"], 1);
-        let optional = {
+        let pending = {
             let mut conn = db.pool.acquire().await.expect("acquire connection");
-            live_optional_tables_on(&mut conn)
+            live_pending_tables_on(&mut conn)
                 .await
-                .expect("live optional tables")
+                .expect("live pending tables")
         };
         let expected_tables: BTreeSet<&str> = EXPECTED_SCOPED_TABLES
             .iter()
             .chain(RELAY_ADMIN_TABLES.iter().map(|(table, _)| table))
-            .chain(&optional)
+            .chain(&pending)
             .copied()
             .collect();
         assert_eq!(
@@ -10679,7 +10628,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn claim_logs_a_request_it_blocks() {
-        let (db, store, _scratch) = scratch_retiring_store("deletion_claim_log").await;
+        let (db, store, _scratch) = scratch_store("deletion_claim_log").await;
         let (request, _) = inventoried_request(&db, &store).await;
         store
             .approve(request.id, "approver", None)
@@ -10848,21 +10797,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(deleted.get("scheduled_sends"), Some(&1));
         assert_eq!(schedules(&db, community).await, 0);
         assert_eq!(schedules(&db, bystander).await, 1);
-    }
-
-    /// Scratch desired-state database and a store on it.
-    async fn scratch_retiring_store(prefix: &str) -> (Db, DeletionStore, ScratchDb) {
-        let (_, scratch) = scratch_desired_state_database(prefix).await;
-        let db = Db::new(&DbConfig {
-            database_url: scratch.url().to_owned(),
-            max_connections: 5,
-            min_connections: 0,
-            ..DbConfig::default()
-        })
-        .await
-        .expect("connect scratch database");
-        let store = db.deletion_store();
-        (db, store, scratch)
     }
 
     /// Once a community is fenced for deletion, admission refuses its writes
@@ -11356,7 +11290,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             action: PurgeAction::Delete,
             table: "events",
             predicate: "community_id = $1".to_owned(),
-            optional: false,
             lock_rows: false,
             checkpoint: "purge:events".to_owned(),
         };
@@ -11469,7 +11402,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             action: PurgeAction::Delete,
             table: "search_backfill",
             predicate: "community_id = $1".to_owned(),
-            optional: false,
             lock_rows: true,
             checkpoint: "purge:search_backfill".to_owned(),
         };
@@ -11917,75 +11849,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(tombstone["events"], 7);
     }
 
-    /// A contract migration may drop a retiring table between purge
-    /// batches, and the same attempt still finishes. Park the purge in its
-    /// `relay_admin_actions` batch, after it listed the retiring tables,
-    /// drop `delivery_log` under the migration lock, then let it go.
-    /// Mutation oracle: skip the per-batch presence check → the purge
-    /// queries the dropped table and fails → RED.
-    #[tokio::test]
-    #[ignore = "requires Postgres"]
-    async fn purge_finishes_when_a_retiring_table_is_dropped_mid_purge() {
-        let (db, store, scratch) = scratch_retiring_store("deletion_retiring_dropped").await;
-        let (request, inventory) = inventoried_request(&db, &store).await;
-        let community = *request.community_id.as_uuid();
-        seed_retiring_tables(&db, &[community]).await;
-        seed_relay_admin_rows(&db, community).await;
-        let token = fence_and_drain(&store, &request, &inventory).await;
-
-        let mut blocker = db.pool.begin().await.expect("begin purge pause");
-        sqlx::query("SELECT id FROM relay_admin_actions WHERE report_community_id = $1 FOR UPDATE")
-            .bind(community)
-            .execute(&mut *blocker)
-            .await
-            .expect("park the purge before the retiring tables");
-        let purge_name = format!("retiring-drop-purge-{}", Uuid::new_v4().simple());
-        let purge_store =
-            Db::from_pool(crate::test_support::named_pool_on(scratch.url(), &purge_name).await)
-                .deletion_store();
-        let purge_token = token.clone();
-        let purge = tokio::spawn(async move { purge_store.purge_postgres(&purge_token).await });
-        crate::test_support::wait_for_lock_wait(&db.pool, &purge_name).await;
-
-        let migration_name = format!("retiring-drop-migration-{}", Uuid::new_v4().simple());
-        let migration_pool =
-            crate::test_support::named_pool_on(scratch.url(), &migration_name).await;
-        let migration = tokio::spawn(async move {
-            let mut conn = migration_pool
-                .acquire()
-                .await
-                .expect("migration connection");
-            for statement in [
-                "SELECT pg_advisory_lock($1)",
-                "DROP TABLE delivery_log",
-                "SELECT pg_advisory_unlock($1)",
-            ] {
-                sqlx::query(statement)
-                    .bind(SCHEMA_DESTRUCTION_LOCK_KEY)
-                    .execute(&mut *conn)
-                    .await
-                    .expect("contract migration");
-            }
-        });
-        crate::test_support::wait_for_lock_wait(&db.pool, &migration_name).await;
-        blocker.rollback().await.expect("resume purge");
-        tokio::time::timeout(Duration::from_secs(5), migration)
-            .await
-            .expect("the migration runs between batches")
-            .expect("join migration");
-        let deleted = tokio::time::timeout(Duration::from_secs(15), purge)
-            .await
-            .expect("purge finishes")
-            .expect("join purge")
-            .expect("the same attempt finishes without the dropped table");
-        assert_eq!(deleted["delivery_log"], 0, "dropped before its batch");
-        assert_eq!(deleted["subscriptions"], 1);
-        assert_eq!(
-            store.get(request.id).await.expect("request").stage,
-            DeletionStage::PostgresPurged
-        );
-    }
-
     /// The final provenance check runs after the community lifecycle lock,
     /// so it sees a feedback row whose writer locked the community first.
     /// The writer here does what `product_feedback::insert` does: it writes
@@ -12101,27 +11964,43 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     }
 
     /// The tombstone summary keeps the rows an earlier attempt deleted from
-    /// a retiring table that a migration dropped before the next attempt.
-    /// The first attempt purges both retiring tables, then parks on `users`
-    /// and loses its lease. A migration drops `delivery_log`, and the
-    /// successor finishes. Mutation oracle: build the summary from this
-    /// attempt's units → `delivery_log` is missing → RED.
+    /// a table that is gone before the next attempt. The summary comes from
+    /// the checkpoints, not from this attempt's units. A live pending table
+    /// is the one the purge lists only when present, so dropping it between
+    /// attempts makes the two differ. The first attempt purges it, then parks
+    /// on `users` and loses its lease. The table is dropped, and the successor
+    /// finishes. Mutation oracle: build the summary from this attempt's units
+    /// → the pending table is missing → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn tombstone_summary_keeps_a_dropped_tables_earlier_rows() {
-        let (db, store, scratch) = scratch_retiring_store("deletion_retiring_summary").await;
+        let (db, store, scratch) = scratch_store("deletion_dropped_summary").await;
         let (request, inventory) = inventoried_request(&db, &store).await;
         let community = *request.community_id.as_uuid();
-        seed_retiring_tables(&db, &[community]).await;
+        let pending = PENDING_SCOPED_TABLES[0];
+        for statement in [
+            "INSERT INTO users (community_id, pubkey) VALUES ($1, decode(repeat('51', 32), 'hex'))"
+                .to_owned(),
+            format!("CREATE TABLE {pending} (community_id UUID NOT NULL)"),
+            format!("INSERT INTO {pending} (community_id) VALUES ($1)"),
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
+                .bind(community)
+                .execute(&db.pool)
+                .await
+                .expect("seed pending table");
+        }
         let token = fence_and_drain(&store, &request, &inventory).await;
 
         let mut blocker = db.pool.begin().await.expect("begin purge pause");
-        sqlx::query("SELECT 1 FROM users WHERE community_id = $1 FOR UPDATE")
+        let locked = sqlx::query("SELECT 1 FROM users WHERE community_id = $1 FOR UPDATE")
             .bind(community)
             .execute(&mut *blocker)
             .await
-            .expect("park the purge after the retiring tables");
-        let purge_name = format!("retiring-summary-purge-{}", Uuid::new_v4().simple());
+            .expect("park the purge after the pending table")
+            .rows_affected();
+        assert_eq!(locked, 1, "the purge parks on the target's user row");
+        let purge_name = format!("dropped-summary-purge-{}", Uuid::new_v4().simple());
         let purge_store =
             Db::from_pool(crate::test_support::named_pool_on(scratch.url(), &purge_name).await)
                 .deletion_store();
@@ -12140,10 +12019,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect_err("the stale attempt stops");
         assert!(matches!(error, DbError::AccessDenied(_)), "{error:?}");
 
-        sqlx::query("DROP TABLE delivery_log")
+        sqlx::query(AssertSqlSafe(format!("DROP TABLE {pending}")))
             .execute(&db.pool)
             .await
-            .expect("contract migration");
+            .expect("drop the pending table");
         let successor = store
             .claim_specific(request.id, "successor", DEFAULT_LEASE_DURATION)
             .await
@@ -12157,16 +12036,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .purge_postgres(&successor)
             .await
             .expect("successor purge");
-        assert_eq!(
-            deleted.get("delivery_log"),
-            Some(&1),
-            "the first attempt's row"
-        );
-        assert_eq!(deleted.get("subscriptions"), Some(&1));
+        assert_eq!(deleted.get(pending), Some(&1), "the first attempt's row");
         let tombstone = tombstone_detail(&db, request.id)
             .await
             .expect("tombstone checkpoint");
-        assert_eq!(tombstone["delivery_log"], 1);
+        assert_eq!(tombstone[pending], 1);
     }
 
     /// The `postgres_tombstone_committed` checkpoint's detail, if written.
@@ -12447,185 +12321,34 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         );
     }
 
-    /// One `subscriptions` row and one `delivery_log` row per community.
-    async fn seed_retiring_tables(db: &Db, communities: &[Uuid]) {
-        for community in communities {
-            for statement in [
-                "INSERT INTO users (community_id, pubkey) VALUES ($1, decode(repeat('51', 32), 'hex'))",
-                "INSERT INTO subscriptions (community_id, id, owner_pubkey) \
-                 VALUES ($1, 'retiring', decode(repeat('51', 32), 'hex'))",
-                "INSERT INTO delivery_log (community_id, subscription_id) VALUES ($1, 'retiring')",
-            ] {
-                sqlx::query(statement)
-                    .bind(community)
-                    .execute(&db.pool)
-                    .await
-                    .expect("seed retiring table");
-            }
-        }
-    }
-
-    /// While the retiring tables still exist, the catalog accepts them, the
-    /// purge deletes the target community's rows and no one else's, and
-    /// verification proves them empty.
+    /// Migration 20261209173346 dropped `delivery_log` and `subscriptions`, so deletion
+    /// no longer lists them as tenant tables. A live table with either name is
+    /// an unlisted tenant table: the exact catalog check reports it.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn retiring_scoped_tables_are_purged_and_verified_while_present() {
-        let (db, store, _scratch) = scratch_retiring_store("deletion_retiring_present").await;
+    async fn dropped_scoped_tables_are_unlisted_when_live() {
+        let (db, store, _scratch) = scratch_store("deletion_dropped").await;
         store
             .validate_catalog()
             .await
-            .expect("retiring tables present");
-        let (request, inventory) = inventoried_request(&db, &store).await;
-        for table in RETIRING_SCOPED_TABLES {
-            assert!(
-                inventory
-                    .schema
-                    .scoped_tables
-                    .iter()
-                    .any(|frozen| frozen == table),
-                "{table} is inventoried while it exists"
-            );
-        }
-        let community = *request.community_id.as_uuid();
-        let bystander = *db
-            .ensure_configured_community(
-                Scope::Fleet,
-                &format!("bystander-{}.example", Uuid::new_v4().simple()),
-            )
-            .await
-            .expect("bystander community")
-            .id
-            .as_uuid();
-        seed_retiring_tables(&db, &[community, bystander]).await;
-
-        let token = fence_and_drain(&store, &request, &inventory).await;
-        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
-        for table in RETIRING_SCOPED_TABLES {
-            assert_eq!(deleted.get(*table), Some(&1), "{table}");
-        }
-        store
-            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
-            .await
-            .expect("cache");
-
-        // Verification covers the retiring tables: a straggler fails it.
-        for (table, insert) in [
-            (
-                "subscriptions",
-                "INSERT INTO subscriptions (community_id, id, owner_pubkey) \
-                 VALUES ($1, 'straggler', decode(repeat('51', 32), 'hex'))",
-            ),
-            (
-                "delivery_log",
-                "INSERT INTO delivery_log (community_id, subscription_id) VALUES ($1, 'straggler')",
-            ),
-        ] {
-            sqlx::query(insert)
-                .bind(community)
-                .execute(&db.pool)
-                .await
-                .expect("seed straggler");
-            let error = store
-                .verify_postgres_logically_deleted(&token)
-                .await
-                .expect_err("a straggler in a retiring table fails verification");
-            assert!(error.to_string().contains(table), "{error}");
+            .expect("migrated catalog has no delivery tables");
+        for table in DROPPED_SCOPED_TABLES {
             sqlx::query(AssertSqlSafe(format!(
-                "DELETE FROM {table} WHERE community_id = $1"
+                "CREATE TABLE {table} (community_id UUID NOT NULL)"
             )))
-            .bind(community)
             .execute(&db.pool)
             .await
-            .expect("remove straggler");
+            .expect("recreate dropped table");
         }
-        store
-            .verify_postgres_logically_deleted(&token)
-            .await
-            .expect("verify");
-        for table in RETIRING_SCOPED_TABLES {
-            let kept: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT count(*) FROM {table} WHERE community_id = $1"
-            )))
-            .bind(bystander)
-            .fetch_one(&db.pool)
-            .await
-            .expect("count bystander rows");
-            assert_eq!(kept, 1, "{table} keeps the bystander's row");
-        }
-    }
-
-    /// A deletion inventoried while the retiring tables existed and executed
-    /// after a later migration dropped them: the catalog still validates, the
-    /// purge and verification skip the missing tables, and another unknown
-    /// tenant table still fails closed.
-    #[tokio::test]
-    #[ignore = "requires Postgres"]
-    async fn retiring_scoped_tables_may_be_dropped_before_purge() {
-        let (db, store, _scratch) = scratch_retiring_store("deletion_retiring_dropped").await;
-        let (request, inventory) = inventoried_request(&db, &store).await;
-        for table in RETIRING_SCOPED_TABLES {
-            assert!(
-                inventory
-                    .schema
-                    .scoped_tables
-                    .iter()
-                    .any(|frozen| frozen == table),
-                "{table} is frozen while it exists"
-            );
-        }
-
-        // The contract migration lands after the request was inventoried.
-        for table in RETIRING_SCOPED_TABLES {
-            sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
-                .execute(&db.pool)
-                .await
-                .expect("drop retiring table");
-        }
-        store
+        let drift = store
             .validate_catalog()
             .await
-            .expect("catalog accepts the retiring tables absent");
-        let live = store
-            .inventory_schema(request.community_id)
-            .await
-            .expect("inventory after drop");
-        for table in RETIRING_SCOPED_TABLES {
-            assert!(!live.scoped_tables.iter().any(|live| live == table));
-        }
-
-        sqlx::query("CREATE TABLE deletion_unknown_scoped (community_id UUID NOT NULL)")
-            .execute(&db.pool)
-            .await
-            .expect("create unknown table");
-        let error = store
-            .validate_catalog()
-            .await
-            .expect_err("an unknown tenant table still fails closed");
+            .expect_err("the exact check reports the dropped tables")
+            .to_string();
         assert!(
-            error
-                .to_string()
-                .contains("(missing=, unknown=deletion_unknown_scoped)"),
-            "{error}"
+            drift.contains("(missing=, unknown=delivery_log,subscriptions)"),
+            "{drift}"
         );
-        sqlx::query("DROP TABLE deletion_unknown_scoped")
-            .execute(&db.pool)
-            .await
-            .expect("drop unknown table");
-
-        let token = fence_and_drain(&store, &request, &inventory).await;
-        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
-        for table in RETIRING_SCOPED_TABLES {
-            assert!(!deleted.contains_key(*table), "{table}");
-        }
-        store
-            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
-            .await
-            .expect("cache");
-        store
-            .verify_postgres_logically_deleted(&token)
-            .await
-            .expect("verify");
     }
 
     /// Report-backed staff actions FK `moderation_reports`, and outbox rows FK

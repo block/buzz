@@ -25,7 +25,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use buzz_db::backfill::{
     AnyBackfill, BackfillId, BackfillState, BackfillStore, BatchOutcome, Claim, Control,
-    ExecutionLimits, ValidationOutcome,
+    EventsWalk, ExecutionLimits, ValidationOutcome,
 };
 use buzz_db::moderation_home_backfill::ModerationHomeChannel;
 use buzz_db::Db;
@@ -35,6 +35,9 @@ use tracing::{info, warn};
 
 #[cfg(test)]
 mod postgres_tests;
+
+#[cfg(test)]
+mod tests;
 
 /// Mean wait between claim attempts when nothing is runnable or a store call
 /// failed. Each wait is jittered to 50–150% of this so a fleet restart does
@@ -61,13 +64,24 @@ pub struct Registration {
 /// A definition that ships in the same release as the write path it depends
 /// on is not `automatic`: an operator starts it once that release is on every
 /// relay and the old writers are gone.
-pub fn registrations() -> Result<Vec<Registration>> {
-    Ok(vec![Registration {
+///
+/// `example` adds [`EventsWalk`], a read-only template definition, for
+/// operators who want to exercise the lifecycle (`BUZZ_EXAMPLE_BACKFILL`). It
+/// is never automatic.
+pub fn registrations(example: bool) -> Result<Vec<Registration>> {
+    let mut registrations = vec![Registration {
         definition: Arc::new(
             ModerationHomeChannel::new().context("moderation home channel backfill")?,
         ),
         automatic: false,
-    }])
+    }];
+    if example {
+        registrations.push(Registration {
+            definition: Arc::new(EventsWalk::new()?),
+            automatic: false,
+        });
+    }
+    Ok(registrations)
 }
 
 /// Every definition this build runs and the startup mode: the registry the

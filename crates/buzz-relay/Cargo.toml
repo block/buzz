@@ -30,6 +30,7 @@ jsonwebtoken = { workspace = true }
 buzz-pubsub = { workspace = true }
 buzz-audit = { workspace = true }
 buzz-search = { workspace = true }
+buzz-outbox = { workspace = true }
 buzz-relay-mesh = { workspace = true }
 async-trait = "0.1"
 postcard = { workspace = true }

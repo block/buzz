@@ -1655,8 +1655,7 @@ mod wrong_scope_tests {
             db.lookup_community_by_host(Scope::Home(community), "example.test")
                 .await,
         );
-        // The operator-table and admin-action calls are fleet scoped.
-        invalid_data(db.list_relay_operators(Scope::Home(community)).await);
+        // The admin-action calls are fleet scoped.
         invalid_data(
             db.get_admin_action(Scope::Home(community), Uuid::new_v4())
                 .await,
