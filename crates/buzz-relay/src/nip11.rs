@@ -546,6 +546,11 @@ pub(crate) async fn nip11_document(
                 fi["public_profile"] = profile;
             }
         }
+        if let Some(directory) = crate::directory_profiles::discovery(state, tenant).await {
+            if let Some(fi) = info.federated_identity.as_mut() {
+                fi["directory"] = directory;
+            }
+        }
         if state.config.buzz_v1_enabled {
             use buzz_db::personal_read::{ELIGIBLE_KINDS, MAX_INTENTS};
             info.buzz_v1 = Some(BuzzV1Descriptor {
@@ -697,6 +702,68 @@ const _RELAY_INFO_BUILD_STATIC_INPUT_FENCE: fn(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn directory_discovery_is_independent_and_host_scoped() {
+        let base = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        let mut state = (*base).clone();
+        let mut config = (*state.config).clone();
+        config.relay_private_key = Some(state.relay_keypair.secret_key().to_secret_hex());
+        config.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+        config.nip_fi.source = crate::nip_fi_config::CommunitySource::Env;
+        config.nip_fi.communities = crate::nip_fi_config::NipFiCommunities::for_test_many(
+            &["https://relay.example", "https://other.example"],
+            &["https://issuer.example"],
+        );
+        config.nip_fi.profile_policies = vec![buzz_db::verified_profiles::ProfilePolicy {
+            issuer: "https://issuer.example".into(),
+            label: None,
+            refresh_seconds: 3600,
+            directory_fields: vec!["email".into()],
+            directory_community_fields: std::collections::BTreeMap::from([(
+                "relay.example".into(),
+                vec!["title".into()],
+            )]),
+        }];
+        state.config = std::sync::Arc::new(config);
+        for host in ["relay.example", "other.example"] {
+            state.tenant_host_cache.insert(
+                host.into(),
+                (
+                    buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4()),
+                    std::time::Instant::now(),
+                ),
+            );
+            let document =
+                serde_json::to_value(super::nip11_document(&state, host).await.unwrap()).unwrap();
+            assert!(document["federated_identity"]["public_profile"].is_null());
+            if host == "relay.example" {
+                assert_eq!(
+                    document["federated_identity"]["directory"],
+                    serde_json::json!({"kind":buzz_core::kind::KIND_DIRECTORY_PROFILE,"fields":["title"]})
+                );
+            } else {
+                assert!(document["federated_identity"]["directory"].is_null());
+            }
+        }
+        // A nonempty local allowlist is not issuer authorization for this host.
+        let mut config = (*state.config).clone();
+        config.nip_fi.communities = crate::nip_fi_config::NipFiCommunities::for_test(
+            "https://relay.example",
+            &["https://unrelated.example"],
+        );
+        state.config = std::sync::Arc::new(config);
+        let document = serde_json::to_value(
+            super::nip11_document(&state, "relay.example")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(document["federated_identity"]["directory"].is_null());
+    }
+
     // Clients attach evidence only when the relay advertises NIP-FI, so a
     // shadow relay must serve enforce's exact document. Mutation: gating on
     // `enforces()` makes shadow serve Off's document → RED.

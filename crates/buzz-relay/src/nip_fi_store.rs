@@ -183,6 +183,26 @@ impl CommandReplayGuard for PostgresCommandReplayGuard {
                 .claim_nip_fi_disconnect(self.mode, &db_claim)
                 .await
                 .map_err(internal_store_error)?;
+            if self.mode == NipFiDisconnectMode::Enforce && outcome == NipFiClaimOutcome::Claimed {
+                // Best-effort immediate projection cleanup. The disconnect is already durable,
+                // pins GC while a directory depends on it, and the leader retries below.
+                // Row-local retries must not hold up the actual disconnect response
+                // through a whole batch of contended directory locks.
+                match tokio::time::timeout(
+                    Duration::from_secs(1),
+                    self.db.sweep_revoked_directory_profiles(),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(error_kind=%error.kind(),"directory revocation cleanup deferred to durable sweep")
+                    }
+                    Err(_) => tracing::warn!(
+                        "directory cleanup immediate budget elapsed; durable sweep will retry"
+                    ),
+                }
+            }
             match outcome {
                 NipFiClaimOutcome::Claimed => Ok(ClaimOutcome::Claimed),
                 NipFiClaimOutcome::Replay => Ok(ClaimOutcome::Replay),
@@ -211,6 +231,18 @@ impl CommandReplayGuard for PostgresCommandReplayGuard {
 /// Run one bounded prune pass over expired NIP-FI command replays and expired
 /// historical disconnect rows.
 pub async fn prune_nip_fi_store_once(db: &Db) -> buzz_db::Result<(u64, u64)> {
+    // Durable disconnect records outlive their directory dependents. Retry failures
+    // on the next leader pass rather than abandoning a leaver's cached data.
+    for _ in 0..MAX_BATCHES_PER_PASS {
+        match db.sweep_revoked_directory_profiles().await {
+            Ok(100) => {}
+            Ok(_) => break,
+            Err(error) => {
+                tracing::warn!(error_kind=%error.kind(),"Directory sweep failed; continuing independent replay/disconnect pruning");
+                break;
+            }
+        }
+    }
     let mut replays_total = 0u64;
     for _ in 0..MAX_BATCHES_PER_PASS {
         let deleted = db
@@ -242,6 +274,7 @@ pub async fn prune_nip_fi_store_once(db: &Db) -> buzz_db::Result<(u64, u64)> {
 /// Resigns leadership cleanly when `cancel` fires.
 pub async fn run_nip_fi_store_pruner(db: Db, cancel: CancellationToken) {
     let mut leader: Option<SessionLeader> = None;
+    let mut next_prune = tokio::time::Instant::now();
     loop {
         if cancel.is_cancelled() {
             return;
@@ -276,23 +309,27 @@ pub async fn run_nip_fi_store_pruner(db: Db, cancel: CancellationToken) {
             }
         }
 
-        match prune_nip_fi_store_once(&db).await {
-            Ok((replays, disconnects)) => {
-                if replays > 0 || disconnects > 0 {
-                    tracing::debug!(replays, disconnects, "nip-fi pruner: pruned expired rows");
+        if tokio::time::Instant::now() >= next_prune {
+            next_prune = tokio::time::Instant::now() + PRUNE_INTERVAL;
+            match prune_nip_fi_store_once(&db).await {
+                Ok((replays, disconnects)) => {
+                    if replays > 0 || disconnects > 0 {
+                        tracing::debug!(replays, disconnects, "nip-fi pruner: pruned expired rows");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "nip-fi pruner: prune pass failed");
                 }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "nip-fi pruner: prune pass failed");
-            }
+        } else if let Err(error) = db.sweep_revoked_directory_profiles().await {
+            tracing::warn!(%error,"directory revocation sweep failed; retained disconnects will retry");
         }
-
         tokio::select! {
             () = cancel.cancelled() => {
                 drop(leader);
                 return;
             }
-            () = tokio::time::sleep(PRUNE_INTERVAL) => {}
+            () = tokio::time::sleep(Duration::from_secs(15)) => {}
         }
     }
 }
@@ -300,6 +337,77 @@ pub async fn run_nip_fi_store_pruner(db: Db, cancel: CancellationToken) {
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn directory_contention_does_not_hold_up_a_durable_disconnect() {
+        let (state, tenant, key, _) = crate::directory_profiles::postgres_tests::fixture().await;
+        let now = Utc::now();
+        let pubkey = key.public_key();
+        let fields = std::collections::BTreeMap::from([("title".into(), "Synthetic".into())]);
+        state
+            .db
+            .seed_directory_profile(
+                buzz_db::Scope::Home(tenant.community()),
+                buzz_db::directory_profiles::DirectoryAdmission {
+                    issuer: "test-issuer",
+                    pubkey: &pubkey.to_hex(),
+                    issued_at: now,
+                    admitted_at: now,
+                    fields: &fields,
+                    membership_required: false,
+                    enabled: true,
+                },
+                &state.relay_keypair,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut held = state.db.pool().begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,30624))")
+            .bind(format!(
+                "directory:{}:{}",
+                tenant.community().as_uuid(),
+                pubkey.to_hex()
+            ))
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let guard = PostgresCommandReplayGuard::new(state.db.clone(), 3600, 100);
+        let jti = uuid::Uuid::new_v4().to_string();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            guard.try_claim(CommandClaim {
+                issuer: "test-issuer",
+                jti: &jti,
+                ttl_secs: 60,
+                target: &pubkey,
+                until: now + chrono::Duration::seconds(60),
+                scope: buzz_auth::DenyScope::WholeKey,
+                capacity: 100,
+                now,
+            }),
+        )
+        .await
+        .expect("directory row's 5s lock wait must not delay the disconnect")
+        .unwrap();
+        assert_eq!(result, ClaimOutcome::Claimed);
+        let persisted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM nip_fi_disconnects WHERE mode='enforce' AND issuer=$1 AND target_pubkey=$2)")
+            .bind("test-issuer").bind(pubkey.to_bytes().as_slice()).fetch_one(state.db.pool()).await.unwrap();
+        assert!(persisted);
+        assert!(
+            crate::directory_profiles::postgres_tests::head(&state, &tenant, &key)
+                .await
+                .is_some()
+        );
+        held.rollback().await.unwrap();
+        assert!(state.db.sweep_revoked_directory_profiles().await.unwrap() >= 1);
+        assert!(
+            crate::directory_profiles::postgres_tests::head(&state, &tenant, &key)
+                .await
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires Postgres"]

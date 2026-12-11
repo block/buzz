@@ -161,6 +161,7 @@ mod admission_postgres_tests;
 #[cfg(test)]
 mod reference_check_postgres_tests;
 
+pub mod directory_profiles;
 /// Durable NIP-FI verified-profile projection state.
 pub mod verified_profiles;
 

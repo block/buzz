@@ -4283,7 +4283,15 @@ fn queues_search_outbox(function_source: &str) -> bool {
 /// kinds that are never searchable (or columns search never reads). A slice
 /// runs to the next function, so a module-level SQL constant counts toward the
 /// function above it.
-const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 12] = [
+const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 14] = [
+    (
+        "store/directory_profiles.rs: async fn replace(",
+        "relay-only directory kind 30624 is not searchable",
+    ),
+    (
+        "store/directory_profiles.rs: async fn erase(",
+        "relay-only directory kind 30624 is not searchable",
+    ),
     (
         "store/event.rs: pub async fn soft_delete_discovery_events(",
         "NIP-29 discovery kinds 39000-39002",

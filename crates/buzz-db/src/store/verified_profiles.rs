@@ -20,6 +20,24 @@ pub struct ProfilePolicy {
     pub label: Option<String>,
     /// Unchanged-name refresh interval.
     pub refresh_seconds: i64,
+    /// Explicit directory vocabulary allowlist; empty disables directory publication.
+    pub directory_fields: Vec<String>,
+    /// Optional host-specific allowlists. When nonempty, unlisted hosts publish nothing.
+    pub directory_community_fields: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl ProfilePolicy {
+    /// Exact host-scoped directory allowlist; never inherit a neighboring community's override.
+    pub fn directory_fields_for_host(&self, host: &str) -> &[String] {
+        if self.directory_community_fields.is_empty() {
+            &self.directory_fields
+        } else {
+            self.directory_community_fields
+                .get(host)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        }
+    }
 }
 
 impl std::fmt::Debug for ProfilePolicy {

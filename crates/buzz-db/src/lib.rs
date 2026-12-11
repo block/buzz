@@ -157,5 +157,6 @@ pub struct ReadAt<T> {
 
 use buzz_core::CommunityId;
 
+pub use store::directory_profiles;
 /// Durable NIP-FI verified-profile projection state.
 pub use store::verified_profiles;

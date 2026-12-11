@@ -446,6 +446,7 @@ fn undeletable_by_request(kind: u32) -> bool {
     matches!(
         kind,
         KIND_VERIFIED_PROFILE
+            | buzz_core::kind::KIND_DIRECTORY_PROFILE
             | buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
             | buzz_core::kind::KIND_SCHEDULE_STATUS
     )

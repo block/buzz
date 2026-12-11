@@ -1561,6 +1561,8 @@ mod postgres_tests {
             .expect("apply migrations for schema parity");
 
         for table in [
+            "nip_fi_directory_heads",
+            "nip_fi_profile_heads",
             "community_serving_write_leases",
             "media_uploaders",
             "audit_log",
@@ -2687,7 +2689,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
+                "(missing=channel_heads,git_grants,nip_fi_directory_heads,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2749,7 +2751,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
+                "(missing=channel_heads,git_grants,nip_fi_directory_heads,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );

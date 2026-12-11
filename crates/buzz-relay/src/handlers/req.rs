@@ -1649,7 +1649,12 @@ fn filter_to_query_params(
         .filter(|values| !values.is_empty())
         .map(|values| values.iter().map(|v| v.to_string()).collect());
 
-    let tag_values = group_state_tag_values(filter);
+    let mut tag_values = group_state_tag_values(filter);
+    // Manager queries must match before SQL LIMIT, including mixed-kind filters.
+    let manager_tag = nostr::SingleLetterTag::lowercase(nostr::Alphabet::M);
+    if let Some(values) = filter.generic_tags.get(&manager_tag) {
+        tag_values.push(("m".into(), values.iter().map(ToString::to_string).collect()));
+    }
     // NIP-CL: a membership notice's `#t` is its channel type. SQL keeps only
     // the types this filter may see; a filter without `#t` sees legacy types.
     let notice_channel_types = buzz_core::filter::notice_channel_types(filter);
@@ -2538,6 +2543,16 @@ mod tests {
         community: buzz_core::CommunityId,
     ) -> EventQuery {
         filter_to_query_params(filter, channel_id, community, &test_relay())
+    }
+
+    #[test]
+    fn directory_manager_tag_is_pushed_before_limit() {
+        let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let manager = nostr::Keys::generate().public_key().to_hex();
+        let filter:Filter=serde_json::from_value(serde_json::json!({"kinds":[buzz_core::kind::KIND_DIRECTORY_PROFILE],"#m":[manager.clone()],"limit":1})).unwrap();
+        let q = query_params(&filter, None, community);
+        assert_eq!(q.tag_values, vec![("m".into(), vec![manager])]);
+        assert_eq!(q.limit, Some(1));
     }
 
     /// Each channel pin on a history query maps to the scope that names it.

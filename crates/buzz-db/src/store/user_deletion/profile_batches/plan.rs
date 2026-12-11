@@ -70,6 +70,7 @@ pub(super) async fn inspect(conn: &mut PgConnection, scope: Scope, max_items: u3
         }
     }
     rows::collect(conn, &mut plan, &rows::HEADS, &[], max_items).await?;
+    rows::collect(conn, &mut plan, &rows::DIRECTORY_HEADS, &[], max_items).await?;
     rows::collect(conn, &mut plan, &rows::ARCHIVES, &[], max_items).await?;
     // Archive rows go first, then snapshots; retries can find stale snapshots while identities remain.
     for op in snapshots {

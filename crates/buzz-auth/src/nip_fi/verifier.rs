@@ -506,6 +506,15 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
             None
         };
 
+        // Top-level directory evidence is independent of the closed identity claim.
+        let directory_assertion = (actor_class == ActorClass::Person && owner.is_none())
+            .then(|| {
+                claims
+                    .get("directory")
+                    .map(super::directory::DirectoryClaim::from_value)
+            })
+            .flatten();
+
         Ok(VerifiedAssertion::seal(
             policy.issuer().to_owned(),
             subject,
@@ -524,7 +533,8 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
                 token.to_owned(),
             ),
         )
-        .with_profile_assertion(profile_assertion))
+        .with_profile_assertion(profile_assertion)
+        .with_directory_assertion(directory_assertion))
     }
 
     fn unverified_issuer(&self, token: &str) -> Result<String, VerifierError> {

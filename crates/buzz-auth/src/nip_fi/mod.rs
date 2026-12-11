@@ -15,6 +15,7 @@ pub mod community;
 pub mod config;
 pub mod denial;
 pub mod deny_map;
+pub mod directory;
 pub mod discovery;
 pub mod jwks;
 pub mod provision;

@@ -2109,6 +2109,55 @@ mod tests {
         use super::*;
         use buzz_db::Scope;
 
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn directory_ws_auth_publishes_only_allowlisted_fields() {
+            use std::sync::Arc;
+            let (state, tenant, key, assertion) =
+                crate::directory_profiles::postgres_tests::fixture().await;
+            let challenge = "directory-privacy-auth";
+            let mut connection = crate::connection::tests::test_conn_gated(
+                AuthState::Pending {
+                    challenge: challenge.into(),
+                    started_at: Instant::now(),
+                },
+                Some(assertion),
+                tenant.community(),
+                Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            );
+            let event = EventBuilder::new(Kind::Authentication, "")
+                .tag(Tag::parse(["relay", "ws://test.local"]).unwrap())
+                .tag(Tag::parse(["challenge", challenge]).unwrap())
+                .sign_with_keys(&key)
+                .unwrap();
+            handle_auth(event, Arc::clone(&connection.conn), Arc::clone(&state)).await;
+            let mut accepted = false;
+            while let Ok(WsMessage::Text(text)) = connection.send_rx.try_recv() {
+                accepted |= is_ok_true(text.as_str());
+            }
+            assert!(
+                accepted,
+                "real NIP-42 AUTH must commit before directory publication"
+            );
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Some(event) =
+                        crate::directory_profiles::postgres_tests::head(&state, &tenant, &key).await
+                    {
+                        break event;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                event["tags"],
+                serde_json::json!([["d", key.public_key().to_hex()], ["title", "Engineer"]])
+            );
+            connection.conn.cancel.cancel();
+        }
+
         // Shadow records the deny-set check where enforce runs it, and admits
         // with OK(true) either way, as Off does. Mutation: deleting root's
         // `observe_admission` call records nothing.

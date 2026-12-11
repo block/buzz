@@ -105,6 +105,7 @@ pub const PURGE_BATCH_ROWS: i64 = 5_000;
 /// [`PENDING_SCOPED_TABLES`] are accepted present or absent and are not listed
 /// here.
 pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
+    "nip_fi_directory_heads",
     "nip_fi_profile_heads",
     "api_tokens",
     "archived_identities",
@@ -212,6 +213,7 @@ const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
 /// key needs the order, but the list must stay complete
 /// ([`EXPECTED_SCOPED_TABLES`] gates it).
 pub const PURGE_SCOPED_TABLES: &[&str] = &[
+    "nip_fi_directory_heads",
     "nip_fi_profile_heads",
     "personal_read_frontiers",
     "personal_read_accounts",

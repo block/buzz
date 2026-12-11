@@ -2182,6 +2182,42 @@ fn community_binding_rejects_empty_parts() {
 }
 
 #[test]
+fn directory_and_public_profile_claims_are_independent() {
+    let verifier = verifier_with(dedicated_policy(ISSUER));
+    let community = CommunityBinding::new(AUDIENCE.into(), vec![ISSUER.into()]).unwrap();
+    for (profile, valid) in [
+        (json!({"display_name":"Alice","username":"alice"}), true),
+        (
+            json!({"display_name":"Alice","username":"alice","title":"invalid identity extension"}),
+            false,
+        ),
+    ] {
+        let token = mint(
+            Some("nip-fi+jwt"),
+            TEST_KID,
+            json!({"sub":"user","nostr_public_profile":profile,"directory":{"title":"Engineer","remote":"false","email":42}}),
+        );
+        let verified = verifier.verify(&token, &community).unwrap();
+        assert_eq!(
+            verified.profile_assertion().unwrap().profile.is_some(),
+            valid
+        );
+        let directory = verified.directory_assertion().unwrap();
+        assert_eq!(
+            directory.fields.get("title").map(String::as_str),
+            Some("Engineer")
+        );
+        assert_eq!(
+            directory.fields.get("remote").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(directory.rejected, ["email"]);
+        assert!(verified.capabilities().is_empty());
+        assert!(!format!("{verified:?}").contains("Engineer"));
+    }
+}
+
+#[test]
 fn public_profile_is_output_only_and_malformed_claims_do_not_deny() {
     // FI-TRACE-PUBLIC-PROFILE-MALFORMED and FI-TRACE-PUBLIC-PROFILE-SCOPE.
     let verifier = verifier_with(dedicated_policy(ISSUER));

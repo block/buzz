@@ -7,6 +7,12 @@ CREATE TABLE nip_fi_profile_heads (
     PRIMARY KEY (community_id, pubkey)
 );
 
+CREATE INDEX idx_nip_fi_profile_heads_username ON nip_fi_profile_heads (
+    community_id, issuer,
+    (jsonb_path_query_first(event, 'strict $.tags[*] ? (@[0] == "username")[1]', '{}', true) #>> '{}'),
+    issued_at DESC, pubkey
+);
+
 -- Profile name search over verified names
 -- (crates/buzz-search/src/query.rs, verified_names_tsv).
 CREATE INDEX idx_nip_fi_profile_heads_names ON nip_fi_profile_heads USING GIN (
