@@ -728,20 +728,25 @@ async fn an_agents_release_uses_its_rate_tier() {
         .expect("join");
     state.invalidate_membership(&b.f.tenant, b.channel, &agent);
 
-    // Spend the standard agent allowance, which stays below the elevated one.
+    // Spend the standard allowance with a bounded fixture: the exact quota
+    // counter at the standard limit, with a TTL that outlives both passes.
     let limits = &state.auth.config().rate_limits;
-    assert!(limits.agent_standard_messages_per_min < limits.agent_elevated_messages_per_min);
-    while crate::admission::check_principal(
-        state.admission_rate_limiter.as_ref(),
+    let standard = AgentTier::Standard.messages_per_min(limits);
+    assert!(standard + 2 <= AgentTier::Elevated.messages_per_min(limits));
+    let key = buzz_auth::rate_limit::rate_limit_key(
         &b.f.tenant,
         &b.author.public_key(),
-        LimitType::Messages,
-        60,
-        limits.agent_standard_messages_per_min,
-    )
-    .await
-    .is_ok()
-    {}
+        &LimitType::Messages,
+    );
+    let mut redis = state.redis_pool.clone();
+    let _: () = redis::cmd("SET")
+        .arg(&key)
+        .arg(standard)
+        .arg("EX")
+        .arg(120)
+        .query_async(&mut redis)
+        .await
+        .expect("seed the quota counter");
 
     let due = b.now + 3600;
     let message = note(&b, b.channel, due, "from an elevated agent", &[]);
@@ -756,8 +761,20 @@ async fn an_agents_release_uses_its_rate_tier() {
     )
     .await
     .expect("raise the tier");
-    // The deferral holds the schedule until the minute's quota resets.
-    pass(state, due + 61).await;
+    // The standard release spent one more attempt, and the window is still
+    // open, so only the elevated limit lets the second attempt through.
+    let (count, ttl_ms): (u64, i64) = redis::pipe()
+        .cmd("GET")
+        .arg(&key)
+        .cmd("PTTL")
+        .arg(&key)
+        .query_async(&mut redis)
+        .await
+        .expect("read the quota counter");
+    assert_eq!(count, standard + 1);
+    assert!(ttl_ms > 0, "the quota window expired between passes");
+    // The deferral holds the schedule until the counter's TTL (at most 120 s).
+    pass(state, due + 121).await;
     assert_eq!(outcome(&b, &address).await, sent(&message));
     agent_tier::set(
         &state.redis_pool,

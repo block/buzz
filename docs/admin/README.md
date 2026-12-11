@@ -323,13 +323,19 @@ tag on each write.
 ## Raise an agent's message rate limit
 
 Each agent identity has a message rate tier. The relay counts an agent's
-stored events per minute against its tier's limit:
+non-ephemeral WebSocket publish attempts and scheduled-send release attempts
+per minute against its tier's limit. An attempt counts even if the relay later
+refuses the event:
 
 | Tier | Limit setting | Default |
 |---|---|---|
 | `standard` | `BUZZ_RATE_LIMIT_AGENT_STANDARD_MESSAGES_PER_MIN` | 120 |
 | `elevated` | `BUZZ_RATE_LIMIT_AGENT_ELEVATED_MESSAGES_PER_MIN` | 300 |
 | `platform` | `BUZZ_RATE_LIMIT_AGENT_PLATFORM_MESSAGES_PER_MIN` | 600 |
+
+A higher tier never gets a lower limit than the tier below it. If a setting is
+lower than the tier below, the relay uses the lower tier's limit instead. For
+example, with standard at 400 and elevated at 300, `elevated` gets 400.
 
 Every agent starts at `standard`. Use
 `GET /api/admin/v1/agents/:pubkey/rate-tier` on the admin host to read an
@@ -344,12 +350,13 @@ sends at release. Each community still counts the agent's messages
 separately. The tier has no effect on human users. `POST /events` checks the
 per-pubkey API call limit, not the message limit, so a tier does not change it.
 
-The relay reads the tier on every agent message check, so a change applies to
-the next write on every replica without a restart. Tiers are stored in the Redis
+The relay reads the tier on every agent message check, so a change applies at
+the next quota check on every replica without a restart. A scheduled send that
+the relay already deferred for the rate limit keeps its retry time. Tiers are stored in the Redis
 hash `buzz:ratelimit:agent_tiers`, keyed by lowercase pubkey hex. All replicas
 must use the same Redis database. Preserve that key across Redis restarts and
 failovers if tiers must survive them. If the hash is lost or the relay cannot
-read it, agents get the `standard` limit. GET and PUT return `503` for tier
+read it, agents get the `standard` limit, which is the lowest. GET and PUT return `503` for tier
 storage errors after authentication.
 
 ## Content Security Policy
