@@ -16,9 +16,8 @@ use std::time::{Duration, Instant};
 
 use buzz_core::TenantContext;
 use buzz_db::search_outbox::SearchDocument;
-use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
-use buzz_search::SearchService;
+use buzz_search::{BackendGetter, BackendSetting, SearchService};
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use serde_json::{json, Value};
@@ -32,10 +31,9 @@ fn opensearch_url() -> String {
     std::env::var("BUZZ_TEST_OPENSEARCH_URL").unwrap_or_else(|_| "http://localhost:9200".into())
 }
 
-/// The relay's `buzz.relay.search.backend` and
-/// `buzz.relay.search.shadow-sample-percent` values, changeable while the
-/// relay runs, like a LaunchDarkly flag. They answer only the process
-/// context: neither may be evaluated for the searched community.
+/// The relay's `buzz.relay.search.backend-mode` (0 Postgres, 1 shadow,
+/// 2 OpenSearch) and `buzz.relay.search.shadow-sample-percent` values,
+/// changeable while the relay runs, like a LaunchDarkly flag.
 struct BackendFlags {
     backend: AtomicI64,
     shadow_sample_percent: AtomicI64,
@@ -44,10 +42,8 @@ struct BackendFlags {
 impl Default for BackendFlags {
     fn default() -> Self {
         Self {
-            backend: AtomicI64::new(buzz_search::SEARCH_BACKEND_FLAG.default()),
-            shadow_sample_percent: AtomicI64::new(
-                buzz_search::SHADOW_SAMPLE_PERCENT_FLAG.default(),
-            ),
+            backend: AtomicI64::new(0),
+            shadow_sample_percent: AtomicI64::new(100),
         }
     }
 }
@@ -60,27 +56,17 @@ impl BackendFlags {
     fn set_shadow_sample_percent(&self, value: i64) {
         self.shadow_sample_percent.store(value, Ordering::SeqCst);
     }
-}
 
-impl FlagEvaluator for BackendFlags {
-    fn evaluate_bool(&self, flag: BooleanFlag, _context: &EvaluationContext) -> bool {
-        flag.default()
-    }
-
-    fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64 {
-        assert_eq!(
-            *context,
-            EvaluationContext::for_process(),
-            "{} is one value for the whole relay",
-            flag.key()
-        );
-        if flag == buzz_search::SEARCH_BACKEND_FLAG {
-            self.backend.load(Ordering::SeqCst)
-        } else if flag == buzz_search::SHADOW_SAMPLE_PERCENT_FLAG {
-            self.shadow_sample_percent.load(Ordering::SeqCst)
-        } else {
-            panic!("unexpected flag {}", flag.key())
-        }
+    fn getter(self: &Arc<Self>) -> BackendGetter {
+        let flags = Arc::clone(self);
+        Arc::new(move || {
+            let mode = match flags.backend.load(Ordering::SeqCst) {
+                1 => BackendSetting::Shadow,
+                2 => BackendSetting::OpenSearch,
+                _ => BackendSetting::Postgres,
+            };
+            (mode, flags.shadow_sample_percent.load(Ordering::SeqCst))
+        })
     }
 }
 
@@ -111,7 +97,7 @@ impl Fixture {
             SearchService::with_opensearch_switch(
                 buzz_db::SearchStore::from_pool(state.db.pool().clone()),
                 index.clone(),
-                Arc::clone(&flags) as Arc<dyn FlagEvaluator>,
+                flags.getter(),
             )
             .with_shadow_deadline(shadow_deadline),
         );

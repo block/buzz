@@ -24,17 +24,10 @@ pub enum StorageMetricsMode {
     Disabled,
 }
 
-impl StorageMetricsMode {
-    /// Read `BUZZ_STORAGE_METRICS`. Unset enables the database reader.
-    /// Legacy `inline`/`on` values also select the reader so existing charts
-    /// need no coordinated mode change. `off` and unknown values disable it.
-    pub fn from_env() -> Self {
-        let value = std::env::var("BUZZ_STORAGE_METRICS").ok();
-        parse_storage_metrics_mode(value.as_deref())
-    }
-}
-
-fn parse_storage_metrics_mode(value: Option<&str>) -> StorageMetricsMode {
+/// Parse `BUZZ_STORAGE_METRICS`. Unset enables the database reader.
+/// Legacy `inline`/`on` values also select the reader so existing charts
+/// need no coordinated mode change. `off` and unknown values disable it.
+pub(crate) fn parse_storage_metrics_mode(value: Option<&str>) -> StorageMetricsMode {
     match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("off") => StorageMetricsMode::Disabled,
         Some("inline") => {

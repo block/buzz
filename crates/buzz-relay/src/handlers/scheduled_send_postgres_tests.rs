@@ -4,10 +4,10 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+use crate::settings::{flags::EvaluationContext, flags::FlagEvaluator, registry::Live};
 use buzz_auth::Scope;
 use buzz_core::kind::KIND_SCHEDULE_INSTRUCTION;
 use buzz_db::scheduled_send::{ActiveSchedule, InstructionOutcome, ScheduleInstruction};
-use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use serde_json::json;
 use uuid::Uuid;
@@ -25,23 +25,27 @@ use crate::state::AppState;
 pub(super) struct Switches(Mutex<HashSet<&'static str>>);
 
 impl Switches {
-    pub(super) fn set(&self, flag: BooleanFlag, on: bool) {
+    pub(super) fn set(&self, flag: &Live<bool>, on: bool) {
         let mut keys = self.0.lock().expect("switches");
         if on {
-            keys.insert(flag.key());
+            keys.insert(flag.key);
         } else {
-            keys.remove(flag.key());
+            keys.remove(flag.key);
         }
     }
 }
 
 impl FlagEvaluator for Switches {
-    fn evaluate_bool(&self, flag: BooleanFlag, _: &EvaluationContext) -> bool {
-        self.0.lock().expect("switches").contains(flag.key())
+    fn bool_value(&self, key: &str, _: &EvaluationContext, _: bool) -> Option<bool> {
+        Some(self.0.lock().expect("switches").contains(key))
     }
 
-    fn evaluate_int(&self, flag: IntegerFlag, _: &EvaluationContext) -> i64 {
-        flag.default()
+    fn int_value(&self, _: &str, _: &EvaluationContext, _: i64) -> Option<i64> {
+        None
+    }
+
+    fn str_value(&self, _: &str, _: &EvaluationContext, _: &str) -> Option<String> {
+        None
     }
 }
 
@@ -58,7 +62,7 @@ pub(super) struct Bench {
 pub(super) fn switch(state: &mut Arc<AppState>, switches: &Arc<Switches>) {
     Arc::get_mut(state)
         .expect("the test owns its state")
-        .feature_flags = Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+        .feature_flags = Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
         "test",
         switches.clone(),
     ));

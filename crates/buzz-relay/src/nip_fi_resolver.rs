@@ -99,17 +99,29 @@ impl Default for ResolverBounds {
     }
 }
 
+#[cfg(test)]
+impl ResolverBounds {
+    /// [`Self::from_snapshot`] over the process environment.
+    pub fn from_env(db_pool_size: u32) -> Result<Self, ConfigError> {
+        Self::from_snapshot(&*crate::config::load_env()?, db_pool_size)
+    }
+}
+
 impl ResolverBounds {
     /// Read the tunable bounds from the environment, defaulting unset ones,
     /// and keep `max_inflight` below `db_pool_size` (at least 1).
-    pub fn from_env(db_pool_size: u32) -> Result<Self, ConfigError> {
+    pub fn from_snapshot(
+        env: &crate::settings::registry::EnvSnapshot,
+        db_pool_size: u32,
+    ) -> Result<Self, ConfigError> {
         let d = Self::default();
         let bounded = |name: &str, max: u64, default: usize| -> Result<usize, ConfigError> {
-            Ok(crate::nip_fi_config::parse_u64_bounded(name, 1, max)?
+            Ok(crate::nip_fi_config::parse_u64_bounded(env, name, 1, max)?
                 .map_or(default, |v| v as usize))
         };
         let below_interval = REFRESH_INTERVAL.as_millis() as u64 - 1;
         let refresh_timeout = crate::nip_fi_config::parse_u64_bounded(
+            env,
             "BUZZ_NIP_FI_SNAPSHOT_REFRESH_TIMEOUT_MS",
             1,
             below_interval,

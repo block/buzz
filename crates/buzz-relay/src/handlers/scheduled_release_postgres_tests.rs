@@ -602,7 +602,7 @@ async fn a_release_waits_for_its_turn_and_not_past_its_window() {
 
     let waiting = note(&b, b.channel, due, "over the limit", &[]);
     let address = schedule(&b, &waiting).await;
-    let per_minute = state.auth.config().rate_limits.human_messages_per_min;
+    let per_minute = crate::settings::HUMAN_MESSAGES_PER_MIN.default;
     for now in [due + 31, due + window] {
         while crate::admission::check_principal(
             state.admission_rate_limiter.as_ref(),
@@ -1371,9 +1371,9 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use crate::settings::{flags::EvaluationContext, flags::FlagEvaluator};
     use buzz_auth::NipFiMode;
     use buzz_core::CommunityId;
-    use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
     use buzz_pubsub::rate_limiter::RedisRateLimiter;
 
     use super::scheduled_release::{
@@ -1405,17 +1405,22 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
 
     struct OnlyCommunityEnabled(CommunityId);
     impl FlagEvaluator for OnlyCommunityEnabled {
-        fn evaluate_bool(&self, flag: BooleanFlag, ctx: &EvaluationContext) -> bool {
-            (flag.key() == ENABLED_FLAG.key() || flag.key() == ACCEPTING_FLAG.key())
-                && ctx.community() == Some(self.0)
+        fn bool_value(&self, key: &str, ctx: &EvaluationContext, _: bool) -> Option<bool> {
+            Some(
+                (key == ENABLED_FLAG.key || key == ACCEPTING_FLAG.key)
+                    && ctx.community() == Some(self.0),
+            )
         }
-        fn evaluate_int(&self, flag: IntegerFlag, _: &EvaluationContext) -> i64 {
-            flag.default()
+        fn int_value(&self, _: &str, _: &EvaluationContext, _: i64) -> Option<i64> {
+            None
+        }
+        fn str_value(&self, _: &str, _: &EvaluationContext, _: &str) -> Option<String> {
+            None
         }
     }
 
     let mut runner_state = (*enabled.f.state).clone();
-    runner_state.feature_flags = Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+    runner_state.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
         "test-cursor",
         Arc::new(OnlyCommunityEnabled(enabled_community)),
     ));

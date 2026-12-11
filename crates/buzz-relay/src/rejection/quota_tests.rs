@@ -2,8 +2,8 @@
 //! disposable identities and expiring keys, never FLUSHDB or a shared identity.
 
 use super::*;
+use crate::settings::flags::Value;
 use axum::extract::ws::Message as WsMessage;
-use buzz_auth::{AuthService, RateLimitConfig};
 use buzz_pubsub::rate_limiter::RedisRateLimiter;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use nostr::{EventBuilder, Keys, Kind};
@@ -15,15 +15,16 @@ use crate::connection::tests::{authenticated_state, read_frame, test_conn_with_a
 async fn state_with_limits(messages: u64, agent_messages: u64, ws: u64) -> AppState {
     let url = std::env::var("BUZZ_TEST_REDIS_URL").expect("explicit isolated BUZZ_TEST_REDIS_URL");
     let mut state = (*crate::state::tests::test_state().await).clone();
-    let mut auth = state.auth.config().clone();
-    auth.rate_limits = RateLimitConfig {
-        human_messages_per_min: messages,
-        agent_standard_messages_per_min: agent_messages,
-        human_ws_events_per_sec: ws,
-        human_api_calls_per_min: 2,
-        ..RateLimitConfig::default()
-    };
-    state.auth = Arc::new(AuthService::new(auth));
+    let int = |limit: u64| Value::Int(i64::try_from(limit).unwrap());
+    state.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([
+        (crate::settings::HUMAN_MESSAGES_PER_MIN.key, int(messages)),
+        (
+            crate::settings::AGENT_STANDARD_MESSAGES_PER_MIN.key,
+            int(agent_messages),
+        ),
+        (crate::settings::HUMAN_WS_EVENTS_PER_SEC.key, int(ws)),
+        (crate::settings::HUMAN_API_CALLS_PER_MIN.key, int(2)),
+    ]));
     state.redis_pool = buzz_pubsub::redis_connection(&url).unwrap();
     state.admission_rate_limiter = Arc::new(RedisRateLimiter::new(state.redis_pool.clone()));
     state

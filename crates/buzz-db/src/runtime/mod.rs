@@ -315,6 +315,8 @@ pub struct Db {
     pub(crate) host_policy_pool: PgPool,
     /// Maximum connections configured for this pool (from [`DbConfig::max_connections`]).
     pub(crate) max_connections: u32,
+    /// Active communities one owner may hold (from [`DbConfig::max_communities_per_owner`]).
+    pub(crate) max_communities_per_owner: i64,
     /// Optional read-replica pool (from [`DbConfig::read_database_url`]).
     ///
     /// `None` means no replica is configured and every read routes to the
@@ -798,6 +800,10 @@ pub enum DbReadinessOutcome {
 /// Configuration for the Postgres connection pool.
 #[derive(Debug, Clone)]
 pub struct DbConfig {
+    /// Active communities one owner may hold. The relay reads
+    /// `BUZZ_MAX_COMMUNITIES_PER_OWNER`; defaults to
+    /// [`crate::relay_members::MAX_COMMUNITIES_PER_OWNER`].
+    pub max_communities_per_owner: i64,
     /// Enable push producers on every writer connection. Defaults to false.
     /// Relay startup copies `BUZZ_PUSH_ENABLED`; auxiliary writers stay off.
     pub push_enabled: bool,
@@ -886,6 +892,7 @@ impl Default for DbConfig {
     /// At 20 main + 5 audit = 25/pod, four relay pods fit within the PG limit.
     fn default() -> Self {
         Self {
+            max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
             push_enabled: false,
             database_url: "postgres://buzz:buzz_dev@localhost:5432/buzz".to_string(), // sadscan:disable np.postgres.1
             read_database_url: None,
@@ -953,12 +960,14 @@ impl DbConfig {
     /// This belongs in `buzz-db` so relay, admin, deletion, and audit writers
     /// share one policy. The separately deployed push gateway owns its own
     /// database and session policy.
-    pub fn with_session_timeouts_from_env(mut self) -> Self {
-        fn parse(key: &str) -> Option<u64> {
-            std::env::var(key)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-        }
+    pub fn with_session_timeouts_from_env(self) -> Self {
+        self.with_session_timeouts(|key| std::env::var(key).ok())
+    }
+
+    /// [`Self::with_session_timeouts_from_env`] over `var`, which returns a
+    /// variable's value when set.
+    pub fn with_session_timeouts(mut self, var: impl Fn(&str) -> Option<String>) -> Self {
+        let parse = |key: &str| var(key).and_then(|value| value.parse::<u64>().ok());
 
         if let Some(value) = parse("BUZZ_DB_LOCK_TIMEOUT_MS") {
             self.lock_timeout_ms = value;
@@ -1012,6 +1021,7 @@ impl Db {
             push_enqueue,
             pool,
             max_connections: config.max_connections,
+            max_communities_per_owner: config.max_communities_per_owner,
             read_pool,
             read_max_connections,
             fence: std::sync::Arc::new(replica_fence::ReplicaFence::new()),
@@ -1625,6 +1635,7 @@ impl Db {
             host_policy_pool: crate::community_auth::connect_host_policy_pool(&pool),
             push_enqueue: None,
             max_connections: pool.options().get_max_connections(),
+            max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
             read_max_connections: pool.options().get_max_connections(),
             history_reads: history_reads::gate_for_read_pool(pool.options().get_max_connections()),
             strong_reads: strong_reads_gate(&pool),
@@ -1651,6 +1662,7 @@ impl Db {
             host_policy_pool: crate::community_auth::connect_host_policy_pool(&pool),
             push_enqueue: None,
             max_connections: pool.options().get_max_connections(),
+            max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
             read_max_connections: read_pool.options().get_max_connections(),
             strong_reads: strong_reads_gate(&pool),
             pool,

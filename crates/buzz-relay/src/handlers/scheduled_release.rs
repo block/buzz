@@ -1458,12 +1458,14 @@ async fn release_with_clock(
     // The author's message rate limit, as a live session meets it.
     // `scheduled_send::accept` persists any agent owner in `scheduled_sends.owner`,
     // so `due_owner.is_some()` avoids querying `users` on every human release.
-    let rates = &state.auth.config().rate_limits;
-    let per_minute = if due_owner.is_some() {
-        rates.agent_standard_messages_per_min
-    } else {
-        rates.human_messages_per_min
-    };
+    let per_minute = state.feature_flags.for_community(
+        if due_owner.is_some() {
+            &crate::settings::AGENT_STANDARD_MESSAGES_PER_MIN
+        } else {
+            &crate::settings::HUMAN_MESSAGES_PER_MIN
+        },
+        tenant.community(),
+    );
     crate::admission::check_principal(
         state.admission_rate_limiter.as_ref(),
         &tenant,

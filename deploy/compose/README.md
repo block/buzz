@@ -33,6 +33,8 @@ image tag, then run `./run.sh upgrade`. For rolling test builds, set
 
 ## Production notes
 
+- Every relay env var, with its default, is listed in
+  [`docs/relay-settings.md`](../../docs/relay-settings.md).
 - Requires Docker Compose v2.24.4 or newer; the TLS override uses Compose's
   `!reset` tag to remove the direct relay port when Caddy terminates HTTPS.
 - Keep `BUZZ_RELAY_PRIVATE_KEY`, `BUZZ_GIT_HOOK_HMAC_SECRET`, database/Redis,

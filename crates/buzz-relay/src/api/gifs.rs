@@ -138,7 +138,9 @@ async fn enforce_search_admission(
     tenant: &buzz_core::TenantContext,
     pubkey: &nostr::PublicKey,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    let limit = state.auth.config().rate_limits.gif_searches_per_min;
+    let limit = state
+        .feature_flags
+        .for_community(&crate::settings::GIF_SEARCHES_PER_MIN, tenant.community());
     match crate::admission::check_principal(
         state.admission_rate_limiter.as_ref(),
         tenant,
@@ -374,7 +376,7 @@ mod tests {
                 .await
                 .expect("test pubsub"),
         );
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),

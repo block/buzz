@@ -1,5 +1,8 @@
 //! Relay configuration from environment variables.
 
+use std::borrow::Cow;
+
+use crate::settings;
 use std::time::Duration;
 use std::{collections::HashMap, net::SocketAddr};
 
@@ -196,8 +199,6 @@ pub struct Config {
     /// `BUZZ_CLIENT_IP_HEADER`: the request header whose IP access lines log
     /// as `client_ip`. `None` logs only the TCP `peer_addr`.
     pub client_ip_header: Option<axum::http::HeaderName>,
-    /// Authentication provider configuration.
-    pub auth: buzz_auth::AuthConfig,
     /// Whether REST API requests must present a valid token. Independent of
     /// WebSocket protocol auth, which is *always* required by REQ/EVENT/COUNT.
     pub require_auth_token: bool,
@@ -490,12 +491,7 @@ pub struct Config {
     pub nip_fi_resolver_bounds: crate::nip_fi_resolver::ResolverBounds,
 }
 
-fn parse_bind_addr(raw: &str) -> Result<SocketAddr, ConfigError> {
-    raw.parse::<SocketAddr>()
-        .map_err(|e| ConfigError::InvalidBindAddr(e.to_string()))
-}
-
-fn parse_invite_v1_cutoff(raw: Option<&str>) -> Result<Option<u64>, ConfigError> {
+pub(crate) fn parse_invite_v1_cutoff(raw: Option<&str>) -> Result<Option<u64>, ConfigError> {
     raw.map(|value| {
         chrono::DateTime::parse_from_rfc3339(value)
             .ok()
@@ -507,18 +503,10 @@ fn parse_invite_v1_cutoff(raw: Option<&str>) -> Result<Option<u64>, ConfigError>
     }).transpose()
 }
 
-fn invite_v1_cutoff_from_env() -> Result<Option<u64>, ConfigError> {
-    match std::env::var("BUZZ_INVITE_V1_INVALID_AFTER") {
-        Ok(raw) => parse_invite_v1_cutoff(Some(&raw)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidValue(
-            "BUZZ_INVITE_V1_INVALID_AFTER must be valid Unicode".into(),
-        )),
-    }
-}
-
 /// An empty value turns the setting off; header names match case-insensitively.
-fn parse_client_ip_header(raw: &str) -> Result<Option<axum::http::HeaderName>, ConfigError> {
+pub(crate) fn parse_client_ip_header(
+    raw: &str,
+) -> Result<Option<axum::http::HeaderName>, ConfigError> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(None);
@@ -530,29 +518,9 @@ fn parse_client_ip_header(raw: &str) -> Result<Option<axum::http::HeaderName>, C
         })
 }
 
-fn positive_u64_from_env(name: &str, default: u64) -> Result<u64, ConfigError> {
-    match std::env::var(name) {
-        Ok(raw) => raw
-            .parse::<u64>()
-            .ok()
-            .filter(|value| *value > 0)
-            .ok_or_else(|| ConfigError::InvalidValue(format!("{name} must be a positive integer"))),
-        Err(std::env::VarError::NotPresent) => Ok(default),
-        Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidValue(format!(
-            "{name} must be valid Unicode"
-        ))),
-    }
-}
-
 const MAX_VIDEO_DURATION_SECS_VAR: &str = "BUZZ_MAX_VIDEO_DURATION_SECS";
 
-/// Reads `BUZZ_MAX_VIDEO_DURATION_SECS`. A malformed, zero, or out-of-range
-/// value fails startup instead of silently keeping the default limit.
-fn max_video_duration_secs_from_env() -> Result<u32, ConfigError> {
-    parse_max_video_duration_secs(std::env::var(MAX_VIDEO_DURATION_SECS_VAR))
-}
-
-fn parse_max_video_duration_secs(
+pub(crate) fn parse_max_video_duration_secs(
     raw: Result<String, std::env::VarError>,
 ) -> Result<u32, ConfigError> {
     const NAME: &str = MAX_VIDEO_DURATION_SECS_VAR;
@@ -576,45 +544,7 @@ fn parse_max_video_duration_secs(
     }
 }
 
-fn rate_limit_config_from_env() -> Result<buzz_auth::RateLimitConfig, ConfigError> {
-    let defaults = buzz_auth::RateLimitConfig::default();
-    Ok(buzz_auth::RateLimitConfig {
-        human_messages_per_min: positive_u64_from_env(
-            "BUZZ_RATE_LIMIT_HUMAN_MESSAGES_PER_MIN",
-            defaults.human_messages_per_min,
-        )?,
-        gif_searches_per_min: positive_u64_from_env(
-            "BUZZ_RATE_LIMIT_GIF_SEARCHES_PER_MIN",
-            defaults.gif_searches_per_min,
-        )?,
-        human_api_calls_per_min: positive_u64_from_env(
-            "BUZZ_RATE_LIMIT_HUMAN_API_CALLS_PER_MIN",
-            defaults.human_api_calls_per_min,
-        )?,
-        human_ws_events_per_sec: positive_u64_from_env(
-            "BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC",
-            defaults.human_ws_events_per_sec,
-        )?,
-        agent_standard_messages_per_min: positive_u64_from_env(
-            "BUZZ_RATE_LIMIT_AGENT_STANDARD_MESSAGES_PER_MIN",
-            defaults.agent_standard_messages_per_min,
-        )?,
-        agent_standard_api_calls_per_min: positive_u64_from_env(
-            "BUZZ_RATE_LIMIT_AGENT_STANDARD_API_CALLS_PER_MIN",
-            defaults.agent_standard_api_calls_per_min,
-        )?,
-        agent_elevated_messages_per_min: positive_u64_from_env(
-            "BUZZ_RATE_LIMIT_AGENT_ELEVATED_MESSAGES_PER_MIN",
-            defaults.agent_elevated_messages_per_min,
-        )?,
-        agent_platform_messages_per_min: positive_u64_from_env(
-            "BUZZ_RATE_LIMIT_AGENT_PLATFORM_MESSAGES_PER_MIN",
-            defaults.agent_platform_messages_per_min,
-        )?,
-    })
-}
-
-fn parse_operator_api_origin(raw: &str) -> Result<String, ConfigError> {
+pub(crate) fn parse_operator_api_origin(raw: &str) -> Result<String, ConfigError> {
     let raw = raw.trim();
     let url = url::Url::parse(raw).map_err(|e| {
         ConfigError::InvalidValue(format!("RELAY_OPERATOR_API_ORIGIN is not a valid URL: {e}"))
@@ -635,7 +565,7 @@ fn parse_operator_api_origin(raw: &str) -> Result<String, ConfigError> {
     Ok(raw.trim_end_matches('/').to_string())
 }
 
-fn parse_webhook_gateway_api(raw: &str) -> Result<String, ConfigError> {
+pub(crate) fn parse_webhook_gateway_api(raw: &str) -> Result<String, ConfigError> {
     url::Url::parse(raw)
         .ok()
         .filter(|url| {
@@ -683,7 +613,7 @@ fn parse_push_gateway_delivery_url(raw: &str) -> Result<url::Url, ConfigError> {
     Ok(url)
 }
 
-fn parse_operator_listener_delivery_urls(
+pub(crate) fn parse_operator_listener_delivery_urls(
     raw: &str,
 ) -> Result<HashMap<String, url::Url>, ConfigError> {
     let mut endpoints = HashMap::new();
@@ -735,39 +665,6 @@ fn parse_operator_listener_delivery_urls(
     Ok(endpoints)
 }
 
-pub(crate) fn parse_bool(name: &str, default: bool) -> Result<bool, ConfigError> {
-    match std::env::var(name) {
-        Err(std::env::VarError::NotPresent) => Ok(default),
-        Err(error) => Err(ConfigError::InvalidValue(format!(
-            "{name} must be valid UTF-8: {error}"
-        ))),
-        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" | "on" => Ok(true),
-            "false" | "0" | "off" | "" => Ok(false),
-            _ => Err(ConfigError::InvalidValue(format!(
-                "{name} must be true or false"
-            ))),
-        },
-    }
-}
-
-fn parse_workflow_agent_mentions() -> Result<buzz_workflow::AgentMentions, ConfigError> {
-    const NAME: &str = "BUZZ_WORKFLOW_AGENT_MENTIONS";
-    match std::env::var(NAME) {
-        Err(std::env::VarError::NotPresent) => Ok(buzz_workflow::AgentMentions::Any),
-        Err(error) => Err(ConfigError::InvalidValue(format!(
-            "{NAME} must be valid UTF-8: {error}"
-        ))),
-        Ok(value) => value
-            .parse()
-            .map_err(|error| ConfigError::InvalidValue(format!("{NAME}: {error}"))),
-    }
-}
-
-fn parse_optional_bool(name: &str) -> Result<bool, ConfigError> {
-    parse_bool(name, false)
-}
-
 fn ensure_git_repo_path(
     raw: impl Into<std::path::PathBuf>,
 ) -> Result<std::path::PathBuf, ConfigError> {
@@ -788,338 +685,114 @@ fn ensure_git_path(
     Ok(git_repo_path)
 }
 
-/// Env vars that once gated authenticated media reads.
-///
-/// `BUZZ_REQUIRE_MEDIA_GET_AUTH` was the real flag; `BUZZ_REQUIRE_MEDIA_READ_AUTH`
-/// was documented in `.env.example` as an accepted alias but was never read by
-/// the relay. Media reads are now unconditionally authenticated, so both are
-/// inert and an operator still setting either — especially to `false` — holds a
-/// belief about their deployment that is no longer true.
-const INERT_MEDIA_READ_AUTH_VARS: [&str; 2] = [
-    "BUZZ_REQUIRE_MEDIA_GET_AUTH",
-    "BUZZ_REQUIRE_MEDIA_READ_AUTH",
-];
-
-/// Which of `names` are present, so startup can warn that they do nothing.
-///
-/// `lookup` is injected rather than calling `std::env::var` directly: process
-/// env is global mutable state, so a test that set real vars would race every
-/// other test in the binary.
-fn inert_env_vars<'a>(names: &[&'a str], lookup: impl Fn(&str) -> Option<String>) -> Vec<&'a str> {
-    names
-        .iter()
-        .copied()
-        .filter(|name| lookup(name).is_some())
-        .collect()
+/// Reads the process environment once against the relay registry, logging its warnings.
+pub fn load_env() -> Result<std::sync::Arc<crate::settings::registry::EnvSnapshot>, ConfigError> {
+    let env = crate::settings::registry::EnvSnapshot::load(&settings::RELAY_SETTINGS)
+        .map_err(ConfigError::InvalidValue)?;
+    for warning in env.warnings() {
+        warn!("{warning}");
+    }
+    Ok(std::sync::Arc::new(env))
 }
 
 impl Config {
     /// Loads configuration from environment variables, falling back to development defaults.
     pub fn from_env() -> Result<Self, ConfigError> {
-        let bind_addr_raw =
-            std::env::var("BUZZ_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
-        let bind_addr = parse_bind_addr(&bind_addr_raw)?;
+        Self::from_snapshot(&*load_env()?)
+    }
 
-        let database_url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgres://buzz:buzz_dev@localhost:5432/buzz".to_string()); // sadscan:disable np.postgres.1
-
-        let read_database_url = std::env::var("READ_DATABASE_URL")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+    /// Builds the config from the startup snapshot.
+    pub fn from_snapshot(
+        env: &crate::settings::registry::EnvSnapshot,
+    ) -> Result<Self, ConfigError> {
+        let get = |error: String| ConfigError::InvalidValue(error);
+        let bind_addr = env
+            .get(&settings::BIND_ADDR)
+            .map_err(ConfigError::InvalidBindAddr)?;
+        let database_url = env.get(&settings::DATABASE_URL).map_err(get)?.into_owned();
+        let read_database_url = env
+            .get(&settings::READ_DATABASE_URL)
+            .map_err(get)?
+            .map(Cow::into_owned);
 
         // The old seconds-denominated name is a hard startup error, not an
         // alias: silently honouring it would mean 1000x the intended budget.
-        if std::env::var("BUZZ_REPLICA_HEAD_MAX_AGE_SECS").is_ok() {
+        if env
+            .get(&settings::REPLICA_HEAD_MAX_AGE_SECS)
+            .map_err(get)?
+            .is_some()
+        {
             return Err(ConfigError::InvalidValue(
                 "BUZZ_REPLICA_HEAD_MAX_AGE_SECS was renamed to BUZZ_REPLICA_READ_MAX_AGE_MS \
                  (note: milliseconds, not seconds); refusing to start"
                     .to_string(),
             ));
         }
-
-        // Replica read budget: 0 = off (the rollout default), so this is a
-        // non-negative parse, unlike `positive_u64_from_env`.
-        let replica_read_max_age_ms = match std::env::var("BUZZ_REPLICA_READ_MAX_AGE_MS") {
-            Ok(raw) => raw.trim().parse::<u64>().map_err(|_| {
-                ConfigError::InvalidValue(
-                    "BUZZ_REPLICA_READ_MAX_AGE_MS must be a non-negative integer".to_string(),
-                )
-            })?,
-            Err(_) => 0,
-        };
-
-        // Fence heartbeat interval: unset or empty selects the default. An
-        // out-of-range value fails startup rather than being clamped, so the
-        // deployed cadence is always the configured one.
-        let replica_fence_probe_interval_ms =
-            match std::env::var("BUZZ_REPLICA_FENCE_PROBE_INTERVAL_MS") {
-                Ok(raw) if !raw.trim().is_empty() => {
-                    let min = buzz_db::replica_fence::MIN_PROBE_INTERVAL.as_millis() as u64;
-                    let max = buzz_db::replica_fence::MAX_PROBE_INTERVAL.as_millis() as u64;
-                    raw.trim()
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|ms| (min..=max).contains(ms))
-                        .ok_or_else(|| {
-                            ConfigError::InvalidValue(format!(
-                                "BUZZ_REPLICA_FENCE_PROBE_INTERVAL_MS must be an integer \
-                                 between {min} and {max}"
-                            ))
-                        })?
-                }
-                _ => 0,
-            };
-
-        // Drain jitter: 0 = off (default). Clamp oversized values so every
-        // delayed close is initiated with ten seconds left in the relay's
-        // hard-drain budget. An empty/whitespace-only value is treated as unset
-        // (jitter off), matching the sibling vars in this file — so setting the
-        // var to "" is a valid kill switch, not a crashloop.
-        let drain_jitter_ms = match std::env::var("BUZZ_DRAIN_JITTER_MS") {
-            Ok(raw) if raw.trim().is_empty() => 0,
-            Ok(raw) => raw
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| {
-                    ConfigError::InvalidValue(
-                        "BUZZ_DRAIN_JITTER_MS must be a non-negative integer".to_string(),
-                    )
-                })?
-                .min(MAX_DRAIN_JITTER_MS),
-            Err(_) => 0,
-        };
-
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
-
-        let db_pool_size = std::env::var("BUZZ_DB_POOL_SIZE")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(50);
-
-        let db_read_pool_size = std::env::var("BUZZ_DB_READ_POOL_SIZE")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|&v| v > 0);
-
-        let db_primary_search_pool_size = std::env::var("BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok());
-
-        let db_read_pool_min = std::env::var("BUZZ_DB_READ_POOL_MIN")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .filter(|&v| v > 0);
-
-        let db_max_lifetime_secs = std::env::var("BUZZ_DB_MAX_LIFETIME_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&v| v > 0);
-
-        let db_max_lifetime_jitter_secs = std::env::var("BUZZ_DB_MAX_LIFETIME_JITTER_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok());
-
-        let relay_url =
-            std::env::var("RELAY_URL").unwrap_or_else(|_| "ws://localhost:3000".to_string());
-
-        let pairing_relay_url = std::env::var("BUZZ_PAIRING_RELAY_URL")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .map(|value| {
-                let parsed = url::Url::parse(&value).map_err(|e| {
-                    ConfigError::InvalidValue(format!(
-                        "BUZZ_PAIRING_RELAY_URL must be a valid ws:// or wss:// URL: {e}"
-                    ))
-                })?;
-                if !matches!(parsed.scheme(), "ws" | "wss") || parsed.host_str().is_none() {
-                    return Err(ConfigError::InvalidValue(
-                        "BUZZ_PAIRING_RELAY_URL must be a valid ws:// or wss:// URL".to_string(),
-                    ));
-                }
-                Ok(value)
-            })
-            .transpose()?;
-
-        let webhook_gateway_api = std::env::var("BUZZ_WEBHOOK_GATEWAY_API")
-            .ok()
-            .filter(|raw| !raw.trim().is_empty())
-            .map(|raw| parse_webhook_gateway_api(raw.trim()))
-            .transpose()?;
-
-        let max_connections = std::env::var("BUZZ_MAX_CONNECTIONS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10_000);
-
-        let max_concurrent_handlers = std::env::var("BUZZ_MAX_CONCURRENT_HANDLERS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1024);
-
-        let send_buffer_size = std::env::var("BUZZ_SEND_BUFFER")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1_000);
-
-        let max_frame_bytes = std::env::var("BUZZ_MAX_FRAME_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_MAX_FRAME_BYTES);
-
-        let slow_client_grace_limit = std::env::var("BUZZ_SLOW_CLIENT_GRACE_LIMIT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(15);
-
-        let client_ip_header =
-            parse_client_ip_header(&std::env::var("BUZZ_CLIENT_IP_HEADER").unwrap_or_default())?;
-
-        let require_auth_token = std::env::var("BUZZ_REQUIRE_AUTH_TOKEN")
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or(false);
-
-        let pubkey_allowlist_enabled = std::env::var("BUZZ_PUBKEY_ALLOWLIST")
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or(false);
-
-        let require_relay_membership = std::env::var("BUZZ_REQUIRE_RELAY_MEMBERSHIP")
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or(false);
-
+        let replica_read_max_age_ms = env.get(&settings::REPLICA_READ_MAX_AGE_MS).map_err(get)?;
+        let replica_fence_probe_interval_ms = env
+            .get(&settings::REPLICA_FENCE_PROBE_INTERVAL_MS)
+            .map_err(get)?;
+        let drain_jitter_ms = env.get(&settings::DRAIN_JITTER_MS).map_err(get)?;
+        let redis_url = env.get(&settings::REDIS_URL).map_err(get)?.into_owned();
+        let db_pool_size = env.get(&settings::DB_POOL_SIZE).map_err(get)?;
+        let db_read_pool_size = env.get(&settings::DB_READ_POOL_SIZE).map_err(get)?;
+        let db_primary_search_pool_size = env
+            .get(&settings::DB_PRIMARY_SEARCH_POOL_SIZE)
+            .map_err(get)?;
+        let db_read_pool_min = env.get(&settings::DB_READ_POOL_MIN).map_err(get)?;
+        let db_max_lifetime_secs = env.get(&settings::DB_MAX_LIFETIME_SECS).map_err(get)?;
+        let db_max_lifetime_jitter_secs = env
+            .get(&settings::DB_MAX_LIFETIME_JITTER_SECS)
+            .map_err(get)?;
+        let relay_url = env.get(&settings::RELAY_URL).map_err(get)?.into_owned();
+        let pairing_relay_url = env.get(&settings::PAIRING_RELAY_URL).map_err(get)?;
+        let webhook_gateway_api = env.get(&settings::WEBHOOK_GATEWAY_API).map_err(get)?;
+        let max_connections = env.get(&settings::MAX_CONNECTIONS).map_err(get)?;
+        let max_concurrent_handlers = env.get(&settings::MAX_CONCURRENT_HANDLERS).map_err(get)?;
+        let send_buffer_size = env.get(&settings::SEND_BUFFER).map_err(get)?;
+        let max_frame_bytes = env.get(&settings::MAX_FRAME_BYTES).map_err(get)?;
+        let slow_client_grace_limit = env.get(&settings::SLOW_CLIENT_GRACE_LIMIT).map_err(get)?;
+        let client_ip_header = env.get(&settings::CLIENT_IP_HEADER).map_err(get)?;
+        let require_auth_token = env.get(&settings::REQUIRE_AUTH_TOKEN).map_err(get)?;
+        let pubkey_allowlist_enabled = env.get(&settings::PUBKEY_ALLOWLIST).map_err(get)?;
+        let require_relay_membership = env.get(&settings::REQUIRE_RELAY_MEMBERSHIP).map_err(get)?;
         // Defaults true → single-pod (N=1) keeps today's huddle behavior. A
         // horizontally-scaled deployment sets this false; see the field doc.
-        let huddle_audio_available = std::env::var("BUZZ_HUDDLE_AUDIO_AVAILABLE")
-            .map(|v| !(v == "false" || v == "0"))
-            .unwrap_or(true);
+        let huddle_audio_available = env.get(&settings::HUDDLE_AUDIO_AVAILABLE).map_err(get)?;
 
-        // Mesh opt-in: default OFF. Strict rollout no-regression — an image
-        // upgrade with untouched env must not bind a new UDP port or write a
-        // new Redis key. Horizontally-scaled deployments explicitly set
-        // `BUZZ_MESH=on`; anything else (absent, `off`, other values) keeps
-        // exact single-instance behavior.
-        let mesh_enabled = std::env::var("BUZZ_MESH")
-            .map(|v| v.eq_ignore_ascii_case("on") || v == "true" || v == "1")
-            .unwrap_or(false);
-        let mesh_bind_addr = std::env::var("BUZZ_MESH_BIND_ADDR")
-            .map(|raw| {
-                raw.parse::<SocketAddr>().map_err(|e| {
-                    ConfigError::InvalidValue(format!("invalid BUZZ_MESH_BIND_ADDR: {e}"))
-                })
-            })
-            .unwrap_or_else(|_| Ok("0.0.0.0:3478".parse().expect("static default parses")))?;
+        // Mesh opt-in: default OFF. An image upgrade with untouched env must
+        // not bind a new UDP port or write a new Redis key.
         let mesh = buzz_relay_mesh::MeshConfig {
-            enabled: mesh_enabled,
-            bind_addr: mesh_bind_addr,
+            enabled: env.get(&settings::MESH_ENABLED).map_err(get)?,
+            bind_addr: env.get(&settings::MESH_BIND_ADDR).map_err(get)?,
             registry_refresh: std::time::Duration::from_secs(15),
         };
+        let mesh_demo_echo = env.get(&settings::MESH_DEMO_ECHO).map_err(get)?;
+        let allow_nip_oa_auth = env.get(&settings::ALLOW_NIP_OA_AUTH).map_err(get)?;
+        let klipy = env
+            .get(&settings::KLIPY_API_KEY)
+            .map_err(get)?
+            .map(|api_key| KlipyConfig {
+                api_key: api_key.into_owned(),
+            });
 
-        // Demo echo opt-in: same strict pattern as BUZZ_MESH — explicit
-        // `on`/`true`/`1` only, anything else (absent, `off`, typos) is off.
-        let mesh_demo_echo = std::env::var("BUZZ_MESH_DEMO_ECHO")
-            .map(|v| v.eq_ignore_ascii_case("on") || v == "true" || v == "1")
-            .unwrap_or(false);
-
-        let allow_nip_oa_auth = std::env::var("BUZZ_ALLOW_NIP_OA_AUTH")
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or(false);
-
-        let klipy = std::env::var("BUZZ_KLIPY_API_KEY")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .map(|api_key| KlipyConfig { api_key });
-
-        // Note: intentionally not prefixed with BUZZ_ — this is a relay-identity
-        // config that may be shared across multiple services (e.g., ACP agent).
-        let relay_owner_pubkey = std::env::var("RELAY_OWNER_PUBKEY")
-            .ok()
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                // Must be exactly 64 lowercase hex characters (32-byte pubkey).
-                // Fail closed — once RELAY_OWNER_PUBKEY can be the break-glass
-                // operator root (owner-fallback B), silently discarding a malformed
-                // value would be a lockout, not a graceful degradation.
-                let valid = s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit());
-                if valid {
-                    Ok(s)
-                } else {
-                    Err(ConfigError::InvalidValue(format!(
-                        "RELAY_OWNER_PUBKEY is not a valid 64-char hex pubkey — \
-                         got: {s:?}. Fix or unset it; a malformed value is a startup error \
-                         because this key can serve as the break-glass operator root when \
-                         RELAY_OPERATOR_PUBKEYS is empty."
-                    )))
-                }
-            })
-            .transpose()?;
-
-        // Note: intentionally not prefixed with BUZZ_ — same relay-identity
-        // config family as RELAY_OWNER_PUBKEY. Comma-separated 64-char hex
-        // pubkeys. Unlike RELAY_OWNER_PUBKEY (warn-and-ignore), an invalid
-        // entry here is a hard config error: silently dropping an operator
-        // pubkey would silently disable provisioning for that operator.
-        let relay_operator_api_origin = std::env::var("RELAY_OPERATOR_API_ORIGIN")
-            .ok()
-            .filter(|raw| !raw.trim().is_empty())
-            .map(|raw| parse_operator_api_origin(&raw))
-            .transpose()?;
-
-        let multi_community_relay = match std::env::var("BUZZ_MULTI_COMMUNITY_RELAY") {
-            Ok(value) => value.parse::<bool>().map_err(|_| {
-                ConfigError::InvalidValue(
-                    "BUZZ_MULTI_COMMUNITY_RELAY must be true or false".to_string(),
-                )
-            })?,
-            Err(std::env::VarError::NotPresent) => true,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(ConfigError::InvalidValue(
-                    "BUZZ_MULTI_COMMUNITY_RELAY must be true or false".to_string(),
-                ))
-            }
-        };
+        let relay_owner_pubkey = env.get(&settings::RELAY_OWNER_PUBKEY).map_err(get)?;
+        let relay_operator_api_origin =
+            env.get(&settings::RELAY_OPERATOR_API_ORIGIN).map_err(get)?;
+        let multi_community_relay = env.get(&settings::MULTI_COMMUNITY_RELAY).map_err(get)?;
         if !multi_community_relay && crate::tenant::relay_url_authority(&relay_url).is_empty() {
             return Err(ConfigError::InvalidValue(
                 "RELAY_URL must have a host when BUZZ_MULTI_COMMUNITY_RELAY=false".to_owned(),
             ));
         }
-        let relay_operator_pubkeys = match std::env::var("RELAY_OPERATOR_PUBKEYS") {
-            Ok(raw) => {
-                let mut pubkeys = Vec::new();
-                for entry in raw.split(',') {
-                    let entry = entry.trim().to_lowercase();
-                    if entry.is_empty() {
-                        continue;
-                    }
-                    let valid = entry.len() == 64 && entry.chars().all(|c| c.is_ascii_hexdigit());
-                    if !valid {
-                        return Err(ConfigError::InvalidValue(format!(
-                            "RELAY_OPERATOR_PUBKEYS entry is not a valid 64-char hex pubkey: {entry:?}"
-                        )));
-                    }
-                    if !pubkeys.contains(&entry) {
-                        pubkeys.push(entry);
-                    }
-                }
-                pubkeys
-            }
-            Err(_) => Vec::new(),
-        };
+        // An invalid entry is a hard error: silently dropping an operator
+        // pubkey would silently disable provisioning for that operator.
+        let relay_operator_pubkeys = env.get(&settings::RELAY_OPERATOR_PUBKEYS).map_err(get)?;
         if !relay_operator_pubkeys.is_empty() && relay_operator_api_origin.is_none() {
             // Do NOT fail closed at boot: RELAY_OPERATOR_PUBKEYS is the shared
             // allowlist for BOTH the community-provisioning endpoints and the
-            // NIP-98 admin console. Only provisioning needs the canonical
-            // origin, so requiring it at boot would force admin-console
-            // operators to configure a provisioning surface they never use.
-            // The provisioning endpoints stay fail-closed at request time
-            // (see `api::operator::authorize_operator_request`, which rejects
-            // when the origin is unconfigured); this warning names that so an
-            // operator who *did* want provisioning knows why it 500s.
+            // NIP-98 admin console. The provisioning endpoints stay fail-closed
+            // at request time (see `api::operator::authorize_operator_request`).
             warn!(
                 "RELAY_OPERATOR_PUBKEYS is set but RELAY_OPERATOR_API_ORIGIN is not — \
                  the community-provisioning endpoints (POST /operator/communities) will \
@@ -1128,63 +801,41 @@ impl Config {
             );
         }
 
-        let operator_listener_delivery_urls = match std::env::var("BUZZ_OPERATOR_LISTENERS") {
-            Ok(raw) => parse_operator_listener_delivery_urls(&raw)?,
-            Err(std::env::VarError::NotPresent) => HashMap::new(),
-            Err(error) => {
-                return Err(ConfigError::InvalidValue(format!(
-                    "BUZZ_OPERATOR_LISTENERS must be valid UTF-8: {error}"
-                )));
-            }
-        };
-        let storage_usage_delivery_url = match std::env::var("BUZZ_STORAGE_USAGE_URL") {
-            Ok(raw) => Some(
-                crate::storage_usage_delivery::parse_delivery_url(&raw)
-                    .map_err(ConfigError::InvalidValue)?,
-            ),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(error) => {
-                return Err(ConfigError::InvalidValue(format!(
-                    "BUZZ_STORAGE_USAGE_URL must be valid UTF-8: {error}"
-                )));
-            }
-        };
+        let operator_listener_delivery_urls =
+            env.get(&settings::OPERATOR_LISTENERS).map_err(get)?;
+        let storage_usage_delivery_url = env.get(&settings::STORAGE_USAGE_URL).map_err(get)?;
         let opensearch = buzz_search::opensearch::OpenSearchConfig::parse_parts(
-            optional_utf8_env("BUZZ_OPENSEARCH_URL")?,
-            optional_utf8_env("BUZZ_OPENSEARCH_USERNAME")?,
-            optional_utf8_env("BUZZ_OPENSEARCH_PASSWORD")?,
+            env.get(&settings::OPENSEARCH_URL).map_err(get)?,
+            env.get(&settings::OPENSEARCH_USERNAME).map_err(get)?,
+            env.get(&settings::OPENSEARCH_PASSWORD).map_err(get)?,
         )
         .map_err(ConfigError::InvalidValue)?;
-        let aws_region = match optional_utf8_env("AWS_REGION")? {
+        let aws_region = match env.get(&settings::AWS_REGION).map_err(get)? {
             Some(region) if !region.trim().is_empty() => Some(region),
-            _ => optional_utf8_env("AWS_DEFAULT_REGION")?,
+            _ => env.get(&settings::AWS_DEFAULT_REGION).map_err(get)?,
         };
         let opensearch = buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
             opensearch,
-            optional_utf8_env("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE")?,
-            optional_utf8_env("BUZZ_OPENSEARCH_AWS_REGION")?,
+            env.get(&settings::OPENSEARCH_AWS_SIGV4_SERVICE)
+                .map_err(get)?,
+            env.get(&settings::OPENSEARCH_AWS_REGION).map_err(get)?,
             aws_region,
         )
         .map_err(ConfigError::InvalidValue)?;
         let opensearch = buzz_search::opensearch::OpenSearchConfig::with_index_settings(
             opensearch,
-            optional_utf8_env("BUZZ_OPENSEARCH_INDEX_SHARDS")?,
-            optional_utf8_env("BUZZ_OPENSEARCH_INDEX_REPLICAS")?,
-            optional_utf8_env("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL")?,
+            env.get(&settings::OPENSEARCH_INDEX_SHARDS).map_err(get)?,
+            env.get(&settings::OPENSEARCH_INDEX_REPLICAS).map_err(get)?,
+            env.get(&settings::OPENSEARCH_INDEX_REFRESH_INTERVAL)
+                .map_err(get)?,
         )
         .map_err(ConfigError::InvalidValue)?;
-        let search_indexer_workers =
-            parse_search_indexer_workers(optional_utf8_env("BUZZ_SEARCH_INDEXER_WORKERS")?)
-                .map_err(ConfigError::InvalidValue)?;
+        let search_indexer_workers = env.get(&settings::SEARCH_INDEXER_WORKERS).map_err(get)?;
         if !operator_listener_delivery_urls.is_empty() && relay_operator_api_origin.is_none() {
             error!(
                 "BUZZ_OPERATOR_LISTENERS is set but RELAY_OPERATOR_API_ORIGIN is not — operator-listener registration requests will reject every request until RELAY_OPERATOR_API_ORIGIN is set"
             );
         }
-
-        let auth = buzz_auth::AuthConfig {
-            rate_limits: rate_limit_config_from_env()?,
-        };
 
         if !require_auth_token {
             warn!(
@@ -1193,143 +844,78 @@ impl Config {
             );
         }
 
-        let cors_origins = std::env::var("BUZZ_CORS_ORIGINS")
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        let relay_private_key = std::env::var("BUZZ_RELAY_PRIVATE_KEY").ok();
-
-        let uds_path = std::env::var("BUZZ_UDS_PATH")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let health_port = std::env::var("BUZZ_HEALTH_PORT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8080);
-
-        let metrics_port = std::env::var("BUZZ_METRICS_PORT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(9102);
+        let cors_origins = env.get(&settings::CORS_ORIGINS).map_err(get)?;
+        let relay_private_key = env
+            .get(&settings::RELAY_PRIVATE_KEY)
+            .map_err(get)?
+            .map(Cow::into_owned);
+        let uds_path = env
+            .get(&settings::UDS_PATH)
+            .map_err(get)?
+            .map(Cow::into_owned);
+        let health_port = env.get(&settings::HEALTH_PORT).map_err(get)?;
+        let metrics_port = env.get(&settings::METRICS_PORT).map_err(get)?;
 
         // Catalog-only and cheap, but clamp operator mistakes away from a hot
         // loop or a multi-day observability gap.
         let partition_audit_interval = Duration::from_secs(
-            std::env::var("BUZZ_PARTITION_AUDIT_INTERVAL_SECS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(15 * 60)
+            env.get(&settings::PARTITION_AUDIT_INTERVAL_SECS)
+                .map_err(get)?
                 .clamp(60, 24 * 60 * 60),
         );
-        let partition_manager_create_enabled =
-            parse_bool("BUZZ_PARTITION_MANAGER_CREATE_ENABLED", true)?;
+        let partition_manager_create_enabled = env
+            .get(&settings::PARTITION_MANAGER_CREATE_ENABLED)
+            .map_err(get)?;
         // On by default: a fresh install's migrated catch-all covers months
         // from 2026-07, and only advancement replaces it with monthlies.
-        let partition_manager_advance_enabled =
-            parse_bool("BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED", true)?;
+        let partition_manager_advance_enabled = env
+            .get(&settings::PARTITION_MANAGER_ADVANCE_ENABLED)
+            .map_err(get)?;
 
-        let s3_addressing_style = match std::env::var("BUZZ_S3_ADDRESSING_STYLE") {
-            Ok(value) => value.parse().map_err(ConfigError::InvalidValue)?,
-            Err(std::env::VarError::NotPresent) => buzz_media::config::S3AddressingStyle::default(),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(ConfigError::InvalidValue(
-                    "BUZZ_S3_ADDRESSING_STYLE must be valid Unicode and one of 'path' or 'virtual'"
-                        .to_string(),
-                ));
-            }
-        };
-        let media_read_mode = match std::env::var("BUZZ_MEDIA_READ_MODE") {
-            Ok(value) => value.parse().map_err(ConfigError::InvalidValue)?,
-            Err(std::env::VarError::NotPresent) => crate::api::media_access::MediaReadMode::Off,
-            Err(_) => {
-                return Err(ConfigError::InvalidValue(
-                    "BUZZ_MEDIA_READ_MODE must be valid Unicode".into(),
-                ))
-            }
-        };
+        let media_read_mode = env.get(&settings::MEDIA_READ_MODE).map_err(get)?;
         let media = buzz_media::MediaConfig {
-            s3_endpoint: std::env::var("BUZZ_S3_ENDPOINT")
-                .unwrap_or_else(|_| "http://localhost:9000".to_string()),
-            s3_access_key: std::env::var("BUZZ_S3_ACCESS_KEY")
-                .unwrap_or_else(|_| "buzz_dev".to_string()),
-            s3_secret_key: std::env::var("BUZZ_S3_SECRET_KEY")
-                .unwrap_or_else(|_| "buzz_dev_secret".to_string()),
-            s3_bucket: std::env::var("BUZZ_S3_BUCKET").unwrap_or_else(|_| "buzz-media".to_string()),
-            s3_region: std::env::var("BUZZ_S3_REGION")
-                .or_else(|_| std::env::var("AWS_REGION"))
-                .unwrap_or_else(|_| "us-east-1".to_string()),
-            s3_addressing_style,
-            max_image_bytes: std::env::var("BUZZ_MAX_IMAGE_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(50 * 1024 * 1024),
-            max_gif_bytes: std::env::var("BUZZ_MAX_GIF_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(10 * 1024 * 1024),
-            max_video_bytes: std::env::var("BUZZ_MAX_VIDEO_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(500 * 1024 * 1024),
-            max_video_duration_secs: max_video_duration_secs_from_env()?,
-            max_file_bytes: std::env::var("BUZZ_MAX_FILE_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(100 * 1024 * 1024),
-            public_base_url: std::env::var("BUZZ_MEDIA_BASE_URL")
-                .unwrap_or_else(|_| "http://localhost:3000/media".to_string()),
-            // Per-upload-event records (`_uploads/` moderation side channel).
-            // Off by default; coherence between the three knobs is enforced in
+            s3_endpoint: env.get(&settings::S3_ENDPOINT).map_err(get)?.into_owned(),
+            s3_access_key: env.get(&settings::S3_ACCESS_KEY).map_err(get)?.into_owned(),
+            s3_secret_key: env.get(&settings::S3_SECRET_KEY).map_err(get)?.into_owned(),
+            s3_bucket: env.get(&settings::S3_BUCKET).map_err(get)?.into_owned(),
+            s3_region: match env.get(&settings::S3_REGION).map_err(get)? {
+                Some(region) => region.into_owned(),
+                None => env
+                    .var("AWS_REGION")
+                    .unwrap_or_else(|_| "us-east-1".to_string()),
+            },
+            s3_addressing_style: env.get(&settings::S3_ADDRESSING_STYLE).map_err(get)?,
+            max_image_bytes: env.get(&settings::MAX_IMAGE_BYTES).map_err(get)?,
+            max_gif_bytes: env.get(&settings::MAX_GIF_BYTES).map_err(get)?,
+            max_video_bytes: env.get(&settings::MAX_VIDEO_BYTES).map_err(get)?,
+            max_video_duration_secs: env.get(&settings::MAX_VIDEO_DURATION_SECS).map_err(get)?,
+            max_file_bytes: env.get(&settings::MAX_FILE_BYTES).map_err(get)?,
+            public_base_url: env
+                .get(&settings::MEDIA_BASE_URL)
+                .map_err(get)?
+                .into_owned(),
+            // Coherence between the three upload-record knobs is enforced in
             // MediaConfig::validate at startup.
-            upload_records_enabled: std::env::var("BUZZ_MEDIA_UPLOAD_RECORDS")
-                .map(|v| v == "true" || v == "1")
-                .unwrap_or(false),
-            upload_ip_header: std::env::var("BUZZ_MEDIA_UPLOAD_IP_HEADER")
-                .ok()
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty()),
-            upload_port_header: std::env::var("BUZZ_MEDIA_UPLOAD_PORT_HEADER")
-                .ok()
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty()),
+            upload_records_enabled: env.get(&settings::MEDIA_UPLOAD_RECORDS).map_err(get)?,
+            upload_ip_header: env
+                .get(&settings::MEDIA_UPLOAD_IP_HEADER)
+                .map_err(get)?
+                .map(Cow::into_owned),
+            upload_port_header: env
+                .get(&settings::MEDIA_UPLOAD_PORT_HEADER)
+                .map_err(get)?
+                .map(Cow::into_owned),
         };
-        let media_max_concurrent_uploads: usize =
-            std::env::var("BUZZ_MEDIA_MAX_CONCURRENT_UPLOADS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|&v| v > 0)
-                .unwrap_or(8);
-        let media_max_concurrent_uploads_per_pubkey: u32 =
-            std::env::var("BUZZ_MEDIA_MAX_CONCURRENT_UPLOADS_PER_PUBKEY")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|&v| v > 0)
-                .unwrap_or(2)
-                .min(u32::try_from(media_max_concurrent_uploads).unwrap_or(u32::MAX));
-        let media_uploads_per_minute: u32 = std::env::var("BUZZ_MEDIA_UPLOADS_PER_MINUTE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(30);
+        let media_max_concurrent_uploads = env
+            .get(&settings::MEDIA_MAX_CONCURRENT_UPLOADS)
+            .map_err(get)?;
+        let media_max_concurrent_uploads_per_pubkey = env
+            .get(&settings::MEDIA_MAX_CONCURRENT_UPLOADS_PER_PUBKEY)
+            .map_err(get)?
+            .min(u32::try_from(media_max_concurrent_uploads).unwrap_or(u32::MAX));
+        let media_uploads_per_minute = env.get(&settings::MEDIA_UPLOADS_PER_MINUTE).map_err(get)?;
 
-        for name in inert_env_vars(&INERT_MEDIA_READ_AUTH_VARS, |n| std::env::var(n).ok()) {
-            warn!(
-                "{name} is set but is no longer read — GET/HEAD /media/* always require \
-                 Blossom t=get auth plus relay membership. Remove it; a value of `false` \
-                 does not re-open unauthenticated media reads."
-            );
-        }
-
-        let ephemeral_ttl_override = std::env::var("BUZZ_EPHEMERAL_TTL_OVERRIDE")
-            .ok()
-            .and_then(|v| v.parse::<i32>().ok())
-            .filter(|&v| v > 0);
-
+        let ephemeral_ttl_override = env.get(&settings::EPHEMERAL_TTL_OVERRIDE).map_err(get)?;
         if let Some(ttl) = ephemeral_ttl_override {
             warn!(
                 "BUZZ_EPHEMERAL_TTL_OVERRIDE={ttl}s — all ephemeral channels will use \
@@ -1338,141 +924,97 @@ impl Config {
         }
 
         // Git server config
-        let git_repo_path = ensure_git_repo_path(
-            std::env::var("BUZZ_GIT_REPO_PATH").unwrap_or_else(|_| "./repos".to_string()),
-        )?;
+        let git_repo_path =
+            ensure_git_repo_path(env.get(&settings::GIT_REPO_PATH).map_err(get)?.into_owned())?;
         let git_pack_cache_path = ensure_git_path(
             "BUZZ_GIT_PACK_CACHE_PATH",
-            std::env::var("BUZZ_GIT_PACK_CACHE_PATH")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| git_repo_path.join(".pack-cache")),
+            env.get(&settings::GIT_PACK_CACHE_PATH)
+                .map_err(get)?
+                .map_or_else(
+                    || git_repo_path.join(".pack-cache"),
+                    |path| std::path::PathBuf::from(path.into_owned()),
+                ),
         )?;
-        let git_max_pack_bytes: u64 = std::env::var("BUZZ_GIT_MAX_PACK_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(500 * 1024 * 1024); // 500 MB
-        let git_max_repo_bytes: u64 = std::env::var("BUZZ_GIT_MAX_REPO_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        let git_max_pack_bytes = env.get(&settings::GIT_MAX_PACK_BYTES).map_err(get)?;
+        let git_max_repo_bytes = env
+            .get(&settings::GIT_MAX_REPO_BYTES)
+            .map_err(get)?
             .unwrap_or_else(|| git_max_pack_bytes.saturating_mul(2)); // 1 GB at defaults
-        let git_pack_cache_max_bytes: u64 = std::env::var("BUZZ_GIT_PACK_CACHE_MAX_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        let git_pack_cache_max_bytes = env
+            .get(&settings::GIT_PACK_CACHE_MAX_BYTES)
+            .map_err(get)?
             .unwrap_or_else(|| git_max_repo_bytes.saturating_mul(5)); // 5 GB at defaults
-        let git_pack_cache_max_concurrent_populations: usize =
-            std::env::var("BUZZ_GIT_PACK_CACHE_MAX_CONCURRENT_POPULATIONS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|value| *value > 0)
-                .unwrap_or(2);
-        let git_max_repos_per_pubkey: u32 = std::env::var("BUZZ_GIT_MAX_REPOS_PER_PUBKEY")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(100);
-        let git_max_concurrent_ops: usize = std::env::var("BUZZ_GIT_MAX_CONCURRENT_OPS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(20);
-        let git_hook_hmac_secret: String = std::env::var("BUZZ_GIT_HOOK_HMAC_SECRET")
-            .unwrap_or_else(|_| {
+        let git_pack_cache_max_concurrent_populations = env
+            .get(&settings::GIT_PACK_CACHE_MAX_CONCURRENT_POPULATIONS)
+            .map_err(get)?;
+        let git_max_repos_per_pubkey = env.get(&settings::GIT_MAX_REPOS_PER_PUBKEY).map_err(get)?;
+        let git_max_concurrent_ops = env.get(&settings::GIT_MAX_CONCURRENT_OPS).map_err(get)?;
+        let configured_hmac_secret = env.get(&settings::GIT_HOOK_HMAC_SECRET).map_err(get)?;
+        // Reject explicitly-configured secrets that are too short. The
+        // generated fallback is always 64 hex chars (32 bytes).
+        if configured_hmac_secret
+            .as_ref()
+            .is_some_and(|secret| secret.len() < 32)
+        {
+            return Err(ConfigError::InvalidValue(
+                "BUZZ_GIT_HOOK_HMAC_SECRET must be at least 32 characters (16 bytes hex)"
+                    .to_string(),
+            ));
+        }
+        let git_hook_hmac_secret = configured_hmac_secret.map_or_else(
+            || {
                 // Generate a random secret if not configured (dev mode).
                 let secret: [u8; 32] = rand::random();
                 hex::encode(secret)
-            });
-        let push_enabled = parse_bool("BUZZ_PUSH_ENABLED", false)?;
-        let push_executor_key_id =
-            std::env::var("BUZZ_PUSH_EXECUTOR_KEY_ID").unwrap_or_else(|_| "relay-v1".to_string());
+            },
+            Cow::into_owned,
+        );
+        let push_enabled = env.get(&settings::PUSH_ENABLED).map_err(get)?;
+        let push_executor_key_id = env
+            .get(&settings::PUSH_EXECUTOR_KEY_ID)
+            .map_err(get)?
+            .into_owned();
         if push_executor_key_id.is_empty() || push_executor_key_id.len() > 64 {
             return Err(ConfigError::InvalidValue(
                 "BUZZ_PUSH_EXECUTOR_KEY_ID must contain 1..=64 bytes".to_string(),
             ));
         }
-        let push_gateway_delivery_url = match std::env::var("BUZZ_PUSH_GATEWAY_DELIVERY_URL") {
-            Ok(raw) if raw.trim().is_empty() && push_enabled => {
-                return Err(ConfigError::InvalidValue(
+        let push_gateway_delivery_url =
+            match env.get(&settings::PUSH_GATEWAY_DELIVERY_URL).map_err(get)? {
+                Ok(raw) if raw.trim().is_empty() && push_enabled => {
+                    return Err(ConfigError::InvalidValue(
                     "BUZZ_PUSH_GATEWAY_DELIVERY_URL must not be empty when BUZZ_PUSH_ENABLED=true"
                         .to_string(),
                 ));
-            }
-            Ok(raw) if raw.trim().is_empty() => None,
-            Ok(raw) => Some(parse_push_gateway_delivery_url(&raw)?),
-            Err(std::env::VarError::NotPresent) if push_enabled => {
-                return Err(ConfigError::InvalidValue(
+                }
+                Ok(raw) if raw.trim().is_empty() => None,
+                Ok(raw) => Some(parse_push_gateway_delivery_url(&raw)?),
+                Err(std::env::VarError::NotPresent) if push_enabled => {
+                    return Err(ConfigError::InvalidValue(
                     "BUZZ_PUSH_GATEWAY_DELIVERY_URL must be configured when BUZZ_PUSH_ENABLED=true"
                         .to_string(),
                 ));
-            }
-            Err(std::env::VarError::NotPresent) => None,
-            Err(error) => {
-                return Err(ConfigError::InvalidValue(format!(
-                    "BUZZ_PUSH_GATEWAY_DELIVERY_URL must be valid UTF-8: {error}"
-                )));
-            }
-        };
-        let push_gateway_timeout_millis = match std::env::var("BUZZ_PUSH_GATEWAY_TIMEOUT_MS") {
-            Ok(raw) => raw
-                .parse::<u64>()
-                .ok()
-                .filter(|millis| (100..=10_000).contains(millis))
-                .ok_or_else(|| {
-                    ConfigError::InvalidValue(
-                        "BUZZ_PUSH_GATEWAY_TIMEOUT_MS must be an integer in 100..=10000"
-                            .to_string(),
-                    )
-                })?,
-            Err(_) => 2_000,
-        };
-        let push_gateway_timeout = Duration::from_millis(push_gateway_timeout_millis);
-        let operator_listener_timeout_millis = match std::env::var(
-            "BUZZ_OPERATOR_LISTENER_TIMEOUT_MS",
-        ) {
-            Ok(raw) => match raw
-                .parse::<u64>()
-                .ok()
-                .filter(|millis| (100..=10_000).contains(millis))
-            {
-                Some(millis) => millis,
-                None => {
-                    error!(
-                        value = %raw,
-                        "invalid BUZZ_OPERATOR_LISTENER_TIMEOUT_MS; using default 5000ms (expected integer in 100..=10000)"
-                    );
-                    5_000
                 }
-            },
-            Err(std::env::VarError::NotPresent) => 5_000,
-            Err(err) => {
-                error!(
-                    error = %err,
-                    "invalid BUZZ_OPERATOR_LISTENER_TIMEOUT_MS; using default 5000ms"
-                );
-                5_000
-            }
-        };
-        let operator_listener_timeout = Duration::from_millis(operator_listener_timeout_millis);
+                Err(std::env::VarError::NotPresent) => None,
+                Err(error) => {
+                    return Err(ConfigError::InvalidValue(format!(
+                        "BUZZ_PUSH_GATEWAY_DELIVERY_URL must be valid UTF-8: {error}"
+                    )));
+                }
+            };
+        let push_gateway_timeout =
+            Duration::from_millis(env.get(&settings::PUSH_GATEWAY_TIMEOUT_MS).map_err(get)?);
+        let operator_listener_timeout = Duration::from_millis(
+            env.get(&settings::OPERATOR_LISTENER_TIMEOUT_MS)
+                .map_err(get)?,
+        );
 
-        const MAX_POLICY_MARKDOWN_BYTES: usize = 256 * 1024;
-        let read_policy_markdown = |name: &str| -> Result<Option<String>, ConfigError> {
-            let value = std::env::var(name)
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty());
-            if value
-                .as_ref()
-                .is_some_and(|value| value.len() > MAX_POLICY_MARKDOWN_BYTES)
-            {
-                return Err(ConfigError::InvalidValue(format!(
-                    "{name} must contain at most {MAX_POLICY_MARKDOWN_BYTES} bytes"
-                )));
-            }
-            Ok(value)
-        };
-        let terms_markdown = read_policy_markdown("BUZZ_TERMS_OF_SERVICE_MARKDOWN")?;
-        let privacy_markdown = read_policy_markdown("BUZZ_PRIVACY_POLICY_MARKDOWN")?;
-        let age_attestation_required = parse_optional_bool("BUZZ_AGE_ATTESTATION_REQUIRED")?;
-        let audit_enabled = parse_bool("BUZZ_AUDIT_ENABLED", true)?;
-        let groups_enabled = parse_bool("BUZZ_GROUPS_ENABLED", true)?;
-        let workflow_agent_mentions = parse_workflow_agent_mentions()?;
+        let terms_markdown = env.get(&settings::TERMS_OF_SERVICE_MARKDOWN).map_err(get)?;
+        let privacy_markdown = env.get(&settings::PRIVACY_POLICY_MARKDOWN).map_err(get)?;
+        let age_attestation_required = env.get(&settings::AGE_ATTESTATION_REQUIRED).map_err(get)?;
+        let audit_enabled = env.get(&settings::AUDIT_ENABLED).map_err(get)?;
+        let groups_enabled = env.get(&settings::GROUPS_ENABLED).map_err(get)?;
+        let workflow_agent_mentions = env.get(&settings::WORKFLOW_AGENT_MENTIONS).map_err(get)?;
         let join_policy = if terms_markdown.is_none()
             && privacy_markdown.is_none()
             && !age_attestation_required
@@ -1492,154 +1034,14 @@ impl Config {
             })
         };
 
-        // Deployment-admin surface. The route is absent when the host is unset.
-        let admin = match std::env::var("BUZZ_ADMIN_HOST")
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-        {
-            None => {
-                if std::env::var_os("BUZZ_ADMIN_TOKEN").is_some() {
-                    tracing::warn!(
-                        "BUZZ_ADMIN_TOKEN is set but token authentication was removed — \
-                         the value is ignored; the admin API now supports only \
-                         BUZZ_ADMIN_AUTH=nip98 (default) or disabled; remove \
-                         BUZZ_ADMIN_TOKEN from the environment"
-                    );
-                }
-                if std::env::var_os("BUZZ_ADMIN_AUTH").is_some() {
-                    tracing::warn!(
-                        "BUZZ_ADMIN_AUTH is set without BUZZ_ADMIN_HOST — \
-                         the admin dashboard and API stay disabled and the value is ignored"
-                    );
-                }
-                None
-            }
-            Some(host) => {
-                if host.contains(['/', '\\', '@']) {
-                    return Err(ConfigError::InvalidValue(
-                        "BUZZ_ADMIN_HOST must be an exact authority".to_string(),
-                    ));
-                }
-
-                // IPv6 authorities must be bracketed (RFC 3986). An unbracketed
-                // literal such as `::1` cannot form a valid URI authority — the
-                // advertised NIP-11 origin and the NIP-98 `u`-tag verifier would
-                // emit `http://::1`, which no URL parser accepts, and no real
-                // client sends an unbracketed IPv6 `Host` header. Reject it here
-                // so every accepted host yields usable discovery and signing URLs.
-                if !host.starts_with('[') && host.matches(':').count() > 1 {
-                    return Err(ConfigError::InvalidValue(format!(
-                        "BUZZ_ADMIN_HOST={host} looks like a bare IPv6 literal; \
-                         wrap IPv6 addresses in brackets, e.g. [::1] or [::1]:3000"
-                    )));
-                }
-
-                // Catch-all authority gate: every accepted host is interpolated
-                // into the NIP-11 advertisement and NIP-98 `u`-tag URLs, so it
-                // must be exactly an authority — a host with an optional port and
-                // nothing else. Parsing `http://{host}` and requiring the sentinel
-                // to carry only a host rejects any shape that smuggles a path,
-                // query, fragment, or credentials into the value (the bracket guard
-                // above already names the honest bare-IPv6 shape).
-                // Structural check, not parse-only: `admin.example.com?x=1` parses
-                // as a valid URL but lands `?x=1` in the query, which would corrupt
-                // both the advertised origin and the canonical `u`-tag URL. Mirrors
-                // `parse_operator_api_origin`. After passing the gate the host is
-                // lowercased (hostnames are case-insensitive per RFC 4343) so a
-                // mixed-case BUZZ_ADMIN_HOST round-trips correctly through desktop
-                // URL parsing, which always lowercases hostnames (the `url` crate
-                // normalizes an empty path to `/`, so a bare authority satisfies
-                // `path == "/"`).
-                let is_bare_authority =
-                    url::Url::parse(&format!("http://{host}")).is_ok_and(|url| {
-                        url.host().is_some()
-                            && url.username().is_empty()
-                            && url.password().is_none()
-                            && url.path() == "/"
-                            && url.query().is_none()
-                            && url.fragment().is_none()
-                    });
-                if !is_bare_authority {
-                    return Err(ConfigError::InvalidValue(format!(
-                        "BUZZ_ADMIN_HOST={host} is not a valid URL authority; \
-                         it must be a host with an optional port and nothing else \
-                         (no path, query, fragment, or credentials), e.g. \
-                         relay.example.com:8443 or [::1]:3000"
-                    )));
-                }
-                let host = host.to_lowercase();
-
-                // Parse BUZZ_ADMIN_AUTH. Accepted values: "nip98" (default when
-                // unset or empty) and "disabled". Any other value is a startup
-                // error (typo-proofing). Token authentication was removed —
-                // BUZZ_ADMIN_TOKEN in the environment is ignored with a startup
-                // warning so a deploy that used to honor a credential learns the
-                // value is now inert without bricking the boot.
-                if std::env::var_os("BUZZ_ADMIN_TOKEN").is_some() {
-                    tracing::warn!(
-                        "BUZZ_ADMIN_TOKEN is set but token authentication was removed — \
-                         the value is ignored; the admin API now supports only \
-                         BUZZ_ADMIN_AUTH=nip98 (default) or disabled; remove \
-                         BUZZ_ADMIN_TOKEN from the environment"
-                    );
-                }
-
-                let auth = match std::env::var("BUZZ_ADMIN_AUTH")
-                    .ok()
-                    .as_deref()
-                    .map(str::trim)
-                {
-                    None | Some("") | Some("nip98") => AdminAuth::Nip98,
-                    Some("disabled") => {
-                        tracing::warn!(
-                            "BUZZ_ADMIN_AUTH=disabled — the admin API serves every \
-                             moderation read without authentication to anyone who can \
-                             reach the relay: reports, feedback and attachments, \
-                             restrictions, the community directory, member profiles and \
-                             any stored message by ID, in every community. Writes and \
-                             staffing are refused. Keep the whole relay port private to \
-                             people allowed to see all of that"
-                        );
-                        AdminAuth::Disabled
-                    }
-                    Some(other) => {
-                        return Err(ConfigError::InvalidValue(format!(
-                            "BUZZ_ADMIN_AUTH must be \"nip98\" or \"disabled\"; got \"{other}\""
-                        )))
-                    }
-                };
-
-                let web_dir = std::env::var("BUZZ_ADMIN_WEB_DIR")
-                    .ok()
-                    .map(|value| std::path::PathBuf::from(value.trim()))
-                    .filter(|value| !value.as_os_str().is_empty());
-                if let Some(ref dir) = web_dir {
-                    if !dir.join("index.html").is_file() {
-                        return Err(ConfigError::InvalidValue(format!(
-                            "BUZZ_ADMIN_WEB_DIR={} does not contain index.html",
-                            dir.display()
-                        )));
-                    }
-                }
-                Some(AdminConfig {
-                    host,
-                    auth,
-                    web_dir,
-                })
-            }
-        };
+        let admin = admin_config(env)?;
 
         // Web UI static file serving
-        let web_dir = std::env::var("BUZZ_WEB_DIR")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from);
-        let serve_git_web_gui = std::env::var("BUZZ_SERVE_GIT_WEB_GUI")
-            .map(|value| value == "true" || value == "1")
-            .unwrap_or(false);
-
+        let web_dir = env
+            .get(&settings::WEB_DIR)
+            .map_err(get)?
+            .map(|dir| std::path::PathBuf::from(dir.into_owned()));
+        let serve_git_web_gui = env.get(&settings::SERVE_GIT_WEB_GUI).map_err(get)?;
         if let Some(ref dir) = web_dir {
             if !dir.join("index.html").is_file() {
                 return Err(ConfigError::InvalidValue(format!(
@@ -1650,29 +1052,20 @@ impl Config {
             tracing::info!("BUZZ_WEB_DIR={} — serving web UI from relay", dir.display());
         }
 
-        // Reject explicitly-configured secrets that are too short.
-        // The auto-generated fallback is always 64 hex chars (32 bytes), so this
-        // only fires when someone sets BUZZ_GIT_HOOK_HMAC_SECRET to a weak value.
-        if std::env::var("BUZZ_GIT_HOOK_HMAC_SECRET").is_ok() && git_hook_hmac_secret.len() < 32 {
-            return Err(ConfigError::InvalidValue(
-                "BUZZ_GIT_HOOK_HMAC_SECRET must be at least 32 characters (16 bytes hex)"
-                    .to_string(),
-            ));
-        }
-
-        let buzz_v1_enabled = std::env::var("BUZZ_V1_ENABLED").is_ok_and(|v| v == "true");
+        let buzz_v1_enabled = env.get(&settings::V1_ENABLED).map_err(get)?;
         // Read only when enabled: a disabled relay ignores every v1 setting.
-        let buzz_v1_retention_seconds = match std::env::var("BUZZ_V1_RETENTION_SECONDS") {
-            Ok(v) if buzz_v1_enabled => v.parse().ok().filter(|s| *s > 0).ok_or_else(|| {
-                ConfigError::InvalidValue("BUZZ_V1_RETENTION_SECONDS must be positive".into())
-            })?,
-            _ => buzz_db::personal_read::DEFAULT_RETENTION_SECONDS,
-        };
+        let buzz_v1_retention_seconds =
+            match env.get(&settings::V1_RETENTION_SECONDS).map_err(get)? {
+                Ok(v) if buzz_v1_enabled => v.parse().ok().filter(|s| *s > 0).ok_or_else(|| {
+                    ConfigError::InvalidValue("BUZZ_V1_RETENTION_SECONDS must be positive".into())
+                })?,
+                _ => buzz_db::personal_read::DEFAULT_RETENTION_SECONDS,
+            };
 
-        let nip_fi = crate::nip_fi_config::NipFiRelayConfig::from_env()?;
-        let nip_fi_provision_binding = crate::nip_fi_config::parse_provision_binding()?;
+        let nip_fi = crate::nip_fi_config::NipFiRelayConfig::from_snapshot(env)?;
+        let nip_fi_provision_binding = crate::nip_fi_config::parse_provision_binding(env)?;
         let nip_fi_resolver_bounds =
-            crate::nip_fi_resolver::ResolverBounds::from_env(db_pool_size)?;
+            crate::nip_fi_resolver::ResolverBounds::from_snapshot(env, db_pool_size)?;
         if nip_fi.source == crate::nip_fi_config::CommunitySource::Database
             && nip_fi_provision_binding.is_none()
         {
@@ -1705,15 +1098,15 @@ impl Config {
             max_frame_bytes,
             slow_client_grace_limit,
             client_ip_header,
-            auth,
             require_auth_token,
             buzz_v1_enabled,
-            membership_snapshot_enabled: std::env::var("BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED")
-                .is_ok_and(|v| v == "true"),
-            membership_public_enabled: std::env::var("BUZZ_MEMBERSHIP_PUBLIC_ENABLED")
-                .is_ok_and(|v| v == "true"),
-            live_mentions_enabled: std::env::var("BUZZ_LIVE_MENTIONS_ENABLED")
-                .is_ok_and(|v| v == "true"),
+            membership_snapshot_enabled: env
+                .get(&settings::MEMBERSHIP_SNAPSHOT_ENABLED)
+                .map_err(get)?,
+            membership_public_enabled: env
+                .get(&settings::MEMBERSHIP_PUBLIC_ENABLED)
+                .map_err(get)?,
+            live_mentions_enabled: env.get(&settings::LIVE_MENTIONS_ENABLED).map_err(get)?,
             buzz_v1_retention_seconds,
             cors_origins,
             relay_private_key,
@@ -1746,7 +1139,9 @@ impl Config {
             audit_enabled,
             groups_enabled,
             workflow_agent_mentions,
-            workflow_allow_http_webhooks: parse_optional_bool("BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS")?,
+            workflow_allow_http_webhooks: env
+                .get(&settings::WORKFLOW_ALLOW_HTTP_WEBHOOKS)
+                .map_err(get)?,
             ephemeral_ttl_override,
             git_repo_path,
             git_pack_cache_path,
@@ -1763,12 +1158,12 @@ impl Config {
             push_gateway_timeout,
             operator_listener_timeout,
             join_policy,
-            invite_v1_invalid_after: invite_v1_cutoff_from_env()?,
+            invite_v1_invalid_after: env.get(&settings::INVITE_V1_INVALID_AFTER).map_err(get)?,
             admin,
             web_dir,
             serve_git_web_gui,
             nip_fi_provision_binding,
-            nip_fi_changes: parse_bool("BUZZ_NIP_FI_CHANGES", false)?,
+            nip_fi_changes: env.get(&settings::NIP_FI_CHANGES).map_err(get)?,
             nip_fi_resolver_bounds,
             nip_fi,
         })
@@ -1802,20 +1197,120 @@ impl Config {
     }
 }
 
-/// An environment variable that must be UTF-8 if set.
-fn optional_utf8_env(name: &str) -> Result<Option<String>, ConfigError> {
-    match std::env::var(name) {
-        Ok(value) => Ok(Some(value)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(error) => Err(ConfigError::InvalidValue(format!(
-            "{name} must be valid UTF-8: {error}"
-        ))),
+/// The deployment-admin surface; absent when `BUZZ_ADMIN_HOST` is unset.
+fn admin_config(
+    env: &crate::settings::registry::EnvSnapshot,
+) -> Result<Option<AdminConfig>, ConfigError> {
+    let get = |error: String| ConfigError::InvalidValue(error);
+    let token_set = env.get(&settings::ADMIN_TOKEN).map_err(get)?;
+    let token_warning = || {
+        tracing::warn!(
+            "BUZZ_ADMIN_TOKEN is set but token authentication was removed — \
+             the value is ignored; the admin API now supports only \
+             BUZZ_ADMIN_AUTH=nip98 (default) or disabled; remove \
+             BUZZ_ADMIN_TOKEN from the environment"
+        );
+    };
+    let Some(host) = env.get(&settings::ADMIN_HOST).map_err(get)? else {
+        if token_set {
+            token_warning();
+        }
+        if env.is_set("BUZZ_ADMIN_AUTH") {
+            tracing::warn!(
+                "BUZZ_ADMIN_AUTH is set without BUZZ_ADMIN_HOST — \
+                 the admin dashboard and API stay disabled and the value is ignored"
+            );
+        }
+        return Ok(None);
+    };
+    if host.contains(['/', '\\', '@']) {
+        return Err(ConfigError::InvalidValue(
+            "BUZZ_ADMIN_HOST must be an exact authority".to_string(),
+        ));
     }
+
+    // IPv6 authorities must be bracketed (RFC 3986): an unbracketed literal
+    // such as `::1` cannot form a valid URI authority for the NIP-11 origin or
+    // the NIP-98 `u`-tag.
+    if !host.starts_with('[') && host.matches(':').count() > 1 {
+        return Err(ConfigError::InvalidValue(format!(
+            "BUZZ_ADMIN_HOST={host} looks like a bare IPv6 literal; \
+             wrap IPv6 addresses in brackets, e.g. [::1] or [::1]:3000"
+        )));
+    }
+
+    // Every accepted host is interpolated into the NIP-11 advertisement and
+    // NIP-98 `u`-tag URLs, so it must be exactly an authority: a host with an
+    // optional port and nothing else. Mirrors `parse_operator_api_origin`.
+    // The host is then lowercased (RFC 4343) so it round-trips through
+    // desktop URL parsing.
+    let is_bare_authority = url::Url::parse(&format!("http://{host}")).is_ok_and(|url| {
+        url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+    });
+    if !is_bare_authority {
+        return Err(ConfigError::InvalidValue(format!(
+            "BUZZ_ADMIN_HOST={host} is not a valid URL authority; \
+             it must be a host with an optional port and nothing else \
+             (no path, query, fragment, or credentials), e.g. \
+             relay.example.com:8443 or [::1]:3000"
+        )));
+    }
+    let host = host.to_lowercase();
+
+    // Token authentication was removed: BUZZ_ADMIN_TOKEN is ignored with a
+    // startup warning rather than bricking the boot.
+    if token_set {
+        token_warning();
+    }
+
+    let auth = match env.get(&settings::ADMIN_AUTH).map_err(get)?.as_deref() {
+        None | Some("nip98") => AdminAuth::Nip98,
+        Some("disabled") => {
+            tracing::warn!(
+                "BUZZ_ADMIN_AUTH=disabled — the admin API serves every \
+                 moderation read without authentication to anyone who can \
+                 reach the relay: reports, feedback and attachments, \
+                 restrictions, the community directory, member profiles and \
+                 any stored message by ID, in every community. Writes and \
+                 staffing are refused. Keep the whole relay port private to \
+                 people allowed to see all of that"
+            );
+            AdminAuth::Disabled
+        }
+        Some(other) => {
+            return Err(ConfigError::InvalidValue(format!(
+                "BUZZ_ADMIN_AUTH must be \"nip98\" or \"disabled\"; got \"{other}\""
+            )))
+        }
+    };
+
+    let web_dir = env
+        .get(&settings::ADMIN_WEB_DIR)
+        .map_err(get)?
+        .map(|dir| std::path::PathBuf::from(dir.into_owned()));
+    if let Some(ref dir) = web_dir {
+        if !dir.join("index.html").is_file() {
+            return Err(ConfigError::InvalidValue(format!(
+                "BUZZ_ADMIN_WEB_DIR={} does not contain index.html",
+                dir.display()
+            )));
+        }
+    }
+    Ok(Some(AdminConfig {
+        host,
+        auth,
+        web_dir,
+    }))
 }
 
 /// Parse the search indexer worker count: a whole number from 1 to 32,
 /// default 1.
-fn parse_search_indexer_workers(value: Option<String>) -> Result<usize, String> {
+pub(crate) fn parse_search_indexer_workers(value: Option<String>) -> Result<usize, String> {
     let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
         return Ok(1);
     };
@@ -1826,6 +1321,10 @@ fn parse_search_indexer_workers(value: Option<String>) -> Result<usize, String> 
         .filter(|workers| (1..=32).contains(workers))
         .ok_or_else(|| "BUZZ_SEARCH_INDEXER_WORKERS must be a whole number from 1 to 32".into())
 }
+
+#[cfg(test)]
+#[path = "config_pin_tests.rs"]
+mod pin_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1876,23 +1375,6 @@ mod tests {
         std::env::set_var("BUZZ_DB_POOL_SIZE", "4");
         std::env::set_var("BUZZ_SEARCH_INDEXER_WORKERS", "32");
         let many_workers = Config::from_env();
-        std::env::set_var("BUZZ_OPENSEARCH_INDEX_SHARDS", "3");
-        std::env::set_var("BUZZ_OPENSEARCH_INDEX_REPLICAS", "1");
-        std::env::set_var("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL", "5s");
-        let with_index_settings = Config::from_env();
-        std::env::set_var("BUZZ_OPENSEARCH_INDEX_SHARDS", "0");
-        let zero_shards = Config::from_env();
-        // Serverless manages shards and replicas itself; the check sees the
-        // signing service because signing is read first.
-        std::env::set_var("BUZZ_OPENSEARCH_INDEX_SHARDS", "3");
-        std::env::set_var("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE", "aoss");
-        std::env::set_var("BUZZ_OPENSEARCH_AWS_REGION", "us-east-1");
-        let serverless_shards = Config::from_env();
-        std::env::remove_var("BUZZ_OPENSEARCH_INDEX_SHARDS");
-        std::env::remove_var("BUZZ_OPENSEARCH_INDEX_REPLICAS");
-        let serverless = Config::from_env();
-        std::env::set_var("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL", "-1");
-        let refresh_off = Config::from_env();
 
         for (name, value) in saved {
             match value {
@@ -1913,11 +1395,31 @@ mod tests {
             opensearch.index_settings,
             buzz_search::opensearch::IndexSettings::default()
         );
-        let index_settings = with_index_settings
-            .expect("config with index settings")
-            .opensearch
-            .expect("opensearch enabled")
-            .index_settings;
+        let many_workers = many_workers.expect("config with more workers than the serving pool");
+        assert_eq!(many_workers.search_indexer_workers, 32);
+        assert_eq!(many_workers.db_pool_size, 4);
+    }
+
+    #[test]
+    fn opensearch_index_settings_come_from_the_snapshot() {
+        let config = |pairs: &[(&str, &str)]| Config::from_snapshot(&snapshot(pairs));
+        let url = ("BUZZ_OPENSEARCH_URL", "http://localhost:9200");
+        let shards = ("BUZZ_OPENSEARCH_INDEX_SHARDS", "3");
+        let refresh = ("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL", "5s");
+        let aoss = [
+            ("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE", "aoss"),
+            ("BUZZ_OPENSEARCH_AWS_REGION", "us-east-1"),
+        ];
+        let index_settings = config(&[
+            url,
+            shards,
+            ("BUZZ_OPENSEARCH_INDEX_REPLICAS", "1"),
+            refresh,
+        ])
+        .expect("config with index settings")
+        .opensearch
+        .expect("opensearch enabled")
+        .index_settings;
         assert_eq!(
             index_settings,
             buzz_search::opensearch::IndexSettings {
@@ -1926,12 +1428,16 @@ mod tests {
                 refresh_interval: "5s".into(),
             }
         );
-        assert!(zero_shards.is_err(), "zero shards is a startup error");
         assert!(
-            serverless_shards.is_err(),
+            config(&[url, ("BUZZ_OPENSEARCH_INDEX_SHARDS", "0")]).is_err(),
+            "zero shards is a startup error"
+        );
+        assert!(config(&[shards]).is_err(), "index settings need a URL");
+        assert!(
+            config(&[url, shards, aoss[0], aoss[1]]).is_err(),
             "shards with aoss signing is a startup error"
         );
-        let serverless = serverless
+        let serverless = config(&[url, refresh, aoss[0], aoss[1]])
             .expect("aoss signing with a refresh interval alone")
             .opensearch
             .expect("opensearch enabled")
@@ -1942,10 +1448,10 @@ mod tests {
             "Serverless takes no counts"
         );
         assert_eq!(serverless.refresh_interval, "5s");
-        assert!(refresh_off.is_err(), "refresh -1 is a startup error");
-        let many_workers = many_workers.expect("config with more workers than the serving pool");
-        assert_eq!(many_workers.search_indexer_workers, 32);
-        assert_eq!(many_workers.db_pool_size, 4);
+        assert!(
+            config(&[url, ("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL", "-1")]).is_err(),
+            "refresh -1 is a startup error"
+        );
     }
 
     #[test]
@@ -1972,7 +1478,7 @@ mod tests {
     /// acquiring them separately to guarantee the order is never inverted.
     ///
     /// [FI-TRACE-ENV-RACE]
-    fn env_guards() -> (
+    pub(super) fn env_guards() -> (
         std::sync::MutexGuard<'static, ()>,
         std::sync::MutexGuard<'static, ()>,
     ) {
@@ -2146,25 +1652,34 @@ mod tests {
         );
     }
 
-    /// Look up against a fixed set, standing in for process env.
-    fn env_of<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + use<'a> {
-        move |name| {
-            set.iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| (*value).to_string())
-        }
+    fn snapshot(pairs: &[(&str, &str)]) -> crate::settings::registry::EnvSnapshot {
+        crate::settings::registry::EnvSnapshot::from_pairs(
+            &settings::RELAY_SETTINGS,
+            pairs.iter().copied(),
+        )
+        .expect("snapshot")
+    }
+
+    /// The process environment, as the relay snapshots it.
+    fn snapshot_env() -> crate::settings::registry::EnvSnapshot {
+        crate::settings::registry::EnvSnapshot::load(&settings::RELAY_SETTINGS).expect("snapshot")
+    }
+
+    fn warned(pairs: &[(&str, &str)]) -> Vec<String> {
+        snapshot(pairs)
+            .warnings()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
     }
 
     /// The case that matters: an operator who pinned the old flag to `false`
     /// must be told it is inert, not left believing media reads are still open.
     #[test]
     fn inert_media_read_auth_vars_are_reported_even_when_false() {
-        let found = inert_env_vars(
-            &INERT_MEDIA_READ_AUTH_VARS,
-            env_of(&[("BUZZ_REQUIRE_MEDIA_GET_AUTH", "false")]),
-        );
-
-        assert_eq!(found, vec!["BUZZ_REQUIRE_MEDIA_GET_AUTH"]);
+        let found = warned(&[("BUZZ_REQUIRE_MEDIA_GET_AUTH", "false")]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("BUZZ_REQUIRE_MEDIA_GET_AUTH"));
     }
 
     /// `BUZZ_REQUIRE_MEDIA_READ_AUTH` was advertised in `.env.example` as an
@@ -2172,30 +1687,19 @@ mod tests {
     /// today. It warns too.
     #[test]
     fn inert_media_read_auth_vars_include_the_documented_alias() {
-        let found = inert_env_vars(
-            &INERT_MEDIA_READ_AUTH_VARS,
-            env_of(&[
-                ("BUZZ_REQUIRE_MEDIA_GET_AUTH", "true"),
-                ("BUZZ_REQUIRE_MEDIA_READ_AUTH", "false"),
-            ]),
-        );
-
-        assert_eq!(
-            found,
-            vec![
-                "BUZZ_REQUIRE_MEDIA_GET_AUTH",
-                "BUZZ_REQUIRE_MEDIA_READ_AUTH"
-            ]
-        );
+        let found = warned(&[
+            ("BUZZ_REQUIRE_MEDIA_GET_AUTH", "true"),
+            ("BUZZ_REQUIRE_MEDIA_READ_AUTH", "false"),
+        ]);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found
+            .iter()
+            .any(|w| w.contains("BUZZ_REQUIRE_MEDIA_READ_AUTH")));
     }
 
     #[test]
     fn inert_media_read_auth_vars_stay_quiet_when_unset() {
-        let found = inert_env_vars(
-            &INERT_MEDIA_READ_AUTH_VARS,
-            env_of(&[("BUZZ_REQUIRE_RELAY_MEMBERSHIP", "true")]),
-        );
-
+        let found = warned(&[("BUZZ_REQUIRE_RELAY_MEMBERSHIP", "true")]);
         assert!(found.is_empty(), "unrelated vars must not warn: {found:?}");
     }
 
@@ -3112,9 +2616,9 @@ mod tests {
         let _guards = env_guards();
         let previous = std::env::var_os("BUZZ_AUDIT_ENABLED");
         std::env::remove_var("BUZZ_AUDIT_ENABLED");
-        assert!(parse_bool("BUZZ_AUDIT_ENABLED", true).unwrap());
+        assert!(snapshot_env().get(&settings::AUDIT_ENABLED).unwrap());
         std::env::set_var("BUZZ_AUDIT_ENABLED", "false");
-        assert!(!parse_bool("BUZZ_AUDIT_ENABLED", true).unwrap());
+        assert!(!snapshot_env().get(&settings::AUDIT_ENABLED).unwrap());
         if let Some(value) = previous {
             std::env::set_var("BUZZ_AUDIT_ENABLED", value);
         } else {
@@ -3170,26 +2674,14 @@ mod tests {
     #[test]
     fn workflow_agent_mentions_defaults_to_any_and_rejects_other_values() {
         use buzz_workflow::AgentMentions;
+        let mentions =
+            |pairs: &[(&str, &str)]| snapshot(pairs).get(&settings::WORKFLOW_AGENT_MENTIONS);
         const NAME: &str = "BUZZ_WORKFLOW_AGENT_MENTIONS";
-        let _guards = env_guards();
-        let previous = std::env::var_os(NAME);
-        std::env::remove_var(NAME);
-        assert_eq!(parse_workflow_agent_mentions().unwrap(), AgentMentions::Any);
-        std::env::set_var(NAME, "any");
-        assert_eq!(parse_workflow_agent_mentions().unwrap(), AgentMentions::Any);
-        std::env::set_var(NAME, "owner");
-        assert_eq!(
-            parse_workflow_agent_mentions().unwrap(),
-            AgentMentions::Owner
-        );
+        assert_eq!(mentions(&[]).unwrap(), AgentMentions::Any);
+        assert_eq!(mentions(&[(NAME, "any")]).unwrap(), AgentMentions::Any);
+        assert_eq!(mentions(&[(NAME, "owner")]).unwrap(), AgentMentions::Owner);
         for invalid in ["true", "", "OWNER"] {
-            std::env::set_var(NAME, invalid);
-            assert!(parse_workflow_agent_mentions().is_err(), "{invalid:?}");
-        }
-        if let Some(value) = previous {
-            std::env::set_var(NAME, value);
-        } else {
-            std::env::remove_var(NAME);
+            assert!(mentions(&[(NAME, invalid)]).is_err(), "{invalid:?}");
         }
     }
 
@@ -3198,7 +2690,7 @@ mod tests {
         let _guards = env_guards();
         let previous = std::env::var_os("BUZZ_AUDIT_ENABLED");
         std::env::set_var("BUZZ_AUDIT_ENABLED", "sometimes");
-        let result = parse_bool("BUZZ_AUDIT_ENABLED", true);
+        let result = snapshot_env().get(&settings::AUDIT_ENABLED);
         if let Some(value) = previous {
             std::env::set_var("BUZZ_AUDIT_ENABLED", value);
         } else {
@@ -3206,60 +2698,62 @@ mod tests {
         }
         assert!(matches!(
             result,
-            Err(ConfigError::InvalidValue(ref message))
-                if message.contains("BUZZ_AUDIT_ENABLED")
+            Err(ref message) if message.contains("BUZZ_AUDIT_ENABLED")
         ));
     }
 
     #[test]
     fn join_policy_age_attestation_rejects_invalid_boolean() {
-        let _guards = env_guards();
-        let previous = std::env::var_os("BUZZ_AGE_ATTESTATION_REQUIRED");
-        std::env::set_var("BUZZ_AGE_ATTESTATION_REQUIRED", "sometimes");
-        let result = parse_optional_bool("BUZZ_AGE_ATTESTATION_REQUIRED");
-        if let Some(value) = previous {
-            std::env::set_var("BUZZ_AGE_ATTESTATION_REQUIRED", value);
-        } else {
-            std::env::remove_var("BUZZ_AGE_ATTESTATION_REQUIRED");
-        }
+        let result = snapshot(&[("BUZZ_AGE_ATTESTATION_REQUIRED", "sometimes")])
+            .get(&settings::AGE_ATTESTATION_REQUIRED);
         assert!(matches!(
             result,
-            Err(ConfigError::InvalidValue(ref message))
-                if message.contains("BUZZ_AGE_ATTESTATION_REQUIRED")
+            Err(ref message) if message.contains("BUZZ_AGE_ATTESTATION_REQUIRED")
         ));
     }
 
     #[test]
     fn rate_limits_can_be_overridden() {
-        let _guards = env_guards();
-        std::env::set_var("BUZZ_RATE_LIMIT_HUMAN_MESSAGES_PER_MIN", "1001");
-        std::env::set_var("BUZZ_RATE_LIMIT_GIF_SEARCHES_PER_MIN", "1004");
-        std::env::set_var("BUZZ_RATE_LIMIT_HUMAN_API_CALLS_PER_MIN", "1002");
-        std::env::set_var("BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC", "1003");
-
-        let config = Config::from_env().expect("config");
-
-        std::env::remove_var("BUZZ_RATE_LIMIT_HUMAN_MESSAGES_PER_MIN");
-        std::env::remove_var("BUZZ_RATE_LIMIT_GIF_SEARCHES_PER_MIN");
-        std::env::remove_var("BUZZ_RATE_LIMIT_HUMAN_API_CALLS_PER_MIN");
-        std::env::remove_var("BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC");
-        assert_eq!(config.auth.rate_limits.human_messages_per_min, 1001);
-        assert_eq!(config.auth.rate_limits.gif_searches_per_min, 1004);
-        assert_eq!(config.auth.rate_limits.human_api_calls_per_min, 1002);
-        assert_eq!(config.auth.rate_limits.human_ws_events_per_sec, 1003);
+        let env = std::sync::Arc::new(snapshot(&[
+            ("BUZZ_RATE_LIMIT_HUMAN_MESSAGES_PER_MIN", "1001"),
+            ("BUZZ_RATE_LIMIT_GIF_SEARCHES_PER_MIN", "1004"),
+            ("BUZZ_RATE_LIMIT_HUMAN_API_CALLS_PER_MIN", "1002"),
+            ("BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC", "1003"),
+        ]));
+        let settings = crate::settings::registry::Settings::new(
+            env,
+            std::sync::Arc::new(crate::settings::flags::StaticEvaluator),
+        );
+        let context = crate::settings::flags::EvaluationContext::for_community(
+            buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+        );
+        assert_eq!(
+            settings.get(&settings::HUMAN_MESSAGES_PER_MIN, &context),
+            1001
+        );
+        assert_eq!(
+            settings.get(&settings::GIF_SEARCHES_PER_MIN, &context),
+            1004
+        );
+        assert_eq!(
+            settings.get(&settings::HUMAN_API_CALLS_PER_MIN, &context),
+            1002
+        );
+        assert_eq!(
+            settings.get(&settings::HUMAN_WS_EVENTS_PER_SEC, &context),
+            1003
+        );
     }
 
     #[test]
     fn rate_limit_overrides_reject_zero() {
-        let _guards = env_guards();
-        std::env::set_var("BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC", "0");
-        let result = Config::from_env();
-        std::env::remove_var("BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC");
-
+        let result = crate::settings::registry::EnvSnapshot::from_pairs(
+            &settings::RELAY_SETTINGS,
+            [("BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC", "0")],
+        );
         assert!(matches!(
             result,
-            Err(ConfigError::InvalidValue(ref message))
-                if message.contains("BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC")
+            Err(ref message) if message.contains("BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC")
         ));
     }
 
@@ -3608,7 +3102,7 @@ mod tests {
     #[test]
     fn invalid_bind_addr_returns_error() {
         assert!(matches!(
-            parse_bind_addr("not-an-addr"),
+            Config::from_snapshot(&snapshot(&[("BUZZ_BIND_ADDR", "not-an-addr")])),
             Err(ConfigError::InvalidBindAddr(_))
         ));
     }
