@@ -1,0 +1,13 @@
+[package]
+name = "buzz-kinds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Declarative event-kind registry (scope, channel-scoping, read-gate) for Buzz"
+
+[dependencies]
+buzz-auth = { workspace = true }
+buzz-core = { workspace = true }
+nostr      = { workspace = true }
