@@ -47,6 +47,8 @@ pub const BUDGET: Budget = Budget {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Evaluation {
     Settled(FanoutOutcome),
+    /// A caller-selected delivery whose expressions produced no message.
+    Unrendered(String),
     /// The evaluator itself was unavailable; the lease returns the delivery.
     Retry(String),
 }
@@ -79,7 +81,7 @@ fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>) -> Evaluation {
     match outcome {
         Ok(outcome) => Evaluation::Settled(outcome),
         Err(EvalError::Unavailable(error)) => Evaluation::Retry(error),
-        Err(error) => Evaluation::Settled(FanoutOutcome::Failed(storable(&error.to_string()))),
+        Err(error) => Evaluation::Unrendered(storable(&error.to_string())),
     }
 }
 
@@ -304,8 +306,13 @@ async fn fan_out(
         delivery.received_at,
         delivery.attempts,
     );
+    let mut unrendered = false;
     let outcome = match evaluate_delivery(delivery, subscriptions).await {
         Evaluation::Settled(outcome) => outcome,
+        Evaluation::Unrendered(reason) => {
+            unrendered = true;
+            FanoutOutcome::Failed(reason)
+        }
         Evaluation::Retry(error) if budget_spent(received_at, retry_max_age, now()) => {
             FanoutOutcome::Failed(format!("retry budget exhausted: {error}"))
         }
@@ -333,6 +340,7 @@ async fn fan_out(
         }
         FanoutOutcome::Fanned { messages } => ("queued", messages.len(), None),
         FanoutOutcome::Directed { .. } => ("queued", 1, None),
+        FanoutOutcome::Failed(_) if unrendered => ("render_failed", 0, Some("expression_failed")),
         FanoutOutcome::Failed(_) => ("failed", 0, None),
     };
     match store
@@ -477,6 +485,31 @@ mod tests {
         let queued = integration(&store, None, None).await;
         let broken = integration(&store, Some("payload.missing"), None).await;
         let invalid = integration(&store, None, None).await;
+        let directed = Uuid::new_v4();
+        store
+            .apply(
+                Operation {
+                    operation_id: Uuid::new_v4(),
+                    integration_id: directed,
+                    revision: 1,
+                    mutation: Mutation::CreateIntegration {
+                        registration: None,
+                        community_host: "acme.communities.example.org".to_owned(),
+                        provider: Provider::Github,
+                        config: IntegrationConfig {
+                            delivery_mode: DeliveryMode::CallerSelectsChannel,
+                            expressions: IntegrationExpressions {
+                                channel_expr: Some("payload.missing".to_owned()),
+                                ..Default::default()
+                            },
+                            ..IntegrationConfig::default()
+                        },
+                    },
+                },
+                t0(),
+            )
+            .await
+            .unwrap();
         subscriptions
             .add(empty, agent, Uuid::new_v4(), "false")
             .await;
@@ -489,7 +522,7 @@ mod tests {
         subscriptions
             .add(broken, agent, Uuid::new_v4(), "true")
             .await;
-        for id in [empty, queued, broken] {
+        for id in [empty, queued, broken, directed] {
             deliver(&store, id, &id.to_string(), br#"{"secret":"do-not-log"}"#).await;
         }
         deliver(&store, invalid, &invalid.to_string(), b"not json").await;
@@ -509,7 +542,7 @@ mod tests {
             .into_iter()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(events.len(), 4);
+        assert_eq!(events.len(), 5);
         for (id, class, count, level, error) in [
             (empty, "no_matching_rule", 0, "WARN", None),
             (queued, "queued", 1, "INFO", None),
@@ -521,6 +554,13 @@ mod tests {
                 Some("expression_failed"),
             ),
             (invalid, "failed", 0, "WARN", None),
+            (
+                directed,
+                "render_failed",
+                0,
+                "WARN",
+                Some("expression_failed"),
+            ),
         ] {
             let event = events
                 .iter()
