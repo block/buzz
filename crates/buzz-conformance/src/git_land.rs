@@ -65,6 +65,26 @@ pub enum Role {
     Admin,
 }
 
+/// A key's stored role in a channel, as the trace carries it: a ranked
+/// role, or `writer`, which may post in the channel but not read it. A
+/// writer has no rank, so it can be a channel role only, never a grant level
+/// or a ceiling, which stay [`Role`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelRole {
+    /// Write-only: it earns no Git authority.
+    Writer,
+    /// A role in the rank order.
+    #[serde(untagged)]
+    Ranked(Role),
+}
+
+impl From<Role> for ChannelRole {
+    fn from(role: Role) -> Self {
+        ChannelRole::Ranked(role)
+    }
+}
+
 /// The authority inputs a decision read, from the snapshot it decided on.
 /// They are the raw inputs, never the role the relay credited, so the
 /// checker can compute the credited role itself.
@@ -80,11 +100,11 @@ pub enum Authority {
         /// The key and, for an agent, its recorded owner are admitted.
         admitted: bool,
         /// The key's own role in the repo's bound channel.
-        own_role: Role,
+        own_role: ChannelRole,
         /// The recorded owner's role in that channel, or `null` if the key
         /// is not an owned agent. Required on the wire.
         #[serde(deserialize_with = "Option::deserialize")]
-        owner_role: Option<Role>,
+        owner_role: Option<ChannelRole>,
         /// The level of the live grant on the route decided, before any
         /// cap; `none` if there is none.
         grant_level: Role,
@@ -111,8 +131,13 @@ impl Authority {
                 cap,
                 ..
             } => {
-                let delegated = owner_role.map_or(Role::None, |o| o.min(grant_level).min(cap));
-                own_role.max(delegated)
+                let rank = |r: ChannelRole| match r {
+                    ChannelRole::Writer => Role::None,
+                    ChannelRole::Ranked(r) => r,
+                };
+                let delegated =
+                    owner_role.map_or(Role::None, |o| rank(o).min(grant_level).min(cap));
+                rank(own_role).max(delegated)
             }
         }
     }

@@ -17,8 +17,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use buzz_conformance::git_land::{
-    check_land_trace, Authority, CasOutcome, Command, LandAction, LandStep, LandVerdict, ReadDoor,
-    ReadOutcome, Role,
+    check_land_trace, Authority, CasOutcome, ChannelRole, Command, LandAction, LandStep,
+    LandVerdict, ReadDoor, ReadOutcome, Role,
 };
 use buzz_conformance::transitions::TransitionError;
 use buzz_conformance::{ActorLabel, OpaqueId};
@@ -69,8 +69,8 @@ fn decide(push: &str, read_version: u64, valid_until: u64, verdict: LandVerdict)
 fn agent(cap: Role) -> Authority {
     Authority::Read {
         admitted: true,
-        own_role: Role::None,
-        owner_role: Some(Role::Admin),
+        own_role: ChannelRole::Ranked(Role::None),
+        owner_role: Some(ChannelRole::Ranked(Role::Admin)),
         grant_level: Role::Member,
         cap,
     }
@@ -277,6 +277,44 @@ fn bad_member_capped_delete() -> Vec<LandStep> {
     ]
 }
 
+/// A read of r1 at version 7 by `actor`, an agent of the reading owner `d`
+/// (admin) holding a live push grant under the admitting ceiling `admin`,
+/// whose own role in the channel is `own`.
+fn read_by(actor: &str, own: ChannelRole, outcome: ReadOutcome) -> LandStep {
+    LandStep::new(LandAction::Read {
+        repo: id("r1"),
+        actor: ActorLabel(actor.to_string()),
+        door: ReadDoor::Fetch,
+        read_version: Some(7),
+        authority: Authority::Read {
+            admitted: true,
+            own_role: own,
+            owner_role: Some(ChannelRole::Ranked(Role::Admin)),
+            grant_level: Role::Member,
+            cap: Role::Admin,
+        },
+        outcome,
+    })
+}
+
+/// Two agents of the same reading owner, each admitted, with the same live
+/// grant under the same admitting ceiling. `w` is a writer of the channel,
+/// which may post but not read: no grant lifts that, so its read is refused.
+/// `u` has no role of its own, so the grant credits it and its read is shown.
+fn writer_refused() -> Vec<LandStep> {
+    vec![
+        read_by("w", ChannelRole::Writer, ReadOutcome::Refused),
+        read_by("u", ChannelRole::Ranked(Role::None), ReadOutcome::Shown),
+    ]
+}
+
+/// writer-reads: the same inputs, and the writer is shown the repository.
+fn bad_writer_shown() -> Vec<LandStep> {
+    let mut t = writer_refused();
+    t[0] = read_by("w", ChannelRole::Writer, ReadOutcome::Shown);
+    t
+}
+
 // ---- Fixture round-trip ------------------------------------------------
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -454,4 +492,30 @@ fn a_member_capped_delete_fails() {
         Some(1),
         "illegal: needs Some(Admin)",
     );
+}
+
+#[test]
+fn a_writer_refused_beside_a_shown_grantee_passes() {
+    check_land_trace(
+        &committed("git_land_writer_refused.jsonl", &writer_refused()),
+        &["read"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_writer_shown_fails() {
+    match check_land_trace(
+        &committed("git_land_bad_writer_shown.jsonl", &bad_writer_shown()),
+        &["read"],
+    ) {
+        Err(TransitionError::IllegalTransition { step_index, detail }) => {
+            assert_eq!(step_index, 0, "{detail}");
+            assert!(
+                detail.contains("read shown on authority crediting None"),
+                "failed for another reason: {detail}"
+            );
+        }
+        other => panic!("expected the writer's shown read to fail, got {other:?}"),
+    }
 }

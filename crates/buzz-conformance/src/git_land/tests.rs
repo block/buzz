@@ -69,7 +69,7 @@ fn decide_cmd(authority: Authority, command: Command, verdict: LandVerdict) -> L
 /// A direct member: own role member, no owner.
 const MEMBER: Authority = Authority::Read {
     admitted: true,
-    own_role: Role::Member,
+    own_role: ChannelRole::Ranked(Role::Member),
     owner_role: None,
     grant_level: Role::None,
     cap: Role::Admin,
@@ -79,8 +79,8 @@ const MEMBER: Authority = Authority::Read {
 fn agent(owner: Role, grant: Role, cap: Role) -> Authority {
     Authority::Read {
         admitted: true,
-        own_role: Role::None,
-        owner_role: Some(owner),
+        own_role: ChannelRole::Ranked(Role::None),
+        owner_role: Some(ChannelRole::Ranked(owner)),
         grant_level: grant,
         cap,
     }
@@ -366,15 +366,15 @@ fn guard_reports_the_inner_tracer_enabled_bit() {
 fn credited_restates_the_spec_for_every_input() {
     use Role::*;
     let roles = [None, Guest, Member, Admin];
+    let channel = || {
+        roles
+            .into_iter()
+            .map(ChannelRole::Ranked)
+            .chain([ChannelRole::Writer])
+    };
     for admitted in [false, true] {
-        for own in roles {
-            for owner in [
-                Option::None,
-                Some(None),
-                Some(Guest),
-                Some(Member),
-                Some(Admin),
-            ] {
+        for own in channel() {
+            for owner in std::iter::once(Option::None).chain(channel().map(Some)) {
                 for grant in roles {
                     for cap in roles {
                         let a = Authority::Read {
@@ -384,11 +384,22 @@ fn credited_restates_the_spec_for_every_input() {
                             grant_level: grant,
                             cap,
                         };
+                        // A writer holds no Git authority: none as the key, and none
+                        // as an owner capping a grant. Otherwise
                         // MaxRole(own, MinRole(MinRole(grant, owner), Ceiling)) by rank.
-                        let rank = |r: Role| r as u8;
-                        let via = owner.map_or(0, |o| rank(grant).min(rank(o)).min(rank(cap)));
-                        let want = if admitted { rank(own).max(via) } else { 0 };
-                        assert_eq!(rank(a.credited()), want, "{a:?}");
+                        let rank = |r: ChannelRole| match r {
+                            ChannelRole::Writer => 0,
+                            ChannelRole::Ranked(r) => r as u8,
+                        };
+                        let via = owner.map_or(0, |o| (grant as u8).min(rank(o)).min(cap as u8));
+                        let want = if !admitted {
+                            0
+                        } else if own == ChannelRole::Writer {
+                            0
+                        } else {
+                            rank(own).max(via)
+                        };
+                        assert_eq!(a.credited() as u8, want, "{a:?}");
                     }
                 }
             }
@@ -424,8 +435,8 @@ fn an_allow_through_a_grant_over_the_cap_is_illegal() {
 fn own_role_carries_a_land_whatever_the_cap() {
     let a = Authority::Read {
         admitted: true,
-        own_role: Role::Member,
-        owner_role: Some(Role::Admin),
+        own_role: ChannelRole::Ranked(Role::Member),
+        owner_role: Some(ChannelRole::Ranked(Role::Admin)),
         grant_level: Role::Admin,
         cap: Role::None,
     };
@@ -443,7 +454,7 @@ fn an_unadmitted_key_or_owner_credits_nothing() {
         decide_on(
             Authority::Read {
                 admitted: false,
-                own_role: Role::Admin,
+                own_role: ChannelRole::Ranked(Role::Admin),
                 owner_role: None,
                 grant_level: Role::None,
                 cap: Role::Admin,
@@ -550,6 +561,22 @@ fn authority_fields_are_required_on_the_wire() {
     let mut gone = v.clone();
     gone["action"].as_object_mut().unwrap().remove("command");
     assert!(serde_json::from_value::<LandStep>(gone).is_err(), "command");
+    // `writer` is a channel role: it parses as the key's or owner's role,
+    // never as a grant level or a ceiling, which are ranked.
+    for field in ["own_role", "owner_role"] {
+        let mut w = v.clone();
+        w["action"]["authority"][field] = "writer".into();
+        let parsed: LandStep = serde_json::from_value(w).expect(field);
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["action"]["authority"][field],
+            "writer"
+        );
+    }
+    for field in ["grant_level", "cap"] {
+        let mut w = v.clone();
+        w["action"]["authority"][field] = "writer".into();
+        assert!(serde_json::from_value::<LandStep>(w).is_err(), "{field}");
+    }
     for field in ["admitted", "own_role", "owner_role", "grant_level", "cap"] {
         let mut gone = v.clone();
         gone["action"]["authority"]
