@@ -20,7 +20,10 @@ Before planning or reviewing a non-trivial change:
    schema location; keep every migration compatible with the relay that
    is currently deployed; and never make a migration refuse a populated
    table.
-5. Check that the proposed design advances, or at least does not contradict,
+5. For any change to how media is uploaded, resized, served or loaded,
+   read [docs/media-handling.md](docs/media-handling.md) and update it in
+   the same change.
+6. Check that the proposed design advances, or at least does not contradict,
    that product intent. Call out any intentional tension explicitly.
 
 Implementation describes the product today; the vision documents describe the
