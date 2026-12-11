@@ -1437,8 +1437,8 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     for (keys, role) in [(&operator, "operator"), (&moderator, "moderator")] {
         state
             .db
+            .control_plane()
             .upsert_relay_operator(
-                buzz_db::Scope::Fleet,
                 &keys.public_key().to_bytes(),
                 role,
                 &owner.public_key().to_bytes(),
@@ -1608,8 +1608,8 @@ async fn an_operator_rename_is_refused_when_the_channel_stops_being_listed() {
     let operator = Keys::generate();
     state
         .db
+        .control_plane()
         .upsert_relay_operator(
-            buzz_db::Scope::Fleet,
             &operator.public_key().to_bytes(),
             "operator",
             &owner.public_key().to_bytes(),
@@ -1682,8 +1682,8 @@ async fn a_relay_operator_may_not_rename_an_unlisted_channel() {
     let operator = Keys::generate();
     state
         .db
+        .control_plane()
         .upsert_relay_operator(
-            buzz_db::Scope::Fleet,
             &operator.public_key().to_bytes(),
             "operator",
             &owner.public_key().to_bytes(),
