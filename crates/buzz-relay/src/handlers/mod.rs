@@ -82,6 +82,10 @@ pub mod push_lease;
 mod put_user_postgres_tests;
 /// NIP-43 relay membership admin command handler (kinds 9030–9032).
 pub mod relay_admin;
+/// NIP-ER due-time delivery of reminders: the due-item worker and the shared delivery.
+pub mod reminder_delivery;
+#[cfg(test)]
+mod reminder_delivery_postgres_tests;
 #[cfg(test)]
 mod remove_user_postgres_tests;
 /// NIP-56 report (kind:1984) validation + moderation queue persistence.

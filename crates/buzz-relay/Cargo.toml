@@ -25,6 +25,7 @@ buzz-db = { workspace = true }
 buzz-feature-flags = { workspace = true, features = ["launchdarkly"] }
 buzz-datastore-tracing = { workspace = true }
 buzz-deletion = { workspace = true }
+buzz-outbox = { workspace = true }
 buzz-auth = { workspace = true }
 jsonwebtoken = { workspace = true }
 buzz-pubsub = { workspace = true }

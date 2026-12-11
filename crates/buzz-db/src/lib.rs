@@ -135,7 +135,7 @@ pub use nip_fi_disconnect::{
     DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
 };
 pub use reaction::ReactionEventInsertOutcome;
-pub use reminder::DueReminder;
+pub use reminder::{DueReminder, DueReminderKey};
 pub use search::SearchStore;
 pub use search_outbox::SearchIndexerPool;
 pub use store::{ArtifactSnapshot, SnapshotDenied};

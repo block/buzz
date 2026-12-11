@@ -1814,6 +1814,7 @@ dependencies = [
  "buzz-feature-flags",
  "buzz-git-gate",
  "buzz-media",
+ "buzz-outbox",
  "buzz-pubsub",
  "buzz-relay-mesh",
  "buzz-sdk",
