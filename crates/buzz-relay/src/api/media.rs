@@ -23,7 +23,7 @@ use buzz_audit::{AuditAction, NewAuditEntry};
 use buzz_auth::DenialClass;
 use buzz_core::tenant::TenantContext;
 use buzz_media::auth::BlossomStrictness;
-use buzz_media::thumbnail::{Thumb, JPEG};
+use buzz_media::thumbnail::{is_animated, Variant, JPEG};
 use buzz_media::{
     BlobDescriptor, BlossomDenialKind, MediaError, UploadAttribution, UploadNetworkInfo,
 };
@@ -759,8 +759,10 @@ fn rewrite_descriptor_urls_for_tenant(
         let variant = thumb
             .rsplit('/')
             .next()
-            .and_then(Thumb::parse)
-            .map_or(JPEG, |(_, t)| t);
+            .and_then(Variant::parse)
+            .map(|(_, v)| v)
+            .filter(|v| v.is_thumb())
+            .unwrap_or(JPEG);
         descriptor.thumb = Some(format!("{base}/{}", variant.key(&descriptor.sha256)));
     }
 }
@@ -853,7 +855,7 @@ pub(crate) fn is_safe_ext(ext: &str) -> bool {
 /// Accepted forms (max 3 segments):
 ///   - `{sha256}`                   — bare 64-char lowercase hex
 ///   - `{sha256}.{ext}`             — hash + extension
-///   - `{sha256}.thumb.{webp,jpg}`   — hash + thumb variant (see [`buzz_media::thumbnail::THUMBS`])
+///   - `{sha256}.{variant}.{ext}`    — an image variant (see [`buzz_media::thumbnail::VARIANTS`])
 ///
 /// `{ext}` must be a safe token (see [`is_safe_ext`]); the sidecar comparison
 /// downstream enforces the actual canonical extension.
@@ -861,7 +863,7 @@ pub(crate) fn is_safe_ext(ext: &str) -> bool {
 fn validate_media_path(sha256_ext: &str) -> Result<(), MediaError> {
     let segments: Vec<&str> = sha256_ext.split('.').collect();
 
-    // 1–3 segments only (hash, optional thumb, optional ext)
+    // 1–3 segments only (hash, optional variant, optional ext)
     if segments.is_empty() || segments.len() > 3 {
         return Err(MediaError::NotFound);
     }
@@ -882,7 +884,7 @@ fn validate_media_path(sha256_ext: &str) -> Result<(), MediaError> {
             }
         }
         3 => {
-            if Thumb::parse(sha256_ext).is_none() {
+            if Variant::parse(sha256_ext).is_none() {
                 return Err(MediaError::NotFound);
             }
         }
@@ -904,7 +906,7 @@ const MAX_RANGE_CHUNK: u64 = 16 * 1024 * 1024;
 /// `sha256_ext` is either:
 ///   - `<sha256>.<ext>` — direct key (e.g. `abc123.jpg`)
 ///   - `<sha256>` — bare hash; extension resolved from sidecar
-///   - `<sha256>.thumb.<webp|jpg>` — thumbnail variant
+///   - `<sha256>.<variant>.<ext>` — an image variant (see `resolve_media`)
 ///
 /// Range request behaviour (RFC 9110 §14.2):
 ///   - No `Range` header → 200 with full body
@@ -1011,35 +1013,13 @@ pub(crate) async fn serve_blob_for_tenant(
     validate_media_path(sha256_ext)?;
     let cache_control = blob_cache_control();
 
-    // Sidecar gate FIRST — reject before any blob I/O. Storage is not authoritative.
-    let content_type = if let Some((parent_hash, thumb)) = Thumb::parse(sha256_ext) {
-        let _ = state
-            .media_storage
-            .read_sidecar_mime(tenant, parent_hash)
-            .await
-            .ok_or(MediaError::NotFound)?;
-        thumb.mime.to_string()
-    } else {
-        // For explicit paths (hash.ext), verify the requested extension matches
-        // the sidecar's canonical extension — sidecar is authoritative.
-        let sidecar_mime = state
-            .media_storage
-            .read_sidecar_mime(tenant, sha256_ext)
-            .await
-            .ok_or(MediaError::NotFound)?;
-        if sha256_ext.contains('.') {
-            let requested_ext = sha256_ext.rsplit('.').next().unwrap_or("");
-            let sidecar = state
-                .media_storage
-                .get_sidecar(tenant, sha256_ext.split('.').next().unwrap_or(sha256_ext))
-                .await
-                .map_err(|_| MediaError::NotFound)?;
-            if requested_ext != sidecar.ext {
-                return Err(MediaError::NotFound);
-            }
-        }
-        sidecar_mime
-    };
+    let Resolved {
+        key,
+        content_type,
+        size: total,
+    } = resolve_media(state, tenant, sha256_ext)
+        .await?
+        .ok_or(MediaError::NotFound)?;
 
     // Images and video render inline; generic files force download. This is the
     // primary defence for non-previewable types — combined with `nosniff` and
@@ -1050,8 +1030,6 @@ pub(crate) async fn serve_blob_for_tenant(
     } else {
         "attachment"
     };
-
-    let key = resolve_s3_key(&state.media_storage, tenant, sha256_ext).await?;
 
     // Parse optional Range header.
     let range_header = req_headers
@@ -1066,10 +1044,6 @@ pub(crate) async fn serve_blob_for_tenant(
     match single_range {
         None => {
             // Full response — 200 OK. Stream from S3 — never loads full blob into RAM.
-            let total = head_or_regenerate_thumb(state, tenant, sha256_ext, &key)
-                .await?
-                .ok_or(MediaError::NotFound)?
-                .size;
             let stream = state.media_storage.get_stream(&key).await?;
             let resp = axum::response::Response::builder()
                 .status(StatusCode::OK)
@@ -1086,11 +1060,6 @@ pub(crate) async fn serve_blob_for_tenant(
         }
         Some(range_str) => {
             // S3-native single-range response, capped to bound request memory.
-            let total = head_or_regenerate_thumb(state, tenant, sha256_ext, &key)
-                .await?
-                .ok_or(MediaError::NotFound)?
-                .size;
-
             let parsed = parse_byte_range(&range_str, total);
             match parsed {
                 Some((start, end)) => {
@@ -1182,7 +1151,10 @@ pub(crate) async fn serve_feedback_attachment(
 ) -> Result<Response, MediaError> {
     // infer needs only the leading magic bytes (webp reads through byte 11).
     const SNIFF_PREFIX_LEN: u64 = 32;
-    let key = resolve_s3_key(&state.media_storage, tenant, sha256).await?;
+    let key = resolve_media(state, tenant, sha256)
+        .await?
+        .ok_or(MediaError::NotFound)?
+        .key;
     let prefix = state
         .media_storage
         .get_range(&key, 0, SNIFF_PREFIX_LEN - 1)
@@ -1320,42 +1292,13 @@ pub(crate) async fn head_blob(
     .await?;
     let cache_control = blob_cache_control();
 
-    // Sidecar gate FIRST — reject before any blob I/O.
-    let content_type = if let Some((parent_hash, thumb)) = Thumb::parse(&sha256_ext) {
-        let _ = state
-            .media_storage
-            .read_sidecar_mime(&tenant, parent_hash)
-            .await
-            .ok_or(MediaError::NotFound)?;
-        thumb.mime.to_string()
-    } else {
-        let sidecar_mime = state
-            .media_storage
-            .read_sidecar_mime(&tenant, &sha256_ext)
-            .await
-            .ok_or(MediaError::NotFound)?;
-        if sha256_ext.contains('.') {
-            let requested_ext = sha256_ext.rsplit('.').next().unwrap_or("");
-            let sidecar = state
-                .media_storage
-                .get_sidecar(&tenant, sha256_ext.split('.').next().unwrap_or(&sha256_ext))
-                .await
-                .map_err(|_| MediaError::NotFound)?;
-            if requested_ext != sidecar.ext {
-                return Err(MediaError::NotFound.into());
-            }
-        }
-        sidecar_mime
-    };
-
-    let key = resolve_s3_key(&state.media_storage, &tenant, &sha256_ext).await?;
-    match head_or_regenerate_thumb(&state, &tenant, &sha256_ext, &key).await? {
-        Some(meta) => {
-            let size_str = meta.size.to_string();
+    match resolve_media(&state, &tenant, &sha256_ext).await? {
+        Some(resolved) => {
+            let size_str = resolved.size.to_string();
             Ok((
                 StatusCode::OK,
                 [
-                    ("content-type", content_type.as_str()),
+                    ("content-type", resolved.content_type.as_str()),
                     ("content-length", size_str.as_str()),
                     ("accept-ranges", "bytes"),
                     ("cache-control", cache_control),
@@ -1367,98 +1310,165 @@ pub(crate) async fn head_blob(
     }
 }
 
-/// Concurrent on-demand thumbnail regenerations per relay process. Each holds
-/// a full-size decode in memory, so excess requests get a plain 404 instead of
-/// waiting.
-static THUMB_REGEN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Concurrent variant builds per relay process. Each holds a full-size decode
+/// in memory, so excess requests get a 503 with `Retry-After` instead of waiting.
+static VARIANT_BUILDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
-/// `head_with_metadata`, first regenerating a missing thumbnail variant from
-/// its image original (uploaded before the variant existed, or a failed write).
+/// A stored object to serve for a media path.
+struct Resolved {
+    key: String,
+    content_type: String,
+    size: u64,
+}
+
+/// Find the object to serve for `sha256_ext`; `None` when it is missing.
 ///
-/// Callers have already passed the tenant and sidecar gates for `sha256_ext`.
-/// Regeneration failure is logged and reads as absent, never an error.
-async fn head_or_regenerate_thumb(
+/// Callers have already passed the tenant and access gates. The sidecar is
+/// authoritative: it must exist, and an explicit extension must match it.
+///
+/// An image variant is never missing (docs/media-handling.md). One not yet
+/// stored is built from the original, which also fills in variants for images
+/// uploaded before they existed. The original is served instead when it already
+/// fits the variant, when it is animated and the variant keeps animations
+/// whole, or when the variant can't be built.
+async fn resolve_media(
     state: &AppState,
     tenant: &TenantContext,
     sha256_ext: &str,
-    key: &str,
-) -> Result<Option<buzz_media::BlobHeadMeta>, MediaError> {
-    let head = state.media_storage.head_with_metadata(key).await?;
-    let Some((sha256, _)) = Thumb::parse(sha256_ext).filter(|_| head.is_none()) else {
-        return Ok(head);
-    };
-    match regenerate_thumbs(state, tenant, sha256).await {
-        Ok(true) => state.media_storage.head_with_metadata(key).await,
-        Ok(false) => Ok(None),
-        Err(e) => {
-            tracing::warn!(sha256, error = %e, "thumbnail regeneration failed");
-            Ok(None)
+) -> Result<Option<Resolved>, MediaError> {
+    let storage = &state.media_storage;
+    let sha256 = sha256_ext.split('.').next().unwrap_or(sha256_ext);
+    let original = Original::load(storage, tenant, sha256).await?;
+    let Some((_, variant)) = Variant::parse(sha256_ext) else {
+        if sha256_ext.contains('.') && sha256_ext != original.key {
+            return Err(MediaError::NotFound);
         }
+        return original.resolve(storage).await;
+    };
+    let key = variant.key(sha256);
+    if let Some(resolved) = stored(storage, key.clone(), variant.mime).await? {
+        return Ok(Some(resolved));
+    }
+    if !original.meta.mime_type.starts_with("image/") {
+        return Ok(None);
+    }
+    if original.needs_build(storage, variant).await?
+        && build_variant(state, &original, variant).await?
+    {
+        if let Some(resolved) = stored(storage, key, variant.mime).await? {
+            return Ok(Some(resolved));
+        }
+    }
+    original.resolve(storage).await
+}
+
+async fn stored(
+    storage: &buzz_media::MediaStorage,
+    key: String,
+    content_type: &str,
+) -> Result<Option<Resolved>, MediaError> {
+    Ok(storage
+        .head_with_metadata(&key)
+        .await?
+        .map(|head| Resolved {
+            key,
+            content_type: content_type.to_string(),
+            size: head.size,
+        }))
+}
+
+/// An uploaded original as its sidecar describes it.
+struct Original<'a> {
+    sha256: &'a str,
+    meta: buzz_media::BlobMeta,
+    key: String,
+}
+
+impl<'a> Original<'a> {
+    async fn load(
+        storage: &buzz_media::MediaStorage,
+        tenant: &TenantContext,
+        sha256: &'a str,
+    ) -> Result<Self, MediaError> {
+        let meta = storage
+            .get_sidecar(tenant, sha256)
+            .await
+            .map_err(|_| MediaError::NotFound)?;
+        // Never trust storage as authoritative for key construction.
+        if !is_safe_ext(&meta.ext) {
+            return Err(MediaError::NotFound);
+        }
+        let key = format!("{sha256}.{}", meta.ext);
+        Ok(Self { sha256, meta, key })
+    }
+
+    async fn resolve(
+        &self,
+        storage: &buzz_media::MediaStorage,
+    ) -> Result<Option<Resolved>, MediaError> {
+        stored(storage, self.key.clone(), &self.meta.mime_type).await
+    }
+
+    /// Whether `variant` differs from this original: it doesn't when the
+    /// original already fits, or is animated and the variant keeps animations
+    /// whole.
+    async fn needs_build(
+        &self,
+        storage: &buzz_media::MediaStorage,
+        variant: Variant,
+    ) -> Result<bool, MediaError> {
+        if !variant.is_thumb() && variant.fits(&self.meta.dim) {
+            return Ok(false);
+        }
+        if !variant.serves_original_for_animation() {
+            return Ok(true);
+        }
+        // Enough to read the WebP header's animation flag.
+        let head = storage.get_range(&self.key, 0, 31).await?;
+        Ok(!is_animated(&head, &self.meta.mime_type))
     }
 }
 
-/// Rebuild every thumbnail of the tenant's image `sha256`. `Ok(false)` means
-/// there was nothing to do: not an image, no original, too large, or busy.
-async fn regenerate_thumbs(
+/// Build and store `variant` from `original`. `Ok(false)` means the original
+/// is missing, over `max_image_bytes`, or failed to build; `VariantBusy` means
+/// every build slot is taken.
+async fn build_variant(
     state: &AppState,
-    tenant: &TenantContext,
-    sha256: &str,
+    original: &Original<'_>,
+    variant: Variant,
 ) -> Result<bool, MediaError> {
     let storage = &state.media_storage;
-    let meta = storage.get_sidecar(tenant, sha256).await?;
-    if !meta.mime_type.starts_with("image/") || !is_safe_ext(&meta.ext) {
-        return Ok(false);
-    }
-    let key = format!("{sha256}.{}", meta.ext);
     let max = state.config.media.max_image_bytes;
     if !storage
-        .head_with_metadata(&key)
+        .head_with_metadata(&original.key)
         .await?
-        .is_some_and(|h| h.size <= max)
+        .is_some_and(|head| head.size <= max)
     {
         return Ok(false);
     }
-    let Ok(_permit) = THUMB_REGEN.try_acquire() else {
-        return Ok(false);
+    let Ok(_permit) = VARIANT_BUILDS.try_acquire() else {
+        return Err(MediaError::VariantBusy);
     };
-    let body = bytes::Bytes::from(storage.get(&key).await?);
-    buzz_media::upload::store_image_thumbnails(
-        storage,
-        &state.config.media,
-        sha256,
-        body,
-        &meta.mime_type,
-        &meta.ext,
-    )
-    .await?;
-    Ok(true)
-}
-
-/// Resolve the S3 key from a URL path segment.
-///
-/// - `sha256.ext`       → used as-is (already validated by `validate_media_path`)
-/// - `sha256` (no dot)  → read sidecar to get extension, return `sha256.ext`
-///
-/// Sidecar-derived extensions are validated as safe tokens to prevent
-/// object-key confusion if sidecar data is ever tampered with.
-async fn resolve_s3_key(
-    storage: &buzz_media::MediaStorage,
-    tenant: &TenantContext,
-    sha256_ext: &str,
-) -> Result<String, MediaError> {
-    if sha256_ext.contains('.') {
-        Ok(sha256_ext.to_string())
+    let body = bytes::Bytes::from(storage.get(&original.key).await?);
+    let (sha256, meta) = (original.sha256, &original.meta);
+    let built = if variant == buzz_media::thumbnail::EMOJI {
+        buzz_media::upload::store_emoji(storage, sha256, body, &meta.mime_type).await
     } else {
-        let sidecar = storage
-            .get_sidecar(tenant, sha256_ext)
-            .await
-            .map_err(|_| MediaError::NotFound)?;
-        // Validate sidecar ext — never trust storage as authoritative for path construction
-        if !is_safe_ext(&sidecar.ext) {
-            return Err(MediaError::NotFound);
-        }
-        Ok(format!("{}.{}", sha256_ext, sidecar.ext))
+        buzz_media::upload::store_image_variants(
+            storage,
+            &state.config.media,
+            sha256,
+            body,
+            &meta.mime_type,
+            &meta.ext,
+        )
+        .await
+        .map(drop)
+    };
+    if let Err(e) = &built {
+        tracing::warn!(sha256, variant = variant.name, error = %e, "variant build failed");
     }
+    Ok(built.is_ok())
 }
 
 /// A fixed access-log code for a rejected Blossom proof.
@@ -4965,10 +4975,11 @@ mod tests {
                         .expect("head")
                 }
 
+                /// Read `{sha}.{variant}`, e.g. `thumb.webp`.
                 fn read(
                     &self,
                     method: &str,
-                    ext: &str,
+                    variant: &str,
                 ) -> (StatusCode, axum::http::HeaderMap, bytes::Bytes) {
                     let mut headers = axum::http::HeaderMap::new();
                     headers.insert(
@@ -4980,7 +4991,7 @@ mod tests {
                     self.rt.block_on(media_oneshot(
                         Arc::clone(&self.state),
                         method,
-                        &format!("/media/{}", self.thumb_key(ext)),
+                        &format!("/media/{}.{variant}", self.sha),
                         &self.host,
                         headers,
                         b"",
@@ -5002,7 +5013,7 @@ mod tests {
                     ("HEAD", "jpg", "image/jpeg"),
                 ] {
                     f.delete_thumbs();
-                    let (status, headers, body) = f.read(method, ext);
+                    let (status, headers, body) = f.read(method, &format!("thumb.{ext}"));
                     assert_eq!(status, StatusCode::OK, "{method} {ext}: {body:?}");
                     assert_eq!(headers["content-type"], mime, "{method} {ext}");
                     if method == "GET" {
@@ -5014,49 +5025,74 @@ mod tests {
                 }
             }
 
-            /// Regeneration stays a 404 and writes nothing when the sidecar says the
-            /// blob is not an image, the original is gone, the original exceeds
-            /// `max_image_bytes` or 25 megapixels, or every regeneration permit
+            /// A missing variant writes nothing when it can't or needn't be built:
+            /// 404 without an image original, the original when one exists but
+            /// can't be built from (over `max_image_bytes` or 25 megapixels) or
+            /// already fits, and 503 with `Retry-After` while every build slot
             /// is taken.
             #[test]
             #[ignore = "requires Postgres and MinIO"]
-            fn missing_thumbnail_is_not_regenerated_when_unsafe() {
+            fn missing_variant_is_not_built_when_unsafe_or_unneeded() {
                 let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-                let assert_absent = |f: &Fixture, case: &str| {
-                    for ext in ["webp", "jpg"] {
-                        let (status, _, body) = f.read("GET", ext);
-                        assert_eq!(status, StatusCode::NOT_FOUND, "{case} {ext}: {body:?}");
-                        assert!(!f.stored(&f.thumb_key(ext)), "{case}: {ext} written");
+                let assert_read = |f: &Fixture, case: &str, variant: &str, want: StatusCode| {
+                    let (status, headers, body) = f.read("GET", variant);
+                    assert_eq!(status, want, "{case} {variant}: {body:?}");
+                    if want == StatusCode::OK {
+                        assert_eq!(headers["content-type"], "image/png", "{case} {variant}");
                     }
+                    for ext in ["webp", "jpg"] {
+                        assert!(!f.stored(&f.thumb_key(ext)), "{case}: thumb {ext} written");
+                    }
+                    for name in ["emoji", "medium", "large"] {
+                        assert!(
+                            !f.stored(&format!("{}.{name}.webp", f.sha)),
+                            "{case}: {name} written"
+                        );
+                    }
+                };
+                let all_thumbs = |f: &Fixture, case: &str, want: StatusCode| {
+                    assert_read(f, case, "thumb.webp", want);
+                    assert_read(f, case, "thumb.jpg", want);
                 };
 
                 // Not an image: a text blob under its own hash.
                 let text = format!("not an image {}", uuid::Uuid::new_v4()).into_bytes();
                 let f = Fixture::new(|_| {}).with_blob(&text, "txt", "text/plain");
-                assert_absent(&f, "non-image");
+                all_thumbs(&f, "non-image", StatusCode::NOT_FOUND);
 
                 // Original missing: sidecar still says image.
                 let f = Fixture::new(|_| {});
                 f.rt.block_on(f.state.media_storage.delete(&format!("{}.png", f.sha)))
                     .expect("delete original");
-                assert_absent(&f, "missing original");
+                all_thumbs(&f, "missing original", StatusCode::NOT_FOUND);
 
                 // Original over the size cap.
                 let f = Fixture::new(|c| c.media.max_image_bytes = PNG.len() as u64 - 1);
-                assert_absent(&f, "oversize");
+                all_thumbs(&f, "oversize", StatusCode::OK);
 
                 // Original over the 25 MP pixel cap, within the byte cap.
                 let f =
                     Fixture::new(|_| {}).with_blob(&blank_png(5_001, 5_000), "png", "image/png");
-                assert_absent(&f, "over 25 MP");
+                all_thumbs(&f, "over 25 MP", StatusCode::OK);
 
-                // No free permit, then a free one.
+                // A small original already fits emoji, medium and large.
                 let f = Fixture::new(|_| {});
-                let held: Vec<_> = std::iter::from_fn(|| THUMB_REGEN.try_acquire().ok()).collect();
-                assert!(!held.is_empty(), "fixture must hold a regeneration permit");
-                assert_absent(&f, "busy");
+                for variant in ["emoji.webp", "medium.webp", "large.webp"] {
+                    assert_read(&f, "fits", variant, StatusCode::OK);
+                }
+
+                // No free build slot, then a free one.
+                let held: Vec<_> =
+                    std::iter::from_fn(|| VARIANT_BUILDS.try_acquire().ok()).collect();
+                assert!(!held.is_empty(), "fixture must hold a build slot");
+                all_thumbs(&f, "busy", StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(f.read("GET", "thumb.webp").1["retry-after"], "1");
                 drop(held);
-                assert_eq!(f.read("GET", "webp").0, StatusCode::OK, "after release");
+                assert_eq!(
+                    f.read("GET", "thumb.webp").0,
+                    StatusCode::OK,
+                    "after release"
+                );
             }
         }
     }

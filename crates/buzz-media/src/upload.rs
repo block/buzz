@@ -9,7 +9,7 @@ use crate::auth::verify_upload_hash_only;
 use crate::config::MediaConfig;
 use crate::error::MediaError;
 use crate::storage::{BlobMeta, MediaStorage};
-use crate::thumbnail::{generate_image_metadata_sync, THUMBS};
+use crate::thumbnail::{generate_emoji_sync, generate_image_metadata_sync, Variant, EMOJI};
 use crate::types::BlobDescriptor;
 use crate::upload_record::{record_upload_event, UploadAttribution, UploadEventFacts};
 use crate::validation::{
@@ -516,7 +516,7 @@ async fn prepare_image_metadata(
     config: &MediaConfig,
     input: MetadataInput,
 ) -> Result<BlobMeta, MediaError> {
-    let mut meta = store_image_thumbnails(
+    let mut meta = store_image_variants(
         storage,
         config,
         &input.sha256,
@@ -529,10 +529,10 @@ async fn prepare_image_metadata(
     Ok(meta)
 }
 
-/// Generate an image's metadata and store every thumbnail variant.
+/// Generate an image's metadata and store the variants made at upload.
 ///
-/// Shared by the upload path and on-demand regeneration of missing thumbnails.
-pub async fn store_image_thumbnails(
+/// Shared by the upload path and on-demand rebuilding of missing variants.
+pub async fn store_image_variants(
     storage: &MediaStorage,
     config: &MediaConfig,
     sha256: &str,
@@ -546,17 +546,40 @@ pub async fn store_image_thumbnails(
         mime.to_owned(),
         ext.to_owned(),
     );
-    let (meta, thumbs) = tokio::task::spawn_blocking(move || {
+    let (meta, variants) = tokio::task::spawn_blocking(move || {
         generate_image_metadata_sync(&cfg_ref, &sha256_ref, &body, &mime_ref, &ext_ref)
     })
     .await
     .map_err(|_| MediaError::Internal)??;
 
-    for (thumb, bytes) in THUMBS.into_iter().zip(thumbs.into_iter().flatten()) {
-        storage.put(&thumb.key(sha256), &bytes, thumb.mime).await?;
+    for (variant, bytes) in variants {
+        put_variant(storage, sha256, variant, &bytes).await?;
     }
 
     Ok(meta)
+}
+
+/// Build and store an image's emoji variant.
+pub async fn store_emoji(
+    storage: &MediaStorage,
+    sha256: &str,
+    body: Bytes,
+    mime: &str,
+) -> Result<(), MediaError> {
+    let mime = mime.to_owned();
+    let webp = tokio::task::spawn_blocking(move || generate_emoji_sync(&body, &mime))
+        .await
+        .map_err(|_| MediaError::Internal)??;
+    put_variant(storage, sha256, EMOJI, &webp).await
+}
+
+async fn put_variant(
+    storage: &MediaStorage,
+    sha256: &str,
+    variant: Variant,
+    bytes: &[u8],
+) -> Result<(), MediaError> {
+    storage.put(&variant.key(sha256), bytes, variant.mime).await
 }
 
 fn build_descriptor(
@@ -663,7 +686,7 @@ mod tests {
             .unwrap();
             assert_eq!(meta.dim, dim, "orientation {orientation}");
             let color = |pixel: &image::Rgb<u8>| if pixel[0] > pixel[2] { "red" } else { "blue" };
-            for thumb in thumbs.unwrap() {
+            for (_, thumb) in thumbs {
                 let thumb = image::load_from_memory(&thumb).unwrap().to_rgb8();
                 let (width, height) = thumb.dimensions();
                 assert_eq!((width, height), size, "orientation {orientation}");
@@ -696,7 +719,7 @@ mod tests {
                 format!("https://media.example.com/{sha}.thumb.webp"),
                 "{ext}"
             );
-            let [webp, jpeg] = thumbs.unwrap();
+            let [(_, webp), (_, jpeg)] = thumbs.try_into().unwrap();
             assert_eq!(
                 image::guess_format(&webp).unwrap(),
                 image::ImageFormat::WebP,

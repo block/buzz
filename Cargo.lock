@@ -1625,6 +1625,7 @@ dependencies = [
  "image",
  "imagesize",
  "infer",
+ "libwebp-sys",
  "mp4",
  "nostr 0.44.7",
  "quick-xml 0.38.4",

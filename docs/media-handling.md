@@ -4,6 +4,26 @@ How the relay stores and serves uploaded images, and which file a client
 should load for each use. Relay and client changes to media follow these
 rules.
 
+## Intent
+
+- **People upload what they have.** Nobody should need to resize a photo or
+  an emoji before sharing it. The relay makes the smaller copies.
+- **Clients load what they draw.** Fetching and decoding a 5 MB photo to fill
+  a 360 px tile wastes network, memory and battery, and slows scrolling. A
+  client asks for the variant that fits its drawn size and fetches the
+  original only when someone zooms or downloads.
+- **The variant name says how an image is used.** Small, frequently drawn
+  copies (thumbnails, emoji, timeline images) are worth keeping on disk for
+  a long time. Large copies are opened on demand and can be evicted soon
+  after. Clients base cache decisions on the variant they asked for, not on
+  file sizes.
+- **The relay protects clients.** Caps on decoding exist so that one huge
+  upload can't push a large file to everyone who sees it. An animation too
+  large to resize as an emoji becomes a still frame, not the original.
+- **Degrade, don't break.** Every variant URL answers for every image.
+  Clients still work against relays that predate a variant by falling back
+  to the original.
+
 ## Upload limits
 
 | Check | Limit | Setting |
@@ -40,16 +60,21 @@ clients.
 ### Rules for every variant
 
 - **Never upscale.** When the original fits within a variant's long edge, the
-  variant URL serves the original's bytes and content type. No copy is stored.
+  variant URL serves the original's bytes and content type, and no copy is
+  stored. Thumbnails are the exception: they are re-encoded at the
+  original's size, because older clients expect a still WebP or JPEG there.
 - **A variant of an image never returns 404.** Only a missing original, a
-  file that isn't an image, or a reader without access does.
+  file that isn't an image, or a reader without access does. When a variant
+  can't be built (the original fails to decode, or predates today's limits),
+  the URL serves the original.
 - **Upright.** Variants apply the original's EXIF orientation.
 - **Same access as the original.** Private-media checks, deletion with the
   original, and the pixel limit apply to every variant.
 - **Animated sources keep their original at medium and large.** Resizing
   long animations costs seconds of CPU and hundreds of MB per file, and the
   result is still several MB. Video is the better format for large
-  animations.
+  animations. Every GIF counts as animated, and a WebP does when its header
+  says so. APNG is treated as a still.
 
 ### Emoji variant
 
@@ -63,8 +88,8 @@ is built only when someone requests it. In order:
    decoding, so an oversized file stops early. Serving the original here
    would push a large file to every client that draws the emoji.
 3. **Otherwise:** resize every frame to 128 and encode an animated WebP that
-   keeps each frame's duration and the loop count.
-4. **The result is not smaller than the original:** serve the original.
+   keeps each frame's duration and the loop count. GIF frames of 10 ms or
+   less play at 100 ms, as browsers play them.
 
 The decode cap bounds CPU at about 1.5 s per emoji. File size is not a
 useful cap: a 334 KB GIF can decode to 200 million pixels.
@@ -78,6 +103,8 @@ useful cap: a 334 KB GIF can decode to 200 million pixels.
   original's bytes, for example a GIF from `.emoji.webp`.
 - **Fall back to the original** when a variant returns 404. Relays without
   variants still serve the thumbnail and the original.
+- **Retry on 503** after `Retry-After`. It means the variant is being built;
+  falling back would fetch the large file the variant exists to avoid.
 - **Load only relay URLs as variants.** Images hosted elsewhere load as
   given.
 - **Cache by variant.** Thumbnail, emoji and medium are read often and

@@ -26,6 +26,8 @@ infer = "0.19"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 blurhash = "0.2"
 webp = { version = "0.3", default-features = false }
+# Animated WebP encoding; already in the graph through `webp`.
+libwebp-sys = "0.9"
 imagesize = "0.14"
 bytes = "1"
 mp4 = "0.14"
