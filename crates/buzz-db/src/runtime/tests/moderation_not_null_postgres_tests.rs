@@ -14,8 +14,8 @@ use crate::moderation_home_backfill::ModerationHomeChannel;
 
 /// The last migration before the contract.
 const BEFORE: i64 = 20261209192103;
-/// Adds the `backfills` table the backfill runs on.
-const BACKFILLS_TABLE: i64 = 20261209213638;
+/// Adds the `backfill_audit` table, the last table the backfill store writes.
+const BACKFILL_AUDIT_TABLE: i64 = 20261209224848;
 /// Adds the NOT VALID checks.
 const CHECK: i64 = 20261210222000;
 /// Validates the checks.
@@ -190,8 +190,12 @@ async fn run_batches(
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn contract_applies_after_the_backfill() {
-    let (pool, _scratch) =
-        ScratchDb::migrated_through(&admin_url().await, "mod_not_null_done", BACKFILLS_TABLE).await;
+    let (pool, _scratch) = ScratchDb::migrated_through(
+        &admin_url().await,
+        "mod_not_null_done",
+        BACKFILL_AUDIT_TABLE,
+    )
+    .await;
     seed(&pool, None).await;
     seed(&pool, Some(Uuid::nil())).await;
     let db = Db::from_pool(pool.clone());
@@ -293,9 +297,12 @@ async fn run_script(url: &str, script: &str) -> (bool, String) {
 #[ignore = "requires Postgres"]
 async fn readiness_check_needs_a_completed_backfill_and_no_null_rows() {
     const READY: &str = "check-moderation-home-channel-ready.sql";
-    let (pool, scratch) =
-        ScratchDb::migrated_through(&admin_url().await, "mod_not_null_ready", BACKFILLS_TABLE)
-            .await;
+    let (pool, scratch) = ScratchDb::migrated_through(
+        &admin_url().await,
+        "mod_not_null_ready",
+        BACKFILL_AUDIT_TABLE,
+    )
+    .await;
     let db = Db::from_pool(pool.clone());
     let host = |name: &str| format!("{name}-{}.example", Uuid::new_v4().simple());
     let (active_host, purged_host, aborted_host) =
