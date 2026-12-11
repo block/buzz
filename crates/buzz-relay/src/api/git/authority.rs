@@ -244,8 +244,50 @@ mod tests {
         );
         // ...or when the agent itself is a writer.
         assert_eq!(
-            credit(Some("writer"), Some(Some("owner")), Some(Admin), Some(Admin)),
+            credit(
+                Some("writer"),
+                Some(Some("owner")),
+                Some(Admin),
+                Some(Admin)
+            ),
             None
+        );
+    }
+
+    #[test]
+    fn the_read_trace_records_a_writer_as_a_writer() {
+        use buzz_conformance::git_land::{Authority, ChannelRole, Role};
+        let facts = |role: Option<&str>| buzz_db::git_land::Facts {
+            banned: false,
+            community_member: true,
+            channel_role: role.map(Into::into),
+        };
+        let agent = |own, owner| buzz_db::git_land::KeyFacts {
+            key: facts(own),
+            owner: Some((vec![1u8; 32], facts(owner))),
+        };
+        let traced =
+            |k| super::super::reads::trace_authority(&k, true, Some(MemberRole::Member), None);
+        let read = |own_role, owner_role| Authority::Read {
+            admitted: true,
+            own_role,
+            owner_role: Some(owner_role),
+            grant_level: Role::Member,
+            cap: Role::Admin,
+        };
+        let admin = ChannelRole::Ranked(Role::Admin);
+        // Control: an agent with no role of its own is recorded as none.
+        assert_eq!(
+            traced(agent(None, Some("admin"))),
+            read(ChannelRole::Ranked(Role::None), admin)
+        );
+        assert_eq!(
+            traced(agent(Some("writer"), Some("admin"))),
+            read(ChannelRole::Writer, admin)
+        );
+        assert_eq!(
+            traced(agent(None, Some("writer"))),
+            read(ChannelRole::Ranked(Role::None), ChannelRole::Writer)
         );
     }
 

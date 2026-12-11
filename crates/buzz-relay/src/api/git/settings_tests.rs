@@ -3604,7 +3604,9 @@ mod external_infra {
                                 [buzz_conformance::git_land::LandStep {
                                     action: buzz_conformance::git_land::LandAction::Read {
                                         authority: buzz_conformance::git_land::Authority::Read {
-                                            own_role: buzz_conformance::git_land::Role::None,
+                                            own_role: buzz_conformance::git_land::ChannelRole::Ranked(
+                                                buzz_conformance::git_land::Role::None,
+                                            ),
                                             owner_role: None,
                                             ..
                                         },
@@ -8564,7 +8566,7 @@ mod external_infra {
     async fn delegation_cap_live_laps_and_lowered_cap_replay() {
         use super::super::super::land::coordinate;
         use buzz_conformance::git_land::{
-            check_land_trace, Authority, LandAction, LandStep, LandTracer,
+            check_land_trace, Authority, ChannelRole, LandAction, LandStep, LandTracer,
             LandVerdict as TraceVerdict, ReadOutcome, Role,
         };
         use buzz_core::governance::{grant_command_builder, ExpectedHead, GrantAction, GrantScope};
@@ -8849,8 +8851,8 @@ mod external_infra {
 
         let expected_authority = Authority::Read {
             admitted: true,
-            own_role: Role::None,
-            owner_role: Some(Role::Admin),
+            own_role: ChannelRole::Ranked(Role::None),
+            owner_role: Some(ChannelRole::Ranked(Role::Admin)),
             grant_level: Role::Member,
             cap: Role::Guest,
         };

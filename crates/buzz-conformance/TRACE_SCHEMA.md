@@ -196,10 +196,16 @@ never the role the relay credited:
  "cap": "guest"}           // the floor's ceiling for this repo; "admin" when uncapped
 ```
 
-The checker credits `none` unless admitted, else
-`max(own_role, min(owner_role, grant_level, cap))`, the grant arm only
-for an owned agent. The own-role arm ignores the cap, so a direct member
-is untouched by it.
+`own_role` and `owner_role` are channel roles: `none`, `guest`, `member`,
+`admin`, or `writer`, a key that may post in the channel but not read it.
+`grant_level` and `cap` are ranked levels and never `writer`; a trace that
+says otherwise fails to parse.
+
+The checker credits `none` unless admitted, and `none` to a writer key
+whatever its grant, else `max(own_role, min(owner_role, grant_level, cap))`,
+the grant arm only for an owned agent, where a writer owner ranks as
+`none`. The own-role arm ignores the cap, so a direct member is untouched
+by it.
 
 `command` is what the decision was asked to permit, so the checker can
 recover the role it needs (`baseline` and `Req::AdminPush` in

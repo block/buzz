@@ -116,13 +116,19 @@ pub enum Authority {
 
 impl Authority {
     /// The role these inputs credit, restated from `CreditedRole` and
-    /// `ViaGrant`: nothing unless admitted, else the greater of the own
-    /// role and the grant capped by the owner's role and the ceiling.
+    /// `ViaGrant`: nothing unless admitted or to a writer, else the greater of
+    /// the own role and the grant capped by the owner's role and the ceiling,
+    /// where a writer owner caps the grant to nothing.
     pub fn credited(&self) -> Role {
         match *self {
             Authority::Unavailable => Role::None,
             Authority::Read {
                 admitted: false, ..
+            } => Role::None,
+            // A writer may not read the channel, and no grant lifts that.
+            Authority::Read {
+                own_role: ChannelRole::Writer,
+                ..
             } => Role::None,
             Authority::Read {
                 own_role,

@@ -58,23 +58,24 @@ pub(super) fn trace_authority(
             Some(MemberRole::Owner | MemberRole::Admin) => trace::Role::Admin,
             Some(MemberRole::Bot | MemberRole::Member) => trace::Role::Member,
             Some(MemberRole::Guest) => trace::Role::Guest,
-            // A writer may not read the channel, so it ranks as no role.
+            // A grant level or ceiling is never a writer.
             Some(MemberRole::Writer) | None => trace::Role::None,
+        }
+    }
+    /// A stored channel role: a writer is recorded as one, not as no role.
+    fn channel(stored: Option<&str>) -> trace::ChannelRole {
+        match stored.and_then(|r| r.parse().ok()) {
+            Some(MemberRole::Writer) => trace::ChannelRole::Writer,
+            r => trace::ChannelRole::Ranked(role(r)),
         }
     }
     trace::Authority::Read {
         admitted,
-        own_role: role(
-            facts
-                .key
-                .channel_role
-                .as_deref()
-                .and_then(|r| r.parse().ok()),
-        ),
+        own_role: channel(facts.key.channel_role.as_deref()),
         owner_role: facts
             .owner
             .as_ref()
-            .map(|(_, o)| role(o.channel_role.as_deref().and_then(|r| r.parse().ok()))),
+            .map(|(_, o)| channel(o.channel_role.as_deref())),
         grant_level: role(grant),
         cap: role(ceiling.or(Some(MemberRole::Admin))),
     }
