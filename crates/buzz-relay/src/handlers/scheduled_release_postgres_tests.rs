@@ -1836,3 +1836,62 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
         .expect("healthy loop exits")
         .expect("healthy task");
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn channel_audience_is_snapshotted_at_release_not_scheduling() {
+    let b = bench().await;
+    buzz_db::channel_mentions::set_enabled(true);
+    let community = b.f.tenant.community();
+    let due = b.now + 3600;
+    let message = note(
+        &b,
+        b.channel,
+        due,
+        "scheduled everyone",
+        &[&["mention-all", "people"]],
+    );
+    let address = schedule(&b, &message).await;
+    let count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM event_channel_mentions WHERE community_id=$1 AND event_id=$2",
+        )
+        .bind(community.as_uuid())
+        .bind(message.id.as_bytes().as_slice())
+        .fetch_one(b.f.state.db.pool())
+        .await
+        .unwrap()
+    };
+    assert_eq!(count().await, 0);
+    let peer = Keys::generate();
+    sqlx::query("INSERT INTO users (community_id,pubkey) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+        .bind(community.as_uuid())
+        .bind(peer.public_key().as_bytes().as_slice())
+        .execute(b.f.state.db.pool())
+        .await
+        .unwrap();
+    b.f.state
+        .db
+        .add_member(
+            buzz_db::Scope::Channel(community, b.channel),
+            peer.public_key().as_bytes(),
+            MemberRole::Member,
+            None,
+        )
+        .await
+        .unwrap();
+    pass(&b.f.state, due).await;
+    assert_eq!(outcome(&b, &address).await, sent(&message));
+    let recipients: Vec<String> = sqlx::query_scalar(
+        "SELECT pubkey_hex::text FROM event_channel_mentions WHERE community_id=$1 AND event_id=$2",
+    )
+    .bind(community.as_uuid())
+    .bind(message.id.as_bytes().as_slice())
+    .fetch_all(b.f.state.db.pool())
+    .await
+    .unwrap();
+    assert!(recipients.contains(&peer.public_key().to_hex()));
+    assert!(!recipients.contains(&b.author.public_key().to_hex()));
+    pass(&b.f.state, due + 1).await;
+    assert_eq!(count().await, recipients.len() as i64);
+}

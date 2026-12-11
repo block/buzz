@@ -23,3 +23,15 @@ The evidence store is independent of encrypted client read and mute settings.
 Clients project those settings themselves; HTTP personal-read floors and mute
 must not filter the evidence. Phone push and a read-state migration are outside
 this change.
+
+Set `BUZZ_CHANNEL_MENTIONS_ENABLED=true` uniformly only after the upgrade gate
+above. It defaults to false. The two shared event insertion paths take the
+channel membership lock before writing the message, then insert the complete
+recipient set in the same admitted transaction. Failure rolls back acceptance.
+Duplicates never resnapshot; a scheduled instruction creates no recipients
+until its signed message is released. There is no recipient limit.
+
+Recipients are active readable channel members with a user record, excluding
+the author, bot and writer roles, deactivated users and registered agent owners'
+agents. The sender's “Alerts N people” display is an estimate based on known
+profiles, not the relay's authoritative recipient list.

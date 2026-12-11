@@ -203,6 +203,8 @@ pub struct Config {
     pub require_auth_token: bool,
     /// Opt-in private accessory API; disabled until explicitly deployed.
     pub buzz_v1_enabled: bool,
+    /// Fleet-wide opt-in after all acceptance paths and cleanup executors upgrade.
+    pub channel_mentions_enabled: bool,
     /// Opt-in NIP-CL compact membership projection; dark by default.
     pub membership_snapshot_enabled: bool,
     /// Opt-in NIP-CL public memberships, independent of self discovery.
@@ -1708,6 +1710,8 @@ impl Config {
             auth,
             require_auth_token,
             buzz_v1_enabled,
+            channel_mentions_enabled: std::env::var("BUZZ_CHANNEL_MENTIONS_ENABLED")
+                .is_ok_and(|v| v == "true"),
             membership_snapshot_enabled: std::env::var("BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED")
                 .is_ok_and(|v| v == "true"),
             membership_public_enabled: std::env::var("BUZZ_MEMBERSHIP_PUBLIC_ENABLED")

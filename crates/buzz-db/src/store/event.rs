@@ -539,6 +539,7 @@ async fn insert_event_on(
     let received_at = Utc::now();
     let d_tag = extract_d_tag(event);
     let not_before = extract_not_before(event);
+    let audience = crate::channel_mentions::prepare(tx, event, channel_id).await?;
     crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
         .await?;
     let result = sqlx::query(
@@ -565,6 +566,8 @@ async fn insert_event_on(
 
     let was_inserted = result.rows_affected() > 0;
     if was_inserted {
+        crate::channel_mentions::snapshot(tx, event, audience, created_at, received_at, None)
+            .await?;
         crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel_id).await?;
         crate::store::event_follow_up::after_admitted_insert(
             tx,
@@ -2216,6 +2219,7 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     let d_tag = extract_d_tag(event);
     let not_before = extract_not_before(event);
 
+    let audience = crate::channel_mentions::prepare(tx, event, channel_id).await?;
     crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
         .await?;
 
@@ -2272,6 +2276,18 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     let was_inserted = result.rows_affected() > 0;
 
     if was_inserted {
+        let audience_root = thread_meta
+            .as_ref()
+            .and_then(|m| m.root_event_id.or(m.parent_event_id));
+        crate::channel_mentions::snapshot(
+            tx,
+            event,
+            audience,
+            created_at,
+            received_at,
+            audience_root,
+        )
+        .await?;
         crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel_id).await?;
         crate::store::event_follow_up::after_admitted_insert(
             tx,
