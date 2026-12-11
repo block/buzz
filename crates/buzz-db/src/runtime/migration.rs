@@ -1582,6 +1582,8 @@ mod postgres_tests {
             "nip_fi_command_replays",
             "nip_fi_disconnects",
             "scheduled_sends",
+            "backfills",
+            "backfill_audit",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
@@ -1764,6 +1766,8 @@ mod postgres_tests {
             "workflow_runs",
             "push_gateway_installations",
             "push_gateway_delegations",
+            "backfills",
+            "backfill_audit",
         ] {
             assert_eq!(
                 constraints(&desired, table).await,

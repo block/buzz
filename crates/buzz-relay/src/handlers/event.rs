@@ -119,9 +119,15 @@ fn send_fanout_frames(
                     .conn_manager
                     .try_send_text_bytes_outside_grace(found.conn_id(), Arc::clone(frame))
             });
-            if let Some(crate::subscription::AddressedSend::Lost(retired)) = sent {
-                drop_count += 1;
-                super::close::close_overflowed_mention_subscription(state, found, retired);
+            match sent {
+                Some(crate::subscription::AddressedSend::Lost(retired)) => {
+                    drop_count += 1;
+                    super::close::close_overflowed_mention_subscription(state, found, retired);
+                }
+                // The connection is closing; its teardown retires the holder,
+                // and a closed channel is not a full buffer.
+                Some(crate::subscription::AddressedSend::ConnectionClosed) => drop_count += 1,
+                Some(crate::subscription::AddressedSend::Queued) | None => {}
             }
             continue;
         }
@@ -3972,6 +3978,40 @@ mod tests {
         #[tokio::test]
         async fn a_full_buffer_on_a_channel_less_mention_closes_the_subscription() {
             full_buffer_closes_the_subscription(None).await;
+        }
+
+        /// A mention sent to a connection whose outbound channel is closed
+        /// (an ordinary disconnect) is not a full buffer: through the real
+        /// fan-out send, nothing counts in `buzz_addressed_buffer_closes_total`
+        /// and the holder stays deliverable until teardown retires it.
+        ///
+        /// Mutation: map tokio's `TrySendError::Closed` to `FrameSend::Full` in
+        /// `try_send_text_bytes_outside_grace` → a close is counted (RED).
+        #[tokio::test]
+        async fn a_mention_to_a_closed_connection_counts_no_buffer_close() {
+            let readable = Uuid::new_v4();
+            let state = state_with_open(readable).await;
+            let reader = reader_with_buffer(&state, vec![readable], 4, 100);
+            register_addressed(&state, &reader);
+            let (event, passed) = mention_matches(&state, &reader, Some(readable)).await;
+            let Reader { rx, .. } = reader;
+            drop(rx);
+
+            let recorder = metrics_util::debugging::DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let lost = metrics::with_local_recorder(&recorder, || deliver(&state, &passed, &event));
+            assert_eq!(lost, 1, "the frame is not queued");
+            let closes: u64 = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| key.key().name() == "buzz_addressed_buffer_closes_total")
+                .map(|(.., value)| match value {
+                    metrics_util::debugging::DebugValue::Counter(n) => n,
+                    other => panic!("expected a counter, got {other:?}"),
+                })
+                .sum();
+            assert_eq!(closes, 0, "a closed channel is not a full buffer");
         }
 
         /// A plain subscription on a full buffer keeps the existing slow-client

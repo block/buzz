@@ -148,12 +148,6 @@ impl LaunchDarklyEvaluator {
         }
     }
 
-    /// Whether the SDK has received flag data. Until it has, every evaluation
-    /// returns the flag's declared default.
-    pub fn initialized(&self) -> bool {
-        self.client.initialized()
-    }
-
     /// Gracefully stop background tasks and flush pending analytics events.
     ///
     /// This call blocks the current thread until pending analytics delivery
@@ -192,6 +186,12 @@ impl FlagEvaluator for LaunchDarklyEvaluator {
         };
 
         strict_f64_to_i64(value).unwrap_or_else(|| flag.default())
+    }
+
+    /// Whether the SDK has received flag data. Until it has, every evaluation
+    /// returns the flag's declared default.
+    fn initialized(&self) -> bool {
+        self.client.initialized()
     }
 }
 
