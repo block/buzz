@@ -58,7 +58,11 @@ fn probe_with_env(args: &[&str], envs: &[(&str, &str)]) -> (Output, Vec<String>)
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
     let addr = agent.local_addr().unwrap().to_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_buzz-acceptance"))
+    // A nextest archive runs from a different path than it was built at, and
+    // nextest sets the binary's runtime location in the environment.
+    let binary = std::env::var_os("CARGO_BIN_EXE_buzz-acceptance")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_buzz-acceptance").into());
+    let mut child = Command::new(binary)
         .args(args)
         .args(["--statsd-addr", &addr, "--tag", "env:test"])
         .env_remove("BUZZ_PRIVATE_KEY")
