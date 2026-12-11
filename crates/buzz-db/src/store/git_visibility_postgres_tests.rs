@@ -243,6 +243,18 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TraceRecords {
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn deleting_a_bound_channel_traces_the_lost_binding() {
+    deleted_binding_replays(false).await;
+}
+
+// The same when the pin row is gone and the gate binds through the
+// announcement's `buzz-channel` tag, as after a released reservation.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn deleting_a_tag_bound_channel_traces_the_lost_binding() {
+    deleted_binding_replays(true).await;
+}
+
+async fn deleted_binding_replays(released: bool) {
     use buzz_conformance::discussion::{check_discussion_trace, Coverage, DiscussionStep};
     use tracing_subscriber::prelude::*;
 
@@ -307,6 +319,27 @@ async fn deleting_a_bound_channel_traces_the_lost_binding() {
         Some(channel)
     );
     tx.commit().await.unwrap();
+    if released {
+        let announcement = EventBuilder::new(Kind::Custom(30617), "")
+            .tags([
+                Tag::parse(["d", &repo.name]).unwrap(),
+                Tag::parse(["buzz-channel", &channel.to_string()]).unwrap(),
+            ])
+            .sign_with_keys(&owner)
+            .unwrap();
+        assert!(
+            db.insert_event(Scope::Home(community), &announcement)
+                .await
+                .unwrap()
+                .1
+        );
+        assert_eq!(
+            crate::git_repo::release_repo_name(&pool, community, &repo.name, &repo.owner)
+                .await
+                .unwrap(),
+            1
+        );
+    }
     let issue = EventBuilder::new(Kind::Custom(1621), "Example issue")
         .tag(Tag::parse(["a", &repo.to_string()]).unwrap())
         .sign_with_keys(&owner)
@@ -342,6 +375,17 @@ async fn deleting_a_bound_channel_traces_the_lost_binding() {
         .iter()
         .map(|record| serde_json::from_str(record).unwrap())
         .collect();
+    let unbound = serde_json::json!({
+        "type": "bind", "community": community.as_uuid(),
+        "repo": blake3::hash(repo.to_string().as_bytes()).to_hex().to_string(),
+        "channel": null,
+    });
+    assert!(
+        records.0.lock().unwrap().iter().any(|record| {
+            serde_json::from_str::<serde_json::Value>(record).unwrap()["action"] == unbound
+        }),
+        "the delete must trace bind {{channel: null}}"
+    );
     let kinds = ["visibility", "bind", "stamp", "deliver", "pass"];
     let coverage = Coverage {
         kinds: &kinds,
