@@ -198,7 +198,7 @@ pub(crate) fn push_observation(
               'channel', binding.channel_id, 'private', COALESCE(binding.visibility = 'private', true),
               'member', EXISTS (SELECT 1 FROM channel_members member
                 WHERE member.community_id = {event}.community_id AND member.channel_id = binding.channel_id
-                  AND member.removed_at IS NULL AND member.pubkey = "
+                  AND member.removed_at IS NULL AND member.role::text <> 'writer' AND member.pubkey = "
     ));
     match reader {
         Some(reader) => {

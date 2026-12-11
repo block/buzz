@@ -174,7 +174,7 @@ channels are UUIDs. No content, tags or keys are included.
 | `stamp` | ingest tx (`RETURNING`), restamp | `event`, `coord` (`resolved{repo}`/`unresolved`/`not_repo`), `phase`, `root` |
 | `legacy` | fixture only | a row an old relay stored unstamped, its `root`, and `own` coord |
 | `bind` / `visibility` | binding and channel-visibility writes | repo → channel (`null` means deleted), private |
-| `member` | `channel_members` add/remove | `reader`, `channel`, `present` |
+| `member` | `channel_members` add/remove/role change | `reader`, `channel`, `present`: read membership, so a `writer` row is absent |
 | `grant` | Git grant write | `reader`, `repo` |
 | `evict` | membership revocation, even when no `#h` sub closes | `reader`, `channel` |
 | `deliver` | every candidate of every decision | `pass`, `event`, `conn`, `reader`, the `coord` and `required[]` the decision read, `verdict` |

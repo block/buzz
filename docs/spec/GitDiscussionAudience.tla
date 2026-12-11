@@ -70,7 +70,7 @@ VARIABLES
     coord,         \* [Events -> CoordValues]: stored stamp (Unresolved before ingest / legacy / orphan)
     bind,          \* [Repos -> Channels \cup {None, Missing}]: current repo channel binding
     isPrivate,     \* [Channels -> BOOLEAN]: current channel visibility
-    member,        \* [Channels -> SUBSET Readers]: current active channel membership
+    member,        \* [Channels -> SUBSET Readers]: current active channel membership with read authority (a writer is not a member)
     evicted,       \* subset of Readers \X Channels: evicted readers not yet re-admitted
     liveSubs,      \* subset of Readers with an open global subscription
     liveSnapshot,  \* [Readers -> SUBSET Channels]: channels readable at subscribe (fault-only)

@@ -1114,7 +1114,10 @@ async fn put_members_on(
         .await?;
         for row in rows {
             let member = row_to_member_record(row)?;
-            crate::git_visibility::trace::stage_member(tx, &member.pubkey, channel_id, true);
+            // A writer reads nothing in the channel, so it is traced as absent,
+            // and a member <-> writer change as a membership change.
+            let reads = member.role != MemberRole::Writer.as_str();
+            crate::git_visibility::trace::stage_member(tx, &member.pubkey, channel_id, reads);
             written.insert(member.pubkey.clone(), member);
         }
     }
