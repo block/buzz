@@ -392,9 +392,7 @@ fn credited_restates_the_spec_for_every_input() {
                             ChannelRole::Ranked(r) => r as u8,
                         };
                         let via = owner.map_or(0, |o| (grant as u8).min(rank(o)).min(cap as u8));
-                        let want = if !admitted {
-                            0
-                        } else if own == ChannelRole::Writer {
+                        let want = if !admitted || own == ChannelRole::Writer {
                             0
                         } else {
                             rank(own).max(via)
