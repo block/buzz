@@ -426,6 +426,28 @@ impl Store for PostgresStore {
             .collect()
     }
 
+    async fn intake_verifying_secrets(
+        &self,
+        integration_id: Uuid,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<IntegrationSecret>, StoreError> {
+        sqlx::query(
+            "SELECT id, integration_id, secret_ciphertext, created_at, expires_at
+             FROM webhook_gateway_integration_secrets WHERE integration_id = $1
+             AND (expires_at IS NULL OR expires_at > $2)
+             ORDER BY expires_at IS NOT NULL, created_at DESC, id DESC LIMIT $3",
+        )
+        .bind(integration_id)
+        .bind(now)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(secret_from_row)
+        .collect()
+    }
+
     async fn applied_operation(
         &self,
         operation_id: Uuid,

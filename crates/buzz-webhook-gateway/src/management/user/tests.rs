@@ -145,6 +145,9 @@ async fn exercise(store: Arc<dyn Store>) {
         )),
         intake: IntakeLimits {
             max_body_bytes: 1024,
+            concurrency: 32,
+            timeout: std::time::Duration::from_secs(10),
+            max_secrets: 8,
             timestamp_tolerance_seconds: 30,
         },
         rate_limiter: Arc::new(RateLimiter::new(100)),
@@ -756,6 +759,9 @@ impl Harness {
             )),
             intake: IntakeLimits {
                 max_body_bytes: 1024,
+                concurrency: 32,
+                timeout: std::time::Duration::from_secs(10),
+                max_secrets: 8,
                 timestamp_tolerance_seconds: 30,
             },
             rate_limiter: Arc::new(RateLimiter::new(100)),

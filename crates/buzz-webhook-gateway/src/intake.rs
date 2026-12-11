@@ -95,6 +95,11 @@ async fn receive(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(host) = state.public_host.as_deref() {
+        if request_host(&headers).as_deref() != Some(host) {
+            return reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found");
+        }
+    }
     let now = (state.now)().trunc_subsecs(6);
     let integration = match state.store.integration(integration_id).await {
         Ok(Some(integration)) => integration,
@@ -118,7 +123,11 @@ async fn receive(
         );
     }
     let adapter = adapter(integration.provider);
-    let sealed = match state.store.verifying_secrets(integration_id, now).await {
+    let sealed = match state
+        .store
+        .intake_verifying_secrets(integration_id, now, state.intake.max_secrets + 1)
+        .await
+    {
         Ok(sealed) => sealed,
         Err(_) => {
             return reply(
@@ -128,6 +137,14 @@ async fn receive(
             )
         }
     };
+    if sealed.len() > state.intake.max_secrets {
+        tracing::error!(%integration_id, "too many eligible verification secrets");
+        return reply(
+            IntakeOutcome::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+        );
+    }
     if sealed.is_empty() {
         return reply(
             IntakeOutcome::PendingSecret,
@@ -282,6 +299,9 @@ mod tests {
             user_management: None,
             intake: IntakeLimits {
                 max_body_bytes: 1024,
+                concurrency: 32,
+                timeout: std::time::Duration::from_secs(10),
+                max_secrets: 8,
                 timestamp_tolerance_seconds: 300,
             },
             rate_limiter: Arc::new(RateLimiter::new(per_minute)),
@@ -371,6 +391,27 @@ mod tests {
         assert_eq!(stored.delivery.body, body.to_vec());
         assert_eq!(stored.delivery.event_type, "pull_request.opened");
         assert_eq!(stored.next_attempt_at, Some(stored.delivery.received_at));
+    }
+
+    #[tokio::test]
+    async fn verification_secret_ceiling_fails_closed_and_allows_grace_keys() {
+        let fx = fixture(Provider::Github, 100).await;
+        let body = br#"{"action":"opened","pull_request":{"number":7}}"#;
+        for revision in 2..=9 {
+            set_secret(&fx, revision, format!("key-{revision}").as_bytes(), 3600).await;
+        }
+        assert_eq!(
+            deliver(&fx, HOST_NAME, b"key-2", "before-overflow", body)
+                .await
+                .0,
+            StatusCode::ACCEPTED
+        );
+        set_secret(&fx, 10, b"key-10", 3600).await;
+        assert_eq!(
+            deliver(&fx, HOST_NAME, b"key-10", "overflow", body).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(fx.store.delivery(fx.id, "overflow").is_none());
     }
 
     #[tokio::test]
