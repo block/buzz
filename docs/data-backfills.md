@@ -540,6 +540,12 @@ Startup only registers definitions; the worker then starts automatic ones that
 are due, so a failing definition leaves a serving relay behind the closed gate.
 Workers run started work in both modes.
 
+`BUZZ_EXAMPLE_BACKFILL` (default `false`) registers the example definition,
+`example.events-walk.v1`. It walks every event in primary-key order, changes
+nothing, and is never automatic, so an operator can start it to try the
+lifecycle and the admin API. Its validation reads every event through its
+bound, so use it on a small or test deployment.
+
 ### Relay admin API
 
 The relay serves the admin contract on the deployment admin API,
@@ -626,6 +632,10 @@ that `--request-id` to recover the outcome.
 ### Writing a definition
 
 This section is non-normative.
+
+`buzz_db::backfill::EventsWalk`
+(`crates/buzz-db/src/store/backfill/example.rs`) is a read-only template: it
+shows each method and marks where a real definition repairs rows.
 
 1. Implement `buzz_db::backfill::Backfill` in `buzz-db`, beside the tables
    it repairs. Choose a stable ID such as `search.reindex.v1`. A later
