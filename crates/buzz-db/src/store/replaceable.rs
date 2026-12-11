@@ -228,8 +228,7 @@ async fn replace_parameterized_event_in_transaction_impl(
         .execute(tx.conn())
         .await?;
     let written: Result<bool> = async {
-        let tags_json = serde_json::to_value(&event.tags)?;
-        crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
+        crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &event.tags)
             .await?;
         if existing.is_some() {
             // Every live version is at or before the incoming event (dominance
@@ -259,7 +258,7 @@ async fn replace_parameterized_event_in_transaction_impl(
         .bind(pubkey_bytes.as_slice())
         .bind(created_at)
         .bind(kind_i32)
-        .bind(&tags_json)
+        .bind(sqlx::types::Json(&event.tags))
         .bind(&event.content)
         .bind(sig_bytes.as_slice())
         .bind(received_at)
@@ -535,8 +534,7 @@ pub(crate) async fn replace_addressable_event_under_lock(
         }
     }
 
-    let tags_json = serde_json::to_value(&event.tags)?;
-    crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
+    crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &event.tags)
         .await?;
 
     // Retire the old event (if any): soft-delete it, or delete a relay-owned
@@ -566,7 +564,7 @@ pub(crate) async fn replace_addressable_event_under_lock(
     .bind(pubkey_bytes.as_slice())
     .bind(created_at)
     .bind(kind_i32)
-    .bind(&tags_json)
+    .bind(sqlx::types::Json(&event.tags))
     .bind(&event.content)
     .bind(sig_bytes.as_slice())
     .bind(received_at)

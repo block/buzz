@@ -187,13 +187,14 @@ pub(crate) async fn guard_channel_roster_event(
     tx: &mut CommunityTx,
     kind: i32,
     channel_id: Option<Uuid>,
-    tags: &serde_json::Value,
+    tags: &nostr::Tags,
 ) -> Result<()> {
     if kind == 39002 {
         if let Some(channel_id) = channel_id {
+            let tags_json = serde_json::to_value(tags)?;
             let community_id = tx.community();
             acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
-            validate_channel_roster_snapshot(tx, channel_id, tags).await?;
+            validate_channel_roster_snapshot(tx, channel_id, &tags_json).await?;
         }
     }
     Ok(())
