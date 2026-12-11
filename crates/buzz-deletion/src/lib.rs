@@ -3964,6 +3964,7 @@ mod postgres_tests {
             author_owner: None,
             thread_root: None,
             mentions: Vec::new(),
+            has: Vec::new(),
             created_at: chrono::Utc::now(),
             content: text.to_string(),
         };
@@ -4252,6 +4253,7 @@ mod postgres_tests {
             author_owner: None,
             thread_root: None,
             mentions: Vec::new(),
+            has: Vec::new(),
             created_at: chrono::Utc::now(),
             content: text.to_string(),
         };
@@ -4500,6 +4502,7 @@ mod postgres_tests {
             author_owner: None,
             thread_root: None,
             mentions: Vec::new(),
+            has: Vec::new(),
             created_at: chrono::Utc::now(),
             content: text.to_string(),
         };

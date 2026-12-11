@@ -217,6 +217,36 @@ impl OpenSearchBackend {
         self.index = IndexTarget::recorded(self.index.base().clone(), store);
     }
 
+    /// Whether the relay's current setting routes message searches to OpenSearch.
+    pub(crate) fn is_opensearch_serving(&self) -> bool {
+        self.selection.setting() == BackendSetting::OpenSearch
+    }
+
+    /// The target index this backend searches.
+    pub(crate) fn target(&self) -> &IndexTarget {
+        &self.index
+    }
+
+    /// Why `query` cannot run on OpenSearch right now, if it cannot.
+    pub(crate) fn opensearch_unsupported_reason(
+        &self,
+        query: &SearchQuery,
+    ) -> Option<&'static str> {
+        if self.selection.setting() != BackendSetting::OpenSearch {
+            return Some("search_has requires OpenSearch");
+        }
+        match postgres_only(query) {
+            Some("unindexed_kinds") => {
+                Some("search_has is only supported for searchable message kinds")
+            }
+            Some("unsupported_syntax") => {
+                Some("search_has cannot be combined with phrase, exclusion, or OR syntax")
+            }
+            Some(_) => Some("search_has requires OpenSearch"),
+            None => None,
+        }
+    }
+
     /// The index serving `query`, if the setting is OpenSearch and the
     /// index can serve it.
     pub(crate) fn serving(&self, query: &SearchQuery) -> Option<&IndexTarget> {
@@ -709,6 +739,7 @@ mod tests {
             mode: crate::SearchMode::FullText,
             sort: crate::SearchSort::Relevance,
             from: None,
+            has: Vec::new(),
         };
         for (kinds, indexed) in [
             (Some(vec![9]), true),
@@ -863,6 +894,7 @@ mod tests {
             mode: SearchMode::FullText,
             sort: SearchSort::Relevance,
             from: None,
+            has: Vec::new(),
         };
 
         let route = backend.route(&query);
@@ -926,6 +958,7 @@ mod tests {
             mode: SearchMode::FullText,
             sort: SearchSort::Relevance,
             from: None,
+            has: Vec::new(),
         };
 
         let all_slots = u32::try_from(SHADOW_MAX_IN_FLIGHT).expect("slot count fits u32");
