@@ -976,28 +976,61 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
 /// Which channel-write rule an event must pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChannelWrite {
-    /// Content or channel state (messages, reactions, artifacts, canvas,
-    /// forum, pins, huddles, topic, edits, deletes). Members whose role may
-    /// post ([`buzz_db::channel::MemberRole::can_post`]), never guests; and
-    /// non-members only in an open channel with `join_role = member` and
-    /// `admin_adds` off.
+    /// What a [`buzz_db::channel::MemberRole::Writer`] may do: post a chat
+    /// message or a thread reply, react, and edit or delete its own events.
+    /// Members whose role may post ([`buzz_db::channel::MemberRole::can_post`]),
+    /// never guests; and non-members only in an open channel with
+    /// `join_role = member` and `admin_adds` off.
+    Chat,
+    /// Every other content or channel-state write (artifacts, canvas, forum,
+    /// pins, huddles, topic, typing, diffs and so on). Members whose role may
+    /// write in the channel
+    /// ([`buzz_db::channel::MemberRole::can_write_channel`]), never guests or
+    /// writers; and non-members only in an open channel with
+    /// `join_role = member` and `admin_adds` off.
     Post,
     /// Membership changes (put-user, remove-user, leave, Solo member role).
-    /// Members, or anyone in an open channel. The role table does not apply
-    /// here: a guest must still be able to leave, and `decide_put_user` owns
-    /// who may add whom.
+    /// Any active member, writer included, or anyone in an open channel. The
+    /// role table does not apply here: a guest or writer must still be able to
+    /// leave, and `decide_put_user` owns who may add whom.
     Membership,
 }
 
 impl ChannelWrite {
     /// The rule for an event kind that passes the generic channel gate.
+    ///
+    /// Only the kinds below are open to a writer. Every other kind needs a
+    /// poster with full channel authority, so a kind added later is denied to
+    /// writers until someone decides otherwise here. Deliberately not open to
+    /// writers: forum posts, comments and votes, message diffs, pins,
+    /// bookmarks, scheduled messages and reminders, typing indicators,
+    /// artifacts, canvas, and huddle events.
     pub(crate) fn for_kind(kind: u32) -> Self {
         match kind {
             KIND_NIP29_PUT_USER
             | KIND_NIP29_REMOVE_USER
             | KIND_NIP29_LEAVE_REQUEST
             | KIND_SOLO_MEMBER_ROLE => Self::Membership,
+            // Chat messages, thread replies (the same kinds), reactions, and
+            // edits and deletions (each validated as the author's own).
+            KIND_STREAM_MESSAGE
+            | KIND_STREAM_MESSAGE_V2
+            | KIND_STREAM_MESSAGE_EDIT
+            | KIND_REACTION
+            | KIND_DELETION
+            | KIND_NIP29_DELETE_EVENT => Self::Chat,
             _ => Self::Post,
+        }
+    }
+
+    /// The rule for an author editing or deleting its own event of `kind`.
+    /// A chat target needs a [`Self::Chat`] write; any other target needs the
+    /// authority to post it again ([`Self::Post`]), so a writer cannot edit a
+    /// forum post or delete an artifact revision it wrote as a member.
+    pub(crate) fn for_own_target_kind(kind: u32) -> Self {
+        match Self::for_kind(kind) {
+            Self::Chat => Self::Chat,
+            Self::Post | Self::Membership => Self::Post,
         }
     }
 }
@@ -1006,7 +1039,13 @@ const NOT_A_CHANNEL_MEMBER: &str = "restricted: not a channel member";
 const MEMBERS_ONLY_POSTING: &str = "restricted: only members can post in this channel";
 
 /// The channel write gate: member OR open-visibility channel, plus, for
-/// [`ChannelWrite::Post`], the role-table write rule ([`may_post`]).
+/// [`ChannelWrite::Chat`] and [`ChannelWrite::Post`], the role-table write rule
+/// ([`may_post`]).
+///
+/// Read and write authority differ here. `is_member_cached` is **read**
+/// authority and is false for a writer; a writer's write authority comes from
+/// its role row ([`may_post`]). `ChannelWrite::Membership` accepts any active
+/// member, so a writer can leave.
 ///
 /// `channel` is the request's already-fetched channel row, when the caller has
 /// one (E1 within-request threading; correctness ruling §4.8). Callers without
@@ -1051,27 +1090,79 @@ pub(crate) async fn check_channel_membership(
             Err(e) => return Err(IngestError::Internal(format!("error: database error: {e}"))),
         },
     };
-    if !is_member && channel.visibility != "open" {
-        return Err(IngestError::Rejected(NOT_A_CHANNEL_MEMBER.to_string()));
+    if write == ChannelWrite::Membership {
+        // Not a reader. An active writer is still a member for leaving.
+        if !is_member
+            && channel.visibility != "open"
+            && !is_active_writer(state, community_id, ch_id, pubkey_bytes)
+                .await
+                .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
+        {
+            return Err(IngestError::Rejected(NOT_A_CHANNEL_MEMBER.to_string()));
+        }
+        return Ok(());
     }
-    if write == ChannelWrite::Post
-        && !may_post(state, community_id, ch_id, pubkey_bytes, channel, is_member)
-            .await
-            .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
+    if !is_member && channel.visibility != "open" {
+        // A private channel admits a non-reader only as a writer, and only for
+        // what a writer may do.
+        if write != ChannelWrite::Chat
+            || !is_active_writer(state, community_id, ch_id, pubkey_bytes)
+                .await
+                .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
+        {
+            return Err(IngestError::Rejected(NOT_A_CHANNEL_MEMBER.to_string()));
+        }
+        return Ok(());
+    }
+    if !may_post(
+        state,
+        community_id,
+        ch_id,
+        pubkey_bytes,
+        channel,
+        is_member,
+        write,
+    )
+    .await
+    .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
     {
         return Err(IngestError::Rejected(MEMBERS_ONLY_POSTING.to_string()));
     }
     Ok(())
 }
 
+/// Whether `pubkey` holds an active `writer` row in the channel. This is the
+/// only way a non-reader gets write authority; a point read on the writer, so
+/// callers reach it only when the membership snapshot already said "not a
+/// reader" and the answer can change the outcome.
+async fn is_active_writer(
+    state: &AppState,
+    community_id: CommunityId,
+    ch_id: Uuid,
+    pubkey_bytes: &[u8],
+) -> Result<bool, buzz_db::DbError> {
+    let role = state
+        .db
+        .get_member_role(buzz_db::Scope::Channel(community_id, ch_id), pubkey_bytes)
+        .await?;
+    Ok(role.as_deref() == Some(buzz_db::channel::MemberRole::Writer.as_str()))
+}
+
 /// The role-table write rule, for an actor that already passed the
-/// read/membership gate of `channel`.
+/// read/membership gate of `channel`. `write` is [`ChannelWrite::Chat`] or
+/// [`ChannelWrite::Post`].
 ///
 /// Roles mean the same thing in every channel: an active member may write
-/// when its role may post ([`buzz_db::channel::MemberRole::can_post`]), so a
-/// guest never may. A non-member may write only where joining would give a
-/// role that can write: an open channel with `join_role = member` and
-/// `admin_adds` off. An unknown stored `join_role` fails closed to `guest`.
+/// when its role may do so ([`buzz_db::channel::MemberRole::can_post`] for
+/// `Chat`, [`buzz_db::channel::MemberRole::can_write_channel`] for `Post`), so
+/// a guest never may, and a writer only for `Chat`. A non-member may write only
+/// where joining would give a role that can write: an open channel with
+/// `join_role = member` and `admin_adds` off, unless it holds a writer row,
+/// which keeps the writer rule even there. An unknown stored `join_role` fails
+/// closed to `guest`.
+///
+/// `is_member` is read authority (the membership snapshot), so it is false for
+/// a writer; a non-member that is not a writer takes the open-channel rule.
 pub(crate) async fn may_post(
     state: &AppState,
     community_id: CommunityId,
@@ -1079,26 +1170,39 @@ pub(crate) async fn may_post(
     pubkey_bytes: &[u8],
     channel: &buzz_db::channel::ChannelRecord,
     is_member: bool,
+    write: ChannelWrite,
 ) -> Result<bool, buzz_db::DbError> {
     if !is_member {
-        return Ok(non_member_may_post(
-            &channel.visibility,
-            &channel.join_role,
-            channel.admin_adds,
-        ));
+        let open_for_all =
+            non_member_may_post(&channel.visibility, &channel.join_role, channel.admin_adds);
+        if open_for_all && write == ChannelWrite::Chat {
+            // Allowed whether or not the actor is a writer: skip the read.
+            return Ok(true);
+        }
+        // A writer keeps the writer rule in an open channel. Only open
+        // channels reach here without a writer row being the sole way in.
+        if is_active_writer(state, community_id, ch_id, pubkey_bytes).await? {
+            return Ok(write == ChannelWrite::Chat);
+        }
+        return Ok(open_for_all);
     }
     let role = state
         .db
         .get_member_role(buzz_db::Scope::Channel(community_id, ch_id), pubkey_bytes)
         .await?;
-    Ok(role_may_post(role.as_deref()))
+    Ok(role_may_post(role.as_deref(), write))
 }
 
 /// [`may_post`] for an active member whose stored role is `role`. A missing
 /// or unknown role cannot post.
-pub(crate) fn role_may_post(role: Option<&str>) -> bool {
+pub(crate) fn role_may_post(role: Option<&str>, write: ChannelWrite) -> bool {
     role.and_then(|r| r.parse::<buzz_db::channel::MemberRole>().ok())
-        .is_some_and(|r| r.can_post())
+        .is_some_and(|r| match write {
+            ChannelWrite::Chat => r.can_post(),
+            ChannelWrite::Post => r.can_write_channel(),
+            // Not a role-table rule: any active role may leave.
+            ChannelWrite::Membership => true,
+        })
 }
 
 /// [`may_post`] for a non-member: only an open channel whose `join_role`
@@ -1615,11 +1719,13 @@ async fn validate_edit_ownership(
     if author == actor {
         // Author editing their own message: re-gate on the channel write gate so that
         // a removed private-channel member cannot mutate old messages after access is revoked.
-        // A guest may not edit what they wrote before they became a guest.
+        // A guest may not edit what they wrote before they became a guest, nor
+        // a writer a non-chat event it wrote before it became a writer.
         if let Some(ch_id) = target_event.channel_id {
             // A refused write is denied exactly like a missing target;
             // database errors keep their own message.
-            check_channel_membership(community_id, state, ch_id, &actor, None, ChannelWrite::Post)
+            let write = ChannelWrite::for_own_target_kind(target_event.event.kind.as_u16().into());
+            check_channel_membership(community_id, state, ch_id, &actor, None, write)
                 .await
                 .map_err(|error| match error {
                     IngestError::Internal(msg) => msg,
@@ -4574,6 +4680,118 @@ async fn ingest_event_in_mode(
         accepted: true,
         message,
     })
+}
+
+#[cfg(test)]
+mod writer_write_rule_tests {
+    use super::*;
+    use buzz_core::kind::{
+        KIND_CANVAS, KIND_CHANNEL_PINS, KIND_FORUM_COMMENT, KIND_FORUM_POST,
+        KIND_NIP29_DELETE_EVENT, KIND_NIP29_EDIT_METADATA, KIND_NIP29_PUT_USER, KIND_REACTION,
+        KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_DIFF, KIND_STREAM_MESSAGE_EDIT,
+        KIND_STREAM_MESSAGE_PINNED, KIND_STREAM_MESSAGE_V2, KIND_TYPING_INDICATOR,
+        KIND_WORKFLOW_DEF,
+    };
+
+    /// A writer may write chat only. A kind that is not listed needs full
+    /// channel authority, so a kind added later is denied to writers until
+    /// someone lists it here.
+    ///
+    /// Mutation: add a kind to the `Chat` arm of `ChannelWrite::for_kind`
+    /// that is not chat (or default the `_` arm to `Chat`) and this fails.
+    #[test]
+    fn only_chat_kinds_are_open_to_a_writer() {
+        let writer = Some("writer");
+        for kind in [
+            KIND_STREAM_MESSAGE,
+            KIND_STREAM_MESSAGE_V2,
+            KIND_STREAM_MESSAGE_EDIT,
+            KIND_REACTION,
+            KIND_DELETION,
+            KIND_NIP29_DELETE_EVENT,
+        ] {
+            assert_eq!(ChannelWrite::for_kind(kind), ChannelWrite::Chat, "{kind}");
+            assert!(
+                role_may_post(writer, ChannelWrite::for_kind(kind)),
+                "{kind}"
+            );
+        }
+        for kind in [
+            KIND_FORUM_POST,
+            KIND_FORUM_COMMENT,
+            KIND_STREAM_MESSAGE_DIFF,
+            KIND_STREAM_MESSAGE_PINNED,
+            KIND_CHANNEL_PINS,
+            KIND_CANVAS,
+            KIND_WORKFLOW_DEF,
+            KIND_TYPING_INDICATOR,
+            KIND_NIP29_EDIT_METADATA,
+            45010,
+            48101,
+            9999,
+        ] {
+            assert_eq!(ChannelWrite::for_kind(kind), ChannelWrite::Post, "{kind}");
+            assert!(
+                !role_may_post(writer, ChannelWrite::for_kind(kind)),
+                "a writer must not write kind {kind}"
+            );
+        }
+        // Membership commands are decided by their own rules; any active role
+        // may leave.
+        assert_eq!(
+            ChannelWrite::for_kind(KIND_NIP29_PUT_USER),
+            ChannelWrite::Membership
+        );
+        assert!(role_may_post(writer, ChannelWrite::Membership));
+        // Editing or deleting its own event: chat targets only.
+        for kind in [KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_V2, KIND_REACTION] {
+            assert_eq!(ChannelWrite::for_own_target_kind(kind), ChannelWrite::Chat);
+        }
+        for kind in [
+            KIND_FORUM_POST,
+            KIND_FORUM_COMMENT,
+            45010,
+            KIND_NIP29_PUT_USER,
+        ] {
+            assert_eq!(
+                ChannelWrite::for_own_target_kind(kind),
+                ChannelWrite::Post,
+                "{kind}"
+            );
+            assert!(!role_may_post(
+                writer,
+                ChannelWrite::for_own_target_kind(kind)
+            ));
+        }
+    }
+
+    /// Every other role keeps what it had: a guest never writes, and a member,
+    /// bot, admin or owner writes everything.
+    #[test]
+    fn role_table_for_each_write_class() {
+        for (role, chat, post) in [
+            ("owner", true, true),
+            ("admin", true, true),
+            ("member", true, true),
+            ("bot", true, true),
+            ("guest", false, false),
+            ("writer", true, false),
+            ("superuser", false, false),
+        ] {
+            assert_eq!(
+                role_may_post(Some(role), ChannelWrite::Chat),
+                chat,
+                "{role} chat"
+            );
+            assert_eq!(
+                role_may_post(Some(role), ChannelWrite::Post),
+                post,
+                "{role} post"
+            );
+        }
+        assert!(!role_may_post(None, ChannelWrite::Chat));
+        assert!(!role_may_post(None, ChannelWrite::Post));
+    }
 }
 
 #[cfg(test)]
