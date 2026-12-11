@@ -28,10 +28,12 @@ const BATCH_LIMIT: NonZeroU32 = match NonZeroU32::new(500) {
     None => panic!("the batch limit is not zero"),
 };
 
-/// A position in `events`: its primary key, in the same column order, so
-/// every batch is an index range scan. The derived order compares fields in
-/// declaration order and matches PostgreSQL's: `Uuid` and lowercase hex
-/// compare bytewise, like `uuid` and `bytea`.
+/// A position in `events`: its primary key, in the same column order, so the
+/// row comparisons can use each monthly partition's primary-key index. The
+/// leading `community_id` gives no time cutoff, so a batch reads every
+/// partition. The derived order compares fields in declaration order and
+/// matches PostgreSQL's: `Uuid` and lowercase hex compare bytewise, like
+/// `uuid` and `bytea`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EventPosition {
     /// The event's community.
@@ -105,8 +107,13 @@ impl Backfill for EventsWalk {
         tx: &'a mut BackfillTx,
     ) -> BoxFuture<'a, StepResult<Option<EventPosition>>> {
         Box::pin(async move {
-            // The greatest key now. Rows written after this are outside the
-            // backfill; a real definition relies on its write path for them.
+            // The greatest key now. The walk covers every key through this
+            // fence, not every row that existed at capture: an event written
+            // later in a community that sorts lower falls inside it, and a
+            // batch walks it if it sorts after the checkpoint. Batch and
+            // validation reads see live data. A real definition makes its
+            // write path keep new rows correct, so it never depends on which
+            // side of the fence they land.
             // scope-lint: fleet: the example walks every community's events and only reads
             let row = sqlx::query_as::<_, (Uuid, DateTime<Utc>, Vec<u8>)>(
                 "SELECT community_id, created_at, id FROM events \

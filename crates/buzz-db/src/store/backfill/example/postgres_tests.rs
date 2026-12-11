@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::super::*;
 use super::{EventPosition, EventsWalk};
+use crate::test_support::database_url;
 use crate::DbConfig;
 
 fn op() -> OperatorRequest {
@@ -41,10 +42,8 @@ fn walk(limit: u32) -> EventsWalk {
 }
 
 async fn setup() -> (BackfillStore, PgPool) {
-    let database_url = std::env::var("BUZZ_TEST_DATABASE_URL")
-        .expect("Postgres wrapper must provide an isolated database URL");
     let db = Db::new(&DbConfig {
-        database_url,
+        database_url: database_url(),
         ..DbConfig::default()
     })
     .await
@@ -54,7 +53,11 @@ async fn setup() -> (BackfillStore, PgPool) {
 }
 
 async fn community(pool: &PgPool) -> Uuid {
-    let id = Uuid::new_v4();
+    community_with(pool, Uuid::new_v4()).await
+}
+
+/// A community with a chosen ID, so a test controls how it sorts.
+async fn community_with(pool: &PgPool, id: Uuid) -> Uuid {
     sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
         .bind(id)
         .bind(format!("example-{id}.example"))
@@ -66,16 +69,21 @@ async fn community(pool: &PgPool) -> Uuid {
 
 /// Insert an event with `id` in `community`, `minutes_ago` before now.
 async fn event(pool: &PgPool, community: Uuid, minutes_ago: i64, id: &[u8]) -> EventPosition {
+    let at = Utc::now() - chrono::Duration::minutes(minutes_ago);
+    event_at(pool, community, at, id).await
+}
+
+/// Insert an event with `id` in `community` at `at`.
+async fn event_at(pool: &PgPool, community: Uuid, at: DateTime<Utc>, id: &[u8]) -> EventPosition {
     let created_at: DateTime<Utc> = sqlx::query_scalar(
         "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig) \
-         VALUES ($1, $2, $3, now() - make_interval(mins => $4), \
-                 1, '[]'::jsonb, '', $3) \
+         VALUES ($1, $2, $3, $4, 1, '[]'::jsonb, '', $3) \
          RETURNING created_at",
     )
     .bind(community)
     .bind(id)
     .bind([7u8; 32].as_slice())
-    .bind(i32::try_from(minutes_ago).expect("minutes fit i32"))
+    .bind(at)
     .fetch_one(pool)
     .await
     .expect("insert event");
@@ -122,6 +130,16 @@ async fn started(store: &BackfillStore, definition: &EventsWalk) -> Claim {
         .expect("claimable")
 }
 
+/// The committed checkpoint.
+async fn checkpoint(store: &BackfillStore, definition: &EventsWalk) -> Option<serde_json::Value> {
+    store
+        .get(Backfill::id(definition))
+        .await
+        .expect("read row")
+        .expect("row exists")
+        .checkpoint
+}
+
 async fn batch(store: &BackfillStore, definition: &EventsWalk, claim: &Claim) -> BatchOutcome {
     store
         .run_batch(definition, claim, &limits())
@@ -133,7 +151,9 @@ async fn batch(store: &BackfillStore, definition: &EventsWalk, claim: &Claim) ->
 #[ignore = "requires Postgres"]
 async fn walks_every_event_through_the_bound_in_bounded_batches_and_changes_nothing() {
     let (store, pool) = setup().await;
-    let (a, b) = (community(&pool).await, community(&pool).await);
+    // `a` sorts before `b`, so the bound is in `b`.
+    let a = community_with(&pool, Uuid::from_u128(1)).await;
+    let b = community_with(&pool, Uuid::from_u128(2)).await;
     let mut positions = Vec::new();
     for minutes_ago in [50, 40, 30, 20] {
         positions.push(event(&pool, a, minutes_ago, &random_id()).await);
@@ -143,6 +163,7 @@ async fn walks_every_event_through_the_bound_in_bounded_batches_and_changes_noth
     }
     positions.sort();
     let greatest = positions.last().cloned().expect("seeded events");
+    assert_eq!(greatest.community_id, b);
 
     let definition = walk(3);
     let claim = started(&store, &definition).await;
@@ -157,8 +178,11 @@ async fn walks_every_event_through_the_bound_in_bounded_batches_and_changes_noth
         "the bound is the greatest primary key at start"
     );
 
-    // An event written after start, past the bound, is outside the backfill.
-    event(&pool, greatest.community_id, 0, &random_id()).await;
+    // The bound is a key fence, not a snapshot. An event written after
+    // start in the lower-sorting community is inside it and gets walked; one
+    // in the bound's community is past it and does not.
+    event(&pool, a, 0, &random_id()).await;
+    event(&pool, b, 0, &random_id()).await;
     let before = snapshot(&pool).await;
 
     assert_eq!(
@@ -171,8 +195,8 @@ async fn walks_every_event_through_the_bound_in_bounded_batches_and_changes_noth
     );
     assert_eq!(
         batch(&store, &definition, &claim).await,
-        BatchOutcome::ReachedBound { items: 1 },
-        "the event past the bound is not walked"
+        BatchOutcome::ReachedBound { items: 2 },
+        "the new event inside the fence is walked; the one past it is not"
     );
     assert_eq!(
         store
@@ -187,7 +211,7 @@ async fn walks_every_event_through_the_bound_in_bounded_batches_and_changes_noth
         .expect("read row")
         .expect("row exists");
     assert_eq!(done.state, BackfillState::Completed);
-    assert_eq!((done.batches, done.items), (3, 7));
+    assert_eq!((done.batches, done.items), (3, 8));
     assert_eq!(done.checkpoint, done.upper_bound);
     assert_eq!(snapshot(&pool).await, before, "the walk changes no rows");
 }
@@ -228,6 +252,42 @@ async fn a_rerun_batch_reads_the_same_events() {
     }
     assert_eq!(runs[0], (Some(through.clone()), 2));
     assert_eq!(runs[0], runs[1], "a rerun covers the same events");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_walk_crosses_monthly_partitions_and_splits_tied_timestamps_by_id() {
+    let (store, pool) = setup().await;
+    let community = community(&pool).await;
+    let march = "2026-03-15T00:00:00Z".parse().expect("timestamp");
+    let april = "2026-04-15T00:00:00Z".parse().expect("timestamp");
+    // The March event has the greatest ID but sorts first by time. The three
+    // April events share a timestamp, so only the ID orders them.
+    let first = event_at(&pool, community, march, &[0xaa; 32]).await;
+    let tied = [
+        event_at(&pool, community, april, &[0x01; 32]).await,
+        event_at(&pool, community, april, &[0x02; 32]).await,
+        event_at(&pool, community, april, &[0x03; 32]).await,
+    ];
+    assert!(first < tied[0] && tied[0] < tied[1] && tied[1] < tied[2]);
+
+    let definition = walk(2);
+    let claim = started(&store, &definition).await;
+    let encode =
+        |position: &EventPosition| Some(serde_json::to_value(position).expect("encode position"));
+
+    // The first batch ends between two events with the same timestamp.
+    assert_eq!(
+        batch(&store, &definition, &claim).await,
+        BatchOutcome::Advanced { items: 2 }
+    );
+    assert_eq!(checkpoint(&store, &definition).await, encode(&tied[0]));
+    // The next one resumes at the following ID, not the following timestamp.
+    assert_eq!(
+        batch(&store, &definition, &claim).await,
+        BatchOutcome::ReachedBound { items: 2 }
+    );
+    assert_eq!(checkpoint(&store, &definition).await, encode(&tied[2]));
 }
 
 #[tokio::test]
