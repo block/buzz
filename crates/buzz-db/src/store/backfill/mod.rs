@@ -18,6 +18,7 @@
 //! worker's batch rolls back whole.
 
 mod definition;
+mod example;
 mod types;
 
 #[cfg(test)]
@@ -31,6 +32,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
 
 pub use definition::{AnyBackfill, Backfill, BackfillTx, BoxFuture, StepResult};
+pub use example::{EventPosition, EventsWalk, EXAMPLE_BACKFILL_ID};
 pub use types::{
     BackfillId, BackfillRecord, BackfillState, Batch, BatchOutcome, BatchProgress, Claim, Control,
     Disposition, ExecutionLimits, InvalidBackfillId, InvalidLimits, RetryPolicy, StepError,
