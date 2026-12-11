@@ -196,7 +196,7 @@ pub fn generate_image_metadata_sync(
 
     let thumb = shrink(&img, WEBP.edge);
     let rgba = thumb.to_rgba8();
-    let webp = encode_webp(&thumb, WEBP_QUALITY)?;
+    let webp = encode_webp(&rgba, WEBP_QUALITY)?;
     let mut jpeg = Vec::new();
     thumb.write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)?;
 
@@ -238,7 +238,10 @@ pub fn generate_variant_sync(
     } else {
         WEBP_QUALITY
     };
-    encode_webp(&shrink(&decode_upright(bytes)?, variant.edge), quality)
+    // Each image is dropped at the end of this statement, so neither the
+    // full-size decode nor the resized copy is alive while the encoder runs.
+    let rgba = shrink(&decode_upright(bytes)?, variant.edge).to_rgba8();
+    encode_webp(&rgba, quality)
 }
 
 /// `None` for a single frame, or when the animation exceeds `cap`.
@@ -329,9 +332,8 @@ fn shrink_rgba(img: RgbaImage, edge: u32) -> RgbaImage {
     image::imageops::thumbnail(&img, size(w), size(h))
 }
 
-fn encode_webp(img: &DynamicImage, quality: f32) -> Result<Vec<u8>, MediaError> {
-    let rgba = img.to_rgba8();
-    Ok(webp::Encoder::from_rgba(&rgba, rgba.width(), rgba.height())
+fn encode_webp(rgba: &RgbaImage, quality: f32) -> Result<Vec<u8>, MediaError> {
+    Ok(webp::Encoder::from_rgba(rgba, rgba.width(), rgba.height())
         .encode_simple(false, quality)
         .map_err(|_| MediaError::Internal)?
         .to_vec())
