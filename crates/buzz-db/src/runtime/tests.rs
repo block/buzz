@@ -4298,6 +4298,10 @@ mod listed_channel_name_postgres_tests;
 #[path = "tests/auto_join_index_postgres_tests.rs"]
 mod auto_join_index_postgres_tests;
 
+#[cfg(unix)]
+#[path = "tests/superseded_relay_lists_postgres_tests.rs"]
+mod superseded_relay_lists_postgres_tests;
+
 #[path = "tests/reader_pool_postgres_tests.rs"]
 mod reader_pool_postgres_tests;
 
