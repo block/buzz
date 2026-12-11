@@ -290,8 +290,8 @@ pub struct NewChannel<'a> {
     pub unlisted: bool,
     /// Let only owners and admins add people from the start.
     pub admin_adds: bool,
-    /// 32-byte pubkeys added as ordinary members invited by the creator. The
-    /// caller has authorized each addition.
+    /// 32-byte pubkeys added as ordinary members invited by the creator.
+    /// Agent placement policy is checked again in the create transaction.
     pub members: &'a [Vec<u8>],
 }
 
@@ -412,55 +412,69 @@ async fn insert_channel_rows(
     .map_err(|e| listed_name_taken(e, Some(name)))?
     .rows_affected();
 
-    let was_created = rows_affected > 0;
+    if rows_affected == 0 {
+        return Ok(false);
+    }
+    insert_initial_channel_members(tx, channel_id, created_by, members).await?;
+    Ok(true)
+}
 
-    if was_created {
-        // Bootstrap the creator as owner.
+async fn insert_initial_channel_members(
+    tx: &mut crate::CommunityTx,
+    channel_id: Uuid,
+    created_by: &[u8],
+    members: &[Vec<u8>],
+) -> Result<()> {
+    let community_id = tx.community();
+    let refusals = crate::channel_members::channel_invite_refusals(tx, members, created_by).await?;
+    if let Some(reason) = members.iter().find_map(|member| refusals.get(member)) {
+        return Err(DbError::AccessDenied((*reason).into()));
+    }
+
+    // Bootstrap the creator as owner.
+    sqlx::query(
+        r#"
+        INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
+        VALUES ($1, $2, $3, 'owner', $4)
+        ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
+            sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+            removed_at = NULL,
+            removed_by = NULL,
+            role = EXCLUDED.role
+        "#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(created_by)
+    .bind(created_by)
+    .execute(tx.conn())
+    .await?;
+
+    for member in members
+        .iter()
+        .filter(|member| member.as_slice() != created_by)
+    {
+        if member.len() != 32 {
+            return Err(DbError::InvalidData(format!(
+                "pubkey must be 32 bytes, got {}",
+                member.len()
+            )));
+        }
         sqlx::query(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-            VALUES ($1, $2, $3, 'owner', $4)
-            ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
-                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
-                removed_at = NULL,
-                removed_by = NULL,
-                role = EXCLUDED.role
+            VALUES ($1, $2, $3, 'member', $4)
+            ON CONFLICT (community_id, channel_id, pubkey) DO NOTHING
             "#,
         )
         .bind(community_id.as_uuid())
         .bind(channel_id)
-        .bind(created_by)
+        .bind(member)
         .bind(created_by)
         .execute(tx.conn())
         .await?;
-
-        for member in members
-            .iter()
-            .filter(|member| member.as_slice() != created_by)
-        {
-            if member.len() != 32 {
-                return Err(DbError::InvalidData(format!(
-                    "pubkey must be 32 bytes, got {}",
-                    member.len()
-                )));
-            }
-            sqlx::query(
-                r#"
-                INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-                VALUES ($1, $2, $3, 'member', $4)
-                ON CONFLICT (community_id, channel_id, pubkey) DO NOTHING
-                "#,
-            )
-            .bind(community_id.as_uuid())
-            .bind(channel_id)
-            .bind(member)
-            .bind(created_by)
-            .execute(tx.conn())
-            .await?;
-        }
     }
-
-    Ok(was_created)
+    Ok(())
 }
 
 /// The unique index (migration 0083) that keeps two channels the channel

@@ -1,0 +1,297 @@
+//! Postgres tests for the locks around NIP-OA role grants: a placement holding
+//! the admin lookup orders every revocation after it, and two admin grants
+//! for different groups cannot both become active.
+
+use buzz_core::channel::{ChannelType, ChannelVisibility, MemberRole};
+use buzz_core::kind::KIND_AGENT_ROLE_GRANT;
+use buzz_core::CommunityId;
+use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::agent_grant::{GrantRefusal, GrantRole, GrantWrite, RoleGrant};
+use crate::{Db, Scope};
+
+struct Fixture {
+    db: Db,
+    community: CommunityId,
+    owner: Keys,
+    agent: [u8; 32],
+    actor: [u8; 32],
+}
+
+fn key() -> [u8; 32] {
+    Keys::generate().public_key().to_bytes()
+}
+
+async fn fixture() -> Fixture {
+    let pool = PgPool::connect(&crate::test_support::database_url())
+        .await
+        .expect("connect");
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(id)
+        .bind(format!("agent-grant-{}.example", id.simple()))
+        .execute(&pool)
+        .await
+        .expect("insert community");
+    let community = CommunityId::from_uuid(id);
+    let owner = Keys::generate();
+    let agent = key();
+    for user in [agent, owner.public_key().to_bytes()] {
+        crate::user::ensure_user(&pool, community, &user)
+            .await
+            .expect("user");
+    }
+    let recorded =
+        crate::user::set_agent_owner(&pool, community, &agent, &owner.public_key().to_bytes())
+            .await
+            .expect("record owner");
+    assert!(recorded);
+    Fixture {
+        db: Db::from_pool(pool),
+        community,
+        owner,
+        agent,
+        actor: key(),
+    }
+}
+
+impl Fixture {
+    /// A live group with the fixture's actor on its roster.
+    async fn group(&self) -> Uuid {
+        let id = Uuid::new_v4();
+        let creator = key();
+        crate::channel::create_channel_with_id(
+            &self.db.pool,
+            self.community,
+            id,
+            &format!("g-{}", id.simple()),
+            ChannelType::Group,
+            ChannelVisibility::Private,
+            None,
+            &creator,
+            None,
+            &[],
+        )
+        .await
+        .expect("create group");
+        crate::channel_members::add_member(
+            &self.db.pool,
+            self.community,
+            id,
+            &self.actor,
+            MemberRole::Member,
+            Some(&creator),
+        )
+        .await
+        .expect("add actor");
+        id
+    }
+
+    fn grant<'a>(&'a self, group: Uuid, retires: Option<&'a [u8]>) -> RoleGrant<'a> {
+        RoleGrant {
+            agent_pubkey: &self.agent,
+            role: GrantRole::Admin,
+            group_channel_id: group,
+            retires,
+        }
+    }
+
+    fn sign(&self, grant: &RoleGrant<'_>, created_at: u64) -> nostr::Event {
+        let state = if grant.retires.is_some() {
+            "retired"
+        } else {
+            "active"
+        };
+        let mut tags = vec![
+            Tag::parse(["d", &grant.address()]).expect("d"),
+            Tag::parse(["p", &hex::encode(grant.agent_pubkey)]).expect("p"),
+            Tag::parse(["role", grant.role.as_str()]).expect("role"),
+            Tag::parse([
+                "a",
+                &format!("39000:{}:{}", hex::encode(key()), grant.group_channel_id),
+            ])
+            .expect("a"),
+            Tag::parse(["state", state]).expect("state"),
+        ];
+        if let Some(retired) = grant.retires {
+            tags.push(Tag::parse(["e", &hex::encode(retired)]).expect("e"));
+        }
+        EventBuilder::new(Kind::Custom(KIND_AGENT_ROLE_GRANT as u16), "")
+            .tags(tags)
+            .custom_created_at(Timestamp::from(created_at))
+            .sign_with_keys(&self.owner)
+            .expect("sign grant")
+    }
+
+    async fn store(
+        db: &Db,
+        community: CommunityId,
+        event: &nostr::Event,
+        grant: RoleGrant<'_>,
+    ) -> GrantWrite {
+        db.store_agent_role_grant(Scope::Home(community), event, grant)
+            .await
+            .expect("store grant")
+    }
+
+    /// Store an active admin grant for `group` and return its event id.
+    async fn grant_admin(&self, group: Uuid) -> [u8; 32] {
+        let grant = self.grant(group, None);
+        let event = self.sign(&grant, 1_000);
+        let written = Self::store(&self.db, self.community, &event, grant).await;
+        assert!(matches!(written, GrantWrite::Stored(_)), "{written:?}");
+        event.id.to_bytes()
+    }
+
+    /// The agents the lookup authorizes for the actor, on `tx`.
+    async fn lookup(&self, tx: &mut crate::CommunityTx) -> bool {
+        crate::agent_grant::lock_agent_admin_grants(tx, &self.actor, &[self.agent.to_vec()])
+            .await
+            .expect("lookup")
+            .contains(self.agent.as_slice())
+    }
+
+    async fn authorized(&self) -> bool {
+        let mut tx = self.begin(&self.db.pool).await;
+        let authorized = self.lookup(&mut tx).await;
+        tx.commit().await.expect("commit");
+        authorized
+    }
+
+    async fn begin(&self, pool: &PgPool) -> crate::CommunityTx {
+        crate::begin_community_write_transaction(
+            pool,
+            self.community,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await
+        .expect("begin")
+    }
+}
+
+/// Run `revoke` on its own connection while a placement transaction holds the
+/// lookup's locks. It must wait for the placement to commit, and afterwards
+/// the lookup must refuse.
+async fn assert_waits_for_placement<F, Fut>(fixture: &Fixture, name: &str, revoke: F)
+where
+    F: FnOnce(Db) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut placement = fixture.begin(&fixture.db.pool).await;
+    assert!(fixture.lookup(&mut placement).await);
+
+    let revoking = tokio::spawn(revoke(Db::from_pool(
+        crate::test_support::named_pool(name).await,
+    )));
+    crate::test_support::wait_for_lock_wait(&fixture.db.pool, name).await;
+    assert!(
+        !revoking.is_finished(),
+        "{name} ran before the placement committed"
+    );
+
+    placement.commit().await.expect("commit placement");
+    revoking.await.expect("revoke task");
+    assert!(
+        !fixture.authorized().await,
+        "{name} left the admin grant usable"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_placement_holding_the_lookup_orders_a_retirement_after_it() {
+    let fixture = fixture().await;
+    let (community, agent) = (fixture.community, fixture.agent);
+    let group = fixture.group().await;
+    let head = fixture.grant_admin(group).await;
+    let retirement = fixture.sign(&fixture.grant(group, Some(&head)), 1_001);
+    assert_waits_for_placement(&fixture, "grant-retire", move |db| async move {
+        let grant = RoleGrant {
+            agent_pubkey: &agent,
+            role: GrantRole::Admin,
+            group_channel_id: group,
+            retires: Some(&head),
+        };
+        let written = Fixture::store(&db, community, &retirement, grant).await;
+        assert!(matches!(written, GrantWrite::Stored(_)), "{written:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_placement_holding_the_lookup_orders_an_archive_after_it() {
+    let fixture = fixture().await;
+    let community = fixture.community;
+    let group = fixture.group().await;
+    fixture.grant_admin(group).await;
+    assert_waits_for_placement(&fixture, "grant-archive", move |db| async move {
+        db.archive_channel(Scope::Channel(community, group))
+            .await
+            .expect("archive");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_placement_holding_the_lookup_orders_a_roster_removal_after_it() {
+    let fixture = fixture().await;
+    let (community, actor) = (fixture.community, fixture.actor);
+    let group = fixture.group().await;
+    fixture.grant_admin(group).await;
+    assert_waits_for_placement(&fixture, "grant-roster", move |db| async move {
+        db.remove_member(Scope::Channel(community, group), &actor, &actor)
+            .await
+            .expect("leave roster");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn of_two_concurrent_admin_grants_for_different_groups_one_is_stored() {
+    let fixture = fixture().await;
+    let groups = [fixture.group().await, fixture.group().await];
+
+    // Hold both groups so the two grants queue, then release them together.
+    let mut holder = fixture.begin(&fixture.db.pool).await;
+    sqlx::query("SELECT 1 FROM channels WHERE community_id = $1 AND id = ANY($2) FOR UPDATE")
+        .bind(fixture.community.as_uuid())
+        .bind(&groups[..])
+        .execute(holder.conn())
+        .await
+        .expect("hold groups");
+
+    let mut grants = Vec::new();
+    for (name, group) in ["grant-a", "grant-b"].into_iter().zip(groups) {
+        let event = fixture.sign(&fixture.grant(group, None), 1_000);
+        let db = Db::from_pool(crate::test_support::named_pool(name).await);
+        let (community, agent) = (fixture.community, fixture.agent);
+        grants.push(tokio::spawn(async move {
+            let grant = RoleGrant {
+                agent_pubkey: &agent,
+                role: GrantRole::Admin,
+                group_channel_id: group,
+                retires: None,
+            };
+            Fixture::store(&db, community, &event, grant).await
+        }));
+        crate::test_support::wait_for_lock_wait(&fixture.db.pool, name).await;
+    }
+    holder.commit().await.expect("release groups");
+
+    let mut stored = 0;
+    let mut refused = Vec::new();
+    for grant in grants {
+        match grant.await.expect("grant task") {
+            GrantWrite::Stored(_) => stored += 1,
+            GrantWrite::Refused(refusal) => refused.push(refusal),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(stored, 1);
+    assert_eq!(refused, [GrantRefusal::AdminHeldElsewhere]);
+}
