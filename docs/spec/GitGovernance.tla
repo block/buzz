@@ -150,8 +150,15 @@ CommitOrNone == Commits \cup {NoCommit}
 RECURSIVE Ancestry(_)
 Ancestry(c) == IF c = NoCommit THEN {} ELSE {c} \cup Ancestry(Parent[c])
 
-ChanRoles == {"none", "guest", "member", "admin"}
+\* The ranked levels: a grant, a ceiling, or what a channel role credits.
+Levels == {"none", "guest", "member", "admin"}
+\* A "writer" may post in a channel but not read it.  It has no rank: as a
+\* key it is credited nothing whatever its grant, and as an owner it caps a
+\* grant to nothing.
+ChanRoles == Levels \cup {"writer"}
 Rank == [none |-> 0, guest |-> 1, member |-> 2, admin |-> 3]
+\* The level a channel role credits on its own.
+Level(x) == IF x = "writer" THEN "none" ELSE x
 MinRole(a, b) == IF Rank[a] <= Rank[b] THEN a ELSE b
 MaxRole(a, b) == IF Rank[a] >= Rank[b] THEN a ELSE b
 
@@ -273,12 +280,14 @@ ViaGrant(k, r) ==
         level == IF levels = {} THEN "none" ELSE CHOOSE l \in levels : \A l2 \in levels : Rank[l] >= Rank[l2]
     IN IF ~Owned(k) THEN "none"
        ELSE IF "grant-uncapped" \in Faults THEN level
-       ELSE MinRole(MinRole(level, chanRole[ch][owner[k]]),
+       ELSE MinRole(MinRole(level, IF "writer-owner-grants" \in Faults /\ chanRole[ch][owner[k]] = "writer"
+                                   THEN "admin" ELSE Level(chanRole[ch][owner[k]])),
                     IF "grant-cap-ignored" \in Faults THEN "admin" ELSE Ceiling(r))
 
 \* The role the relay credits k with in repo r: the higher of k's own role
 \* in the repo's bound channel and, for an owned agent, what a live grant
-\* gives it.  A ban of k, or of its recorded owner, credits nothing.
+\* gives it.  A ban of k, or of its recorded owner, credits nothing, and so
+\* does k being a writer of the channel.
 CreditedRole(k, r) ==
     LET ch == ChanOf(r) IN
     IF commRole[k] = "none" THEN "none"
@@ -286,8 +295,9 @@ CreditedRole(k, r) ==
     ELSE IF "owner-borrows-agent-repo" \in Faults
             /\ RepoKey[r] \in Agents /\ owner[RepoKey[r]] = k THEN "admin"
     ELSE IF Owned(k) /\ commRole[owner[k]] = "none" /\ "owner-ban-ignored" \notin Faults THEN "none"
-    ELSE IF Owned(k) /\ "agent-uses-owner" \in Faults THEN chanRole[ch][owner[k]]
-    ELSE MaxRole(chanRole[ch][k], ViaGrant(k, r))
+    ELSE IF chanRole[ch][k] = "writer" /\ "writer-reads" \notin Faults THEN "none"
+    ELSE IF Owned(k) /\ "agent-uses-owner" \in Faults THEN Level(chanRole[ch][owner[k]])
+    ELSE MaxRole(Level(chanRole[ch][k]), ViaGrant(k, r))
 
 Holds(k, r, n) == Rank[CreditedRole(k, r)] >= Rank[n]
 
@@ -505,7 +515,7 @@ Register(g) ==
 \* is immutable; equal rows are abstracted to a single effective grant.
 GrantWritable(g) == IF g[2] = "*" THEN reserved = {} ELSE ~Fenced(g[2])
 IssueLevel(k, g) ==
-    IF g[2] = "*" THEN TRUE ELSE Rank[chanRole[ChanOf(g[2])][k]] >= Rank[g[3]]
+    IF g[2] = "*" THEN TRUE ELSE Rank[Level(chanRole[ChanOf(g[2])][k])] >= Rank[g[3]]
 IssueCeiling(g) ==
     g[2] = "*" \/ Rank[Ceiling(g[2])] >= Rank[g[3]] \/ "grant-cap-at-use-only" \in Faults
 ScopeAdmin(k, g) ==
@@ -714,7 +724,7 @@ MayRead(k, r, door) ==
       [] door = "state" /\ "state-for-community" \in Faults       -> commRole[k] # "none"
       [] OTHER -> IF "read-skips-owner-admission" \in Faults
                   THEN commRole[k] # "none"
-                       /\ Rank[MaxRole(chanRole[ChanOf(r)][k], ViaGrant(k, r))] >= Rank["guest"]
+                       /\ Rank[MaxRole(Level(chanRole[ChanOf(r)][k]), ViaGrant(k, r))] >= Rank["guest"]
                   ELSE Holds(k, r, "guest")
 
 Shown(r, door) ==
@@ -759,7 +769,7 @@ TypeOK ==
     /\ chanRole \in [Channels -> [Keys -> ChanRoles]]
     /\ archived \in [Channels -> BOOLEAN]
     /\ owner \in [Agents -> People \cup {None}]
-    /\ grants \subseteq Agents \X (Repos \cup {"*"}) \X (ChanRoles \ {"none"})
+    /\ grants \subseteq Agents \X (Repos \cup {"*"}) \X (Levels \ {"none"})
     /\ refs \in [Repos -> [Refs -> CommitOrNone]]
     /\ \A r \in Repos : visible[r] \subseteq Commits /\ ChanOf(r) \in Channels
     /\ \A x \in receipts : x.for \in Keys
@@ -772,15 +782,17 @@ CapsAllow(r, n) ==
 \* channel r is bound to, by one of two routes: k's own role there, or,
 \* for an agent with a recorded owner, a live grant for r at level n or
 \* above from an owner who holds level n there himself, where no ceiling
-\* the floor sets for r is below n.  Neither k nor its owner is banned.
+\* the floor sets for r is below n.  Neither k nor its owner is banned, and
+\* a writer of the channel, k or its owner, holds no level there.
 MayAct(k, r, n) ==
     LET ch == ChanOf(r) IN
     /\ commRole[k] # "none"
     /\ k \in Agents /\ owner[k] # None => commRole[owner[k]] # "none"
-    /\ \/ Rank[chanRole[ch][k]] >= Rank[n]
+    /\ chanRole[ch][k] # "writer"
+    /\ \/ Rank[Level(chanRole[ch][k])] >= Rank[n]
        \/ /\ k \in Agents /\ owner[k] # None
           /\ \E x \in grants : x[1] = k /\ CoversRepo(x, r) /\ Rank[x[3]] >= Rank[n]
-          /\ Rank[chanRole[ch][owner[k]]] >= Rank[n]
+          /\ Rank[Level(chanRole[ch][owner[k]])] >= Rank[n]
           /\ CapsAllow(r, n)
 
 Person(k) == IF k \in Agents /\ owner[k] # None THEN owner[k] ELSE k
@@ -917,7 +929,7 @@ GrantCommandsAuthorized ==
     [][CASE act'.kind = "grant" ->
                LET k == act'.by  g == act'.grant IN
                /\ k = owner[g[1]] /\ ~Owned(k) /\ commRole[k] # "none"
-               /\ g[2] \in Repos => Rank[chanRole[ChanOf(g[2])][k]] >= Rank[g[3]]
+               /\ g[2] \in Repos => Rank[Level(chanRole[ChanOf(g[2])][k])] >= Rank[g[3]]
                /\ g[2] \in Repos => CapsAllow(g[2], g[3])
          [] act'.kind = "revoke" ->
                LET k == act'.by  g == act'.grant IN

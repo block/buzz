@@ -38,7 +38,8 @@
 (* push on r1 while a may set a floor capping grants on "pay" repos at    *)
 (* read and may make g a member of ch1 in its own right: a grant issued   *)
 (* under the cap is refused, one issued before it stops landing, and g's  *)
-(* own role is not capped.                                                *)
+(* own role is not capped.  a may also make g, or its owner b, a writer   *)
+(* of ch1: either way g's grant then credits nothing, and g reads nothing. *)
 (* "named" has c's approvals name their base, as the relay's do, under a  *)
 (* fresh-target floor: one for c1 on c0, and two for c2, on c1 and on c0. *)
 (*                                                                         *)
@@ -177,7 +178,7 @@ MCRoleChanges ==
       [] S = "reads"     -> {<<ch1, b, "none">>}
       [] S = "governance" -> {<<ch1, b, "member">>}
       [] S = "roles"     -> {<<ch1, d, "admin">>}
-      [] S = "cap"       -> {<<ch1, g, "member">>}
+      [] S = "cap"       -> {<<ch1, g, "member">>, <<ch1, g, "writer">>, <<ch1, b, "writer">>}
       [] OTHER -> {}
 
 MCBans == CASE S = "authority" -> {<<a, b>>} [] S = "fence" -> {<<a, g>>} [] OTHER -> {}

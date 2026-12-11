@@ -295,6 +295,8 @@ gcheck agent-uses-owner          LandsUnderCurrentAuthority    authority  agent-
 gcheck grant-uncapped            LandsUnderCurrentAuthority    authority  grant-uncapped
 gcheck grant-cap-ignored         LandsUnderCurrentAuthority    cap        grant-cap-ignored
 gcheck grant-cap-at-use-only     GrantCommandsAuthorized       cap        grant-cap-at-use-only
+gcheck writer-reads              ReadsAreGovernedAndRecorded   cap        writer-reads
+gcheck writer-owner-grants       ReadsAreGovernedAndRecorded   cap        writer-owner-grants
 gcheck issue-by-nonowner GrantCommandsAuthorized stored issue-by-nonowner
 gcheck revoke-by-outsider GrantCommandsAuthorized stored revoke-by-outsider
 gcheck repo-admin-revokes-wildcard GrantCommandsAuthorized stored repo-admin-revokes-wildcard
