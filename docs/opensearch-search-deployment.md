@@ -5,6 +5,11 @@ messages up to date through the `search_outbox` table, and backfills the
 messages stored before it was set. Searches run on Postgres unless the
 `buzz.relay.search.backend` flag says otherwise.
 
+From mapping version 5, which a new deployment starts at, the index stores
+the text of every message, direct messages included. Read
+[Security](#security) and restrict cluster and snapshot access before you
+deploy.
+
 | Variable | Meaning |
 | --- | --- |
 | `BUZZ_OPENSEARCH_URL` | HTTP(S) cluster URL without credentials, query or fragment. Unset turns indexing off. |
@@ -92,7 +97,47 @@ next generation only. To change a live index:
 - `number_of_shards`: set the variable on every relay, then build a new
   generation with the [blue/green rebuild](#bluegreen-rebuild-zero-downtime).
 
+## Security
+
+The index holds the words of every indexed message, direct messages
+included, so anyone who can query the cluster can search them. From mapping
+version 5 it also keeps each message's text in the document's `_source`, so
+anyone with read access to the cluster can read every message verbatim, as
+it was last written, not only match its terms. That includes:
+
+- roles or users allowed to query the cluster or its `buzz-*` indexes;
+- dashboard users of the cluster;
+- operator tools that reach the cluster, such as `buzz-admin`.
+
+Limit cluster access to the relays and the operator tools that need it.
+
+Cluster snapshots include `_source`, so a snapshot keeps the text of every
+message the index held when it was taken. A message deleted later stays
+readable in every snapshot taken before, until those snapshots expire.
+Restrict who can read or restore snapshots, and set snapshot retention with
+that in mind.
+
+A removed document's text also stays in the index's segment files until
+OpenSearch merges them (see "Removed text on disk" in
+[Known gaps](#known-gaps)).
+
+A new deployment starts at version 5 with no operator step, so restrict
+cluster and snapshot access before the first deploy with
+`BUZZ_OPENSEARCH_URL`. An existing deployment gets version 5 when it moves
+to it ([Changing the mapping](#changing-the-mapping)); restrict access before
+running `buzz-admin search-index start` or `replace` with a release that
+builds version 5.
+
+The text is stored so that an index can be copied (`_reindex`) or updated
+in place (`_update_by_query`) from its own documents, which both read
+`_source`. Storing it grows the index by about the size of the compressed
+message text. Searches never ask for it, and the relay re-reads every hit
+from Postgres.
+
 ## Rollout order
+
+Before the first step, restrict cluster and snapshot access as
+[Security](#security) describes: the first index holds message text.
 
 1. Deploy a release that lists `search_outbox` and `search_backfill` as
    pending deletion-scoped tables
@@ -333,17 +378,13 @@ ends a transaction that idles longer, which would lose the batch while its
 request is still in flight. A lower timeout than a slow cluster needs for
 one bulk request stops indexing; the queue keeps its rows.
 
-The index holds the words of every indexed message, DMs included, so anyone
-who can query the cluster can search them. From mapping version 5 it also
-stores each message's text in the document's `_source`, so read access to the
-cluster is read access to message text, DMs included: one request returns a
-message as it was last written. Limit cluster access to the relays and
-`buzz-admin`. The text is stored so that an index can be copied (`_reindex`)
-or updated in place (`_update_by_query`) from its own documents, which both
-read `_source`. The relay does not copy indexes yet: every rebuild still
-reads Postgres. Storing the text grows the index by about the size of the
-compressed message text. Searches never ask for it, and the relay re-reads
-every hit from Postgres.
+From mapping version 5 the index stores message text, so cluster and
+snapshot access is access to every message; see [Security](#security). The
+relay does not copy indexes yet: every rebuild still reads Postgres. A copy
+made with `_reindex` carries over whatever the old index has wrong, such as
+an edit missed during a rebuild or a delete that landed late, so a
+copy-based rebuild would need to end with a check against Postgres and is
+not equivalent to a rebuild from Postgres.
 
 If you stream Postgres changes through logical replication, leave
 `search_outbox` and `search_backfill` out of the publication. Their rows are
@@ -655,8 +696,9 @@ version 4:
 
 - 4: word parts, accent folding, stems and recency, without prefix subfields.
   Message text is indexed but left out of `_source`.
-- 5: version 4, keeping the message text in `_source` (see
-  [Operating](#operating) for what that means for cluster access and size).
+- 5: version 4, keeping the message text in `_source`. Anyone with read
+  access to the cluster or its snapshots can then read every message; see
+  [Security](#security) before moving to it.
   Searches and their results are the same.
 
 A deployment at version 4 keeps searching and indexing its version 4
