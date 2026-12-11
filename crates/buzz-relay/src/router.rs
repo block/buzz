@@ -476,6 +476,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Profile search over `name` and `display_name` only (NIP-98 auth).
         .route(api::profiles::SEARCH_PATH, post(api::profiles::search))
         .route(
+            api::public_post::LATEST_PATH,
+            post(api::public_post::latest),
+        )
+        .route(
             "/workflows/{workflow_id}/runs",
             get(api::workflows::workflow_runs),
         )
