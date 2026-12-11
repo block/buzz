@@ -276,22 +276,21 @@ async fn mint(
     if principal_restricted(tx.conn(), community, created_by).await? {
         return Err(crate::DbError::InviteRestricted);
     }
-    let row = sqlx::query(
+    let invite_id = buzz_core::new_row_id();
+    sqlx::query(
         "INSERT INTO relay_invites \
-         (community_id, token_hash, max_uses, expires_at, created_by, legacy_admission) \
-         VALUES ($1, $2, $3, $4, $5, false) \
-         RETURNING id",
+         (id, community_id, token_hash, max_uses, expires_at, created_by, legacy_admission) \
+         VALUES ($1, $2, $3, $4, $5, $6, false)",
     )
+    .bind(invite_id)
     .bind(community.as_uuid())
     .bind(token_hash.as_slice())
     .bind(max_uses)
     .bind(expires_at)
     .bind(created_by)
-    .fetch_one(tx.conn())
+    .execute(tx.conn())
     .await?;
     tx.commit().await?;
-
-    let invite_id: uuid::Uuid = row.try_get("id")?;
 
     Ok(MintedInvite {
         code,

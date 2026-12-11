@@ -221,15 +221,16 @@ pub async fn insert_report(
     let row = sqlx::query(
         r#"
         INSERT INTO moderation_reports (
-            community_id, report_event_id, reporter_pubkey, target_kind,
+            id, community_id, report_event_id, reporter_pubkey, target_kind,
             target_event_id, target_pubkey, target_blob_sha256, channel_id,
             report_type, note, status
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         ON CONFLICT (community_id, report_event_id) DO UPDATE SET
             report_event_id = EXCLUDED.report_event_id
         RETURNING id
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(community.as_uuid())
     .bind(report.report_event_id)
     .bind(report.reporter_pubkey)
@@ -484,10 +485,11 @@ pub async fn unban_member_with_audit(
     sqlx::query(
         r#"
         INSERT INTO moderation_actions (
-            community_id, actor_pubkey, action, target_pubkey, actor_authority
-        ) VALUES ($1, $2, 'unban', $3, $4)
+            id, community_id, actor_pubkey, action, target_pubkey, actor_authority
+        ) VALUES ($1, $2, $3, 'unban', $4, $5)
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(community.as_uuid())
     .bind(actor)
     .bind(pubkey)
@@ -539,10 +541,11 @@ pub async fn untimeout_member_with_audit(
     sqlx::query(
         r#"
         INSERT INTO moderation_actions (
-            community_id, actor_pubkey, action, target_pubkey, actor_authority
-        ) VALUES ($1, $2, 'untimeout', $3, $4)
+            id, community_id, actor_pubkey, action, target_pubkey, actor_authority
+        ) VALUES ($1, $2, $3, 'untimeout', $4, $5)
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(community.as_uuid())
     .bind(actor)
     .bind(pubkey)
@@ -813,16 +816,17 @@ pub async fn insert_action(
         action.channel_id,
     )
     .await?;
-    let row = sqlx::query(
+    let id = buzz_core::new_row_id();
+    sqlx::query(
         r#"
         INSERT INTO moderation_actions (
-            community_id, actor_pubkey, action, target_pubkey, target_event_id,
+            id, community_id, actor_pubkey, action, target_pubkey, target_event_id,
             channel_id, reason_code, public_reason, private_reason, matched_principal,
             actor_authority
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-        RETURNING id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         "#,
     )
+    .bind(id)
     .bind(community.as_uuid())
     .bind(action.actor_pubkey)
     .bind(action.action)
@@ -834,11 +838,11 @@ pub async fn insert_action(
     .bind(action.private_reason)
     .bind(action.matched_principal)
     .bind(action.actor_authority.unwrap_or("community"))
-    .fetch_one(tx.conn())
+    .execute(tx.conn())
     .await?;
     tx.commit().await?;
 
-    Ok(row.try_get("id")?)
+    Ok(id)
 }
 
 /// List audit rows, newest first (`buzz moderation audit`).

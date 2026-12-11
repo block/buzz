@@ -375,6 +375,8 @@ async fn find_or_create_dm(
         format!("Group DM ({})", participants.len())
     };
 
+    // DM ids stay UUIDv4 like channel ids: push leases accept only v4 `#h`
+    // values (see `create_channel`).
     let id = Uuid::new_v4();
 
     // A savepoint, so losing to a concurrent open of the same DM leaves the

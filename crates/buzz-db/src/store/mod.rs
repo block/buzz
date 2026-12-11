@@ -150,6 +150,9 @@ mod unlisted_channels_postgres_tests;
 mod admin_adds_postgres_tests;
 
 #[cfg(test)]
+mod row_id_postgres_tests;
+
+#[cfg(test)]
 mod named_only_channels_postgres_tests;
 
 #[cfg(test)]
