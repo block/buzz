@@ -197,7 +197,7 @@ jobs:
             --env DISABLE_SECURITY_PLUGIN=true \
             --env DISABLE_INSTALL_DEMO_CONFIG=true \
             --env OPENSEARCH_JAVA_OPTS="-Xms512m -Xmx512m" \
-            opensearchproject/opensearch:2.19.3@sha256:e96cc6ae1500a073d973c0906f30f7cf4d9c461f32f855f9242a2da933660cdd
+            opensearchproject/opensearch:3.7.0@sha256:44ba7ea58a319adf61c33ab16873f9ef5dbb30b291a832d375172f0b2d24e3c9
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: $/.github/actions/setup
       # pgschema has no --version; --help exits 0 once Hermit has fetched it.
