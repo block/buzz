@@ -522,3 +522,167 @@ async fn deleting_a_stale_tagged_channel_keeps_the_pinned_binding() {
         "deleting the stale tag's channel must not unbind: {unbinds:?}"
     );
 }
+
+// A writer posts in a channel but reads nothing there, so the trace must
+// record a writer as a non-member, and a member <-> writer role change must
+// reach the replay's facts as a membership change.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_writer_role_change_traces_read_membership() {
+    use buzz_conformance::discussion::{check_discussion_trace, Coverage, DiscussionStep};
+    use buzz_core::channel::MemberRole;
+    use tracing_subscriber::prelude::*;
+
+    std::env::set_var("BUZZ_TRACE_DISCUSSION_AUDIENCE", "true");
+    let records = TraceRecords::default();
+    let _trace =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+    assert!(trace::enabled());
+
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "repo_writer").await;
+    let db = Db::from_pool(pool.clone());
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+    let (owner, reader) = (Keys::generate(), Keys::generate());
+    let (owner_key, reader_key) = (
+        owner.public_key().to_bytes(),
+        reader.public_key().to_bytes(),
+    );
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(community.as_uuid())
+        .bind(format!("repo-writer-{}.example", community.as_uuid()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let channel = crate::channel::create_channel(
+        &pool,
+        community,
+        "bound",
+        crate::channel::ChannelType::Stream,
+        crate::channel::ChannelVisibility::Private,
+        None,
+        &owner_key,
+        None,
+        &[],
+        false,
+    )
+    .await
+    .unwrap()
+    .id;
+    let repo = buzz_core::governance::RepoCoordinate {
+        owner: owner.public_key().to_hex(),
+        name: "example".into(),
+    };
+    sqlx::query(
+        "INSERT INTO git_repo_names (community_id, repo_id, owner_pubkey, channel_id) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(community.as_uuid())
+    .bind(&repo.name)
+    .bind(&repo.owner)
+    .bind(channel)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut tx = crate::begin_community_write_transaction(
+        &pool,
+        community,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::git_land::bind_channel(&mut tx, &repo, None)
+            .await
+            .unwrap(),
+        Some(channel)
+    );
+    tx.commit().await.unwrap();
+    let issue = EventBuilder::new(Kind::Custom(1621), "Example issue")
+        .tag(Tag::parse(["a", &repo.to_string()]).unwrap())
+        .sign_with_keys(&owner)
+        .unwrap();
+    assert!(
+        db.insert_event(Scope::Home(community), &issue)
+            .await
+            .unwrap()
+            .1
+    );
+
+    let mut query = EventQuery::for_community(community);
+    query.ids = Some(vec![issue.id.to_bytes().to_vec()]);
+    query.git_reader = Some(Reader {
+        pubkey: reader_key,
+        channel_ids: None,
+    });
+    // Member, then writer, then member again: the gate reads the issue only
+    // with read membership.
+    for (role, reads) in [
+        (MemberRole::Member, 1),
+        (MemberRole::Writer, 0),
+        (MemberRole::Member, 1),
+    ] {
+        crate::channel_members::put_member(
+            &pool,
+            community,
+            channel,
+            &reader_key,
+            Some(role),
+            Some(&owner_key),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.query_events(query.scope(), &query).await.unwrap().len(),
+            reads,
+            "{role:?}"
+        );
+    }
+
+    let actions: Vec<serde_json::Value> = records
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|record| serde_json::from_str::<serde_json::Value>(record).unwrap()["action"].clone())
+        .collect();
+    let reader_label = trace::actor(&reader_key);
+    let facts: Vec<&serde_json::Value> = actions
+        .iter()
+        .filter(|action| action["type"] == "member" && action["reader"] == reader_label.as_str())
+        .map(|action| &action["present"])
+        .collect();
+    assert_eq!(facts, [true, false, true], "the reader's membership facts");
+    let decisions: Vec<&serde_json::Value> = actions
+        .iter()
+        .filter(|action| action["type"] == "deliver" && action["reader"] == reader_label.as_str())
+        .map(|action| &action["required"][0]["member"])
+        .collect();
+    assert_eq!(
+        decisions,
+        [true, false, true],
+        "the decisions' read membership"
+    );
+
+    let steps: Vec<DiscussionStep> = records
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|record| serde_json::from_str(record).unwrap())
+        .collect();
+    let kinds = [
+        "visibility",
+        "bind",
+        "stamp",
+        "member",
+        "evict",
+        "deliver",
+        "pass",
+    ];
+    let coverage = Coverage {
+        kinds: &kinds,
+        seams: &["req_history"],
+    };
+    check_discussion_trace(&steps, coverage).unwrap();
+}
