@@ -4285,7 +4285,7 @@ fn queues_search_outbox(function_source: &str) -> bool {
 /// kinds that are never searchable (or columns search never reads). A slice
 /// runs to the next function, so a module-level SQL constant counts toward the
 /// function above it.
-const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 12] = [
+const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 13] = [
     (
         "store/event.rs: pub async fn soft_delete_discovery_events(",
         "NIP-29 discovery kinds 39000-39002",
@@ -4317,6 +4317,10 @@ const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 12] = [
     ),
     (
         "store/reminder.rs: pub async fn claim_due_reminder_with_stamp(",
+        "reminder kind 30300 delivery stamp",
+    ),
+    (
+        "store/reminder.rs: pub async fn confirm_due_reminder(",
         "reminder kind 30300 delivery stamp",
     ),
     (
