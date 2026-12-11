@@ -1144,16 +1144,22 @@ async fn four_addressed_replays_at_the_cap_fit_the_default_buffer() {
     );
     assert!(!reader.conn.cancel.is_cancelled(), "no cancel");
 
-    let mut events = 0;
+    // Each publish returns before its spawned dispatch task runs the local
+    // fan-out, so a mention's live frame can reach a REQ that registered first
+    // and also replays it.
+    // Count each subscription's distinct events: the replay, capped.
+    let mut events = std::collections::HashSet::new();
     let mut eoses = 0;
     while let Some(frame) = reader.next_frame(Duration::from_millis(200)).await {
         match frame {
-            Frame::Event { .. } => events += 1,
+            Frame::Event { sub, id } => {
+                events.insert((sub, id));
+            }
             Frame::Eose => eoses += 1,
             Frame::Closed { reason } => panic!("CLOSED {reason}"),
         }
     }
-    assert_eq!((events, eoses), (subs.len() * cap, subs.len()));
+    assert_eq!((events.len(), eoses), (subs.len() * cap, subs.len()));
 }
 
 /// Readiness is judged on the epoch the claim was read on. With the topics
