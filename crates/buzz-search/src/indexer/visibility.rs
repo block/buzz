@@ -276,6 +276,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: "unused-".into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let community = CommunityId::from_uuid(uuid::Uuid::nil());

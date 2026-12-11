@@ -1813,6 +1813,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: "unused-".into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let indexer = Indexer::new(Db::from_pool(pool), index).with_workers(4);

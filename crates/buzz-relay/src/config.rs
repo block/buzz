@@ -1882,6 +1882,17 @@ mod tests {
         let with_index_settings = Config::from_env();
         std::env::set_var("BUZZ_OPENSEARCH_INDEX_SHARDS", "0");
         let zero_shards = Config::from_env();
+        // Serverless manages shards and replicas itself; the check sees the
+        // signing service because signing is read first.
+        std::env::set_var("BUZZ_OPENSEARCH_INDEX_SHARDS", "3");
+        std::env::set_var("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE", "aoss");
+        std::env::set_var("BUZZ_OPENSEARCH_AWS_REGION", "us-east-1");
+        let serverless_shards = Config::from_env();
+        std::env::remove_var("BUZZ_OPENSEARCH_INDEX_SHARDS");
+        std::env::remove_var("BUZZ_OPENSEARCH_INDEX_REPLICAS");
+        let serverless = Config::from_env();
+        std::env::set_var("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL", "-1");
+        let refresh_off = Config::from_env();
 
         for (name, value) in saved {
             match value {
@@ -1916,6 +1927,22 @@ mod tests {
             }
         );
         assert!(zero_shards.is_err(), "zero shards is a startup error");
+        assert!(
+            serverless_shards.is_err(),
+            "shards with aoss signing is a startup error"
+        );
+        let serverless = serverless
+            .expect("aoss signing with a refresh interval alone")
+            .opensearch
+            .expect("opensearch enabled")
+            .index_settings;
+        assert_eq!(
+            (serverless.shards, serverless.replicas),
+            (None, None),
+            "Serverless takes no counts"
+        );
+        assert_eq!(serverless.refresh_interval, "5s");
+        assert!(refresh_off.is_err(), "refresh -1 is a startup error");
         let many_workers = many_workers.expect("config with more workers than the serving pool");
         assert_eq!(many_workers.search_indexer_workers, 32);
         assert_eq!(many_workers.db_pool_size, 4);
