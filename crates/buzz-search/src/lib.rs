@@ -60,6 +60,7 @@ pub use buzz_db::search::{
     SearchMode, SearchQuery, SearchResult, SearchSort, PROFILE_NAMES_PER_PAGE_MAX,
 };
 pub use error::SearchError;
+pub use indexer::{BACKFILL_ENABLED_FLAG, INDEXER_ENABLED_FLAG, INDEXER_WORKERS_FLAG};
 
 use std::sync::Arc;
 

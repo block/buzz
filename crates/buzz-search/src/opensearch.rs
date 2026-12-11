@@ -7,8 +7,9 @@
 //! index, so a cluster resolving names from a stale view after an index is
 //! replaced cannot send a write or a search to the wrong one, and every bulk
 //! item is checked against the index it landed in. The first generation may
-//! be the index from before generations, `{prefix}messages-v{MAPPING_VERSION}`
-//! behind the alias `{prefix}messages`, adopted as it is. Every index the
+//! be the index from before generations, such as
+//! `{prefix}messages-v{PRE_GENERATIONS_MAPPING_VERSION}`, behind the alias
+//! `{prefix}messages`, adopted as it is. Every index the
 //! relay creates also carries `{prefix}messages`, which the relay never
 //! reads, so a relay from before generations refuses it instead of creating
 //! an index of its own.
@@ -23,9 +24,11 @@
 //! evenly over shards, and every search filters on the community first: that
 //! filter, not routing, is the multi-tenant fence.
 //!
-//! Message text is indexed but not kept in the stored document source. The
-//! relay re-reads every hit from Postgres, so the index holds only what search
-//! needs.
+//! From mapping version 5, a document's stored source (`_source`) keeps the
+//! message text, so an index can be copied or updated from its own documents;
+//! earlier versions index the text without storing it. Searches ask only for
+//! the fields a hit needs, never the text, and the relay re-reads every hit
+//! from Postgres.
 
 mod config;
 mod errors;
@@ -33,7 +36,7 @@ mod index;
 mod mapping;
 mod relevance;
 
-pub use config::{AwsSigV4, OpenSearchConfig};
+pub use config::{AwsSigV4, IndexSettings, OpenSearchConfig};
 pub use index::WriteAlias;
 pub(crate) use mapping::supported_versions_text;
 use mapping::Mapping;
@@ -75,7 +78,17 @@ use buzz_db::search::{normalized_search_text, page_bounds, PageBounds};
 /// 2: word parts, accent folding, stems, prefixes and recency.
 /// 3: the agent owner of each message's author (`author_owner`).
 /// 4: drop the `content.prefix` edge n-gram subfield.
-pub const MAPPING_VERSION: u32 = 4;
+/// 5: keep the message text (`content`) in `_source`.
+pub const MAPPING_VERSION: u32 = 5;
+
+/// The mapping version of the index from before generations, which
+/// [`SearchIndex::new`] names `{prefix}messages-v4`: the last relays from
+/// before generations built at version 4 (an older one's index has a
+/// version no release supports any more either way). Unlike
+/// [`MAPPING_VERSION`] it never changes, so across a mapping change a relay
+/// keeps searching that index until the indexer records it as generation 1,
+/// and community deletion keeps purging it.
+pub const PRE_GENERATIONS_MAPPING_VERSION: u32 = 4;
 
 /// Index names used when the configuration sets no prefix.
 pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
@@ -167,6 +180,8 @@ pub struct SearchIndex {
     /// Every other request works on an index of any version (see
     /// [`mapping`]).
     mapping_version: Option<i32>,
+    /// Settings of the index when this client creates it.
+    index_settings: IndexSettings,
 }
 
 impl std::fmt::Debug for SearchIndex {
@@ -182,8 +197,8 @@ impl std::fmt::Debug for SearchIndex {
 
 impl SearchIndex {
     /// A client for the index from before generations described by
-    /// `config`: `{prefix}messages-v{MAPPING_VERSION}`, written through
-    /// `{prefix}messages`. The indexer and the relay's searches move to the
+    /// `config`: `{prefix}messages-v{PRE_GENERATIONS_MAPPING_VERSION}`,
+    /// written through `{prefix}messages`. The indexer and the relay's searches move to the
     /// recorded generation with [`SearchIndex::at`]. Makes no request.
     pub fn new(config: &OpenSearchConfig) -> Result<Self, SearchError> {
         let url = Url::parse(&config.url)
@@ -219,10 +234,14 @@ impl SearchIndex {
             client: OpenSearch::new(transport),
             prefix: config.index_prefix.clone(),
             write_alias: stable_alias(&config.index_prefix),
-            index: format!("{}messages-v{MAPPING_VERSION}", config.index_prefix),
+            index: format!(
+                "{}messages-v{PRE_GENERATIONS_MAPPING_VERSION}",
+                config.index_prefix
+            ),
             is_serverless,
             unrecorded: false,
-            mapping_version: Some(MAPPING_VERSION as i32),
+            mapping_version: Some(PRE_GENERATIONS_MAPPING_VERSION as i32),
+            index_settings: config.index_settings.clone(),
         })
     }
 
@@ -796,6 +815,70 @@ impl SearchIndex {
             .as_u64()
             .ok_or_else(|| SearchError::Engine("missing hit total in purge count".into()))
     }
+
+    /// Whether a search of this index returns `community`'s `event`: one
+    /// `_count`-sized `_search` (`size: 0`) filtering on the community and
+    /// the document id, bounded by `timeout`. It is not real time, so it
+    /// sees the document only once the index has refreshed since the write,
+    /// as a user's search would. `None` when the index does not exist (HTTP
+    /// 404). A search that timed out or failed on any shard is an error, not
+    /// an answer.
+    ///
+    /// Documents are routed by their id (bulk writes set no routing), so
+    /// outside Serverless, which has no shards to pick, the search is routed
+    /// by the id too and reaches only the one shard that can hold it.
+    pub(crate) async fn searchable(
+        &self,
+        community: CommunityId,
+        event: &[u8; 32],
+        timeout: Duration,
+    ) -> Result<Option<bool>, SearchError> {
+        let id = document_id(community, event);
+        let body = json!({
+            "size": 0,
+            "track_total_hits": true,
+            "query": { "bool": { "filter": [
+                { "term": { "community": community.as_uuid().to_string() } },
+                { "ids": { "values": [&id] } },
+            ] } }
+        });
+        let indexes = [self.index.as_str()];
+        let routing = [id.as_str()];
+        let exchange = async {
+            let mut search = self
+                .client
+                .search(SearchParts::Index(&indexes))
+                .request_timeout(timeout);
+            if !self.is_serverless {
+                search = search.routing(&routing);
+            }
+            let response = search.body(body).send().await.map_err(transport_error)?;
+            if response.status_code().as_u16() == 404 {
+                return Ok(None);
+            }
+            checked(response).await.map(Some)
+        };
+        let Some(body) = tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| SearchError::Timeout("visibility search timed out"))??
+        else {
+            return Ok(None);
+        };
+        // Serverless reports `_shards` as all zeros, so there only
+        // `timed_out` can catch a partial answer.
+        if body["timed_out"] == true {
+            return Err(SearchError::Timeout("visibility search timed out"));
+        }
+        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+            return Err(SearchError::Engine(
+                "visibility search shards failed".into(),
+            ));
+        }
+        body["hits"]["total"]["value"]
+            .as_u64()
+            .map(|hits| Some(hits > 0))
+            .ok_or_else(|| SearchError::Engine("missing hit total in visibility search".into()))
+    }
 }
 
 fn document_id(community: CommunityId, event_id: &[u8; 32]) -> String {
@@ -875,7 +958,7 @@ mod tests {
                             axum::http::StatusCode::OK,
                             json!({ "errors": false, "items": [
                                 { "index": {
-                                    "_index": format!("buzz-messages-v{MAPPING_VERSION}"),
+                                    "_index": format!("buzz-messages-v{PRE_GENERATIONS_MAPPING_VERSION}"),
                                     "status": 201
                                 } }
                             ] })
@@ -899,6 +982,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let documents = [large_document(1), large_document(2), large_document(3)];
@@ -966,7 +1050,7 @@ mod tests {
                     .iter()
                     .map(|(op, _)| {
                         json!({ op.as_str(): {
-                            "_index": format!("buzz-messages-v{MAPPING_VERSION}"),
+                            "_index": format!("buzz-messages-v{PRE_GENERATIONS_MAPPING_VERSION}"),
                             "status": 200
                         } })
                     })
@@ -988,6 +1072,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let outcome = index
@@ -1105,6 +1190,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         // The name the canned response acknowledges.

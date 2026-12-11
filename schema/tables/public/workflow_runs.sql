@@ -4,6 +4,7 @@ CREATE TABLE workflow_runs (
     community_id        UUID NOT NULL,
     id                  UUID NOT NULL DEFAULT gen_random_uuid(),
     workflow_id         UUID NOT NULL,
+    channel_id          UUID,
     status              run_status NOT NULL DEFAULT 'pending',
     trigger_event_id    BYTEA,
     current_step        INT NOT NULL DEFAULT 0,

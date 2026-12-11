@@ -1,8 +1,15 @@
 //! HTTP report-resolution enforcement state machine persistence.
 //!
-//! Backs the `relay_admin_actions` and `relay_admin_outbox` tables from
+//! Backs the `relay_admin_actions` table from
 //! `migrations/0036_relay_admin_actions.sql` and
 //! `migrations/0037_relay_admin_action_lease.sql`.
+//!
+//! Artifact and notice deliveries are items of the generic outbox
+//! ([`crate::outbox`]) of kind [`ADMIN_DELIVERY_KIND`], queued by
+//! [`finalize_success`]. The legacy `relay_admin_outbox` table is drain-only:
+//! nothing here writes it any more, and the claim, mark and fail functions
+//! below stay until the release that drops the table, so a relay that
+//! queued work before an upgrade can still deliver it.
 //!
 //! This module is the only persistence allowed to write to `relay_admin_actions`;
 //! report claim, step advancement, and finalization all go through the
@@ -17,7 +24,48 @@ use sqlx::{PgPool, Row as _};
 use uuid::Uuid;
 
 use crate::error::Result;
-use crate::CommunityId;
+use crate::outbox::{enqueue_in_transaction, NewOutboxItem};
+use crate::{CommunityId, CommunityTx};
+
+/// Kind of the generic outbox items that deliver an admin action's
+/// artifacts and notices. The payload names the delivery in `task_type`
+/// (`tombstone`, `system_message`, `reporter_notice` or
+/// `affected_user_notice`) and the action in `action_id`.
+pub const ADMIN_DELIVERY_KIND: &str = "relay_admin";
+
+/// Deliveries to try before one fails for good.
+pub const OUTBOX_MAX_ATTEMPTS: i32 = 5;
+
+/// Queue one delivery for `action_id` in `tx`, once per action and task type.
+/// A delivery about one channel belongs to that channel; one for a person
+/// belongs to the community's home.
+async fn enqueue_delivery(
+    tx: &mut CommunityTx,
+    action_id: Uuid,
+    task_type: &str,
+    channel_id: Option<Uuid>,
+    mut payload: serde_json::Value,
+) -> Result<()> {
+    if let Some(fields) = payload.as_object_mut() {
+        fields.insert("action_id".into(), action_id.to_string().into());
+        fields.insert("task_type".into(), task_type.into());
+    }
+    let dedup_key = format!("{task_type}:{action_id}");
+    enqueue_in_transaction(
+        tx,
+        &NewOutboxItem {
+            channel_id,
+            kind: ADMIN_DELIVERY_KIND,
+            dedup_key: Some(&dedup_key),
+            payload: &payload,
+            max_attempts: OUTBOX_MAX_ATTEMPTS,
+            run_after: std::time::Duration::ZERO,
+            expires_after: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
 
 /// A row in `relay_admin_actions`.
 #[derive(Debug, Clone)]
@@ -62,7 +110,8 @@ pub struct AdminActionRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-/// A row in `relay_admin_outbox`.
+/// A row in the legacy `relay_admin_outbox` table, which is drained but no
+/// longer written.
 #[derive(Debug, Clone)]
 pub struct OutboxRecord {
     /// Outbox row UUID.
@@ -735,6 +784,7 @@ pub async fn execute_kick_with_marker(
     crate::channel_members::acquire_channel_membership_lock(tx.conn(), community_id, channel_id)
         .await?;
 
+    // scope-lint: roster: a kick removes any active member, writers included
     let kick = sqlx::query(
         r#"
         UPDATE channel_members
@@ -922,9 +972,10 @@ pub async fn commit_mutation_step(pool: &PgPool, action_id: Uuid) -> Result<bool
 /// - The action is in `enforcing` state WITH `step_marker = 'mutation_committed'`.
 /// - The report's `active_action_id` matches this action (prevents wrong-action finalization).
 ///
-/// On success, outbox rows for tombstone/system_message/reporter_notice are inserted
-/// in the same transaction — delivery rows are created only after the mutation has
-/// durably committed, preventing pre-success artifact delivery.
+/// On success, the deliveries for tombstone/system_message/reporter_notice/
+/// affected_user_notice are queued in the generic outbox in the same transaction —
+/// they are created only after the mutation has durably committed, preventing
+/// pre-success artifact delivery.
 ///
 /// Returns false if either fence fails (ownership lost or wrong step).
 #[allow(clippy::too_many_arguments)]
@@ -1012,18 +1063,7 @@ pub async fn finalize_success(
                 "actor": hex::encode(actor_pubkey),
                 "reason_code": reason.unwrap_or(""),
             });
-            sqlx::query(
-                r#"
-                INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-                VALUES ($1, 'tombstone', $2, $3)
-                ON CONFLICT (dedup_key) DO NOTHING
-                "#,
-            )
-            .bind(action_id)
-            .bind(payload)
-            .bind(format!("tombstone:{action_str}"))
-            .execute(tx.conn())
-            .await?;
+            enqueue_delivery(&mut tx, action_id, "tombstone", Some(ch), payload).await?;
         }
     }
 
@@ -1035,18 +1075,7 @@ pub async fn finalize_success(
                 "target": hex::encode(target_pk),
                 "action_id": action_str,
             });
-            sqlx::query(
-                r#"
-                INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-                VALUES ($1, 'system_message', $2, $3)
-                ON CONFLICT (dedup_key) DO NOTHING
-                "#,
-            )
-            .bind(action_id)
-            .bind(payload)
-            .bind(format!("system_message:{action_str}"))
-            .execute(tx.conn())
-            .await?;
+            enqueue_delivery(&mut tx, action_id, "system_message", Some(ch), payload).await?;
         }
     }
 
@@ -1057,18 +1086,7 @@ pub async fn finalize_success(
             "action_id": action_str,
             "community_id": community_str,
         });
-        sqlx::query(
-            r#"
-        INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-        VALUES ($1, 'reporter_notice', $2, $3)
-        ON CONFLICT (dedup_key) DO NOTHING
-        "#,
-        )
-        .bind(action_id)
-        .bind(notice_payload)
-        .bind(format!("reporter_notice:{action_str}"))
-        .execute(tx.conn())
-        .await?;
+        enqueue_delivery(&mut tx, action_id, "reporter_notice", None, notice_payload).await?;
     }
 
     // Enqueue a recipient-specific notice to the actioned user so the restricted
@@ -1106,17 +1124,13 @@ pub async fn finalize_success(
                 affected_payload["timeout_until"] = serde_json::Value::String(until.to_rfc3339());
             }
         }
-        sqlx::query(
-            r#"
-            INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-            VALUES ($1, 'affected_user_notice', $2, $3)
-            ON CONFLICT (dedup_key) DO NOTHING
-            "#,
+        enqueue_delivery(
+            &mut tx,
+            action_id,
+            "affected_user_notice",
+            None,
+            affected_payload,
         )
-        .bind(action_id)
-        .bind(affected_payload)
-        .bind(format!("affected_user_notice:{action_str}"))
-        .execute(tx.conn())
         .await?;
     }
 
@@ -1450,33 +1464,7 @@ pub async fn get_action_by_request(
     row.map(row_to_action).transpose()
 }
 
-/// Insert an outbox command for artifact/notice delivery.
-/// `dedup_key` prevents re-creating an artifact that was already delivered.
-/// The INSERT is ON CONFLICT DO NOTHING so re-inserting on re-drive is a no-op.
-pub async fn enqueue_outbox(
-    pool: &PgPool,
-    action_id: Uuid,
-    task_type: &str,
-    payload: serde_json::Value,
-    dedup_key: &str,
-) -> Result<()> {
-    sqlx::query(
-        r#"
-        INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-        VALUES ($1, $2, $3, $4)
-        ON CONFLICT (dedup_key) DO NOTHING
-        "#,
-    )
-    .bind(action_id)
-    .bind(task_type)
-    .bind(payload)
-    .bind(dedup_key)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Mark an outbox record as delivered, fenced by the claim token.
+/// Mark a legacy `relay_admin_outbox` record as delivered, fenced by the claim token.
 ///
 /// The update only succeeds if the caller still holds the claim token written
 /// at claim time. Returns `true` if the row was updated, `false` if ownership
@@ -1502,10 +1490,7 @@ pub async fn mark_outbox_delivered(
     Ok(result.rows_affected() > 0)
 }
 
-/// Maximum number of delivery attempts before an outbox row is permanently failed.
-pub const OUTBOX_MAX_ATTEMPTS: i32 = 5;
-
-/// Record a delivery failure for an outbox row, fenced by the claim token.
+/// Record a delivery failure for a legacy `relay_admin_outbox` row, fenced by the claim token.
 ///
 /// Uses a single atomic `UPDATE … SET attempt_count = attempt_count + 1` — no
 /// read-then-write, so concurrent updates cannot lose an increment. If the
@@ -1550,7 +1535,31 @@ pub async fn fail_outbox_row(
     Ok(result.rows_affected() > 0)
 }
 
-/// Claim a batch of pending outbox rows using DB-level leases.
+/// Give back a legacy `relay_admin_outbox` row claimed but not started,
+/// fenced by the claim token. The row is due again at once and its attempt
+/// count is untouched: only a failed delivery spends an attempt.
+///
+/// Returns `true` if the row was released, `false` if the claim token no
+/// longer matches (the lease ended and another worker holds the row).
+pub async fn release_outbox_row(pool: &PgPool, outbox_id: Uuid, claim_token: Uuid) -> Result<bool> {
+    let result = sqlx::query(
+        r#"
+        UPDATE relay_admin_outbox
+        SET held_by = NULL, lease_expires_at = NULL, outbox_claim_token = NULL,
+            updated_at = now()
+        WHERE id = $1
+          AND outbox_claim_token = $2
+          AND state = 'pending'
+        "#,
+    )
+    .bind(outbox_id)
+    .bind(claim_token)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Claim a batch of pending legacy `relay_admin_outbox` rows using DB-level leases.
 ///
 /// Atomically sets `held_by`, `lease_expires_at`, and a fresh `outbox_claim_token`
 /// on up to `batch_size` rows whose lease is expired or unset AND whose
@@ -1625,22 +1634,6 @@ pub async fn claim_pending_outbox_batch(
         // skip it — no claim issued for that row.
     }
     Ok(records)
-}
-
-/// Fetch pending outbox records for a given action.
-pub async fn list_pending_outbox(pool: &PgPool, action_id: Uuid) -> Result<Vec<OutboxRecord>> {
-    let rows = sqlx::query(
-        r#"
-        SELECT id, action_id, task_type, payload, state, dedup_key, error_message, attempt_count, created_at
-        FROM relay_admin_outbox
-        WHERE action_id = $1 AND state = 'pending'
-        ORDER BY created_at ASC
-        "#,
-    )
-    .bind(action_id)
-    .fetch_all(pool)
-    .await?;
-    rows.into_iter().map(row_to_outbox).collect()
 }
 
 /// Claim a batch of stranded `relay_admin_actions` for the action recovery worker.
@@ -1758,6 +1751,7 @@ pub async fn deploy_kick_member(
         .await?;
     // Use a direct UPDATE to avoid the tenant ownership check in channel::remove_member.
     // This is the deployment-authority primitive: no actor role check.
+    // scope-lint: roster: a kick removes any active member, writers included
     let result = sqlx::query(
         r#"
         UPDATE channel_members
@@ -1975,22 +1969,6 @@ fn row_to_action(row: sqlx::postgres::PgRow) -> Result<AdminActionRecord> {
         enforcement_target_event_id: row.try_get("enforcement_target_event_id")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
-    })
-}
-
-fn row_to_outbox(row: sqlx::postgres::PgRow) -> Result<OutboxRecord> {
-    Ok(OutboxRecord {
-        id: row.try_get("id")?,
-        action_id: row.try_get("action_id")?,
-        task_type: row.try_get("task_type")?,
-        payload: row.try_get("payload")?,
-        state: row.try_get("state")?,
-        dedup_key: row.try_get("dedup_key")?,
-        error_message: row.try_get("error_message")?,
-        attempt_count: row.try_get("attempt_count").unwrap_or(0),
-        // For non-claim queries (e.g. list_pending_outbox), there is no claim token.
-        claim_token: Uuid::nil(),
-        created_at: row.try_get("created_at").unwrap_or_else(|_| Utc::now()),
     })
 }
 
@@ -2434,23 +2412,7 @@ impl crate::Db {
         get_action(&self.pool, action_id).await
     }
 
-    /// Enqueue an outbox artifact/notice delivery command.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "enqueue_admin_outbox", system = "postgresql")]
-    pub async fn enqueue_admin_outbox(
-        &self,
-        scope: Scope,
-        action_id: uuid::Uuid,
-        task_type: &str,
-        payload: serde_json::Value,
-        dedup_key: &str,
-    ) -> Result<()> {
-        scope.fleet_key()?;
-        enqueue_outbox(&self.pool, action_id, task_type, payload, dedup_key).await
-    }
-
-    /// Mark an outbox record as delivered, fenced by the claim token.
+    /// Mark a legacy outbox record as delivered, fenced by the claim token.
     /// Returns `true` if updated, `false` if ownership was already lost.
     ///
     /// Scope: [`Scope::Fleet`].
@@ -2465,7 +2427,7 @@ impl crate::Db {
         mark_outbox_delivered(&self.pool, outbox_id, claim_token).await
     }
 
-    /// Mark an outbox record as failed, fenced by the claim token.
+    /// Mark a legacy outbox record as failed, fenced by the claim token.
     /// Returns `true` if updated, `false` if ownership was already lost.
     ///
     /// Scope: [`Scope::Fleet`].
@@ -2481,7 +2443,23 @@ impl crate::Db {
         fail_outbox_row(&self.pool, outbox_id, claim_token, error).await
     }
 
-    /// Claim a batch of pending outbox rows for the given worker pod.
+    /// Give back a legacy outbox row claimed but not started, fenced by the
+    /// claim token, without spending an attempt. Returns `true` if released,
+    /// `false` if ownership was already lost.
+    ///
+    /// Scope: [`Scope::Fleet`].
+    #[datastore_span(name = "release_admin_outbox_row", system = "postgresql")]
+    pub async fn release_admin_outbox_row(
+        &self,
+        scope: Scope,
+        outbox_id: uuid::Uuid,
+        claim_token: uuid::Uuid,
+    ) -> Result<bool> {
+        scope.fleet_key()?;
+        release_outbox_row(&self.pool, outbox_id, claim_token).await
+    }
+
+    /// Claim a batch of pending legacy outbox rows for the given worker pod.
     ///
     /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "claim_pending_admin_outbox_batch", system = "postgresql")]
@@ -2494,19 +2472,6 @@ impl crate::Db {
     ) -> Result<Vec<OutboxRecord>> {
         scope.fleet_key()?;
         claim_pending_outbox_batch(&self.pool, worker_id, lease_until, batch_size).await
-    }
-
-    /// List pending outbox records for an action.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "list_pending_admin_outbox", system = "postgresql")]
-    pub async fn list_pending_admin_outbox(
-        &self,
-        scope: Scope,
-        action_id: uuid::Uuid,
-    ) -> Result<Vec<OutboxRecord>> {
-        scope.fleet_key()?;
-        list_pending_outbox(&self.pool, action_id).await
     }
 
     /// Deployment-authority kick: remove a member without requiring tenant owner/admin actor.
@@ -2559,6 +2524,36 @@ mod postgres_tests {
         let url =
             std::env::var("BUZZ_TEST_DATABASE_URL").unwrap_or_else(|_| TEST_DB_URL.to_string());
         PgPool::connect(&url).await.expect("connect to test DB")
+    }
+
+    /// A delivery queued in the generic outbox for an action.
+    #[derive(Debug)]
+    struct QueuedDelivery {
+        task_type: String,
+        channel_id: Uuid,
+        dedup_key: Option<String>,
+        payload: serde_json::Value,
+    }
+
+    /// The deliveries queued for `action_id`, oldest first.
+    async fn queued_deliveries(pool: &PgPool, action_id: Uuid) -> Result<Vec<QueuedDelivery>> {
+        let rows: Vec<(Uuid, Option<String>, serde_json::Value)> = sqlx::query_as(
+            "SELECT channel_id, dedup_key, payload FROM outbox \
+             WHERE kind = $1 AND payload->>'action_id' = $2 ORDER BY id",
+        )
+        .bind(ADMIN_DELIVERY_KIND)
+        .bind(action_id.to_string())
+        .fetch_all(pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(channel_id, dedup_key, payload)| QueuedDelivery {
+                task_type: payload["task_type"].as_str().unwrap_or_default().to_owned(),
+                channel_id,
+                dedup_key,
+                payload,
+            })
+            .collect())
     }
 
     async fn make_community(pool: &PgPool) -> Uuid {
@@ -2850,12 +2845,13 @@ mod postgres_tests {
         assert_eq!(row.as_deref(), Some("resolved"));
 
         // Outbox rows must exist in the finalization transaction (success-gated delivery).
-        let outbox_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM relay_admin_outbox WHERE action_id = $1")
-                .bind(action_id)
-                .fetch_one(&pool)
-                .await
-                .expect("count outbox");
+        let outbox_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM outbox WHERE kind = 'relay_admin' AND payload->>'action_id' = $1",
+        )
+        .bind(action_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("count outbox");
         assert!(outbox_count > 0, "finalize_success must create outbox rows");
     }
 
@@ -2934,9 +2930,9 @@ mod postgres_tests {
         let action_id = claimed.id;
 
         // Immediately after claim: NO outbox rows — delivery is success-gated.
-        let rows_at_claim = list_pending_outbox(&pool, action_id)
+        let rows_at_claim = queued_deliveries(&pool, action_id)
             .await
-            .expect("list_pending_outbox at claim");
+            .expect("queued_deliveries at claim");
         assert!(
             rows_at_claim.is_empty(),
             "claim must NOT insert outbox rows (success-gated); got: {rows_at_claim:?}"
@@ -2954,9 +2950,9 @@ mod postgres_tests {
         let finalized = do_finalize(&pool, action_id, community_id, report_id).await;
         assert!(finalized, "finalize_success must succeed");
 
-        let rows_after = list_pending_outbox(&pool, action_id)
+        let rows_after = queued_deliveries(&pool, action_id)
             .await
-            .expect("list_pending_outbox after finalize");
+            .expect("queued_deliveries after finalize");
         assert!(
             rows_after.iter().any(|r| r.task_type == "reporter_notice"),
             "finalize_success must create reporter_notice outbox row; got: {rows_after:?}"
@@ -2991,9 +2987,9 @@ mod postgres_tests {
         // do_finalize uses action "ban", target [1u8; 32], reason "test reason".
         assert!(do_finalize(&pool, action_id, community_id, report_id).await);
 
-        let rows = list_pending_outbox(&pool, action_id)
+        let rows = queued_deliveries(&pool, action_id)
             .await
-            .expect("list_pending_outbox");
+            .expect("queued_deliveries");
         let notice = rows
             .iter()
             .find(|r| r.task_type == "affected_user_notice")
@@ -3061,9 +3057,9 @@ mod postgres_tests {
         .expect("finalize_success");
         assert!(finalized);
 
-        let rows = list_pending_outbox(&pool, action_id)
+        let rows = queued_deliveries(&pool, action_id)
             .await
-            .expect("list_pending_outbox");
+            .expect("queued_deliveries");
         let notice = rows
             .iter()
             .find(|r| r.task_type == "affected_user_notice")
@@ -3124,9 +3120,9 @@ mod postgres_tests {
             .expect("finalize_success");
             assert!(finalized);
 
-            let rows = list_pending_outbox(&pool, action_id)
+            let rows = queued_deliveries(&pool, action_id)
                 .await
-                .expect("list_pending_outbox");
+                .expect("queued_deliveries");
             let notice = rows
                 .iter()
                 .find(|r| r.task_type == "affected_user_notice")
@@ -3188,9 +3184,9 @@ mod postgres_tests {
         .expect("finalize_success");
         assert!(finalized);
 
-        let rows = list_pending_outbox(&pool, action_id)
+        let rows = queued_deliveries(&pool, action_id)
             .await
-            .expect("list_pending_outbox");
+            .expect("queued_deliveries");
         assert!(
             rows.iter().any(|r| r.task_type == "reporter_notice"),
             "reporter notice must still be enqueued"
@@ -4777,5 +4773,139 @@ mod postgres_tests {
             "open",
             "auto-escalated report must return to open after reopen"
         );
+    }
+
+    /// Drive a claimed action to `mutation_committed`, then finalize it as
+    /// `verb` against a pubkey target in `channel_id`, with a target event.
+    async fn finalize_verb(
+        pool: &PgPool,
+        community_id: Uuid,
+        verb: &str,
+        channel_id: Uuid,
+        target_event: Option<&[u8]>,
+    ) -> Uuid {
+        let report_id = make_report(pool, community_id).await;
+        let claimed = match do_claim(pool, community_id, report_id, Uuid::new_v4()).await {
+            ClaimResult::Claimed(a) => a,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        let action_id = claimed.id;
+        begin_enforcing(pool, action_id)
+            .await
+            .expect("begin_enforcing");
+        commit_mutation_step(pool, action_id)
+            .await
+            .expect("commit_mutation_step");
+        let target = vec![1u8; 32];
+        let finalized = finalize_success(
+            pool,
+            action_id,
+            CommunityId::from_uuid(community_id),
+            Some(report_id),
+            "resolved",
+            &actor(),
+            verb,
+            Some(&target),
+            target_event,
+            Some(channel_id),
+            Some("Off-topic."),
+            None,
+        )
+        .await
+        .expect("finalize_success");
+        assert!(finalized, "finalize_success must succeed for {verb}");
+        action_id
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn finalize_queues_each_delivery_once_in_its_scope() {
+        let pool = setup_pool().await;
+        let community_id = make_community(&pool).await;
+        let channel_id = Uuid::new_v4();
+        let target_event = vec![9u8; 32];
+
+        for (verb, channel_task) in [("delete", "tombstone"), ("kick", "system_message")] {
+            let event = (verb == "delete").then_some(target_event.as_slice());
+            let action_id = finalize_verb(&pool, community_id, verb, channel_id, event).await;
+            let queued = queued_deliveries(&pool, action_id)
+                .await
+                .expect("queued_deliveries");
+
+            let mut tasks: Vec<&str> = queued.iter().map(|q| q.task_type.as_str()).collect();
+            tasks.sort_unstable();
+            let mut expected = vec![channel_task, "reporter_notice", "affected_user_notice"];
+            expected.sort_unstable();
+            assert_eq!(tasks, expected, "{verb}: one delivery per task type");
+
+            for delivery in &queued {
+                let want_channel = if delivery.task_type == channel_task {
+                    channel_id
+                } else {
+                    crate::HOME_CHANNEL_ID
+                };
+                assert_eq!(
+                    delivery.channel_id, want_channel,
+                    "{verb}: {} is queued in its own scope",
+                    delivery.task_type
+                );
+                assert_eq!(
+                    delivery.dedup_key.as_deref(),
+                    Some(format!("{}:{action_id}", delivery.task_type).as_str()),
+                );
+                assert_eq!(
+                    delivery.payload["action_id"].as_str(),
+                    Some(action_id.to_string().as_str())
+                );
+                assert_eq!(
+                    delivery.payload["community_id"].as_str(),
+                    Some(community_id.to_string().as_str())
+                );
+            }
+
+            // Queued as claimable pending work with the delivery attempt limit.
+            let (pending, max_attempts): (i64, i32) = sqlx::query_as(
+                "SELECT count(*) FILTER (WHERE state = 'pending' AND attempts = 0), \
+                        coalesce(min(max_attempts), 0) \
+                 FROM outbox WHERE kind = $1 AND payload->>'action_id' = $2",
+            )
+            .bind(ADMIN_DELIVERY_KIND)
+            .bind(action_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .expect("count pending");
+            assert_eq!(pending, 3, "{verb}");
+            assert_eq!(max_attempts, OUTBOX_MAX_ATTEMPTS, "{verb}");
+
+            // The legacy table gets no new rows.
+            let legacy: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM relay_admin_outbox WHERE action_id = $1")
+                    .bind(action_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count legacy outbox");
+            assert_eq!(legacy, 0, "{verb}: nothing is written to the old table");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_finalize_that_loses_its_fence_queues_nothing() {
+        let pool = setup_pool().await;
+        let community_id = make_community(&pool).await;
+        let report_id = make_report(&pool, community_id).await;
+        let claimed = match do_claim(&pool, community_id, report_id, Uuid::new_v4()).await {
+            ClaimResult::Claimed(a) => a,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+
+        // The action never reached `mutation_committed`, so finalization is
+        // refused and must leave no delivery behind.
+        let finalized = do_finalize(&pool, claimed.id, community_id, report_id).await;
+        assert!(!finalized, "finalize must be refused before the mutation");
+        let queued = queued_deliveries(&pool, claimed.id)
+            .await
+            .expect("queued_deliveries");
+        assert!(queued.is_empty(), "no deliveries queued: {queued:?}");
     }
 }

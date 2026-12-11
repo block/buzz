@@ -9,6 +9,7 @@ members = [
     "crates/buzz-webhook-gateway",
     "crates/buzz-db",
     "crates/buzz-migration-lint",
+    "crates/buzz-outbox",
     "crates/buzz-pubsub",
     "crates/buzz-auth",
     "crates/buzz-search",
@@ -90,7 +91,7 @@ thiserror = "2"
 anyhow    = "1"
 
 # Utilities
-uuid    = { version = "1", features = ["v4", "serde"] }
+uuid    = { version = "1", features = ["v4", "v7", "serde"] }
 chrono  = { version = "0.4", features = ["serde"] }
 httpdate = "1"
 
@@ -141,6 +142,7 @@ buzz-feature-flags = { path = "crates/buzz-feature-flags" }
 buzz-auth = { path = "crates/buzz-auth" }
 buzz-pubsub = { path = "crates/buzz-pubsub" }
 buzz-search = { path = "crates/buzz-search" }
+buzz-outbox = { path = "crates/buzz-outbox" }
 buzz-audit = { path = "crates/buzz-audit" }
 buzz-workflow = { path = "crates/buzz-workflow" }
 buzz-media = { path = "crates/buzz-media" }
