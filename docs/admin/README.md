@@ -202,6 +202,7 @@ Only the exact value `disabled` is accepted.
 | Writes (resolve, ban, timeout, delete, lift, feedback status) | signed, role-checked | refused (`403`) |
 | Staffing (`/operators`) | signed Operator | refused (`403`) |
 | Migration write limit (`/migration-write-limit`) | signed Operator | refused (`403`) |
+| Agent rate tiers (`/agents/:pubkey/rate-tier`) | signed Operator | refused (`403`) |
 
 **What disabled mode exposes**, in every community the relay hosts, to anyone
 who can send it an HTTP request:
@@ -318,6 +319,38 @@ have applied the update.
 Roll this relay version out to all replicas before relying on this control.
 Every importer version that should respond to the pause must emit the signed
 tag on each write.
+
+## Raise an agent's message rate limit
+
+Each agent identity has a message rate tier. The relay counts an agent's
+stored events per minute against its tier's limit:
+
+| Tier | Limit setting | Default |
+|---|---|---|
+| `standard` | `BUZZ_RATE_LIMIT_AGENT_STANDARD_MESSAGES_PER_MIN` | 120 |
+| `elevated` | `BUZZ_RATE_LIMIT_AGENT_ELEVATED_MESSAGES_PER_MIN` | 300 |
+| `platform` | `BUZZ_RATE_LIMIT_AGENT_PLATFORM_MESSAGES_PER_MIN` | 600 |
+
+Every agent starts at `standard`. Use
+`GET /api/admin/v1/agents/:pubkey/rate-tier` on the admin host to read an
+agent's tier. Set it with `PUT` and a body such as `{"tier": "elevated"}`. Both
+return `{"pubkey": "<hex>", "tier": "elevated", "messagesPerMinute": 300}`.
+Both require a NIP-98 signature from a relay Operator. Sign the exact PUT body
+with the NIP-98 payload tag. Setting `standard` removes the stored tier.
+
+A tier belongs to the agent's pubkey and applies in every community the
+deployment hosts. It applies to WebSocket `EVENT` writes and to scheduled
+sends at release. Each community still counts the agent's messages
+separately. The tier has no effect on human users. `POST /events` checks the
+per-pubkey API call limit, not the message limit, so a tier does not change it.
+
+The relay reads the tier on every agent message check, so a change applies to
+the next write on every replica without a restart. Tiers are stored in the Redis
+hash `buzz:ratelimit:agent_tiers`, keyed by lowercase pubkey hex. All replicas
+must use the same Redis database. Preserve that key across Redis restarts and
+failovers if tiers must survive them. If the hash is lost or the relay cannot
+read it, agents get the `standard` limit. GET and PUT return `503` for tier
+storage errors after authentication.
 
 ## Content Security Policy
 
@@ -560,6 +593,9 @@ rejection, before authentication).
   Returns `409` if the target is config-backed.
 - `DELETE /api/admin/v1/operators/:pubkey`
   Returns `409` if the target is config-backed.
+- `GET /api/admin/v1/agents/:pubkey/rate-tier`
+- `PUT /api/admin/v1/agents/:pubkey/rate-tier`
+  Body: `{"tier": "standard|elevated|platform"}`
 
 ### Backfill routes (Operator only)
 

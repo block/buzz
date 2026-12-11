@@ -100,16 +100,16 @@ pub struct RateLimitConfig {
     /// Maximum WebSocket events per second for human users. Default: 10.
     #[serde(default = "default_human_ws")]
     pub human_ws_events_per_sec: u64,
-    /// Maximum messages per minute for standard-tier agent tokens. Default: 120.
+    /// Maximum messages per minute for an agent in the standard tier, the
+    /// default for every agent. Default: 120.
     #[serde(default = "default_agent_std_msg")]
     pub agent_standard_messages_per_min: u64,
-    /// Maximum HTTP API calls per minute for standard-tier agent tokens. Default: 600.
-    #[serde(default = "default_agent_std_api")]
-    pub agent_standard_api_calls_per_min: u64,
-    /// Maximum messages per minute for elevated-tier agent tokens. Default: 300.
+    /// Maximum messages per minute for an agent an operator put in the
+    /// elevated tier. Default: 300.
     #[serde(default = "default_agent_elev_msg")]
     pub agent_elevated_messages_per_min: u64,
-    /// Maximum messages per minute for platform-tier agent tokens. Default: 600.
+    /// Maximum messages per minute for an agent an operator put in the
+    /// platform tier. Default: 600.
     #[serde(default = "default_agent_plat_msg")]
     pub agent_platform_messages_per_min: u64,
 }
@@ -129,9 +129,6 @@ fn default_human_ws() -> u64 {
 fn default_agent_std_msg() -> u64 {
     120
 }
-fn default_agent_std_api() -> u64 {
-    600
-}
 fn default_agent_elev_msg() -> u64 {
     300
 }
@@ -147,7 +144,6 @@ impl Default for RateLimitConfig {
             human_api_calls_per_min: default_human_api(),
             human_ws_events_per_sec: default_human_ws(),
             agent_standard_messages_per_min: default_agent_std_msg(),
-            agent_standard_api_calls_per_min: default_agent_std_api(),
             agent_elevated_messages_per_min: default_agent_elev_msg(),
             agent_platform_messages_per_min: default_agent_plat_msg(),
         }

@@ -689,6 +689,84 @@ async fn an_agents_schedule_is_sent_and_ends_with_its_owners_ban() {
     );
 }
 
+/// An agent's release meets the message limit of its rate tier.
+/// Mutation: release agents at the standard limit regardless of tier → RED
+/// (the elevated agent's schedule is never sent).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn an_agents_release_uses_its_rate_tier() {
+    use crate::admission::agent_tier::{self, AgentTier};
+
+    let mut b = bench().await;
+    let owner = std::mem::replace(&mut b.author, Keys::generate());
+    let (state, community) = (&b.f.state, b.f.tenant.community());
+    let (agent, owner) = (
+        b.author.public_key().to_bytes(),
+        owner.public_key().to_bytes(),
+    );
+    for user in [&agent, &owner] {
+        state
+            .db
+            .ensure_user(buzz_db::Scope::Home(community), user)
+            .await
+            .expect("user");
+    }
+    assert!(state
+        .db
+        .set_agent_owner(buzz_db::Scope::Home(community), &agent, &owner)
+        .await
+        .expect("set the owner"));
+    state
+        .db
+        .add_member(
+            buzz_db::Scope::Channel(community, b.channel),
+            &agent,
+            MemberRole::Member,
+            None,
+        )
+        .await
+        .expect("join");
+    state.invalidate_membership(&b.f.tenant, b.channel, &agent);
+
+    // Spend the standard agent allowance, which stays below the elevated one.
+    let limits = &state.auth.config().rate_limits;
+    assert!(limits.agent_standard_messages_per_min < limits.agent_elevated_messages_per_min);
+    while crate::admission::check_principal(
+        state.admission_rate_limiter.as_ref(),
+        &b.f.tenant,
+        &b.author.public_key(),
+        LimitType::Messages,
+        60,
+        limits.agent_standard_messages_per_min,
+    )
+    .await
+    .is_ok()
+    {}
+
+    let due = b.now + 3600;
+    let message = note(&b, b.channel, due, "from an elevated agent", &[]);
+    let address = schedule(&b, &message).await;
+    pass(state, due).await;
+    assert_eq!(outcome(&b, &address).await, None);
+
+    agent_tier::set(
+        &state.redis_pool,
+        &b.author.public_key(),
+        AgentTier::Elevated,
+    )
+    .await
+    .expect("raise the tier");
+    pass(state, due + 1).await;
+    assert_eq!(outcome(&b, &address).await, sent(&message));
+    agent_tier::set(
+        &state.redis_pool,
+        &b.author.public_key(),
+        AgentTier::Standard,
+    )
+    .await
+    .expect("reset the tier");
+}
+
 /// NIP-SL §Release: removing a direct member or an agent's stored owner from
 /// `relay_members`, or removing an author from `pubkey_allowlist`, ends the
 /// pending send as `failed/not_permitted` at release time instead of posting.
