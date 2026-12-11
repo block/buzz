@@ -24,6 +24,8 @@ pub enum ClientMessage {
         filters: Vec<Filter>,
         /// Optional per-filter composite cursor tiebreaks from raw extension fields.
         before_ids: Vec<Option<Vec<u8>>>,
+        /// Bounded client correlation metadata, retained separately from matching filters.
+        search_correlations: Vec<crate::search_correlation::SearchCorrelation>,
     },
     /// A REQ whose single filter is a NIP-AR sync (`"artifact":"current"`).
     /// An invalid sync filter is answered with `CLOSED`, so the parse error
@@ -177,6 +179,7 @@ impl ClientMessage {
                     sub_id,
                     filters,
                     before_ids,
+                    search_correlations: crate::search_correlation::parse(filter_values),
                 })
             }
             "COUNT" => {

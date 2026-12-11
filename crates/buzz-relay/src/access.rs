@@ -73,6 +73,7 @@ pub(crate) struct FilterSummary {
     until: Option<u64>,
     limit: Option<usize>,
     search: bool,
+    search_queries: Option<String>,
 }
 
 /// The value logged for a list dimension that some filter leaves open.
@@ -134,6 +135,7 @@ impl FilterSummary {
             until: bound(|f| f.until.map(|t| t.as_secs()), u64::max),
             limit: bound(|f| f.limit.map(|l| l as u64), u64::max).map(|l| l as usize),
             search: filters.iter().any(|f| f.search.is_some()),
+            search_queries: None,
         }
     }
 }
@@ -391,6 +393,17 @@ impl ReadLog {
         }
     }
 
+    /// Attach only validated identifiers when the operator explicitly opts in.
+    pub(crate) fn search_correlations(
+        &mut self,
+        enabled: bool,
+        values: &[crate::search_correlation::SearchCorrelation],
+    ) {
+        if self.summary.search {
+            self.summary.search_queries = crate::search_correlation::encode(enabled, values);
+        }
+    }
+
     /// Refused before any stored event was read.
     pub(crate) fn deny(&mut self, reason: &'static str) {
         self.outcome = ReadOutcome::Denied(reason);
@@ -476,6 +489,7 @@ impl Drop for ReadLog {
             until = s.until,
             limit = s.limit,
             search = s.search,
+            search_queries = s.search_queries.as_deref(),
             outcome,
             reason,
             events_queued,
@@ -1280,6 +1294,18 @@ impl AccessSlot {
         }
     }
 
+    /// HTTP `/query` keeps the same opt-in metadata as WebSocket REQ. Capture
+    /// from raw filters because nostr parsing intentionally drops these keys.
+    pub(crate) fn search_correlations(&self, enabled: bool, raw: &[serde_json::Value]) {
+        if !enabled {
+            return;
+        }
+        if let Some(summary) = self.note().summary.as_mut().filter(|s| s.search) {
+            summary.search_queries =
+                crate::search_correlation::encode(true, &crate::search_correlation::parse(raw));
+        }
+    }
+
     pub(crate) fn detail(&self, detail: Detail) {
         self.note().detail = detail;
     }
@@ -1462,6 +1488,7 @@ impl Drop for HttpLine {
             until = s.and_then(|s| s.until),
             limit = s.and_then(|s| s.limit),
             search = s.map(|s| s.search),
+            search_queries = s.and_then(|s| s.search_queries.as_deref()),
             "access"
         );
     }
@@ -1902,38 +1929,82 @@ pub(crate) mod tests {
     #[test]
     fn req_line_records_search_use_but_never_the_search_text() {
         let needle = "zebra-crossing-7f3a";
-        let filters = [filter(serde_json::json!({"kinds": [9], "search": needle}))];
-        let ((), out) = capture(|| {
-            let mut log = ReadLog {
-                event: "req",
-                conn_id: Uuid::nil(),
-                community: CommunityId::from_uuid(Uuid::nil()),
-                pubkey: Some(PK_A.to_owned()),
-                sub_id: "sub".to_owned(),
-                summary: FilterSummary::new(&filters),
-                outcome: ReadOutcome::Aborted,
-                results: 0,
-                budget: None,
-                started: std::time::Instant::now(),
-            };
-            for _ in 0..3 {
-                log.queued_one();
+        let id = "11111111-2222-4333-8444-555555555555";
+        let raw_filters =
+            [serde_json::json!({"kinds": [9], "search": needle, "query_id": id, "attempt": 2})];
+        let frame = serde_json::json!(["REQ", "sub", raw_filters[0]]).to_string();
+        let crate::protocol::ClientMessage::Req {
+            filters,
+            search_correlations,
+            ..
+        } = crate::protocol::ClientMessage::parse(&frame).unwrap()
+        else {
+            panic!("REQ");
+        };
+        // nostr drops the unknown fields, but the raw-sidecar preserves them.
+        assert!(serde_json::to_value(&filters[0])
+            .unwrap()
+            .get("query_id")
+            .is_none());
+        for enabled in [false, true] {
+            let ((), out) = capture(|| {
+                let mut log = ReadLog {
+                    event: "req",
+                    conn_id: Uuid::nil(),
+                    community: CommunityId::from_uuid(Uuid::nil()),
+                    pubkey: Some(PK_A.to_owned()),
+                    sub_id: "sub".to_owned(),
+                    summary: FilterSummary::new(&filters),
+                    outcome: ReadOutcome::Aborted,
+                    results: 0,
+                    budget: None,
+                    started: std::time::Instant::now(),
+                };
+                log.search_correlations(enabled, &search_correlations);
+                for _ in 0..3 {
+                    log.queued_one();
+                }
+                log.served();
+            });
+            let raw = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+            assert!(!raw.contains(needle), "search text leaked: {raw}");
+            let lines = out.lines();
+            assert_eq!(lines.len(), 1);
+            let line = &lines[0];
+            assert_eq!(line["event"], "req");
+            assert_eq!(line["search"], true);
+            assert_eq!(line["outcome"], "served");
+            assert_eq!(line["events_queued"], 3);
+            assert_eq!(line["pubkey"], PK_A);
+            assert_eq!(line["kinds"], "9");
+            assert!(line.get("since").is_none() && line.get("reason").is_none());
+            assert!(line.get("count").is_none());
+            assert_eq!(line.get("search_queries").is_some(), enabled);
+            if enabled {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(
+                        line["search_queries"].as_str().unwrap()
+                    )
+                    .unwrap(),
+                    serde_json::json!([{"filter":0,"query_id":id,"attempt":2}])
+                );
             }
-            log.served();
-        });
-        let raw = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
-        assert!(!raw.contains(needle), "search text leaked: {raw}");
-        let lines = out.lines();
-        assert_eq!(lines.len(), 1);
-        let line = &lines[0];
-        assert_eq!(line["event"], "req");
-        assert_eq!(line["search"], true);
-        assert_eq!(line["outcome"], "served");
-        assert_eq!(line["events_queued"], 3);
-        assert_eq!(line["pubkey"], PK_A);
-        assert_eq!(line["kinds"], "9");
-        assert!(line.get("since").is_none() && line.get("reason").is_none());
-        assert!(line.get("count").is_none());
+            let ((), http) = capture(|| {
+                let slot = AccessSlot::default();
+                slot.read(&filters);
+                slot.search_correlations(enabled, &raw_filters);
+                slot.emit("/query", 200);
+            });
+            let http_lines = http.lines();
+            assert_eq!(http_lines.len(), 1);
+            assert_eq!(http_lines[0].get("search_queries").is_some(), enabled);
+            assert!(!String::from_utf8(http.0.lock().unwrap().clone())
+                .unwrap()
+                .contains(needle));
+            if enabled {
+                assert_eq!(http_lines[0]["search_queries"], line["search_queries"]);
+            }
+        }
     }
 
     #[test]

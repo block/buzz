@@ -1948,6 +1948,9 @@ async fn query_member_events(
         .collect::<Result<_, _>>()
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
     caller.read(&filters);
+    caller
+        .slot
+        .search_correlations(state.config.log_search_correlation, &raw_filters);
     crate::handlers::req::extract_channel_ids_from_filters_limited(&filters)
         .map_err(|()| api_error(StatusCode::BAD_REQUEST, "too many explicit channels"))?;
 
@@ -3764,6 +3767,51 @@ pub(crate) mod postgres_tests {
             buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4()),
             host,
         )
+    }
+
+    #[test]
+    fn search_correlation_reaches_http_query_access_without_changing_admission() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let base = rt.block_on(crate::state::tests::test_state());
+        let id = "11111111-2222-4333-8444-555555555555";
+        // P-gated read refuses before storage; the parsed request is still logged.
+        let body = serde_json::to_vec(&serde_json::json!([{"kinds":[1059], "search":"private needle", "query_id":id,"attempt":2}])).unwrap();
+        for enabled in [false, true] {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.log_search_correlation = enabled;
+            state.config = Arc::new(config);
+            let caller = ProvenCaller {
+                pubkey: Keys::generate().public_key(),
+                event_id_bytes: fresh_nip98_event_id_bytes(),
+                signed_at: None,
+                token_owner: None,
+                issuer: None,
+                deferred_nip_fi_inputs: None,
+                slot: AccessSlot::default(),
+                admitted_agent: None,
+            };
+            let ((), out) = crate::access::tests::capture(|| {
+                let response = rt.block_on(query_member_events(
+                    &Arc::new(state),
+                    &fresh_tenant("search.example"),
+                    &body,
+                    &caller,
+                ));
+                assert_eq!(response.unwrap_err().0, StatusCode::FORBIDDEN);
+                caller.slot.emit("/query", 403);
+            });
+            let lines = out.lines();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0].get("search_queries").is_some(), enabled);
+            if enabled {
+                assert!(lines[0]["search_queries"].as_str().unwrap().contains(id));
+            }
+            assert!(!out.raw().contains("private needle"));
+        }
     }
 
     /// An artifact read's summary survives a WARN-only filter on a failed

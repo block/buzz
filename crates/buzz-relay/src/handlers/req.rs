@@ -67,7 +67,7 @@ pub async fn handle_req(
     let Ok(owner) = super::close::admit(&sub_id, &conn).await else {
         return;
     };
-    handle_admitted_req(sub_id, owner, filters, before_ids, conn, state).await;
+    handle_admitted_req(sub_id, owner, filters, before_ids, Vec::new(), conn, state).await;
 }
 
 /// Handle a REQ message: register the subscription, deliver historical events, then send EOSE.
@@ -81,10 +81,12 @@ pub async fn handle_admitted_req(
     owner: u64,
     filters: Vec<Filter>,
     before_ids: Vec<Option<Vec<u8>>>,
+    search_correlations: Vec<crate::search_correlation::SearchCorrelation>,
     conn: Arc<ConnectionState>,
     state: Arc<AppState>,
 ) {
     let mut access = crate::access::ReadLog::req(&conn, &sub_id, &filters);
+    access.search_correlations(state.config.log_search_correlation, &search_correlations);
     let (conn_id, pubkey, token_channel_ids) = {
         match conn.auth_state_snapshot() {
             AuthState::Authenticated(ctx) => {
@@ -2578,6 +2580,57 @@ mod tests {
         // No pin at all: every channel in the community.
         let query = EventQuery::for_community(community);
         assert_eq!(query.scope(), buzz_db::Scope::Community(community));
+    }
+
+    #[test]
+    fn search_correlation_reaches_the_admitted_req_access_line_only_when_enabled() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let base = rt.block_on(crate::state::tests::test_state());
+        let id = "11111111-2222-4333-8444-555555555555";
+        let raw = serde_json::json!(["REQ", "search", {"kinds":[9],"search":"private needle", "query_id":id,"attempt":2}]).to_string();
+        for enabled in [false, true] {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.log_search_correlation = enabled;
+            state.config = Arc::new(config);
+            let (conn, _rx) = lifecycle_conn();
+            let conn = Arc::new(conn);
+            let owner = rt
+                .block_on(super::super::close::admit("search", &conn))
+                .unwrap();
+            let crate::protocol::ClientMessage::Req {
+                sub_id,
+                filters,
+                before_ids,
+                search_correlations,
+            } = crate::protocol::ClientMessage::parse(&raw).unwrap()
+            else {
+                panic!("REQ");
+            };
+            let ((), out) = crate::access::tests::capture(|| {
+                rt.block_on(handle_admitted_req(
+                    sub_id,
+                    owner,
+                    filters,
+                    before_ids,
+                    search_correlations,
+                    conn,
+                    Arc::new(state),
+                ));
+            });
+            let lines = out.lines();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0]["event"], "req");
+            assert_eq!(lines[0]["outcome"], "denied");
+            assert_eq!(lines[0].get("search_queries").is_some(), enabled);
+            if enabled {
+                assert!(lines[0]["search_queries"].as_str().unwrap().contains(id));
+            }
+            assert!(!out.raw().contains("private needle"));
+        }
     }
 
     fn lifecycle_conn() -> (
