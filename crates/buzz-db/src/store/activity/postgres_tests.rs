@@ -906,6 +906,42 @@ async fn activity_pages_cover_every_row_once_in_order() {
     assert!(named.totals.is_none());
 }
 
+/// Mentions in the home, stored with either channel-less form, take no part
+/// of a scan's budget: the unread total and the feed still reach the
+/// channel mention behind a full scan of them.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_mention_scans_skip_home_mentions() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let ping = f.event(&f.other, 9, "ping", 20, vec![f.tag_me()]);
+    f.store(&ping, f.channel, Some((&root, false))).await;
+    for home in [None, Some(crate::HOME_CHANNEL_ID)] {
+        sqlx::query(
+            "INSERT INTO event_mentions (community_id, pubkey_hex, event_id, event_created_at, \
+                channel_id, event_kind, received_at) \
+             SELECT $1, $2, sha256((n::text || $3::text)::bytea), now(), $4, 9, \
+                now() + n * interval '1 microsecond' \
+             FROM generate_series(1, $5) AS n",
+        )
+        .bind(f.community.as_uuid())
+        .bind(f.me.public_key().to_hex())
+        .bind(home.is_some().to_string())
+        .bind(home)
+        .bind(MENTION_SCAN)
+        .execute(&f.pool)
+        .await
+        .expect("add home mentions");
+    }
+    let totals = f.list().await.totals.expect("totals");
+    assert_eq!(totals.mention, 1);
+    let feed = f.mentions(None, 2, false).await;
+    let ids: Vec<&str> = feed.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, [ping.id.to_hex().as_str()]);
+    assert!(feed.next.is_none());
+}
+
 /// A `since` read returns what changed after its marker, and what left.
 #[tokio::test]
 #[ignore = "requires Postgres"]

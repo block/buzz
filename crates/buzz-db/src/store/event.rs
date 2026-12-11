@@ -73,7 +73,8 @@ pub struct EventQuery {
     /// `created_at < until OR (created_at = until AND id > before_id)`.
     /// When set, `until` must also be set.
     pub before_id: Option<Vec<u8>>,
-    /// When true, restricts results to global events (`channel_id IS NULL`).
+    /// When true, restricts results to global events: `channel_id` NULL or
+    /// [`HOME_CHANNEL_ID`](crate::HOME_CHANNEL_ID).
     /// Use for endpoints that serve non-channel data (e.g. kind:1 notes) to
     /// defensively prevent leaking channel-scoped events if the ingest
     /// invariant (`is_global_only_kind`) ever changes.
@@ -852,7 +853,8 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         qb.push(format!(" AND {col_prefix}channel_id = "))
             .push_bind(ch);
     } else if q.global_only {
-        qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
+        qb.push(" AND ")
+            .push(crate::channel_less_sql(&format!("{col_prefix}channel_id")));
     }
 
     if let Some(ks) = q.kinds.as_deref().filter(|k| !k.is_empty()) {
@@ -1501,7 +1503,8 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
     };
     if ch_ids.is_empty() {
         if q.channel_ids_include_global {
-            qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
+            qb.push(" AND ")
+                .push(crate::channel_less_sql(&format!("{col_prefix}channel_id")));
         } else {
             qb.push(" AND FALSE");
         }
@@ -1509,7 +1512,8 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
     }
     qb.push(" AND (");
     if q.channel_ids_include_global {
-        qb.push(format!("{col_prefix}channel_id IS NULL OR "));
+        qb.push(crate::channel_less_sql(&format!("{col_prefix}channel_id")))
+            .push(" OR ");
     }
     qb.push(format!("{col_prefix}channel_id = ANY("))
         .push_bind(ch_ids.clone())
@@ -1599,7 +1603,7 @@ pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<S
     let sig_bytes: Vec<u8> = row.try_get("sig")?;
     let received_at: DateTime<Utc> = row.try_get("received_at")?;
 
-    let channel_id: Option<Uuid> = row.try_get("channel_id")?;
+    let channel_id = crate::channel_from_db(row.try_get("channel_id")?);
 
     // kind is stored as i32 (Postgres INT) but Nostr uses u16. Values > 65535 are corrupt.
     let kind_u16 = u16::try_from(kind_i32)
@@ -1735,7 +1739,8 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
         qb.push(format!(" AND {col_prefix}channel_id = "))
             .push_bind(ch);
     } else if q.global_only {
-        qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
+        qb.push(" AND ")
+            .push(crate::channel_less_sql(&format!("{col_prefix}channel_id")));
     }
 
     push_channel_scope(&mut qb, col_prefix, q);
@@ -2014,7 +2019,7 @@ pub(crate) async fn live_event_exists(
     Ok(row.is_some())
 }
 
-/// Fetches the latest global (non-channel, `channel_id IS NULL`) replaceable event
+/// Fetches the latest global (channel-less) replaceable event
 /// for a (kind, pubkey) pair.
 ///
 /// Uses canonical NIP-16 ordering: `created_at DESC, id ASC LIMIT 1`.
@@ -2034,7 +2039,9 @@ pub async fn get_latest_global_replaceable(
     let row = sqlx::query(
         "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
          FROM events \
-         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id IS NULL AND deleted_at IS NULL \
+         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
+           AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) \
+           AND deleted_at IS NULL \
          ORDER BY created_at DESC, id ASC \
          LIMIT 1",
     )

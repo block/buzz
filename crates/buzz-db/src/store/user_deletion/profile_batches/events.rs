@@ -174,7 +174,7 @@ pub(super) async fn select(
             _ => false,
         };
         if selected {
-            if row.try_get::<Option<Uuid>, _>("channel_id")?.is_some() {
+            if crate::channel_from_db(row.try_get("channel_id")?).is_some() {
                 return Err(invalid("channel-bearing profile requires content cleanup"));
             }
             if let Some(new_snapshot) = &snapshot {
