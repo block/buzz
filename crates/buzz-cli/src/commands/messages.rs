@@ -3029,6 +3029,7 @@ mod tests {
         let keys: Vec<(&str, Keys)> = [
             "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R",
             "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF", "AG", "AH",
+            "AI", "AJ", "AK",
         ]
         .into_iter()
         .map(|k| (k, Keys::generate()))
@@ -3062,6 +3063,7 @@ mod tests {
         let members: Vec<String> = [
             "A", "B", "C", "D", "E", "F", "H", "I", "J", "K", "L", "M", "N", "P", "Q", "R", "S",
             "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF", "AG", "AH",
+            "AI", "AJ", "AK",
         ]
         .map(hex)
         .to_vec();
@@ -3071,6 +3073,9 @@ mod tests {
             signed(&authority, 39002, "", member_tags),
             hidden_kind0("AG", "Aquill-Bot X Jr"),
             hidden_kind0("AH", "aquill sr"),
+            hidden_kind0("AI", "aquill, ops"),
+            hidden_kind0("AJ", "aquill/team"),
+            hidden_kind0("AK", "aquill jr"),
             verified_profile(&authority, &hex("AF"), "aquill-b", "Aquill-Bot X"),
             kind0("A", "Ada"),
             kind0("B", "Ada Quill"),
@@ -3214,6 +3219,9 @@ mod tests {
             // A search can miss a qualified namesake or a longer name, so
             // only a clean verified username is read from its results.
             ("@aquill sr ({AH})", &[], Ok(&["AH"])),
+            ("hi @aquill, ops ({AI})", &[], Ok(&["AI"])),
+            ("hi @aquill/team ({AJ})", &[], Ok(&["AJ"])),
+            ("hi @AQUILL JR ({AK})", &[], Ok(&["AK"])),
             ("@Aquill-Bot X Jr hi", &[], Err("@Aquill-Bot X Jr ({AG})")),
             ("see @aquill.dev nostr:{npub C}", &["C"], Ok(&["C"])),
             (
