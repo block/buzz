@@ -234,14 +234,10 @@ async fn owner_removal_waits_for_a_concurrent_owner_change() {
         .await
         .unwrap();
 
-    // An owner change in flight: it takes shared admission and the community
-    // row, and demotes the only other owner, but has not committed yet.
+    // An owner change in flight: it takes the community row, and demotes the only other owner, but has not committed yet.
     let mut holder = f.pool.begin().await.unwrap();
     let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *holder)
-        .await
-        .unwrap();
-    crate::deletion::lock_community_deletion_shared(&mut holder, CommunityId::from_uuid(community))
         .await
         .unwrap();
     sqlx::query("SELECT 1 FROM communities WHERE id=$1 FOR NO KEY UPDATE")
