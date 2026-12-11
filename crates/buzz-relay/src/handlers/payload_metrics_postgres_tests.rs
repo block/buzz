@@ -39,7 +39,11 @@ async fn an_accepted_event_records_its_payload_bytes_and_a_refused_one_does_not(
     let agent_bytes = agent.public_key().to_bytes();
     let owner_bytes = author.public_key().to_bytes();
     for user in [&agent_bytes, &owner_bytes] {
-        state.db.ensure_user(scope.clone(), user).await.expect("user");
+        state
+            .db
+            .ensure_user(scope.clone(), user)
+            .await
+            .expect("user");
     }
     assert!(state
         .db
