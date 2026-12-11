@@ -110,6 +110,9 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "archived_identities",
     "artifact_heads",
     "artifact_revisions",
+    "artifact_source_bindings",
+    "artifact_source_operations",
+    "artifact_source_scopes",
     "audit_log",
     "channel_heads",
     "channel_members",
@@ -239,6 +242,9 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "push_match_queue",
     "push_leases",
     "relay_invites",
+    "artifact_source_bindings",
+    "artifact_source_operations",
+    "artifact_source_scopes",
     "artifact_heads",
     "artifact_revisions",
     "events",
@@ -5417,6 +5423,117 @@ pub(crate) mod postgres_tests {
         }
         let store = db.deletion_store();
         (db, store)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn artifact_source_writes_are_fenced_and_purged() {
+        check_artifact_source_deletion().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn migration_schema_artifact_source_writes_are_fenced_and_purged() {
+        check_artifact_source_deletion().await;
+    }
+
+    async fn check_artifact_source_deletion() {
+        use crate::artifact_source::{Reservation, SourceCommand, SourceScope};
+        use buzz_core::artifact_source::Mode;
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let scope = SourceScope {
+            community: request.community_id,
+            owner: nostr::Keys::generate().public_key(),
+            channel: Uuid::new_v4(),
+            id: Uuid::new_v4(),
+            epoch: Some(Uuid::new_v4()),
+        };
+        seed_source_admission(&db, scope).await;
+        let reserve = SourceCommand::Reserve(Reservation {
+            operation: Uuid::new_v4(),
+            resource: vec![2; 32],
+            mode: Mode::Dispatch,
+            proof: None,
+        });
+        store.approve(request.id, "approver", None).await.unwrap();
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .unwrap()
+            .unwrap();
+        store.begin_quiescing(&claim.lease).await.unwrap();
+        assert!(matches!(
+            db.artifact_source_command(scope, reserve).await,
+            Err(DbError::AccessDenied(_))
+        ));
+        let generation = store.fence(&claim.lease).await.unwrap();
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .unwrap();
+        store.mark_drained(&token).await.unwrap();
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .unwrap();
+        let purged = store.purge_postgres(&token).await.unwrap();
+        assert_eq!(purged.get("artifact_source_bindings"), Some(&1));
+        assert_eq!(purged.get("artifact_source_operations"), Some(&1));
+        assert_eq!(purged.get("artifact_source_scopes"), Some(&1));
+    }
+
+    async fn seed_source_admission(db: &Db, scope: crate::artifact_source::SourceScope) {
+        use crate::artifact_source::{Reservation, SourceCommand};
+        use buzz_core::artifact_source::Mode;
+        sqlx::query(
+            "INSERT INTO channels (community_id,id,name,visibility,created_by)
+             VALUES ($1,$2,'Example','open',$3)",
+        )
+        .bind(scope.community.as_uuid())
+        .bind(scope.channel)
+        .bind(scope.owner.as_bytes())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(db
+            .artifact_source_command(
+                scope,
+                SourceCommand::Enroll {
+                    namespace: "example.integration".into(),
+                    artifact_type: "example.item".into(),
+                }
+            )
+            .await
+            .unwrap());
+        let reserve = {
+            SourceCommand::Reserve(Reservation {
+                operation: Uuid::new_v4(),
+                resource: vec![1; 32],
+                mode: Mode::Dispatch,
+                proof: None,
+            })
+        };
+        assert!(db.artifact_source_command(scope, reserve).await.unwrap());
+        sqlx::query(
+            "INSERT INTO artifact_source_bindings
+             (community_id,artifact_id,event_id,scope_id,resource,source,worker,route_channel,archived)
+             VALUES ($1,$2,$3,$4,$5,'example',$6,$7,false)",
+        )
+        .bind(scope.community.as_uuid())
+        .bind(Uuid::new_v4())
+        .bind(vec![0_u8; 32])
+        .bind(scope.id)
+        .bind(vec![1_u8; 32])
+        .bind(scope.owner.as_bytes())
+        .bind(scope.channel)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     }
 
     /// The deletion lists name every table with a `community_id` column.

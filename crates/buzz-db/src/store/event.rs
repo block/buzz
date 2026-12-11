@@ -4222,10 +4222,13 @@ mod scope_rejection_tests {
         let err = db
             .accept_artifact(
                 Scope::Channel(community, Uuid::new_v4()),
-                &event,
-                &env,
-                None,
-                &keys,
+                crate::artifact::ArtifactWrite {
+                    event: &event,
+                    envelope: &env,
+                    authorized_source: None,
+                    relay_keys: &keys,
+                    source_epoch: None,
+                },
             )
             .await
             .expect_err("a scope for another channel is not the artifact home");

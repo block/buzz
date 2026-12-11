@@ -649,7 +649,8 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         | buzz_core::kind::KIND_GIT_EVIDENCE
         | buzz_core::kind::KIND_GIT_GRANT => Ok(Scope::ReposWrite),
         KIND_PROFILE => Ok(Scope::UsersWrite),
-        KIND_TEXT_NOTE | KIND_LONG_FORM | buzz_core::kind::KIND_ARTIFACT => Ok(Scope::MessagesWrite),
+        KIND_TEXT_NOTE | KIND_LONG_FORM | buzz_core::kind::KIND_ARTIFACT
+        | buzz_core::kind::KIND_ARTIFACT_SOURCE => Ok(Scope::MessagesWrite),
         KIND_CONTACT_LIST | KIND_READ_STATE | KIND_USER_STATUS | KIND_AGENT_ENGRAM
         | KIND_EVENT_REMINDER | KIND_PERSONA | KIND_TEAM | KIND_MANAGED_AGENT
         | KIND_PRIVATE_MANAGED_AGENT | KIND_TEAM_CATALOG | super::push_lease::KIND_PUSH_LEASE
@@ -3195,6 +3196,10 @@ async fn ingest_event_in_mode(
     // Ban / timeout write-block. Runs before every kind-specific branch below
     // (commands, feedback, reports, moderation) so no write returns ahead of it.
     enforce_write_restriction(state, tenant, kind_u32, auth.pubkey()).await?;
+
+    if kind_u32 == buzz_core::kind::KIND_ARTIFACT_SOURCE {
+        return super::artifact_source::accept(state, tenant, &event, &auth).await;
+    }
 
     let migration_write = matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
         && crate::admission::migration::is_labeled(&event);
@@ -8231,10 +8236,13 @@ mod postgres_tests {
                 .db
                 .accept_artifact(
                     buzz_db::Scope::Channel(community, env.home),
-                    &create,
-                    &env,
-                    None,
-                    &healthy.relay_keypair,
+                    buzz_db::artifact::ArtifactWrite {
+                        event: &create,
+                        envelope: &env,
+                        authorized_source: None,
+                        relay_keys: &healthy.relay_keypair,
+                        source_epoch: None,
+                    },
                 )
                 .await
                 .map_err(db_err)?;

@@ -29,6 +29,20 @@ pub enum ArtifactOutcome {
 /// outside every channel the sender was authorized for.
 pub const HEAD_UNAVAILABLE: &str = "artifact head unavailable";
 
+/// A signed revision and the relay authorization for its write.
+pub struct ArtifactWrite<'a> {
+    /// Signed artifact event.
+    pub event: &'a Event,
+    /// Validated envelope from the event.
+    pub envelope: &'a ArtifactEnvelope,
+    /// Source channel authorized for a move.
+    pub authorized_source: Option<Uuid>,
+    /// Relay keys for move markers and encrypted source declarations.
+    pub relay_keys: &'a Keys,
+    /// Relay's current source admission epoch, if enabled.
+    pub source_epoch: Option<Uuid>,
+}
+
 fn invalid(message: &str) -> DbError {
     DbError::InvalidData(message.into())
 }
@@ -107,11 +121,15 @@ impl Db {
     pub async fn accept_artifact(
         &self,
         scope: Scope,
-        event: &Event,
-        env: &ArtifactEnvelope,
-        authorized_source: Option<Uuid>,
-        relay_keys: &Keys,
+        write: ArtifactWrite<'_>,
     ) -> Result<ArtifactOutcome> {
+        let ArtifactWrite {
+            event,
+            envelope: env,
+            authorized_source,
+            relay_keys,
+            ..
+        } = write;
         let (community, home) = scope.channel_key()?;
         if home != env.home {
             return Err(invalid("artifact scope is not the artifact home channel"));
@@ -199,6 +217,9 @@ impl Db {
                     ));
                 }
             }
+        }
+        if let Some(rejected) = super::artifact_source::check_revision(&mut tx, &write).await? {
+            return Ok(rejected);
         }
         sqlx::query(
             "INSERT INTO artifact_revisions (community_id,event_id,artifact_id,source_channel_id,modified_at) VALUES ($1,$2,$3,$4,clock_timestamp())",
