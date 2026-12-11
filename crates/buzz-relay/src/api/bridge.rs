@@ -1338,6 +1338,17 @@ fn reject_code(msg: &str) -> &'static str {
         .unwrap_or("rejected")
 }
 
+/// HTTP status for an ingest rejection with prefix code `reason`: a
+/// `rate-limited:` rejection is 429, so clients back off and retry instead of
+/// treating the event as malformed; every other rejection is 400.
+fn rejected_status(reason: &str) -> StatusCode {
+    if reason == "rate-limited" {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
 /// Submit a signed Nostr event via HTTP bridge (NIP-98 auth).
 #[allow(clippy::result_large_err)] // Response is the natural error type for axum handlers
 pub async fn submit_event(
@@ -1700,7 +1711,7 @@ async fn submit_event_authed(
             SubmitOutcome::Rejected {
                 kind: kind_u32,
                 reason,
-                response: api_error(StatusCode::BAD_REQUEST, &msg),
+                response: api_error(rejected_status(reason), &msg),
             }
         }
         Err(IngestError::CanvasConflict(msg)) => {
@@ -5247,6 +5258,19 @@ pub(crate) mod postgres_tests {
         );
         assert_eq!(reject_code("SECRET: invalid"), "rejected");
         assert_eq!(reject_code("no prefix SECRET"), "rejected");
+    }
+
+    #[test]
+    fn rate_limited_rejection_is_429_and_others_stay_400() {
+        let rate_limited = reject_code("rate-limited: observer frame rate exceeded");
+        assert_eq!(rejected_status(rate_limited), StatusCode::TOO_MANY_REQUESTS);
+        for msg in [
+            "invalid: observer frame too large",
+            "restricted: no",
+            "SECRET",
+        ] {
+            assert_eq!(rejected_status(reject_code(msg)), StatusCode::BAD_REQUEST);
+        }
     }
 
     // ──────────────────────────────────────────────────────────────────────────
