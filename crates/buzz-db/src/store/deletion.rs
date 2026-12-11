@@ -4794,6 +4794,57 @@ fn bound_text(input: &str, max: usize) -> String {
     input[..end].to_owned()
 }
 
+/// Test fixture: take the existing community `host` to `quiescing` through the
+/// store, as an executor does, with an empty frozen inventory. The request is
+/// left at the stage `abort` accepts.
+#[cfg(test)]
+pub(crate) async fn quiesce_community_for_test(db: &Db, host: &str) -> DeletionRequest {
+    let store = db.deletion_store();
+    let submitted = store
+        .submit(Some(host), "test-operator", Some("test deletion"), None)
+        .await
+        .expect("submit");
+    let empty = |prefix: String| PrefixManifest {
+        prefix,
+        object_count: 0,
+        total_bytes: 0,
+        keys_digest: KeyStreamDigest::new().finish().0,
+    };
+    let community = submitted.community_id;
+    let inventory = FrozenInventory {
+        schema: store
+            .inventory_schema(community)
+            .await
+            .expect("schema inventory"),
+        storage: StorageManifest {
+            version: 4,
+            prefixes: vec![
+                empty(format!("_meta/{community}/")),
+                empty(format!("_uploads/{community}/")),
+                empty(format!("repos/{community}/")),
+            ],
+        },
+    };
+    let request = store
+        .freeze_inventory(submitted.id, &inventory)
+        .await
+        .expect("freeze inventory");
+    store
+        .approve(request.id, "test-approver", None)
+        .await
+        .expect("approve");
+    let claim = store
+        .claim_specific(request.id, "test-executor", DEFAULT_LEASE_DURATION)
+        .await
+        .expect("claim")
+        .expect("won claim");
+    store
+        .begin_quiescing(&claim.lease)
+        .await
+        .expect("begin quiescing");
+    claim.request
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10428,8 +10479,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     async fn seed_relay_admin_rows(db: &Db, community: Uuid) -> [Uuid; 2] {
         let report_id: Uuid = sqlx::query_scalar(
             "INSERT INTO moderation_reports \
-             (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type) \
-             VALUES ($1, $2, $3, 'pubkey', $4, 'spam') RETURNING id",
+             (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type, channel_id) \
+             VALUES ($1, $2, $3, 'pubkey', $4, 'spam', '00000000-0000-0000-0000-000000000000'::uuid) RETURNING id",
         )
         .bind(community)
         .bind(Uuid::new_v4().as_bytes().repeat(2))
