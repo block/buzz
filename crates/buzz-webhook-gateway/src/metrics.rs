@@ -62,8 +62,18 @@ pub enum QueueStage {
 /// attempt settled it or put it back in the queue. The gateway keeps no
 /// queue-depth gauge, so this is the backlog signal: when the relay throttles
 /// an integration, the ages of its retries climb toward the retry budget.
-/// Callers record only outcomes the store applied: an attempt whose claim
+///
+/// Each sample is the age at one observed attempt, not one per item: an item
+/// that retries records once per attempt. Samples come only from attempts, so
+/// a stopped worker records nothing while its queue keeps aging. Alert on this
+/// histogram together with the attempt counters, so a quiet graph does not
+/// read as healthy.
+///
+/// Settlements record only outcomes the store applied: an attempt whose claim
 /// another worker took, or whose result could not be stored, records nothing.
+/// A fan-out retry is the exception. It writes nothing and leaves the lease
+/// to expire, so it records as soon as evaluation defers, even if another
+/// worker has since reclaimed the delivery.
 pub fn record_queue_age(
     stage: QueueStage,
     outcome: &'static str,

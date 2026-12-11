@@ -185,6 +185,10 @@ const SEARCH_OVERLAP_BUCKETS: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.
 
 /// Byte buckets for `buzz_event_payload_bytes`: a short chat message, a long
 /// one, rendered integration text, and the relay's default frame limit.
+/// The histogram counts accepted submissions, the same set as
+/// `buzz_events_stored_total`. A resent event that is already stored is
+/// accepted as a duplicate and records again, so the sum is accepted
+/// submission volume, not unique bytes stored.
 const EVENT_PAYLOAD_BYTES_BUCKETS: [f64; 9] = [
     256.0,
     1024.0,
