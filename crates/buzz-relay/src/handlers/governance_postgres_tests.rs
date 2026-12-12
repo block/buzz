@@ -626,6 +626,39 @@ async fn the_subject_limit_counts_judged_objects() {
     assert_eq!(evidence_rows(&state, &tenant).await, rows + 3);
 }
 
+/// Synthetic evidence rows at `base + seq`, in one statement. The relay's
+/// audit worker appends at the chain head + 1 asynchronously, so inserting
+/// row by row lets it take a sequence between two of them that the next
+/// insert then reuses (a duplicate `audit_log_pkey`). One statement leaves it
+/// only the sequences before or after the batch.
+async fn insert_evidence(
+    state: &crate::state::AppState,
+    tenant: &buzz_core::TenantContext,
+    base: i64,
+    rows: &[(i64, &Keys, serde_json::Value)],
+) {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|(seq, signer, evidence)| {
+            serde_json::json!({
+                "seq": base + seq,
+                "actor": signer.public_key().to_hex(),
+                "detail": { "evidence": evidence },
+            })
+        })
+        .collect();
+    sqlx::query(
+        "INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,detail)
+         SELECT $1,r.seq,decode(md5(r.seq::text),'hex'),'git_evidence',decode(r.actor,'hex'),r.detail
+         FROM jsonb_to_recordset($2) AS r(seq bigint, actor text, detail jsonb)",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(serde_json::Value::Array(rows))
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+}
+
 /// The land reads each producer's current run only, however many reruns
 /// the history holds, finds merge results by the merge they publish, and
 /// reads a stored version 1 row verbatim.
@@ -635,25 +668,6 @@ async fn decision_reads_current_runs_by_bound_subject() {
     let (state, tenant, keys, subject) = fixture().await;
     let merge = "d".repeat(40);
     let stranger = Keys::generate();
-    let by = |signer: &Keys, seq: i64, detail: serde_json::Value| {
-        let state = state.clone();
-        let community = *tenant.community().as_uuid();
-        let actor = signer.public_key().to_bytes().to_vec();
-        async move {
-            sqlx::query(
-                "INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,detail)
-                 VALUES ($1,200000+$2,decode(md5($2::text),'hex'),'git_evidence',$3,$4)",
-            )
-            .bind(community)
-            .bind(seq)
-            .bind(actor)
-            .bind(serde_json::json!({ "evidence": detail }))
-            .execute(state.db.pool())
-            .await
-            .unwrap();
-        }
-    };
-    let at = |seq, detail| by(&keys, seq, detail);
     let run = |context, run, status| {
         let mut e = Evidence {
             context,
@@ -673,26 +687,27 @@ async fn decision_reads_current_runs_by_bound_subject() {
     // A version 1 row exactly as the base relay stored it.
     let mut v1 = serde_json::to_value(&subject).unwrap();
     v1["body"] = serde_json::json!({"type":"check","name":"ci","passed":true});
-    at(1, v1).await;
     use CheckStatus::*;
+    let mut rows = vec![(1, &keys, v1)];
     for (seq, r, status) in [
         (2, 1, Pending),
         (3, 1, Passed),
         (4, 3, Pending),
         (5, 2, Passed),
     ] {
-        at(seq, run(CheckContext::Commit, r, status)).await;
+        rows.push((seq, &keys, run(CheckContext::Commit, r, status)));
     }
-    at(6, run(CheckContext::Merge, 1, Passed)).await;
-    at(7, run(CheckContext::Merge, 2, Failed)).await;
+    rows.push((6, &keys, run(CheckContext::Merge, 1, Passed)));
+    rows.push((7, &keys, run(CheckContext::Merge, 2, Failed)));
     // A newer run at a stale base is another subject's run, so it cannot
     // outrank the current run at this base.
-    at(8, run(CheckContext::Target, 2, Passed)).await;
+    rows.push((8, &keys, run(CheckContext::Target, 2, Passed)));
     let mut stale = run(CheckContext::Target, 3, Passed);
     stale["base"] = "e".repeat(40).into();
-    at(9, stale).await;
+    rows.push((9, &keys, stale));
     // A key outside the trusted producers is not read at all.
-    by(&stranger, 10, run(CheckContext::Commit, 9, Passed)).await;
+    rows.push((10, &stranger, run(CheckContext::Commit, 9, Passed)));
+    insert_evidence(&state, &tenant, 200000, &rows).await;
     let mut tx = state
         .db
         .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))

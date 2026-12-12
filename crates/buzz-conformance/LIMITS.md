@@ -71,6 +71,42 @@ guard at entry — that's enforced by code review, not by the harness.
   wrong, both pass. Spec correctness is the proof obligation of
   `docs/spec/MultiTenantRelay.tla`, machine-checked by TLC.
 
+- **Git land seam: what the v2 cap rules do not see.**
+  - `cap_set` comes from the lap or test that made the write, not from
+    the production floor and labels writers. A relay path that changes a
+    ceiling with no test around it records nothing, and the checker
+    cannot tell a stale ceiling from a fresh one there.
+  - "The next request honours a lowered cap" is checked only for
+    decisions that started after the `cap_set` write committed. A decision
+    that read before the commit may report the old ceiling and is in
+    spec. The trace has no start time, so ordering comes from the order
+    in which the lap issues requests, not from the trace.
+  - `authority` and `command` are what the emitter says it read. A relay
+    that computes the right inputs and then decides with different ones
+    is caught only where the verdict contradicts the inputs. The Verus
+    proof of `decide`, not replay, covers the pure gate.
+  - The receive-pack preflight (`authorize_git_access` at member, in
+    `transport.rs` `receive_pack`) is untraced. A push it refuses ends
+    before the pack is decoded or the hook runs, and emits no `decide`, so
+    a fresh push after a cap is lowered shows only the client-visible
+    refusal. The trace cannot see a preflight that refuses wrongly. A
+    preflight that admits wrongly is caught only if that push goes on to
+    reach the land's `decide`. The final recheck under the land's own
+    snapshot is checked by the in-flight test, which lowers the cap after
+    the hook succeeds and before the land.
+  - Approvers' keys, reviewer counting and check evidence are not
+    re-derived. The checker judges only whether the pusher's authority
+    reaches the command's role.
+  - The Verus gate (`buzz-git-gate` `may_act`/`credited`) has no writer
+    role: given a writer key as `Role::None` with a grant, it would credit
+    a writer agent of a reading owner that grant where the relay credits
+    nothing. The relay never hands it that input today: every writer route
+    credits the same `None` as the grantless route, so `routes` in
+    `land.rs` drops them and the gate sees no grant. The land's legacy
+    check also refuses the push with `not a channel member`, and the trace
+    records the key as `writer`, so the checker fails an allow. The proof
+    alone does not cover it. Follow-up after PR 3.
+
 ## What turning the harness off means
 
 `Tracer = NoopTracer` (the production default) makes every emit and

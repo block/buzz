@@ -21,9 +21,10 @@ pub enum SearchIndexCommand {
     /// its backfill has left.
     List,
     /// Start a zero-downtime blue/green rebuild: record `max(generation) + 1`
-    /// as `building` at this build's mapping version while the `active`
-    /// generation keeps serving. Refuses unless `active`'s backfill is
-    /// complete, its mapping version matches, and no `building` generation
+    /// as `building` at this build's newest mapping version while the
+    /// `active` generation keeps serving, which changes the mapping when the
+    /// active one is older. Refuses unless `active`'s backfill is complete,
+    /// this build supports its mapping version, and no `building` generation
     /// exists.
     Start,
     /// Abort a `building` generation: fence it (`building` -> `retiring`) and

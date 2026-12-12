@@ -106,15 +106,17 @@ differs. `absent` never recreates a document that was created once.
 For a community document, an agent and its recorded owner must both be
 community admins. For `rules` and the current-channel check on `bind`, an
 agent may administer the channel directly or use a live `manage` grant
-(`kind:9062`) from an owner who administers that channel. For `bind`, the
-signer must also administer the destination in their own right. An expired
-grant can no longer authorize an edit. The accepted document stays in force.
+(`kind:9062`) from an owner who administers that channel, provided no
+delegation cap in `floor` lowers the repository's ceiling below `manage`.
+For `bind`, the signer must also administer the destination in their own
+right. An expired grant can no longer authorize an edit. The accepted
+document stays in force.
 
 ```jsonc
 // floor: community-wide requirements, label schema and the grant lifetime cap
 {"version":1,"body":{"type":"floor",
   "rules":[<rule>],
-  "labels":{"<label>":{"values":["<value>"],"default":"<value>"|null}},
+  "labels":{"<label>":{"values":["<value>"],"default":"<value>"|null,"max_grant":{"<value>":"read"|"push"|"manage"}}},
   "max_grant_seconds":3600}}
 
 // trusted: which keys may report each named check
@@ -151,7 +153,12 @@ Limits: at most 128 rules, each with 1-32 patterns and 1-32 requirements,
 and unique `id`s. `labels` on a rule selects repositories by label and is
 allowed only in `floor`, where every value it names must be in the floor's
 schema. A floor has at most 128 label definitions with 1-128 values each,
-and `default` must be one of them. `max_grant_seconds` is 1 to 31,536,000.
+`default` must be one of them, and optional `max_grant` maps label values in
+`values` to a grant level (`read`, `push` or `manage`); omitting `max_grant`
+or leaving it empty sets no cap and preserves legacy floor bytes. When a
+repository's effective labels (its `labels:<repo>` head, or the floor's
+defaults when absent) match more than one `max_grant` entry, the lowest
+level applies. `max_grant_seconds` is 1 to 31,536,000.
 `trusted` names at most 128 checks with 1-128 keys each. A `labels` document
 has at most 128 entries, and the relay MUST reject a value outside the
 floor's schema.
@@ -299,20 +306,25 @@ below it.
 
 - **Grant**: the signer MUST be the agent's recorded NIP-OA owner, MUST NOT
   be the agent, and MUST be admitted to the community and not itself an
-  agent. For one repository, the signer's channel role must cover `level`.
-  `guest` and above covers `read`, `member` and `bot` cover `push`, and
-  `owner` and `admin` cover `manage`. Under a floor, `expires_at` is required
-  and must fall within `max_grant_seconds`. A grant already expired is
-  rejected.
+  agent. For one repository, the signer's channel role must cover `level`,
+  and if `floor` sets a delegation ceiling for the repository's effective
+  labels below `level`, the relay MUST reject the grant. Wildcard (`*`)
+  grants are not checked against label caps at admission and are capped per
+  repository at use. `guest` and above covers `read`, `member` and `bot`
+  cover `push`, and `owner` and `admin` cover `manage`. Under a floor,
+  `expires_at` is required and must fall within `max_grant_seconds`. A grant
+  already expired is rejected.
 - **Revoke**: the issuer may always revoke its own grant. Otherwise the
   signer must not be an agent, and must be an admin of the repository's
   channel or, for `*`, a community admin. `repo` must match the grant's scope, and a grant is
   revoked once.
 
 A grant is a ceiling. At each use the relay caps it by the owner's current
-role in the repository's channel and re-reads the floor's lifetime cap, so a
-role change, a ban or a tighter cap takes effect without a revoke. Live
-grants for a repository can be listed through the bridge:
+role in the repository's channel and by the repository's current floor
+delegation ceiling, and re-reads the floor's lifetime cap, so a role change,
+a ban, a label change or a tighter cap takes effect without a revoke. Direct
+channel membership is unaffected by delegation caps. Live grants for a
+repository can be listed through the bridge:
 
 ```jsonc
 // request

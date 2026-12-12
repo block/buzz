@@ -866,3 +866,82 @@ async fn sync_snapshot_pages_are_one_cut_and_head_includes_deletions() {
         .unwrap()
         .is_none());
 }
+
+/// A member demoted to writer, or promoted back, is told through artifact
+/// sync: the demotion is a removed-channel tombstone (the writer can no longer
+/// read the channel), and the promotion re-delivers the channel's artifacts.
+/// Mutation: drop the `role = 'writer'` arm of the tombstone query, or the
+/// writer clause of the upsert's `sync_modified_at` bump → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn demotion_to_writer_is_a_removed_channel_tombstone_and_promotion_redelivers() {
+    use buzz_core::channel::MemberRole;
+    let f = Fixture::new().await;
+    let peer = f.peer.public_key().to_bytes();
+    let owner = f.owner.public_key().to_bytes();
+    let scope = || Scope::Channel(f.community, f.b);
+    let create = f.revision(Uuid::new_v4(), "create", f.b, None, &f.owner, vec![]);
+    assert!(matches!(
+        f.accept(&create, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+    f.db.add_member(scope(), &peer, MemberRole::Member, Some(&owner))
+        .await
+        .unwrap();
+    let query = artifact::parse_query(&serde_json::json!({"artifact":"current"})).unwrap();
+    let candidates = |since| {
+        let (db, community, peer, query) = (&f.db, f.community, peer, &query);
+        async move {
+            let until = db
+                .artifact_sync_boundary(Scope::Home(community))
+                .await
+                .unwrap()
+                .0;
+            db.artifact_sync_candidates(
+                Scope::Community(community),
+                &peer,
+                Some(since),
+                until,
+                None,
+                query,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let since =
+        f.db.artifact_sync_boundary(Scope::Home(f.community))
+            .await
+            .unwrap()
+            .0;
+
+    // Demotion: the channel is gone for this reader.
+    f.db.add_member(scope(), &peer, MemberRole::Writer, Some(&owner))
+        .await
+        .unwrap();
+    let after_demotion = candidates(since).await;
+    assert!(
+        after_demotion
+            .iter()
+            .any(|c| c.removed_channel == Some(f.b) && c.artifact_id.is_none()),
+        "demotion tombstones the channel: {} candidates",
+        after_demotion.len()
+    );
+
+    // Promotion: the artifacts are delivered again, with no tombstone.
+    let since =
+        f.db.artifact_sync_boundary(Scope::Home(f.community))
+            .await
+            .unwrap()
+            .0;
+    f.db.add_member(scope(), &peer, MemberRole::Member, Some(&owner))
+        .await
+        .unwrap();
+    let after_promotion = candidates(since).await;
+    assert!(
+        after_promotion.iter().any(|c| c.artifact_id.is_some()),
+        "promotion re-delivers the channel's artifacts: {} candidates",
+        after_promotion.len()
+    );
+    assert!(after_promotion.iter().all(|c| c.removed_channel.is_none()));
+}

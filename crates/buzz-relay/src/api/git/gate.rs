@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use buzz_core::git_perms::{Denial, RefPattern, RefUpdate, UpdateKind};
 use buzz_core::governance::{
-    Body, CheckContext, CheckStatus, Document, DocumentId, EvidenceBody, LabelDefinition,
-    RepoCoordinate, Requirement, Rule as DocRule,
+    effective_labels, Body, CheckContext, CheckStatus, Document, DocumentId, EvidenceBody,
+    GrantAction, LabelDefinition, RepoCoordinate, Requirement, Rule as DocRule,
 };
 use buzz_db::git_evidence::{EvidenceRow, WantedCheck};
 use buzz_db::git_land;
@@ -87,12 +87,7 @@ pub(crate) async fn read_policy(
         // No head: the floor's defaults apply. No labels at all would make
         // every label-scoped floor rule inapplicable, which fails open.
         _ => Sourced {
-            value: floor
-                .value
-                .1
-                .iter()
-                .filter_map(|(k, d)| Some((k.clone(), d.default.clone()?)))
-                .collect(),
+            value: effective_labels(&floor.value.1, None),
             head: None,
         },
     };
@@ -129,6 +124,8 @@ async fn head(
 /// What one ref's decision relied on, as audit sequence numbers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Counted {
+    /// The operation judged for this ref, projected from the gate input.
+    pub command: Option<buzz_conformance::git_land::Command>,
     /// Approvals that fill a human slot for this ref change.
     pub evidence: BTreeSet<String>,
     /// The passed statements of current runs its check rules rely on.
@@ -343,6 +340,7 @@ pub(super) async fn decide(
         controller: &authority.controller,
         facts: &authority.facts,
         grant: authority.grant,
+        ceiling: authority.ceiling,
     };
     let authors = if let Some(brought) = brought {
         if brought.len() != updates.len() {
@@ -376,6 +374,7 @@ pub(super) struct Principal<'a> {
     pub key: String,
     pub facts: &'a git_land::KeyFacts,
     pub grant: Option<buzz_core::channel::MemberRole>,
+    pub ceiling: Option<GrantAction>,
 }
 
 /// The latest approval statement per producer and subject, by audit
@@ -428,7 +427,7 @@ fn assemble(
         &pusher.key,
         pusher.facts,
         Some(pusher.controller),
-        pusher.grant,
+        (pusher.grant, pusher.ceiling),
         open,
         &trusted_keys,
     );
@@ -548,7 +547,15 @@ fn assemble(
             .get(&row.actor)
             .ok_or_else(|| DbError::InvalidData("approver facts not read".into()))?;
         // An approver acts for itself; it holds no grant.
-        let by = key_facts(&mut ids, &row.actor, read, None, None, open, &trusted_keys);
+        let by = key_facts(
+            &mut ids,
+            &row.actor,
+            read,
+            None,
+            (None, None),
+            open,
+            &trusted_keys,
+        );
         let e = &row.evidence;
         approvals.push(gate::Approval {
             by,
@@ -639,10 +646,11 @@ fn key_facts(
     hex_key: &str,
     read: &git_land::KeyFacts,
     controller: Option<&[u8]>,
-    grant: Option<buzz_core::channel::MemberRole>,
+    delegation: (Option<buzz_core::channel::MemberRole>, Option<GrantAction>),
     open: bool,
     trusted: &BTreeSet<u64>,
 ) -> gate::KeyFacts {
+    let (grant, ceiling) = delegation;
     let key = ids.key(hex_key);
     gate::KeyFacts {
         key,
@@ -660,7 +668,17 @@ fn key_facts(
             None => gate::Who::Person,
         },
         grant: role(grant.map(|r| r.as_str())),
+        ceiling: ceiling_role(ceiling),
         check_key: trusted.contains(&key),
+    }
+}
+
+/// Map a floor delegation ceiling (`None`: uncapped) into the gate's role rank,
+/// through [`super::authority::grant_role`] so every door maps levels the same way.
+fn ceiling_role(ceiling: Option<GrantAction>) -> gate::Role {
+    match ceiling {
+        Some(cap) => role(Some(super::authority::grant_role(cap).as_str())),
+        None => gate::Role::Admin,
     }
 }
 
@@ -778,7 +796,21 @@ fn counted(
             .filter(|&j| gate::credits_post(input, c, j))
             .map(|j| post_seqs[j].to_string())
             .collect();
-        out.insert(u.ref_name.clone(), Counted { evidence, checks });
+        let command = buzz_conformance::git_land::Command::Push {
+            create: c.old == gate::NO_COMMIT,
+            delete: c.old != gate::NO_COMMIT && c.new == gate::NO_COMMIT,
+            fast_forward: c.fast_forward,
+            is_branch: c.is_branch,
+            admin_push: gate::has_rule(input, c, gate::Req::AdminPush),
+        };
+        out.insert(
+            u.ref_name.clone(),
+            Counted {
+                evidence,
+                checks,
+                command: Some(command),
+            },
+        );
     }
     out
 }

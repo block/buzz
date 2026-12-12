@@ -299,7 +299,8 @@ impl Store for PostgresStore {
         limit: usize,
     ) -> Result<Vec<OwnedIntegration>, StoreError> {
         sqlx::query(
-            "SELECT i.id, i.provider, b.agent_pubkey
+            "SELECT i.id, i.provider, i.revision, i.delivery_mode, i.channel_expr, i.message_expr,
+                    i.message_data_expr, i.group_key_expr, i.group_key_action, b.agent_pubkey
              FROM webhook_gateway_integrations i
              JOIN webhook_gateway_agent_bindings b ON b.integration_id = i.id
              WHERE i.community_host = $1 AND b.owner_pubkey = $2
@@ -321,6 +322,8 @@ impl Store for PostgresStore {
                     .ok_or(StoreError::Invalid("missing integration source agent"))?,
                 provider: Provider::parse(&provider)
                     .ok_or(StoreError::Invalid("unknown provider stored"))?,
+                revision: row.try_get("revision")?,
+                config: config_from_row(&row)?,
             })
         })
         .collect()

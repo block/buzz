@@ -13,6 +13,16 @@ use super::*;
 
 const REQUIRED: &[&str] = &["evidence_admitted", "decide", "receipt"];
 
+/// `alice` pushes as a direct member of the bound channel, so every allow
+/// below is judged by its checks, not by its role.
+const MEMBER: Authority = Authority::Read {
+    admitted: true,
+    own_role: ChannelRole::Ranked(Role::Member),
+    owner_role: None,
+    grant_level: Role::None,
+    cap: Role::Admin,
+};
+
 fn requirement(check: &str, context: CheckContext) -> CheckRequirement {
     CheckRequirement {
         check: check.into(),
@@ -86,6 +96,8 @@ fn decision(
                 requirements: requirements.to_vec(),
                 statements: statements.to_vec(),
             },
+            authority: MEMBER,
+            command: FF,
         }),
         LandStep::new(LandAction::Receipt {
             push: id("push"),

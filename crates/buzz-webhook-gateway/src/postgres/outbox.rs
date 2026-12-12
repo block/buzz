@@ -140,7 +140,7 @@ impl OutboxStore for PostgresStore {
                  RETURNING m.integration_id, m.delivery_id, m.subscription_id, m.channel_id,
                            m.content, m.message_data, m.received_at, m.attempts, m.signed_at,
                            m.event_id, m.group_key_action, m.source_agent, m.signed_event,
-                           due.root_event_id
+                           m.join_signed_at, due.root_event_id
              )
              SELECT c.*, i.community_host, COALESCE(c.source_agent, b.agent_pubkey) AS required_author
              FROM claimed c
@@ -163,6 +163,8 @@ impl OutboxStore for PostgresStore {
                 None => None,
             };
             Ok(ClaimedMessage {
+                // Only directed messages snapshot source_agent on the outbox row.
+                caller_selected: row.try_get::<Option<String>, _>("source_agent")?.is_some(),
                 required_author: super::public_key_column(&row, "required_author")?,
                 follow_up,
                 signed_event: row.try_get::<Option<sqlx::types::Json<nostr::Event>>, _>("signed_event")?.map(|j| j.0),
@@ -178,6 +180,7 @@ impl OutboxStore for PostgresStore {
                 received_at: row.try_get("received_at")?,
                 attempts: row.try_get("attempts")?,
                 signed_at: row.try_get("signed_at")?,
+                join_signed_at: row.try_get("join_signed_at")?,
                 event_id: row.try_get("event_id")?,
             })
         })
@@ -210,7 +213,14 @@ impl OutboxStore for PostgresStore {
         message: &ClaimedMessage,
         outcome: ForwardOutcome,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
+        let renew_join = matches!(
+            outcome,
+            ForwardOutcome::Retry {
+                renew_join: true,
+                ..
+            }
+        );
         let (state, event_id, error, next_attempt_at, restamp) = match outcome {
             ForwardOutcome::Accepted { event_id } => {
                 (DeliveryState::Accepted, Some(event_id), None, None, false)
@@ -222,6 +232,7 @@ impl OutboxStore for PostgresStore {
                 event_id,
                 error,
                 next_attempt_at,
+                ..
             } => (
                 DeliveryState::Queued,
                 event_id,
@@ -234,23 +245,26 @@ impl OutboxStore for PostgresStore {
             }
         };
         let terminal = state != DeliveryState::Queued;
-        sqlx::query(
+        let settled = sqlx::query_scalar::<_, bool>(
             "WITH settled AS (
              UPDATE webhook_gateway_messages
              SET state = $5,
                  event_id = CASE WHEN $10 THEN NULL ELSE COALESCE($6, event_id) END,
                  signed_at = CASE WHEN $10 THEN NULL ELSE signed_at END,
+                 join_signed_at = CASE WHEN $10 THEN NULL WHEN $11 THEN $8 ELSE join_signed_at END,
                  signed_event = CASE WHEN $10 THEN NULL ELSE signed_event END,
                  last_error = $7,
                  next_attempt_at = $8,
                  completed_at = $9
              WHERE integration_id = $1 AND delivery_id = $2 AND subscription_id = $3
                AND state = 'queued' AND attempts = $4 AND signed_at IS NOT NULL
-             RETURNING group_id, state, event_id, signed_at)
+             RETURNING group_id, state, event_id, signed_at),
+             grouped AS (
              UPDATE webhook_gateway_message_groups g
              SET root_event_id = COALESCE(g.root_event_id, s.event_id),
                  last_signed_at = s.signed_at, updated_at = $9
-             FROM settled s WHERE s.state = 'accepted' AND g.id = s.group_id",
+             FROM settled s WHERE s.state = 'accepted' AND g.id = s.group_id)
+             SELECT EXISTS (SELECT 1 FROM settled)",
         )
         .bind(message.key.integration_id)
         .bind(&message.key.delivery_id)
@@ -262,9 +276,10 @@ impl OutboxStore for PostgresStore {
         .bind(next_attempt_at)
         .bind(terminal.then_some(now))
         .bind(restamp)
-        .execute(&self.pool)
+        .bind(renew_join)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(())
+        Ok(settled)
     }
 }
 
@@ -287,6 +302,15 @@ mod postgres_tests {
 
     #[async_trait]
     impl RelayClient for AcceptingRelay {
+        async fn is_member(
+            &self,
+            _: &Url,
+            _: Uuid,
+            _: nostr::PublicKey,
+            _: &Identity,
+        ) -> Result<bool, String> {
+            Ok(true)
+        }
         async fn submit(&self, url: &Url, event: &Event, _: &Identity) -> SubmitResult {
             self.0.lock().unwrap().push((url.clone(), event.clone()));
             SubmitResult::Accepted

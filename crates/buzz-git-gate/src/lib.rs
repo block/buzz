@@ -16,7 +16,8 @@
 //!
 //! The caller resolves every input from the state in force at the decision:
 //! roles from the repo's bound channel only, the owner's current standing,
-//! the level of a live grant, the floor for the repo's protected labels, the repo's rules,
+//! the level of a live grant, the floor's ceiling on delegated authority in
+//! the repo, the floor for the repo's protected labels, the repo's rules,
 //! approvals and check results, and code owners from the ref being changed.
 //! A fact the input has no field for cannot affect the verdict; that is how
 //! announcing a repo or owning its announcer is kept from granting anything.
@@ -59,6 +60,10 @@ pub struct KeyFacts {
     /// owner for this repo (read: guest, push: member, manage: admin), or
     /// none.
     pub grant: Role,
+    /// The highest role the floor lets a grant credit in this repo; `Admin`
+    /// where it sets no ceiling. It bounds the grant route only, never the
+    /// key's own role.
+    pub ceiling: Role,
     /// The key is trusted to report some check.
     pub check_key: bool,
 }
@@ -159,12 +164,13 @@ pub struct Input {
 
 /// k may act at level n now: through its own role in the bound channel, or,
 /// for an agent, through a live grant at level n from an owner who may act
-/// at level n himself. An agent whose owner is not admitted may do nothing.
+/// at level n himself, within the floor's ceiling. An agent whose owner is
+/// not admitted may do nothing.
 pub open spec fn may_act(k: KeyFacts, n: Role) -> bool {
     k.admitted && match k.who {
         Who::Person => rank(k.role) >= rank(n),
         Who::Agent(o) => o.admitted && (rank(k.role) >= rank(n)
-            || (rank(k.grant) >= rank(n) && rank(o.role) >= rank(n))),
+            || (rank(k.grant) >= rank(n) && rank(o.role) >= rank(n) && rank(k.ceiling) >= rank(n))),
     }
 }
 
@@ -335,7 +341,8 @@ fn greater(a: Role, b: Role) -> (out: Role)
 }
 
 /// The role the relay credits k with: the greater of its own channel role
-/// and, for an agent, its grant's level capped by its owner's role.
+/// and, for an agent, its grant's level capped by its owner's role and the
+/// floor's ceiling.
 fn credited(k: KeyFacts) -> (out: Role)
     ensures forall|n: Role| n != Role::None ==> (rank(out) >= rank(n) <==> may_act(k, n)),
 {
@@ -343,7 +350,7 @@ fn credited(k: KeyFacts) -> (out: Role)
     match k.who {
         Who::Person => k.role,
         Who::Agent(o) => {
-            if !o.admitted { Role::None } else { greater(k.role, lesser(k.grant, o.role)) }
+            if !o.admitted { Role::None } else { greater(k.role, lesser(lesser(k.grant, o.role), k.ceiling)) }
         }
     }
 }

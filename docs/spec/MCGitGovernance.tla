@@ -34,6 +34,12 @@
 (* attestation, beside d's approval, under a review floor.                 *)
 (* "alias" has a's c1 on feat and b pointing the new tag v1 at it, under *)
 (* a review floor: b brought nothing, so b may approve c1 for main.       *)
+(* "cap" has r1 labelled "pay", g in no channel, and b able to grant g   *)
+(* push on r1 while a may set a floor capping grants on "pay" repos at    *)
+(* read and may make g a member of ch1 in its own right: a grant issued   *)
+(* under the cap is refused, one issued before it stops landing, and g's  *)
+(* own role is not capped.  a may also make g, or its owner b, a writer   *)
+(* of ch1: either way g's grant then credits nothing, and g reads nothing. *)
 (* "named" has c's approvals name their base, as the relay's do, under a  *)
 (* fresh-target floor: one for c1 on c0, and two for c2, on c1 and on c0. *)
 (*                                                                         *)
@@ -66,7 +72,7 @@ CheckRule(chk, ctx, pin) ==
 \* Governance bodies, by name.
 MCContent ==
     [x \in {"none", "review", "fresh", "check", "owners", "rules", "secrets",
-            "trust", "trust-two", "pay", "repo", "repo2", "main", "feat", "bind1", "bind2",
+            "trust", "trust-two", "pay", "repo", "repo2", "main", "feat", "bind1", "bind2", "cap",
             "check-runs", "check-target", "check-merge", "check-pin"} |->
        CASE x = "none"    -> {}
          [] x = "review"  -> {Rule("review", main, "all", 1, None)}
@@ -90,7 +96,8 @@ MCContent ==
          [] x = "main"    -> main
          [] x = "feat"    -> feat
          [] x = "bind1"   -> ch1
-         [] x = "bind2"   -> ch2]
+         [] x = "bind2"   -> ch2
+         [] x = "cap"     -> {Rule("grant-cap", None, "pay", 0, "guest")}]
 
 S == Scenario
 
@@ -122,7 +129,7 @@ MCInit ==
                        [] S = "stored" /\ ch = ch1 /\ k = c -> "admin"
                        [] ch = ch1 /\ k \in {c, d, ci, t2} -> "member"
                        [] ch = ch1 /\ k = g -> CASE S = "authority" -> "guest"
-                                                   [] S \in {"roles", "fence", "stored"} -> "none"
+                                                   [] S \in {"roles", "fence", "stored", "cap"} -> "none"
                                                    [] OTHER -> "member"
                        [] ch = ch2 /\ k = a -> "admin"
                        [] OTHER -> "none"]],
@@ -136,7 +143,7 @@ MCInit ==
                      CASE x[1] = "floor"   -> StartFloor
                        [] x[1] = "trusted" -> IF S \in {"check-runs", "check-pin", "check-rotate"}
                                                 THEN "trust-two" ELSE "trust"
-                       [] x[1] = "labels"  -> IF S = "rules" /\ x[2] = r1 THEN "pay" ELSE "none"
+                       [] x[1] = "labels"  -> IF S \in {"rules", "cap"} /\ x[2] = r1 THEN "pay" ELSE "none"
                        [] x[1] = "rules"   -> IF S = "rules" /\ x[2] = r1 THEN "repo2" ELSE "none"
                        [] x[1] = "bind"    -> "bind1"
                        [] x[1] = "head"    -> "main"],
@@ -175,6 +182,7 @@ MCProposals ==
       [] S = "alias"     -> {Push(b, One(v1, c1)), Push(c, One(main, c1))}
       [] S \in {"attest", "unattested"} -> {Push(c, One(main, c1))}
       [] S = "fence"     -> {Push(b, One(main, c1)), Push(g, One(main, x1))}
+      [] S = "cap"       -> {Push(g, One(main, c1))}
       [] OTHER -> {}
 
 \* An agent's approval carries its owner's attestation (see HumanSlot).
@@ -224,6 +232,7 @@ MCRoleChanges ==
       [] S = "reads"     -> {<<ch1, b, "none">>}
       [] S = "governance" -> {<<ch1, b, "member">>}
       [] S = "roles"     -> {<<ch1, d, "admin">>}
+      [] S = "cap"       -> {<<ch1, g, "member">>, <<ch1, g, "writer">>, <<ch1, b, "writer">>}
       [] OTHER -> {}
 
 MCBans == CASE S = "authority" -> {<<a, b>>} [] S = "fence" -> {<<a, g>>} [] OTHER -> {}
@@ -232,17 +241,19 @@ MCRegistrations == IF S = "authority" THEN {<<g, b>>, <<g, m>>} ELSE {}
 MCGrantChoices ==
     CASE S = "authority" -> {<<g, r1, "member">>, <<g, r1, "guest">>, <<g, r2, "member">>}
       [] S = "stored" -> {<<g, "*", "member">>}
+      [] S = "cap"    -> {<<g, r1, "member">>}
       [] OTHER -> {}
 
 MCReadChoices ==
     CASE S = "reads"   -> {<<k, r1, x>> : k \in {b, m}, x \in Doors}
       [] S = "authority" -> {<<g, r1, "fetch">>}
       [] S = "secrets" -> {<<c, r1, "evidence">>}
-      [] S = "fence"   -> {<<g, r1, "fetch">>}
+      [] S \in {"fence", "cap"} -> {<<g, r1, "fetch">>}
       [] OTHER -> {}
 
 MCGovChoices ==
     CASE S = "fence" -> {<<a, <<"floor", None>>, "review">>, <<a, <<"rules", r2>>, "repo">>}
+      [] S = "cap"   -> {<<a, <<"floor", None>>, "cap">>}
       [] S = "governance" ->
          {<<a, <<"floor", None>>, "review">>, <<b, <<"floor", None>>, "review">>,
           <<b, <<"labels", r1>>, "pay">>, <<b, <<"rules", r1>>, "repo">>,

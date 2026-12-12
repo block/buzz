@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 
-use image::ImageFormat;
+use image::{ImageDecoder as _, ImageFormat};
 
 use crate::config::MediaConfig;
 use crate::error::MediaError;
@@ -68,7 +68,19 @@ pub fn generate_image_metadata_sync(
     }
 
     crate::validation::check_image_pixels(bytes)?;
-    let img = image::load_from_memory(bytes)?;
+    // Decoders return pixels as stored, so a camera photo tagged with an EXIF
+    // orientation would give a sideways thumbnail, blurhash and `dim`. Clients
+    // display the original upright, so the metadata must describe it upright.
+    // An unreadable tag leaves the pixels as stored, as before.
+    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(image::ImageError::IoError)?
+        .into_decoder()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
     let (w, h) = (img.width(), img.height());
 
     // Thumbnail: 320px max dimension, preserve aspect ratio

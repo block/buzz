@@ -2034,6 +2034,53 @@ async fn kindless_replica_candidates_recheck_git_on_primary() {
         hydrated[0].event.id, repo.id,
         "positive Git hydration control"
     );
+    // A writer of the bound channel is shown none of its Git metadata.
+    let set_role = |role: &'static str| {
+        let pools = [writer.clone(), replica.clone()];
+        async move {
+            for pool in pools {
+                sqlx::query("UPDATE channel_members SET role = $3::member_role WHERE community_id=$1 AND channel_id=$2")
+                    .bind(community.as_uuid())
+                    .bind(channel)
+                    .bind(role)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    set_role("writer").await;
+    assert!(
+        search
+            .hydrate_git_visible(Scope::Community(community), &hit_key, reader.clone())
+            .await
+            .unwrap()
+            .is_empty(),
+        "a writer reads no Git metadata of its channel"
+    );
+    // Nor is it sent that metadata live.
+    let live = Db::from_pools(writer.clone(), replica.clone());
+    let stored = buzz_core::StoredEvent::new(repo.clone(), None);
+    let recipient = || crate::git_visibility::Recipient {
+        id: Uuid::nil(),
+        pubkey: owner.public_key().to_bytes(),
+        channel_ids: None,
+    };
+    assert!(
+        live.git_metadata_recipients(community, &stored, &[recipient()])
+            .await
+            .unwrap()
+            .is_empty(),
+        "a writer receives no Git metadata of its channel"
+    );
+    set_role("owner").await;
+    assert_eq!(
+        live.git_metadata_recipients(community, &stored, &[recipient()])
+            .await
+            .unwrap(),
+        [Uuid::nil()],
+        "positive live Git delivery control"
+    );
     sqlx::query(
         "UPDATE channel_members SET removed_at = now() WHERE community_id=$1 AND channel_id=$2",
     )
@@ -4294,6 +4341,9 @@ mod thread_window_postgres_tests;
 
 #[path = "tests/listed_channel_name_postgres_tests.rs"]
 mod listed_channel_name_postgres_tests;
+
+#[path = "tests/auto_join_index_postgres_tests.rs"]
+mod auto_join_index_postgres_tests;
 
 #[path = "tests/reader_pool_postgres_tests.rs"]
 mod reader_pool_postgres_tests;

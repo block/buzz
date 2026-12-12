@@ -69,19 +69,21 @@ fn database_metrics_and_slow_logs_exclude_sensitive_or_unbounded_fields() {
 
 #[test]
 fn relay_admin_db_wrappers_have_exactly_one_datastore_span() {
-    for (domain, source) in [
+    for (domain, owner, source) in [
         (
             "relay_admin_actions",
+            "impl crate::Db {",
             include_str!("../src/store/relay_admin_actions.rs"),
         ),
         (
             "relay_operators",
+            "impl crate::ControlPlane {",
             include_str!("../src/store/relay_operators.rs"),
         ),
     ] {
         let db_impl = source
-            .split_once("impl crate::Db {")
-            .unwrap_or_else(|| panic!("{domain} must own its Db wrappers"))
+            .split_once(owner)
+            .unwrap_or_else(|| panic!("{domain} must own its wrappers"))
             .1
             .split_once("\n#[cfg(test)]")
             .unwrap_or_else(|| panic!("{domain} Db wrappers must precede focused tests"))

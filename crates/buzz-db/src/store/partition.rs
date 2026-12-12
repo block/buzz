@@ -11,7 +11,12 @@ use sqlx::{PgConnection, PgPool, Row};
 use crate::error::{DbError, Result};
 use crate::Db;
 
+mod gin_pending_lists;
 mod maintenance;
+
+pub use gin_pending_lists::{
+    GinPendingListCleanIndex, GinPendingListCleanOptions, GinPendingListCleanReport,
+};
 
 pub use maintenance::{
     maintain_partitions, PartitionMaintenanceOutcome, PartitionMaintenancePolicy,

@@ -128,11 +128,11 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
             }
         }
         Ok(ApplyOutcome::Conflict) => error(StatusCode::CONFLICT, "operation_conflict"),
-        Ok(ApplyOutcome::StaleRevision { current }) => (
+        Ok(ApplyOutcome::StaleRevision { current }) => crate::http::error_with_details(
             StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": "stale_revision", "current": current })),
-        )
-            .into_response(),
+            "stale_revision",
+            serde_json::json!({ "current": current }),
+        ),
         Ok(ApplyOutcome::NotFound) => error(StatusCode::NOT_FOUND, "not_found"),
         Ok(ApplyOutcome::BindingConflict) => error(StatusCode::CONFLICT, "registration_conflict"),
         Ok(ApplyOutcome::MissingChannelExpression) => invalid_expression(

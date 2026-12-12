@@ -162,10 +162,97 @@ Each failure mode has a unit test in
 `crates/buzz-conformance/src/checker.rs::tests` proving the gate bites
 when you'd want it to.
 
-## Git check evidence in land schema v3
+## Git land seam (`src/git_land.rs`, `LAND_SCHEMA_VERSION` = 3)
 
-The Git land stream uses `LAND_SCHEMA_VERSION` independently of the tenant
-stream above. Version 3 adds check admissions and check inputs on `decide`.
+A separate schema from the ingest seam above, replayed by
+`check_land_trace` against the row protocol of
+[`docs/spec/GitGovernanceLand.tla`](../../docs/spec/GitGovernanceLand.tla)
+and the authority rules of `CreditedRole`/`ViaGrant` in
+[`docs/spec/GitGovernance.tla`](../../docs/spec/GitGovernance.tla). One
+JSON object per line: `{"schema_version": 3, "action": {...}}`.
+
+| Action | Emitted by | Carries |
+|---|---|---|
+| `decide` | `land.rs` `Trace::decide`, one per ref | push, repo, ref, tip, actor, `read_version`, verdict, `valid_until`, evidence, `counted_checks`, `checks`, **`authority`**, **`command`** |
+| `land` | `Trace::land` | refs, `cas_version`, `swapped_at`, won/lost |
+| `receipt` | `Trace::receipts`, after commit | verdict, evidence, checks |
+| `evidence_admitted` | the check append path, after commit | statement, `repo_version` |
+| `read` | `reads::decide` / `decide_in` | repo, actor, door (`fetch`/`state`), `read_version` (`null` = no row held), **`authority`**, outcome (`shown`/`refused`/`moved`) |
+| `cap_set` | the lap or test that wrote a floor or labels document, after commit | repo, the ceiling now in force |
+| `pointer_observed` | fixtures only | the stored refs |
+| `impl_bug` | `LandGuard` drop with no step | seam name |
+
+v2 (PR 3) adds `authority`, `command`, `read` and `cap_set`; v3 (PR 5)
+adds `evidence_admitted` and the check inputs below. Every field
+is required on the wire, including the nullable ones: an emitter that
+forgets one fails to parse rather than reading as a default.
+
+`authority` is the raw input the decision read, from its own snapshot,
+never the role the relay credited:
+
+```jsonc
+{"state": "unavailable"}   // decided before authority was read
+{"state": "read", "admitted": true, "own_role": "none",
+ "owner_role": "admin",    // null: not an owned agent
+ "grant_level": "member",  // the live grant on the route decided, before any cap
+ "cap": "guest"}           // the floor's ceiling for this repo; "admin" when uncapped
+```
+
+`own_role` and `owner_role` are channel roles: `none`, `guest`, `member`,
+`admin`, or `writer`, a key that may post in the channel but not read it.
+`grant_level` and `cap` are ranked levels and never `writer`; a trace that
+says otherwise fails to parse.
+
+The checker credits `none` unless admitted, and `none` to a writer key
+whatever its grant, else `max(own_role, min(owner_role, grant_level, cap))`,
+the grant arm only for an owned agent, where a writer owner ranks as
+`none`. The own-role arm ignores the cap, so a direct member is untouched
+by it.
+
+`command` is what the decision was asked to permit, so the checker can
+recover the role it needs (`baseline` and `Req::AdminPush` in
+`buzz-git-gate`):
+
+```jsonc
+{"op": "unavailable"}      // refused before the command was read
+{"op": "push", "create": false, "delete": true, "fast_forward": false,
+ "is_branch": true, "admin_push": false}  // admin_push: an AdminPush rule governs the ref
+{"op": "settings"}         // the default-branch land: admin, even as a no-op
+```
+
+A create, or a fast-forward of a branch that is not a delete, needs
+member unless `admin_push`; everything else needs admin.
+
+### What fails
+
+- **IllegalTransition:** an `allow` whose credited role is below what its
+  `command` needs, or whose `command` or `authority` is `unavailable`; a
+  `read` shown below guest, on `unavailable` authority, or with no row
+  held; plus the v1 land rules (land without an allow, an undecided tip,
+  a receipt that differs from its decision).
+- **StateMismatch:** a `read` refused on `read` authority that credits
+  guest or more; a `decide` or `read` whose `cap` differs from the last
+  `cap_set` for its repo; a land whose `cas_version` differs from the
+  decision's `read_version` or that swapped at or after `valid_until`; a
+  pointer that moved with no won land.
+- **CoverageBreach:** an `impl_bug`, a decision with no receipt, a
+  required action kind that never appeared, or an empty trace.
+
+A floor write, which sets the `max_grant` ceilings, bumps no repository's
+`authority_version`; a repository's labels write does
+(`fence_authority_write` in `buzz-db/src/store/governance.rs`). So
+`read_version` cannot show a ceiling made stale by a floor write;
+`cap_set` is the witness that can, for either kind of write.
+
+Fixtures: `tests/fixtures/git_land_*.jsonl`, built in
+`tests/git_land_fixtures.rs` and compared byte for byte
+(`BUZZ_CONFORMANCE_UPDATE=1` to regenerate). PR 3 adds
+`git_land_cap_lowered.jsonl` (good) and `git_land_bad_{stale_cap,
+over_cap_allow,member_capped_delete}.jsonl`.
+
+### Check evidence (v3)
+
+Version 3 adds check admissions and check inputs on `decide`.
 
 - `evidence_admitted { statement, repo_version }` records a committed check
   append. The version comes from the admission transaction's exclusive repo

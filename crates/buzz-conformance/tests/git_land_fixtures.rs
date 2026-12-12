@@ -17,7 +17,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use buzz_conformance::git_land::{
-    check_land_trace, CasOutcome, Checks, LandAction, LandStep, LandVerdict,
+    check_land_trace, Authority, CasOutcome, ChannelRole, Checks, Command, LandAction, LandStep,
+    LandVerdict, ReadDoor, ReadOutcome, Role,
 };
 use buzz_conformance::transitions::TransitionError;
 use buzz_conformance::{ActorLabel, OpaqueId};
@@ -64,6 +65,67 @@ fn decide(push: &str, read_version: u64, valid_until: u64, verdict: LandVerdict)
             requirements: vec![],
             statements: vec![],
         },
+        authority: agent(Role::Member),
+        command: FF,
+    })
+}
+
+/// The agent `g`: no channel role of its own, owner `d` is an admin, and a
+/// live push grant, under the ceiling `cap`.
+fn agent(cap: Role) -> Authority {
+    Authority::Read {
+        admitted: true,
+        own_role: ChannelRole::Ranked(Role::None),
+        owner_role: Some(ChannelRole::Ranked(Role::Admin)),
+        grant_level: Role::Member,
+        cap,
+    }
+}
+
+const FF: Command = Command::Push {
+    create: false,
+    delete: false,
+    fast_forward: true,
+    is_branch: true,
+    admin_push: false,
+};
+
+const DELETE: Command = Command::Push {
+    create: false,
+    delete: true,
+    fast_forward: false,
+    is_branch: true,
+    admin_push: false,
+};
+
+fn with(mut step: LandStep, authority: Authority, command: Command) -> LandStep {
+    if let LandAction::Decide {
+        authority: a,
+        command: c,
+        ..
+    } = &mut step.action
+    {
+        *a = authority;
+        *c = command;
+    }
+    step
+}
+
+fn read(cap: Role, outcome: ReadOutcome) -> LandStep {
+    LandStep::new(LandAction::Read {
+        repo: id("r1"),
+        actor: ActorLabel("g".to_string()),
+        door: ReadDoor::Fetch,
+        read_version: Some(7),
+        authority: agent(cap),
+        outcome,
+    })
+}
+
+fn cap_set(cap: Role) -> LandStep {
+    LandStep::new(LandAction::CapSet {
+        repo: id("r1"),
+        cap,
     })
 }
 
@@ -152,6 +214,113 @@ fn unlocked_read() -> Vec<LandStep> {
     ]
 }
 
+/// The cap-lowering lap, honestly traced: the agent pushes on its push
+/// grant under an uncapped floor, the floor lowers the repo's ceiling to
+/// read (no repo version bump), and the next push on the same grant is
+/// refused on the new ceiling while a read on it is still shown.
+fn cap_lowered() -> Vec<LandStep> {
+    vec![
+        observed("t0"),
+        with(
+            decide("p1", 7, 9_000, LandVerdict::Allow),
+            agent(Role::Admin),
+            FF,
+        ),
+        land("p1", 7, 5_000, CasOutcome::Won),
+        receipt("p1", LandVerdict::Allow),
+        observed("t1"),
+        cap_set(Role::Guest),
+        with(
+            decide("p2", 7, 9_000, LandVerdict::Deny),
+            agent(Role::Guest),
+            FF,
+        ),
+        receipt("p2", LandVerdict::Deny),
+        read(Role::Guest, ReadOutcome::Shown),
+        observed("t1"),
+    ]
+}
+
+/// grant-cap-ignored: after the ceiling drops to read, the relay decides
+/// on the ceiling it had before. Its own arithmetic is consistent, so only
+/// the cap witness shows the stale ceiling.
+fn bad_stale_cap() -> Vec<LandStep> {
+    let mut t = cap_lowered();
+    t[6] = with(
+        decide("p2", 7, 9_000, LandVerdict::Allow),
+        agent(Role::Admin),
+        FF,
+    );
+    t[7] = receipt("p2", LandVerdict::Allow);
+    t
+}
+
+/// grant-uncapped: the relay read the lowered ceiling and allowed the push
+/// through the grant anyway.
+fn bad_over_cap_allow() -> Vec<LandStep> {
+    let mut t = cap_lowered();
+    t[6] = with(
+        decide("p2", 7, 9_000, LandVerdict::Allow),
+        agent(Role::Guest),
+        FF,
+    );
+    t[7] = receipt("p2", LandVerdict::Allow);
+    t
+}
+
+/// A push grant from an admin owner, capped at push, deletes a branch:
+/// a delete needs admin, whatever the grant.
+fn bad_member_capped_delete() -> Vec<LandStep> {
+    let mut a = agent(Role::Member);
+    if let Authority::Read { grant_level, .. } = &mut a {
+        *grant_level = Role::Admin;
+    }
+    vec![
+        observed("t0"),
+        with(decide("p1", 7, 9_000, LandVerdict::Allow), a, DELETE),
+        land("p1", 7, 5_000, CasOutcome::Won),
+        receipt("p1", LandVerdict::Allow),
+    ]
+}
+
+/// A read of r1 at version 7 by `actor`, an agent of the reading owner `d`
+/// (admin) holding a live push grant under the admitting ceiling `admin`,
+/// whose own role in the channel is `own`.
+fn read_by(actor: &str, own: ChannelRole, outcome: ReadOutcome) -> LandStep {
+    LandStep::new(LandAction::Read {
+        repo: id("r1"),
+        actor: ActorLabel(actor.to_string()),
+        door: ReadDoor::Fetch,
+        read_version: Some(7),
+        authority: Authority::Read {
+            admitted: true,
+            own_role: own,
+            owner_role: Some(ChannelRole::Ranked(Role::Admin)),
+            grant_level: Role::Member,
+            cap: Role::Admin,
+        },
+        outcome,
+    })
+}
+
+/// Two agents of the same reading owner, each admitted, with the same live
+/// grant under the same admitting ceiling. `w` is a writer of the channel,
+/// which may post but not read: no grant lifts that, so its read is refused.
+/// `u` has no role of its own, so the grant credits it and its read is shown.
+fn writer_refused() -> Vec<LandStep> {
+    vec![
+        read_by("w", ChannelRole::Writer, ReadOutcome::Refused),
+        read_by("u", ChannelRole::Ranked(Role::None), ReadOutcome::Shown),
+    ]
+}
+
+/// writer-reads: the same inputs, and the writer is shown the repository.
+fn bad_writer_shown() -> Vec<LandStep> {
+    let mut t = writer_refused();
+    t[0] = read_by("w", ChannelRole::Writer, ReadOutcome::Shown);
+    t
+}
+
 // ---- Fixture round-trip ------------------------------------------------
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -196,6 +365,15 @@ fn committed(name: &str, trace: &[LandStep]) -> Vec<LandStep> {
 
 fn fails_with(name: &str, trace: &[LandStep], at: Option<usize>, reason: &str) {
     match check_land_trace(&committed(name, trace), ALL) {
+        Err(TransitionError::IllegalTransition { step_index, detail })
+            if reason.starts_with("illegal: ") =>
+        {
+            assert_eq!(Some(step_index), at, "{name}: {detail}");
+            assert!(
+                detail.contains(&reason["illegal: ".len()..]),
+                "{name} failed for another reason: {detail}"
+            );
+        }
         Err(TransitionError::StateMismatch { step_index, detail }) if at.is_some() => {
             assert_eq!(Some(step_index), at, "{name}: {detail}");
             assert!(
@@ -278,3 +456,75 @@ fn a_decision_without_valid_until_does_not_parse() {
 
 #[path = "git_land_fixtures/checks.rs"]
 mod checks;
+
+#[test]
+fn cap_lowered_passes() {
+    check_land_trace(
+        &committed("git_land_cap_lowered.jsonl", &cap_lowered()),
+        &[
+            "decide",
+            "land",
+            "receipt",
+            "pointer_observed",
+            "read",
+            "cap_set",
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_stale_cap_fails() {
+    fails_with(
+        "git_land_bad_stale_cap.jsonl",
+        &bad_stale_cap(),
+        Some(6),
+        "decided on cap Admin after a write set it to Guest",
+    );
+}
+
+#[test]
+fn an_allow_over_the_cap_fails() {
+    fails_with(
+        "git_land_bad_over_cap_allow.jsonl",
+        &bad_over_cap_allow(),
+        Some(6),
+        "illegal: allowed on authority crediting Guest",
+    );
+}
+
+#[test]
+fn a_member_capped_delete_fails() {
+    fails_with(
+        "git_land_bad_member_capped_delete.jsonl",
+        &bad_member_capped_delete(),
+        Some(1),
+        "illegal: needs Some(Admin)",
+    );
+}
+
+#[test]
+fn a_writer_refused_beside_a_shown_grantee_passes() {
+    check_land_trace(
+        &committed("git_land_writer_refused.jsonl", &writer_refused()),
+        &["read"],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_writer_shown_fails() {
+    match check_land_trace(
+        &committed("git_land_bad_writer_shown.jsonl", &bad_writer_shown()),
+        &["read"],
+    ) {
+        Err(TransitionError::IllegalTransition { step_index, detail }) => {
+            assert_eq!(step_index, 0, "{detail}");
+            assert!(
+                detail.contains("read shown on authority crediting None"),
+                "failed for another reason: {detail}"
+            );
+        }
+        other => panic!("expected the writer's shown read to fail, got {other:?}"),
+    }
+}

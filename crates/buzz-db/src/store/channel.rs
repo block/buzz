@@ -326,22 +326,7 @@ pub(crate) async fn create_channel_with_event(
     tx.set_push_enqueue(push_enqueue);
 
     if !insert_channel_rows(&mut tx, channel_id, channel).await? {
-        let seconds = i64::try_from(event.created_at.as_secs())
-            .map_err(|_| DbError::InvalidTimestamp(i64::MAX))?;
-        let created_at = DateTime::<Utc>::from_timestamp(seconds, 0)
-            .ok_or(DbError::InvalidTimestamp(seconds))?;
-        // Not a cached prepared statement: a generic plan would lock every
-        // `events` partition (PG16 prunes only at executor startup).
-        let resent = sqlx::query(
-            "SELECT 1 FROM events WHERE community_id = $1 AND id = $2 AND created_at = $3 AND deleted_at IS NULL LIMIT 1",
-        )
-        .persistent(false)
-        .bind(community_id.as_uuid())
-        .bind(event.id.as_bytes().as_slice())
-        .bind(created_at)
-        .fetch_optional(tx.conn())
-        .await?
-        .is_some();
+        let resent = crate::event::live_event_exists(tx.conn(), community_id, event).await?;
         return Ok(ChannelCreate::Exists { resent });
     }
 
@@ -805,7 +790,9 @@ pub async fn list_auto_join_channels(
 /// A kind:9022 leave or a kind:9001 removal keeps the row with `removed_at`
 /// set, so a channel the person left is not listed. Read without the
 /// membership lock: [`crate::channel_members::put_first_member`] decides
-/// again under it.
+/// again under it. Runs on every admitted AUTH to a community that does not
+/// require relay membership; `idx_channels_auto_join` (migration 20261209192103) serves
+/// the outer scan, so keep its predicate and this `WHERE` in step.
 pub async fn list_never_joined_auto_join_channels(
     pool: &PgPool,
     community_id: CommunityId,
@@ -2124,6 +2111,7 @@ pub async fn soft_delete_channel_capturing_members(
     .bind(channel_id)
     .fetch_one(writer.tx.conn())
     .await?;
+    // scope-lint: roster: channel deletion captures every member, writers included, for removal notices
     let members: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL \
@@ -2656,7 +2644,9 @@ mod group_list_tag_tests {
             labels: vec!["news".into(), "team".into()],
             created_by: vec![0xab; 32],
         };
-        let roles = ["member", "owner", "guest", "admin", "bot", "unknown"];
+        let roles = [
+            "member", "owner", "guest", "admin", "bot", "unknown", "writer",
+        ];
         let members: Vec<_> = roles
             .iter()
             .enumerate()
@@ -2704,6 +2694,7 @@ mod group_list_tag_tests {
             tag(&["p", &"03".repeat(32), "", "admin"]),
             tag(&["p", &"04".repeat(32), "", "bot"]),
             tag(&["p", &"05".repeat(32), "", "unknown"]),
+            tag(&["p", &"06".repeat(32), "", "writer"]),
         ]);
         assert_eq!(
             raw(group_members_tags("group", Some(&identity), &members).unwrap()),

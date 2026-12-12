@@ -300,7 +300,8 @@ given (`crates/buzz-git-gate/src/lib.rs`), and `lands_ok` restates
 `LandsUnderCurrentAuthority` from `docs/spec/GitGovernance.tla`. Cargo builds
 the same function bodies that Verus checks. The relay builds the `Input` in
 `api/git/gate.rs` and `buzz-db`'s `git_land`, outside the proof. That covers
-SQL authorization and admission, owner resolution, live grants, evidence
+SQL authorization and admission, owner resolution, live grants, the
+floor's grant ceiling for the repo's labels (`KeyFacts::ceiling`), evidence
 selection and the newest approval per signer, ref, head and base, NIP-FI
 classification, rule expansion, Git ancestry and fast-forward detection, the
 secret scan, and commit attribution (`introducers`). A fact the `Input` has
@@ -360,7 +361,7 @@ patch chains or for ref-state notices.
 
 **Conformance replay checks traces that ran.** `buzz_conformance::git_land`
 replays the land's trace against an independent checker, only in runs with a
-tracer armed (tests; production uses `NoopLandTracer`). Three limits apply:
+tracer armed (tests; production uses `NoopLandTracer`). Five limits apply:
 
 - It compares the repository's `authority_version`. Community, membership
   and admission writes are fenced by other locks, which the trace doesn't
@@ -371,6 +372,17 @@ tracer armed (tests; production uses `NoopLandTracer`). Three limits apply:
   `EvidenceAdmitted` step traces as a `git_check_admission` coverage breach.
 - The relay emits no `PointerObserved`. Only fixtures do, so replay never
   checks that the stored pointer moved only by a won land.
+- Delegation caps (trace v2) are checked from the inputs each `Decide` and
+  `Read` reports: own role, owner role, grant level and ceiling, plus the
+  command's needed role. A stale ceiling is caught only after a `CapSet`
+  witness, which laps and tests record and production writers do not. It
+  is caught only for decisions that started after that write committed,
+  because a floor write bumps no repository's `authority_version`.
+- The receive-pack preflight, a member check before the pack is decoded,
+  emits no `Decide`. A fresh push it refuses leaves no trace, and the trace
+  can't see a preflight that refuses wrongly. The final land decision,
+  under its own snapshot, is traced. A test that lowers a cap mid-push
+  replays it.
 
 **Limits the decision keeps on purpose.** Each one fails closed or is
 documented as unsupported:

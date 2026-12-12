@@ -450,7 +450,7 @@ export function rustModules(file, source) {
 // (`pool_lifecycle::tests::name` for `#[path = "../src/pool_lifecycle.rs"]
 // mod pool_lifecycle;`), which is how nextest lists them for the binary. An
 // integration-test root with no test function of its own (a wrapper around a
-// source module, as buzz-acp's pool_lifecycle_state) has only these.
+// source module) has only these.
 export function rustIncludedTests(file, source, seen = new Set([file])) {
   return rustModules(file, source).flatMap(({ name, file: module }) => {
     if (seen.has(module)) return [];
