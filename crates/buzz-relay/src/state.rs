@@ -1909,6 +1909,12 @@ pub struct AppState {
     pub tracer: Arc<dyn buzz_conformance::Tracer>,
     /// The Git land's conformance trace (`buzz_conformance::git_land`).
     pub land_tracer: Arc<dyn buzz_conformance::git_land::LandTracer>,
+    /// Optional Enforce-mode Git auth conformance trace sink (`buzz_conformance::git_auth`).
+    ///
+    /// `None` in ordinary runs (zero overhead). Live laps set
+    /// `BUZZ_GIT_RELAY_TRACE=<new path>` at relay startup; tests bind a
+    /// collector directly on `AppState`.
+    pub git_auth_tracer: Option<crate::conformance::GitAuthSink>,
 
     /// Inter-relay mesh handle, set once by `main.rs` after `mesh_boot` (never
     /// a constructor parameter, so `AppState::new` call sites are untouched).
@@ -2235,6 +2241,7 @@ impl AppState {
             // `crates/buzz-test-client` once those land).
             tracer: Arc::new(crate::conformance::NoopTracer),
             land_tracer: Arc::new(buzz_conformance::git_land::NoopLandTracer),
+            git_auth_tracer: None,
             mesh: Arc::new(std::sync::OnceLock::new()),
             nip_fi_verifier,
             nip_fi_policy,

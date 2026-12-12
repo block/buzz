@@ -4,9 +4,40 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use buzz_conformance::git_auth::GitAuthRecord;
 use buzz_conformance::{TraceStep, Tracer};
+
+/// Sink for Enforce-mode Git auth conformance records (`buzz_conformance::git_auth`).
+pub type GitAuthSink = Arc<dyn Fn(GitAuthRecord) + Send + Sync>;
+
+/// Open a new private JSONL sink for Enforce-mode Git auth conformance capture
+/// (enabled in live laps via `BUZZ_GIT_RELAY_TRACE=<new path>`).
+///
+/// Uses `create_new(true)` (and `0o600` on Unix) so separate laps never mix
+/// records in the same file.
+pub fn open_git_auth_jsonl_sink(path: &Path) -> std::io::Result<GitAuthSink> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let out = Mutex::new(BufWriter::new(options.open(path)?));
+    Ok(Arc::new(move |record: GitAuthRecord| {
+        let mut guard = match out.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if let Ok(line) = serde_json::to_string(&record) {
+            let _ = guard.write_all(line.as_bytes());
+            let _ = guard.write_all(b"\n");
+            let _ = guard.flush();
+        }
+    }))
+}
 
 /// Zero-cost tracer used in production builds. Records nothing — the
 /// emitter call still constructs the action arguments, but the build can
