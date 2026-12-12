@@ -59,7 +59,10 @@ SELECT s.*, (s.rank=0 OR EXISTS (
     WHERE addressed.community_id=$1 AND addressed.id=s.event_id
       AND addressed.created_at=s.event_created_at
       AND EXISTS (SELECT 1 FROM jsonb_array_elements(addressed.tags) tag
-                  WHERE tag->>0='p' AND tag->>1=$2)
+                  WHERE tag->>0='p' AND tag->>1=$2
+                    AND NOT (COALESCE(tag->>3,'')='owner' AND EXISTS (
+                      SELECT 1 FROM jsonb_array_elements(addressed.tags) marker
+                      WHERE marker='[\"buzz:workflow\",\"true\"]'::jsonb)))
 )) AS directly_addressed, EXISTS (
     SELECT 1 FROM channel_members cm
     JOIN channels c ON c.community_id=cm.community_id AND c.id=cm.channel_id

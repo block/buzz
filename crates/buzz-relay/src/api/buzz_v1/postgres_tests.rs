@@ -1307,3 +1307,51 @@ async fn channel_evidence_direct_precedence_precedes_async_p_index_and_revokes_a
         .execute(f.state.db.pool()).await.unwrap();
     assert!(f.get(path).await["rows"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn channel_evidence_workflow_owner_is_attribution_unless_also_personally_addressed() {
+    let mut f = Accessory::new().await;
+    Arc::make_mut(&mut Arc::make_mut(&mut f.state).config).channel_mentions_enabled = true;
+    buzz_db::channel_mentions::set_enabled(true);
+    sqlx::query("INSERT INTO users (community_id,pubkey) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+        .bind(f.community.as_uuid())
+        .bind(f.actor.public_key().as_bytes().as_slice())
+        .execute(f.state.db.pool())
+        .await
+        .unwrap();
+    for direct in [false, true] {
+        let owner = f.actor.public_key().to_hex();
+        let mut tags = vec![
+            Tag::parse(["h", &f.channel.to_string()]).unwrap(),
+            Tag::parse(["mention-all", "people"]).unwrap(),
+            Tag::parse(["buzz:workflow", "true"]).unwrap(),
+            Tag::parse(["p", &owner, "", "owner"]).unwrap(),
+        ];
+        if direct {
+            tags.push(Tag::parse(["p", &owner]).unwrap());
+        }
+        let event = EventBuilder::new(Kind::Custom(9), format!("workflow direct {direct}"))
+            .tags(tags)
+            .sign_with_keys(&f.other)
+            .unwrap();
+        f.state
+            .db
+            .insert_event(Scope::Channel(f.community, f.channel), &event)
+            .await
+            .unwrap();
+        let page = f
+            .get("/buzz/v1/me/mentions?include_channel_mentions=true")
+            .await;
+        let row = page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == event.id.to_hex())
+            .unwrap();
+        assert_eq!(
+            row["mention_kind"],
+            if direct { "direct" } else { "channel" }
+        );
+    }
+}

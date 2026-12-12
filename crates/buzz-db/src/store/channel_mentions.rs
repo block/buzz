@@ -98,6 +98,7 @@ pub(crate) async fn snapshot(
         WHERE cm.community_id=$1 AND cm.channel_id=$2 AND cm.removed_at IS NULL
           AND cm.role IN ('owner','admin','member','guest') AND cm.pubkey<>$7
           AND c.channel_type IN ('stream','forum') AND c.deleted_at IS NULL
+          AND NOT ('buzz.solo'=ANY(c.labels))
           AND u.deactivated_at IS NULL AND u.agent_owner_pubkey IS NULL",
     )
     .bind(community.as_uuid())

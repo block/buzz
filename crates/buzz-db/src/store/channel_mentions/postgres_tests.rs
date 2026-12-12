@@ -187,6 +187,15 @@ async fn large_channel_snapshot_orders_membership_and_retains_every_recipient() 
         .unwrap();
     sqlx::query("UPDATE channel_members SET removed_at=now() WHERE community_id=$1 AND pubkey=decode($2,'hex')")
         .bind(c.as_uuid()).bind(format!("{:064x}",4000)).execute(&mut *membership).await.unwrap();
+    let joined = format!("{:064x}", 4001);
+    sqlx::query("INSERT INTO users (community_id,pubkey) VALUES ($1,decode($2,'hex'))")
+        .bind(c.as_uuid())
+        .bind(&joined)
+        .execute(&mut *membership)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO channel_members (community_id,channel_id,pubkey,role) VALUES ($1,$2,decode($3,'hex'),'member')")
+        .bind(c.as_uuid()).bind(ch).bind(&joined).execute(&mut *membership).await.unwrap();
     let e = message(&a, ch, "large audience", &marker(), 9);
     let pool = db.pool().clone();
     let publishing = e.clone();
@@ -206,7 +215,10 @@ async fn large_channel_snapshot_orders_membership_and_retains_every_recipient() 
     membership.commit().await.unwrap();
     assert!(task.await.unwrap().unwrap().1);
     let elapsed = start.elapsed();
-    assert_eq!(recipients(db.pool(), c, &e).await.len(), 3999);
+    let actual = recipients(db.pool(), c, &e).await;
+    assert_eq!(actual.len(), 4000);
+    assert!(actual.contains(&joined));
+    assert!(!actual.contains(&format!("{:064x}", 4000)));
     eprintln!("4000-member acceptance including membership contention: {elapsed:?}");
     let e2 = message(&a, ch, "measure held lock", &marker(), 9);
     let mut tx = db
@@ -258,4 +270,36 @@ async fn large_channel_snapshot_orders_membership_and_retains_every_recipient() 
         elapsed < std::time::Duration::from_secs(5),
         "acceptance exceeds existing 5s lock budget: {elapsed:?}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn solo_messages_never_gain_recipients_after_channel_conversion() {
+    let (db, c, ch, author) = fixture(2).await;
+    sqlx::query("UPDATE channels SET labels=ARRAY['buzz.solo'] WHERE community_id=$1 AND id=$2")
+        .bind(c.as_uuid())
+        .bind(ch)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let event = message(&author, ch, "solo audience", &marker(), 9);
+    db.insert_event(Scope::Channel(c, ch), &event)
+        .await
+        .unwrap();
+    assert!(recipients(db.pool(), c, &event).await.is_empty());
+    sqlx::query("UPDATE channels SET labels='{}' WHERE community_id=$1 AND id=$2")
+        .bind(c.as_uuid())
+        .bind(ch)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    db.insert_event(Scope::Channel(c, ch), &event)
+        .await
+        .unwrap();
+    assert!(recipients(db.pool(), c, &event).await.is_empty());
+    let later = message(&author, ch, "regular channel audience", &marker(), 9);
+    db.insert_event(Scope::Channel(c, ch), &later)
+        .await
+        .unwrap();
+    assert_eq!(recipients(db.pool(), c, &later).await.len(), 2);
 }

@@ -31,6 +31,10 @@ recipient set in the same admitted transaction. Failure rolls back acceptance.
 Duplicates never resnapshot; a scheduled instruction creates no recipients
 until its signed message is released. There is no recipient limit.
 
+Solo streams labelled `buzz.solo` never create recipient snapshots, including
+when an old event is replayed after conversion to a regular channel. Workflow
+owner attribution is not a personal mention; an additional ordinary `p` tag is.
+
 Recipients are active readable channel members with a user record, excluding
 the author, bot and writer roles, deactivated users and registered agent owners'
 agents. The sender's “Alerts N people” display is an estimate based on known
