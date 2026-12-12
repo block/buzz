@@ -27,8 +27,8 @@ pub struct Candidate {
     pub position: Position,
     /// Artifact to revalidate, absent for a removed membership.
     pub artifact_id: Option<Uuid>,
-    /// Channel the reader lost: a removed membership, or a deleted channel
-    /// that the reader could read.
+    /// Channel that left the reader's scope after a membership or policy change
+    /// or deletion.
     pub removed_channel: Option<Uuid>,
 }
 
@@ -179,7 +179,7 @@ impl Db {
 
 // Keep candidate access rules aligned with artifact_query::predicates, which owns
 // current-state visibility. This query also reads retained move, membership and
-// deleted channel rows.
+// deleted channel rows, and settings that took away access.
 const CANDIDATES: &str = r#"
 WITH visible AS NOT MATERIALIZED (
     SELECT c.id,c.deleted_at,c.artifact_access_modified_at FROM channels c
@@ -233,6 +233,31 @@ WITH visible AS NOT MATERIALIZED (
     WHERE $3::timestamptz IS NOT NULL AND r.artifact_access_modified_at >= $3
       AND r.artifact_access_modified_at <= $4
       AND (cardinality($8::text[])=0 OR a.artifact_type=ANY($8))
+    UNION ALL
+    -- A loss proves prior access only for its own audience. Read the latest
+    -- loss in this window that applies to this query and this reader.
+    SELECT loss.at,6,c.id::text,NULL::uuid,c.id
+    FROM channels c
+    CROSS JOIN LATERAL (
+        SELECT max(at) AS at FROM (VALUES
+            (c.artifact_listed_access_lost_at),
+            (CASE WHEN c.id=ANY($9) THEN c.artifact_open_access_lost_at END),
+            (CASE WHEN EXISTS (
+                SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id
+                AND m.channel_id=c.id AND m.pubkey=$2 AND m.removed_at IS NULL
+                AND m.role::text <> 'writer' AND m.joined_at <= c.artifact_member_access_lost_at
+            ) THEN c.artifact_member_access_lost_at END)
+        ) AS audience(at) WHERE at BETWEEN $3 AND $4
+    ) loss
+    WHERE c.community_id=$1 AND $3::timestamptz IS NOT NULL
+      AND GREATEST(c.artifact_listed_access_lost_at,c.artifact_open_access_lost_at,
+                   c.artifact_member_access_lost_at) >= $3
+      AND (NOT $12::boolean OR c.id=ANY($9))
+      AND (c.channel_type::text=ANY($11) OR c.id=ANY($9))
+      AND loss.at IS NOT NULL
+      -- If these settings still allowed the reader when the channel was
+      -- deleted, the deletion branch owns its removal.
+      AND NOT EXISTS (SELECT 1 FROM visible v WHERE v.id=c.id)
 )
 SELECT * FROM changes WHERE $5::timestamptz IS NULL OR (at,source,id)>($5,$6,$7)
 ORDER BY at,source,id LIMIT $10

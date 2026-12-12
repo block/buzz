@@ -126,7 +126,7 @@ async fn sync_rejoin_replays_old_heads_without_resetting_on_task_edits() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn sync_ignores_unchanged_visibility_and_ttl_changes() {
+async fn sync_excludes_ttl_channels_and_preserves_other_changes() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let permanent_id = Uuid::new_v4();
@@ -140,24 +140,24 @@ async fn sync_ignores_unchanged_visibility_and_ttl_changes() {
     };
     update(&f, f.home, rename).await;
     let renamed = sync(&f, Some(&first["checkpoint"])).await;
-    assert!(renamed["checkpoint"].is_string());
+    assert_eq!(renamed["changes"][0]["event"]["id"], permanent.id.to_hex());
+    assert_eq!(renamed["changes"].as_array().unwrap().len(), 1);
     let expire = buzz_db::channel::ChannelUpdate {
         ttl_seconds: Some(Some(3600)),
         ..Default::default()
     };
     update(&f, f.private, expire).await;
     let next = sync(&f, Some(&renamed["checkpoint"])).await;
-    assert!(next["checkpoint"].is_string());
+    let removed = json!({"type":"removeChannel","channelId":f.private});
+    assert_eq!(next["changes"][0]["event"]["id"], permanent.id.to_hex());
+    assert_eq!(next["changes"][1], removed);
     let expiring_id = Uuid::new_v4();
     let expiring = f.revision_as(&f.owner, f.private, expiring_id, "create", None);
     accept(&f, &expiring).await;
-    for checkpoint in [None, Some(&next["checkpoint"])] {
-        let page = sync(&f, checkpoint).await;
-        assert_eq!(page["changes"].as_array().unwrap().len(), 1);
-        assert_eq!(page["changes"][0]["artifactId"], permanent_id.to_string());
-        assert_eq!(page["changes"][0]["type"], "upsert");
-        assert!(page["checkpoint"].is_string());
-    }
+    let page = sync(&f, None).await;
+    assert_eq!(page["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(page["changes"][0]["event"]["id"], permanent.id.to_hex());
+    assert!(page["checkpoint"].is_string());
     let (status, current) = f
         .request(
             "/query",
@@ -181,7 +181,7 @@ async fn sync_ignores_unchanged_visibility_and_ttl_changes() {
     let delta = sync(&f, Some(&next["checkpoint"])).await;
     assert_eq!(
         delta["changes"],
-        json!([{"type":"remove","artifactId":permanent_id}])
+        json!([removed, {"type":"remove","artifactId":permanent_id}])
     );
     let scoped = json!({"artifact":"current","#h":[f.home]});
     let scoped = incremental(&f, &f.owner, scoped, None).await;
@@ -301,15 +301,10 @@ async fn incremental_continues_when_a_move_source_loses_access() {
             update(&f, f.home, private).await;
         }
         let delta = incremental(&f, &f.peer, query(), Some(&read["checkpoint"])).await;
-        // The peer could read the open source channel, so its deletion names
-        // it. A channel made private sends nothing: the relay keeps no record
-        // of who could read it before.
-        let expected = if delete_channel {
+        assert_eq!(
+            delta["changes"],
             json!([{"type":"removeChannel","channelId":f.home}])
-        } else {
-            json!([])
-        };
-        assert_eq!(delta["changes"], expected);
+        );
         let (status, current) = f
             .request_as(
                 &f.peer,
@@ -412,6 +407,9 @@ async fn incremental_unlisted_channels_require_membership_or_named_scope() {
     let id = Uuid::new_v4();
     let event = f.revision(id, "create", None);
     accept(&f, &event).await;
+    let named = json!({"artifact":"current","#type":["buzz.task"],"#h":[f.home]});
+    let named_start = incremental(&f, &f.peer, named.clone(), None).await;
+    let owner_start = sync(&f, None).await;
     let (_, before) = f
         .request_as(
             &f.peer,
@@ -440,7 +438,17 @@ async fn incremental_unlisted_channels_require_membership_or_named_scope() {
         )
         .await;
     assert!(status.is_success(), "{status}: {unlisted}");
-    assert_eq!(unlisted["changes"], json!([]));
+    assert_eq!(
+        unlisted["changes"],
+        json!([{"type":"removeChannel","channelId":f.home}])
+    );
+    for delta in [
+        incremental(&f, &f.peer, named, Some(&named_start["checkpoint"])).await,
+        sync(&f, Some(&owner_start["checkpoint"])).await,
+    ] {
+        assert_eq!(delta["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(delta["changes"][0]["event"]["id"], event.id.to_hex());
+    }
     for (scope, visible) in [
         (query(), false),
         (

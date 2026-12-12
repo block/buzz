@@ -1559,9 +1559,8 @@ async fn update_channel_on(
     // One static statement. A `None` field binds NULL and keeps the column
     // (`COALESCE`); no field can be set to NULL, except through the TTL flag,
     // which sets or clears the TTL and resets its deadline from now.
-    // Opening, listing or clearing the TTL can give readers a channel they
-    // could not read, so it moves `artifact_access_modified_at`: artifact sync
-    // then replays the channel's current artifacts. Other edits leave it.
+    // Keep each audience's last loss separately: unlisting can take a channel
+    // out of broad reads before another edit takes it out of named reads.
     let ttl_set = updates.ttl_seconds.is_some();
     let ttl_seconds = updates.ttl_seconds.flatten();
     let q = sqlx::query(
@@ -1582,6 +1581,19 @@ async fn update_channel_on(
                    AND (visibility <> 'open' OR (unlisted AND NOT COALESCE($5, unlisted)))) \
                OR ($8 AND $9::int IS NULL AND ttl_seconds IS NOT NULL) \
              THEN clock_timestamp() ELSE artifact_access_modified_at END, \
+         artifact_listed_access_lost_at = CASE \
+             WHEN ttl_seconds IS NULL AND visibility = 'open' AND NOT unlisted \
+               AND (COALESCE($3::channel_visibility, visibility) <> 'open' \
+                    OR COALESCE($5, unlisted) OR ($8 AND $9::int IS NOT NULL)) \
+             THEN clock_timestamp() ELSE artifact_listed_access_lost_at END, \
+         artifact_open_access_lost_at = CASE \
+             WHEN ttl_seconds IS NULL AND visibility = 'open' \
+               AND (COALESCE($3::channel_visibility, visibility) <> 'open' \
+                    OR ($8 AND $9::int IS NOT NULL)) \
+             THEN clock_timestamp() ELSE artifact_open_access_lost_at END, \
+         artifact_member_access_lost_at = CASE \
+             WHEN ttl_seconds IS NULL AND $8 AND $9::int IS NOT NULL \
+             THEN clock_timestamp() ELSE artifact_member_access_lost_at END, \
          updated_at = NOW() \
          WHERE community_id = $11 AND id = $12 AND deleted_at IS NULL",
     )

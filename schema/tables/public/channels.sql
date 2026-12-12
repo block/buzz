@@ -47,6 +47,11 @@ CREATE TABLE channels (
     -- Last access gain (opened, listed, or TTL cleared). Artifact sync replays
     -- the channel's current artifacts to readers after it moves.
     artifact_access_modified_at TIMESTAMPTZ NOT NULL DEFAULT 'epoch',
+    -- Last loss of broad listed access, explicit open access, and member
+    -- access when a permanent channel becomes temporary, respectively.
+    artifact_listed_access_lost_at TIMESTAMPTZ,
+    artifact_open_access_lost_at TIMESTAMPTZ,
+    artifact_member_access_lost_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, id),
     CONSTRAINT chk_channels_id_not_nil CHECK (id <> '00000000-0000-0000-0000-000000000000'::uuid)
 );
@@ -58,6 +63,9 @@ CREATE UNIQUE INDEX idx_channels_dm_hash ON channels (community_id, participant_
     WHERE participant_hash IS NOT NULL;
 CREATE INDEX idx_channels_community_type ON channels (community_id, channel_type);
 CREATE INDEX idx_channels_community_visibility ON channels (community_id, visibility);
+CREATE INDEX idx_channels_artifact_access_loss ON channels
+    (community_id, GREATEST(artifact_listed_access_lost_at, artifact_open_access_lost_at, artifact_member_access_lost_at))
+    WHERE GREATEST(artifact_listed_access_lost_at, artifact_open_access_lost_at, artifact_member_access_lost_at) IS NOT NULL;
 CREATE INDEX idx_channels_created_by ON channels (community_id, created_by);
 CREATE INDEX idx_channels_ttl_expiry ON channels (ttl_deadline)
     WHERE ttl_seconds IS NOT NULL AND archived_at IS NULL AND deleted_at IS NULL;

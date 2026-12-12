@@ -70,11 +70,9 @@ async fn incremental_access_gain_replays_existing_heads() {
                 ..Default::default()
             }
         } else {
-            let ttl = buzz_db::channel::ChannelUpdate {
-                ttl_seconds: Some(Some(3600)),
-                ..Default::default()
-            };
-            update(&f, channel, ttl).await;
+            // Start with a temporary channel so this case has no earlier loss to replay.
+            sqlx::query("UPDATE channels SET ttl_seconds=3600, ttl_deadline=now()+interval '1 hour' WHERE community_id=$1 AND id=$2")
+                .bind(f.community.as_uuid()).bind(channel).execute(&f.pool).await.unwrap();
             buzz_db::channel::ChannelUpdate {
                 ttl_seconds: Some(None),
                 ..Default::default()
@@ -100,8 +98,8 @@ async fn incremental_access_gain_replays_existing_heads() {
 }
 
 /// One checkpoint stays valid across an access gain and then deletions. A
-/// sync from it first replays the opened channel's head, then removes only
-/// the channels the reader could read when they were deleted.
+/// sync from it first replays the opened channel's head, then removes the
+/// channel each reader loses to a settings change or deletion.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn incremental_checkpoint_survives_access_gain_then_delete() {
@@ -135,12 +133,106 @@ async fn incremental_checkpoint_survives_access_gain_then_delete() {
     }
     let removed = |id: Uuid| json!({"type":"removeChannel","channelId":id});
     let peer = incremental(&f, &f.peer, query(), Some(&peer["checkpoint"])).await;
-    assert_eq!(peer["changes"], json!([removed(f.private)]));
+    assert_eq!(
+        peer["changes"],
+        json!([removed(f.home), removed(f.private)])
+    );
     let owner = incremental(&f, &f.owner, query(), Some(&owner["checkpoint"])).await;
     assert_eq!(
         owner["changes"],
         json!([removed(f.private), removed(f.home)])
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn incremental_ttl_removes_private_artifacts_only_for_readers() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let id = Uuid::new_v4();
+    let event = f.revision_as(&f.owner, f.private, id, "create", None);
+    accept(&f, &event).await;
+    age_heads(&f).await;
+    let owner = incremental(&f, &f.owner, query(), None).await;
+    assert_eq!(owner["changes"][0]["event"]["id"], event.id.to_hex());
+    let named = json!({"artifact":"current","#h":[f.private]});
+    let peer = incremental(&f, &f.peer, named.clone(), None).await;
+    assert_eq!(peer["changes"], json!([]));
+
+    update(
+        &f,
+        f.private,
+        buzz_db::channel::ChannelUpdate {
+            ttl_seconds: Some(Some(3600)),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let removed = json!([{"type":"removeChannel","channelId":f.private}]);
+    let first = incremental(&f, &f.owner, query(), Some(&owner["checkpoint"])).await;
+    assert_eq!(first["changes"], removed);
+    // An interrupted client can reuse its last saved checkpoint. The next
+    // completed pass also covers the change until the overlap ends.
+    for checkpoint in [&owner["checkpoint"], &first["checkpoint"]] {
+        let replay = incremental(&f, &f.owner, query(), Some(checkpoint)).await;
+        assert_eq!(replay["changes"], removed);
+    }
+    let private = incremental(&f, &f.peer, named, Some(&peer["checkpoint"])).await;
+    assert_eq!(private["changes"], json!([]));
+
+    // Simulate passing the overlap and the TTL deadline. Expiry archives
+    // the already-excluded channel and adds no fresh artifact change.
+    sqlx::query("UPDATE channels SET artifact_member_access_lost_at=artifact_member_access_lost_at-interval '1 hour', ttl_deadline=now()-interval '1 second' WHERE community_id=$1 AND id=$2")
+        .bind(f.community.as_uuid()).bind(f.private).execute(&f.pool).await.unwrap();
+    let reaped = buzz_db::channel::reap_expired_ephemeral_channels(&f.pool)
+        .await
+        .unwrap();
+    assert!(reaped.iter().any(|channel| channel.channel_id == f.private));
+    let expired = incremental(&f, &f.owner, query(), Some(&first["checkpoint"])).await;
+    assert_eq!(expired["changes"], json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn incremental_named_open_loss_does_not_leak_to_broad_reads() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    update(
+        &f,
+        f.private,
+        buzz_db::channel::ChannelUpdate {
+            visibility: Some("open".into()),
+            unlisted: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    let event = f.revision_as(&f.owner, f.private, Uuid::new_v4(), "create", None);
+    accept(&f, &event).await;
+    let named = json!({"artifact":"current","#h":[f.private]});
+    let before = incremental(&f, &f.peer, named.clone(), None).await;
+    assert_eq!(before["changes"][0]["event"]["id"], event.id.to_hex());
+    let broad = incremental(&f, &f.peer, query(), None).await;
+    assert_eq!(broad["changes"], json!([]));
+
+    update(
+        &f,
+        f.private,
+        buzz_db::channel::ChannelUpdate {
+            visibility: Some("private".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let after = incremental(&f, &f.peer, named, Some(&before["checkpoint"])).await;
+    assert_eq!(
+        after["changes"],
+        json!([{"type":"removeChannel","channelId":f.private}])
+    );
+    let after = incremental(&f, &f.peer, query(), Some(&broad["checkpoint"])).await;
+    assert_eq!(after["changes"], json!([]));
 }
 
 /// An older relay records a channel access change only by moving the
