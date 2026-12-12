@@ -1363,7 +1363,7 @@ pub async fn build_event_query_from_filter(
     query
 }
 
-/// Supply the reader only when a filter can return NIP-34 rows.
+/// Supply the reader when a filter can return repository events.
 pub(crate) fn git_metadata_reader(
     kinds: Option<&[i32]>,
     pubkey: &[u8; 32],
@@ -2538,6 +2538,19 @@ mod tests {
         community: buzz_core::CommunityId,
     ) -> EventQuery {
         filter_to_query_params(filter, channel_id, community, &test_relay())
+    }
+
+    /// A live mention read is served by a proved replica with no writer
+    /// recheck (`Db::query_events_live_history`). That is sound only while no
+    /// mention kind can return repository rows, so none may get a reader.
+    #[test]
+    fn mention_kinds_get_no_repository_reader() {
+        for kind in crate::subscription::ADDRESSED_KINDS {
+            assert!(
+                git_metadata_reader(Some(&[i32::from(kind)]), &[0; 32], None).is_none(),
+                "mention kind {kind} can return repository rows"
+            );
+        }
     }
 
     /// Each channel pin on a history query maps to the scope that names it.

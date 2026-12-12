@@ -374,6 +374,7 @@ pub struct Db {
 /// Dropping the session rolls the read-only transaction back and returns
 /// the connection to the pool.
 ///
+/// `WriterSnapshot` holds a primary snapshot for a window with auxiliary reads.
 /// `Writer` carries the writer pool: follow-ups there are authoritative by
 /// construction and need no session pinning.
 pub struct ReadSession {
@@ -392,9 +393,29 @@ pub(crate) enum ReadSessionInner {
     },
     /// The writer pool (cheap clone; Arc-backed).
     Writer(PgPool),
+    /// The primary transaction retained across the window and its auxiliary reads.
+    WriterSnapshot(sqlx::Transaction<'static, sqlx::Postgres>),
 }
 
 impl ReadSession {
+    pub(crate) async fn begin_writer_snapshot(
+        pool: &PgPool,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let conn = observability::acquire_writer(
+            pool,
+            observability::WriterOperation::SubscriptionHistory,
+        )
+        .await?;
+        let tx = sqlx::Transaction::begin(
+            conn,
+            Some(sqlx::SqlStr::from_static(
+                "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+            )),
+        )
+        .await?;
+        Ok(tx)
+    }
+
     /// Query events on this session (see [`Db::query_events`]).
     ///
     /// If the proved replica transaction fails mid-request, the session
@@ -407,6 +428,11 @@ impl ReadSession {
     /// as a request that routed to the writer to begin with.
     #[datastore_span(name = "read_session_query_events", system = "postgresql")]
     pub async fn query_events(&mut self, q: &EventQuery) -> Result<Vec<StoredEvent>> {
+        if self.is_replica() && q.git_reader.is_some() {
+            return Err(DbError::InvalidData(
+                "repository audience reads require a primary session".into(),
+            ));
+        }
         let degraded = match &mut self.inner {
             ReadSessionInner::Replica { tx, writer } => {
                 crate::datastore_span::set_route(DbPoolRole::Reader, "replica", "session");
@@ -441,6 +467,10 @@ impl ReadSession {
                 }
             }
             ReadSessionInner::Writer(pool) => return event::query_events(pool, q).await,
+            ReadSessionInner::WriterSnapshot(tx) => {
+                crate::datastore_span::set_route(DbPoolRole::Writer, "writer", "session");
+                return event::query_events_on(tx, q, event::ReadDeadline::PerRead).await;
+            }
         };
         // Replacing the inner drops the replica transaction (rolling it
         // back and returning the reader connection to its pool).

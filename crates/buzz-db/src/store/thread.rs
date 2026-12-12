@@ -1220,6 +1220,37 @@ impl Db {
         ))
     }
 
+    /// Return a channel window and a primary snapshot for its auxiliary reads.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "get_channel_window", system = "postgresql")]
+    pub async fn get_channel_window_with_primary_snapshot(
+        &self,
+        scope: Scope,
+        limit: u32,
+        cursor: Option<(DateTime<Utc>, Vec<u8>)>,
+        kind_filter: Option<&[u32]>,
+    ) -> Result<(crate::thread::ChannelWindow, ReadSession)> {
+        let (community, channel) = scope.channel_key()?;
+        let mut tx = ReadSession::begin_writer_snapshot(&self.pool).await?;
+        let window = crate::thread::get_channel_window_on(
+            &mut tx,
+            community,
+            channel,
+            limit,
+            cursor,
+            kind_filter,
+            crate::event::ReadDeadline::PerRead,
+        )
+        .await?;
+        Ok((
+            window,
+            ReadSession {
+                inner: ReadSessionInner::WriterSnapshot(tx),
+            },
+        ))
+    }
+
     /// Look up a single thread_metadata row by event_id.
     ///
     /// Scope: any community scope (lookup by event id). The caller passes the

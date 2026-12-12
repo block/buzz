@@ -520,20 +520,56 @@ mod postgres_tests {
         );
     }
 
-    /// pgschema cannot drop a foreign key from a partitioned table, so the
-    /// launcher that reuses its database drops those keys before apply.
+    /// pgschema cannot drop a foreign key from, or add a column to, a
+    /// partitioned table, so the launcher that reuses its database runs those
+    /// changes before apply.
     #[test]
-    fn partitioned_foreign_key_drop_runs_before_reused_apply() {
+    fn partitioned_table_changes_run_before_reused_apply() {
         let launcher = include_str!("../../../../scripts/start-relay-for-tests.sh");
-        let drop_at = launcher
-            .find("scripts/drop-partitioned-foreign-keys.sql")
-            .expect("start-relay-for-tests.sh runs scripts/drop-partitioned-foreign-keys.sql");
         let apply_at = launcher
             .find("./bin/pgschema apply")
             .expect("start-relay-for-tests.sh runs pgschema apply");
+        for script in [
+            "scripts/drop-partitioned-foreign-keys.sql",
+            "scripts/add-partitioned-columns.sql",
+        ] {
+            let run_at = launcher
+                .find(script)
+                .unwrap_or_else(|| panic!("start-relay-for-tests.sh runs {script}"));
+            assert!(
+                run_at < apply_at,
+                "start-relay-for-tests.sh must run {script} before pgschema apply"
+            );
+        }
+    }
+
+    /// The pre-apply script adds the repository audience check that its
+    /// migration adds, so it must carry that statement verbatim.
+    #[test]
+    fn partitioned_columns_script_matches_the_repo_coordinate_migration() {
+        let migration = include_str!(
+            "../../../../migrations/20261209224433_enforce_event_repo_coordinate_shape.sql"
+        );
+        let start = migration
+            .find("ALTER TABLE")
+            .expect("migration adds the check");
+        let end = start + migration[start..].find(';').expect("statement ends");
         assert!(
-            drop_at < apply_at,
-            "start-relay-for-tests.sh must drop the partitioned foreign keys before pgschema apply"
+            include_str!("../../../../scripts/add-partitioned-columns.sql")
+                .contains(&migration[start..=end]),
+            "scripts/add-partitioned-columns.sql must carry migration 20261209224433's \
+             ADD CONSTRAINT verbatim"
+        );
+        // The desired state declares the same check validated, as the script
+        // leaves it, so pgschema plans nothing for it.
+        let words = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = &migration[migration.find("CHECK (").expect("CHECK")..];
+        let body = words(&body[..body.find(") NOT VALID;").expect("NOT VALID check") + 1]);
+        assert!(
+            words(include_str!("../../../../schema/tables/public/events.sql"))
+                .contains(&format!("CONSTRAINT events_repo_coordinate_shape {body},")),
+            "schema/tables/public/events.sql must declare migration 20261209224433's CHECK, \
+             without NOT VALID"
         );
     }
 
@@ -1782,6 +1818,17 @@ mod postgres_tests {
             "events primary-key parity mismatch: the pgschema-bootstrapped, reconciled \
              desired state has drifted from the migrations; update the events_pkey block in \
              scripts/reconcile-schema-after-pgschema.sql and scripts/repair-events-pkey.sql"
+        );
+        let repo_coordinate = |defs: Vec<(_, _, _, _, _, _)>| {
+            defs.into_iter()
+                .filter(|(name, ..)| name == "repo_coordinate")
+                .collect::<Vec<_>>()
+        };
+        let desired_coordinate = repo_coordinate(columns(&desired, "events").await);
+        assert_eq!(desired_coordinate.len(), 1);
+        assert_eq!(
+            desired_coordinate,
+            repo_coordinate(columns(&migrated, "events").await)
         );
 
         for table in [

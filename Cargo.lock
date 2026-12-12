@@ -1537,6 +1537,8 @@ dependencies = [
 name = "buzz-db"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "buzz-conformance",
  "buzz-core",
  "buzz-datastore-tracing",
  "buzz-migration-lint",

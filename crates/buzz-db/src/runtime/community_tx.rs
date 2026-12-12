@@ -120,6 +120,7 @@ pub struct CommunityTx {
     pool: sqlx::PgPool,
     push_enqueue: Option<super::push_enqueue::PushEnqueue>,
     push_events: Vec<StagedPushEvent>,
+    repo_trace: Vec<serde_json::Value>,
 }
 
 /// When an event inserted on this transaction arrived, and its thread root
@@ -159,6 +160,7 @@ impl CommunityTx {
             pool: store.pool().clone(),
             push_enqueue: None,
             push_events: Vec::new(),
+            repo_trace: Vec::new(),
         })
     }
 
@@ -187,6 +189,7 @@ impl CommunityTx {
             pool: store.pool().clone(),
             push_enqueue: None,
             push_events: Vec::new(),
+            repo_trace: Vec::new(),
         })
     }
 
@@ -298,6 +301,10 @@ impl CommunityTx {
             .copied()
     }
 
+    pub(crate) fn stage_repo_trace(&mut self, record: serde_json::Value) {
+        self.repo_trace.push(record);
+    }
+
     /// Commit the transaction. This is the only commit path for admitted
     /// writes.
     ///
@@ -307,6 +314,9 @@ impl CommunityTx {
     pub async fn commit(mut self) -> Result<()> {
         self.flush_channel_ttl_refreshes().await?;
         self.tx.commit().await?;
+        for record in self.repo_trace {
+            crate::git_visibility::trace::emit(&record);
+        }
         if !self.activity.is_empty() {
             crate::store::activity::submit(&self.pool, self.scope.community(), self.activity);
         }

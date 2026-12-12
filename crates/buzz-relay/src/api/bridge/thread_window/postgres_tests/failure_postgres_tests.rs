@@ -79,68 +79,32 @@ async fn proxied_state(f: &Fixture) -> (Arc<AppState>, Arc<PausingProxy>) {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn thread_window_bridge_restarts_both_aux_hops_after_replica_failure() {
-    let mut f = Fixture::new().await;
+async fn thread_window_bridge_aux_hops_share_the_primary_snapshot() {
+    let f = Fixture::new().await;
     let reply = f.reply(0).await;
     let reaction = f.aux(7, &reply, Some(f.channel)).await;
-    // Two raw pages, so losing the snapshot after page one leaves a meaningful
-    // old cursor. The writer edit inserted later sorts before that cursor.
     f.copy_aux(&reaction, 1000, "fixture").await;
-    let reader_name = format!("tw-reader-{}", Uuid::new_v4());
-    let options: sqlx::postgres::PgConnectOptions =
-        crate::test_support::database_url().parse().unwrap();
-    // The replica reads through a proxy that holds the second aux page.
-    let proxy =
-        Arc::new(PausingProxy::spawn(options.get_host().to_owned(), options.get_port()).await);
-    let reader = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            options
-                .host("127.0.0.1")
-                .port(proxy.port)
-                .application_name(&reader_name),
-        )
-        .await
-        .unwrap();
-    let db = buzz_db::Db::from_pools(f.pool.clone(), reader.clone());
-    db.fence()
-        .force_open_for_tests(chrono::Utc::now() + chrono::Duration::seconds(10));
-    Arc::make_mut(&mut f.state).db = db;
-    let mut filter = f.filter();
-    filter["until"] = json!(f.root.created_at.as_secs() + 1);
-    filter["before_id"] = json!("00".repeat(32));
-    let request =
-        pause_after_aux_page(f.post(&f.keys, "/query", json!([filter])), proxy.clone()).await;
-    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name=$1 AND xact_start IS NOT NULL")
-        .bind(&reader_name).fetch_one(&f.pool).await.unwrap();
-    assert_eq!(held, 1, "must actually hold the proved replica transaction");
+    let filter = f.filter();
+    let (state, proxy) = proxied_state(&f).await;
+    let request = pause_after_aux_page(
+        post(state, &f.host, &f.keys, "/query", json!([filter])),
+        proxy.clone(),
+    )
+    .await;
     let edit = f.aux(40003, &reply, Some(f.channel)).await;
     let deletion = f.aux(5, &edit, None).await;
     f.tombstone(&edit).await;
-    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name=$1")
-        .bind(&reader_name)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    // Deliver the termination, so the held page fails and the closure
-    // restarts on the writer.
     proxy.set_paused(false);
+
     let (status, body) = request.await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(f.bounds(&body, &filter)["has_more"], false);
-    let ids = ids(&body, None);
-    assert!(
-        ids.contains(&deletion.id.to_hex().as_str()),
-        "restart must discover writer edit tombstone and its deletion"
-    );
-    assert!(!ids.contains(&edit.id.to_hex().as_str()));
-    assert_eq!(
-        ids.len(),
-        ids.iter().collect::<std::collections::HashSet<_>>().len(),
-        "discarded replica output must not duplicate events"
-    );
-    assert_eq!(ids.len(), 1004); // reply, 1001 reactions, deletion, bounds
-    reader.close().await;
+    assert!(ids(&body, Some(5)).is_empty());
+    assert_eq!(ids(&body, Some(7)).len(), 1001);
+
+    let fresh = f.query(&filter).await;
+    assert_eq!(ids(&fresh, Some(5)), [deletion.id.to_hex()]);
+    assert!(ids(&fresh, Some(40003)).is_empty());
 }
 
 #[tokio::test]

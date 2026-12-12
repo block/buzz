@@ -26,7 +26,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # Reject names that are not checks before doing any work.  Otherwise a
 # misspelled name selects nothing and the run reports success without having
 # checked anything.  The names are read from the `check` lines of this file.
-known=$({ echo refdb; sed -nE 's/^[glm]?check +([a-z0-9-]+) .*/\1/p' "$here/$(basename "$0")"; })
+known=$({ echo refdb; sed -nE 's/^[dglm]?check +([a-z0-9-]+) .*/\1/p' "$here/$(basename "$0")"; })
 for name in "$@"; do
   if ! printf '%s\n' "$known" | grep -qxF -- "$name"; then
     echo "error: unknown check '$name'" >&2
@@ -193,6 +193,39 @@ mcheck() {
   result=$(tlc "$name" MCGitGovernanceLand.tla "$cfg")
   case "$result" in violated:*) verdict="violated:$expect" ;; *) verdict=${result%% *} ;; esac
   report "$name" "$expect" "$verdict" "${result##* }" $(( $(date +%s) - start ))
+}
+
+# dcheck NAME EXPECT SCENARIO [FAULT] [DROP-PROPERTY...]
+#   A check of GitDiscussionAudience: MCGitDiscussionAudience.cfg with the
+#   scenario and, if given, the seeded fault; EXPECT as for check.
+#   When EXPECT is "pass" and DROP-PROPERTY names are given, those lines are
+#   stripped from the config so a complementary fault check proves the
+#   remaining properties still pass under the fault.
+dcheck() {
+  local name=$1 expect=$2 scenario=$3 fault=${4:-} cfg="$out/$1.cfg" p result start
+  local args=(-e '/^\\\*/d' -e "s/Scenario = \"full\"/Scenario = \"$scenario\"/")
+  wanted "$name" || return 0
+  shift 3
+  [ $# -gt 0 ] && shift
+  [ -n "$fault" ] && args+=(-e "s/Faults = {}/Faults = {\"$fault\"}/")
+  if [ "$expect" != pass ]; then
+    args+=(-e '/^INVARIANT /d' -e '/^PROPERTY /d')
+  else
+    for p in "$@"; do
+      args+=(-e "/^INVARIANT $p\$/d" -e "/^PROPERTY $p\$/d")
+    done
+  fi
+  sed "${args[@]}" MCGitDiscussionAudience.cfg >"$cfg"
+  if [ "$expect" != pass ]; then
+    if temporal "$expect" GitDiscussionAudience.tla || temporal "$expect" MCGitDiscussionAudience.tla; then
+      echo "PROPERTY $expect" >>"$cfg"
+    else
+      echo "INVARIANT $expect" >>"$cfg"
+    fi
+  fi
+  start=$(date +%s)
+  result=$(tlc "$name" MCGitDiscussionAudience.tla "$cfg")
+  report "$name" "$expect" "${result% *}" "${result#* }" $(( $(date +%s) - start ))
 }
 
 report() {
@@ -405,6 +438,31 @@ mcheck refines-blind-swap           GovRefined   's/Faults = {}/Faults = {"blind
 mcheck refines-blind-swap-refdb     RefDBRefined 's/Faults = {}/Faults = {"blind-swap"}/'
 mcheck refines-publish-after-expiry GovNeverPublishesAfterExpiry
 mcheck refines-aborts               GovNeverAborts
+
+# PR 1: discussion audience
+echo
+echo "Discussion audience (GitDiscussionAudience: three-state coord + live/req/search/count)"
+dcheck audience-full                 pass                    full
+dcheck audience-unresolved-is-chat   NeverDeliversUnresolved orphan     unresolved-is-chat
+dcheck audience-unresolved-others    pass                    orphan     unresolved-is-chat          NeverDeliversUnresolved
+dcheck audience-at-stamp             DeliversOnlyToAudience  go-private audience-at-stamp
+dcheck audience-at-stamp-others      pass                    go-private audience-at-stamp           DeliversOnlyToAudience
+dcheck audience-skip-evict           NothingAfterEvict       evict      skip-evict-on-live
+dcheck audience-skip-evict-others    pass                    evict      skip-evict-on-live          NothingAfterEvict DeliversOnlyToAudience
+dcheck audience-grant-is-audience    GitGrantGivesNoAudience grant      grant-is-audience
+dcheck audience-grant-others         pass                    grant      grant-is-audience           GitGrantGivesNoAudience DeliversOnlyToAudience
+dcheck audience-orphan-own-a-tag     ReplyWaitsForRoot       orphan     orphan-uses-own-a-tag
+dcheck audience-orphan-others        pass                    orphan     orphan-uses-own-a-tag       ReplyWaitsForRoot NeverDeliversUnresolved DeliversOnlyToAudience
+dcheck audience-read-own-a-tag       NeverDeliversUnresolved orphan     read-uses-own-a-tag
+dcheck audience-read-own-a-others    pass                    orphan     read-uses-own-a-tag         NeverDeliversUnresolved DeliversOnlyToAudience
+dcheck audience-count-search         DeliversOnlyToAudience  nonlive    count-search-skips-audience
+dcheck audience-count-search-others  pass                    nonlive    count-search-skips-audience DeliversOnlyToAudience
+dcheck audience-ignore-cred-scope    DeliversOnlyToAudience  scoped     ignore-cred-scope
+dcheck audience-ignore-cred-others   pass                    scoped     ignore-cred-scope           DeliversOnlyToAudience
+dcheck audience-bind-missing-open    DeliversOnlyToAudience  missing    bind-missing-open
+dcheck audience-bind-missing-others  pass                    missing    bind-missing-open           DeliversOnlyToAudience
+dcheck audience-unbound-delivers     NeverDeliversUnbound    missing
+dcheck audience-delivers             NeverDelivers           full
 
 echo
 if [ "$failures" -ne 0 ]; then

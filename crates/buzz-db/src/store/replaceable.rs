@@ -250,8 +250,8 @@ async fn replace_parameterized_event_in_transaction_impl(
 
         let sig_bytes = event.sig.serialize();
         let insert_result = sqlx::query(
-            "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+            "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before, repo_coordinate) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
              ON CONFLICT DO NOTHING",
         )
         .bind(community_id.as_uuid())
@@ -266,6 +266,7 @@ async fn replace_parameterized_event_in_transaction_impl(
         .bind(channel_id)
         .bind(d_tag)
         .bind(crate::event::extract_not_before(event))
+        .bind(crate::git_visibility::initial_coordinate(kind_i32))
         .execute(tx.conn())
         .await?;
 
@@ -557,8 +558,8 @@ pub(crate) async fn replace_addressable_event_under_lock(
     let d_tag = crate::event::extract_d_tag(event);
 
     let insert_result = sqlx::query(
-        "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+        "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, repo_coordinate) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
          ON CONFLICT DO NOTHING",
     )
     .bind(community_id.as_uuid())
@@ -572,6 +573,7 @@ pub(crate) async fn replace_addressable_event_under_lock(
     .bind(received_at)
     .bind(channel_id)
     .bind(d_tag.as_deref())
+    .bind(crate::git_visibility::initial_coordinate(kind_i32))
     .execute(tx.conn())
     .await?;
 

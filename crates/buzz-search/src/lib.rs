@@ -183,7 +183,7 @@ impl SearchService {
         // Hit metadata is an optimization hint. Only the canonical event can
         // establish that this page has no Git results to authorize.
         let is_git_metadata = |event: &buzz_core::StoredEvent| {
-            buzz_db::git_visibility::KINDS.contains(&i32::from(event.event.kind.as_u16()))
+            buzz_db::git_visibility::needs_audience_lookup(&event.event)
         };
         if events.iter().any(is_git_metadata) {
             if let Some(reader) = reader {

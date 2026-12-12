@@ -548,7 +548,7 @@ impl LockedMemberSnapshot {
             .await?;
         let received_at = Utc::now();
         let sig = event.sig.serialize();
-        let inserted = sqlx::query("INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
+        let inserted = sqlx::query("INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, repo_coordinate) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'') ON CONFLICT DO NOTHING")
             .bind(community_id.as_uuid()).bind(event.id.as_bytes().as_slice())
             .bind(pubkey.as_slice()).bind(created_at).bind(kind).bind(tags)
             .bind(&event.content).bind(sig.as_slice()).bind(received_at).bind(channel_id)
@@ -1114,6 +1114,10 @@ async fn put_members_on(
         .await?;
         for row in rows {
             let member = row_to_member_record(row)?;
+            // A writer reads nothing in the channel, so it is traced as absent,
+            // and a member <-> writer change as a membership change.
+            let reads = member.role != MemberRole::Writer.as_str();
+            crate::git_visibility::trace::stage_member(tx, &member.pubkey, channel_id, reads);
             written.insert(member.pubkey.clone(), member);
         }
     }
@@ -1311,6 +1315,7 @@ async fn remove_member_on(
     }
     crate::dm::release_dm_identity(tx.conn(), community_id, channel_id, pubkey).await?;
 
+    crate::git_visibility::trace::stage_member(tx, pubkey, channel_id, false);
     Ok(())
 }
 

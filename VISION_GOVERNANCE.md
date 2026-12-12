@@ -119,13 +119,13 @@ Public contributions stay portable, and your reputation on open projects travels
 
 ## Honest Edges
 
-**Private repo metadata follows the current channel.** Buzz resolves the repo
-when it serves or delivers NIP-34 events. Local private bindings require active
-channel membership. That covers NIP-34 events only. The desktop app sends pull
-request and issue comments, inline code comments, reviews and assignments as
-kind:1 notes, so they stay visible to the whole community even when the repo is
-private. Resolved foreign-repo discussions remain visible. Git discussions
-with missing or out-of-budget ancestry are withheld. Ref-state follows the
+**Private repo discussions follow the current channel.** Buzz resolves NIP-34
+metadata and threaded pull request or issue activity to a repository. The relay
+checks the current binding, active channel membership and credential channel
+restrictions when it serves or delivers the event. Git grants confer no
+discussion access. Resolved foreign-repo discussions remain visible. The relay
+withholds discussions while ancestry is missing, ambiguous or outside the
+resolution budget. Ref-state follows the
 repo's channel across relay-key rotations. If the name reservation is gone,
 retained local announcements for the name still restrict its audience.
 A foreign ref-state notice that shares a local private repository's name

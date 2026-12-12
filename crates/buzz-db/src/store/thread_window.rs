@@ -206,7 +206,8 @@ async fn writer_window(
 
 impl Db {
     /// Newest-first thread page and its proved replica transaction. Backward
-    /// cursors supply an upper bound, including terminal pages; no forward
+    /// cursors supply an upper bound, including terminal pages; with auxiliary
+    /// reads, the window and closure use one primary snapshot. No forward
     /// thread "last delivered row is newest" inference is used. Head routing
     /// inherits the existing default-off budget. Writer follow-ups are pooled,
     /// not a snapshot spanning the response or subsequent history pages. The
@@ -227,6 +228,17 @@ impl Db {
                 "thread window is for channel {}, but its scope is {scope:?}",
                 request.channel
             )));
+        }
+        if request.include_aux {
+            let mut tx = ReadSession::begin_writer_snapshot(&self.pool).await?;
+            set_deadline(&mut tx).await?;
+            let window = select_window(&mut tx, community, request, budget).await?;
+            return Ok((
+                window,
+                ReadSession {
+                    inner: ReadSessionInner::WriterSnapshot(tx),
+                },
+            ));
         }
         let cursor = request.cursor.as_ref().map(cursor_key).transpose()?;
         let path = if cursor.is_some() {
@@ -301,6 +313,8 @@ pub struct AuxQuery<'a> {
     pub targets: &'a [String],
     /// Auxiliary kinds for this hop.
     pub kinds: &'a [u32],
+    /// Authenticated reader for the repository audience predicate.
+    pub reader: crate::git_visibility::Reader,
     /// Fresh writer-authorized channels for this page.
     pub accessible: &'a [Uuid],
     /// Last raw auxiliary scan position, not last delivered event.
@@ -308,6 +322,14 @@ pub struct AuxQuery<'a> {
     /// Optional lower `created_at` bound, so the `#e` probes can prune older
     /// `events` partitions. `None` scans the community's whole history.
     pub since: Option<DateTime<Utc>>,
+}
+
+impl AuxQuery<'_> {
+    fn can_match_repo_discussion(&self) -> bool {
+        self.kinds
+            .iter()
+            .any(|kind| crate::git_visibility::can_carry_repo_scope(*kind as i32))
+    }
 }
 
 /// Fixed raw auxiliary page budget (the probe is one extra row).
@@ -407,6 +429,9 @@ async fn select_aux(
             .push_bind(id)
             .push("))");
     }
+    if query.can_match_repo_discussion() {
+        crate::git_visibility::push_filter(&mut q, "events", &query.reader);
+    }
     q.push(" ORDER BY created_at DESC, id ASC LIMIT ")
         .push_bind(AUX_LIMIT as i64 + 1);
     // Never collect a full raw page: 1,001 ingest-valid edits can contain
@@ -464,16 +489,20 @@ async fn writer_aux(
 }
 
 impl ReadSession {
-    /// Strict NIP-CW thread-mode auxiliary scan on the same proved snapshot, with the
-    /// existing permanent writer degradation on mid-request replica failure.
-    /// Exception: a statement cancel (57014) is returned and the session stays
-    /// on the replica.
+    /// Strict NIP-CW thread-mode auxiliary scan on the serving snapshot.
+    /// Repository-scoped kinds require a primary session. Replica failures on
+    /// other kinds degrade to the writer, except statement cancellations.
     #[datastore_span(name = "thread_window_aux", system = "postgresql")]
     pub async fn thread_window_aux(
         &mut self,
         query: &AuxQuery<'_>,
         budget: &mut ScanBudget,
     ) -> Result<AuxPage> {
+        if self.is_replica() && query.can_match_repo_discussion() {
+            return Err(invalid(
+                "repository auxiliary reads require a primary session",
+            ));
+        }
         let writer = match &mut self.inner {
             ReadSessionInner::Replica { tx, writer } => {
                 // Before the await, as in `ReadSession::query_events`, so a
@@ -510,6 +539,10 @@ impl ReadSession {
                 }
             }
             ReadSessionInner::Writer(pool) => return writer_aux(pool, query, budget).await,
+            ReadSessionInner::WriterSnapshot(tx) => {
+                crate::datastore_span::set_route(DbPoolRole::Writer, "writer", "session");
+                return select_aux(tx, query, budget).await;
+            }
         };
         self.inner = ReadSessionInner::Writer(writer.clone());
         writer_aux(&writer, query, budget).await

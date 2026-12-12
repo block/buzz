@@ -123,3 +123,50 @@ The integration replay is the **next** ratchet — once the read-seam
 emitter lands on Eva's integration branch the harness will drive the
 existing e2e suite with a `JsonlTracer` per request and assert
 `check_trace` for every captured trace.
+
+## Discussion audience (`discussion`)
+
+`check_discussion_trace` replays `docs/spec/GitDiscussionAudience.tla`'s
+five properties against facts the relay emits. Its fixtures run in
+`cargo test -p buzz-conformance --test discussion_fixtures`. Traces
+recorded from live laps replay with
+`BUZZ_DISCUSSION_TRACES=<dir> BUZZ_DISCUSSION_SEAMS=fanout,req_history,search,count,http_query,http_count,feed_mentions cargo test -p buzz-conformance --test discussion_replay`.
+What it still does not see:
+
+- **Resolution from tags.** The checker derives a reply's repository from
+  its root's stamp. It does not parse tags, so a root event's own stamp,
+  and an unresolved reply to a non-repository root, are taken as the relay
+  wrote them. Whether a signed `a` tag names the right repository belongs to
+  the classifier's SQL tests.
+- **Write-site facts are trusted.** Membership, binding, visibility and
+  grants come from `member`, `bind`, `visibility` and `grant` facts emitted
+  where they are written. A write path that doesn't emit is invisible, and
+  so is a change the database makes without the relay. The checker can catch
+  a decision that disagrees with those writes. It cannot catch writes that
+  are wrong themselves.
+- **Credential scope.** `in_scope` is the decision's own reading. No
+  write-site fact backs it, so a wrong scope reading is not detected.
+- **Withheld events are not judged further.** A withhold is always allowed.
+  Over-withholding is a liveness bug, which the laps' positive controls
+  catch, not this checker.
+- **Fixture preludes.** A rolling-upgrade scenario starts from state an old
+  relay wrote (`origin: fixture`). That state is the test's claim, not
+  something observed.
+- **Traced reads run a different query.** With tracing on, history and
+  COUNT skip recent-pass splitting and the per-channel lateral, and page in a
+  CTE so withheld rows can be seen. The audience predicate is the same code
+  in both modes; the query around it is not. Replay therefore proves the
+  traced shapes only. The untraced shapes are covered by the untraced laps
+  and the existing unit tests, not by replay.
+- **Observation budget.** A traced history page or COUNT records every
+  delivered candidate and at most 1,024 withheld ones, and its `pass` still
+  counts every candidate. A pass over the budget therefore fails replay as a
+  short pass (`discussion_bad_over_budget_page.jsonl`). The failure is
+  deliberate: replay doesn't vouch for candidates it never saw, so a run
+  with that much withheld data proves nothing about that page.
+- **Reaction writes.** This checker covers the audience for reads. Authorization to submit a reaction to a repository event is a separate write-path follow-up.
+- **Ancestry budget.** The checker restates the relay's budget of 128
+  distinct events, including the candidate, for a single-root chain. A trace
+  carries one `root` per event, so multi-parent traversal (several `e`
+  tags, shared ancestors counted once) is outside replay coverage and
+  belongs to `git_visibility`'s PostgreSQL tests.
