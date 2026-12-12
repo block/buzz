@@ -107,7 +107,7 @@ impl DefaultBranchSnapshot {
         reader: &nostr::PublicKey,
     ) -> Result<Self, Response> {
         let picked = super::transport::read_picked(
-            &state.db,
+            state,
             tenant.community(),
             &repo,
             reader,
@@ -411,7 +411,7 @@ async fn get_default_branch(
     // refuse until an operator reconciles the cache.
     let repo = super::land::coordinate(&owner, repo_name);
     let (digest, manifest) = super::transport::read_picked(
-        &state.db,
+        &state,
         auth.tenant.community(),
         &repo,
         &auth.caller,

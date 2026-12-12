@@ -285,6 +285,7 @@ gcheck gov-alias         pass alias
 gcheck gov-fence         pass fence
 gcheck gov-attest        pass attest
 gcheck gov-unattested    pass unattested
+gcheck gov-cap           pass cap
 
 echo
 echo "Seeded governance errors (each must violate the property named)"
@@ -292,6 +293,10 @@ gcheck announcer-is-owner        LandsUnderCurrentAuthority    authority  announ
 gcheck owner-borrows-agent-repo  LandsUnderCurrentAuthority    authority  owner-borrows-agent-repo
 gcheck agent-uses-owner          LandsUnderCurrentAuthority    authority  agent-uses-owner
 gcheck grant-uncapped            LandsUnderCurrentAuthority    authority  grant-uncapped
+gcheck grant-cap-ignored         LandsUnderCurrentAuthority    cap        grant-cap-ignored
+gcheck grant-cap-at-use-only     GrantCommandsAuthorized       cap        grant-cap-at-use-only
+gcheck writer-reads              ReadsAreGovernedAndRecorded   cap        writer-reads
+gcheck writer-owner-grants       ReadsAreGovernedAndRecorded   cap        writer-owner-grants
 gcheck issue-by-nonowner GrantCommandsAuthorized stored issue-by-nonowner
 gcheck revoke-by-outsider GrantCommandsAuthorized stored revoke-by-outsider
 gcheck repo-admin-revokes-wildcard GrantCommandsAuthorized stored repo-admin-revokes-wildcard
@@ -368,6 +373,7 @@ gcheck lands-member-agent-no-grant NeverLandsByMemberAgentWithoutGrant authority
 gcheck lands-grant-only-agent NeverLandsByGrantOnlyAgent fence
 gcheck lands-over-lower-grant NeverLandsOverLowerGrant authority
 gcheck lands-owner-outside NeverLandsWithOwnerOutside authority
+gcheck lands-over-ceiling NeverLandsOverCeiling cap
 gcheck lands-by-unowned-agent NeverLandsByUnownedAgent authority
 gcheck reads-by-grant-only-agent NeverReadsByGrantOnlyAgent fence
 gcheck reads-archived       NeverReadsArchived reads

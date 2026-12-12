@@ -254,7 +254,8 @@ pub(crate) async fn community_admin(tx: &mut CommunityTx, key: &[u8]) -> Result<
     Ok(active(tx, key).await? && admin(role.as_deref()))
 }
 /// Whether `key` administers `repo` in channel `ch`: directly, or, when
-/// `delegated`, through a live manage grant from an owner who does.
+/// `delegated`, through a live manage grant from an owner who does, within
+/// the repository's delegation ceiling.
 async fn repo_admin(
     tx: &mut CommunityTx,
     repo: &RepoCoordinate,
@@ -275,9 +276,42 @@ async fn repo_admin(
         return Ok(own_admin
             || (delegated
                 && admin(owner_facts.channel_role.as_deref())
-                && live_grant_level(tx, repo, key, owner).await? == Some(GrantAction::Manage)));
+                && live_grant_level(tx, repo, key, owner).await? == Some(GrantAction::Manage)
+                && repo_delegation_ceiling(tx, repo)
+                    .await?
+                    .is_none_or(|cap| cap >= GrantAction::Manage)));
     }
     Ok(own_admin)
+}
+
+/// The strictest delegation ceiling the community floor allows for `repo`, or
+/// `None` when no floor or active label cap applies.
+pub async fn repo_delegation_ceiling(
+    tx: &mut CommunityTx,
+    repo: &RepoCoordinate,
+) -> Result<Option<GrantAction>> {
+    let Some(Document {
+        body: Body::Floor {
+            labels: floor_labels,
+            ..
+        },
+        ..
+    }) = body(tx, &DocumentId::Floor).await?
+    else {
+        return Ok(None);
+    };
+    let repo_labels = match body(tx, &DocumentId::Labels(repo.clone())).await? {
+        Some(Document {
+            body: Body::Labels { values },
+            ..
+        }) => Some(values),
+        _ => None,
+    };
+    let effective = buzz_core::governance::effective_labels(&floor_labels, repo_labels.as_ref());
+    Ok(buzz_core::governance::delegation_ceiling(
+        &floor_labels,
+        &effective,
+    ))
 }
 
 /// The highest live grant level `owner` gave `agent` for `repo`. Callers
@@ -714,6 +748,20 @@ impl Db {
         let level = live_grant_level(&mut tx, repo, agent, owner).await?;
         tx.rollback().await?;
         Ok(level)
+    }
+
+    /// [`repo_delegation_ceiling`] in its own transaction, for the hook outside a land.
+    pub async fn git_repo_delegation_ceiling(
+        &self,
+        community: CommunityId,
+        repo: &RepoCoordinate,
+    ) -> Result<Option<GrantAction>> {
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await?;
+        let ceiling = repo_delegation_ceiling(&mut tx, repo).await?;
+        tx.rollback().await?;
+        Ok(ceiling)
     }
 
     /// Read a signed governance head with current repository authorization.

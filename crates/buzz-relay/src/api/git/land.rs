@@ -76,6 +76,8 @@ pub(super) struct Authority {
     pub controller: Vec<u8>,
     /// The role supplied by a live owner grant, before the owner cap.
     pub grant: Option<MemberRole>,
+    /// The repository's floor delegation ceiling, if capped (`None`: uncapped).
+    pub ceiling: Option<GrantAction>,
     /// When the authority relied on lapses with no write, if it does.
     pub valid_until: Option<chrono::DateTime<chrono::Utc>>,
     /// Whether the community admitted non-members when this was read.
@@ -162,7 +164,7 @@ pub(super) async fn land(
     let (verdict, role, version) = match judge(state, &mut tx, &change).await? {
         Judged::Refused(reason) => {
             let denials = refuse_all(&change, reason);
-            trace.decide(&denials, 0, None, &counted);
+            trace.decide(&denials, 0, None, &counted, trace::Authority::Unavailable);
             (Verdict::Refused(denials), None, None)
         }
         Judged::Held(mut authority, version) => {
@@ -201,7 +203,18 @@ pub(super) async fn land(
                 .into_iter()
                 .flatten()
                 .min();
-            trace.decide(&denials, version, until, &counted);
+            trace.decide(
+                &denials,
+                version,
+                until,
+                &counted,
+                super::reads::trace_authority(
+                    &authority.facts,
+                    authority.facts.git_admitted(authority.open),
+                    authority.grant,
+                    authority.ceiling.map(super::authority::grant_role),
+                ),
+            );
             if !denials.is_empty() {
                 (Verdict::Refused(denials), authority.role, Some(version))
             } else {
@@ -409,6 +422,9 @@ async fn judge(
             .map_err(unavailable)?,
         None => Vec::new(),
     };
+    let ceiling = buzz_db::governance::repo_delegation_ceiling(tx, change.repo)
+        .await
+        .map_err(unavailable)?;
     let open = !crate::members_only::in_tx(state, tx)
         .await
         .map_err(unavailable)?;
@@ -423,7 +439,7 @@ async fn judge(
     } else {
         change.actor.to_vec()
     };
-    let routes = routes(&facts, open, &grants);
+    let routes = routes(&facts, open, &grants, ceiling);
     let last = routes.last().expect("a direct route").clone();
     Ok(Judged::Held(
         Authority {
@@ -433,6 +449,7 @@ async fn judge(
             controller,
             facts,
             grant: last.grant,
+            ceiling,
             valid_until: last.valid_until,
             open,
             routes,
@@ -442,17 +459,21 @@ async fn judge(
 }
 
 /// The ways `facts` may act, weakest first: direct membership, then each
-/// grant level that raises the credited role, with the latest expiry among
-/// the grants that reach it. A level that credits no more than a weaker one
-/// adds nothing, so a change never relies on a stronger grant than it needs.
+/// grant level that raises the credited role under `ceiling`, with the latest
+/// expiry among the grants that reach it. Equivalent credited routes collapse
+/// to one route keeping the longest eligible deadline; when a ceiling caps a
+/// stronger grant sharing that exact deadline, the route carries that stronger
+/// grant level into the gate and trace.
 fn routes(
     facts: &git_land::KeyFacts,
     open: bool,
     grants: &[buzz_db::git_grants::Grant],
+    ceiling: Option<GrantAction>,
 ) -> Vec<Route> {
+    let ceiling_role = ceiling.map(super::authority::grant_role);
     let mut routes = vec![Route {
         grant: None,
-        role: admitted_role(facts, open, None),
+        role: admitted_role(facts, open, None, ceiling_role),
         valid_until: None,
     }];
     for level in [GrantAction::Read, GrantAction::Push, GrantAction::Manage] {
@@ -460,9 +481,17 @@ fn routes(
             continue;
         };
         let grant = Some(super::authority::grant_role(level));
-        let role = admitted_role(facts, open, grant);
-        if routes.last().is_some_and(|r| r.role == role) {
-            continue;
+        let role = admitted_role(facts, open, grant, ceiling_role);
+        if let Some(last) = routes.last_mut() {
+            if last.role == role {
+                if last.grant.is_some()
+                    && last.valid_until == valid_until
+                    && ceiling.is_some_and(|c| c < level)
+                {
+                    last.grant = grant;
+                }
+                continue;
+            }
         }
         routes.push(Route {
             grant,
@@ -478,6 +507,7 @@ fn admitted_role(
     facts: &git_land::KeyFacts,
     open: bool,
     grant: Option<MemberRole>,
+    ceiling: Option<MemberRole>,
 ) -> Option<MemberRole> {
     if !facts.git_admitted(open) {
         return None;
@@ -486,6 +516,7 @@ fn admitted_role(
         facts.key.channel_role.as_deref(),
         facts.owner.as_ref().map(|(_, o)| o.channel_role.as_deref()),
         grant,
+        ceiling,
     )
 }
 
@@ -949,6 +980,7 @@ fn internal() -> Response {
 struct Trace<'a> {
     tracer: &'a std::sync::Arc<dyn LandTracer>,
     push: trace_id::Push,
+    operation: &'static str,
     /// Every ref the change publishes and the tip it publishes there.
     refs: Vec<(String, String)>,
     repo: String,
@@ -975,6 +1007,7 @@ impl<'a> Trace<'a> {
         Self {
             tracer,
             push: buzz_conformance::OpaqueId(change.new.to_string()),
+            operation: change.kind,
             refs,
             repo: change.repo.to_string(),
             actor: hex::encode(change.actor),
@@ -992,6 +1025,7 @@ impl<'a> Trace<'a> {
         read_version: u64,
         valid_until: Option<chrono::DateTime<chrono::Utc>>,
         counted: &BTreeMap<String, Counted>,
+        authority: trace::Authority,
     ) {
         for (git_ref, tip) in &self.refs {
             let verdict = if denials.iter().any(|d| &d.ref_name == git_ref) {
@@ -1016,6 +1050,12 @@ impl<'a> Trace<'a> {
                 new_tip: buzz_conformance::OpaqueId(tip.clone()),
                 actor: buzz_conformance::ActorLabel(self.actor.clone()),
                 read_version,
+                authority,
+                command: match self.operation {
+                    "default_branch" => trace::Command::Settings,
+                    "push" => c.command.unwrap_or(trace::Command::Unavailable),
+                    _ => trace::Command::Unavailable,
+                },
                 verdict,
                 valid_until: valid_until.and_then(|t| u64::try_from(t.timestamp_millis()).ok()),
                 evidence: opaque(&c.evidence),
@@ -1187,5 +1227,166 @@ mod tests {
         .await
         .expect("the ancestry check ends by its deadline");
         assert_eq!(stalled[0].kind, UpdateKind::NonFastForward);
+    }
+
+    #[test]
+    fn routes_preserve_stored_grant_level_under_cap() {
+        let at = |h: i64| Some(chrono::DateTime::from_timestamp(h * 3600, 0).unwrap());
+        let facts = git_land::KeyFacts {
+            key: git_land::Facts {
+                banned: false,
+                community_member: true,
+                channel_role: None,
+            },
+            owner: Some((
+                vec![1u8; 32],
+                git_land::Facts {
+                    banned: false,
+                    community_member: true,
+                    channel_role: Some("admin".into()),
+                },
+            )),
+        };
+
+        // Single push grant under a read ceiling keeps stored push grant + guest role.
+        let single = [buzz_db::git_grants::Grant {
+            level: GrantAction::Push,
+            expires_at: at(17),
+        }];
+        let r = routes(&facts, false, &single, Some(GrantAction::Read));
+        assert_eq!(
+            r,
+            vec![
+                Route {
+                    grant: None,
+                    role: None,
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Member),
+                    role: Some(MemberRole::Guest),
+                    valid_until: at(17),
+                },
+            ]
+        );
+
+        // Equivalent credited routes collapse to one route with the longest
+        // eligible deadline and its source grant.
+        let both = [
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Manage,
+                expires_at: at(12),
+            },
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Push,
+                expires_at: at(17),
+            },
+        ];
+        let r = routes(&facts, false, &both, Some(GrantAction::Push));
+        assert_eq!(
+            r,
+            vec![
+                Route {
+                    grant: None,
+                    role: None,
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Guest),
+                    role: Some(MemberRole::Guest),
+                    valid_until: at(17),
+                },
+                Route {
+                    grant: Some(MemberRole::Member),
+                    role: Some(MemberRole::Member),
+                    valid_until: at(17),
+                },
+            ]
+        );
+
+        // Under a read cap, a longer read grant beats a shorter push grant on
+        // the collapsed guest route.
+        let longer_read = [
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Read,
+                expires_at: at(20),
+            },
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Push,
+                expires_at: at(17),
+            },
+        ];
+        let r = routes(&facts, false, &longer_read, Some(GrantAction::Read));
+        assert_eq!(
+            r,
+            vec![
+                Route {
+                    grant: None,
+                    role: None,
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Guest),
+                    role: Some(MemberRole::Guest),
+                    valid_until: at(20),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn routes_keep_weakest_role_for_unexpiring_grants_without_floor() {
+        let facts = git_land::KeyFacts {
+            key: git_land::Facts {
+                banned: false,
+                community_member: true,
+                channel_role: None,
+            },
+            owner: Some((
+                vec![1u8; 32],
+                git_land::Facts {
+                    banned: false,
+                    community_member: true,
+                    channel_role: Some("admin".into()),
+                },
+            )),
+        };
+        let both = [
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Push,
+                expires_at: None,
+            },
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Manage,
+                expires_at: None,
+            },
+        ];
+        let r = routes(&facts, false, &both, None);
+        assert_eq!(
+            r,
+            vec![
+                Route {
+                    grant: None,
+                    role: None,
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Guest),
+                    role: Some(MemberRole::Guest),
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Member),
+                    role: Some(MemberRole::Member),
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Admin),
+                    role: Some(MemberRole::Admin),
+                    valid_until: None,
+                },
+            ],
+            "uncapped unexpiring push + manage grants must preserve the weakest-first Member route"
+        );
     }
 }

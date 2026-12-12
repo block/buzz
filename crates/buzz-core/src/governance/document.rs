@@ -50,7 +50,7 @@ pub enum Body {
 }
 
 /// The levels of a Git grant, lowest first; each includes those below it.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum GrantAction {
     /// Read repository content.
@@ -61,7 +61,8 @@ pub enum GrantAction {
     Manage,
 }
 
-/// Allowed protected-label values and optional creation default.
+/// Allowed protected-label values, optional creation default, and optional
+/// per-value delegation caps.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LabelDefinition {
@@ -69,6 +70,36 @@ pub struct LabelDefinition {
     pub values: BTreeSet<String>,
     /// Applied before a new repository becomes writable.
     pub default: Option<String>,
+    /// Optional highest grant level permitted for repositories carrying each value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub max_grant: BTreeMap<String, GrantAction>,
+}
+
+/// Effective protected labels for a repository: its explicit `labels:<repo>`
+/// head when present, otherwise the community floor's label defaults.
+pub fn effective_labels(
+    floor_labels: &BTreeMap<String, LabelDefinition>,
+    repo_labels: Option<&BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    match repo_labels {
+        Some(values) => values.clone(),
+        None => floor_labels
+            .iter()
+            .filter_map(|(k, d)| Some((k.clone(), d.default.clone()?)))
+            .collect(),
+    }
+}
+
+/// Strictest delegation ceiling the community floor sets across a repository's
+/// active labels, or `None` when no active label value defines a cap.
+pub fn delegation_ceiling(
+    floor_labels: &BTreeMap<String, LabelDefinition>,
+    labels: &BTreeMap<String, String>,
+) -> Option<GrantAction> {
+    labels
+        .iter()
+        .filter_map(|(name, value)| floor_labels.get(name)?.max_grant.get(value).copied())
+        .min()
 }
 
 /// One source-qualified conjunctive policy rule.
@@ -161,6 +192,11 @@ impl Document {
                         .is_some_and(|v| !def.values.contains(v))
                     {
                         return Err("label default outside enum".into());
+                    }
+                    for value in def.max_grant.keys() {
+                        if !def.values.contains(value) {
+                            return Err("label max_grant value outside enum".into());
+                        }
                     }
                 }
                 for rule in rules {
