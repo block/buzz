@@ -119,6 +119,24 @@ pub async fn step(
     skip: &[CommunityId],
     generation: i64,
 ) -> Result<Option<BackfillStep>> {
+    step_counted_as(
+        pool,
+        limit,
+        skip,
+        generation,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await
+}
+
+/// [`step`], with its checkouts counted under `operation`'s pool.
+pub(crate) async fn step_counted_as(
+    pool: &PgPool,
+    limit: i64,
+    skip: &[CommunityId],
+    generation: i64,
+    operation: crate::observability::WriterOperation,
+) -> Result<Option<BackfillStep>> {
     let mut refused: Vec<Uuid> = skip.iter().map(|community| *community.as_uuid()).collect();
     for _ in 0..STEP_COMMUNITY_CANDIDATES {
         // scope-lint: fleet: picks the next community with backfill work
@@ -140,12 +158,8 @@ pub async fn step(
             return Ok(None);
         };
         let community = CommunityId::from_uuid(id);
-        let Some(mut tx) = crate::begin_community_sweep_transaction(
-            pool,
-            community,
-            crate::observability::WriterOperation::Maintenance,
-        )
-        .await?
+        let Some(mut tx) =
+            crate::begin_community_sweep_transaction(pool, community, operation).await?
         else {
             refused.push(id);
             continue;
@@ -204,18 +218,13 @@ pub async fn step(
         }
 
         // The events primary key (community_id, created_at, id), scanned
-        // backwards from the cursor; other kinds are skipped as it goes.
-        let below_cursor = if cursor.is_some() {
-            "AND (e.created_at, e.id) < ($5, $6)"
-        } else {
-            ""
-        };
-        // scope-lint: manual: events and search_outbox use community_id = $1; only {below_cursor} varies
-        let sql = format!(
-            "WITH batch AS ( \
+        // backwards from the cursor; other kinds are skipped as it goes. With
+        // no cursor the bound is `infinity`, which every row is below.
+        let sql = "WITH batch AS ( \
                  SELECT e.id, e.created_at FROM events e \
                  WHERE e.community_id = $1 AND e.kind = ANY($2) AND e.deleted_at IS NULL \
-                   {below_cursor} \
+                   AND (e.created_at, e.id) < \
+                       (COALESCE($5::timestamptz, 'infinity'), COALESCE($6::bytea, ''::bytea)) \
                  ORDER BY e.created_at DESC, e.id DESC LIMIT $3 \
              ), queued AS ( \
                  INSERT INTO search_outbox (community_id, event_id, event_created_at, generation) \
@@ -225,17 +234,16 @@ pub async fn step(
              SELECT count(*) AS queued, \
                     min(event_created_at) AS oldest_at, \
                     (array_agg(event_id ORDER BY event_created_at, event_id))[1] AS oldest_id \
-             FROM queued"
-        );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+             FROM queued";
+        let row = sqlx::query(sql)
             .bind(id)
             .bind(SEARCHABLE_KINDS.as_slice())
             .bind(limit)
-            .bind(outbox_generation);
-        if let Some((at, event)) = &cursor {
-            query = query.bind(at).bind(event);
-        }
-        let row = query.fetch_one(tx.conn()).await?;
+            .bind(outbox_generation)
+            .bind(cursor.as_ref().map(|(at, _)| at))
+            .bind(cursor.as_ref().map(|(_, event)| event.as_slice()))
+            .fetch_one(tx.conn())
+            .await?;
         let queued: i64 = row.try_get("queued")?;
         let oldest_at: Option<DateTime<Utc>> = row.try_get("oldest_at")?;
         let oldest_id: Option<Vec<u8>> = row.try_get("oldest_id")?;

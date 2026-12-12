@@ -1278,7 +1278,7 @@ async fn apply_people(
             AND EXISTS (SELECT 1 FROM channels c WHERE c.community_id = $1 AND c.id = $2) \
             AND (t.read_at IS NOT NULL OR EXISTS (SELECT 1 FROM channel_members m \
                 WHERE m.community_id = $1 AND m.channel_id = $2 AND m.pubkey = r.actor \
-                    AND m.removed_at IS NULL)) \
+                    AND m.removed_at IS NULL AND m.role::text <> 'writer')) \
          ORDER BY r.actor, t.root, t.read_at DESC NULLS LAST",
     )
     .bind(community.as_uuid())

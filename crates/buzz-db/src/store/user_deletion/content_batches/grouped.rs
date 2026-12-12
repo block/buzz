@@ -97,6 +97,12 @@ pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
     for table in tables(batch)? {
         let pred = predicate(table)?;
         let active = active(table);
+        // `FOR UPDATE`, never a weaker lock: it must conflict with the
+        // `FOR KEY SHARE` that reply and reaction writers take on the event
+        // they name (`reference_check::lock_event`), so a writer in flight
+        // finishes before this batch rechecks for references, and a later one
+        // finds the event gone. The lock order matches theirs: side rows,
+        // reactions among them, sort before events (`tables`).
         let query = format!(
             "SELECT w.fingerprint=md5(to_jsonb(t)::text) AND NOT({active})
             FROM {table} t JOIN content_batch_work w ON w.table_name=$2 AND {pred}
@@ -182,6 +188,9 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
     let community = *tx.community().as_uuid();
     // Only a currently unreferenced row may be physically removed. Also check
     // selected rows in later batches; a concurrent reply must never lose a link.
+    // The events are locked `FOR UPDATE` (see `execute`), and this is a later
+    // statement under READ COMMITTED: it sees every reply or reaction that
+    // committed while that lock waited for its writer.
     let referenced: bool = sqlx::query_scalar(include_str!("recheck.sql"))
         .bind(community)
         .bind(number)
@@ -275,7 +284,8 @@ async fn forget_activity_previews(
                 AND e.created_at = (w.row_key->>'created_at')::timestamptz
             WHERE w.table_name = 'events' AND w.batch = $2
                 AND w.action IN ('would_delete','would_scrub')
-                AND e.channel_id IS NOT NULL) gone
+                AND e.channel_id IS NOT NULL
+                AND e.channel_id <> '00000000-0000-0000-0000-000000000000'::uuid) gone
         WHERE h.community_id = $1 AND h.channel_id = gone.channel_id
             AND (h.head_id = gone.id OR h.head_edit_id = gone.id)",
     )
@@ -406,9 +416,25 @@ pub(super) async fn verify_remaining(
     options: &ContentBatchOptions,
     start: &Value,
 ) -> Result<()> {
-    // scope-lint: manual: authored.sql has e.community_id=$1; every EXISTS has community_id=$1
     let targets = targets(start)?;
     let relay = start["trusted_relay_pubkey"].as_str();
+    if remains(conn, options.community, &targets, relay).await? {
+        return Err(invalid(
+            "supported rows remain after execution; deletion incomplete; rerun",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether any row content cleanup deletes for `targets` remains. Content runs
+/// this after execution, and profile cleanup runs it before removing a user.
+pub(in crate::store::user_deletion) async fn remains(
+    conn: &mut PgConnection,
+    community: Uuid,
+    targets: &[Vec<u8>],
+    relay: Option<&str>,
+) -> Result<bool> {
+    // scope-lint: manual: authored.sql has e.community_id=$1; every EXISTS has community_id=$1
     let query = format!("WITH authored AS ({}) SELECT EXISTS(SELECT 1 FROM authored WHERE kind=ANY($4))
         OR EXISTS(SELECT 1 FROM reactions WHERE community_id=$1 AND pubkey=ANY($2))
         OR EXISTS(SELECT 1 FROM push_leases WHERE community_id=$1 AND author=ANY($2))
@@ -418,16 +444,11 @@ pub(super) async fn verify_remaining(
         OR EXISTS(SELECT 1 FROM channel_heads WHERE community_id=$1 AND head_pubkey=ANY($2))
         OR EXISTS(SELECT 1 FROM thread_heads WHERE community_id=$1 AND activity_pubkey=ANY($2))",include_str!("authored.sql"));
     let remains: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
-        .bind(options.community)
-        .bind(&targets)
+        .bind(community)
+        .bind(targets)
         .bind(relay)
         .bind(KINDS)
         .fetch_one(&mut *conn)
         .await?;
-    if remains || workflows::remaining(conn, options.community, &targets).await? {
-        return Err(invalid(
-            "supported rows remain after execution; deletion incomplete; rerun",
-        ));
-    }
-    Ok(())
+    Ok(remains || workflows::remaining(conn, community, targets).await?)
 }

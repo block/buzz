@@ -25,7 +25,7 @@ use std::future::Future;
 use uuid::Uuid;
 
 use crate::error::MediaError;
-use crate::thumbnail::Thumb;
+use crate::thumbnail::Variant;
 
 /// The classification of one bucket key. `Unknown` is the deliberate
 /// catch-all — a malformed variant of a known prefix (e.g. a truncated
@@ -33,7 +33,8 @@ use crate::thumbnail::Thumb;
 /// `Auxiliary`, so visibility gauges stay loud instead of silently wrong.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyClass {
-    /// `{sha256}.thumb.{webp,jpg}` — attributed to the blob's sha.
+    /// `{sha256}.{variant}.{ext}` (thumb, emoji, medium, large) — attributed
+    /// to the blob's sha.
     Thumb { sha256: String },
     /// `{sha256}.{ext}` — physical bytes, logical join key.
     Blob { sha256: String, ext: String },
@@ -126,9 +127,9 @@ fn parse_canonical_uuid(s: &str) -> Option<Uuid> {
     Uuid::parse_str(s).ok()
 }
 
-/// `{sha256}.thumb.{webp,jpg}`
+/// `{sha256}.{variant}.{ext}`
 fn parse_thumb_key(key: &str) -> Option<String> {
-    let (sha256, _) = Thumb::parse(key)?;
+    let (sha256, _) = Variant::parse(key)?;
     is_sha256(sha256).then(|| sha256.to_string())
 }
 
@@ -448,6 +449,10 @@ mod tests {
                 KeyClass::Thumb { sha256: s.clone() }
             );
         }
+        assert_eq!(
+            classify_key(&format!("{s}.emoji.webp")),
+            KeyClass::Thumb { sha256: s.clone() }
+        );
         assert_eq!(classify_key(&format!("{s}.thumb.png")), KeyClass::Unknown);
     }
 

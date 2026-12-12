@@ -56,7 +56,10 @@ establish individual ownership.
 
 The signed-in owner can list their configurations in this community with
 `GET /v1/integrations`. It returns `integrations` with `id`, `source_agent`,
-`provider`, and `delivery_url`, plus a `next` UUID or `null`. Pass the UUID as `?after=…` on the next
+`provider`, `delivery_url`, and `settings` with `revision` and `config`. The config
+includes delivery mode, group action and the four CEL expressions. It contains no
+signing secret. Pages fit within 64 KiB, and `settings` is `null` if a single
+configuration exceeds that limit. Pass the `next` UUID as `?after=…` on the next
 request and include it in the signed URL. Both listing and deletion verify current ownership with the relay.
 To delete one, sign an empty-body
 `POST /v1/integrations/{id}/delete`. The gateway removes the configuration and
@@ -278,8 +281,21 @@ For caller-selected routing, set `delivery_mode` to `caller_selects_channel`,
 `{"destination_channel_id":"d14c01c8-aa35-4e30-8c73-85ffe089f35a","message":"Build passed"}`
 queues one message with that channel's `h` tag. Subscriptions are ignored in
 this mode. A missing value, non-string, malformed UUID or nil UUID fails the
-delivery and records the error in its timeline. The relay checks posting
-permission when the gateway submits the message.
+delivery and records the error in its timeline. Before posting, the gateway
+checks whether the registered agent belongs to that channel. If absent, it
+submits a signed NIP-29 join request (kind 9021) as the agent. The relay's
+ordinary self-join and posting rules apply. A private channel therefore needs
+to invite the agent first.
+
+The gateway checks the relay's published kind-39002 roster before sending the post.
+The relay updates that roster separately from its membership table, so it can lag
+a join or removal. A private-channel self-join refusal retries within the delivery
+budget to allow an invitation to appear in the roster. Other explicit join refusals
+fail the message. A lost join
+acknowledgment or an unavailable roster read retries through the outbox with
+the same join timestamp. If the relay accepts the join and the agent is
+still absent, the next attempt uses a fresh join timestamp so the relay can
+apply the membership write. The post retains its own signing timestamp.
 
 Caller-selected routing requires a source-agent registration. In both routing modes,
 a registered integration publishes with its bound agent’s key. The person who
@@ -301,8 +317,15 @@ The gateway sends JSON POST requests relative to the configured directory:
 | Path | Request | Response |
 | --- | --- | --- |
 | `sign-message` | `agent_pubkey`, `channel_id`, Unix-seconds `created_at`, and `post: {content, operation_id}` | `post: {event_id, event_json}` where `event_json` is the serialized signed event |
+| `sign-join` | `agent_pubkey`, `channel_id`, Unix-seconds `created_at` | `event_id` and `event_json` for the signed NIP-29 join request |
 | `relay-assertion` | `agent_pubkey`, `community_url` (canonical WebSocket origin) | `assertion` containing the agent's NIP-FI bearer token |
 | `sign-relay-auth` | `agent_pubkey`, `community_url`, `challenge` | `event_id` and `event_json` for the signed NIP-42 challenge |
+
+For a missing membership, the gateway calls `sign-join`. The signed event must
+be an empty kind 9021 with the requested `created_at` and exactly one `h` tag
+naming the requested channel. A repeated request for the same agent, channel
+and timestamp must produce the same event ID. Remote custodians need this
+endpoint to support joining provider-selected destinations.
 
 The post carries a channel `h` tag and a `nonce` containing the operation UUID
 or its lowercase SHA-256 digest. Grouped replies also send `post.root_event_id`.

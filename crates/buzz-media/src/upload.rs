@@ -9,7 +9,7 @@ use crate::auth::verify_upload_hash_only;
 use crate::config::MediaConfig;
 use crate::error::MediaError;
 use crate::storage::{BlobMeta, MediaStorage};
-use crate::thumbnail::{generate_image_metadata_sync, THUMBS};
+use crate::thumbnail::{generate_image_metadata_sync, generate_variant_sync, Variant};
 use crate::types::BlobDescriptor;
 use crate::upload_record::{record_upload_event, UploadAttribution, UploadEventFacts};
 use crate::validation::{
@@ -529,7 +529,7 @@ async fn prepare_image_metadata(
     Ok(meta)
 }
 
-/// Generate an image's metadata and store every thumbnail variant.
+/// Generate an image's metadata and store its thumbnails.
 ///
 /// Shared by the upload path and on-demand regeneration of missing thumbnails.
 pub async fn store_image_thumbnails(
@@ -552,11 +552,36 @@ pub async fn store_image_thumbnails(
     .await
     .map_err(|_| MediaError::Internal)??;
 
-    for (thumb, bytes) in THUMBS.into_iter().zip(thumbs.into_iter().flatten()) {
-        storage.put(&thumb.key(sha256), &bytes, thumb.mime).await?;
+    for (thumb, bytes) in thumbs {
+        put_variant(storage, sha256, thumb, &bytes).await?;
     }
 
     Ok(meta)
+}
+
+/// Build and store an image's emoji, medium or large variant, on its first
+/// request.
+pub async fn store_variant(
+    storage: &MediaStorage,
+    sha256: &str,
+    variant: Variant,
+    body: Bytes,
+    mime: &str,
+) -> Result<(), MediaError> {
+    let mime = mime.to_owned();
+    let webp = tokio::task::spawn_blocking(move || generate_variant_sync(&body, &mime, variant))
+        .await
+        .map_err(|_| MediaError::Internal)??;
+    put_variant(storage, sha256, variant, &webp).await
+}
+
+async fn put_variant(
+    storage: &MediaStorage,
+    sha256: &str,
+    variant: Variant,
+    bytes: &[u8],
+) -> Result<(), MediaError> {
+    storage.put(&variant.key(sha256), bytes, variant.mime).await
 }
 
 fn build_descriptor(
@@ -618,6 +643,64 @@ mod tests {
         bytes
     }
 
+    /// A 640x320 JPEG, red on its stored left half and blue on its right,
+    /// tagged with EXIF `orientation`.
+    fn jpeg_with_orientation(orientation: u8) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(640, 320, |x, _| {
+            image::Rgb(if x < 320 { [255, 0, 0] } else { [0, 0, 255] })
+        });
+        let mut jpeg = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        // APP1 Exif: little-endian TIFF with one IFD0 entry, Orientation
+        // (0x0112), a SHORT holding `orientation`, and no next IFD.
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+        exif.extend_from_slice(&[0x12, 0x01, 0x03, 0x00, 0x01, 0, 0, 0, orientation, 0, 0, 0]);
+        exif.extend_from_slice(&[0, 0, 0, 0]);
+        let mut tagged = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        tagged.extend_from_slice(&(exif.len() as u16 + 2).to_be_bytes());
+        tagged.extend_from_slice(&exif);
+        tagged.extend_from_slice(&jpeg[2..]);
+        tagged
+    }
+
+    #[test]
+    fn image_thumbnails_and_dimensions_follow_exif_orientation() {
+        // Orientation 6 turns the picture a quarter clockwise, so the stored
+        // left (red) edge is the top; 8 turns it counterclockwise, so blue is
+        // on top; 3 turns it half way, so blue is on the left.
+        for (orientation, dim, size, first, last) in [
+            (1, "640x320", (320, 160), "red", "blue"),
+            (3, "640x320", (320, 160), "blue", "red"),
+            (6, "320x640", (160, 320), "red", "blue"),
+            (8, "320x640", (160, 320), "blue", "red"),
+        ] {
+            let (meta, thumbs) = generate_image_metadata_sync(
+                &test_config(),
+                &"a".repeat(64),
+                &jpeg_with_orientation(orientation),
+                "image/jpeg",
+                "jpg",
+            )
+            .unwrap();
+            assert_eq!(meta.dim, dim, "orientation {orientation}");
+            let color = |pixel: &image::Rgb<u8>| if pixel[0] > pixel[2] { "red" } else { "blue" };
+            for (_, thumb) in thumbs {
+                let thumb = image::load_from_memory(&thumb).unwrap().to_rgb8();
+                let (width, height) = thumb.dimensions();
+                assert_eq!((width, height), size, "orientation {orientation}");
+                let edges = (
+                    color(thumb.get_pixel(0, 0)),
+                    color(thumb.get_pixel(width - 1, height - 1)),
+                );
+                assert_eq!(edges, (first, last), "orientation {orientation}");
+            }
+        }
+    }
+
     #[test]
     fn image_thumbnails_are_alpha_webp_and_jpeg() {
         for (format, mime, ext) in [
@@ -638,7 +721,7 @@ mod tests {
                 format!("https://media.example.com/{sha}.thumb.webp"),
                 "{ext}"
             );
-            let [webp, jpeg] = thumbs.unwrap();
+            let [(_, webp), (_, jpeg)] = thumbs.try_into().unwrap();
             assert_eq!(
                 image::guess_format(&webp).unwrap(),
                 image::ImageFormat::WebP,

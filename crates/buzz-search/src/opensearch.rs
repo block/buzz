@@ -7,8 +7,9 @@
 //! index, so a cluster resolving names from a stale view after an index is
 //! replaced cannot send a write or a search to the wrong one, and every bulk
 //! item is checked against the index it landed in. The first generation may
-//! be the index from before generations, `{prefix}messages-v{MAPPING_VERSION}`
-//! behind the alias `{prefix}messages`, adopted as it is. Every index the
+//! be the index from before generations, such as
+//! `{prefix}messages-v{PRE_GENERATIONS_MAPPING_VERSION}`, behind the alias
+//! `{prefix}messages`, adopted as it is. Every index the
 //! relay creates also carries `{prefix}messages`, which the relay never
 //! reads, so a relay from before generations refuses it instead of creating
 //! an index of its own.
@@ -23,13 +24,20 @@
 //! evenly over shards, and every search filters on the community first: that
 //! filter, not routing, is the multi-tenant fence.
 //!
-//! Message text is indexed but not kept in the stored document source. The
-//! relay re-reads every hit from Postgres, so the index holds only what search
-//! needs.
+//! From mapping version 5, a document's stored source (`_source`) keeps the
+//! message text, so an index can be copied or updated from its own documents;
+//! earlier versions index the text without storing it. Searches ask only for
+//! the fields a hit needs, never the text, and the relay re-reads every hit
+//! from Postgres.
 
+mod config;
+mod errors;
+mod index;
 mod mapping;
 mod relevance;
 
+pub use config::{AwsSigV4, IndexSettings, OpenSearchConfig};
+pub use index::WriteAlias;
 pub(crate) use mapping::supported_versions_text;
 use mapping::Mapping;
 #[cfg(feature = "test-support")]
@@ -46,17 +54,14 @@ use buzz_core::CommunityId;
 use buzz_db::search_index::{GenerationNames, IndexGeneration};
 use buzz_db::search_outbox::SearchDocument;
 use opensearch::auth::Credentials;
-use opensearch::cat::CatIndicesParts;
-use opensearch::http::response::Response;
 use opensearch::http::transport::{SingleNodeConnectionPool, TransportBuilder};
 use opensearch::http::Url;
-use opensearch::indices::{
-    IndicesCreateParts, IndicesDeleteParts, IndicesExistsParts, IndicesGetAliasParts,
-    IndicesRefreshParts,
-};
 use opensearch::params::VersionType;
 use opensearch::{BulkOperation, BulkParts, OpenSearch, SearchParts};
 use serde_json::{json, Value};
+
+use errors::{checked, classify_opensearch_error_type, rejects, transport_error};
+use index::stable_alias;
 
 use crate::aws_credentials::{default_chain, CachedCredentials};
 use crate::{ScoreParts, ScoredHit, ScoredResult, SearchError, SearchQuery, SearchResult};
@@ -73,7 +78,17 @@ use buzz_db::search::{normalized_search_text, page_bounds, PageBounds};
 /// 2: word parts, accent folding, stems, prefixes and recency.
 /// 3: the agent owner of each message's author (`author_owner`).
 /// 4: drop the `content.prefix` edge n-gram subfield.
-pub const MAPPING_VERSION: u32 = 4;
+/// 5: keep the message text (`content`) in `_source`.
+pub const MAPPING_VERSION: u32 = 5;
+
+/// The mapping version of the index from before generations, which
+/// [`SearchIndex::new`] names `{prefix}messages-v4`: the last relays from
+/// before generations built at version 4 (an older one's index has a
+/// version no release supports any more either way). Unlike
+/// [`MAPPING_VERSION`] it never changes, so across a mapping change a relay
+/// keeps searching that index until the indexer records it as generation 1,
+/// and community deletion keeps purging it.
+pub const PRE_GENERATIONS_MAPPING_VERSION: u32 = 4;
 
 /// Index names used when the configuration sets no prefix.
 pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
@@ -148,178 +163,6 @@ pub struct BulkOutcome {
 /// rejected, so pages past it are empty.
 const MAX_RESULT_WINDOW: i64 = 10_000;
 
-/// How to reach an OpenSearch cluster.
-#[derive(Clone)]
-pub struct OpenSearchConfig {
-    /// Cluster address, for example `http://localhost:9200`.
-    pub url: String,
-    /// HTTP basic credentials, if the cluster needs them.
-    pub basic_auth: Option<(String, String)>,
-    /// Sign requests with AWS SigV4, if the cluster needs it. Not combined
-    /// with basic credentials.
-    pub aws_sigv4: Option<AwsSigV4>,
-    /// Prefix of the alias and index names. The relay always uses
-    /// [`DEFAULT_INDEX_PREFIX`]; tests set their own to share a cluster.
-    pub index_prefix: String,
-}
-
-impl std::fmt::Debug for OpenSearchConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OpenSearchConfig")
-            .field("url", &self.url)
-            .field(
-                "basic_auth",
-                &self.basic_auth.as_ref().map(|(user, _)| user),
-            )
-            .field("aws_sigv4", &self.aws_sigv4)
-            .field("index_prefix", &self.index_prefix)
-            .finish()
-    }
-}
-
-/// AWS SigV4 request signing, for Amazon OpenSearch Service. Credentials come
-/// from the AWS default chain (environment, shared profile, web identity
-/// token, container role, instance role) and are reloaded before they expire.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AwsSigV4 {
-    /// Signing service name: `es` for a managed domain, `aoss` for a
-    /// Serverless collection.
-    pub service: String,
-    /// AWS region of the cluster, for example `us-east-1`.
-    pub region: String,
-}
-
-impl OpenSearchConfig {
-    /// Parse the OpenSearch URL and optional basic credentials: an HTTP(S) URL
-    /// without credentials, query, or fragment, and basic credentials given
-    /// both or neither. Empty values count as unset.
-    pub fn parse_parts(
-        url: Option<String>,
-        username: Option<String>,
-        password: Option<String>,
-    ) -> Result<Option<Self>, String> {
-        let set = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
-        let (username, password) = (set(username), set(password));
-        let Some(raw) = set(url) else {
-            if username.is_some() || password.is_some() {
-                return Err(
-                    "BUZZ_OPENSEARCH_USERNAME and BUZZ_OPENSEARCH_PASSWORD need BUZZ_OPENSEARCH_URL"
-                        .into(),
-                );
-            }
-            return Ok(None);
-        };
-        let parsed = Url::parse(raw.trim())
-            .map_err(|e| format!("BUZZ_OPENSEARCH_URL is not a valid URL: {e}"))?;
-        if !matches!(parsed.scheme(), "http" | "https")
-            || parsed.host().is_none()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-        {
-            return Err("BUZZ_OPENSEARCH_URL must be an HTTP(S) URL without credentials, query, or fragment; set BUZZ_OPENSEARCH_USERNAME and BUZZ_OPENSEARCH_PASSWORD for basic auth".into());
-        }
-        let basic_auth = match (username, password) {
-            (Some(username), Some(password)) => Some((username, password)),
-            (None, None) => None,
-            _ => {
-                return Err(
-                    "set both BUZZ_OPENSEARCH_USERNAME and BUZZ_OPENSEARCH_PASSWORD, or neither"
-                        .into(),
-                );
-            }
-        };
-        Ok(Some(Self {
-            url: parsed.to_string(),
-            basic_auth,
-            aws_sigv4: None,
-            index_prefix: DEFAULT_INDEX_PREFIX.to_string(),
-        }))
-    }
-
-    /// Add AWS SigV4 request signing to the OpenSearch settings.
-    /// `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` turns it on and names the signing
-    /// service: `es` for a managed domain, `aoss` for a Serverless collection.
-    /// The region is `BUZZ_OPENSEARCH_AWS_REGION`, or else the AWS
-    /// environment's own (`aws_region`). Empty values count as unset.
-    ///
-    /// Signing replaces basic auth, so the two together are refused, as is
-    /// signing without a region.
-    pub fn with_aws_sigv4(
-        opensearch: Option<Self>,
-        service: Option<String>,
-        region: Option<String>,
-        aws_region: Option<String>,
-    ) -> Result<Option<Self>, String> {
-        let set = |value: Option<String>| {
-            value
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-        };
-        let (service, region) = (set(service), set(region));
-        let Some(service) = service else {
-            if region.is_some() {
-                return Err(
-                    "BUZZ_OPENSEARCH_AWS_REGION needs BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE".into(),
-                );
-            }
-            return Ok(opensearch);
-        };
-        let Some(mut opensearch) = opensearch else {
-            return Err("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE needs BUZZ_OPENSEARCH_URL".into());
-        };
-        if !matches!(service.as_str(), "es" | "aoss") {
-            return Err("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE must be es (a managed domain) or aoss (a Serverless collection)".into());
-        }
-        if opensearch.basic_auth.is_some() {
-            return Err("set BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE or BUZZ_OPENSEARCH_USERNAME and BUZZ_OPENSEARCH_PASSWORD, not both".into());
-        }
-        let Some(region) = region.or(set(aws_region)) else {
-            return Err("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE needs a region: set BUZZ_OPENSEARCH_AWS_REGION or AWS_REGION".into());
-        };
-        opensearch.aws_sigv4 = Some(AwsSigV4 { service, region });
-        Ok(Some(opensearch))
-    }
-
-    /// Parse OpenSearch connection settings from process environment variables.
-    ///
-    /// Reads `BUZZ_OPENSEARCH_URL`, `BUZZ_OPENSEARCH_USERNAME`,
-    /// `BUZZ_OPENSEARCH_PASSWORD`, `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE`, and
-    /// `BUZZ_OPENSEARCH_AWS_REGION` (falling back to `AWS_REGION`, then
-    /// `AWS_DEFAULT_REGION`). Returns `Ok(None)` when `BUZZ_OPENSEARCH_URL` is
-    /// unset or empty.
-    pub fn from_env() -> Result<Option<Self>, String> {
-        let env = |name: &str| std::env::var(name).ok();
-        let opensearch = Self::parse_parts(
-            env("BUZZ_OPENSEARCH_URL"),
-            env("BUZZ_OPENSEARCH_USERNAME"),
-            env("BUZZ_OPENSEARCH_PASSWORD"),
-        )?;
-        let aws_region = match env("AWS_REGION") {
-            Some(region) if !region.trim().is_empty() => Some(region),
-            _ => env("AWS_DEFAULT_REGION"),
-        };
-        Self::with_aws_sigv4(
-            opensearch,
-            env("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE"),
-            env("BUZZ_OPENSEARCH_AWS_REGION"),
-            aws_region,
-        )
-    }
-}
-
-/// Where an index's write alias stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WriteAlias {
-    /// The alias points at the index, and only at it.
-    Attached,
-    /// The index exists without the alias.
-    Detached,
-    /// Neither the index nor the alias exists.
-    Missing,
-}
-
 /// One physical message index on an OpenSearch cluster, and the alias it is
 /// written through.
 #[derive(Clone)]
@@ -337,6 +180,8 @@ pub struct SearchIndex {
     /// Every other request works on an index of any version (see
     /// [`mapping`]).
     mapping_version: Option<i32>,
+    /// Settings of the index when this client creates it.
+    index_settings: IndexSettings,
 }
 
 impl std::fmt::Debug for SearchIndex {
@@ -352,8 +197,8 @@ impl std::fmt::Debug for SearchIndex {
 
 impl SearchIndex {
     /// A client for the index from before generations described by
-    /// `config`: `{prefix}messages-v{MAPPING_VERSION}`, written through
-    /// `{prefix}messages`. The indexer and the relay's searches move to the
+    /// `config`: `{prefix}messages-v{PRE_GENERATIONS_MAPPING_VERSION}`,
+    /// written through `{prefix}messages`. The indexer and the relay's searches move to the
     /// recorded generation with [`SearchIndex::at`]. Makes no request.
     pub fn new(config: &OpenSearchConfig) -> Result<Self, SearchError> {
         let url = Url::parse(&config.url)
@@ -389,10 +234,14 @@ impl SearchIndex {
             client: OpenSearch::new(transport),
             prefix: config.index_prefix.clone(),
             write_alias: stable_alias(&config.index_prefix),
-            index: format!("{}messages-v{MAPPING_VERSION}", config.index_prefix),
+            index: format!(
+                "{}messages-v{PRE_GENERATIONS_MAPPING_VERSION}",
+                config.index_prefix
+            ),
             is_serverless,
             unrecorded: false,
-            mapping_version: Some(MAPPING_VERSION as i32),
+            mapping_version: Some(PRE_GENERATIONS_MAPPING_VERSION as i32),
+            index_settings: config.index_settings.clone(),
         })
     }
 
@@ -440,39 +289,6 @@ impl SearchIndex {
         })
     }
 
-    /// Fail unless `index_name` is a message index under this client's
-    /// prefix: a relay configured with another prefix never takes over an
-    /// index recorded under the old one.
-    pub fn check_prefix(&self, index_name: &str) -> Result<(), SearchError> {
-        let expected = format!("{}messages-v", self.prefix);
-        if index_name.starts_with(&expected) {
-            return Ok(());
-        }
-        Err(SearchError::Engine(format!(
-            "recorded search index {index_name} does not match the configured prefix {:?}; \
-             restore the prefix, or delete the index and its search_index_generations rows",
-            self.prefix
-        )))
-    }
-
-    /// New names for generation `generation` of this mapping version. A
-    /// random suffix keeps them new even when the number is handed out
-    /// again, as after Postgres is restored from before a replacement while
-    /// the cluster kept that replacement's index: neither name ever meant
-    /// another index.
-    pub fn generation_names(&self, generation: i64) -> GenerationNames {
-        let mut suffix = uuid::Uuid::new_v4().simple().to_string();
-        suffix.truncate(12);
-        let index_name = format!(
-            "{}messages-v{MAPPING_VERSION}-g{generation}-{suffix}",
-            self.prefix
-        );
-        GenerationNames {
-            write_alias: format!("{index_name}-write"),
-            index_name,
-        }
-    }
-
     /// The physical index this client writes and searches.
     pub fn index_name(&self) -> &str {
         &self.index
@@ -494,247 +310,10 @@ impl SearchIndex {
         }
     }
 
-    /// Before purging an index found by [`SearchIndex::at_index`], attach
-    /// its purge alias if it is not attached yet. Does nothing for a
-    /// recorded generation, which is written only through its own alias.
-    pub async fn prepare_purge(&self) -> Result<(), SearchError> {
-        if self.unrecorded && self.write_alias().await? == WriteAlias::Detached {
-            self.attach_write_alias().await?;
-        }
-        Ok(())
-    }
-
-    /// Every index on the cluster named like a message index under this
-    /// prefix (`{prefix}messages-v*`), whether or not it is recorded: what
-    /// a relay from before generations, or anything else, may have created.
-    /// Lists every index and filters here: OpenSearch Serverless refuses a
-    /// wildcard in an index path with 403.
-    pub async fn message_indexes(&self) -> Result<Vec<String>, SearchError> {
-        let start = format!("{}messages-v", self.prefix);
-        let response = self
-            .client
-            .cat()
-            .indices(CatIndicesParts::None)
-            .format("json")
-            .h(&["index"])
-            .send()
-            .await
-            .map_err(transport_error)?;
-        let body = checked(response).await?;
-        let rows = body
-            .as_array()
-            .ok_or_else(|| SearchError::Engine("index listing is not a list".into()))?;
-        let mut names = Vec::new();
-        for row in rows {
-            let name = row["index"]
-                .as_str()
-                .ok_or_else(|| SearchError::Engine("index listing row has no name".into()))?;
-            if name.starts_with(&start) {
-                names.push(name.to_string());
-            }
-        }
-        Ok(names)
-    }
-
-    /// The index the alias `{prefix}messages` points at, from before
-    /// generations were recorded, if it exists; an error if it points at
-    /// several.
-    pub async fn legacy_target(&self) -> Result<Option<String>, SearchError> {
-        let mut targets = self.alias_targets(&stable_alias(&self.prefix)).await?;
-        match targets.len() {
-            0 => Ok(None),
-            1 => Ok(targets.pop()),
-            _ => Err(SearchError::Engine(format!(
-                "alias {} points at several indexes: {targets:?}",
-                stable_alias(&self.prefix)
-            ))),
-        }
-    }
-
-    /// The names of an index from before generations, adopted as `index_name`:
-    /// written through a new alias of its own.
-    pub fn adopted_names(index_name: &str) -> GenerationNames {
-        GenerationNames {
-            write_alias: format!("{index_name}-write"),
-            index_name: index_name.to_string(),
-        }
-    }
-
-    /// Whether the write alias points at this index. An alias that points
-    /// anywhere else is an error: nothing but this index ever carries it.
-    pub async fn write_alias(&self) -> Result<WriteAlias, SearchError> {
-        self.write_alias_state().await?.map_err(|targets| {
-            SearchError::Engine(format!(
-                "alias {} points at {targets:?}, not {}",
-                self.write_alias, self.index
-            ))
-        })
-    }
-
-    /// Like [`SearchIndex::write_alias`], but an alias that points anywhere
-    /// else is the inner `Err`, carrying the indexes it points at, so the
-    /// indexer can tell it from a failed lookup.
-    pub(crate) async fn write_alias_state(
-        &self,
-    ) -> Result<Result<WriteAlias, Vec<String>>, SearchError> {
-        let targets = self.alias_targets(&self.write_alias).await?;
-        if targets.is_empty() {
-            return Ok(Ok(if self.exists(&self.index).await? {
-                WriteAlias::Detached
-            } else {
-                WriteAlias::Missing
-            }));
-        }
-        if targets != [self.index.as_str()] {
-            return Ok(Err(targets));
-        }
-        Ok(Ok(WriteAlias::Attached))
-    }
-
-    /// Point the write alias at this index, which exists without it, as when
-    /// adopting an index from before generations.
-    pub async fn attach_write_alias(&self) -> Result<(), SearchError> {
-        let response = self
-            .client
-            .indices()
-            .update_aliases()
-            .body(json!({
-                "actions": [{ "add": { "index": self.index, "alias": self.write_alias } }]
-            }))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        checked(response).await.map(drop)
-    }
-
     /// Whether this client targets an Amazon OpenSearch Serverless (`aoss`)
     /// collection, which does not expose `_refresh` or `_forcemerge`.
     pub fn is_serverless(&self) -> bool {
         self.is_serverless
-    }
-
-    /// Verify the cluster is reachable and accepts our credentials before a
-    /// destructive community deletion fences the tenant. Both an existing and
-    /// a missing index pass; auth and transport errors fail.
-    pub async fn preflight(&self) -> Result<(), SearchError> {
-        let _ = self.missing().await?;
-        Ok(())
-    }
-
-    /// Create the index with its aliases unless it exists. Returns whether
-    /// this call created it. For tests and tools. A write alias pointing
-    /// anywhere but this index is an error, so nothing ever writes documents
-    /// of one mapping into an index of another.
-    pub async fn ensure(&self) -> Result<bool, SearchError> {
-        if !self.missing().await? {
-            return Ok(false);
-        }
-        self.create().await
-    }
-
-    /// Whether the cluster answers that neither the write alias nor the
-    /// index exists. Any other answer is an error, so a cluster that fails
-    /// or throttles a lookup is never taken for one that lost the index.
-    pub async fn missing(&self) -> Result<bool, SearchError> {
-        Ok(self.write_alias().await? == WriteAlias::Missing)
-    }
-
-    /// Create the index with its write alias and `{prefix}messages`. Returns
-    /// whether this call created it: false when it existed with its write
-    /// alias, as when an earlier attempt's response was lost.
-    pub(crate) async fn create(&self) -> Result<bool, SearchError> {
-        let mapping = self.mapping()?;
-        let response = self
-            .client
-            .indices()
-            .create(IndicesCreateParts::Index(&self.index))
-            .body(mapping.index_definition(&[&self.write_alias, &stable_alias(&self.prefix)]))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        if response.status_code().as_u16() == 400 {
-            let body: Value = response.json().await.map_err(transport_error)?;
-            if body["error"]["type"] == "resource_already_exists_exception" {
-                if self.write_alias().await? == WriteAlias::Attached {
-                    return Ok(false);
-                }
-                return Err(SearchError::Engine(
-                    "index exists without its write alias".into(),
-                ));
-            }
-            return Err(SearchError::Engine("index creation rejected".into()));
-        }
-        checked(response).await.map(|_| true)
-    }
-
-    /// Whether this physical index exists, wherever its write alias points.
-    pub(crate) async fn index_exists(&self) -> Result<bool, SearchError> {
-        self.exists(&self.index).await
-    }
-
-    /// Whether `name`, an index or alias, exists: true on 200, false on 404,
-    /// an error on any other status.
-    async fn exists(&self, name: &str) -> Result<bool, SearchError> {
-        let response = self
-            .client
-            .indices()
-            .exists(IndicesExistsParts::Index(&[name]))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        match response.status_code().as_u16() {
-            200 => Ok(true),
-            404 => Ok(false),
-            status => Err(SearchError::Engine(format!("HTTP {status}"))),
-        }
-    }
-
-    /// The indexes `alias` points at: none when it does not exist.
-    async fn alias_targets(&self, alias: &str) -> Result<Vec<String>, SearchError> {
-        let response = self
-            .client
-            .indices()
-            .get_alias(IndicesGetAliasParts::Name(&[alias]))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        if response.status_code().as_u16() == 404 {
-            return Ok(Vec::new());
-        }
-        let body = checked(response).await?;
-        Ok(body
-            .as_object()
-            .into_iter()
-            .flat_map(|m| m.keys().cloned())
-            .collect())
-    }
-
-    /// Delete the index. For tests and tools.
-    pub async fn delete(&self) -> Result<(), SearchError> {
-        let response = self
-            .client
-            .indices()
-            .delete(IndicesDeleteParts::Index(&[&self.index]))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        if response.status_code().as_u16() == 404 {
-            return Ok(());
-        }
-        checked(response).await.map(drop)
-    }
-
-    /// Make every write so far visible to search, instead of waiting for the
-    /// refresh interval. For tests and tools.
-    pub async fn refresh(&self) -> Result<(), SearchError> {
-        let response = self
-            .client
-            .indices()
-            .refresh(IndicesRefreshParts::Index(&[&self.index]))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        checked(response).await.map(drop)
     }
 
     /// Upsert `documents` and delete `removed` for one community through the
@@ -1236,12 +815,70 @@ impl SearchIndex {
             .as_u64()
             .ok_or_else(|| SearchError::Engine("missing hit total in purge count".into()))
     }
-}
 
-/// The alias of the index from before generations, which every index the
-/// relay creates also carries; see the module docs.
-fn stable_alias(prefix: &str) -> String {
-    format!("{prefix}messages")
+    /// Whether a search of this index returns `community`'s `event`: one
+    /// `_count`-sized `_search` (`size: 0`) filtering on the community and
+    /// the document id, bounded by `timeout`. It is not real time, so it
+    /// sees the document only once the index has refreshed since the write,
+    /// as a user's search would. `None` when the index does not exist (HTTP
+    /// 404). A search that timed out or failed on any shard is an error, not
+    /// an answer.
+    ///
+    /// Documents are routed by their id (bulk writes set no routing), so
+    /// outside Serverless, which has no shards to pick, the search is routed
+    /// by the id too and reaches only the one shard that can hold it.
+    pub(crate) async fn searchable(
+        &self,
+        community: CommunityId,
+        event: &[u8; 32],
+        timeout: Duration,
+    ) -> Result<Option<bool>, SearchError> {
+        let id = document_id(community, event);
+        let body = json!({
+            "size": 0,
+            "track_total_hits": true,
+            "query": { "bool": { "filter": [
+                { "term": { "community": community.as_uuid().to_string() } },
+                { "ids": { "values": [&id] } },
+            ] } }
+        });
+        let indexes = [self.index.as_str()];
+        let routing = [id.as_str()];
+        let exchange = async {
+            let mut search = self
+                .client
+                .search(SearchParts::Index(&indexes))
+                .request_timeout(timeout);
+            if !self.is_serverless {
+                search = search.routing(&routing);
+            }
+            let response = search.body(body).send().await.map_err(transport_error)?;
+            if response.status_code().as_u16() == 404 {
+                return Ok(None);
+            }
+            checked(response).await.map(Some)
+        };
+        let Some(body) = tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| SearchError::Timeout("visibility search timed out"))??
+        else {
+            return Ok(None);
+        };
+        // Serverless reports `_shards` as all zeros, so there only
+        // `timed_out` can catch a partial answer.
+        if body["timed_out"] == true {
+            return Err(SearchError::Timeout("visibility search timed out"));
+        }
+        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+            return Err(SearchError::Engine(
+                "visibility search shards failed".into(),
+            ));
+        }
+        body["hits"]["total"]["value"]
+            .as_u64()
+            .map(|hits| Some(hits > 0))
+            .ok_or_else(|| SearchError::Engine("missing hit total in visibility search".into()))
+    }
 }
 
 fn document_id(community: CommunityId, event_id: &[u8; 32]) -> String {
@@ -1285,238 +922,6 @@ fn split_items<'a>(
     )
 }
 
-/// Whether an HTTP status means OpenSearch refused the request itself: a
-/// malformed or too large request. Auth failures, a missing index (404),
-/// throttling (429) and server errors are the cluster's state, not the
-/// request's.
-fn rejects(status: u64) -> bool {
-    matches!(status, 400 | 413)
-}
-
-/// Map recognized OpenSearch `error.type` values to fixed static strings so
-/// arbitrary upstream text — even short identifier-shaped strings — can never
-/// pass through into `SearchError` or logs.
-fn classify_opensearch_error_type(raw: &str) -> &'static str {
-    match raw {
-        "index_not_found_exception" => "index_not_found_exception",
-        "resource_already_exists_exception" => "resource_already_exists_exception",
-        "search_phase_execution_exception" => "search_phase_execution_exception",
-        "query_shard_exception" => "query_shard_exception",
-        "parsing_exception" => "parsing_exception",
-        "illegal_argument_exception" => "illegal_argument_exception",
-        "mapper_parsing_exception" => "mapper_parsing_exception",
-        "strict_dynamic_mapping_exception" => "strict_dynamic_mapping_exception",
-        "document_parsing_exception" => "document_parsing_exception",
-        "version_conflict_engine_exception" => "version_conflict_engine_exception",
-        "too_many_clauses" => "too_many_clauses",
-        "es_rejected_execution_exception" => "es_rejected_execution_exception",
-        "circuit_breaking_exception" => "circuit_breaking_exception",
-        "cluster_block_exception" => "cluster_block_exception",
-        "unavailable_shards_exception" => "unavailable_shards_exception",
-        "no_shard_available_action_exception" => "no_shard_available_action_exception",
-        "timeout_exception" => "timeout_exception",
-        "security_exception" => "security_exception",
-        "authorization_exception" => "authorization_exception",
-        "authentication_exception" => "authentication_exception",
-        "status_exception" => "status_exception",
-        "content_too_long_exception" => "content_too_long_exception",
-        _ => "unknown",
-    }
-}
-
-/// Extract a recognized OpenSearch `error.type` (or first `root_cause` type)
-/// as a fixed static string. Unrecognized values map to `"unknown"` so no
-/// upstream-supplied text can pass through into `SearchError` or logs.
-fn extract_error_type(body: &Value) -> Option<&'static str> {
-    let top = body["error"]["type"].as_str();
-    let root = body["error"]["root_cause"][0]["type"].as_str();
-    if let Some(raw) = top {
-        let classified = classify_opensearch_error_type(raw);
-        if classified != "unknown" {
-            return Some(classified);
-        }
-    }
-    if let Some(raw) = root {
-        let classified = classify_opensearch_error_type(raw);
-        if classified != "unknown" {
-            return Some(classified);
-        }
-    }
-    if top.is_some() || root.is_some() {
-        Some("unknown")
-    } else {
-        None
-    }
-}
-
-const ERROR_BODY_TIMEOUT: Duration = Duration::from_millis(200);
-const MAX_ERROR_BODY_BYTES: u64 = 16 * 1024;
-
-/// Extract an optional safe OpenSearch error type from a non-2xx response
-/// without letting a stalled or oversized error body block the caller.
-async fn read_error_type(response: Response) -> Option<&'static str> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_ERROR_BODY_BYTES)
-    {
-        return None;
-    }
-    if let Some(content_type) = response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-    {
-        if !content_type.to_ascii_lowercase().contains("json") {
-            return None;
-        }
-    }
-    let bytes = tokio::time::timeout(ERROR_BODY_TIMEOUT, response.bytes())
-        .await
-        .ok()?
-        .ok()?;
-    if bytes.len() as u64 > MAX_ERROR_BODY_BYTES {
-        return None;
-    }
-    let body: Value = serde_json::from_slice(&bytes).ok()?;
-    extract_error_type(&body)
-}
-
-/// The response body, or an error naming the status and safe OpenSearch error type.
-async fn checked(response: Response) -> Result<Value, SearchError> {
-    let status = response.status_code();
-    if !status.is_success() {
-        let code = status.as_u16();
-        let error_type = read_error_type(response).await;
-        let description = match error_type {
-            Some(kind) => format!("HTTP {code}: {kind}"),
-            None => format!("HTTP {code}"),
-        };
-        return Err(if rejects(u64::from(code)) {
-            SearchError::Rejected(description)
-        } else {
-            SearchError::Engine(description)
-        });
-    }
-    response.json().await.map_err(transport_error)
-}
-
-fn transport_error(error: opensearch::Error) -> SearchError {
-    if error.is_timeout() {
-        return SearchError::Timeout("request timed out");
-    }
-    if error.is_json() {
-        return SearchError::Engine("invalid JSON response".into());
-    }
-    if let Some(status) = error.status_code() {
-        return SearchError::Engine(format!("HTTP {}", status.as_u16()));
-    }
-    match classify_transport_error(&error) {
-        TransportCategory::Timeout => SearchError::Timeout("request timed out"),
-        TransportCategory::Engine(category) => SearchError::Engine(category.into()),
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum TransportCategory {
-    Timeout,
-    Engine(&'static str),
-}
-
-/// Classify a transport error by walking its `std::error::Error::source()`
-/// chain and inspecting typed `std::io::Error` causes rather than matching
-/// against the outer `reqwest::Error` display text (which includes the URL
-/// and hostname).
-fn classify_transport_error(error: &opensearch::Error) -> TransportCategory {
-    use std::error::Error as _;
-
-    // `opensearch::Error::Kind::Lib` has no `source()` and carries fixed
-    // library messages such as AWS SigV4 signing errors.
-    let Some(first_source) = error.source() else {
-        let msg = error.to_string();
-        if msg.starts_with("AWSV4 Signing Failed")
-            || msg.contains("credentials_provider")
-            || msg.starts_with("SdkConfig ")
-        {
-            return TransportCategory::Engine("signing failed");
-        }
-        return TransportCategory::Engine("request failed");
-    };
-
-    // Walk the source chain. Skip text inspection on `first_source` itself
-    // (which is typically `reqwest::Error` and embeds the request URL/host)
-    // unless it downcasts directly to `std::io::Error`.
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(first_source);
-    let mut depth = 0usize;
-    let mut fallback_category: Option<&'static str> = None;
-    while let Some(cause) = current {
-        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
-            match io_err.kind() {
-                std::io::ErrorKind::TimedOut => return TransportCategory::Timeout,
-                std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::NotConnected
-                | std::io::ErrorKind::AddrNotAvailable
-                | std::io::ErrorKind::NetworkUnreachable
-                | std::io::ErrorKind::HostUnreachable
-                | std::io::ErrorKind::BrokenPipe => {
-                    return TransportCategory::Engine("connect failed");
-                }
-                _ => {
-                    if let Some(cat) = classify_cause_message(&io_err.to_string()) {
-                        return TransportCategory::Engine(cat);
-                    }
-                }
-            }
-        } else if depth > 0 {
-            if let Some(cat) = classify_cause_message(&cause.to_string()) {
-                // Keep walking in case a deeper typed `std::io::Error` is
-                // more specific (e.g., DNS vs connect).
-                fallback_category.get_or_insert(cat);
-            }
-        }
-        current = cause.source();
-        depth += 1;
-    }
-
-    TransportCategory::Engine(fallback_category.unwrap_or("request failed"))
-}
-
-/// Map an inner (non-URL-bearing) cause display string to a fixed static
-/// category.
-fn classify_cause_message(message: &str) -> Option<&'static str> {
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("dns")
-        || lower.contains("failed to lookup")
-        || lower.contains("nodename")
-        || lower.contains("name or service not known")
-    {
-        Some("dns lookup failed")
-    } else if lower.contains("tls")
-        || lower.contains("ssl")
-        || lower.contains("certificate")
-        || lower.contains("handshake")
-        || lower.contains("rustls")
-    {
-        Some("tls error")
-    } else if lower.contains("tcp connect")
-        || lower.contains("connect error")
-        || lower.contains("connection refused")
-        || lower.contains("connection reset")
-        || lower.contains("channel closed")
-    {
-        Some("connect failed")
-    } else if lower.contains("error reading a body")
-        || lower.contains("error decoding")
-        || lower.contains("unexpected eof")
-        || lower.contains("incomplete message")
-    {
-        Some("response decode failed")
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1553,7 +958,7 @@ mod tests {
                             axum::http::StatusCode::OK,
                             json!({ "errors": false, "items": [
                                 { "index": {
-                                    "_index": format!("buzz-messages-v{MAPPING_VERSION}"),
+                                    "_index": format!("buzz-messages-v{PRE_GENERATIONS_MAPPING_VERSION}"),
                                     "status": 201
                                 } }
                             ] })
@@ -1577,6 +982,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let documents = [large_document(1), large_document(2), large_document(3)];
@@ -1644,7 +1050,7 @@ mod tests {
                     .iter()
                     .map(|(op, _)| {
                         json!({ op.as_str(): {
-                            "_index": format!("buzz-messages-v{MAPPING_VERSION}"),
+                            "_index": format!("buzz-messages-v{PRE_GENERATIONS_MAPPING_VERSION}"),
                             "status": 200
                         } })
                     })
@@ -1666,6 +1072,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let outcome = index
@@ -1783,6 +1190,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         // The name the canned response acknowledges.
@@ -1826,48 +1234,6 @@ mod tests {
             request_ranges([4, 4, 4, 9, 1].into_iter(), 8),
             [0..2, 2..3, 3..4, 4..5]
         );
-    }
-
-    #[test]
-    fn extract_error_type_maps_only_recognized_types_to_static_strings() {
-        assert_eq!(
-            extract_error_type(&json!({ "error": { "type": "too_many_clauses" } })),
-            Some("too_many_clauses")
-        );
-        assert_eq!(
-            extract_error_type(&json!({
-                "error": { "root_cause": [{ "type": "index_not_found_exception" }] }
-            })),
-            Some("index_not_found_exception")
-        );
-        // Short, identifier-shaped upstream sentinels must never pass through.
-        assert_eq!(
-            extract_error_type(&json!({ "error": { "type": "tenant_secret_token_42" } })),
-            Some("unknown")
-        );
-        assert_eq!(
-            extract_error_type(&json!({ "error": { "type": "bad query: secret text" } })),
-            Some("unknown")
-        );
-        assert_eq!(extract_error_type(&json!({})), None);
-    }
-
-    #[tokio::test]
-    async fn closed_loopback_port_classifies_as_connect_failed() {
-        // Bind an ephemeral loopback port and immediately drop the listener so
-        // TCP connect is refused.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        drop(listener);
-
-        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
-            .expect("config")
-            .expect("configured");
-        let index = SearchIndex::new(&config).expect("index");
-        let err = index.preflight().await.expect_err("connection refused");
-        assert_eq!(err.kind(), "opensearch: connect failed", "{err:?}");
     }
 
     #[tokio::test]
@@ -1934,43 +1300,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stalled_error_body_falls_back_to_status_without_timing_out_request() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept");
-            let mut buf = [0u8; 1024];
-            let _ = socket.read(&mut buf).await;
-            let _ = socket
-                .write_all(
-                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n",
-                )
-                .await;
-            // Hold the connection open so the body stalls.
-            tokio::time::sleep(Duration::from_secs(10)).await;
-        });
-
-        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
-            .expect("config")
-            .expect("configured");
-        let index = SearchIndex::new(&config).expect("index");
-
-        let started = std::time::Instant::now();
-        let err = index.preflight().await.expect_err("503");
-        server.abort();
-        assert_eq!(err.kind(), "opensearch: HTTP 503");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "stalled error body should not block until request timeout (took {:?})",
-            started.elapsed()
-        );
-    }
-
-    #[tokio::test]
     async fn bulk_rejected_reason_matches_first_rejected_item_not_earlier_conflict() {
         let app = axum::Router::new().route(
             "/_bulk",
@@ -2022,128 +1351,5 @@ mod tests {
             outcome.rejected_reason.as_deref(),
             Some("mapper_parsing_exception")
         );
-    }
-
-    #[test]
-    fn opensearch_config_is_optional_and_validated() {
-        let some = |value: &str| Some(value.to_string());
-        assert!(OpenSearchConfig::parse_parts(None, None, None)
-            .unwrap()
-            .is_none());
-        assert!(OpenSearchConfig::parse_parts(some(" "), None, None)
-            .unwrap()
-            .is_none());
-        assert!(OpenSearchConfig::parse_parts(None, some(""), some(""))
-            .unwrap()
-            .is_none());
-        let config =
-            OpenSearchConfig::parse_parts(some("http://localhost:9200"), some(""), some(" "))
-                .unwrap()
-                .unwrap();
-        assert!(config.basic_auth.is_none());
-
-        let config = OpenSearchConfig::parse_parts(some("http://localhost:9200"), None, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(config.url, "http://localhost:9200/");
-        assert!(config.basic_auth.is_none());
-        assert_eq!(config.index_prefix, "buzz-");
-
-        let config = OpenSearchConfig::parse_parts(
-            some("https://search.example.org"),
-            some("relay"),
-            some("secret"),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(config.basic_auth, Some(("relay".into(), "secret".into())));
-        assert!(!format!("{config:?}").contains("secret"));
-
-        for (url, username, password) in [
-            (some("ftp://search.example.org"), None, None),
-            (some("https://user:pw@search.example.org"), None, None),
-            (some("https://search.example.org?x=1"), None, None),
-            (some("not a url"), None, None),
-            (some("https://search.example.org"), some("relay"), None),
-            (None, some("relay"), some("secret")),
-        ] {
-            assert!(
-                OpenSearchConfig::parse_parts(url.clone(), username, password).is_err(),
-                "{url:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn opensearch_aws_sigv4_is_off_by_default_and_validated() {
-        let some = |value: &str| Some(value.to_string());
-        let cluster = |username: Option<String>, password: Option<String>| {
-            OpenSearchConfig::parse_parts(some("https://search.example.org"), username, password)
-                .unwrap()
-        };
-        let signing = |config: Option<OpenSearchConfig>| config.and_then(|config| config.aws_sigv4);
-
-        let unsigned = OpenSearchConfig::with_aws_sigv4(
-            cluster(None, None),
-            None,
-            some(" "),
-            some("us-east-1"),
-        );
-        assert_eq!(signing(unsigned.unwrap()), None);
-        let basic = OpenSearchConfig::with_aws_sigv4(
-            cluster(some("relay"), some("secret")),
-            None,
-            None,
-            some("us-east-1"),
-        );
-        assert!(basic.unwrap().unwrap().basic_auth.is_some());
-
-        for (service, region, aws_region, expected) in [
-            ("aoss", some("eu-west-1"), some("us-east-1"), "eu-west-1"),
-            ("es", None, some("us-east-1"), "us-east-1"),
-        ] {
-            let signed = OpenSearchConfig::with_aws_sigv4(
-                cluster(None, None),
-                some(service),
-                region,
-                aws_region,
-            );
-            let signed = signing(signed.unwrap()).unwrap();
-            assert_eq!(
-                (signed.service.as_str(), signed.region.as_str()),
-                (service, expected)
-            );
-        }
-
-        for (opensearch, service, region, aws_region, why) in [
-            (cluster(None, None), some("aoss"), None, None, "no region"),
-            (
-                cluster(None, None),
-                some("s3"),
-                some("us-east-1"),
-                None,
-                "unknown service",
-            ),
-            (
-                cluster(some("relay"), some("secret")),
-                some("aoss"),
-                some("us-east-1"),
-                None,
-                "with basic auth",
-            ),
-            (None, some("aoss"), some("us-east-1"), None, "no URL"),
-            (
-                cluster(None, None),
-                None,
-                some("us-east-1"),
-                None,
-                "region without service",
-            ),
-        ] {
-            assert!(
-                OpenSearchConfig::with_aws_sigv4(opensearch, service, region, aws_region).is_err(),
-                "{why}"
-            );
-        }
     }
 }

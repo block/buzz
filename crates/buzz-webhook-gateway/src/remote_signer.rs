@@ -93,6 +93,8 @@ impl RemoteSigner {
         let response = self
             .client
             .post(url)
+            // A custodian that also offers other encodings must answer in JSON.
+            .header(reqwest::header::ACCEPT, "application/json")
             .json(&body)
             .send()
             .await
@@ -114,6 +116,32 @@ impl RemoteSigner {
             return Err(invalid_response());
         }
         serde_json::from_str(&body).map_err(|_| invalid_response())
+    }
+
+    /// Request the NIP-29 self-join for this destination.
+    pub(crate) async fn sign_join(
+        &self,
+        author: PublicKey,
+        channel: Uuid,
+        created_at: nostr::Timestamp,
+    ) -> Result<Event, SignerError> {
+        let request = json!({
+            "agent_pubkey": author, "channel_id": channel, "created_at": created_at.as_secs()
+        });
+        let signed: Signed = self.call("sign-join", request).await?;
+        let event = signed.verify(author)?;
+        if u32::from(event.kind.as_u16()) != buzz_core::kind::KIND_NIP29_JOIN_REQUEST
+            || event.created_at != created_at
+            || !event.content.is_empty()
+            || !one_tag(&event, "h", &channel.to_string())
+            || event
+                .tags
+                .iter()
+                .any(|tag| !matches!(tag.as_slice()[0].as_str(), "h" | "auth"))
+        {
+            return Err(invalid_response());
+        }
+        Ok(event)
     }
 
     pub(crate) async fn sign_message(
@@ -322,6 +350,30 @@ impl RemoteSigner {
             return Err(ws_error(invalid_response()));
         }
         Ok(event)
+    }
+
+    /// A targeted NIP-45 count avoids transferring the whole channel roster.
+    pub(crate) async fn count(
+        &self,
+        origin: &str,
+        agent: PublicKey,
+        filter: Value,
+    ) -> Result<u64, WsClientError> {
+        let mut session = self.sockets.session(self, origin, agent).await?;
+        let id = Uuid::new_v4().to_string();
+        session.count(&id, filter)?;
+        match timeout(TIMEOUT, session.next())
+            .await
+            .map_err(|_| WsClientError::Timeout)??
+        {
+            RelayMessage::Count {
+                subscription_id,
+                count,
+            } if subscription_id == id => Ok(count),
+            _ => Err(WsClientError::UnexpectedMessage(
+                "relay refused membership count".into(),
+            )),
+        }
     }
 
     /// Read a finite single-result query using the same admission as publication.

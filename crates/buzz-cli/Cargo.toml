@@ -24,6 +24,8 @@ reqwest = { workspace = true, features = ["json"] }
 
 # Async runtime — tokio macros + multi-thread for reqwest
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# Bounded concurrent relay reads
+futures-util = { workspace = true }
 
 # Serialization — JSON body building and response passthrough
 serde = { workspace = true }
@@ -79,9 +81,8 @@ buzz-ws-client = { path = "../buzz-ws-client" }
 
 # Explicit rustls dep with ring provider — required to install the process-level
 # CryptoProvider at startup. Without this the standalone `buzz` binary panics when
-# a multi-package release build (buzz-acp + buzz-dev-mcp + buzz-cli in one cargo
-# invocation) unifies both ring and aws-lc-rs features, leaving rustls unable to
-# auto-select a provider. See crates/buzz-acp/Cargo.toml for the same dependency.
+# a multi-package release build unifies both ring and aws-lc-rs features, leaving
+# rustls unable to auto-select a provider.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 # Git carrier: per-invocation loopback proxy (`git_carrier`)
@@ -108,6 +109,5 @@ tempfile = "3"
 axum = { workspace = true }
 # A raw WebSocket relay for NIP-FI close-classification tests
 tokio-tungstenite = { workspace = true }
-futures-util = { workspace = true }
 # `test-util` enables paused-time control for deterministic timeout tests
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

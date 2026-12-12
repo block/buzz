@@ -16,7 +16,7 @@ jobs:
   changes:
     name: Detect Changed Paths
     runs-on: ubuntu-26.04
-    # The steps take about 75 seconds, but GitHub can finish the job minutes
+    # The steps take about 20 seconds, but GitHub can finish the job minutes
     # after the last step. A 2-minute limit cancelled finished runs.
     timeout-minutes: 10
     permissions:
@@ -80,8 +80,6 @@ jobs:
               - 'docker-compose.yml'
               - 'docker-compose.ci.yml'
               - 'scripts/run-tests.sh'
-              - 'scripts/model-capabilities.json'
-              - 'scripts/normative-corpus.json'
               - 'scripts/ci-apt-retry.sh'
               - 'scripts/ci-hermit-retry.sh'
               - 'Justfile'
@@ -117,8 +115,26 @@ jobs:
         env:
           FILTER_OUTPUTS: ${{ toJSON(steps.filter.outputs) }}
         run: node scripts/ci-runtime-selection.mjs
+      # Needs the dorny/paths-filter action that this job stages.
+      - name: Test path selection
+        run: node --test scripts/ci-selection.test.mjs
+
+  # Repository contract tests. Kept out of Detect Changed Paths so the suites
+  # that wait on path selection start as soon as it finishes.
+  ci-contracts:
+    name: CI Contracts
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 2
+      - uses: $/.github/actions/setup
+      - name: Fetch Hermit tools
+        run: scripts/ci-hermit-retry.sh sh -c './bin/node --version && ./bin/just --version'
       - name: Validate PostgreSQL test discovery
-        if: github.event_name == 'push' || steps.selection.outputs.rust == 'true'
         run: |
           scripts/test-postgres-test-discovery.sh
           scripts/test-postgres-test-wrapper.sh
@@ -138,8 +154,8 @@ jobs:
           python3 scripts/test-sqlx-pin.py
       - name: CI required-context isolation contract
         run: scripts/test-ci-required-context-isolation.sh
-      - name: CI path selection regression tests
-        run: node --test scripts/ci-selection.test.mjs scripts/ci-required-gates.test.mjs scripts/ci-apt-retry.test.mjs scripts/ci-hermit-retry.test.mjs
+      - name: CI gate and retry tests
+        run: node --test scripts/ci-required-gates.test.mjs scripts/ci-apt-retry.test.mjs scripts/ci-hermit-retry.test.mjs
       - name: Flake check selection tests
         run: node --test scripts/flake-check.test.mjs
       - name: File size policy
@@ -279,24 +295,24 @@ jobs:
           RESULT: ${{ needs.rust.outputs.windows_rust_result }}
         run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
 
-  desktop-e2e-relay:
-    name: Desktop E2E Relay
+  relay-test-artifacts:
+    name: Relay Test Artifacts
     if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
     needs: [changes, relay-artifacts-domain]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Check Desktop E2E Relay result
+      - name: Check Relay Test Artifacts result
         env:
           SELECTION_RESULT: ${{ needs.changes.result }}
-          RESULT: ${{ needs.relay-artifacts-domain.outputs.desktop_e2e_relay_result }}
+          RESULT: ${{ needs.relay-artifacts-domain.outputs.relay_test_artifacts_result }}
         run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
 
   backend-integration:
     name: Backend Integration (relay e2e)
-    if: always() && (needs.changes.result != 'success' || (needs.relay-artifacts-domain.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
-    needs: [changes, relay-artifacts-domain, relay-domain]
+    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
+    needs: [changes, relay-domain]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
@@ -309,8 +325,8 @@ jobs:
 
   postgres-tests:
     name: PostgreSQL Tests
-    if: always() && (needs.changes.result != 'success' || (needs.relay-artifacts-domain.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
-    needs: [changes, relay-artifacts-domain, postgres-domain]
+    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
+    needs: [changes, postgres-domain]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
@@ -323,8 +339,8 @@ jobs:
 
   relay-e2e:
     name: Relay E2E
-    if: always() && (needs.changes.result != 'success' || (needs.relay-artifacts-domain.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
-    needs: [changes, relay-artifacts-domain, relay-domain]
+    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
+    needs: [changes, relay-domain]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}

@@ -108,6 +108,7 @@ async fn schedule_events_reach_only_their_author() {
             buzz_pubsub::ChannelEvent {
                 community_id: f.tenant.community(),
                 topic: buzz_pubsub::EventTopic::Global,
+                channel_id: None,
                 event: event.clone(),
             },
         )
