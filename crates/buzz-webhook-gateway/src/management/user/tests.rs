@@ -577,6 +577,10 @@ async fn exercise(store: Arc<dyn Store>) {
                 "source_agent": agent.public_key(),
                 "provider": "github",
                 "delivery_url": created["delivery_url"],
+                "settings": {
+                    "revision": 3,
+                    "config": store.integration(id).await.unwrap().unwrap().config,
+                },
             }],
             "next": null,
         })
@@ -649,6 +653,43 @@ async fn exercise(store: Arc<dyn Store>) {
         StatusCode::NOT_FOUND
     );
     relay.abort();
+}
+
+#[tokio::test]
+async fn owner_list_pages_by_encoded_size() {
+    let source_agent = Keys::generate().public_key();
+    let expression = Some("\t".repeat(crate::filter::MAX_EXPRESSION_BYTES));
+    let entry = |id| OwnedIntegration {
+        id: Uuid::from_u128(id),
+        source_agent,
+        provider: Provider::Internal,
+        revision: 1,
+        config: IntegrationConfig {
+            expressions: IntegrationExpressions {
+                channel_expr: expression.clone(),
+                message_expr: expression.clone(),
+                message_data_expr: expression.clone(),
+                group_key_expr: expression.clone(),
+            },
+            ..Default::default()
+        },
+    };
+    let url = |id| format!("https://example.org/v1/webhooks/{id}");
+    let page = owned_page(stream::iter([Ok(entry(1)), Ok(entry(2))]), false, url)
+        .await
+        .ok()
+        .flatten()
+        .unwrap();
+    assert!(serde_json::to_vec(&page).unwrap().len() <= 64 * 1024);
+    assert_eq!(page["integrations"].as_array().unwrap().len(), 1);
+    assert_eq!(page["next"], Uuid::from_u128(1).to_string());
+    let page = owned_page(stream::iter([Ok(entry(2))]), false, url)
+        .await
+        .ok()
+        .flatten()
+        .unwrap();
+    assert_eq!(page["integrations"][0]["settings"]["revision"], 1);
+    assert!(page["next"].is_null());
 }
 
 #[tokio::test]

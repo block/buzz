@@ -27,11 +27,12 @@ fn unread_mentions_sql() -> String {
         FROM event_mentions
         WHERE community_id = $1 AND pubkey_hex = $3
             AND received_at > GREATEST(COALESCE($4::timestamptz, 'infinity'), $6::timestamptz)
-            AND channel_id IS NOT NULL AND event_kind = ANY($5)
+            AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
+            AND event_kind = ANY($5)
         ORDER BY received_at DESC, event_id LIMIT $7
     ) m
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
-        AND cm.pubkey = $2 AND cm.removed_at IS NULL
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
     JOIN channels c ON c.community_id = $1 AND c.id = m.channel_id AND c.deleted_at IS NULL
         AND {legacy}
     JOIN events e ON e.community_id = $1 AND e.created_at = m.event_created_at
@@ -46,17 +47,20 @@ fn unread_mentions_sql() -> String {
     )
 }
 
-// scope-lint: manual: cm on community_id = $1; c, h, e join on it; f binds community_id = $1
+// scope-lint: manual: cm on community_id = $1; c, h, e, x join on it; f binds community_id = $1
 /// The person's joined conversations, one row each. A conversation sorts by
 /// the arrival of the message it shows, so a reply inside a thread does not
-/// move it.
+/// move it. The row shows no preview while its message, or the latest edit
+/// its text came from, is deleted: a read that could not rebuild the row
+/// still never shows deleted text.
 fn conversations_sql() -> String {
     format!(
         r#"SELECT CASE WHEN c.channel_type::text = 'dm' THEN 'dm'
                     WHEN 'buzz.solo' = ANY(c.labels) THEN 'solo' ELSE 'channel' END AS kind,
                 c.id::text AS id, c.id AS channel_id, NULL::bytea AS root_id,
                 COALESCE(h.head_received_at, c.created_at) AS sort_at,
-                CASE WHEN e.id IS NOT NULL THEN h.head_id END AS preview_id,
+                CASE WHEN e.id IS NOT NULL AND (h.head_edit_id IS NULL OR x.id IS NOT NULL)
+                    THEN h.head_id END AS preview_id,
                 h.head_pubkey AS preview_pubkey, h.head_created_at AS preview_created_at,
                 h.head_text AS preview_text,
                 COALESCE(f.state, 'default') <> 'muted' AND (COALESCE(f.marked_unread, false)
@@ -70,9 +74,12 @@ fn conversations_sql() -> String {
             LEFT JOIN events e ON e.community_id = h.community_id
                 AND e.created_at = h.head_created_at AND e.id = h.head_id
                 AND e.deleted_at IS NULL
+            LEFT JOIN events x ON x.community_id = h.community_id
+                AND x.created_at = h.head_edit_at AND x.id = h.head_edit_id
+                AND x.deleted_at IS NULL
             LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
                 AND f.channel_id = c.id AND f.root_id = ''::bytea
-            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
                 AND c.deleted_at IS NULL AND {legacy}
                 AND ($16::uuid[] IS NULL OR c.id = ANY($16))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
@@ -98,7 +105,7 @@ fn threads_sql() -> String {
         f.state
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
-        AND cm.pubkey = $2 AND cm.removed_at IS NULL
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
     JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND c.deleted_at IS NULL
         AND {legacy}
     JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
@@ -135,13 +142,14 @@ fn mentions_sql() -> String {
         SELECT event_id, event_created_at, channel_id, root_id, received_at, read_at
         FROM event_mentions
         WHERE community_id = $1 AND pubkey_hex = $3 AND received_at > $5::timestamptz
-            AND channel_id IS NOT NULL AND event_kind = ANY($6)
+            AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
+            AND event_kind = ANY($6)
             AND received_at <= COALESCE($7::timestamptz, 'infinity')
             AND ($7::timestamptz IS NULL OR received_at < $7 OR event_id > $8)
         ORDER BY received_at DESC, event_id LIMIT $10
     ) m
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
-        AND cm.pubkey = $2 AND cm.removed_at IS NULL
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
     JOIN channels c ON c.community_id = $1 AND c.id = m.channel_id AND c.deleted_at IS NULL
         AND {legacy}
     JOIN events e ON e.community_id = $1 AND e.created_at = m.event_created_at
@@ -160,7 +168,8 @@ fn mentions_sql() -> String {
 /// bound: where the next page continues, whatever the page returned.
 const MENTIONS_SCANNED: &str = r#"SELECT received_at, event_id FROM event_mentions
     WHERE community_id = $1 AND pubkey_hex = $2 AND received_at > $3::timestamptz
-        AND channel_id IS NOT NULL AND event_kind = ANY($4)
+        AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
+        AND event_kind = ANY($4)
         AND received_at <= COALESCE($5::timestamptz, 'infinity')
         AND ($5::timestamptz IS NULL OR received_at < $5 OR event_id > $6)
     ORDER BY received_at DESC, event_id OFFSET $7 LIMIT 1"#;
@@ -169,12 +178,16 @@ const MENTIONS_SCANNED: &str = r#"SELECT received_at, event_id FROM event_mentio
 /// Whether a message tagged the person since the marker, in a channel the
 /// unread mention total counts: the total may have changed though no row of
 /// the list did. Only those channels, so a tag elsewhere tells the person
-/// nothing.
+/// nothing. It checks less than [`unread_mentions_sql`] does: a tag that
+/// total leaves out (a kind it doesn't count, a deleted message, the
+/// person's own post, one already read) still asks for a recount. That only
+/// costs a count; a new tag it counts is never missed. A counted mention
+/// whose message is deleted is not a new tag, and it asks for none.
 fn mentioned_since_sql() -> String {
     format!(
         r#"SELECT EXISTS (SELECT 1 FROM event_mentions m
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
-        AND cm.pubkey = $4 AND cm.removed_at IS NULL
+        AND cm.pubkey = $4 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
     JOIN channels c ON c.community_id = $1 AND c.id = m.channel_id AND c.deleted_at IS NULL
         AND {legacy}
     WHERE m.community_id = $1 AND m.pubkey_hex = $2 AND m.received_at >= $3::timestamptz)"#,
@@ -207,7 +220,7 @@ fn changed_sql() -> String {
     LEFT JOIN channel_heads h ON h.community_id = $1 AND h.channel_id = cm.channel_id
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = cm.channel_id AND f.root_id = ''::bytea
-    WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+    WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
         AND (cm.sync_modified_at >= $4 OR ($6 AND (h.updated_at >= $4 OR f.seq > $3
             OR f.through_timestamp >= $4)))
     LIMIT $5)
@@ -215,7 +228,7 @@ fn changed_sql() -> String {
     (SELECT f.channel_id, f.root_id, false AS joined
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
-        AND cm.pubkey = $2 AND cm.removed_at IS NULL
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
     JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND c.deleted_at IS NULL
         AND {legacy}
     LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
@@ -317,6 +330,45 @@ impl Binds<'_> {
 
 fn kind_of(name: &str) -> Result<RowKind> {
     RowKind::parse(name).ok_or_else(|| DbError::InvalidData("unknown row kind".into()))
+}
+
+/// How a read's check for rows behind the log ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Freshness {
+    Checked,
+    /// A query passed its statement timeout.
+    TimedOut,
+    /// A query lost a lock wait or a deadlock.
+    Busy,
+    /// Anything else: the read fails rather than hide it. That includes no
+    /// connection in time and an unreachable database, which the read's own
+    /// queries would meet again.
+    Error,
+}
+
+impl Freshness {
+    fn of(error: &DbError) -> Self {
+        match error {
+            DbError::Cancelled(_) => Self::TimedOut,
+            DbError::LockTimeout(_) | DbError::Deadlock(_) => Self::Busy,
+            _ => Self::Error,
+        }
+    }
+
+    /// Whether the read goes on with its rows as stored.
+    fn serves_stored(self) -> bool {
+        self != Self::Error
+    }
+
+    /// The `outcome` label of `buzz_db_activity_freshness_check_seconds`.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Checked => "checked",
+            Self::TimedOut => "timed_out",
+            Self::Busy => "busy",
+            Self::Error => "error",
+        }
+    }
 }
 
 fn row(row: &PgRow) -> Result<Row> {
@@ -706,6 +758,13 @@ impl Db {
     /// Starts the person's account, then rebuilds the shared rows the read
     /// would show that are behind the event log: all of them, or only the
     /// `named` channels and threads.
+    ///
+    /// The check for rows behind the log is best effort, like the rebuild:
+    /// when one of its queries passes its statement timeout, loses a lock wait
+    /// or deadlocks, the read serves the rows as stored (a deleted message or
+    /// edit is never shown) and the next read checks again. Any other error
+    /// fails the read, as does failing to start the account. Either way, what
+    /// the check found before it stopped is rebuilt.
     async fn start_and_repair(
         &self,
         community: CommunityId,
@@ -713,31 +772,61 @@ impl Db {
         named: Option<&(Vec<Uuid>, Vec<Vec<u8>>)>,
     ) -> Result<()> {
         self.start_account(community, actor).await?;
-        let mut conn = observability::acquire_writer(
-            &self.pool,
-            observability::WriterOperation::SubscriptionHistory,
-        )
-        .await?;
-        // Bounded like the read itself, so a request that gives up does not
-        // leave the check running.
-        let mut tx = conn.begin().await?;
-        sqlx::raw_sql("SET LOCAL statement_timeout = '3000ms'; SET LOCAL jit = off")
-            .execute(&mut *tx)
-            .await?;
-        let wanting = fill::wanting(
-            &mut tx,
-            community,
-            actor,
-            named.map(|named| named.0.as_slice()),
-            named.map(|named| named.1.as_slice()),
-        )
-        .await?;
-        drop(tx);
-        drop(conn);
+        let started = std::time::Instant::now();
+        let (wanting, stopped) = self.find_wanting(community, actor, named).await;
+        let outcome = stopped.as_ref().map_or(Freshness::Checked, Freshness::of);
+        metrics::histogram!("buzz_db_activity_freshness_check_seconds", "outcome" => outcome.label())
+            .record(started.elapsed().as_secs_f64());
+        // What the check found before it stopped is rebuilt either way.
         if !wanting.is_empty() {
             self.repair_activity(community, &wanting).await;
         }
+        match stopped {
+            Some(error) if !outcome.serves_stored() => return Err(error),
+            Some(error) => {
+                tracing::debug!(error_kind = %error.kind(), %community, outcome = outcome.label(), "activity freshness not fully checked")
+            }
+            None => {}
+        }
         Ok(())
+    }
+
+    /// The shared rows the read would show that are behind the event log,
+    /// channels first, and the error the check stopped at, if any: a check
+    /// that stops early keeps what it found.
+    async fn find_wanting(
+        &self,
+        community: CommunityId,
+        actor: &[u8; 32],
+        named: Option<&(Vec<Uuid>, Vec<Vec<u8>>)>,
+    ) -> (fill::Wanting, Option<DbError>) {
+        let mut wanting = fill::Wanting::default();
+        let stopped = async {
+            let mut conn = observability::acquire_writer(
+                &self.pool,
+                observability::WriterOperation::SubscriptionHistory,
+            )
+            .await?;
+            // Bounded like the read itself, so a request that gives up does not
+            // leave the check running.
+            let mut tx = conn.begin().await?;
+            sqlx::raw_sql("SET LOCAL statement_timeout = '3000ms'; SET LOCAL jit = off")
+                .execute(&mut *tx)
+                .await?;
+            let (channels, roots) = (named.map(|n| n.0.as_slice()), named.map(|n| n.1.as_slice()));
+            #[cfg(test)]
+            super::test_hooks::before(super::test_hooks::Query::Channels, community, &mut tx)
+                .await?;
+            wanting.channels = fill::wanting_channels(&mut tx, community, actor, channels).await?;
+            #[cfg(test)]
+            super::test_hooks::before(super::test_hooks::Query::Threads, community, &mut tx)
+                .await?;
+            wanting.threads = fill::wanting_threads(&mut tx, community, actor, roots).await?;
+            Ok::<_, DbError>(())
+        }
+        .await
+        .err();
+        (wanting, stopped)
     }
 
     /// One page of the person's mentions, newest first; `unread` keeps only
@@ -930,7 +1019,9 @@ async fn totals(
 }
 
 /// Conversations the person left, or that were deleted, since `since`. Their
-/// thread and mention rows go with them: a client drops rows by channel.
+/// thread and mention rows go with them: a client drops rows by channel. A
+/// member demoted to `writer` can no longer read the conversation, so it is
+/// reported as left; promotion back bumps `sync_modified_at` and lists it again.
 async fn removed(
     conn: &mut PgConnection,
     community: CommunityId,
@@ -945,8 +1036,10 @@ async fn removed(
          FROM channel_members cm
          JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
          WHERE cm.community_id = $1 AND cm.pubkey = $2 AND {legacy}
-            AND ((cm.removed_at IS NOT NULL AND cm.sync_modified_at >= $3)
-                OR (cm.removed_at IS NULL AND c.deleted_at >= $3))
+            AND (((cm.removed_at IS NOT NULL OR cm.role::text = 'writer')
+                    AND cm.sync_modified_at >= $3)
+                OR (cm.removed_at IS NULL AND cm.role::text <> 'writer'
+                    AND c.deleted_at >= $3))
          ORDER BY c.id LIMIT $4",
         legacy = legacy_channel_type_sql("c.channel_type"),
     )))
@@ -992,7 +1085,7 @@ async fn removed_threads(
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT encode(f.root_id, 'hex') AS id FROM personal_read_frontiers f
          JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
-            AND cm.pubkey = $2 AND cm.removed_at IS NULL
+            AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
          JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id
             AND c.deleted_at IS NULL AND {legacy}
          LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
@@ -1021,4 +1114,30 @@ async fn removed_threads(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn freshness_serves_stored_rows_only_through_transient_failures() {
+        use crate::error::DriverError;
+        let driver = || DriverError(sqlx::Error::Protocol("test".into()));
+        let of = |error: DbError| Freshness::of(&error);
+        assert_eq!(of(DbError::Cancelled(driver())), Freshness::TimedOut);
+        assert_eq!(of(DbError::LockTimeout(driver())), Freshness::Busy);
+        assert_eq!(of(DbError::Deadlock(driver())), Freshness::Busy);
+        // The read's own queries would wait for the pool, or fail, again.
+        for failing in [
+            DbError::from(sqlx::Error::PoolTimedOut),
+            DbError::from(sqlx::Error::PoolClosed),
+            DbError::InvalidData("bad row".into()),
+            DbError::Database(driver()),
+        ] {
+            assert_eq!(of(failing), Freshness::Error);
+        }
+        assert!(Freshness::TimedOut.serves_stored() && Freshness::Busy.serves_stored());
+        assert!(!Freshness::Error.serves_stored());
+    }
 }
