@@ -140,6 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         draining: draining.clone(),
         public_scheme: c.public_scheme,
         public_host: c.public_host.map(Arc::from),
+        provider_hosts: Arc::new(c.provider_hosts),
     };
     let public = router(state.clone());
     let private = private_router(state, metrics_handle);

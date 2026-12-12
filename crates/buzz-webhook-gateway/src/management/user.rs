@@ -282,8 +282,8 @@ async fn list_current(
             .buffered(4)
             .try_filter_map(|entry| async move { Ok(entry) });
         // A revoked entry's UUID would disclose its delivery URL even as a cursor.
-        if let Some(page) = owned_page(verified, more, |id| {
-            delivery_url(state, request.community, id)
+        if let Some(page) = owned_page(verified, more, |id, provider| {
+            delivery_url(state, provider, request.community, id)
         })
         .await?
         {
@@ -295,7 +295,7 @@ async fn list_current(
 async fn owned_page(
     entries: impl Stream<Item = Result<OwnedIntegration, Reject>>,
     mut more: bool,
-    url: impl Fn(Uuid) -> String,
+    url: impl Fn(Uuid, Provider) -> String,
 ) -> Result<Option<serde_json::Value>, Reject> {
     // Buzz's native client caps responses at 64 KiB. Reserve room for the page envelope.
     const PAGE_BYTES: usize = 64 * 1024 - 128;
@@ -308,7 +308,7 @@ async fn owned_page(
             "id": entry.id,
             "source_agent": entry.source_agent,
             "provider": entry.provider,
-            "delivery_url": url(entry.id),
+            "delivery_url": url(entry.id, entry.provider),
         });
         summary["settings"] =
             serde_json::json!({ "revision": entry.revision, "config": entry.config });
