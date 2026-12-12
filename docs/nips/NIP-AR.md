@@ -378,8 +378,8 @@ including from member reads. The TTL deadline does not create another loss.
 The relay keeps a timestamp for each of these prior access routes. The same
 tenant and named-channel bounds apply to a removal as to an upsert. For a
 channel that was already private when it became temporary, the relay sends a
-settings loss to readers with a read-capable membership that predates the TTL
-change. Membership removals still use their own retained records. The
+settings loss to current readers whose membership row predates the TTL change.
+Membership removals still use their own retained records. The
 120-second overlap replays settings losses like other changes.
 
 A checkpoint older than 30 days returns HTTP 409 `incremental_reset` with
