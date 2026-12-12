@@ -600,9 +600,10 @@ version 2 as it is. The relay sends no new WebSocket frames; one added later
 is a feature too, sent only to a connection that asked for it.
 
 The relay keeps `version` at 2 and keeps every version-2 request and response
-working. Each addition gets a name in `features`, its section here, and code
-that serves it; it never changes what a version-2 request does or returns
-beyond adding fields and row kinds a client ignores. A change that cannot keep
+working. A new request parameter, intent type or WebSocket frame gets a name
+in `features`, its section here, and code that serves it. A new response
+field or row kind needs no name, since clients ignore what they don't know.
+No addition changes what a version-2 request does. A change that cannot keep
 version 2 working is not made under this path: it needs a new base path,
 served alongside this one until clients that know only version 2 are gone.
 Phone builds stay installed for weeks, so a relay that blanked them for a new

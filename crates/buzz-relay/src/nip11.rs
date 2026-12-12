@@ -118,7 +118,9 @@ pub struct BuzzV1Descriptor {
     /// Accessory contract version, not a Nostr protocol number. Stays 2 as
     /// features are added.
     pub version: u32,
-    /// Additions to version 2 this relay serves, by name.
+    /// Additions to version 2 this relay serves, by name. A document from a
+    /// relay built before this field reads as an empty list.
+    #[serde(default)]
     pub features: Vec<String>,
     /// Relay-relative API prefix; callers retain the requesting origin.
     pub base_path: String,
