@@ -1819,25 +1819,94 @@ fn is_closing_fence(trimmed: &str, fence_byte: u8, open_len: usize) -> bool {
 /// (`![alt](url)`) from a single line outside fenced code blocks.
 fn strip_inline_code_and_markdown_images(line: &str) -> String {
     let bytes = line.as_bytes();
+    // Pre-index the last start position of each backtick run length so an
+    // unmatched run is skipped in O(1) instead of rescanning to EOL.
+    let last_backtick_run = if bytes.contains(&b'`') {
+        let mut last = std::collections::HashMap::<usize, usize>::new();
+        let mut j = 0;
+        while j < bytes.len() {
+            if bytes[j] == b'`' {
+                let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+                last.insert(run, j);
+                j += run;
+            } else {
+                j += 1;
+            }
+        }
+        Some(last)
+    } else {
+        None
+    };
+
+    // Pre-match unescaped `(` -> byte index right after its matching `)` so
+    // malformed `![a](![b](...` sequences never rescan to EOL.
+    let close_paren = if line.contains("![") {
+        let mut map = std::collections::HashMap::<usize, usize>::new();
+        let mut stack = Vec::<usize>::new();
+        let mut j = 0;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'\\' if j + 1 < bytes.len() => j += 2,
+                b'(' => {
+                    stack.push(j);
+                    j += 1;
+                }
+                b')' => {
+                    if let Some(open) = stack.pop() {
+                        map.insert(open, j + 1);
+                    }
+                    j += 1;
+                }
+                _ => j += 1,
+            }
+        }
+        Some(map)
+    } else {
+        None
+    };
+
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
+    // Lower bound on `i` before we will attempt another `![...](...)` scan:
+    // if scanning from `i + 2` stopped at `j` (either no `]` or no valid
+    // `](...)`), every `![` in `(i..=j)` would hit the same `j` and fail.
+    let mut next_image_retry = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'`' {
             let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            if let Some(end) = find_closing_backticks(bytes, i + run, run) {
-                out.push(' ');
-                i = end;
-                continue;
+            let has_closer = last_backtick_run
+                .as_ref()
+                .and_then(|m| m.get(&run))
+                .is_some_and(|&last| last > i);
+            if has_closer {
+                if let Some(end) = find_closing_backticks(bytes, i + run, run) {
+                    out.push(' ');
+                    i = end;
+                    continue;
+                }
             }
             out.push_str(&line[i..i + run]);
             i += run;
             continue;
         }
-        if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
-            if let Some(end) = skip_markdown_image(bytes, i) {
-                out.push(' ');
-                i = end;
-                continue;
+        if i >= next_image_retry && bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
+            if let Some(close_paren) = close_paren.as_ref() {
+                match find_unescaped_close_bracket(bytes, i + 2) {
+                    None => {
+                        // No `]` exists anywhere in `bytes[i + 2..]`.
+                        next_image_retry = bytes.len();
+                    }
+                    Some(bracket) => {
+                        if bytes.get(bracket + 1) == Some(&b'(') {
+                            if let Some(&end) = close_paren.get(&(bracket + 1)) {
+                                out.push(' ');
+                                i = end;
+                                continue;
+                            }
+                        }
+                        next_image_retry = bracket + 1;
+                    }
+                }
             }
         }
         if let Some(ch) = line[i..].chars().next() {
@@ -1868,41 +1937,18 @@ fn find_closing_backticks(bytes: &[u8], start: usize, run: usize) -> Option<usiz
     None
 }
 
-/// If `bytes[start..]` begins with `![...](...)`, return the byte index right
-/// after the closing `)`.
-fn skip_markdown_image(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start + 2;
+/// Find the byte index of the first unescaped `]` at or after `start`.
+fn find_unescaped_close_bracket(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             i += 2;
             continue;
         }
         if bytes[i] == b']' {
-            break;
+            return Some(i);
         }
         i += 1;
-    }
-    if bytes.get(i) != Some(&b']') || bytes.get(i + 1) != Some(&b'(') {
-        return None;
-    }
-    i += 2;
-    let mut depth: usize = 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if i + 1 < bytes.len() => i += 2,
-            b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' => {
-                depth -= 1;
-                i += 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => i += 1,
-        }
     }
     None
 }
@@ -2113,5 +2159,31 @@ mod tests {
         assert!(extract_has("café 🎉 naïve 日本語", &json!([])).is_empty());
         let unicode_link = "Voilà 🎉 https://example.org/café";
         assert_eq!(extract_has(unicode_link, &json!([])), vec!["link"]);
+    }
+
+    #[test]
+    fn extract_has_is_linear_on_malformed_markdown_and_backticks() {
+        // 256 KiB of unclosed `![` markers must complete in milliseconds, not seconds.
+        let unclosed_brackets = "![".repeat(128 * 1024);
+        assert!(extract_has(&unclosed_brackets, &json!([])).is_empty());
+
+        // Repeated unclosed `![a](` followed by a valid markdown image (still not a link).
+        let mut unclosed_parens = "![a](".repeat(32 * 1024);
+        unclosed_parens.push_str(" ![ok](https://example.org/pic.png)");
+        assert!(extract_has(&unclosed_parens, &json!([])).is_empty());
+
+        // Malformed `![` followed by a real external link still detects `link`.
+        let malformed_then_link = format!("{} https://example.org/docs", "![".repeat(32 * 1024));
+        assert_eq!(extract_has(&malformed_then_link, &json!([])), vec!["link"]);
+
+        // Many unmatched backtick runs of distinct lengths stay linear.
+        let mut backticks = String::new();
+        for n in 1..=400 {
+            for _ in 0..n {
+                backticks.push('`');
+            }
+            backticks.push('a');
+        }
+        assert!(extract_has(&backticks, &json!([])).is_empty());
     }
 }
