@@ -20,7 +20,8 @@ async fn age_heads(f: &Fixture) {
 async fn incremental_channel_delete_removes_it_for_prior_readers_only() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
-    sqlx::query("INSERT INTO channel_members(community_id,channel_id,pubkey,role) VALUES($1,$2,$3,'writer')")
+    // Dated before the overlap: a writer row in the window is itself a removal.
+    sqlx::query("INSERT INTO channel_members(community_id,channel_id,pubkey,role,sync_modified_at) VALUES($1,$2,$3,'writer',now()-interval '1 hour')")
         .bind(f.community.as_uuid()).bind(f.private).bind(f.peer.public_key().as_bytes().as_slice())
         .execute(&f.pool).await.unwrap();
     for channel in [f.home, f.private] {
