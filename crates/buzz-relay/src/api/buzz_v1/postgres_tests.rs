@@ -611,10 +611,11 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                     "enabled={enabled} known_host={known_host} path={path}"
                 );
                 if enabled && known_host {
-                    // Exactly these fields: context and thread-cap limits are gone.
+                    // Exactly these fields: context and thread-cap limits are
+                    // gone. Features are added to version 2, never a new one.
                     assert_eq!(
                         doc["buzz_v1"],
-                        json!({"version":2,"base_path":"/buzz/v1","retention_seconds":1234,
+                        json!({"version":2,"features":[],"base_path":"/buzz/v1","retention_seconds":1234,
                             "max_rows":500,"max_intents":100,
                             "eligible_kinds":[9, 40002, 45001, 45003]})
                     );
