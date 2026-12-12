@@ -71,6 +71,40 @@ guard at entry — that's enforced by code review, not by the harness.
   wrong, both pass. Spec correctness is the proof obligation of
   `docs/spec/MultiTenantRelay.tla`, machine-checked by TLC.
 
+## Git read seam (`git_read.rs`)
+
+The read checker sees what the trace carries, and no more:
+
+- **The relay names its own row.** A read is matched to its receipt by the
+  `seq` the relay reports. Storage confirms that the row committed and what
+  it says, so a missing, uncommitted, shared or misattributed record fails.
+  The trace does not show that the row committed *before* the bytes were
+  served. The decision commits before it returns (`reads.rs`), and that
+  ordering is the code's, not the trace's.
+- **The checker trusts the `read` step.** The emitter reports `served`
+  from the decision the handler acted on. A handler that streams objects
+  after emitting `refused` is not caught here. The live laps catch it, by
+  checking what the client received.
+- **A refused filter is still a served read.** Git applies the filter
+  allowlist inside `upload-pack`, after the door decided and recorded the
+  read. A request with a disallowed filter records `served` and a
+  `git_read` row, then gets an error from Git. The trace records the
+  filter asked for, not whether Git accepted it.
+- **Delivery is out of scope.** A receipt proves an authorized read
+  attempt, not that bytes reached the client (`reads.rs`). The trace does
+  not see which objects upload-pack sent. Whether a filter was honoured,
+  or whether an unreachable object id was served, is for the laps and Git's
+  own config to show.
+- **Governance is read once.** The harness emits `governed` from storage
+  before the reads it judges. Governance only grows, so a repository that
+  becomes governed during a run can make early reads look unrecorded. That
+  is a false failure, never a false pass.
+- **A cancelled request reads as a silent door.** If a client goes away
+  while the door awaits its decision, the handler's future is dropped
+  before it emits, and the guard records `impl_bug`. That is a false
+  failure, never a false pass; the replay's clients wait for every
+  response.
+
 ## What turning the harness off means
 
 `Tracer = NoopTracer` (the production default) makes every emit and

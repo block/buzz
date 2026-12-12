@@ -273,6 +273,19 @@ These reads produce no `git_read` entry:
 Other logging may also see these reads. The audit log is the record this
 document describes.
 
+### What a fetch can return
+
+Upload-pack speaks Git protocol v2 when the client asks for it, and accepts
+two partial-clone filters, `blob:none` and `tree:0`. It refuses every other
+filter. A partial clone fetches deferred blobs later, by id, and each of
+those fetches is a separate read that is decided and recorded.
+
+An authorized reader can fetch any object still in the packs, commits
+included, by id until compaction. Force-push is not a purge. A force-push or
+a branch delete removes refs, but the manifest keeps the earlier packs until
+compaction rebuilds them from the current refs. Removing content that has
+landed is an operator action.
+
 ### NIP-34 ancestry limit
 
 The relay follows at most 16 links to resolve the audience of a NIP-34
@@ -362,6 +375,14 @@ tracer armed (tests; production uses `NoopLandTracer`). Three limits apply:
   receipt stored with the wrong content would still pass.
 - The relay emits no `PointerObserved`. Only fixtures do, so replay never
   checks that the stored pointer moved only by a won land.
+
+`buzz_conformance::git_read` replays the Git read doors the same way. The
+relay records one `read` step per `info/refs` and `git-upload-pack`
+request. The harness adds the committed `git_read` rows and the
+repository's governance, both read from storage. Each read names the audit
+row it wrote, so a governed read served without its own committed row fails
+replay. That includes a deferred blob fetch after a filtered clone. The
+trace does not see which objects a read delivered.
 
 **Limits the decision keeps on purpose.** Each one fails closed or is
 documented as unsupported:

@@ -39,15 +39,17 @@ use super::cas_publish::{
 };
 use super::hook::install_hook;
 use super::hydrate::{
-    hydrate_loaded_for_write, hydrate_manifest_for_read, HydrateError, HydratedRepo,
-    HydrationOptions,
+    hydrate_loaded_for_write, hydrate_manifest_for_read, materialize_branch_refs, HydrateError,
+    HydratedRepo, HydrationOptions,
 };
+use super::read_trace::ReadTrace;
 use crate::state::AppState;
+use buzz_conformance::git_read::ReadDoor;
 use buzz_core::TenantContext;
 use buzz_db::Scope;
 
 /// Timeout for `info/refs` — ref advertisement is fast (essentially `git show-ref`).
-const INFO_REFS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+pub(super) const INFO_REFS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Timeout for pack operations (upload-pack, receive-pack) — large repos need time.
 const PACK_OPS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// Maximum buffered response bytes for receive-pack status output.
@@ -703,6 +705,33 @@ pub(crate) fn harden_git_env(cmd: &mut Command) {
         .env("GIT_NO_REPLACE_OBJECTS", "1");
 }
 
+fn requested_git_v2(headers: &axum::http::HeaderMap) -> bool {
+    let values = headers.get_all("git-protocol");
+    let mut values = values.iter();
+    values.next().is_some_and(|value| value == "version=2") && values.next().is_none()
+}
+
+fn upload_pack_command(protocol_v2: bool) -> Command {
+    let mut cmd = Command::new("git");
+    harden_git_env(&mut cmd);
+    if protocol_v2 {
+        // Use Git's pkt-line and filter parsers. Allow only the two filters
+        // with fixed bounds, including when Git adds new filter kinds.
+        cmd.env("GIT_PROTOCOL", "version=2").args([
+            "-c",
+            "uploadpack.allowFilter=true",
+            "-c",
+            "uploadpackfilter.allow=false",
+            "-c",
+            "uploadpackfilter.blob:none.allow=true",
+            "-c",
+            "uploadpackfilter.tree.maxDepth=0",
+        ]);
+    }
+    cmd.arg("upload-pack");
+    cmd
+}
+
 /// Acquire the global git-subprocess semaphore permit, or respond 503.
 ///
 /// Bounds total in-flight git subprocesses across all routes. Returned
@@ -930,7 +959,8 @@ const READ_PICKS: usize = 3;
 /// it names) and decide that `caller` is shown it ([`super::reads::decide`]),
 /// picking again if a land moved the repository in between. Refused if the
 /// caller may no longer read it, recorded if it is governed: no record, no
-/// read. `None`: there is nothing to show, and nothing was decided.
+/// read. Shown with the audit sequence number of its record, if any.
+/// `None`: there is nothing to show, and nothing was decided.
 #[allow(clippy::too_many_arguments)] // the caller's identity, authority and what it is shown
 pub(super) async fn read_picked<T, F>(
     db: &buzz_db::Db,
@@ -940,7 +970,7 @@ pub(super) async fn read_picked<T, F>(
     open: bool,
     door: super::reads::Door,
     mut pick: impl FnMut() -> F,
-) -> Result<Option<(String, T)>, Response>
+) -> Result<Option<(String, T, Option<u64>)>, Response>
 where
     F: Future<Output = Result<Option<(String, T)>, Response>>,
 {
@@ -960,11 +990,11 @@ where
         )
         .await;
         match decided {
-            Ok(Decision::Shown) => return Ok(Some((digest, picked))),
-            Ok(Decision::Refused) => {
+            Ok((Decision::Shown, record)) => return Ok(Some((digest, picked, record))),
+            Ok((Decision::Refused, _)) => {
                 return Err((StatusCode::NOT_FOUND, "repository not found").into_response())
             }
-            Ok(Decision::Moved) => continue,
+            Ok((Decision::Moved, _)) => continue,
             Err(e) => {
                 error!(repo = %repo, error = %e, "git read: record failed (deny)");
                 return Err((
@@ -991,8 +1021,8 @@ pub struct InfoRefsQuery {
 #[derive(Deserialize)]
 /// Path parameters for git repo routes: `{owner}/{repo}`.
 pub struct GitRepoParams {
-    owner: String,
-    repo: String,
+    pub(super) owner: String,
+    pub(super) repo: String,
 }
 
 /// Longest refname the fast path will emit. `is_safe_refname` enforces an
@@ -1083,11 +1113,12 @@ fn pkt_line(out: &mut Vec<u8>, payload: &[u8]) {
 }
 
 /// Build the **complete** `info/refs` HTTP body for `git-upload-pack` directly
-/// from the published manifest — no hydrate, no subprocess. Byte-compatible
-/// with `git upload-pack --advertise-refs` for the branches-only case that
-/// [`fast_path_eligible`] gates on.
+/// from the published manifest — no hydrate, no subprocess. For v0,
+/// byte-compatible with `git upload-pack --advertise-refs` for the
+/// branches-only case that [`fast_path_eligible`] gates on.
 ///
-/// Layout (matches the subprocess oracle, git 2.51):
+/// Protocol v2 advertises only capabilities here. Its `ls-refs` command is
+/// handled by the upload-pack RPC. The v0 layout is:
 /// ```text
 /// <pkt># service=git-upload-pack\n
 /// 0000
@@ -1100,14 +1131,33 @@ fn pkt_line(out: &mut Vec<u8>, payload: &[u8]) {
 /// POST, so any subset the real upload-pack supports is safe. `object-format`
 /// is derived from the oid width (40 hex = sha1, 64 = sha256) rather than
 /// hardcoded. Caller guarantees [`fast_path_eligible`] returned true.
-fn build_upload_pack_advertisement(manifest: &super::manifest::Manifest) -> Vec<u8> {
-    // head ref is guaranteed present by `fast_path_eligible`.
-    let head_oid = &manifest.refs[&manifest.head];
-    let object_format = if head_oid.len() == 64 {
+fn build_upload_pack_advertisement(
+    manifest: &super::manifest::Manifest,
+    protocol_v2: bool,
+) -> Vec<u8> {
+    let object_format = if manifest.refs.values().any(|oid| oid.len() == 64) {
         "sha256"
     } else {
         "sha1"
     };
+    let mut out = Vec::new();
+    if protocol_v2 {
+        // Smart HTTP v2 starts with the version packet. Refs are sent only
+        // in response to ls-refs, through the separately authorized RPC.
+        pkt_line(&mut out, b"version 2\n");
+        pkt_line(&mut out, b"agent=buzz-git\n");
+        pkt_line(&mut out, b"ls-refs=unborn\n");
+        pkt_line(&mut out, b"fetch=shallow filter\n");
+        pkt_line(&mut out, b"server-option\n");
+        pkt_line(
+            &mut out,
+            format!("object-format={object_format}\n").as_bytes(),
+        );
+        out.extend_from_slice(b"0000");
+        return out;
+    }
+    // head ref is guaranteed present by `fast_path_eligible`.
+    let head_oid = &manifest.refs[&manifest.head];
 
     // Capability offer. Conservative, version-agnostic. The symref tells the
     // client which branch HEAD tracks (so `git clone` checks it out).
@@ -1119,8 +1169,6 @@ fn build_upload_pack_advertisement(manifest: &super::manifest::Manifest) -> Vec<
         head = manifest.head,
         fmt = object_format,
     );
-
-    let mut out = Vec::new();
 
     // 1. service header + flush.
     let svc_line = b"# service=git-upload-pack\n";
@@ -1173,6 +1221,20 @@ pub async fn info_refs(
     auth: GitAuth,
     AxumPath(params): AxumPath<GitRepoParams>,
     Query(query): Query<InfoRefsQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Response> {
+    let trace = ReadTrace::arm(&state, &auth, &params, ReadDoor::InfoRefs);
+    let served = info_refs_inner(&state, &auth, &params, &query, &headers, &trace).await;
+    trace.finish(served)
+}
+
+async fn info_refs_inner(
+    state: &Arc<AppState>,
+    auth: &GitAuth,
+    params: &GitRepoParams,
+    query: &InfoRefsQuery,
+    headers: &axum::http::HeaderMap,
+    trace: &ReadTrace,
 ) -> Result<Response, Response> {
     // Validate service parameter: exact allowlist.
     let service = match query.service.as_str() {
@@ -1184,7 +1246,7 @@ pub async fn info_refs(
     // SEC-005: channel-membership gate before any manifest load, hydration,
     // or subprocess work. Both services — the receive-pack advertisement
     // leaks the ref list just like the upload-pack one.
-    let open = community_open(&state, &auth.tenant).await?;
+    let open = community_open(state, &auth.tenant).await?;
     authorize_git_read(
         &state.db,
         auth.tenant.community(),
@@ -1199,27 +1261,37 @@ pub async fn info_refs(
     // permit — and decide the read of it: both paths are about this state.
     // `Ok(None)` = pointer absent = repo never existed → 404.
     let repo = super::land::coordinate(&params.owner, repo_name);
-    let Some((_, manifest)) = read_picked(
+    let Some((digest, manifest, record)) = read_picked(
         &state.db,
         auth.tenant.community(),
         &repo,
         &auth.pubkey,
         open,
         super::reads::Door::Fetch,
-        || super::land::committed_for_read(&state, &auth.tenant, &repo),
+        || super::land::committed_for_read(state, &auth.tenant, &repo),
     )
     .await?
     else {
         return Err((StatusCode::NOT_FOUND, "repository not found").into_response());
     };
+    // An advertisement carries no filter: a client sends one with a fetch.
+    trace.served(&repo, &digest, record, None);
 
     // Track C fast path: only for clone advertisement. The receive-pack
     // advertisement carries a different capability set (report-status,
     // delete-refs, atomic, …) that we don't reproduce, so it always takes
-    // the subprocess path below, as does an upload-pack advertisement of a
-    // tagged repo.
-    if service == "git-upload-pack" && fast_path_eligible(&manifest) {
-        let body = build_upload_pack_advertisement(&manifest);
+    // the subprocess path below, as does a v0 upload-pack advertisement of a
+    // tagged repo. A v2 advertisement lists no refs, so any repo with one
+    // takes the fast path.
+    let upload_pack = service == "git-upload-pack";
+    let protocol_v2 = upload_pack && requested_git_v2(headers);
+    let fast = if protocol_v2 {
+        !manifest.refs.is_empty()
+    } else {
+        upload_pack && fast_path_eligible(&manifest)
+    };
+    if fast {
+        let body = build_upload_pack_advertisement(&manifest, protocol_v2);
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header(
@@ -1230,13 +1302,13 @@ pub async fn info_refs(
             .body(Body::from(body))
             .unwrap());
     }
-    info_refs_subprocess(&state, service, &params, manifest).await
+    info_refs_subprocess(state, service, params, manifest, protocol_v2).await
 }
 
 /// Subprocess-backed `info/refs` advertisement: hydrate the published state
 /// into an ephemeral bare repo and shell out to `git <svc> --advertise-refs`.
 ///
-/// This is the fallback from the Track C fast path (tagged repos, and the
+/// This is the fallback from the Track C fast path (v0 tagged repos, and the
 /// `git-receive-pack` advertisement). The advertisement is O(refs), not
 /// O(pack), so it stays buffered — streaming would buy nothing and would
 /// lose the clean timeout/error mapping that buffering gives us.
@@ -1245,6 +1317,7 @@ async fn info_refs_subprocess(
     service: &str,
     params: &GitRepoParams,
     manifest: super::manifest::Manifest,
+    protocol_v2: bool,
 ) -> Result<Response, Response> {
     let _permit = acquire_git_permit(state, "info_refs")?;
 
@@ -1287,15 +1360,20 @@ async fn info_refs_subprocess(
         (StatusCode::INTERNAL_SERVER_ERROR, "git error").into_response()
     })?;
 
-    let mut cmd = Command::new("git");
-    cmd.arg(git_subcmd)
-        .arg("--stateless-rpc")
+    let mut cmd = if service == "git-upload-pack" {
+        upload_pack_command(protocol_v2)
+    } else {
+        let mut cmd = Command::new("git");
+        harden_git_env(&mut cmd);
+        cmd.arg(git_subcmd);
+        cmd
+    };
+    cmd.arg("--stateless-rpc")
         .arg("--advertise-refs")
         .arg(repo.path())
         .stdout(std::process::Stdio::from(stdout_file))
         .stderr(std::process::Stdio::from(stderr_file))
         .kill_on_drop(true);
-    harden_git_env(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
         error!(error = %e, "git subprocess failed to spawn");
@@ -1349,13 +1427,15 @@ async fn info_refs_subprocess(
     // guarantees that.
     drop(repo);
 
-    // Build pkt-line response: service header + flush + git output.
-    let svc_line = format!("# service={service}\n");
-    let svc_pkt = format!("{:04x}{svc_line}", svc_line.len() + 4);
-    let mut body = Vec::with_capacity(svc_pkt.len() + 4 + stdout.len());
-    body.extend_from_slice(svc_pkt.as_bytes());
-    body.extend_from_slice(b"0000"); // flush packet
-    body.extend_from_slice(&stdout);
+    let body = if protocol_v2 {
+        stdout
+    } else {
+        let mut body = Vec::new();
+        pkt_line(&mut body, format!("# service={service}\n").as_bytes());
+        body.extend_from_slice(b"0000");
+        body.extend_from_slice(&stdout);
+        body
+    };
 
     let content_type = format!("application/x-{service}-advertisement");
     Ok(Response::builder()
@@ -1422,6 +1502,31 @@ fn decode_git_request_body(
     Body::from_stream(capped)
 }
 
+/// Recognize stock Git's first ls-refs packet across HTTP chunk boundaries.
+/// Replay every byte to Git, which still parses the entire command and its
+/// arguments. Other packet layouts take the ordinary upload-pack path.
+async fn peek_ls_refs(body: Body) -> Result<(Body, bool), Response> {
+    use futures_util::TryStreamExt;
+    use tokio::io::AsyncReadExt;
+    use tokio_util::io::{ReaderStream, StreamReader};
+
+    const COMMAND: &[u8] = b"0014command=ls-refs\n";
+    let mut reader = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
+    let mut prefix = Vec::with_capacity(COMMAND.len());
+    tokio::time::timeout(
+        INFO_REFS_TIMEOUT,
+        (&mut reader)
+            .take(COMMAND.len() as u64)
+            .read_to_end(&mut prefix),
+    )
+    .await
+    .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "git request timed out").into_response())?
+    .map_err(|_| (StatusCode::BAD_REQUEST, "could not read git request").into_response())?;
+    let ls_refs = prefix == COMMAND;
+    let reader = std::io::Cursor::new(prefix).chain(reader);
+    Ok((Body::from_stream(ReaderStream::new(reader)), ls_refs))
+}
+
 /// `POST /git/{owner}/{repo}/git-upload-pack`
 ///
 /// Handles clone/fetch — client sends wants/haves, server sends pack data.
@@ -1435,13 +1540,26 @@ pub async fn upload_pack(
     AxumPath(params): AxumPath<GitRepoParams>,
     body: Body,
 ) -> Result<Response, Response> {
+    let trace = ReadTrace::arm(&state, &auth, &params, ReadDoor::UploadPack);
+    let served = upload_pack_inner(&state, &auth, &headers, &params, body, &trace).await;
+    trace.finish(served)
+}
+
+async fn upload_pack_inner(
+    state: &Arc<AppState>,
+    auth: &GitAuth,
+    headers: &axum::http::HeaderMap,
+    params: &GitRepoParams,
+    body: Body,
+    trace: &ReadTrace,
+) -> Result<Response, Response> {
     let repo_name = validate_repo_id(&params.owner, &params.repo)?;
 
     // SEC-005: the reused NIP-98 token means the GET advertisement's
     // authorization cannot stand in for POST-time membership — gate this
     // door independently, before body decode work is driven or hydration
     // starts.
-    let open = community_open(&state, &auth.tenant).await?;
+    let open = community_open(state, &auth.tenant).await?;
     authorize_git_read(
         &state.db,
         auth.tenant.community(),
@@ -1452,8 +1570,17 @@ pub async fn upload_pack(
     )
     .await?;
 
-    let body = decode_git_request_body(&headers, body, UPLOAD_PACK_MAX_DECODED_BYTES);
-    let permit = acquire_git_permit(&state, "upload_pack")?;
+    let protocol_v2 = requested_git_v2(headers);
+    let body = decode_git_request_body(headers, body, UPLOAD_PACK_MAX_DECODED_BYTES);
+    // Read what the request asks before taking a subprocess slot or a
+    // decision, so a stalled client holds neither.
+    let (body, filter) = trace.peek_filter(body).await?;
+    let (body, ls_refs) = if protocol_v2 {
+        peek_ls_refs(body).await?
+    } else {
+        (body, false)
+    };
+    let permit = acquire_git_permit(state, "upload_pack")?;
 
     let repo = super::land::coordinate(&params.owner, repo_name);
     let committed = read_picked(
@@ -1466,18 +1593,34 @@ pub async fn upload_pack(
         || super::land::committed_for_read(state.as_ref(), &auth.tenant, &repo),
     )
     .await?;
-    let repo = match hydrate_manifest_for_read(
-        &state.git_store,
-        committed.map(|(_, manifest)| manifest),
-        HydrationOptions {
-            pack_cache: &state.git_pack_cache,
-            scratch_dir: &state.config.git_repo_path,
-            max_pack_bytes: state.config.git_max_pack_bytes,
-            max_repo_bytes: state.config.git_max_repo_bytes,
-        },
-    )
-    .await
-    {
+    let Some((digest, manifest, record)) = committed else {
+        return Err((StatusCode::NOT_FOUND, "repository not found").into_response());
+    };
+    trace.served(&repo, &digest, record, filter);
+    let refs_only = ls_refs
+        && fast_path_eligible(&manifest)
+        && manifest
+            .refs
+            .keys()
+            .all(|name| name.starts_with("refs/heads/"));
+    let repo = if refs_only {
+        materialize_branch_refs(&manifest, &state.config.git_repo_path)
+            .await
+            .map(Some)
+    } else {
+        hydrate_manifest_for_read(
+            &state.git_store,
+            Some(manifest),
+            HydrationOptions {
+                pack_cache: &state.git_pack_cache,
+                scratch_dir: &state.config.git_repo_path,
+                max_pack_bytes: state.config.git_max_pack_bytes,
+                max_repo_bytes: state.config.git_max_repo_bytes,
+            },
+        )
+        .await
+    };
+    let repo = match repo {
         Ok(Some(repo)) => repo,
         Ok(None) => return Err((StatusCode::NOT_FOUND, "repository not found").into_response()),
         Err(e) => return Err(hydrate_error_to_response(&params.owner, &params.repo, e)),
@@ -1490,8 +1633,7 @@ pub async fn upload_pack(
     stream_git_read(
         repo,
         permit,
-        "upload-pack",
-        &[],
+        protocol_v2,
         body,
         Vec::new(),
         "application/x-git-upload-pack-result".to_string(),
@@ -2000,26 +2142,21 @@ impl Drop for StreamingGit {
 fn stream_git_read(
     repo: HydratedRepo,
     permit: tokio::sync::OwnedSemaphorePermit,
-    service: &'static str,
-    extra_args: &[&str],
+    protocol_v2: bool,
     body: Body,
     prefix: Vec<u8>,
     content_type: String,
 ) -> Result<Response, Response> {
-    let mut cmd = Command::new("git");
-    cmd.arg(service).arg("--stateless-rpc");
-    for a in extra_args {
-        cmd.arg(a);
-    }
-    cmd.arg(repo.path())
+    let mut cmd = upload_pack_command(protocol_v2);
+    cmd.arg("--stateless-rpc")
+        .arg(repo.path())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    harden_git_env(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
-        error!(error = %e, service = %service, "git subprocess failed to spawn");
+        error!(error = %e, "git upload-pack failed to spawn");
         (StatusCode::INTERNAL_SERVER_ERROR, "git error").into_response()
     })?;
 
@@ -2044,7 +2181,7 @@ fn stream_git_read(
                     // decoded-size cap) surface to git as early EOF; log so
                     // there is a server-side signal, not just an opaque
                     // client-side hangup.
-                    warn!(error = %e, service = %service, "git request body stream failed");
+                    warn!(error = %e, "git upload-pack request body stream failed");
                     break;
                 }
             }
@@ -5046,8 +5183,74 @@ mod track_c_tests {
     }
 
     #[test]
+    fn git_v2_requires_one_exact_header() {
+        let mut headers = axum::http::HeaderMap::new();
+        assert!(!requested_git_v2(&headers));
+        for value in [
+            "version=1",
+            "version=2:agent=client",
+            "version=2, version=2",
+        ] {
+            headers.insert("git-protocol", value.parse().unwrap());
+            assert!(!requested_git_v2(&headers));
+            let command = upload_pack_command(requested_git_v2(&headers));
+            assert!(!command
+                .as_std()
+                .get_envs()
+                .any(|(key, _)| key == "GIT_PROTOCOL"));
+        }
+        headers.insert("git-protocol", "version=2".parse().unwrap());
+        assert!(requested_git_v2(&headers));
+        let command = upload_pack_command(requested_git_v2(&headers));
+        assert!(command.as_std().get_envs().any(|(key, value)| {
+            key == "GIT_PROTOCOL" && value == Some(std::ffi::OsStr::new("version=2"))
+        }));
+        headers.append("git-protocol", "version=2".parse().unwrap());
+        assert!(!requested_git_v2(&headers));
+    }
+
+    #[tokio::test]
+    async fn ls_refs_peek_replays_fragmented_request_bytes() {
+        use bytes::Bytes;
+
+        for (command, ls_refs) in [
+            (b"0014command=ls-refs\n".as_slice(), true),
+            (b"0012command=fetch\n", false),
+        ] {
+            let (first, rest) = command.split_at(6);
+            let chunks = [
+                Bytes::copy_from_slice(first),
+                Bytes::copy_from_slice(rest),
+                Bytes::from_static(b"0000"),
+            ];
+            let expected = chunks.concat();
+            let body = Body::from_stream(futures_util::stream::iter(
+                chunks.into_iter().map(Ok::<_, std::io::Error>),
+            ));
+            let (body, recognized) = peek_ls_refs(body).await.unwrap();
+            assert_eq!(recognized, ls_refs);
+            assert_eq!(
+                axum::body::to_bytes(body, expected.len()).await.unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn v2_advertisement_starts_with_version_and_offers_filtering() {
+        let body = build_upload_pack_advertisement(&branches_only_manifest(), true);
+        let frames = parse_pkt_lines(&body);
+        assert_eq!(frames.first().unwrap(), b"version 2\n");
+        assert!(frames.iter().any(|frame| frame == b"ls-refs=unborn\n"));
+        assert!(frames
+            .iter()
+            .any(|frame| frame == b"fetch=shallow filter\n"));
+        assert!(frames.last().unwrap().is_empty());
+    }
+
+    #[test]
     fn advertisement_framing_matches_git_oracle_shape() {
-        let body = build_upload_pack_advertisement(&branches_only_manifest());
+        let body = build_upload_pack_advertisement(&branches_only_manifest(), false);
         let frames = parse_pkt_lines(&body);
 
         // Layout: [service header, flush, HEAD line, feature, main, flush]
@@ -5090,7 +5293,7 @@ mod track_c_tests {
         let oid256 = "a".repeat(64);
         m.refs.insert("refs/heads/main".to_string(), oid256.clone());
         m.refs.insert("refs/heads/feature".to_string(), oid256);
-        let body = build_upload_pack_advertisement(&m);
+        let body = build_upload_pack_advertisement(&m, false);
         let caps = String::from_utf8_lossy(&body);
         assert!(caps.contains("object-format=sha256"));
     }

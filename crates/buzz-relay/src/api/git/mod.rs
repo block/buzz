@@ -37,6 +37,7 @@ pub mod manifest;
 pub mod manifest_event;
 pub mod pack_cache;
 pub mod policy;
+mod read_trace;
 pub(crate) mod reads;
 mod scan;
 mod settings;

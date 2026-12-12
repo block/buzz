@@ -135,6 +135,7 @@ normalized away the violation. The checker assumes you *did not*.
 | `crates/buzz-relay/src/conformance/tracers.rs` | `NoopTracer` (prod default), `JsonlTracer` |
 | `crates/buzz-relay/src/handlers/ingest.rs` | `AuthCheck`, `WriteInsert`, `WriteInsertGlobal`, `WriteDuplicate`, outer-wrapper `SanitizedError` |
 | `crates/buzz-relay/src/handlers/req.rs` | **held back** — additive patch for integration onto Max's req.rs work |
+| `crates/buzz-relay/src/api/git/read_trace.rs` | Git read `read` steps: armed at `info_refs` and `upload_pack` entry, `served` after the decision, `refused` on any earlier return |
 
 ## Where the checker lives
 
@@ -143,6 +144,44 @@ normalized away the violation. The checker assumes you *did not*.
 | `crates/buzz-conformance/src/lib.rs` | schema + `Tracer` trait |
 | `crates/buzz-conformance/src/transitions.rs` | spec `Next` re-implementation |
 | `crates/buzz-conformance/src/checker.rs` | replay engine: `IllegalTransition` / `StateMismatch` / `NonInterference` / `CoverageBreach` |
+
+## Git read seam (`git_read.rs`)
+
+Schema version: **1** (`READ_SCHEMA_VERSION`). Grounded in
+`ReadsAreGovernedAndRecorded` (`docs/spec/GitGovernance.tla`): a governed
+repository is shown only to a reader the door has recorded. The rule holds
+per HTTP request, so a partial clone's deferred blob fetches owe records
+of their own.
+
+Each fact comes from one place, so neither side can vouch for the other:
+
+| Step | Source | Fields |
+|------|--------|--------|
+| `read` | relay, one per request at a Git read door, from the decision it acted on | `repo`, `actor`, `door` (`info_refs` / `upload_pack`), `filter` (or `null`), `outcome` (`served` / `refused`), `manifest` (or `null` when refused), `record`: the audit `seq` its `git_read` row was written at, as returned by the write (or `null`) |
+| `governed` | harness, read from storage | `repo` |
+| `receipt` | harness, one per committed `git_read` audit row of the fetch door | `seq`, `repo`, `actor`, `manifest` |
+| `impl_bug` | `ReadGuard::drop`, when a door recorded nothing | `seam` |
+
+`filter`, `manifest` and `record` are required on the wire: an emitter
+that leaves them out must not read as an unfiltered, empty or unrecorded
+read.
+
+`check_read_trace` fails a trace when:
+
+- **Coverage breach.** A read served after `governed` names no record, or
+  names a `seq` whose row never committed; a door exited silently
+  (`impl_bug`); the trace is empty; or a required kind is missing.
+- **Illegal transition.** A committed row no read names, a record named by
+  a refused or ungoverned read, two reads naming one row (anywhere in the
+  trace, even after its receipt), a served read with no manifest, or a
+  refused one with a manifest.
+- **State mismatch.** The row a read names records another repository,
+  reader or manifest than the read was shown.
+
+Each request is matched to its own row by `seq`, which the audit write
+already returns, so correlation needs no new stored field. The relay
+reports which row it wrote; storage reports what that row says and whether
+it committed.
 
 ## Failure modes — what makes the gate bite
 

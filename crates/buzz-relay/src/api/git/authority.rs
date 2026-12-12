@@ -356,6 +356,7 @@ mod postgres_tests {
                 None,
             )
             .await
+            .map(|(decision, _)| decision)
             .unwrap();
             let mut tx = state
                 .db
