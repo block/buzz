@@ -12,13 +12,18 @@ On a known community host, NIP-11 (`GET /` with `Accept:
 application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 
 ```json
-{"buzz_v1":{"version":2,"base_path":"/buzz/v1","retention_seconds":2592000,
-"max_rows":500,"max_intents":100,"eligible_kinds":[9,40002,45001,45003]}}
+{"buzz_v1":{"version":2,"features":[],"base_path":"/buzz/v1",
+"retention_seconds":2592000,"max_rows":500,"max_intents":100,
+"eligible_kinds":[9,40002,45001,45003]}}
 ```
 
-Version 2 is the contract below. Version 1 (`/me/sidebar`) was never used by a
-released client and is gone; a client that finds another version shows no read
-state. Use the requesting origin plus this relative prefix. Discovery is a configured
+Version 2 is the contract below, and it stays 2: the relay adds to it and
+never changes or removes what it defines, so a client built for version 2
+keeps working against every later relay. `features` names the additions this
+relay serves (see [Compatibility](#compatibility)); it is empty today. Version
+1 (`/me/sidebar`) was never used by a released client and is gone; a client
+that finds a version other than 2 shows no read state. Use the requesting
+origin plus this relative prefix. Discovery is a configured
 capability, not a promise that the next request cannot fail. Unknown hosts and
 disabled deployments omit it, and a disabled deployment does not mount
 `/buzz/v1` at all. Absence means read state is unavailable, not that everything
@@ -586,10 +591,23 @@ time.
 
 ## Compatibility
 
-Clients must ignore unknown response fields and unknown row kinds. Requests
-are strict: unknown parameters and intent types are rejected, so send a new one
-only after the relay advertises a version that has it. The relay sends no new
-WebSocket frames.
+Clients must ignore unknown response fields, unknown row kinds and unknown
+`features` names. Requests are strict: unknown parameters and intent types are
+rejected, so send a new one only when the relay lists its feature in
+`features`. A relay built before `features` existed sends none, which means
+the same as an empty list. A client that does not know a feature keeps using
+version 2 as it is. The relay sends no new WebSocket frames; one added later
+is a feature too, sent only to a connection that asked for it.
+
+The relay keeps `version` at 2 and keeps every version-2 request and response
+working. A new request parameter, intent type or WebSocket frame gets a name
+in `features`, its section here, and code that serves it. A new response
+field or row kind needs no name, since clients ignore what they don't know.
+No addition changes what a version-2 request does. A change that cannot keep
+version 2 working is not made under this path: it needs a new base path,
+served alongside this one until clients that know only version 2 are gone.
+Phone builds stay installed for weeks, so a relay that blanked them for a new
+version would break read state for everyone who has not updated.
 
 Version 2 includes the intents `mark_read`, `mark_unread` with a
 `message_id`, and `carry_unread`.
