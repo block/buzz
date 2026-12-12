@@ -67,8 +67,7 @@ pub async fn record_media_publications_in_transaction(
     if hashes.is_empty() {
         return Ok(());
     }
-    // scope-lint: manual: INSERT writes community_id = $1 from the admitted transaction
-    sqlx::query("INSERT INTO media_publications (community_id,sha256) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING")
+    sqlx::query("INSERT INTO media_publications (community_id,sha256) SELECT $1, hash FROM unnest($2::text[]) AS hashes(hash) ON CONFLICT DO NOTHING")
         .bind(tx.community().as_uuid())
         .bind(hashes)
         .execute(tx.conn())
@@ -100,15 +99,20 @@ impl Db {
         // get_readable_named_only_channels}.
         // The channel is explicitly named by this read, so open unlisted and
         // named-only channels follow the normal explicit-channel read policy.
-        // scope-lint: manual: events/channels/channel_members all filtered by community_id = $1
-        let original_sql = format!("SELECT e.* FROM events e JOIN channels c ON c.community_id=e.community_id AND c.id=e.channel_id WHERE e.community_id=$1 AND e.channel_id=$2 AND e.id=$3 AND e.kind IN ({}) AND e.deleted_at IS NULL AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS (SELECT 1 FROM channel_members cm WHERE cm.community_id=c.community_id AND cm.channel_id=c.id AND cm.pubkey=$4 AND cm.removed_at IS NULL AND cm.role::text<>'writer'))", edit_governed_kinds_sql());
-        let original = sqlx::query(sqlx::AssertSqlSafe(original_sql))
-            .bind(community.as_uuid())
-            .bind(channel)
-            .bind(target)
-            .bind(reader)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let governed_kinds: Vec<i32> = buzz_core::media::EDIT_GOVERNED_KINDS
+            .iter()
+            .map(|kind| i32::from(*kind))
+            .collect();
+        let original = sqlx::query(
+            "SELECT e.* FROM events e JOIN channels c ON c.community_id=e.community_id AND c.id=e.channel_id WHERE e.community_id=$1 AND e.channel_id=$2 AND e.id=$3 AND e.kind = ANY($5) AND e.deleted_at IS NULL AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS (SELECT 1 FROM channel_members cm WHERE cm.community_id=c.community_id AND cm.channel_id=c.id AND cm.pubkey=$4 AND cm.removed_at IS NULL AND cm.role::text<>'writer'))",
+        )
+        .bind(community.as_uuid())
+        .bind(channel)
+        .bind(target)
+        .bind(reader)
+        .bind(governed_kinds)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(original) = original else {
             tx.commit().await?;
             return Ok(None);
