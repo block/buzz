@@ -63,6 +63,7 @@ impl Fixture {
             relay: Keys::generate(),
         }
     }
+    /// A signed revision of type `buzz.task`, unless `extra` has a `type` tag.
     fn revision(
         &self,
         d: Uuid,
@@ -70,13 +71,17 @@ impl Fixture {
         home: Uuid,
         prev: Option<&Event>,
         key: &Keys,
-        extra: Vec<Vec<String>>,
+        mut extra: Vec<Vec<String>>,
     ) -> Event {
+        let artifact_type = match extra.iter().position(|tag| tag[0] == "type") {
+            Some(index) => extra.remove(index).swap_remove(1),
+            None => "buzz.task".into(),
+        };
         let mut tags = vec![
             vec!["ar".into(), "1".into()],
             vec!["d".into(), d.to_string()],
             vec!["h".into(), home.to_string()],
-            vec!["type".into(), "buzz.task".into()],
+            vec!["type".into(), artifact_type],
             vec!["op".into(), op.into()],
         ];
         if op != "delete" {
@@ -944,4 +949,119 @@ async fn demotion_to_writer_is_a_removed_channel_tombstone_and_promotion_redeliv
         after_promotion.len()
     );
     assert!(after_promotion.iter().all(|c| c.removed_channel.is_none()));
+}
+
+/// A `#type` page tests the head's type, not the events' tags: a tag test
+/// reads every revision of that type, so its cost grows with edits.
+/// Mutation: test `#type` on `e.tags` instead of `a.artifact_type` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn type_page_tests_the_head_type_not_revision_tags() {
+    let f = Fixture::new().await;
+    let mut heads = vec![edited_task(&f, 5).await, edited_task(&f, 5).await];
+    let note_type = vec![vec!["type".into(), "buzz.note".into()]];
+    let note = f.revision(Uuid::new_v4(), "create", f.a, None, &f.owner, note_type);
+    assert!(matches!(
+        f.accept(&note, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+    let filter = serde_json::json!({"artifact":"current","#type":["buzz.task"],"limit":256});
+    let (page, _) = f.query(&f.owner, filter.clone(), false).await;
+    let mut page: Vec<_> = page.into_iter().map(|e| e.event.id).collect();
+    page.sort();
+    heads.sort();
+    assert_eq!(page, heads);
+    assert_eq!(f.count(&f.owner, filter.clone()).await, 2);
+
+    let mut qb = sqlx::QueryBuilder::new("EXPLAIN (FORMAT JSON) ");
+    let query = artifact::parse_query(&filter).unwrap();
+    super::artifact_query::push_page_query(
+        &mut qb,
+        f.community,
+        f.owner.public_key().as_bytes(),
+        &query,
+    );
+    let plan: serde_json::Value = qb.build_query_scalar().fetch_one(&f.db.pool).await.unwrap();
+    assert_reads_heads_not_revision_tags(&plan);
+}
+
+/// An artifact page or count runs with a 2 s deadline and without JIT,
+/// whose compile time a short read cannot amortize.
+/// Mutation: drop `jit = off` from the query settings → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifact_query_settings_bound_the_statement_and_turn_off_jit() {
+    let f = Fixture::new().await;
+    let mut tx = f.db.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL jit = on")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql(super::artifact_query::QUERY_SETTINGS_SQL)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut settings = vec![];
+    for name in ["SHOW jit", "SHOW statement_timeout"] {
+        let value: String = sqlx::query_scalar(name).fetch_one(&mut *tx).await.unwrap();
+        settings.push(value);
+    }
+    assert_eq!(settings, ["off", "2s"]);
+}
+
+/// Accept a `buzz.task` and `edits` updates of it; return its head id.
+async fn edited_task(f: &Fixture, edits: usize) -> nostr::EventId {
+    let d = Uuid::new_v4();
+    let mut head = f.revision(d, "create", f.a, None, &f.owner, vec![]);
+    assert!(matches!(
+        f.accept(&head, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+    for _ in 0..edits {
+        let next = f.revision(d, "update", f.a, Some(&head), &f.owner, vec![]);
+        assert!(matches!(
+            f.accept(&next, None).await,
+            ArtifactOutcome::Accepted(_)
+        ));
+        head = next;
+    }
+    head.id
+}
+
+/// No `events` scan in `plan` tests the tags, and an `artifact_heads` scan
+/// tests the type.
+fn assert_reads_heads_not_revision_tags(plan: &serde_json::Value) {
+    let mut scans = vec![];
+    plan_scans(&plan[0]["Plan"], &mut scans);
+    for (name, conditions) in scans.iter().filter(|(name, _)| name.starts_with("events")) {
+        assert!(
+            !name.contains("tags")
+                && !conditions.contains("tags")
+                && !conditions.contains("SubPlan"),
+            "{name}: {conditions}"
+        );
+    }
+    let type_scan = |(name, conditions): &(String, String)| {
+        name.starts_with("artifact_heads") && conditions.contains("artifact_type")
+    };
+    assert!(scans.iter().any(type_scan), "{plan}");
+}
+
+/// The relation or index name and the conditions of each plan node that
+/// reads one.
+fn plan_scans(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
+    if let Some(name) = node["Relation Name"]
+        .as_str()
+        .or(node["Index Name"].as_str())
+    {
+        let conditions = ["Filter", "Index Cond", "Recheck Cond"]
+            .iter()
+            .filter_map(|key| node[*key].as_str())
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        out.push((name.to_owned(), conditions));
+    }
+    for child in node["Plans"].as_array().into_iter().flatten() {
+        plan_scans(child, out);
+    }
 }
