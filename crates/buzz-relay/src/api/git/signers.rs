@@ -272,7 +272,9 @@ async fn batch(
     if let Some(task) = verifying {
         found.extend(task.await.map_err(io::Error::other)?);
     }
-    found.extend(verify(pending, signer).await.map_err(io::Error::other)?);
+    if !pending.is_empty() {
+        found.extend(verify(pending, signer).await.map_err(io::Error::other)?);
+    }
     ran
 }
 

@@ -1229,3 +1229,33 @@ fn only_an_observed_land_builds_the_trace_snapshot() {
     }
     assert_eq!(unobserved.verdict, observed.verdict);
 }
+
+/// A writer may post in the channel but not read it, so its approval fills
+/// no slot, even beside a signer it is independent of. A writer's signature
+/// still makes the commit its work: the exclusion is by key, not by role.
+#[test]
+fn a_writer_neither_approves_nor_escapes_its_own_signature() {
+    let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], vec![review(1)])]));
+    c.signed = vec![signed_by(&[verified(ALICE), verified(ALICE)])];
+    c.rows = vec![approve(1, BOB)];
+    assert!(c.lands(), "control: an independent member approves");
+    c.approvers.insert(BOB.into(), person("writer"));
+    assert!(!c.lands(), "a writer's approval counts for nothing");
+    assert!(c.decide().counted[MAIN].evidence.is_empty());
+
+    c.approvers.insert(ALICE.into(), person("writer"));
+    c.signed = vec![signed_by(&[verified(BOB), verified(BOB)])];
+    c.rows = vec![approve(1, ALICE)];
+    assert!(!c.lands(), "nor a writer who signed nothing");
+    c.approvers.insert(BOB.into(), person("member"));
+    c.rows = vec![approve(2, BOB)];
+    assert!(
+        !c.lands(),
+        "the member signed it, so it is the member's work"
+    );
+    let d = c.decide();
+    assert_eq!(
+        trace_of(&d, MAIN).principals,
+        BTreeSet::from([BOB.to_string()])
+    );
+}

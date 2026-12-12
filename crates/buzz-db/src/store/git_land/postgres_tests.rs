@@ -1207,3 +1207,61 @@ async fn git_controller_bounds_depth_and_rejects_cycles() {
         Err("agent ownership chain is cyclic or longer than 16 edges")
     );
 }
+
+/// `owner_edges` returns each key and every owner recorded above it, each
+/// with its own recorded owner: a chain ends at an unowned key, a cycle is
+/// visited once, and another community's ownership adds no edge.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn owner_edges_follow_recorded_owners_in_this_community() {
+    let f = fixture().await;
+    let other = fixture().await;
+    let (agent, owner, top, x, y, lone) = (pk(), pk(), pk(), pk(), pk(), pk());
+    let record = |pool: &PgPool, community: CommunityId, key: [u8; 32], to: [u8; 32]| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO users (community_id, pubkey, agent_owner_pubkey) VALUES ($1, $2, $3)",
+            )
+            .bind(community.as_uuid())
+            .bind(key.as_slice())
+            .bind(to.as_slice())
+            .execute(&pool)
+            .await
+            .expect("record owner");
+        }
+    };
+    record(&f.pool, f.community, agent, owner).await;
+    record(&f.pool, f.community, owner, top).await;
+    record(&f.pool, f.community, x, y).await;
+    record(&f.pool, f.community, y, x).await;
+    // Elsewhere `lone` is owned and `top` has an owner; neither counts here.
+    record(&other.pool, other.community, lone, agent).await;
+    record(&other.pool, other.community, top, lone).await;
+
+    let mut tx = f.tx().await;
+    let edges = owner_edges(&mut tx, &[agent, x, lone].map(hex::encode))
+        .await
+        .expect("owner edges");
+    tx.rollback().await.expect("rollback");
+    let h = hex::encode;
+    assert_eq!(
+        edges,
+        BTreeMap::from([
+            (h(agent), Some(h(owner))),
+            (h(owner), Some(h(top))),
+            (h(top), None),
+            (h(x), Some(h(y))),
+            (h(y), Some(h(x))),
+            (h(lone), None),
+        ])
+    );
+
+    let mut tx = f.tx().await;
+    assert!(owner_edges(&mut tx, &[]).await.expect("empty").is_empty());
+    assert!(
+        owner_edges(&mut tx, &["not hex".into()]).await.is_err(),
+        "a malformed key is refused"
+    );
+    tx.rollback().await.expect("rollback");
+}

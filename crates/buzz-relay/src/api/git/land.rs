@@ -1094,14 +1094,17 @@ impl<'a> Trace<'a> {
             if !self.tracer.enabled() {
                 continue;
             }
+            // An observed decision always carries its trace facts; without
+            // them the decision reads as unavailable rather than panicking.
+            debug_assert!(
+                facts.is_none_or(|f| f.trace.is_some()),
+                "an observed decision traces its facts"
+            );
             let signatures = match facts {
-                Some(facts) => Some(signature_decision(
-                    facts
-                        .trace
-                        .as_ref()
-                        .expect("an observed decision traces its facts"),
-                    facts.status,
-                )),
+                Some(facts) => facts
+                    .trace
+                    .as_ref()
+                    .map(|trace| signature_decision(trace, facts.status)),
                 None => read.then(|| (BTreeMap::new(), head_read())),
             };
             let (evidence, counted_checks) = c.map_or_else(Default::default, |c| {
