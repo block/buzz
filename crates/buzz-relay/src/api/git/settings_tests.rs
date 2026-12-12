@@ -3521,6 +3521,181 @@ mod external_infra {
         }
     }
 
+    /// A writer may post in a channel but not read it (#10207), and no Git
+    /// grant lifts that: neither a writer agent's own grant nor one issued by
+    /// an owner the channel made a writer earns a partial clone, or the
+    /// deferred blob fetch of a clone made while it could read. Each refusal
+    /// leaves only refused read steps and no `git_read` row. Between the arms
+    /// the same agent, credited by the same grant, is served, so each refusal
+    /// is the writer role's.
+    /// Mutations, one per arm: drop `credit`'s writer early return → RED at
+    /// the direct arm (the member owner's read grant credits the writer agent
+    /// a guest); map a writer to `Member` in `git_role`, as a bot is → RED at
+    /// the capped arm. Dropping `git_role`'s writer arm alone stays green: it
+    /// credits `Writer`, which the door's guest minimum still refuses.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_granted_writer_gets_no_partial_clone_read() {
+        use buzz_conformance::git_read::{ReadAction, ReadOutcome};
+        let mut f = Fixture::new().await;
+        let tracer = Arc::new(VecReadTracer::default());
+        let mut state = (*f.state).clone();
+        state.read_tracer = tracer.clone();
+        f.state = Arc::new(state);
+        f.floor().await;
+        let community = f.tenant.community();
+        // An agent outside the channel, owned by the maintainer (a member),
+        // reading through the maintainer's read grant alone.
+        let agent = Keys::generate();
+        f.state
+            .db
+            .ensure_user(Scope::Home(community), agent.public_key().as_bytes())
+            .await
+            .unwrap();
+        assert!(f
+            .state
+            .db
+            .set_agent_owner(
+                Scope::Home(community),
+                agent.public_key().as_bytes(),
+                f.maintainer.public_key().as_bytes()
+            )
+            .await
+            .unwrap());
+        f.grant(&f.maintainer, &agent, "read", 1800).await;
+        let make_writer = |key: &Keys| {
+            let (state, channel, key, by) = (
+                Arc::clone(&f.state),
+                f.channel,
+                key.public_key(),
+                f.owner.public_key(),
+            );
+            async move {
+                state
+                    .db
+                    .add_member(
+                        buzz_db::Scope::Channel(community, channel),
+                        key.as_bytes(),
+                        MemberRole::Writer,
+                        Some(by.as_bytes()),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        sqlx::query("UPDATE communities SET host = $1 WHERE id = $2")
+            .bind(addr.to_string())
+            .bind(community.as_uuid())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let router = super::super::super::transport::git_router(f.state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let repo_url = format!(
+            "http://{addr}/git/{}/{}",
+            f.owner.public_key().to_hex(),
+            f.repo
+        );
+        let auth = format!(
+            "http.extraHeader=Authorization: {}",
+            token(&agent, "GET", &repo_url, None)
+        );
+        // Run git as the agent in `dir`: whether it succeeded, and the
+        // outcome of each read step it caused.
+        let git_as_agent = |dir: std::path::PathBuf, args: Vec<String>| {
+            let (auth, tracer) = (auth.clone(), tracer.clone());
+            async move {
+                let mut command = tokio::process::Command::new("git");
+                command
+                    .current_dir(dir)
+                    .args(["-c", auth.as_str(), "-c", "protocol.version=2"])
+                    .args(args);
+                super::super::super::transport::harden_git_env(&mut command);
+                let ok = command.output().await.unwrap().status.success();
+                let outcomes: Vec<_> = tracer
+                    .0
+                    .lock()
+                    .unwrap()
+                    .drain(..)
+                    .map(|step| match step.action {
+                        ReadAction::Read { outcome, .. } => outcome,
+                        other => panic!("{other:?}"),
+                    })
+                    .collect();
+                (ok, outcomes)
+            }
+        };
+        let scratch = f.scratch.path().to_path_buf();
+        let clone = |name: &str| {
+            let args = [
+                "clone",
+                "--filter=blob:none",
+                "--no-checkout",
+                repo_url.as_str(),
+                name,
+            ];
+            git_as_agent(scratch.clone(), args.map(String::from).to_vec())
+        };
+        let deferred_blob = |name: &str| {
+            let args = ["cat-file", "-p", "origin/main:main.txt"];
+            git_as_agent(scratch.join(name), args.map(String::from).to_vec())
+        };
+        let served = |(ok, outcomes): (bool, Vec<ReadOutcome>), label: &str| {
+            assert!(
+                ok && !outcomes.is_empty() && outcomes.iter().all(|o| *o == ReadOutcome::Served),
+                "{label}: {ok} {outcomes:?}"
+            );
+        };
+        let refused = |(ok, outcomes): (bool, Vec<ReadOutcome>), label: &str| {
+            assert!(
+                !ok && !outcomes.is_empty() && outcomes.iter().all(|o| *o == ReadOutcome::Refused),
+                "{label}: {ok} {outcomes:?}"
+            );
+        };
+
+        served(clone("direct").await, "a grant-credited partial clone");
+        served(clone("capped").await, "a second grant-credited clone");
+        let rows = f.reads(&agent).await.len();
+        assert!(rows > 0, "the granted reads are recorded");
+
+        // Direct: the agent itself made a writer, its grant still live.
+        make_writer(&agent).await;
+        refused(clone("refused-direct").await, "a writer's partial clone");
+        refused(
+            deferred_blob("direct").await,
+            "a writer's deferred blob fetch",
+        );
+        assert_eq!(f.reads(&agent).await.len(), rows, "no row for a writer");
+        // Control: out of the channel again, the grant credits it again.
+        f.state
+            .db
+            .remove_member(
+                buzz_db::Scope::Channel(community, f.channel),
+                agent.public_key().as_bytes(),
+                f.owner.public_key().as_bytes(),
+            )
+            .await
+            .unwrap();
+        served(deferred_blob("direct").await, "the grant reads once more");
+        let rows = f.reads(&agent).await.len();
+
+        // Capped: an owner the channel made a writer caps its grant to nothing.
+        make_writer(&f.maintainer).await;
+        refused(
+            clone("refused-capped").await,
+            "a writer owner's agent's clone",
+        );
+        refused(
+            deferred_blob("capped").await,
+            "a writer owner's agent's blob fetch",
+        );
+        assert_eq!(f.reads(&agent).await.len(), rows, "no row when capped");
+        server.abort();
+    }
+
     /// Seeds state-for-community, and evidence-for-community as far as the
     /// relay has an evidence door: the doors that show a repository's state
     /// are the repository's, not the community's. A community member who
