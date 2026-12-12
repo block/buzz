@@ -848,6 +848,70 @@ async fn accessory_signed_kind9005_deletion_clears_another_readers_unread_count(
     signed_activity_deletion(9005).await;
 }
 
+/// A reply for agents only earns no attention, end to end: signed messages
+/// go in through `POST /events` (ingest, thread metadata, mentions and the
+/// background writer), and the person reads `/buzz/v1` over HTTP. The thread
+/// row moves to the quiet reply, but stays read once the answer before it is
+/// read, and the quiet tag is no mention.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_a_reply_for_agents_only_earns_no_attention() {
+    let f = Accessory::new().await;
+    start_before_everything(&f.state, f.community, &f.actor).await;
+    f.join(&f.other).await;
+    let h = Tag::parse(["h", &f.channel.to_string()]).unwrap();
+    let root = EventBuilder::new(Kind::Custom(9), "a question")
+        .tag(h.clone())
+        .sign_with_keys(&f.actor)
+        .unwrap();
+    f.publish(&root, &f.actor).await;
+    // Replies from another member that answer the root and tag the person.
+    let reply = |text: &str, quiet: bool| {
+        let mut builder = EventBuilder::new(Kind::Custom(9), text)
+            .tag(h.clone())
+            .tag(Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap())
+            .tag(Tag::public_key(f.actor.public_key()));
+        if quiet {
+            builder = builder.tag(Tag::parse(["audience", "agents"]).unwrap());
+        }
+        builder.sign_with_keys(&f.other).unwrap()
+    };
+    let answer = reply("an answer", false);
+    f.publish(&answer, &f.other).await;
+    f.publish(&reply("agent status", true), &f.other).await;
+
+    let thread = |page: &Value| {
+        page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == root.id.to_hex())
+            .cloned()
+            .unwrap_or_else(|| panic!("thread row: {page}"))
+    };
+    let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
+    assert_eq!(thread(&page)["preview"]["text"], "agent status", "{page}");
+    assert_eq!(thread(&page)["unread"], true, "{page}");
+    // The answer tagged me; the quiet reply did too, and is no mention.
+    assert_eq!(page["totals"]["mention"], 1, "{page}");
+    assert_eq!(f.unread_mentions().await, [answer.id.to_hex()]);
+
+    // Reading through the answer reads the thread, quiet reply and all.
+    let target = json!({"channel_id": f.channel, "root_id": root.id.to_hex()});
+    let result = f
+        .write(json!([{"type": "mark_through", "target": target,
+            "message_id": answer.id.to_hex()}]))
+        .await;
+    assert_eq!(result["outcomes"][0]["status"], "applied", "{result}");
+    let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
+    assert_eq!(thread(&page)["unread"], false, "{page}");
+    assert_eq!(
+        (&page["totals"]["thread"], &page["totals"]["mention"]),
+        (&json!(0), &json!(0)),
+        "{page}"
+    );
+}
+
 /// Pages continue from `next`, a `since` read returns what changed after its
 /// marker, and the mention feed pages and narrows to unread, all through the
 /// signed HTTP routes.
@@ -1075,6 +1139,44 @@ impl Accessory {
             .await
             .unwrap();
         event.id.to_hex()
+    }
+
+    /// Make `key` a member of the channel.
+    async fn join(&self, key: &Keys) {
+        self.state
+            .db
+            .add_member(
+                Scope::Channel(self.community, self.channel),
+                &key.public_key().to_bytes(),
+                buzz_db::channel::MemberRole::Member,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Send a signed event through `POST /events`, as `key`, and wait for
+    /// the background activity writer.
+    async fn publish(&self, event: &nostr::Event, key: &Keys) {
+        let body = serde_json::to_vec(event).unwrap();
+        let auth = proof(key, &self.host, "/events", "POST", Some(&body));
+        // /events has a different response contract from the accessory helper.
+        let response = crate::router::build_router(self.state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/events")
+                    .header("host", &self.host)
+                    .header("authorization", auth)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["accepted"], true, "{result}");
+        assert!(buzz_db::activity::flush_pending(std::time::Duration::from_secs(5)).await);
     }
 
     async fn get(&self, path: &str) -> Value {

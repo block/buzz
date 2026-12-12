@@ -10,6 +10,9 @@
 
 /// NIP-AM: Agent Turn Metric — payload type and encrypt/decrypt helpers.
 pub mod agent_turn_metric;
+/// Whether a message earns a person's attention: the one rule unread,
+/// mentions, push and DM resurfacing share.
+pub mod attention;
 /// Channel and membership enums shared across crates.
 pub mod channel;
 /// NIP-AE Agent Engrams — slug grammar, conversation key, d-tag derivation,

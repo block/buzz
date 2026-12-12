@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{postgres::PgRow, Connection as _, PgConnection, Row as _};
 use uuid::Uuid;
 
-use super::{fill, model::*};
+use super::{attention::earns_attention_sql, fill, model::*};
 use crate::{
     observability,
     store::{channel::legacy_channel_type_sql, personal_read::ELIGIBLE_KINDS},
@@ -40,10 +40,11 @@ fn unread_mentions_sql() -> String {
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = m.channel_id AND f.root_id = COALESCE(m.root_id, ''::bytea)
     WHERE m.received_at > COALESCE(f.through_timestamp, '-infinity') AND m.read_at IS NULL
-        AND e.deleted_at IS NULL AND e.pubkey <> $2
+        AND e.deleted_at IS NULL AND e.pubkey <> $2 AND {earns}
     LIMIT $18
 ) unread"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
+        earns = earns_attention_sql("e.tags"),
     )
 }
 
@@ -86,10 +87,19 @@ fn conversations_sql() -> String {
     )
 }
 
-// scope-lint: manual: f, cm, c, h, e all bind community_id = $1; legacy adds a constant type list
+// scope-lint: manual: f, cm, c, h, e, thread_metadata, r all bind community_id = $1; legacy adds a constant type list
 /// Threads the person muted, flagged, or was part of within the
 /// horizon, in channels they are still in. The horizon bounds the list by
 /// recent activity rather than by a person's whole history.
+///
+/// A thread's row shows its newest reply, but its unread follows the newest
+/// reply that earns attention ([`buzz_core::attention`]). The row keeps only
+/// the newest reply, so when that one earns none the read looks the newest
+/// earning reply up among the thread's newest [`FILL_SCAN`] replies, as a
+/// rebuild reads them. Only such threads pay for the lookup, and only for
+/// replies after the read position: one signed more than the 900 seconds
+/// ingest allows before it cannot have arrived after it (the moderation
+/// notice exception is under Limits in `docs/buzz-v1-activity.md`).
 fn threads_sql() -> String {
     format!(
         r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id,
@@ -99,9 +109,23 @@ fn threads_sql() -> String {
         h.activity_text AS preview_text,
         f.state <> 'muted' AND (f.marked_unread
             OR (f.engaged_at >= $8::timestamptz - make_interval(secs => $9)
-                AND e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
-                    GREATEST(COALESCE(f.through_timestamp, '-infinity'),
-                        COALESCE($4::timestamptz, 'infinity')))) AS unread,
+                AND e.id IS NOT NULL AND CASE WHEN {earns_head}
+                    THEN h.activity_pubkey <> $2 AND h.activity_at > {floor}
+                    ELSE COALESCE((
+                        SELECT r.pubkey <> $2 AND r.received_at > {floor}
+                        FROM (
+                            SELECT event_id, event_created_at FROM thread_metadata
+                            WHERE community_id = $1 AND root_event_id = f.root_id
+                                AND event_created_at > {floor} - interval '900 seconds'
+                            ORDER BY event_created_at DESC, event_id LIMIT {FILL_SCAN}
+                        ) n
+                        JOIN events r ON r.community_id = $1
+                            AND r.created_at = n.event_created_at AND r.id = n.event_id
+                        WHERE r.kind = ANY($5) AND r.deleted_at IS NULL
+                            AND r.channel_id = f.channel_id AND {earns_reply}
+                            AND r.received_at > {floor}
+                        ORDER BY r.received_at DESC, r.id LIMIT 1), false)
+                END)) AS unread,
         f.state
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
@@ -117,6 +141,10 @@ fn threads_sql() -> String {
             OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
         AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
+        earns_head = earns_attention_sql("e.tags"),
+        earns_reply = earns_attention_sql("r.tags"),
+        floor = "GREATEST(COALESCE(f.through_timestamp, '-infinity'), \
+            COALESCE($4::timestamptz, 'infinity'))",
     )
 }
 
@@ -154,6 +182,7 @@ fn mentions_sql() -> String {
         AND {legacy}
     JOIN events e ON e.community_id = $1 AND e.created_at = m.event_created_at
         AND e.id = m.event_id AND e.deleted_at IS NULL AND e.pubkey <> $2
+        AND {earns}
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = m.channel_id AND f.root_id = COALESCE(m.root_id, ''::bytea)
     WHERE NOT $11 OR (m.read_at IS NULL
@@ -161,6 +190,7 @@ fn mentions_sql() -> String {
             COALESCE($4::timestamptz, 'infinity')))
     ORDER BY m.received_at DESC, m.event_id LIMIT $12"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
+        earns = earns_attention_sql("e.tags"),
     )
 }
 
