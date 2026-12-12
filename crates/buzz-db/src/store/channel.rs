@@ -1559,6 +1559,9 @@ async fn update_channel_on(
     // One static statement. A `None` field binds NULL and keeps the column
     // (`COALESCE`); no field can be set to NULL, except through the TTL flag,
     // which sets or clears the TTL and resets its deadline from now.
+    // Opening, listing or clearing the TTL can give readers a channel they
+    // could not read, so it moves `artifact_access_modified_at`: artifact sync
+    // then replays the channel's current artifacts. Other edits leave it.
     let ttl_set = updates.ttl_seconds.is_some();
     let ttl_seconds = updates.ttl_seconds.flatten();
     let q = sqlx::query(
@@ -1574,6 +1577,11 @@ async fn update_channel_on(
          ttl_deadline = CASE WHEN $8 THEN NOW() + $9::int * INTERVAL '1 second' \
                              ELSE ttl_deadline END, \
          labels = COALESCE($10::text[], labels), \
+         artifact_access_modified_at = CASE \
+             WHEN (COALESCE($3::channel_visibility, visibility) = 'open' \
+                   AND (visibility <> 'open' OR (unlisted AND NOT COALESCE($5, unlisted)))) \
+               OR ($8 AND $9::int IS NULL AND ttl_seconds IS NOT NULL) \
+             THEN clock_timestamp() ELSE artifact_access_modified_at END, \
          updated_at = NOW() \
          WHERE community_id = $11 AND id = $12 AND deleted_at IS NULL",
     )
@@ -1590,35 +1598,14 @@ async fn update_channel_on(
     .bind(community_id.as_uuid())
     .bind(channel_id);
 
-    // The current name is what a visibility or unlisted change that
+    // The locked name is what a visibility or unlisted change that
     // [`LISTED_NAME_INDEX`] refuses would have listed.
-    let (policy_changed, current_name) = if updates.visibility.is_some()
-        || updates.ttl_seconds.is_some()
-        || updates.unlisted.is_some()
-    {
-        sqlx::query_as::<_,(bool, String)>("SELECT (($3::text IS NOT NULL AND visibility::text IS DISTINCT FROM $3) OR ($4 AND ttl_seconds IS DISTINCT FROM $5::int) OR ($6::bool IS NOT NULL AND unlisted IS DISTINCT FROM $6)), name FROM channels WHERE community_id=$1 AND id=$2")
-            .bind(community_id.as_uuid()).bind(channel_id).bind(updates.visibility.as_deref())
-            .bind(updates.ttl_seconds.is_some()).bind(updates.ttl_seconds.flatten()).bind(updates.unlisted)
-            .fetch_one(tx.conn()).await
-            .map(|(changed, name)| (changed, Some(name)))?
-    } else {
-        (false, None)
-    };
     let result = q
         .execute(tx.conn())
         .await
-        .map_err(|e| listed_name_taken(e, updates.name.as_deref().or(current_name.as_deref())))?;
+        .map_err(|e| listed_name_taken(e, Some(updates.name.as_deref().unwrap_or(&w.name))))?;
     if result.rows_affected() == 0 {
         return Err(DbError::ChannelNotFound(channel_id));
-    }
-    if policy_changed {
-        sqlx::query(
-            "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() \
-             WHERE id=$1 AND deletion_state = 'active'",
-        )
-        .bind(community_id.as_uuid())
-        .execute(tx.conn())
-        .await?;
     }
     Ok(())
 }
@@ -2098,16 +2085,12 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
     }
     let channel_id = w.channel_id;
     let community_id = w.tx.community();
-    sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .execute(w.tx.conn())
-        .await?;
+    // Artifact sync reads `deleted_at` as a change time, like other sync stamps.
     sqlx::query(
-        "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() \
-         WHERE id=$1 AND deletion_state = 'active'",
+        "UPDATE channels SET deleted_at = clock_timestamp() WHERE community_id = $1 AND id = $2",
     )
     .bind(community_id.as_uuid())
+    .bind(channel_id)
     .execute(w.tx.conn())
     .await?;
     Ok(())

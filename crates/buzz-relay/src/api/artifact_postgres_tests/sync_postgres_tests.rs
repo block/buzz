@@ -19,13 +19,28 @@ fn query() -> Value {
     json!({"artifact":"current","#type":["buzz.task"]})
 }
 async fn sync(f: &Fixture, checkpoint: Option<&Value>) -> Value {
-    let mut request = json!({"artifact":"incremental","query":query()});
+    incremental(f, &f.owner, query(), checkpoint).await
+}
+/// Runs one successful incremental read of `scope` as `key`.
+async fn incremental(f: &Fixture, key: &Keys, scope: Value, checkpoint: Option<&Value>) -> Value {
+    let mut request = json!({"artifact":"incremental","query":scope});
     if let Some(checkpoint) = checkpoint {
         request["checkpoint"] = checkpoint.clone();
     }
-    let (status, body) = f.request("/query", json!([request])).await;
+    let (status, body) = f.request_as(key, "/query", json!([request])).await;
     assert!(status.is_success(), "{status}: {body}");
     body
+}
+async fn update(f: &Fixture, channel: Uuid, update: buzz_db::channel::ChannelUpdate) {
+    buzz_db::channel::update_channel(
+        &f.pool,
+        f.community,
+        channel,
+        update,
+        &f.owner.public_key().to_bytes(),
+    )
+    .await
+    .unwrap();
 }
 async fn accept(f: &Fixture, event: &Event) {
     let envelope = buzz_core::artifact::validate(event).unwrap();
@@ -254,7 +269,7 @@ async fn sync_move_to_hidden_destination_removes_the_source_view() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn sync_policy_changes_reset_without_hidden_channel_ids() {
+async fn sync_cursor_continues_across_channel_access_change() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
     for _ in 0..101 {
@@ -280,11 +295,9 @@ async fn sync_policy_changes_reset_without_hidden_channel_ids() {
             json!([{"artifact":"incremental","query":query(),"cursor":first["nextCursor"]}]),
         )
         .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(
-        body,
-        json!({"code":"incremental_reset","error":"incremental_reset","reason":"policy_changed"})
-    );
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["changes"].as_array().unwrap().len(), 1, "{body}");
+    assert!(body["checkpoint"].is_string());
 }
 
 #[tokio::test]
