@@ -1173,9 +1173,13 @@ impl Accessory {
             )
             .await
             .unwrap();
+        let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::OK, "{result}");
         assert_eq!(result["accepted"], true, "{result}");
+        // The writer is process-wide, shared with other tests: this waits for
+        // everything submitted so far, this event included.
         assert!(buzz_db::activity::flush_pending(std::time::Duration::from_secs(5)).await);
     }
 
