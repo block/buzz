@@ -21,9 +21,9 @@ The tag is a single channel-wide marker. It does not list recipients. Each
 reader decides from the tag, its own membership and its own mute settings
 whether the message addresses it.
 
-This NIP defines the marker and how clients read and write it. Relay delivery
-of marked events through push (NIP-PL) and live mention subscriptions (NIP-LM)
-is deferred to a later extension (see [Relay behavior](#relay-behavior)).
+This NIP defines the marker, client behavior, and optional durable recipient
+evidence for Activity. Push (NIP-PL) and live mention subscription (NIP-LM)
+expansion remain deferred (see [Relay behavior](#relay-behavior)).
 
 ## Motivation
 
@@ -52,8 +52,9 @@ loudly.
   should answer a group ping at all) and is left to a later value.
 - **Permissions.** This NIP defines no sender restriction. Communities MAY add
   one later; a relay that enforces one rejects the event at write time.
-- **Relay delivery.** Push, live mention subscriptions and relay-computed
-  activity for marked events are left to a later extension.
+- **Push and live mention delivery.** Expanding these selectors is deferred.
+- **Read-state migration.** Recipient evidence does not move private client read
+  receipts or mute preferences to relay-owned state.
 
 ## Terminology
 
@@ -203,16 +204,79 @@ because it carries the marker. A NIP-PL lease likewise matches marked
 events only through its existing selectors, and `suppress.p_tags_max` counts
 only `p` tags.
 
-A relay MAY keep a derived record of who a marked event addressed (for example
-for activity history), computed from membership at accept time. That record is
-not part of the event.
+### Durable recipient evidence (optional)
 
-Push delivery, live mention delivery and relay activity for marked events,
-including how a client discovers support, selects only channel-wide mentions,
-recovers after reconnect and mutes them per channel, are left to a later
-extension. That extension MUST keep the accept-time membership rule above,
-and MUST define when a reader may alert for an event it fetches after a push
-wake, since the history rule above otherwise forbids that alert.
+A supporting relay MUST snapshot the complete eligible recipient set atomically
+with first acceptance of a marked event. Snapshot failure MUST roll back
+acceptance; no silent cap or partial recipient list is permitted. Membership
+changes and acceptance MUST have a defined transaction order. Repeated delivery
+of the same event MUST NOT add later joiners. Scheduled messages snapshot when
+the message is released, not when the schedule is created. No historical
+backfill may infer accept-time membership from current membership.
+
+The `people` audience excludes the author, agents, bot roles, deactivated or
+removed accounts, and write-only members. A relay MUST use its authoritative
+registered identity/ownership records for classification; unknown identities
+MUST NOT become people by default. Sender counts based on client profile data
+are estimates and need not equal this snapshot. Retain the channel recipient
+record even when a personal `p` tag also addresses the recipient.
+
+Recipient records are derived data, not signed tags. They MUST carry the audience
+value (`people`) separately from the addressing kind (`channel`), and MUST NOT
+contain read or mute state. Source-message, channel, account and community
+deletion MUST clean up the corresponding evidence. Reads MUST enforce current
+access; a past recipient record grants no continued access after removal.
+
+Before enabling snapshots or advertising support, an operator MUST deploy the
+snapshot writer on every acceptance node/path, including normal ingest,
+internal/workflow publication and scheduled release, and deploy compatible
+cleanup executors. A deployment-wide switch gates enablement; a node-local
+schema check cannot certify fleet readiness. Writers remain disabled during a
+mixed-version rollout. Rollback must preserve cleanup of existing evidence.
+
+#### Discovery and query
+
+A relay using the Buzz v1 API advertises this optional NIP-11 capability:
+
+```json
+{"buzz_v1":{"version":2,"base_path":"/buzz/v1","channel_mentions":{"version":1}}}
+```
+
+An authenticated client opts in with
+`GET /buzz/v1/me/mentions?include_channel_mentions=true&limit=100`.
+The response is recipient evidence only:
+
+```json
+{"rows":[{"kind":"mention","id":"<event id>","channel_id":"<channel id>","root_id":"<optional thread root>","at":1797000000,"mention_kind":"channel","audience":"people"}],"next":null}
+```
+
+`at` is relay arrival time. `root_id` is omitted for a top-level message.
+`mention_kind` is `direct` for signed personal addressing and `channel` otherwise.
+Direct addressing wins before pagination, so mixed addressing yields one row;
+the channel snapshot remains stored. The audience field is required on channel
+rows. Clients MUST verify the separately fetched signed event and its destination
+and addressing tags before presenting it as a mention.
+
+The response MUST NOT contain server unread totals or filter by server read
+floors or server mute state. `unread=true` is invalid in this mode. Clients use
+their existing private read receipts and mute preferences. They MUST NOT send a
+mute exclusion list to this endpoint. Activity may include the evidence after
+restart without replaying alerts. Thread replies open their thread; badges
+retain the client's existing conversation-count unit.
+
+`next` is an opaque continuation passed as `before`. Cursors bind the opt-in
+mode and cannot be reused by ordinary mention reads. Empty pages with a
+continuation are not exhaustion: access filtering and bounded scans may produce
+them. Clients MUST bound page work, retain continuation, and offer more history
+instead of falsely declaring an empty list. Unmute MUST revisit earlier pages.
+Channel-only mentions are filtered by the client's current mute preferences;
+personal mentions retain their existing exception. Requests without the opt-in
+retain the original API response and direct-only behavior.
+
+Push and live mention delivery remain deferred. A later extension MUST preserve
+accept-time membership and define when a push wake permits an alert for fetched
+history; this evidence endpoint alone never grants that permission. Ordinary
+`#p`, search, CLI, mobile and push consumers do not implicitly adopt this API.
 
 ## Compatibility
 
