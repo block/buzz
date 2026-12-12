@@ -206,6 +206,9 @@ only `p` tags.
 
 ### Durable recipient evidence (optional)
 
+Solo conversations (including streams labelled `buzz.solo`) and one-person
+conversations are not eligible for channel-wide recipient delivery.
+
 A supporting relay MUST snapshot the complete eligible recipient set atomically
 with first acceptance of a marked event. Snapshot failure MUST roll back
 acceptance; no silent cap or partial recipient list is permitted. Membership
