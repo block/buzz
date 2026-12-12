@@ -27,12 +27,16 @@ pub struct Candidate {
     pub position: Position,
     /// Artifact to revalidate, absent for a removed membership.
     pub artifact_id: Option<Uuid>,
-    /// Removed channel belonging to the authenticated reader's membership.
+    /// Channel the reader lost: a removed membership, or a deleted channel
+    /// that the reader could read.
     pub removed_channel: Option<Uuid>,
 }
 
 impl Db {
-    /// Read server time and the community's access-policy recovery boundary.
+    /// Read server time and the community's legacy access-policy stamp.
+    ///
+    /// Channel access changes no longer move the stamp. Tokens still carry it
+    /// so that an older relay accepts their checkpoints during a rollout.
     ///
     /// Scope: [`Scope::Home`].
     pub async fn artifact_sync_boundary(
@@ -174,17 +178,20 @@ impl Db {
 }
 
 // Keep candidate access rules aligned with artifact_query::predicates, which owns
-// current-state visibility. This query also reads retained move and membership rows.
+// current-state visibility. This query also reads retained move, membership and
+// deleted channel rows.
 const CANDIDATES: &str = r#"
-WITH readable AS NOT MATERIALIZED (
-    SELECT c.id FROM channels c
-    WHERE c.community_id=$1 AND c.deleted_at IS NULL AND c.ttl_seconds IS NULL
+WITH visible AS NOT MATERIALIZED (
+    SELECT c.id,c.deleted_at,c.artifact_access_modified_at FROM channels c
+    WHERE c.community_id=$1 AND c.ttl_seconds IS NULL
       AND (NOT $12::boolean OR c.id=ANY($9))
       AND (c.channel_type::text=ANY($11) OR c.id=ANY($9))
       AND ((c.visibility='open' AND (NOT c.unlisted OR c.id=ANY($9))) OR EXISTS (
         SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id
         AND m.channel_id=c.id AND m.pubkey=$2 AND m.removed_at IS NULL
         AND m.role::text <> 'writer'))
+), readable AS NOT MATERIALIZED (
+    SELECT id,artifact_access_modified_at FROM visible WHERE deleted_at IS NULL
 ), changes AS (
     SELECT a.modified_at AS at,1 AS source,a.artifact_id::text AS id,
            a.artifact_id,NULL::uuid AS removed_channel
@@ -215,6 +222,17 @@ WITH readable AS NOT MATERIALIZED (
     FROM artifact_revisions r WHERE r.community_id=$1
       AND r.source_channel_id IS NOT NULL AND r.source_channel_id IN (SELECT id FROM readable)
       AND $3::timestamptz IS NOT NULL AND r.modified_at >= $3 AND r.modified_at <= $4
+    UNION ALL
+    -- A deleted channel keeps its last settings and roster, so they show who
+    -- could read it.
+    SELECT v.deleted_at,4,v.id::text,NULL::uuid,v.id FROM visible v
+    WHERE $3::timestamptz IS NOT NULL AND v.deleted_at >= $3 AND v.deleted_at <= $4
+    UNION ALL
+    SELECT r.artifact_access_modified_at,5,a.artifact_id::text,a.artifact_id,NULL::uuid
+    FROM readable r JOIN artifact_heads a ON a.community_id=$1 AND a.channel_id=r.id
+    WHERE $3::timestamptz IS NOT NULL AND r.artifact_access_modified_at >= $3
+      AND r.artifact_access_modified_at <= $4
+      AND (cardinality($8::text[])=0 OR a.artifact_type=ANY($8))
 )
 SELECT * FROM changes WHERE $5::timestamptz IS NULL OR (at,source,id)>($5,$6,$7)
 ORDER BY at,source,id LIMIT $10

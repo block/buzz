@@ -44,6 +44,8 @@ struct Token {
     reader: String,
     query: String,
     at: DateTime<Utc>,
+    // Legacy community access stamp. No longer compared; kept so that an
+    // older relay still accepts these tokens during a rollout.
     policy: DateTime<Utc>,
     since: Option<DateTime<Utc>>,
     position: Option<Position>,
@@ -226,9 +228,6 @@ async fn execute(
         if previous.at < now - Duration::days(CHECKPOINT_DAYS) {
             return Err(reset("checkpoint_expired"));
         }
-        if previous.policy != policy {
-            return Err(reset("policy_changed"));
-        }
         if previous.cursor {
             previous
         } else {
@@ -315,14 +314,6 @@ async fn execute(
         changes.push(change);
         token.position = Some(candidate.position.clone());
         processed += 1;
-    }
-    let (_, final_policy) = state
-        .db
-        .artifact_sync_boundary(Scope::Home(tenant.community()))
-        .await
-        .map_err(db_error)?;
-    if final_policy != token.policy {
-        return Err(reset("policy_changed"));
     }
     let more = more || processed < candidates.len();
     let (cursor, checkpoint) = if more {
