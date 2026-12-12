@@ -103,6 +103,47 @@ fn rules_keep_freshness_explicit_and_reject_unknown_requirements() {
 }
 
 #[test]
+fn check_requirements_keep_version_1_rules_and_validate_new_fields() {
+    let id: DocumentId = format!("rules:30617:{}:repo", "a".repeat(64))
+        .parse()
+        .unwrap();
+    let rules = |req: serde_json::Value| {
+        serde_json::json!({"version":1,"body":{"type":"rules","rules":[{"id":"r","refs":["refs/heads/main"],"labels":{},"require":[req]}]}}).to_string()
+    };
+    // A rule stored before check contexts existed still reads, unchanged.
+    let old = rules(serde_json::json!({"type":"check","name":"ci"}));
+    let doc = Document::parse(&old, &id).unwrap();
+    let Body::Rules { rules: parsed } = &doc.body else {
+        panic!()
+    };
+    assert_eq!(
+        parsed[0].require[0],
+        Requirement::Check {
+            name: "ci".into(),
+            context: CheckContext::Commit,
+            producer: None
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(&doc).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&old).unwrap()
+    );
+    let key = "e".repeat(64);
+    for context in ["commit", "target", "merge"] {
+        let req = serde_json::json!({"type":"check","name":"ci","context":context,"producer":key});
+        assert!(Document::parse(&rules(req), &id).is_ok(), "{context}");
+    }
+    for req in [
+        serde_json::json!({"type":"check","name":"ci","context":"branch"}),
+        serde_json::json!({"type":"check","name":"ci","producer":"E".repeat(64)}),
+        serde_json::json!({"type":"check","name":"ci","producer":"e".repeat(63)}),
+        serde_json::json!({"type":"check","name":"ci","producers":[key]}),
+    ] {
+        assert!(Document::parse(&rules(req.clone()), &id).is_err(), "{req}");
+    }
+}
+
+#[test]
 fn repository_coordinates_match_safe_repository_names() {
     for name in ["repo", "a.b", "a-b_1"] {
         assert!(format!("30617:{}:{name}", "a".repeat(64))
@@ -175,7 +216,11 @@ fn nip_gg_names_every_kind_and_wire_variant() {
             group: None,
         },
         Requirement::FreshTarget { required: true },
-        Requirement::Check { name: "c".into() },
+        Requirement::Check {
+            name: "c".into(),
+            context: CheckContext::Target,
+            producer: Some("e".repeat(64)),
+        },
         Requirement::Codeowners,
     ];
     for r in &requirements {
@@ -221,10 +266,17 @@ fn nip_gg_names_every_kind_and_wire_variant() {
             name: "c".into(),
             passed: true,
         },
+        EvidenceBody::CheckRun {
+            name: "c".into(),
+            run: 1,
+            status: CheckStatus::Passed,
+        },
     ];
     for e in &evidence {
         match e {
-            EvidenceBody::Approval { .. } | EvidenceBody::Check { .. } => {}
+            EvidenceBody::Approval { .. }
+            | EvidenceBody::Check { .. }
+            | EvidenceBody::CheckRun { .. } => {}
         }
     }
     let tag = |v: serde_json::Value| format!("\"type\":\"{}\"", v["type"].as_str().unwrap());

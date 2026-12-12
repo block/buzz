@@ -4,7 +4,7 @@ mod document;
 mod evidence;
 mod grant;
 pub use document::*;
-pub use evidence::{Evidence, EvidenceBody};
+pub use evidence::{CheckContext, CheckStatus, Evidence, EvidenceBody, MAX_CHECK_RUN};
 pub use grant::{grant_command_builder, revoke_command_builder, GrantCommand, GrantOp, GrantScope};
 
 use crate::kind::KIND_GOVERNANCE_COMMAND;

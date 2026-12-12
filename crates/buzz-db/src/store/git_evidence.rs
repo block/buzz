@@ -1,6 +1,6 @@
 //! Append-only evidence read under the caller's admitted land transaction.
 use crate::{CommunityTx, DbError, Result};
-use buzz_core::governance::{Evidence, EvidenceBody, RepoCoordinate};
+use buzz_core::governance::{CheckContext, CheckStatus, Evidence, EvidenceBody, RepoCoordinate};
 use sqlx::Row;
 
 /// The producer's class as a verified NIP-FI assertion stated it when the
@@ -60,13 +60,27 @@ pub struct DecisionSubject<'a> {
     pub base: &'a str,
     /// Whether the destination requires reviews.
     pub reviews: bool,
-    /// Required check names and their currently trusted signers.
-    pub checks: std::collections::BTreeMap<&'a str, &'a std::collections::BTreeSet<String>>,
+    /// Required checks, each with the keys whose results count for it.
+    pub checks: Vec<WantedCheck<'a>>,
+}
+
+/// One required check: its name, binding, and the producers that count.
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WantedCheck<'a> {
+    /// Check name.
+    pub name: &'a str,
+    /// What a result must bind.
+    pub context: CheckContext,
+    /// Trusted keys, narrowed to the rule's pin; empty means unmet.
+    pub producers: std::collections::BTreeSet<&'a str>,
 }
 
 /// Fold the immutable log into the inputs a land can use. For each reviewer
 /// preserve the exact base and the first qualifying alternative base for relaxed
-/// rules. Gate evaluation still checks standing, independence and freshness.
+/// rules. For each required check and producer, return every row of the
+/// current run on the bound subject: at most a pending and a terminal row,
+/// however many reruns the history holds. Gate evaluation still checks
+/// standing, independence, freshness, trust and run order.
 pub async fn read_in_transaction(
     tx: &mut CommunityTx,
     repo: &RepoCoordinate,
@@ -83,7 +97,8 @@ pub async fn read_in_transaction(
         ), candidates AS NOT MATERIALIZED (
             SELECT seq, actor_pubkey, detail->'evidence' AS e, detail->>'issuer' AS issuer
             FROM audit_log WHERE community_id=$1 AND action='git_evidence'
-            AND detail->'evidence'->>'repo'=$2 AND detail->'evidence'->>'head'=ANY($3)
+            AND detail->'evidence'->>'repo'=$2
+            AND (detail->'evidence'->>'head'=ANY($3) OR detail->'evidence'->>'merge'=ANY($3))
         ), latest_approvals AS (
             SELECT DISTINCT ON (actor_pubkey,w.git_ref,w.head,w.base,e->>'base')
                 seq,actor_pubkey,e,issuer,w.git_ref,w.head,w.base AS target
@@ -98,12 +113,29 @@ pub async fn read_in_transaction(
             FROM latest_approvals WHERE e->'body'->'approved'='true'::jsonb
                 AND (NOT $6 OR issuer='person')
             ORDER BY actor_pubkey,git_ref,head,target,(target=e->>'base'),(e->>'base') COLLATE \"C\"
+        ), required AS (
+            SELECT w.git_ref,w.head,w.base,c.name,c.context,c.producers
+            FROM wanted w, jsonb_to_recordset(w.checks) AS c(name text, context text, producers jsonb)
+        ), bound AS (
+            -- A field binds exactly when the gate judges it. A stored version 1
+            -- result is a commit result in a run of its own, older than any
+            -- signed run.
+            SELECT seq,actor_pubkey,e,issuer,
+                rank() OVER (PARTITION BY r.git_ref,r.head,r.base,r.name,r.context,actor_pubkey
+                    ORDER BY e->'body'->>'type'='check_run' DESC,
+                        CASE WHEN e->'body'->>'type'='check_run' THEN (e->'body'->>'run')::bigint ELSE seq END DESC
+                ) AS newest
+            FROM candidates JOIN required r ON r.name=e->'body'->>'name'
+                AND r.context=COALESCE(e->>'context','commit')
+                AND r.producers ? encode(actor_pubkey,'hex')
+                AND CASE r.context
+                    WHEN 'commit' THEN e->>'head'=r.head
+                    WHEN 'target' THEN e->>'head'=r.head AND e->>'git_ref'=r.git_ref AND e->>'base'=r.base
+                    ELSE e->>'merge'=r.head AND e->>'git_ref'=r.git_ref AND e->>'base'=r.base
+                END
+            WHERE e->'body'->>'type' IN ('check','check_run')
         ), checks AS (
-            SELECT DISTINCT ON (w.head,e->'body'->>'name') seq,actor_pubkey,e,issuer
-            FROM candidates JOIN wanted w ON w.head=e->>'head'
-            WHERE e->'body'->>'type'='check'
-                AND (w.checks->(e->'body'->>'name')) ? encode(actor_pubkey,'hex')
-            ORDER BY w.head,e->'body'->>'name',seq DESC
+            SELECT DISTINCT seq,actor_pubkey,e,issuer FROM bound WHERE newest=1
         )
         SELECT seq,encode(actor_pubkey,'hex') AS actor,e AS evidence,issuer
         FROM (SELECT * FROM approvals UNION ALL SELECT * FROM checks) chosen ORDER BY seq",
@@ -137,12 +169,16 @@ pub async fn read_in_transaction(
 }
 
 /// Validate and fence an evidence append. The caller must append its audit row
-/// and commit in this same transaction. True means an already recorded event.
+/// and commit in this same transaction. `Some` carries the repo's authority
+/// version under the exclusive fence. `None` means there is nothing to append:
+/// an already recorded event, a run status already recorded, or a pending
+/// status after the run finished. A terminal status that contradicts the
+/// run's is refused.
 pub async fn prepare(
     tx: &mut CommunityTx,
     event: &nostr::Event,
     open: bool,
-) -> Result<(Evidence, bool)> {
+) -> Result<(Evidence, Option<u64>)> {
     use super::governance;
     use buzz_core::governance::DocumentId;
     let evidence = Evidence::parse(event).map_err(DbError::InvalidData)?;
@@ -155,55 +191,115 @@ pub async fn prepare(
     let repo: RepoCoordinate = evidence.repo.parse().map_err(DbError::InvalidData)?;
     governance::fence_community_shared(tx, community).await?;
     // Every kind can supersede evidence a land counted. One exclusive rule.
-    governance::fence_repo_exclusive(tx, &repo).await?;
+    let version = governance::fence_repo_exclusive(tx, &repo).await?;
     governance::authorize_read(tx, &DocumentId::Rules(repo), event.pubkey.as_bytes(), open).await?;
     let replay: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE community_id=$1 AND action='git_evidence' AND object_id=$2)")
         .bind(community.as_uuid()).bind(event.id.to_hex()).fetch_one(tx.conn()).await?;
-    if !replay {
-        let now: i64 =
-            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
-                .fetch_one(tx.conn())
-                .await?;
-        let timestamp = i64::try_from(event.created_at.as_secs())
-            .map_err(|_| DbError::InvalidData("invalid evidence time".into()))?;
-        if now.abs_diff(timestamp) > 120 {
-            return Err(DbError::InvalidData("invalid: stale evidence".into()));
+    if replay {
+        return Ok((evidence, None));
+    }
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(tx.conn())
+            .await?;
+    let timestamp = i64::try_from(event.created_at.as_secs())
+        .map_err(|_| DbError::InvalidData("invalid evidence time".into()))?;
+    if now.abs_diff(timestamp) > 120 {
+        return Err(DbError::InvalidData("invalid: stale evidence".into()));
+    }
+    if let EvidenceBody::CheckRun { name, run, status } = &evidence.body {
+        // The statuses this producer already recorded for this run of the
+        // check on the same bound subject. The exclusive fence serializes
+        // this read with the append. It runs before the subject limit, so a
+        // retry of a recorded result is a no-op even on a full head.
+        let recorded: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT e->'body'->>'status' FROM (
+                 SELECT detail->'evidence' AS e FROM audit_log
+                 WHERE community_id=$1 AND action='git_evidence' AND actor_pubkey=$2
+                 AND detail->'evidence'->>'repo'=$3
+                 AND (detail->'evidence'->>'head'=$5 OR detail->'evidence'->>'merge'=$5)
+             ) rows
+             WHERE e->'body'->>'type'='check_run' AND e->'body'->>'name'=$4
+                 AND COALESCE(e->>'context','commit')=$8 AND e->'body'->>'run'=$9
+                 AND CASE $8
+                     WHEN 'commit' THEN e->>'head'=$5
+                     WHEN 'target' THEN e->>'head'=$5 AND e->>'git_ref'=$6 AND e->>'base'=$7
+                     ELSE e->>'merge'=$5 AND e->>'git_ref'=$6 AND e->>'base'=$7
+                 END",
+        )
+        .bind(community.as_uuid())
+        .bind(event.pubkey.as_bytes().as_slice())
+        .bind(&evidence.repo)
+        .bind(name)
+        .bind(evidence.merge.as_deref().unwrap_or(&evidence.head))
+        .bind(&evidence.git_ref)
+        .bind(&evidence.base)
+        .bind(evidence.context.as_str())
+        .bind(run.to_string())
+        .fetch_all(tx.conn())
+        .await?;
+        let terminal = recorded.iter().find(|s| *s != "pending");
+        if recorded.iter().any(|s| s == status.as_str())
+            || (*status == CheckStatus::Pending && terminal.is_some())
+        {
+            return Ok((evidence, None));
         }
-        // The exclusive repo fence serializes this check with the append. A
-        // producer can always update an existing subject, including withdrawing
-        // an approval or turning a passing check into a failure.
-        let (kind, name) = match &evidence.body {
-            EvidenceBody::Approval { .. } => ("approval", None),
-            EvidenceBody::Check { name, .. } => ("check", Some(name.as_str())),
+        if terminal.is_some() {
+            return Err(DbError::InvalidData(
+                "invalid: check run already finished".into(),
+            ));
+        }
+    }
+    {
+        // At most 256 subjects per signer and judged object: the merge in
+        // merge context, else the head. A subject is what the gate judges,
+        // so provenance neither consumes another object's capacity nor
+        // partitions its own. A producer can always update an existing
+        // subject, including withdrawing an approval or finishing a run.
+        // The exclusive repo fence serializes this check with the append.
+        let kind = match &evidence.body {
+            EvidenceBody::Approval { .. } => "approval",
+            _ => "check_run",
         };
+        // A commit-context check binds the object alone.
+        let bound = kind == "approval" || !evidence.context.is_commit();
         let allowed: bool = sqlx::query_scalar(
-            "WITH subjects AS (
-                 SELECT DISTINCT detail->'evidence'->>'git_ref' AS git_ref,
-                     detail->'evidence'->>'base' AS base,
-                     detail->'evidence'->'body'->>'type' AS kind,
-                     detail->'evidence'->'body'->>'name' AS name
-                 FROM audit_log WHERE community_id=$1 AND action='git_evidence'
-                 AND detail->'evidence'->>'repo'=$2 AND detail->'evidence'->>'head'=$3
-                 AND actor_pubkey=$4
+            "WITH rows AS (
+                 SELECT e->'body'->>'type' AS kind, e->'body'->>'name' AS name,
+                     COALESCE(e->>'context','commit') AS context,
+                     e->>'git_ref' AS git_ref, e->>'base' AS base
+                 FROM (SELECT detail->'evidence' AS e FROM audit_log
+                     WHERE community_id=$1 AND action='git_evidence' AND actor_pubkey=$4
+                     AND detail->'evidence'->>'repo'=$2
+                     AND (detail->'evidence'->>'head'=$3 OR detail->'evidence'->>'merge'=$3)) r
+                 WHERE COALESCE(e->>'merge', e->>'head')=$3
+             ), subjects AS (
+                 SELECT DISTINCT kind, name, context,
+                     CASE WHEN kind='approval' OR context<>'commit' THEN git_ref END AS git_ref,
+                     CASE WHEN kind='approval' OR context<>'commit' THEN base END AS base
+                 FROM rows
              )
-             SELECT count(*) < 256 OR COALESCE(bool_or(git_ref=$5 AND base=$6 AND kind=$7
-                        AND name IS NOT DISTINCT FROM $8), false) FROM subjects",
+             SELECT count(*) < 256 OR COALESCE(bool_or(kind=$7
+                        AND name IS NOT DISTINCT FROM $8 AND context=$9
+                        AND git_ref IS NOT DISTINCT FROM $5
+                        AND base IS NOT DISTINCT FROM $6), false) FROM subjects",
         )
         .bind(community.as_uuid())
         .bind(&evidence.repo)
-        .bind(&evidence.head)
+        .bind(evidence.merge.as_deref().unwrap_or(&evidence.head))
         .bind(event.pubkey.as_bytes().as_slice())
-        .bind(&evidence.git_ref)
-        .bind(&evidence.base)
+        .bind(bound.then_some(&evidence.git_ref))
+        .bind(bound.then_some(&evidence.base))
         .bind(kind)
-        .bind(name)
+        .bind(evidence.body.check_name())
+        .bind(evidence.context.as_str())
         .fetch_one(tx.conn())
         .await?;
         if !allowed {
             return Err(DbError::InvalidData(
-                "evidence subject limit reached for signer and head".into(),
+                "evidence subject limit reached for signer and object".into(),
             ));
         }
     }
-    Ok((evidence, replay))
+    Ok((evidence, Some(version)))
 }

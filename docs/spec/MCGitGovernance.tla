@@ -43,6 +43,10 @@
 (* "named" has c's approvals name their base, as the relay's do, under a  *)
 (* fresh-target floor: one for c1 on c0, and two for c2, on c1 and on c0. *)
 (*                                                                         *)
+(* The check scenarios vary one part of the contract at a time. Stored    *)
+(* legacy rows, reruns, target movement, merge provenance, and two keys   *)
+(* under pinned and unpinned policy have separate bounded instances.       *)
+(*                                                                         *)
 (* The history:   c0 ── c1 ── c2        c0 ── s1 ── s2   (s1 has a secret) *)
 (*                  └── x1                                                 *)
 (***************************************************************************)
@@ -58,23 +62,34 @@ MCParent == [x \in Commits |->
 MCCodeOwners == [x \in Commits \cup {NoCommit} |->
                    CASE x = c0 -> {c} [] x = c1 -> {d} [] OTHER -> {}]
 
-Rule(req, f, scope, n, chk) == [req |-> req, ref |-> f, scope |-> scope, n |-> n, check |-> chk]
+Rule(req, f, scope, n, chk) ==
+    [req |-> req, ref |-> f, scope |-> scope, n |-> n, check |-> chk,
+     context |-> "commit", pin |-> None]
+
+CheckRule(chk, ctx, pin) ==
+    [Rule("check", main, "all", 0, chk) EXCEPT !.context = ctx, !.pin = pin]
 
 \* Governance bodies, by name.
 MCContent ==
     [x \in {"none", "review", "fresh", "check", "owners", "rules", "secrets",
-            "trust", "pay", "repo", "repo2", "main", "feat", "bind1", "bind2", "cap"} |->
+            "trust", "trust-two", "pay", "repo", "repo2", "main", "feat", "bind1", "bind2", "cap",
+            "check-runs", "check-target", "check-merge", "check-pin"} |->
        CASE x = "none"    -> {}
          [] x = "review"  -> {Rule("review", main, "all", 1, None)}
          [] x = "fresh"   -> {Rule("review", main, "all", 1, None),
                               Rule("fresh-target", main, "all", 0, None)}
-         [] x = "check"   -> {Rule("check", main, "all", 0, "ci")}
+         [] x = "check"   -> {CheckRule("ci", "commit", None)}
+         [] x = "check-runs" -> {CheckRule("ci", "commit", None), CheckRule("lint", "commit", None)}
+         [] x = "check-target" -> {CheckRule("ci", "target", None)}
+         [] x = "check-merge" -> {CheckRule("ci", "merge", None)}
+         [] x = "check-pin" -> {CheckRule("ci", "commit", ci)}
          [] x = "owners"  -> {Rule("codeowners", main, "all", 0, None)}
          [] x = "rules"   -> {Rule("require-patch", main, "all", 0, None),
                               Rule("no-force", v1, "pay", 0, None),
                               Rule("no-delete", v1, "pay", 0, None)}
          [] x = "secrets" -> {Rule("admin-push", main, "all", 0, None)}
          [] x = "trust"   -> {<<"ci", ci>>, <<"lint", t2>>}
+         [] x = "trust-two" -> {<<"ci", ci>>, <<"ci", t2>>, <<"lint", ci>>}
          [] x = "pay"     -> {"pay"}
          [] x = "repo"    -> {Rule("no-force", main, "repo", 0, None)}
          [] x = "repo2"   -> {Rule("no-delete", main, "repo", 0, None)}
@@ -86,11 +101,23 @@ MCContent ==
 
 S == Scenario
 
+CheckEvent(k, name, ctx, f, head, base, merge, run, status) ==
+    [by |-> k, name |-> name, repo |-> r1, context |-> ctx, ref |-> f,
+     head |-> head, base |-> base, merge |-> merge, signed |-> TRUE, run |-> run, status |-> status]
+
+CommitCheck(k, name, run, status) ==
+    CheckEvent(k, name, "commit", main, c1, c0, NoCommit, run, status)
+
+Legacy(status, seq) ==
+    PostRow([CommitCheck(ci, "ci", 0, status) EXCEPT !.signed = FALSE], seq)
+
 MCAttested == S = "unattested"
 
 StartFloor ==
     CASE S \in {"review", "fresh", "check", "owners", "rules", "secrets"} -> S
       [] S = "named" -> "fresh"
+      [] S \in {"check-runs", "check-target", "check-merge", "check-pin"} -> S
+      [] S \in {"check-legacy", "check-signed-legacy", "check-rotate"} -> "check"
       [] S \in {"staleok", "repush", "alias", "attest", "unattested"} -> "review"
       [] OTHER -> "none"
 
@@ -114,7 +141,8 @@ MCInit ==
                     [] OTHER -> {},
      gov      |-> [x \in DocIds |->
                      CASE x[1] = "floor"   -> StartFloor
-                       [] x[1] = "trusted" -> "trust"
+                       [] x[1] = "trusted" -> IF S \in {"check-runs", "check-pin", "check-rotate"}
+                                                THEN "trust-two" ELSE "trust"
                        [] x[1] = "labels"  -> IF S \in {"rules", "cap"} /\ x[2] = r1 THEN "pay" ELSE "none"
                        [] x[1] = "rules"   -> IF S = "rules" /\ x[2] = r1 THEN "repo2" ELSE "none"
                        [] x[1] = "bind"    -> "bind1"
@@ -126,7 +154,10 @@ MCInit ==
                        [] OTHER -> c0]],
      visible  |-> [r \in Repos |-> IF r = r2 \/ S \in {"repush", "alias", "attest", "unattested"}
                                    THEN {c0, c1} ELSE {c0}],
-     pushed   |-> IF S \in {"repush", "alias"} THEN {<<a, r1, c1>>} ELSE {}]
+     pushed   |-> IF S \in {"repush", "alias"} THEN {<<a, r1, c1>>} ELSE {},
+     posts    |-> CASE S = "check-legacy" -> {Legacy("passed", 0), Legacy("failed", 1)}
+                     [] S = "check-signed-legacy" -> {Legacy("failed", 0), Legacy("passed", 1)}
+                     [] OTHER -> {}]
 
 Push(k, cmds) == <<k, r1, cmds>>
 One(f, x) == {<<f, x>>}
@@ -140,6 +171,9 @@ MCProposals ==
       [] S \in {"fresh", "staleok"} ->
                             {Push(b, One(feat, c2)), Push(b, One(main, c1)), Push(b, One(main, c2))}
       [] S \in {"check", "owners"} -> {Push(b, One(feat, c1)), Push(b, One(main, c1))}
+      [] S \in {"check-runs", "check-legacy", "check-signed-legacy", "check-pin", "check-rotate"} -> {Push(b, One(main, c1))}
+      [] S = "check-target" -> {Push(b, One(main, c1)), Push(b, One(main, c2))}
+      [] S = "check-merge" -> {Push(b, One(main, c1)), Push(b, One(main, c2))}
       [] S = "rules"     -> {Push(b, One(main, c1)), Push(a, One(v1, NoCommit))}
       [] S = "secrets"   -> {Push(b, One(main, s2)), Push(b, One(feat, s1)), Push(b, One(feat, s2)),
                              Push(b, {<<feat, c1>>, <<main, c1>>})}
@@ -167,10 +201,30 @@ MCReviews ==
       [] OTHER -> {}
 
 MCPosts ==
-    IF S = "check"
-    THEN {<<ci, "ci", r1, c1, "pass">>, <<ci, "ci", r1, c1, "fail">>,
-          <<m, "ci", r1, c1, "pass">>, <<t2, "ci", r1, c1, "pass">>}
-    ELSE {}
+    CASE S = "check" ->
+        {CommitCheck(ci, "ci", 1, "passed"), CommitCheck(ci, "ci", 2, "failed"),
+         CommitCheck(m, "ci", 1, "passed"), CommitCheck(t2, "ci", 1, "passed")}
+      [] S = "check-runs" ->
+        {CommitCheck(ci, "ci", 1, "passed"), CommitCheck(ci, "ci", 2, "pending"),
+         CommitCheck(ci, "ci", 2, "passed"), CommitCheck(ci, "ci", 2, "failed"),
+         CommitCheck(ci, "lint", 1, "passed")}
+      [] S = "check-target" ->
+        {CheckEvent(ci, "ci", "target", main, c1, c0, NoCommit, 1, "passed"),
+         CheckEvent(ci, "ci", "target", feat, c1, c0, NoCommit, 1, "passed"),
+         CommitCheck(ci, "ci", 1, "passed"),
+         CheckEvent(ci, "ci", "target", main, c2, c0, NoCommit, 1, "passed"),
+         CheckEvent(ci, "ci", "target", main, c2, c1, NoCommit, 1, "passed")}
+      [] S = "check-merge" ->
+        {CheckEvent(ci, "ci", "merge", main, x1, c0, c1, 1, "passed"),
+         CheckEvent(ci, "ci", "merge", feat, x1, c0, c1, 1, "passed"),
+         CheckEvent(ci, "ci", "merge", main, c2, c0, c1, 1, "failed"),
+         CheckEvent(ci, "ci", "merge", main, c2, c0, c1, 2, "pending"),
+         CheckEvent(ci, "ci", "merge", main, x1, c0, c2, 1, "passed")}
+      [] S = "check-signed-legacy" -> {CommitCheck(ci, "ci", 1, "failed")}
+      [] S \in {"check-pin", "check-rotate"} ->
+        {CommitCheck(ci, "ci", 1, "passed"), CommitCheck(t2, "ci", 1, "passed"),
+         CommitCheck(t2, "ci", 2, "failed")}
+      [] OTHER -> {}
 
 MCRoleChanges ==
     CASE S = "authority" -> {<<ch1, b, "none">>, <<ch1, g, "member">>, <<ch1, g, "admin">>}
@@ -237,4 +291,16 @@ NeverAliasCreatorReviews ==
 Bounded ==
     /\ Cardinality(receipts) <= MaxDecisions /\ Cardinality(audit) <= MaxDecisions
     /\ Cardinality(govlog) <= MaxVersion
+
+\* Reachability: after a target advance, the result for the new base lands.
+NeverLandsAdvancedTarget ==
+    ~\E x \in receipts :
+        x.ok /\ \E q \in x.checks : q.context = "target" /\ q.base = c1
+
+\* Reachability: one run's results for two bases of the same head are both
+\* admitted, because a target's base is part of its run key.
+NeverAdmitsBothTargetBases ==
+    ~\E q, o \in posts : q.context = "target" /\ o.context = "target"
+                       /\ q.head = o.head /\ q.run = o.run /\ q.base # o.base
+
 =============================================================================

@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use buzz_conformance::git_land::{
-    check_land_trace, Authority, CasOutcome, ChannelRole, Command, LandAction, LandStep,
+    check_land_trace, Authority, CasOutcome, ChannelRole, Checks, Command, LandAction, LandStep,
     LandVerdict, ReadDoor, ReadOutcome, Role,
 };
 use buzz_conformance::transitions::TransitionError;
@@ -58,7 +58,13 @@ fn decide(push: &str, read_version: u64, valid_until: u64, verdict: LandVerdict)
         verdict,
         valid_until: Some(valid_until),
         evidence: ids(&["approval-d"]),
-        checks: ids(&["ci-pass-3"]),
+        counted_checks: BTreeSet::new(),
+        checks: Checks::Read {
+            community: id("community"),
+            base: id("t0"),
+            requirements: vec![],
+            statements: vec![],
+        },
         authority: agent(Role::Member),
         command: FF,
     })
@@ -139,7 +145,7 @@ fn receipt(push: &str, verdict: LandVerdict) -> LandStep {
         git_ref: MAIN.to_string(),
         verdict,
         evidence: ids(&["approval-d"]),
-        checks: ids(&["ci-pass-3"]),
+        checks: BTreeSet::new(),
     })
 }
 
@@ -447,6 +453,9 @@ fn a_decision_without_valid_until_does_not_parse() {
     v["action"].as_object_mut().unwrap().remove("swapped_at");
     assert!(serde_json::from_value::<LandStep>(v).is_err());
 }
+
+#[path = "git_land_fixtures/checks.rs"]
+mod checks;
 
 #[test]
 fn cap_lowered_passes() {

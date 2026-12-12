@@ -1445,6 +1445,7 @@ mod postgres_tests {
                 Ok(super::super::super::gate::Decision {
                     verdict: Ok(()),
                     counted: Default::default(),
+                    checks: Default::default(),
                     heads: None,
                 })
             },
@@ -1506,6 +1507,7 @@ mod postgres_tests {
                 Ok(super::super::super::gate::Decision {
                     verdict: Ok(()),
                     counted: Default::default(),
+                    checks: Default::default(),
                     heads: None,
                 })
             },
@@ -3002,6 +3004,8 @@ mod external_infra {
                 git_ref: "refs/heads/main".into(),
                 head: "a".repeat(40),
                 base: "b".repeat(40),
+                context: Default::default(),
+                merge: None,
                 body: EvidenceBody::Approval { approved: true },
             }
             .builder()
@@ -4156,6 +4160,7 @@ mod external_infra {
                             }])
                         },
                         counted: Default::default(),
+                        checks: Default::default(),
                         heads: None,
                     })
                 },
@@ -4227,6 +4232,7 @@ mod external_infra {
                 Ok(super::super::super::gate::Decision {
                     verdict: Ok(()),
                     counted: Default::default(),
+                    checks: Default::default(),
                     heads: None,
                 })
             },
@@ -4511,6 +4517,7 @@ mod external_infra {
                             }])
                         },
                         counted: Default::default(),
+                        checks: Default::default(),
                         heads: None,
                     })
                 },
@@ -5622,6 +5629,8 @@ mod external_infra {
                 git_ref: "refs/heads/main".into(),
                 head: head.into(),
                 base: base.into(),
+                context: Default::default(),
+                merge: None,
                 body: EvidenceBody::Approval { approved: true },
             }
             .builder()
@@ -5951,6 +5960,8 @@ mod external_infra {
             git_ref: "refs/heads/main".into(),
             head: tip.clone(),
             base: base.clone(),
+            context: Default::default(),
+            merge: None,
             body: EvidenceBody::Approval { approved: true },
         }
         .builder()
@@ -6098,6 +6109,209 @@ mod external_infra {
             check_land_trace(&dropped, &required).is_err(),
             "no-receipt-on-refusal"
         );
+    }
+
+    /// Check runs at the relay boundary: two trusted keys report the same
+    /// commit through evidence ingress, one passing and one failing. Unpinned,
+    /// the failure vetoes the check; pinned to the passing key, the push
+    /// lands. Each real trace, admissions included, replays clean, and the
+    /// gate's counted IDs are exactly the replay's: the passing statement in
+    /// both, since a veto denies the check without removing that credit.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn check_runs_trace_against_replay_at_the_relay_boundary() {
+        use super::super::super::land::{coordinate, Verdict};
+        use buzz_conformance::git_land::{check_land_trace, LandAction};
+        use buzz_conformance::OpaqueId;
+        use buzz_core::governance::{CheckContext, CheckStatus, Evidence, EvidenceBody};
+        use std::collections::BTreeSet;
+        let mut f = Fixture::new().await;
+        let tracer = Arc::new(VecLandTracer::default());
+        let mut state = (*f.state).clone();
+        state.land_tracer = tracer.clone();
+        f.state = Arc::new(state);
+        let owner = f.owner.public_key().to_hex();
+        let repo = coordinate(&owner, &f.repo);
+        let (ci, other) = (Keys::generate(), Keys::generate());
+        f.add(&ci).await;
+        f.add(&other).await;
+        // Trusted checks are community policy, so the owner signs it as a
+        // community admin.
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1,$2,'admin') \
+             ON CONFLICT (community_id, pubkey) DO UPDATE SET role = 'admin'",
+        )
+        .bind(f.tenant.community().as_uuid())
+        .bind(&owner)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        let none = buzz_core::governance::ExpectedHead::Absent;
+        let trusted = format!(
+            r#"{{"version":1,"body":{{"type":"trusted","checks":{{"ci":["{}","{}"]}}}}}}"#,
+            ci.public_key().to_hex(),
+            other.public_key().to_hex()
+        );
+        f.govern(&f.owner, "trusted", &none, &trusted).await;
+        let rules = |pin: &str| {
+            format!(
+                r#"{{"version":1,"body":{{"type":"rules","rules":[{{"id":"ci","refs":["refs/heads/main"],"labels":{{}},"require":[{{"type":"check","name":"ci"{pin}}}]}}]}}}}"#
+            )
+        };
+        let document = format!("rules:{repo}");
+        let head = f.govern(&f.owner, &document, &none, &rules("")).await;
+
+        let options = super::super::super::hydrate::HydrationOptions {
+            pack_cache: &f.state.git_pack_cache,
+            scratch_dir: f.scratch.path(),
+            max_pack_bytes: 1024 * 1024,
+            max_repo_bytes: 2 * 1024 * 1024,
+        };
+        let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+            &f.state.git_store,
+            &f.tenant,
+            &owner,
+            &f.repo,
+            options,
+        )
+        .await
+        .unwrap();
+        let base = git(push.path(), &["rev-parse", "refs/heads/main"]).await;
+        let base = base.trim().to_string();
+        let tip = git(
+            push.path(),
+            &[
+                "-c",
+                "user.name=land",
+                "-c",
+                "user.email=land@example.invalid",
+                "commit-tree",
+                "refs/heads/main^{tree}",
+                "-p",
+                &base,
+                "-m",
+                "checked",
+            ],
+        )
+        .await;
+        let tip = tip.trim().to_string();
+        git(push.path(), &["update-ref", "refs/heads/main", &tip]).await;
+
+        for (key, status) in [(&ci, CheckStatus::Passed), (&other, CheckStatus::Failed)] {
+            let event = Evidence {
+                community: *f.tenant.community().as_uuid(),
+                repo: repo.to_string(),
+                git_ref: "refs/heads/main".into(),
+                head: tip.clone(),
+                base: base.clone(),
+                context: CheckContext::Commit,
+                merge: None,
+                body: EvidenceBody::CheckRun {
+                    name: "ci".into(),
+                    run: 1,
+                    status,
+                },
+            }
+            .builder()
+            .unwrap()
+            .sign_with_keys(key)
+            .unwrap();
+            let auth = crate::handlers::ingest::IngestAuth::Http {
+                pubkey: key.public_key(),
+                scopes: vec![buzz_auth::Scope::ReposWrite],
+                auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+                issuer: None,
+            };
+            crate::handlers::ingest::ingest_event(&f.state, &f.tenant, event, auth)
+                .await
+                .unwrap();
+        }
+        let admitted = tracer.take();
+        let seq_of = |key: &Keys| {
+            admitted
+                .iter()
+                .find_map(|s| match &s.action {
+                    LandAction::EvidenceAdmitted { statement, .. }
+                        if statement.producer.0 == key.public_key().to_hex() =>
+                    {
+                        Some(OpaqueId(statement.seq.to_string()))
+                    }
+                    _ => None,
+                })
+                .expect("each check row is admitted after its commit")
+        };
+        let pass = BTreeSet::from([seq_of(&ci)]);
+        seq_of(&other);
+
+        // The gate's counted IDs, as the decision traced them and as the
+        // receipt stored them.
+        let counted = |trace: &[buzz_conformance::git_land::LandStep]| {
+            trace
+                .iter()
+                .find_map(|s| match &s.action {
+                    LandAction::Decide { counted_checks, .. } => Some(counted_checks.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let stored = || async {
+            let ids: Vec<String> = sqlx::query_scalar(
+                "SELECT jsonb_array_elements_text(detail->'counted'->'refs/heads/main'->'checks') \
+                 FROM audit_log WHERE community_id = $1 AND object_id = $2 \
+                 AND action IN ('git_landed', 'git_refused') \
+                 AND seq = (SELECT max(seq) FROM audit_log WHERE community_id = $1 \
+                   AND object_id = $2 AND action IN ('git_landed', 'git_refused'))",
+            )
+            .bind(f.tenant.community().as_uuid())
+            .bind(repo.to_string())
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+            ids.into_iter().map(OpaqueId).collect::<BTreeSet<_>>()
+        };
+
+        // Unpinned: the other trusted key's failure vetoes the check.
+        assert!(matches!(
+            f.land_push_as(&f.owner, &push, &parent).await,
+            Verdict::Refused(_)
+        ));
+        let denied = [admitted.clone(), tracer.take()].concat();
+        check_land_trace(&denied, &["evidence_admitted", "decide", "receipt"]).unwrap();
+        assert_eq!(counted(&denied), pass, "the veto keeps the pass's credit");
+        assert_eq!(stored().await, pass, "the receipt stores what was counted");
+
+        // Pinned: only the named key decides, so the other key's failure is
+        // neither a veto nor a credit.
+        let pin = format!(r#","producer":"{}""#, ci.public_key().to_hex());
+        f.govern(
+            &f.owner,
+            &document,
+            &buzz_core::governance::ExpectedHead::Event(head.to_hex()),
+            &rules(&pin),
+        )
+        .await;
+        assert_eq!(
+            f.land_push_as(&f.owner, &push, &parent).await,
+            Verdict::Landed
+        );
+        let landed = [admitted.clone(), tracer.take()].concat();
+        check_land_trace(&landed, &["evidence_admitted", "decide", "land", "receipt"]).unwrap();
+        assert_eq!(counted(&landed), pass);
+        assert_eq!(stored().await, pass);
+
+        // The replay sees a counted set the gate did not produce.
+        for trace in [&denied, &landed] {
+            for wrong in [BTreeSet::new(), BTreeSet::from([seq_of(&other)])] {
+                let mut t = trace.clone();
+                for s in &mut t {
+                    if let LandAction::Decide { counted_checks, .. } = &mut s.action {
+                        *counted_checks = wrong.clone();
+                    }
+                }
+                let kinds: Vec<_> = t.iter().map(|s| s.action.kind()).collect();
+                assert!(check_land_trace(&t, &kinds).is_err(), "{wrong:?} replays");
+            }
+        }
     }
 
     struct UnavailableReplayGuard;
@@ -8305,6 +8519,8 @@ mod external_infra {
                 git_ref: "refs/heads/main".into(),
                 head: x.clone(),
                 base: base.clone(),
+                context: Default::default(),
+                merge: None,
                 body: EvidenceBody::Approval { approved: true },
             }
             .builder()

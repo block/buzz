@@ -229,6 +229,8 @@ impl DefaultBranchSnapshot {
                         _ => Err(refusal(MANAGE_DENIED)),
                     },
                     counted: Default::default(),
+                    // A HEAD change is evaluated against no check rule.
+                    checks: Default::default(),
                     heads: Some(super::gate::Heads {
                         floor: floor.map(|e| e.id),
                         trusted: None,

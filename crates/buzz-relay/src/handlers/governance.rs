@@ -258,13 +258,15 @@ pub(super) async fn evidence(
     let open = !crate::members_only::in_tx(state, &mut tx)
         .await
         .map_err(db_error)?;
-    let (evidence, replay) = buzz_db::git_evidence::prepare(&mut tx, event, open)
+    let (evidence, version) = buzz_db::git_evidence::prepare(&mut tx, event, open)
         .await
         .map_err(db_error)?;
-    if replay {
+    let Some(version) = version else {
+        // Nothing to append, so nothing is admitted: the rollback also
+        // undoes the fence's version bump.
         tx.rollback().await.map_err(db_error)?;
         return Ok(());
-    }
+    };
     let mut detail = serde_json::json!({"evidence": evidence, "event_id": event.id.to_hex()});
     if let Some(class) = issuer {
         use buzz_db::git_evidence::Issuer;
@@ -275,7 +277,7 @@ pub(super) async fn evidence(
         };
         detail["issuer"] = issuer.as_str().into();
     }
-    AuditService::log_in_transaction(
+    let entry = AuditService::log_in_transaction(
         &mut tx,
         NewAuditEntry {
             community_id: tenant.community(),
@@ -290,6 +292,36 @@ pub(super) async fn evidence(
         tracing::error!(%error, "evidence audit failed");
         IngestError::Internal("error: evidence unavailable".into())
     })?;
+    // Armed once a check row is appended: a commit that is not followed by
+    // its admission step, including one whose outcome is unknown, traces
+    // as a coverage breach.
+    let (_guard, tracer) = (evidence.body.check_name().is_some())
+        .then(|| {
+            buzz_conformance::git_land::LandGuard::arm(
+                state.land_tracer.clone(),
+                "git_check_admission",
+            )
+        })
+        .unzip();
     tx.commit().await.map_err(db_error)?;
+    if let Some(tracer) = tracer.filter(|t| t.enabled()) {
+        let row = buzz_db::git_evidence::EvidenceRow {
+            seq: entry.seq,
+            actor: event.pubkey.to_hex(),
+            evidence,
+            issuer: None,
+        };
+        let statement = u64::try_from(entry.seq)
+            .ok()
+            .and_then(|seq| crate::api::git::land::check_statement(seq, &row));
+        if let Some(statement) = statement {
+            tracer.record(buzz_conformance::git_land::LandStep::new(
+                buzz_conformance::git_land::LandAction::EvidenceAdmitted {
+                    statement,
+                    repo_version: version,
+                },
+            ));
+        }
+    }
     Ok(())
 }
