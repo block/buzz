@@ -504,7 +504,7 @@ fn a_stale_cap_fails() {
     fails_with(
         "git_land_bad_stale_cap.jsonl",
         &bad_stale_cap(),
-        Some(6),
+        Some(8),
         "decided on cap Admin after a write set it to Guest",
     );
 }
@@ -514,7 +514,7 @@ fn an_allow_over_the_cap_fails() {
     fails_with(
         "git_land_bad_over_cap_allow.jsonl",
         &bad_over_cap_allow(),
-        Some(6),
+        Some(8),
         "illegal: allowed on authority crediting Guest",
     );
 }
@@ -524,7 +524,7 @@ fn a_member_capped_delete_fails() {
     fails_with(
         "git_land_bad_member_capped_delete.jsonl",
         &bad_member_capped_delete(),
-        Some(1),
+        Some(2),
         "illegal: needs Some(Admin)",
     );
 }

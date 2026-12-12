@@ -406,7 +406,7 @@ fn empty_counted_checks_cannot_hide_an_unmet_requirement() {
     }
     assert!(matches!(
         fixture("bad_allow_without_trusted_producer", &trace, required),
-        Err(TransitionError::IllegalTransition { step_index: 0, detail })
+        Err(TransitionError::IllegalTransition { step_index: 1, detail })
             if detail.contains("allowed with unmet checks")
     ));
 }
@@ -432,7 +432,7 @@ fn admission_version_fences_snapshot_despite_emit_order() {
     }
     assert!(matches!(
         fixture("bad_future_admission", &trace, REQUIRED),
-        Err(TransitionError::StateMismatch { step_index: 1, detail })
+        Err(TransitionError::StateMismatch { step_index: 2, detail })
             if detail.contains("check 25 admitted after decision snapshot")
     ));
 
@@ -441,7 +441,7 @@ fn admission_version_fences_snapshot_despite_emit_order() {
     omitted.push(admitted(7, &pending));
     assert!(matches!(
         fixture("bad_snapshot_omits_pending", &omitted, REQUIRED),
-        Err(TransitionError::StateMismatch { step_index: 1, detail })
+        Err(TransitionError::StateMismatch { step_index: 2, detail })
             if detail.contains("visible admitted check 25 missing from snapshot")
     ));
 }
@@ -467,7 +467,7 @@ fn merge_reruns_ignore_the_signed_pr_head() {
     omitted.extend(decision(7, LandVerdict::Allow, &[rule], &[pass], &["24"]));
     assert!(matches!(
         fixture("bad_merge_head_partitions_runs", &omitted, REQUIRED),
-        Err(TransitionError::StateMismatch { step_index: 2, detail })
+        Err(TransitionError::StateMismatch { step_index: 3, detail })
             if detail.contains("visible admitted check 25 missing from snapshot")
     ));
 }
@@ -567,7 +567,7 @@ fn unavailable_check_inputs_are_required_on_the_wire_and_only_for_a_denial() {
     }
     assert!(matches!(
         fixture("bad_allow_without_snapshot", &trace, required),
-        Err(TransitionError::IllegalTransition { step_index: 0, detail })
+        Err(TransitionError::IllegalTransition { step_index: 1, detail })
             if detail.contains("has unavailable check inputs")
     ));
 }
