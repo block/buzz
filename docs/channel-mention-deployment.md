@@ -35,3 +35,31 @@ Recipients are active readable channel members with a user record, excluding
 the author, bot and writer roles, deactivated users and registered agent owners'
 agents. The sender's “Alerts N people” display is an estimate based on known
 profiles, not the relay's authoritative recipient list.
+
+## Opt-in recipient evidence API
+
+NIP-11 advertises `buzz_v1.channel_mentions: {"version": 1}` only with the
+fleet switch enabled. Clients request
+`GET /buzz/v1/me/mentions?include_channel_mentions=true&limit=100`, authenticated
+with the existing NIP-98 contract. This opt-in response contains `rows` and
+`next`, without server unread counts, read floors, or mute state. Existing
+requests keep their original shape and behavior. `unread=true` is rejected for
+evidence reads, and cursors cannot be reused across the two modes.
+
+Each row has `kind: "mention"`, signed event `id`, `channel_id`, optional
+`root_id`, arrival time `at`, and `mention_kind: "direct" | "channel"`.
+Channel recipients carry `audience: "people"`. Signed direct addressing wins
+without waiting for the asynchronous direct index, while the snapshot remains
+stored. Events are deduplicated before pagination. Current readable membership
+and source availability are checked at read time; the endpoint grants no access.
+
+A read scans at most 2,000 candidates from each recipient index and has a
+three-second statement budget. An empty page with `next` is not exhaustion.
+Clients retain that cursor, bound their fetch work, and offer continuation when
+local mute filtering makes pages sparse. Unmute revisits earlier pages. They
+verify signed events and use their existing encrypted read projection. Activity
+badges retain conversation units. Historical evidence is never live-alert proof.
+
+The mobile activity provider, CLI, ordinary `#p` queries, search and push enqueue
+remain non-adopters. This does not migrate their read-state contracts or expand
+synthetic personal recipients.

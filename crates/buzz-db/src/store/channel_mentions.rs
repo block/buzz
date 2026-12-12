@@ -6,6 +6,9 @@ use nostr::Event;
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
+mod read;
+pub use read::{Evidence, EvidencePage};
+
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Configure the deployment-wide opt-in before accepting events. Enable only

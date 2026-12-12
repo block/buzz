@@ -1211,3 +1211,99 @@ async fn accessory_message_intents_round_trip() {
     let result = f.write(json!([{"type":"mark_read","target":target}])).await;
     assert_eq!(result["outcomes"], json!([{"status":"invalid"}]));
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn channel_evidence_is_opt_in_and_independent_of_server_read_and_mute() {
+    let mut f = Accessory::new().await;
+    Arc::make_mut(&mut Arc::make_mut(&mut f.state).config).channel_mentions_enabled = true;
+    buzz_db::channel_mentions::set_enabled(true);
+    sqlx::query("INSERT INTO users (community_id,pubkey) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+        .bind(f.community.as_uuid())
+        .bind(f.actor.public_key().as_bytes().as_slice())
+        .execute(f.state.db.pool())
+        .await
+        .unwrap();
+    let event = EventBuilder::new(Kind::Custom(9), "everyone")
+        .tags([
+            Tag::parse(["h", &f.channel.to_string()]).unwrap(),
+            Tag::parse(["mention-all", "people"]).unwrap(),
+        ])
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.state
+        .db
+        .insert_event(Scope::Channel(f.community, f.channel), &event)
+        .await
+        .unwrap();
+    assert!(f.get("/buzz/v1/me/mentions").await["rows"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let path = "/buzz/v1/me/mentions?include_channel_mentions=true&limit=1";
+    let page = f.get(path).await;
+    assert_eq!(page["rows"][0]["id"], event.id.to_hex());
+    assert_eq!(page["rows"][0]["mention_kind"], "channel");
+    assert_eq!(page["rows"][0]["audience"], "people");
+    assert!(page["rows"][0].get("unread").is_none());
+    f.write(json!([{"type":"set_state","target":{"channel_id":f.channel},"state":"muted"}]))
+        .await;
+    f.write(json!([{"type":"mark_read","target":{"channel_id":f.channel},"message_id":event.id.to_hex()}])).await;
+    assert_eq!(f.get(path).await["rows"], page["rows"]);
+    let direct = f.post("direct", 601, true).await;
+    let first = f.get(path).await;
+    assert_eq!(first["rows"][0]["id"], direct);
+    assert_eq!(first["rows"][0]["mention_kind"], "direct");
+    let cursor = first["next"].as_str().unwrap();
+    assert_eq!(
+        f.get(&format!("{path}&before={cursor}")).await["rows"][0]["id"],
+        event.id.to_hex()
+    );
+    for invalid in [
+        format!("/buzz/v1/me/mentions?before={cursor}"),
+        format!("{path}&unread=true"),
+    ] {
+        let proof = proof(&f.actor, &f.host, &invalid, "GET", None);
+        assert_eq!(
+            request(f.state.clone(), &f.host, &invalid, "GET", Some(&proof), b"")
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn channel_evidence_direct_precedence_precedes_async_p_index_and_revokes_access() {
+    let mut f = Accessory::new().await;
+    Arc::make_mut(&mut Arc::make_mut(&mut f.state).config).channel_mentions_enabled = true;
+    buzz_db::channel_mentions::set_enabled(true);
+    sqlx::query("INSERT INTO users (community_id,pubkey) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+        .bind(f.community.as_uuid())
+        .bind(f.actor.public_key().as_bytes().as_slice())
+        .execute(f.state.db.pool())
+        .await
+        .unwrap();
+    let event = EventBuilder::new(Kind::Custom(9), "mixed addressing")
+        .tags([
+            Tag::parse(["h", &f.channel.to_string()]).unwrap(),
+            Tag::parse(["mention-all", "people"]).unwrap(),
+            Tag::parse(["p", &f.actor.public_key().to_hex()]).unwrap(),
+        ])
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.state
+        .db
+        .insert_event(Scope::Channel(f.community, f.channel), &event)
+        .await
+        .unwrap();
+    let path = "/buzz/v1/me/mentions?include_channel_mentions=true";
+    let page = f.get(path).await;
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["rows"][0]["mention_kind"], "direct");
+    sqlx::query("UPDATE channel_members SET removed_at=now() WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3")
+        .bind(f.community.as_uuid()).bind(f.channel).bind(f.actor.public_key().as_bytes().as_slice())
+        .execute(f.state.db.pool()).await.unwrap();
+    assert!(f.get(path).await["rows"].as_array().unwrap().is_empty());
+}

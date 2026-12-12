@@ -115,6 +115,9 @@ pub struct RelayInfo {
 /// Private read-state accessory contract and enforced client request limits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuzzV1Descriptor {
+    /// Opt-in recipient evidence, independent of server read and mute state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_mentions: Option<serde_json::Value>,
     /// Accessory contract version, not a Nostr protocol number.
     pub version: u32,
     /// Relay-relative API prefix; callers retain the requesting origin.
@@ -549,6 +552,10 @@ pub(crate) async fn nip11_document(
         if state.config.buzz_v1_enabled {
             use buzz_db::personal_read::{ELIGIBLE_KINDS, MAX_INTENTS};
             info.buzz_v1 = Some(BuzzV1Descriptor {
+                channel_mentions: state
+                    .config
+                    .channel_mentions_enabled
+                    .then(|| serde_json::json!({"version":1})),
                 version: 2,
                 base_path: crate::api::buzz_v1::BASE_PATH.to_owned(),
                 retention_seconds: state.config.buzz_v1_retention_seconds,
