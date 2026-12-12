@@ -2432,6 +2432,16 @@ async fn finalize_push_inner(
         }
     };
 
+    // Who signed each ref's gained commits. An unreadable commit or an
+    // unfinished walk is carried as such; the gate fails closed on it.
+    let signatures = super::signers::read(
+        &state.git_signers,
+        ctx.tenant.community(),
+        ctx.repo_handle.path(),
+        &attribution.per_ref,
+    )
+    .await;
+
     // An already-running receive-pack may cross the durable fence after
     // request admission. Revalidate immediately before object-store CAS;
     // database admission alone cannot roll back an S3 pointer mutation.
@@ -2518,7 +2528,8 @@ async fn finalize_push_inner(
                 &repo,
                 &pusher,
                 &updates,
-                attribution.per_ref.as_deref(),
+                &attribution.per_ref,
+                &signatures,
                 scan.verdict,
                 // A verified assertion admitted the push only in Enforce.
                 ctx.issuer_until.is_some(),

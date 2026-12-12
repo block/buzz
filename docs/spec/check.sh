@@ -293,6 +293,7 @@ gcheck gov-fence         pass fence
 gcheck gov-attest        pass attest
 gcheck gov-unattested    pass unattested
 gcheck gov-cap           pass cap
+gcheck gov-signed        pass signed
 
 echo
 echo "Seeded governance errors (each must violate the property named)"
@@ -367,6 +368,11 @@ gcheck grant-admins-channel      RoleChangesByCurrentAuthority roles      grant-
 gcheck pusher-of-new-only        LandsUnderCurrentAuthority    repush     pusher-of-new-only
 gcheck receipt-omits-evidence    ReceiptsMatchDecisions        review     receipt-omits-evidence
 gcheck receipt-omits-checks      ReceiptsMatchDecisions        check      receipt-omits-checks
+gcheck signer-not-author         LandsUnderCurrentAuthority    signed     signer-not-author
+gcheck unsigned-lands-under-signed-rule LandsUnderCurrentAuthority signed unsigned-lands-under-signed-rule
+gcheck signer-not-principal      ReceiptsMatchDecisions        signed     signer-not-principal
+gcheck receipt-omits-signers     ReceiptsMatchDecisions        signed     receipt-omits-signers
+gcheck receipt-swaps-signers     ReceiptsMatchDecisions        signed     receipt-swaps-signers
 gcheck receipt-at-accept         ReceiptsMatchDecisions        fence      receipt-at-accept
 gcheck receipt-at-publish        ReceiptsMatchDecisions        review     receipt-at-publish
 gcheck unfenced-accept           RefsMoveOnlyByLanding         fence      unfenced-accept
@@ -388,6 +394,7 @@ gcheck lands-with-rotating-key NeverLandsWithUnreportedProducer check-rotate
 gcheck lands-advanced-target NeverLandsAdvancedTarget check-target
 gcheck admits-both-target-bases NeverAdmitsBothTargetBases check-target
 gcheck lands-owned         NeverLandsOwned    owners
+gcheck lands-signed        NeverLandsSigned   signed
 gcheck lands-by-agent      NeverLandsByAgent  review
 gcheck lands-member-agent-no-grant NeverLandsByMemberAgentWithoutGrant authority
 gcheck lands-grant-only-agent NeverLandsByGrantOnlyAgent fence

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use buzz_conformance::git_land::{
     check_land_trace, Authority, CasOutcome, ChannelRole, Checks, Command, LandAction, LandStep,
-    LandVerdict, ReadDoor, ReadOutcome, Role,
+    LandVerdict, ReadDoor, ReadOutcome, RecordedOwner, Role, SignatureDecision, SignatureStatus,
 };
 use buzz_conformance::transitions::TransitionError;
 use buzz_conformance::{ActorLabel, OpaqueId};
@@ -64,6 +64,15 @@ fn decide(push: &str, read_version: u64, valid_until: u64, verdict: LandVerdict)
             base: id("t0"),
             requirements: vec![],
             statements: vec![],
+        },
+        signatures: SignatureDecision::Read {
+            introduced: BTreeSet::new(),
+            walk_complete: true,
+            requires_signed: false,
+            status: SignatureStatus::AllSigned,
+            signers: BTreeSet::new(),
+            approval_actors: BTreeMap::from([(id("approval-d"), ActorLabel("reviewer".into()))]),
+            owners: BTreeMap::from([(ActorLabel("reviewer".into()), RecordedOwner::Unowned)]),
         },
         authority: agent(Role::Member),
         command: FF,
@@ -146,6 +155,8 @@ fn receipt(push: &str, verdict: LandVerdict) -> LandStep {
         verdict,
         evidence: ids(&["approval-d"]),
         checks: BTreeSet::new(),
+        signers: BTreeSet::new(),
+        signatures_complete: true,
     })
 }
 
@@ -340,6 +351,21 @@ fn to_jsonl(trace: &[LandStep]) -> String {
 /// The committed fixture, parsed, after checking it is byte for byte the
 /// trace built above.
 fn committed(name: &str, trace: &[LandStep]) -> Vec<LandStep> {
+    let mut projected = Vec::new();
+    for step in trace {
+        if let LandAction::Decide { push, git_ref, .. } = &step.action {
+            projected.push(LandStep::new(LandAction::CommitsVerified {
+                push: push.clone(),
+                git_ref: git_ref.clone(),
+                commits: BTreeMap::new(),
+            }));
+        }
+        projected.push(step.clone());
+    }
+    committed_exact(name, &projected)
+}
+
+fn committed_exact(name: &str, trace: &[LandStep]) -> Vec<LandStep> {
     let path = fixture_path(name);
     let expected = to_jsonl(trace);
     if std::env::var("BUZZ_CONFORMANCE_UPDATE").is_ok() {
@@ -401,7 +427,7 @@ fn a_pointer_moved_out_of_band_fails() {
     fails_with(
         "git_land_bad_pointer_out_of_band.jsonl",
         &pointer_out_of_band(),
-        Some(2),
+        Some(3),
         "pointer moved with no won land",
     );
 }
@@ -421,7 +447,7 @@ fn expiry_at_read_fails() {
     fails_with(
         "git_land_bad_expiry_at_read.jsonl",
         &expiry_at_read(),
-        Some(2),
+        Some(3),
         "lapsed at 5000",
     );
 }
@@ -431,7 +457,7 @@ fn unlocked_read_fails() {
     fails_with(
         "git_land_bad_unlocked_read.jsonl",
         &unlocked_read(),
-        Some(2),
+        Some(3),
         "authority version 7 but landed at 8",
     );
 }
@@ -478,7 +504,7 @@ fn a_stale_cap_fails() {
     fails_with(
         "git_land_bad_stale_cap.jsonl",
         &bad_stale_cap(),
-        Some(6),
+        Some(8),
         "decided on cap Admin after a write set it to Guest",
     );
 }
@@ -488,7 +514,7 @@ fn an_allow_over_the_cap_fails() {
     fails_with(
         "git_land_bad_over_cap_allow.jsonl",
         &bad_over_cap_allow(),
-        Some(6),
+        Some(8),
         "illegal: allowed on authority crediting Guest",
     );
 }
@@ -498,7 +524,7 @@ fn a_member_capped_delete_fails() {
     fails_with(
         "git_land_bad_member_capped_delete.jsonl",
         &bad_member_capped_delete(),
-        Some(1),
+        Some(2),
         "illegal: needs Some(Admin)",
     );
 }
@@ -528,3 +554,6 @@ fn a_writer_shown_fails() {
         other => panic!("expected the writer's shown read to fail, got {other:?}"),
     }
 }
+
+#[path = "git_land_fixtures/signatures.rs"]
+mod signatures;

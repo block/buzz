@@ -22,6 +22,8 @@
 //!
 //! The repository's `git_repo_names.manifest` is the committed state; the
 //! object-store pointer is a cache written after commit.
+use std::collections::BTreeMap;
+
 use crate::{CommunityTx, Db, Result};
 use buzz_core::governance::{GrantAction, RepoCoordinate};
 use buzz_core::CommunityId;
@@ -711,6 +713,39 @@ pub async fn introducers(
         .bind(commits)
         .fetch_all(tx.conn())
         .await?)
+}
+
+/// Each key and every owner recorded above it, each with its recorded
+/// owner. A cycle is visited once.
+const OWNER_EDGES_SQL: &str = "WITH RECURSIVE closure(key) AS (
+    SELECT unnest($2::bytea[])
+    UNION
+    SELECT u.agent_owner_pubkey FROM closure c JOIN users u
+        ON u.community_id=$1 AND u.pubkey=c.key WHERE u.agent_owner_pubkey IS NOT NULL
+) SELECT encode(c.key,'hex'), encode(u.agent_owner_pubkey,'hex') FROM closure c
+    LEFT JOIN users u ON u.community_id=$1 AND u.pubkey=c.key";
+
+/// `keys` (hex) and every owner recorded above them, each mapped to its
+/// recorded owner (`None` for none), read in the land's transaction so an
+/// ownership registered since a commit was signed counts.
+pub async fn owner_edges(
+    tx: &mut CommunityTx,
+    keys: &[String],
+) -> Result<BTreeMap<String, Option<String>>> {
+    if keys.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let keys = keys
+        .iter()
+        .map(hex::decode)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| crate::DbError::InvalidData("invalid signer key".into()))?;
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(OWNER_EDGES_SQL)
+        .bind(tx.community().as_uuid())
+        .bind(&keys)
+        .fetch_all(tx.conn())
+        .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Authority and committed state of a pinned, ungoverned repository from one

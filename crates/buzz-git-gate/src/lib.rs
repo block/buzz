@@ -69,7 +69,7 @@ pub struct KeyFacts {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Req { AdminPush, NoForce, NoDelete, Review, FreshTarget, Check, CodeOwners, Unknown }
+pub enum Req { AdminPush, NoForce, NoDelete, Review, FreshTarget, Check, CodeOwners, SignedCommits, Unknown }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Scope { All, Label(u64) }
@@ -118,6 +118,17 @@ pub struct Reporter { pub check: u64, pub key: u64 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scan { Clean, Dirty, Unknown }
 
+/// What the relay read of the signatures on the commits a ref change brings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Signatures {
+    /// Every commit was read and carries a verified NIP-GS signature.
+    AllSigned,
+    /// Every commit was read; some carries no verified signature.
+    SomeUnsigned,
+    /// The walk or a read stopped short: `signers` may miss someone.
+    Incomplete,
+}
+
 /// The commit id that means "no commit": a ref being created or deleted.
 pub const NO_COMMIT: u64 = 0;
 
@@ -139,6 +150,13 @@ pub struct Cmd {
     /// The people who ever brought to any ref of the repo a commit this
     /// change brings (an agent's work is its owner's).
     pub authors: Vec<u64>,
+    /// Without a complete read no approval counts, since `signers` may
+    /// miss someone, and no signed-commits rule is met.
+    pub signatures: Signatures,
+    /// The people whose NIP-GS signature on a commit this change brings
+    /// verifies (an agent's is its owner's). Only a verified signature
+    /// names a signer, so a forged name disqualifies no one.
+    pub signers: Vec<u64>,
     /// Code owners named by the owners file at `old`.
     pub owners: Vec<u64>,
 }
@@ -198,6 +216,7 @@ pub open spec fn fresh_target(i: Input, c: Cmd) -> bool {
 
 pub open spec fn work_of(i: Input, c: Cmd, h: u64) -> bool {
     (exists|j: int| 0 <= j < c.authors.len() && c.authors[j] == h)
+    || (exists|j: int| 0 <= j < c.signers.len() && c.signers[j] == h)
     || (c.brings && person(i.pusher) == h)
 }
 
@@ -205,6 +224,7 @@ pub open spec fn work_of(i: Input, c: Cmd, h: u64) -> bool {
 pub open spec fn reviews(i: Input, c: Cmd, a: Approval) -> bool {
     a.repo == i.repo && a.git_ref == c.git_ref && a.head == c.new
     && (fresh_target(i, c) ==> a.base == c.old)
+    && c.signatures != Signatures::Incomplete
     && a.by.who is Person && !a.by.check_key
     && may_act(a.by, Role::Member)
     && !work_of(i, c, a.by.key)
@@ -306,6 +326,7 @@ pub open spec fn satisfied(i: Input, c: Cmd, x: Rule) -> bool {
         Req::CodeOwners => c.owners.len() == 0
             || exists|j: int| 0 <= j < i.approvals.len() && reviews(i, c, i.approvals[j])
                    && (exists|k: int| 0 <= k < c.owners.len() && c.owners[k] == i.approvals[j].by.key),
+        Req::SignedCommits => c.signatures == Signatures::AllSigned,
         Req::Unknown => false,
     }
 }
@@ -401,6 +422,7 @@ fn same_requirement(a: Req, b: Req) -> (out: bool)
         Req::FreshTarget => matches!(b, Req::FreshTarget),
         Req::Check => matches!(b, Req::Check),
         Req::CodeOwners => matches!(b, Req::CodeOwners),
+        Req::SignedCommits => matches!(b, Req::SignedCommits),
         Req::Unknown => matches!(b, Req::Unknown),
     }
 }
@@ -443,10 +465,13 @@ fn counts(i: &Input, c: &Cmd, a: Approval, fresh: bool) -> (out: bool)
 {
     if a.repo != i.repo || a.git_ref != c.git_ref || a.head != c.new { return false; }
     if fresh && a.base != c.old { return false; }
+    if matches!(c.signatures, Signatures::Incomplete) { return false; }
     let is_person = matches!(a.by.who, Who::Person);
     if !is_person || a.by.check_key { return false; }
     if !holds(a.by, Role::Member) { return false; }
-    let own_work = contains(&c.authors, a.by.key) || (c.brings && principal(i.pusher) == a.by.key);
+    let own_work = contains(&c.authors, a.by.key)
+        || contains(&c.signers, a.by.key)
+        || (c.brings && principal(i.pusher) == a.by.key);
     !own_work
 }
 
@@ -635,6 +660,7 @@ fn meets(i: &Input, c: &Cmd, x: Rule, fresh: bool) -> (out: bool)
         Req::FreshTarget => true,
         Req::Check => check_holds(i, x, c),
         Req::CodeOwners => c.owners.is_empty() || owner_reviewed(i, c, fresh),
+        Req::SignedCommits => matches!(c.signatures, Signatures::AllSigned),
         Req::Unknown => false,
     }
 }

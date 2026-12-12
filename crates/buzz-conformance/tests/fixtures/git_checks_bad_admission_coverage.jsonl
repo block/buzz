@@ -1,1 +1,1 @@
-{"schema_version":3,"action":{"type":"impl_bug","seam":"git_check_admission"}}
+{"schema_version":4,"action":{"type":"impl_bug","seam":"git_check_admission"}}

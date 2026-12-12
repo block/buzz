@@ -197,3 +197,25 @@ check IDs. The relay projects them from the committed audit entry's
 `counted` field, not from the decision it remembered. Multi-process replay
 needs admission and decision traces collected into the same input to compare
 them.
+
+
+## Git commit signature replay
+
+Land replay checks the conversion from per-ref object facts and the
+recorded principal snapshot to gate inputs, credited approvals, and
+receipt signer facts. The checker has no Git object graph, raw commit
+bytes, signature envelope, or database connection. It can detect missing
+verification for a reported commit, a signer mapped incorrectly into
+the gate, and a gate that allows without the required signatures. The
+Git walk, cryptographic verification, and recorded principal lookup
+remain runtime obligations. Live laps exercise those boundaries,
+including the distinction between a bad commit signature and a valid
+commit signature with a bad owner attestation. Signer independence
+covers relay-recorded ownership. An embedded owner attestation or a key
+that someone controls without registering that ownership adds no edge.
+
+The receipt comparison applies to the emitted receipt projection.
+Durable audit storage requires its own read-back check. The land trace
+also does not reconstruct the full reviewer eligibility and quorum
+decision. It rejects a credited approval that violates signer
+independence or lacks complete signature coverage.

@@ -245,6 +245,14 @@ when restoring or migrating it. An alias at an existing tip brings no
 commits. If the last ref reaching a commit was deleted, a later push that
 makes it reachable again records its pusher. Older receipts can attribute
 an alias creator and still exclude that reviewer. They are kept as written.
+A signer is the author of what it signed. Each ref's entry in `counted`
+names the keys whose NIP-GS signature verified on a commit the ref gained,
+as `signers`, and an approval by one of them, or by an owner the relay has
+recorded above one, does not count for that ref. An owner attestation in a
+signature names nobody here. When the relay could not list or read every
+gained commit, the entry says `signatures_complete: false` and no approval
+counts for that ref. A push of unsigned commits whose read was complete has
+the receipt it had before signatures were read.
 When a push makes more than 10,000 commits newly reachable, its receipt
 omits `brought`. Later reviews in that repository exclude the pusher and
 its owners for every commit, including commits on other refs.
@@ -304,7 +312,9 @@ SQL authorization and admission, owner resolution, live grants, the
 floor's grant ceiling for the repo's labels (`KeyFacts::ceiling`), evidence
 selection and the newest approval per signer, ref, head and base, NIP-FI
 classification, rule expansion, Git ancestry and fast-forward detection, the
-secret scan, and commit attribution (`introducers`). A fact the `Input` has
+secret scan, commit attribution (`introducers`), commit signature
+verification and its object cache (`signers`), and signer ownership
+(`owner_edges`). A fact the `Input` has
 no field for cannot change the verdict. A fact it carries wrongly is not
 caught by the proof. `KeyFacts::who` holds one `Owner`, so the input
 describes at most one level of ownership. The TLA+ model's `TypeOK` makes
@@ -361,8 +371,17 @@ patch chains or for ref-state notices.
 
 **Conformance replay checks traces that ran.** `buzz_conformance::git_land`
 replays the land's trace against an independent checker, only in runs with a
-tracer armed (tests; production uses `NoopLandTracer`). Five limits apply:
+tracer armed (tests use an observing tracer and production uses
+`NoopLandTracer`). It checks that each ref's gained commits have a
+verification outcome, no verified signer principal receives approval
+credit for that ref, and a ref that requires signed commits allows only
+with complete, verified signatures. It also checks signer labels and
+completeness in the receipt. Six limits apply:
 
+- The checker trusts the reported Git walk, object verification and
+  recorded principal snapshot. It compares those inputs with what the
+  gate used, without opening Git objects, reading owner attestations or
+  looking up owners itself.
 - It compares the repository's `authority_version`. Community, membership
   and admission writes are fenced by other locks, which the trace doesn't
   record.
@@ -397,7 +416,27 @@ documented as unsupported:
 - Imported history and history from before the upgrade have no receipts, so
   their committers are not excluded from review
   ([Receipts](#receipts)). Reviewer checks walk the commits gained by each
-  updated ref. If these walks exceed the shared limit of 10,000 entries,
-  all prior pushers are excluded from review.
+  updated ref. The walk budget is 10,000 commit entries per ref and
+  50,000 across a push's per-ref walks. Each ref gets the smaller of its
+  own limit and the push budget remaining when it is processed. A walk
+  that exceeds its allowance is incomplete and consumes that allowance.
+  Later refs that gain commits are incomplete if the remaining budget
+  cannot cover them. Once the push budget is spent, each later ref that
+  may gain commits is incomplete without a walk, and a deletion stays
+  known to gain nothing. Earlier completed walks retain their coverage.
+  A commit object larger than 1 MiB is not read; it counts as
+  unreadable, so its ref is incomplete too.
+  An incomplete walk or unreadable object withholds independent approval
+  credit for that ref and denies when signed commits are required. A newly
+  created ref brings its whole reachable history into scope. A large
+  history can exhaust the budget even under an ordinary review rule, and
+  unsigned legacy history can prevent creation under a signed-commits rule.
+- Signed commits require an intact NIP-GS commit signature from any key.
+  The relay caches who signed a commit, per community and object id, and
+  never caches an unreadable one. Who that key is, and whether its
+  approval counts, is read at each decision.
+  Signer admission follows the repository's separate access rules.
+  Signer independence follows relay-recorded ownership and leaves
+  ownership that the relay never recorded outside that check.
 - Code-owner and reviewer-group requirements have no input yet. The adapter
   maps them to `Unknown`, which denies.

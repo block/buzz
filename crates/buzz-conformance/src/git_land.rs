@@ -44,7 +44,10 @@ pub use checks::{
 use checks::{CheckDecision, CheckReplay};
 
 /// Land-seam schema version. Bump on any backwards-incompatible change.
-pub const LAND_SCHEMA_VERSION: u32 = 3;
+pub const LAND_SCHEMA_VERSION: u32 = 4;
+
+mod signatures;
+pub use signatures::{CommitVerification, RecordedOwner, SignatureDecision, SignatureStatus};
 
 /// The decision for one ref update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +248,15 @@ pub enum CasOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LandAction {
+    /// Object-level verification outcomes for one ref's gained commits.
+    CommitsVerified {
+        /// The push that is being decided.
+        push: OpaqueId,
+        /// The ref whose gained commits were checked.
+        git_ref: String,
+        /// One outcome per commit observed by the verifier.
+        commits: BTreeMap<OpaqueId, CommitVerification>,
+    },
     /// The relay decided one ref update of a push.
     Decide {
         /// Opaque id of the push, shared by every action it causes.
@@ -275,6 +287,8 @@ pub enum LandAction {
         counted_checks: BTreeSet<OpaqueId>,
         /// Inputs to check evaluation, or unavailable for an early refusal.
         checks: Checks,
+        /// Signature inputs and gate projection for this ref.
+        signatures: SignatureDecision,
         /// The authority inputs the decision read at `read_version`.
         authority: Authority,
         /// What the decision was asked to permit.
@@ -354,6 +368,10 @@ pub enum LandAction {
         evidence: BTreeSet<OpaqueId>,
         /// The check results recorded; must equal the ones it relied on.
         checks: BTreeSet<OpaqueId>,
+        /// Verified signer labels before recorded ownership resolution.
+        signers: BTreeSet<ActorLabel>,
+        /// Whether the evaluated walk and object reads were complete.
+        signatures_complete: bool,
     },
     /// The seam exited without recording anything. Emitted by [`LandGuard`].
     ImplBug {
@@ -366,6 +384,7 @@ impl LandAction {
     /// A short stable name for the action kind.
     pub fn kind(&self) -> &'static str {
         match self {
+            LandAction::CommitsVerified { .. } => "commits_verified",
             LandAction::Decide { .. } => "decide",
             LandAction::EvidenceAdmitted { .. } => "evidence_admitted",
             LandAction::Read { .. } => "read",
@@ -489,6 +508,7 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
     let mut decided: BTreeMap<(&OpaqueId, &str), Decided<'_>> = BTreeMap::new();
     // (push, ref) -> recorded verdict.
     let mut receipts: BTreeMap<(&OpaqueId, &str), LandVerdict> = BTreeMap::new();
+    let mut verification = BTreeMap::new();
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
     // push -> repo, from its decisions.
     let mut repo_of: BTreeMap<&OpaqueId, &OpaqueId> = BTreeMap::new();
@@ -512,6 +532,19 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
         }
         seen.insert(step.action.kind());
         match &step.action {
+            LandAction::CommitsVerified {
+                push,
+                git_ref,
+                commits,
+            } => {
+                let key = (push, git_ref.as_str());
+                if decided.contains_key(&key) || verification.insert(key, commits).is_some() {
+                    return Err(illegal(
+                        i,
+                        format!("unexpected commit verification for {git_ref}"),
+                    ));
+                }
+            }
             LandAction::Decide {
                 push,
                 repo,
@@ -523,6 +556,7 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                 evidence,
                 counted_checks,
                 checks,
+                signatures,
                 authority,
                 command,
                 ..
@@ -576,6 +610,18 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                         format!("push decided for two repos at {git_ref}"),
                     ));
                 }
+                let key = (push, git_ref.as_str());
+                if decided.contains_key(&key) {
+                    return Err(illegal(i, format!("{git_ref} decided twice in one push")));
+                }
+                let signature_receipt = signatures.check(
+                    i,
+                    git_ref,
+                    *verdict,
+                    evidence,
+                    counted_checks,
+                    verification.remove(&key),
+                )?;
                 let d = Decided {
                     tip: new_tip,
                     read_version: *read_version,
@@ -583,10 +629,9 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                     verdict: *verdict,
                     evidence,
                     checks: counted_checks,
+                    signature_receipt,
                 };
-                if decided.insert((push, git_ref.as_str()), d).is_some() {
-                    return Err(illegal(i, format!("{git_ref} decided twice in one push")));
-                }
+                decided.insert(key, d);
             }
             LandAction::EvidenceAdmitted {
                 statement,
@@ -662,6 +707,8 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                 verdict,
                 evidence,
                 checks,
+                signers,
+                signatures_complete,
             } => {
                 let Some(d) = decided.get(&(push, git_ref.as_str())) else {
                     return Err(illegal(
@@ -685,6 +732,14 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                     return Err(illegal(
                         i,
                         format!("receipt for {git_ref} does not record the checks relied on"),
+                    ));
+                }
+                if d.signature_receipt.signers != *signers
+                    || d.signature_receipt.complete != *signatures_complete
+                {
+                    return Err(illegal(
+                        i,
+                        format!("receipt for {git_ref} records the wrong signature facts"),
                     ));
                 }
                 if receipts
@@ -736,6 +791,11 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
         }
     }
 
+    if let Some((_, git_ref)) = verification.keys().next() {
+        return Err(breach(&format!(
+            "commit verification for {git_ref} has no decision"
+        )));
+    }
     // Post-commit emitters can flush out of order. Compare fenced versions
     // once every admission in the trace is known.
     for (i, decision) in check_decisions {
@@ -774,6 +834,7 @@ struct Decided<'a> {
     verdict: LandVerdict,
     evidence: &'a BTreeSet<OpaqueId>,
     checks: &'a BTreeSet<OpaqueId>,
+    signature_receipt: signatures::SignatureReceipt,
 }
 
 fn illegal(step_index: usize, detail: String) -> TransitionError {

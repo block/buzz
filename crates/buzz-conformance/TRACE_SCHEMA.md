@@ -162,20 +162,21 @@ Each failure mode has a unit test in
 `crates/buzz-conformance/src/checker.rs::tests` proving the gate bites
 when you'd want it to.
 
-## Git land seam (`src/git_land.rs`, `LAND_SCHEMA_VERSION` = 3)
+## Git land seam (`src/git_land.rs`, `LAND_SCHEMA_VERSION` = 4)
 
 A separate schema from the ingest seam above, replayed by
 `check_land_trace` against the row protocol of
 [`docs/spec/GitGovernanceLand.tla`](../../docs/spec/GitGovernanceLand.tla)
 and the authority rules of `CreditedRole`/`ViaGrant` in
 [`docs/spec/GitGovernance.tla`](../../docs/spec/GitGovernance.tla). One
-JSON object per line: `{"schema_version": 3, "action": {...}}`.
+JSON object per line: `{"schema_version": 4, "action": {...}}`.
 
 | Action | Emitted by | Carries |
 |---|---|---|
-| `decide` | `land.rs` `Trace::decide`, one per ref | push, repo, ref, tip, actor, `read_version`, verdict, `valid_until`, evidence, `counted_checks`, `checks`, **`authority`**, **`command`** |
+| `commits_verified` | `land.rs` `Trace::decide`, before each read decision | push, ref, one outcome per observed commit |
+| `decide` | `land.rs` `Trace::decide`, one per ref | push, repo, ref, tip, actor, `read_version`, verdict, `valid_until`, evidence, `counted_checks`, `checks`, **`authority`**, **`command`**, `signatures` |
 | `land` | `Trace::land` | refs, `cas_version`, `swapped_at`, won/lost |
-| `receipt` | `Trace::receipts`, after commit | verdict, evidence, checks |
+| `receipt` | `Trace::receipts`, after commit | verdict, evidence, checks, `signers`, `signatures_complete` |
 | `evidence_admitted` | the check append path, after commit | statement, `repo_version` |
 | `read` | `reads::decide` / `decide_in` | repo, actor, door (`fetch`/`state`), `read_version` (`null` = no row held), **`authority`**, outcome (`shown`/`refused`/`moved`) |
 | `cap_set` | the lap or test that wrote a floor or labels document, after commit | repo, the ceiling now in force |
@@ -183,7 +184,9 @@ JSON object per line: `{"schema_version": 3, "action": {...}}`.
 | `impl_bug` | `LandGuard` drop with no step | seam name |
 
 v2 (PR 3) adds `authority`, `command`, `read` and `cap_set`; v3 (PR 5)
-adds `evidence_admitted` and the check inputs below. Every field
+adds `evidence_admitted` and the check inputs below; v4 (PR 6) adds
+`commits_verified`, `decide.signatures` and the receipt's `signers` and
+`signatures_complete`, described under commit signatures. Every field
 is required on the wire, including the nullable ones: an emitter that
 forgets one fails to parse rather than reading as a default.
 
@@ -304,3 +307,54 @@ When two actions describe the same audit identity, they must carry the
 same statement. Missing current rows, future rows, and identity changes
 are state mismatches. Conflicting terminals, extra rows from idempotent
 submissions, and incorrect credits are illegal transitions.
+
+### Commit signatures (v4)
+
+Version 4 adds commit signature facts. They cover
+each ref's gained commits (`new ^old`), including all reachable commits
+when a ref is created. The relay budgets 10,000 commit entries per ref
+and 50,000 across the push's per-ref walks. A later ref whose gained
+history exceeds the remaining allowance has `walk_complete: false`,
+and once the push budget is spent every later ref that may gain commits
+does too, without a walk; a deletion stays complete with nothing gained.
+Earlier completed walks keep their coverage. A commit object over 1 MiB
+is `unreadable`.
+
+- `commits_verified { push, git_ref, commits }` carries one object
+  outcome for each observed commit. Each value is tagged by `type` and
+  is `verified { signer }`, `unverified` (readable, with an absent or
+  invalid NIP-GS signature), or `unreadable`. Record even an empty map
+  for a read decision.
+- `decide.signatures` is tagged by `state`. `unavailable` is reserved
+  for denials that credit no approvals or checks and have no preceding
+  verification action for the ref. `read` carries these required fields.
+
+  | Field | Source |
+  |-------|--------|
+  | `introduced`, `walk_complete` | Observed IDs and completion from the per-ref walk, independently of verification. An incomplete walk may report zero IDs. |
+  | `requires_signed` | Whether the applicable policy snapshot requires signed commits for this ref. |
+  | `status`, `signers` | Actual gate signature status (`all_signed`, `unsigned` or `incomplete`) and signer exclusions. |
+  | `approval_actors` | Candidate approval IDs and their actor labels before the signer exclusion. |
+  | `owners` | Recorded immediate owner edges from the land snapshot, including an entry for each candidate approver and each key visited from a verified signer. Values use the `state` tag: `owned { owner }` or `unowned`. |
+
+  Match every verification record to its decision by push and ref. Use
+  the same stable labels for commit IDs, approval IDs, and keys on every
+  action that references them. Emit no commit bytes, signature armor,
+  owner attestation, conditions or credentials. A default-branch change
+  traces an empty, complete read for the metadata pseudo-ref `HEAD`.
+- `receipt.signers` carries verified signer labels before principal
+  resolution. `receipt.signatures_complete` records completeness. Project
+  both from the serialized audit detail. For an evaluated ref, absent
+  receipt fields represent an empty signer list and complete coverage.
+  For an unavailable decision the trace fields are empty and false.
+
+Replay compares the walk IDs with the verification keys. Coverage is
+complete when the walk finished and every observed object was readable.
+A complete, empty walk satisfies the signed-commits requirement. With
+incomplete coverage an approval cannot count and a ref that requires
+signed commits cannot allow. Replay computes the expected signature
+status from the walk and object facts. It follows recorded owner edges
+from each verified signer, including the signer itself and every owner
+visited, before comparing gate exclusions and judging counted
+approvals. Replay also checks the receipt against the raw verified
+signer labels and the computed completeness.
