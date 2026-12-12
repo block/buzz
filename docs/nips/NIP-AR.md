@@ -285,7 +285,8 @@ Known-ID reads do not bypass this rule.
 The initial read pages through current identities. A later read supplies the
 last completed `checkpoint`. A continuation supplies only `cursor`, with
 the same `query`. The server signs these opaque strings. They bind the
-community, reader, exact query, and database start time. Tokens contain a fixed-size digest of the query. The cursor also binds
+community, reader, exact query, community access-policy stamp, and database
+start time. Tokens contain a fixed-size digest of the query. The cursor also binds
 the last page position. Relay instances use the
 same configured signing identity, so another instance can serve a continuation.
 No server-side manifest or Redis allocation is required.
@@ -316,8 +317,8 @@ channel removal.
 
 Each pass fixes `startedAt` from the database clock. A later pass reads from
 the previous completed start time minus 120 seconds through its own start
-time, inclusive. New head writes, move-source records, and membership changes
-use database `clock_timestamp()`. The protocol assumes the delay from this
+time, inclusive. New head writes, move-source records, membership changes,
+channel deletions, and channel access gains use database `clock_timestamp()`. The protocol assumes the delay from this
 stamp to commit visibility stays within the accepted 120-second overlap.
 That overlap is an operating assumption. It is not a measured upper bound.
 
@@ -334,8 +335,11 @@ page and local commit succeeds. A failed read keeps the prior checkpoint.
 Neither an initial read nor delta completion establishes absence. The client
 must not remove unseen rows. A fresh membership grant replays older current
 heads from that channel. So does a channel change that can give readers
-access: opening the channel, listing it, or clearing its TTL. Other channel
-edits, such as a rename, replay nothing. A move retains its source channel in the existing
+access: opening the channel, listing it, or clearing its TTL. The change
+timestamp stays inside later windows for the 120-second overlap, so every
+pass that completes in that time replays the channel's current heads, with
+deleted heads as `remove`, to every current reader of the channel. Other
+channel edits, such as a rename, replay nothing. A move retains its source channel in the existing
 revision ledger, so a reader who cannot read the destination receives a
 current revalidation result without destination metadata.
 
@@ -371,9 +375,22 @@ In the meantime the relay withholds the channel's artifacts from every read
 by those readers.
 
 A checkpoint older than 30 days returns HTTP 409 `incremental_reset` with
-`reason: "checkpoint_expired"`. Older relays also returned
-`reason: "policy_changed"` after a channel access change, so clients treat
-every reason alike.
+`reason: "checkpoint_expired"`. A checkpoint whose community access-policy
+stamp differs from the current one returns the same code with
+`reason: "policy_changed"`, without naming channels. Current relays never
+move that stamp. Older relays move it on each channel access change and
+record nothing else, so the check stays until no such relay writes channel
+settings. Clients treat every reason alike.
+
+During a rollout from such a relay, a channel deletion or access gain that a
+current relay writes moves no stamp, and an older relay reads no deletion or
+gain rows. So an older relay can complete a pass for a reader without that
+change. If that pass starts more than 120 seconds after the change, no later
+pass returns it. The reader keeps rows of a deleted channel, or misses the
+older heads of a channel it gained, until its next reset. To avoid this, let
+no current relay write channel settings while an older relay serves
+incremental reads. Otherwise, after the rollout, move the community
+access-policy stamp once: every client then runs one recovery.
 
 Recovery runs a new initial read to discover current readable records and
 bounded current-ID reads for the IDs already saved locally. These reads

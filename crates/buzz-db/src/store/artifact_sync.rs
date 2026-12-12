@@ -33,10 +33,10 @@ pub struct Candidate {
 }
 
 impl Db {
-    /// Read server time and the community's legacy access-policy stamp.
+    /// Read server time and the community's access-policy stamp.
     ///
-    /// Channel access changes no longer move the stamp. Tokens still carry it
-    /// so that an older relay accepts their checkpoints during a rollout.
+    /// This relay's channel writes do not move the stamp; an older relay's
+    /// channel access changes do, and a moved stamp resets incremental sync.
     ///
     /// Scope: [`Scope::Home`].
     pub async fn artifact_sync_boundary(

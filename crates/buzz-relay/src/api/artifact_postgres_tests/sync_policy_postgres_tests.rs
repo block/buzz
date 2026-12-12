@@ -142,3 +142,31 @@ async fn incremental_checkpoint_survives_access_gain_then_delete() {
         json!([removed(f.private), removed(f.home)])
     );
 }
+
+/// An older relay records a channel access change only by moving the
+/// community stamp, so a checkpoint from before the move still resets.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn incremental_resets_when_an_older_relay_moves_the_access_stamp() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    accept(&f, &f.revision(Uuid::new_v4(), "create", None)).await;
+    let first = incremental(&f, &f.peer, query(), None).await;
+    sqlx::query("UPDATE communities SET artifact_policy_modified_at=clock_timestamp() WHERE id=$1")
+        .bind(f.community.as_uuid())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, body) = f
+        .request_as(
+            &f.peer,
+            "/query",
+            json!([{"artifact":"incremental","query":query(),"checkpoint":first["checkpoint"]}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        json!({"code":"incremental_reset","error":"incremental_reset","reason":"policy_changed"})
+    );
+}
