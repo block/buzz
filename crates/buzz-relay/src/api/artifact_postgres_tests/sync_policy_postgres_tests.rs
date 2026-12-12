@@ -70,11 +70,9 @@ async fn incremental_access_gain_replays_existing_heads() {
                 ..Default::default()
             }
         } else {
-            let ttl = buzz_db::channel::ChannelUpdate {
-                ttl_seconds: Some(Some(3600)),
-                ..Default::default()
-            };
-            update(&f, channel, ttl).await;
+            // Start with a temporary channel so this case has no earlier loss to replay.
+            sqlx::query("UPDATE channels SET ttl_seconds=3600, ttl_deadline=now()+interval '1 hour' WHERE community_id=$1 AND id=$2")
+                .bind(f.community.as_uuid()).bind(channel).execute(&f.pool).await.unwrap();
             buzz_db::channel::ChannelUpdate {
                 ttl_seconds: Some(None),
                 ..Default::default()
