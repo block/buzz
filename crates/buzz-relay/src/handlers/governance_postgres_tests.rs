@@ -2181,3 +2181,66 @@ async fn http_governance_commands_are_admitted_like_their_reads() {
     .await;
     assert_eq!(status, 200, "the stored grant manages: {body}");
 }
+
+/// A check producer the channel made a writer has no result admitted, even
+/// as an agent whose reading owner granted it this repo: the same writer
+/// rule as every read, so PR 5 adds no role ranking of its own. Only the
+/// agent arm tells the rule apart; a direct writer is already no reader.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_writer_check_producer_is_refused_through_its_owners_grant() {
+    let (state, tenant, owner, subject, channel) = fixture_with_channel_on(state().await).await;
+    let (cid, pool) = (*tenant.community().as_uuid(), state.db.pool());
+    let agent = Keys::generate();
+    sqlx::query("INSERT INTO users (community_id,pubkey,agent_owner_pubkey) VALUES ($1,$2,$3)")
+        .bind(cid)
+        .bind(agent.public_key().to_bytes().to_vec())
+        .bind(owner.public_key().to_bytes().to_vec())
+        .execute(pool)
+        .await
+        .unwrap();
+    let repo: RepoCoordinate = subject.repo.parse().unwrap();
+    sqlx::query(
+        "INSERT INTO git_grants (community_id, grant_event_id, owner_pubkey, agent_pubkey, \
+         repo_owner, repo_id, level, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'read', clock_timestamp() - interval '20 seconds', \
+         clock_timestamp() + interval '600 seconds')",
+    )
+    .bind(cid)
+    .bind(Keys::generate().public_key().to_hex())
+    .bind(owner.public_key().to_bytes().to_vec())
+    .bind(agent.public_key().to_bytes().to_vec())
+    .bind(&repo.owner)
+    .bind(&repo.name)
+    .execute(pool)
+    .await
+    .unwrap();
+    let run = |run| {
+        Evidence {
+            body: EvidenceBody::CheckRun {
+                name: "ci".into(),
+                run,
+                status: CheckStatus::Passed,
+            },
+            ..subject.clone()
+        }
+        .builder()
+        .unwrap()
+        .sign_with_keys(&agent)
+        .unwrap()
+    };
+    // With no role of its own, the owner's grant admits the agent's result.
+    ingest_event(&state, &tenant, run(1), auth(&agent))
+        .await
+        .unwrap();
+    assert_eq!(evidence_rows(&state, &tenant).await, 1);
+    sqlx::query("INSERT INTO channel_members (community_id,channel_id,pubkey,role) VALUES ($1,$2,$3,'writer')")
+        .bind(cid)
+        .bind(channel)
+        .bind(agent.public_key().to_bytes().to_vec())
+        .execute(pool)
+        .await
+        .unwrap();
+    authority_denied(ingest_event(&state, &tenant, run(2), auth(&agent)).await);
+    assert_eq!(evidence_rows(&state, &tenant).await, 1);
+}
