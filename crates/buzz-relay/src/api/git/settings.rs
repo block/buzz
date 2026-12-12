@@ -107,7 +107,7 @@ impl DefaultBranchSnapshot {
         reader: &nostr::PublicKey,
     ) -> Result<Self, Response> {
         let picked = super::transport::read_picked(
-            &state.db,
+            state,
             tenant.community(),
             &repo,
             reader,
@@ -229,6 +229,8 @@ impl DefaultBranchSnapshot {
                         _ => Err(refusal(MANAGE_DENIED)),
                     },
                     counted: Default::default(),
+                    // A HEAD change is evaluated against no check rule.
+                    checks: Default::default(),
                     heads: Some(super::gate::Heads {
                         floor: floor.map(|e| e.id),
                         trusted: None,
@@ -411,7 +413,7 @@ async fn get_default_branch(
     // refuse until an operator reconciles the cache.
     let repo = super::land::coordinate(&owner, repo_name);
     let (digest, manifest) = super::transport::read_picked(
-        &state.db,
+        &state,
         auth.tenant.community(),
         &repo,
         &auth.caller,

@@ -36,6 +36,13 @@ use serde::{Deserialize, Serialize};
 use crate::transitions::TransitionError;
 use crate::{ActorLabel, OpaqueId};
 
+mod checks;
+
+pub use checks::{
+    CheckContext, CheckRequirement, CheckRun, CheckStatement, CheckStatus, CheckSubject, Checks,
+};
+use checks::{CheckDecision, CheckReplay};
+
 /// Land-seam schema version. Bump on any backwards-incompatible change.
 pub const LAND_SCHEMA_VERSION: u32 = 4;
 
@@ -50,6 +57,181 @@ pub enum LandVerdict {
     Allow,
     /// The update is refused.
     Deny,
+}
+
+/// A role as the spec ranks it (`Rank` in `docs/spec/GitGovernance.tla`):
+/// a channel role, a grant's level, or the floor's ceiling. Declared
+/// weakest first, so the derived order is the spec's rank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// No role.
+    None,
+    /// May read.
+    Guest,
+    /// May push where the rules let a member push.
+    Member,
+    /// May do anything the rules let an admin do.
+    Admin,
+}
+
+/// A key's stored role in a channel, as the trace carries it: a ranked
+/// role, or `writer`, which may post in the channel but not read it. A
+/// writer has no rank, so it can be a channel role only, never a grant level
+/// or a ceiling, which stay [`Role`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelRole {
+    /// Write-only: it earns no Git authority.
+    Writer,
+    /// A role in the rank order.
+    #[serde(untagged)]
+    Ranked(Role),
+}
+
+/// The authority inputs a decision read, from the snapshot it decided on.
+/// They are the raw inputs, never the role the relay credited, so the
+/// checker can compute the credited role itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Authority {
+    /// The decision was made before any authority was read (no repo row,
+    /// no channel pin, a moved repository, a refusal before the judge
+    /// loaded authority). Nothing may be allowed or shown on it.
+    Unavailable,
+    /// The authority the decision read.
+    Read {
+        /// The key and, for an agent, its recorded owner are admitted.
+        admitted: bool,
+        /// The key's own role in the repo's bound channel.
+        own_role: ChannelRole,
+        /// The recorded owner's role in that channel, or `null` if the key
+        /// is not an owned agent. Required on the wire.
+        #[serde(deserialize_with = "Option::deserialize")]
+        owner_role: Option<ChannelRole>,
+        /// The level of the live grant on the route decided, before any
+        /// cap; `none` if there is none.
+        grant_level: Role,
+        /// The floor's ceiling on delegated authority in this repo;
+        /// `admin` where it sets none.
+        cap: Role,
+    },
+}
+
+impl Authority {
+    /// The role these inputs credit, restated from `CreditedRole` and
+    /// `ViaGrant`: nothing unless admitted or to a writer, else the greater of
+    /// the own role and the grant capped by the owner's role and the ceiling,
+    /// where a writer owner caps the grant to nothing.
+    pub fn credited(&self) -> Role {
+        match *self {
+            Authority::Unavailable => Role::None,
+            Authority::Read {
+                admitted: false, ..
+            } => Role::None,
+            // A writer may not read the channel, and no grant lifts that.
+            Authority::Read {
+                own_role: ChannelRole::Writer,
+                ..
+            } => Role::None,
+            Authority::Read {
+                own_role,
+                owner_role,
+                grant_level,
+                cap,
+                ..
+            } => {
+                let rank = |r: ChannelRole| match r {
+                    ChannelRole::Writer => Role::None,
+                    ChannelRole::Ranked(r) => r,
+                };
+                let delegated =
+                    owner_role.map_or(Role::None, |o| rank(o).min(grant_level).min(cap));
+                rank(own_role).max(delegated)
+            }
+        }
+    }
+
+    fn cap(&self) -> Option<Role> {
+        match self {
+            Authority::Unavailable => None,
+            Authority::Read { cap, .. } => Some(*cap),
+        }
+    }
+}
+
+/// What a decision was asked to permit, as the gate's command facts, so
+/// the checker recovers the role it needs without the relay's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Command {
+    /// The decision was made before the command was read. Nothing may be
+    /// allowed on it.
+    Unavailable,
+    /// One ref update of a push (`Cmd` in `buzz-git-gate`).
+    Push {
+        /// The ref did not exist (`is_create`).
+        create: bool,
+        /// The update removes the ref (`is_delete`).
+        delete: bool,
+        /// The new tip descends from the old.
+        fast_forward: bool,
+        /// The ref is a branch.
+        is_branch: bool,
+        /// A floor or repository rule in force for the ref requires an
+        /// admin push (`Req::AdminPush`).
+        admin_push: bool,
+    },
+    /// A settings land (the default branch, synthetic `HEAD`), which needs
+    /// admin even when it changes nothing.
+    Settings,
+}
+
+impl Command {
+    /// The least role the command needs, restated from `baseline` and
+    /// `Req::AdminPush`; `None` when nothing may be allowed.
+    pub fn needs(&self) -> Option<Role> {
+        match *self {
+            Command::Unavailable => None,
+            Command::Settings => Some(Role::Admin),
+            Command::Push {
+                create,
+                delete,
+                fast_forward,
+                is_branch,
+                admin_push,
+            } => {
+                let member = create || (!delete && fast_forward && is_branch);
+                Some(if member && !admin_push {
+                    Role::Member
+                } else {
+                    Role::Admin
+                })
+            }
+        }
+    }
+}
+
+/// A read door (`reads::Door`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadDoor {
+    /// The repository's refs and objects.
+    Fetch,
+    /// Its governance state.
+    State,
+}
+
+/// What a read door did with its decision (`reads::Decision`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadOutcome {
+    /// The reader was shown what the door picked.
+    Shown,
+    /// The reader was shown nothing.
+    Refused,
+    /// A land moved the repository after the pick; the door picks again.
+    Moved,
 }
 
 /// Outcome of the pointer compare-and-swap.
@@ -101,11 +283,51 @@ pub enum LandAction {
         valid_until: Option<u64>,
         /// The approvals the decision counted, opaque.
         evidence: BTreeSet<OpaqueId>,
-        /// The newest trusted passing result it relied on for each required
-        /// check, opaque.
-        checks: BTreeSet<OpaqueId>,
+        /// Audit identities of the check results that the decision counted.
+        counted_checks: BTreeSet<OpaqueId>,
+        /// Inputs to check evaluation, or unavailable for an early refusal.
+        checks: Checks,
         /// Signature inputs and gate projection for this ref.
         signatures: SignatureDecision,
+        /// The authority inputs the decision read at `read_version`.
+        authority: Authority,
+        /// What the decision was asked to permit.
+        command: Command,
+    },
+    /// A check statement committed to the evidence log.
+    EvidenceAdmitted {
+        /// The statement actually admitted.
+        statement: CheckStatement,
+        /// Authority version returned by the admission's exclusive repo fence.
+        repo_version: u64,
+    },
+    /// A read door decided whether to show a repository.
+    Read {
+        /// Opaque repository label.
+        repo: OpaqueId,
+        /// The key reading.
+        actor: ActorLabel,
+        /// The door.
+        door: ReadDoor,
+        /// Version of the authority state the decision read, or `null` if it
+        /// held no repository row. Required on the wire.
+        #[serde(deserialize_with = "Option::deserialize")]
+        read_version: Option<u64>,
+        /// The authority inputs the decision read.
+        authority: Authority,
+        /// What the door did.
+        outcome: ReadOutcome,
+    },
+    /// A committed write set the repository's ceiling on delegated
+    /// authority. A repository's labels write bumps its `authority_version`,
+    /// but a floor write bumps no repository's, so versions alone cannot
+    /// show a stale ceiling; this step does. Recorded by whoever made the
+    /// write, after it committed.
+    CapSet {
+        /// Opaque repository label.
+        repo: OpaqueId,
+        /// The ceiling now in force.
+        cap: Role,
     },
     /// The relay attempted to publish a push by swapping the pointer.
     Land {
@@ -164,6 +386,9 @@ impl LandAction {
         match self {
             LandAction::CommitsVerified { .. } => "commits_verified",
             LandAction::Decide { .. } => "decide",
+            LandAction::EvidenceAdmitted { .. } => "evidence_admitted",
+            LandAction::Read { .. } => "read",
+            LandAction::CapSet { .. } => "cap_set",
             LandAction::Land { .. } => "land",
             LandAction::Receipt { .. } => "receipt",
             LandAction::PointerObserved { .. } => "pointer_observed",
@@ -289,6 +514,11 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
     let mut repo_of: BTreeMap<&OpaqueId, &OpaqueId> = BTreeMap::new();
     // repo -> what its pointer must name, once observed.
     let mut pointer: BTreeMap<&OpaqueId, BTreeMap<String, OpaqueId>> = BTreeMap::new();
+    // repo -> the ceiling the last committed cap write set.
+    let mut caps: BTreeMap<&OpaqueId, Role> = BTreeMap::new();
+
+    let mut check_replay = CheckReplay::default();
+    let mut check_decisions = Vec::new();
 
     for (i, step) in trace.iter().enumerate() {
         if step.schema_version != LAND_SCHEMA_VERSION {
@@ -324,10 +554,56 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                 verdict,
                 valid_until,
                 evidence,
+                counted_checks,
                 checks,
                 signatures,
+                authority,
+                command,
                 ..
             } => {
+                honours_cap(i, &caps, repo, authority)?;
+                if *verdict == LandVerdict::Allow
+                    && command
+                        .needs()
+                        .is_none_or(|need| authority.credited() < need)
+                {
+                    return Err(illegal(
+                        i,
+                        format!(
+                            "{git_ref} allowed on authority crediting {:?}; {command:?} needs {:?}",
+                            authority.credited(),
+                            command.needs()
+                        ),
+                    ));
+                }
+                if let Checks::Read {
+                    community,
+                    base,
+                    requirements,
+                    statements,
+                } = checks
+                {
+                    for statement in statements {
+                        check_replay.observe(i, statement)?;
+                    }
+                    let decision = CheckDecision {
+                        repo,
+                        git_ref,
+                        new_tip,
+                        read_version: *read_version,
+                        community,
+                        base,
+                        requirements,
+                        statements,
+                    };
+                    decision.verify(i, *verdict, counted_checks)?;
+                    check_decisions.push((i, decision));
+                } else if *verdict == LandVerdict::Allow || !counted_checks.is_empty() {
+                    return Err(illegal(
+                        i,
+                        format!("{git_ref} has unavailable check inputs"),
+                    ));
+                }
                 if *repo_of.entry(push).or_insert(repo) != repo {
                     return Err(illegal(
                         i,
@@ -343,7 +619,7 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                     git_ref,
                     *verdict,
                     evidence,
-                    checks,
+                    counted_checks,
                     verification.remove(&key),
                 )?;
                 let d = Decided {
@@ -352,11 +628,15 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                     valid_until: *valid_until,
                     verdict: *verdict,
                     evidence,
-                    checks,
+                    checks: counted_checks,
                     signature_receipt,
                 };
                 decided.insert(key, d);
             }
+            LandAction::EvidenceAdmitted {
+                statement,
+                repo_version,
+            } => check_replay.admit(i, *repo_version, statement)?,
             LandAction::Land {
                 push,
                 refs,
@@ -469,6 +749,42 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                     return Err(illegal(i, format!("{git_ref} has two receipts")));
                 }
             }
+            LandAction::Read {
+                repo,
+                read_version,
+                authority,
+                outcome,
+                ..
+            } => {
+                honours_cap(i, &caps, repo, authority)?;
+                let may_read = authority.credited() >= Role::Guest;
+                match outcome {
+                    ReadOutcome::Shown if !may_read || read_version.is_none() => {
+                        return Err(illegal(
+                            i,
+                            format!(
+                                "read shown on authority crediting {:?} at version {read_version:?}",
+                                authority.credited()
+                            ),
+                        ));
+                    }
+                    ReadOutcome::Refused
+                        if may_read && matches!(authority, Authority::Read { .. }) =>
+                    {
+                        return Err(TransitionError::StateMismatch {
+                            step_index: i,
+                            detail: format!(
+                                "read refused on authority crediting {:?}",
+                                authority.credited()
+                            ),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            LandAction::CapSet { repo, cap } => {
+                caps.insert(repo, *cap);
+            }
             LandAction::ImplBug { seam } => {
                 return Err(breach(&format!("{seam} exited without recording a step")));
             }
@@ -480,6 +796,12 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
             "commit verification for {git_ref} has no decision"
         )));
     }
+    // Post-commit emitters can flush out of order. Compare fenced versions
+    // once every admission in the trace is known.
+    for (i, decision) in check_decisions {
+        check_replay.verify_visible_admissions(i, &decision)?;
+    }
+
     if let Some(((_, git_ref), _)) = decided.iter().find(|(k, _)| !receipts.contains_key(*k)) {
         return Err(breach(&format!("decision for {git_ref} has no receipt")));
     }
@@ -487,6 +809,22 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
         return Err(breach(&format!("required action {missing} never appeared")));
     }
     Ok(())
+}
+
+/// A decision after a cap write must have read the ceiling that write set.
+fn honours_cap(
+    i: usize,
+    caps: &BTreeMap<&OpaqueId, Role>,
+    repo: &OpaqueId,
+    authority: &Authority,
+) -> Result<(), TransitionError> {
+    match (caps.get(repo), authority.cap()) {
+        (Some(set), Some(read)) if *set != read => Err(TransitionError::StateMismatch {
+            step_index: i,
+            detail: format!("decided on cap {read:?} after a write set it to {set:?}"),
+        }),
+        _ => Ok(()),
+    }
 }
 
 struct Decided<'a> {

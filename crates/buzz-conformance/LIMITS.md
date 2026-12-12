@@ -71,6 +71,42 @@ guard at entry — that's enforced by code review, not by the harness.
   wrong, both pass. Spec correctness is the proof obligation of
   `docs/spec/MultiTenantRelay.tla`, machine-checked by TLC.
 
+- **Git land seam: what the v2 cap rules do not see.**
+  - `cap_set` comes from the lap or test that made the write, not from
+    the production floor and labels writers. A relay path that changes a
+    ceiling with no test around it records nothing, and the checker
+    cannot tell a stale ceiling from a fresh one there.
+  - "The next request honours a lowered cap" is checked only for
+    decisions that started after the `cap_set` write committed. A decision
+    that read before the commit may report the old ceiling and is in
+    spec. The trace has no start time, so ordering comes from the order
+    in which the lap issues requests, not from the trace.
+  - `authority` and `command` are what the emitter says it read. A relay
+    that computes the right inputs and then decides with different ones
+    is caught only where the verdict contradicts the inputs. The Verus
+    proof of `decide`, not replay, covers the pure gate.
+  - The receive-pack preflight (`authorize_git_access` at member, in
+    `transport.rs` `receive_pack`) is untraced. A push it refuses ends
+    before the pack is decoded or the hook runs, and emits no `decide`, so
+    a fresh push after a cap is lowered shows only the client-visible
+    refusal. The trace cannot see a preflight that refuses wrongly. A
+    preflight that admits wrongly is caught only if that push goes on to
+    reach the land's `decide`. The final recheck under the land's own
+    snapshot is checked by the in-flight test, which lowers the cap after
+    the hook succeeds and before the land.
+  - Approvers' keys, reviewer counting and check evidence are not
+    re-derived. The checker judges only whether the pusher's authority
+    reaches the command's role.
+  - The Verus gate (`buzz-git-gate` `may_act`/`credited`) has no writer
+    role: given a writer key as `Role::None` with a grant, it would credit
+    a writer agent of a reading owner that grant where the relay credits
+    nothing. The relay never hands it that input today: every writer route
+    credits the same `None` as the grantless route, so `routes` in
+    `land.rs` drops them and the gate sees no grant. The land's legacy
+    check also refuses the push with `not a channel member`, and the trace
+    records the key as `writer`, so the checker fails an allow. The proof
+    alone does not cover it. Follow-up after PR 3.
+
 ## What turning the harness off means
 
 `Tracer = NoopTracer` (the production default) makes every emit and
@@ -123,6 +159,44 @@ The integration replay is the **next** ratchet — once the read-seam
 emitter lands on Eva's integration branch the harness will drive the
 existing e2e suite with a `JsonlTracer` per request and assert
 `check_trace` for every captured trace.
+
+## Git check evidence replay
+
+The Git land checker compares admitted check statements, effective
+requirements, decisions and committed receipts from an instrumented run.
+For a captured admission, its fenced repo version identifies which
+decisions must see it, independent of emitter order. The checker can
+start from current runs read by a decision after tracing began, but it
+cannot independently establish whether that projection is complete. A
+missing current run is detectable only if another captured fact makes
+the omission observable. Older runs stay in storage and are pruned
+from the decision read, so a bounded snapshot does not bound growth of
+the evidence log.
+
+The land checker detects a repository version change between the decision
+read and a successful pointer swap. The swap trace records the version at
+the swap, and the receipt is emitted after commit. Neither gives replay a
+reservation release observation ordered against evidence admission. An
+admission emitted between the swap and receipt can therefore represent
+either an admission during a faulty reservation or a legal admission after
+release that emitted before the receipt. The `check-admission-unfenced`
+TLC seed covers the reservation rule. Replay covers the observed version
+and snapshot mismatches.
+
+The checker takes effective requirements and the update's original inputs
+from the deciding snapshot. It does not re-derive those requirements from
+the policy documents or verify the signed event, Git graph, database
+query, or SQL isolation. It checks conflicting terminal states observed
+in admitted history. Refused attempts and event-id replays do not produce
+an admission record. The guard covers armed append paths. Scenario
+requirements cover the actions named by the scenario, and a missing
+uncaptured append outside those paths can be invisible.
+
+The receipt comparison depends on emitting the committed receipt's actual
+check IDs. The relay projects them from the committed audit entry's
+`counted` field, not from the decision it remembered. Multi-process replay
+needs admission and decision traces collected into the same input to compare
+them.
 
 
 ## Git commit signature replay

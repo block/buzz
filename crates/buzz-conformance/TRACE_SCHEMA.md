@@ -162,11 +162,155 @@ Each failure mode has a unit test in
 `crates/buzz-conformance/src/checker.rs::tests` proving the gate bites
 when you'd want it to.
 
+## Git land seam (`src/git_land.rs`, `LAND_SCHEMA_VERSION` = 4)
 
-## Git land seam
+A separate schema from the ingest seam above, replayed by
+`check_land_trace` against the row protocol of
+[`docs/spec/GitGovernanceLand.tla`](../../docs/spec/GitGovernanceLand.tla)
+and the authority rules of `CreditedRole`/`ViaGrant` in
+[`docs/spec/GitGovernance.tla`](../../docs/spec/GitGovernance.tla). One
+JSON object per line: `{"schema_version": 4, "action": {...}}`.
 
-Land steps use their own `schema_version` (**4**,
-`LAND_SCHEMA_VERSION` in `src/git_land.rs`). The signature facts cover
+| Action | Emitted by | Carries |
+|---|---|---|
+| `commits_verified` | `land.rs` `Trace::decide`, before each read decision | push, ref, one outcome per observed commit |
+| `decide` | `land.rs` `Trace::decide`, one per ref | push, repo, ref, tip, actor, `read_version`, verdict, `valid_until`, evidence, `counted_checks`, `checks`, **`authority`**, **`command`**, `signatures` |
+| `land` | `Trace::land` | refs, `cas_version`, `swapped_at`, won/lost |
+| `receipt` | `Trace::receipts`, after commit | verdict, evidence, checks, `signers`, `signatures_complete` |
+| `evidence_admitted` | the check append path, after commit | statement, `repo_version` |
+| `read` | `reads::decide` / `decide_in` | repo, actor, door (`fetch`/`state`), `read_version` (`null` = no row held), **`authority`**, outcome (`shown`/`refused`/`moved`) |
+| `cap_set` | the lap or test that wrote a floor or labels document, after commit | repo, the ceiling now in force |
+| `pointer_observed` | fixtures only | the stored refs |
+| `impl_bug` | `LandGuard` drop with no step | seam name |
+
+v2 (PR 3) adds `authority`, `command`, `read` and `cap_set`; v3 (PR 5)
+adds `evidence_admitted` and the check inputs below; v4 (PR 6) adds
+`commits_verified`, `decide.signatures` and the receipt's `signers` and
+`signatures_complete`, described under commit signatures. Every field
+is required on the wire, including the nullable ones: an emitter that
+forgets one fails to parse rather than reading as a default.
+
+`authority` is the raw input the decision read, from its own snapshot,
+never the role the relay credited:
+
+```jsonc
+{"state": "unavailable"}   // decided before authority was read
+{"state": "read", "admitted": true, "own_role": "none",
+ "owner_role": "admin",    // null: not an owned agent
+ "grant_level": "member",  // the live grant on the route decided, before any cap
+ "cap": "guest"}           // the floor's ceiling for this repo; "admin" when uncapped
+```
+
+`own_role` and `owner_role` are channel roles: `none`, `guest`, `member`,
+`admin`, or `writer`, a key that may post in the channel but not read it.
+`grant_level` and `cap` are ranked levels and never `writer`; a trace that
+says otherwise fails to parse.
+
+The checker credits `none` unless admitted, and `none` to a writer key
+whatever its grant, else `max(own_role, min(owner_role, grant_level, cap))`,
+the grant arm only for an owned agent, where a writer owner ranks as
+`none`. The own-role arm ignores the cap, so a direct member is untouched
+by it.
+
+`command` is what the decision was asked to permit, so the checker can
+recover the role it needs (`baseline` and `Req::AdminPush` in
+`buzz-git-gate`):
+
+```jsonc
+{"op": "unavailable"}      // refused before the command was read
+{"op": "push", "create": false, "delete": true, "fast_forward": false,
+ "is_branch": true, "admin_push": false}  // admin_push: an AdminPush rule governs the ref
+{"op": "settings"}         // the default-branch land: admin, even as a no-op
+```
+
+A create, or a fast-forward of a branch that is not a delete, needs
+member unless `admin_push`; everything else needs admin.
+
+### What fails
+
+- **IllegalTransition:** an `allow` whose credited role is below what its
+  `command` needs, or whose `command` or `authority` is `unavailable`; a
+  `read` shown below guest, on `unavailable` authority, or with no row
+  held; plus the v1 land rules (land without an allow, an undecided tip,
+  a receipt that differs from its decision).
+- **StateMismatch:** a `read` refused on `read` authority that credits
+  guest or more; a `decide` or `read` whose `cap` differs from the last
+  `cap_set` for its repo; a land whose `cas_version` differs from the
+  decision's `read_version` or that swapped at or after `valid_until`; a
+  pointer that moved with no won land.
+- **CoverageBreach:** an `impl_bug`, a decision with no receipt, a
+  required action kind that never appeared, or an empty trace.
+
+A floor write, which sets the `max_grant` ceilings, bumps no repository's
+`authority_version`; a repository's labels write does
+(`fence_authority_write` in `buzz-db/src/store/governance.rs`). So
+`read_version` cannot show a ceiling made stale by a floor write;
+`cap_set` is the witness that can, for either kind of write.
+
+Fixtures: `tests/fixtures/git_land_*.jsonl`, built in
+`tests/git_land_fixtures.rs` and compared byte for byte
+(`BUZZ_CONFORMANCE_UPDATE=1` to regenerate). PR 3 adds
+`git_land_cap_lowered.jsonl` (good) and `git_land_bad_{stale_cap,
+over_cap_allow,member_capped_delete}.jsonl`.
+
+### Check evidence (v3)
+
+Version 3 adds check admissions and check inputs on `decide`.
+
+- `evidence_admitted { statement, repo_version }` records a committed check
+  append. The version comes from the admission transaction's exclusive repo
+  fence. An event-id replay, a re-signed duplicate of a run's status, a
+  pending statement after a terminal, or a refusal creates no append.
+  Arm the admission guard on the check append path so a committed append
+  without an action produces `impl_bug`. A scenario expecting an append
+  also requires `evidence_admitted` when it calls the checker.
+- `statement` carries the audit sequence `seq`, producer label, check name,
+  signed subject, run, and status. The subject carries community, repository,
+  destination ref, head, base, context, and `merge_oid`. The latter is
+  required on the wire and is null outside merge context. A run encodes as
+  `{"type":"signed","run":17}` or `{"type":"legacy"}`. Signed runs range from
+  1 to 2^53−1. Status is pending, passed, or failed. Legacy rows are
+  available to snapshot reads and cannot be newly admitted.
+- `decide.checks` is required. Its `state` is `read` or `unavailable`.
+  The read variant carries the community, observed base, effective
+  `requirements`, and `statements` read under the decision fence. Each
+  requirement carries its check name, context, and required `producers`
+  array. The array may be empty. Preserve the pending and terminal rows of
+  each producer's current run. The surrounding decision has the repo, ref,
+  proposed published tip, and `read_version`. Unavailable is valid only
+  for a denial with empty credits. Evaluation with zero required checks
+  still records `read`.
+- `decide.counted_checks` identifies the results counted by audit sequence.
+  `receipt.checks` identifies what the durable receipt stored. Read each from
+  its own result. Copying either set from the other hides a receipt mismatch.
+
+A commit check binds the proposed tip. A target check also binds the
+destination ref and observed base. A merge check binds the destination
+ref, observed base, and proposed tip as the merge OID. The signed head
+is provenance in merge context. The highest signed run for each producer
+and bound subject takes precedence over older signed and legacy runs.
+For legacy history, the greatest audit sequence takes precedence.
+
+A check is met when at least one authorized producer's current run
+passed and every authorized producer whose run is present passed. A
+trusted producer with no recorded run does not block a pass. A policy
+pin narrows the authorized set before it reaches replay. A requirement
+with an empty set is unmet. Replay compares the computed credits with
+the recorded set and rejects an allow with any unmet requirement.
+
+Admission and decision actions may emit out of order. Replay compares
+`repo_version` with `read_version` for the same repo and community. A
+matching admission visible at that version must appear in the decision
+snapshot, unless the snapshot carries a higher run for that producer
+and bound subject. An admission after that version cannot appear.
+When two actions describe the same audit identity, they must carry the
+same statement. Missing current rows, future rows, and identity changes
+are state mismatches. Conflicting terminals, extra rows from idempotent
+submissions, and incorrect credits are illegal transitions.
+
+### Commit signatures (v4)
+
+Version 4 adds commit signature facts. They cover
 each ref's gained commits (`new ^old`), including all reachable commits
 when a ref is created. The relay budgets 10,000 commit entries per ref
 and 50,000 across the push's per-ref walks. A later ref whose gained

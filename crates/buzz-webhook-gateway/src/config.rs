@@ -1,4 +1,5 @@
 //! Process configuration, read from `BUZZ_WEBHOOK_*` environment variables.
+use axum::http::uri::Authority;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nostr::Keys;
 use std::{collections::HashMap, net::SocketAddr, num::NonZeroU16};
@@ -32,6 +33,8 @@ pub struct Config {
     pub signer_url: Option<nostr::Url>,
     /// Request a fresh NIP-FI assertion for each remote-signer WebSocket session.
     pub signer_assertions: bool,
+    /// Optional private TCP address for custody-backed relay WebSockets.
+    pub relay_ws_connect_addr: Option<Authority>,
     /// Keys that seal provider secrets at rest; the first entry seals new secrets.
     pub secret_keyring: Vec<KeyConfig>,
     /// `https` in production; `http` only for local development.
@@ -139,6 +142,21 @@ impl Config {
             Some("false") => false,
             _ => return Err(ConfigError::Invalid("BUZZ_WEBHOOK_SIGNER_ASSERTIONS")),
         };
+        let relay_ws_connect_addr = env
+            .get("BUZZ_WEBHOOK_RELAY_WS_CONNECT_ADDR")
+            .map(|value| {
+                let invalid = || ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_WS_CONNECT_ADDR");
+                let addr = value.parse::<Authority>().map_err(|_| invalid())?;
+                if addr.port_u16().unwrap_or(0) == 0
+                    || addr.host().is_empty()
+                    || value.contains('@')
+                    || signer_url.is_none()
+                {
+                    return Err(invalid());
+                }
+                Ok(addr)
+            })
+            .transpose()?;
         let secret_keyring = parse_keyring(
             req(env, "BUZZ_WEBHOOK_SECRET_KEYRING")?,
             "BUZZ_WEBHOOK_SECRET_KEYRING",
@@ -195,6 +213,7 @@ impl Config {
             signing_keys,
             signer_url,
             signer_assertions,
+            relay_ws_connect_addr,
             secret_keyring,
             relay_scheme,
             relay_auth_scheme,
@@ -337,6 +356,7 @@ mod tests {
         assert_eq!(c.listen_addr.port(), 8080);
         assert_eq!(c.private_addr.to_string(), "0.0.0.0:8081");
         assert_eq!(c.relay_scheme, RelayScheme::Https);
+        assert!(c.relay_ws_connect_addr.is_none());
         assert_eq!(c.public_scheme, RelayScheme::Https);
         assert_eq!(c.public_host, None);
         assert_eq!(c.max_body_bytes, 1 << 20);
@@ -398,6 +418,41 @@ mod tests {
             Config::from_map(&env).unwrap().public_host.as_deref(),
             Some("hooks.example.org")
         );
+    }
+
+    #[test]
+    fn relay_websocket_address_requires_a_host_port_and_remote_signer() {
+        let key = "BUZZ_WEBHOOK_RELAY_WS_CONNECT_ADDR";
+        let mut env = base();
+        env.insert(key.into(), "relay.example.org:80".into());
+        assert_eq!(
+            Config::from_map(&env).unwrap_err(),
+            ConfigError::Invalid(key)
+        );
+        env.insert(
+            "BUZZ_WEBHOOK_SIGNER_URL".into(),
+            "https://custody.example.org".into(),
+        );
+        assert_eq!(
+            Config::from_map(&env)
+                .unwrap()
+                .relay_ws_connect_addr
+                .unwrap()
+                .as_str(),
+            "relay.example.org:80"
+        );
+        for addr in [
+            "relay.example.org",
+            "https://relay.example.org:80",
+            "relay.example.org:0",
+            "user@relay.example.org:80",
+        ] {
+            env.insert(key.into(), addr.into());
+            assert_eq!(
+                Config::from_map(&env).unwrap_err(),
+                ConfigError::Invalid(key)
+            );
+        }
     }
 
     #[test]

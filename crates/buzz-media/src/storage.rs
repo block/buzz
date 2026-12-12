@@ -94,6 +94,9 @@ pub struct MediaStorage {
     bucket: Box<Bucket>,
 }
 
+#[path = "storage_checked_delete.rs"]
+mod checked_delete;
+
 impl MediaStorage {
     /// Create a new storage client from config.
     ///

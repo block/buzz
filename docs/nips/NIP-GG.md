@@ -106,15 +106,17 @@ differs. `absent` never recreates a document that was created once.
 For a community document, an agent and its recorded owner must both be
 community admins. For `rules` and the current-channel check on `bind`, an
 agent may administer the channel directly or use a live `manage` grant
-(`kind:9062`) from an owner who administers that channel. For `bind`, the
-signer must also administer the destination in their own right. An expired
-grant can no longer authorize an edit. The accepted document stays in force.
+(`kind:9062`) from an owner who administers that channel, provided no
+delegation cap in `floor` lowers the repository's ceiling below `manage`.
+For `bind`, the signer must also administer the destination in their own
+right. An expired grant can no longer authorize an edit. The accepted
+document stays in force.
 
 ```jsonc
 // floor: community-wide requirements, label schema and the grant lifetime cap
 {"version":1,"body":{"type":"floor",
   "rules":[<rule>],
-  "labels":{"<label>":{"values":["<value>"],"default":"<value>"|null}},
+  "labels":{"<label>":{"values":["<value>"],"default":"<value>"|null,"max_grant":{"<value>":"read"|"push"|"manage"}}},
   "max_grant_seconds":3600}}
 
 // trusted: which keys may report each named check
@@ -144,7 +146,7 @@ requirement must then pass:
 | `{"type":"no_delete"}` | Deletion is refused |
 | `{"type":"review","count":N,"group":null}` | N distinct human approvals (1-128) |
 | `{"type":"fresh_target","required":true\|false}` | Whether approvals must have seen the current tip. Strict when absent; at most one per rule |
-| `{"type":"check","name":"<check>"}` | The newest result from a trusted producer of that check passed |
+| `{"type":"check","name":"<check>","context":"commit\|target\|merge","producer":"<key>"}` | A current run of that check passed, from the producers below. `context` defaults to `commit`; `producer` is optional |
 | `{"type":"codeowners"}` | Reserved |
 | `{"type":"signed_commits"}` | Every commit the update brings to the ref carries a valid [NIP-GS](NIP-GS.md) signature, by any key |
 
@@ -152,7 +154,12 @@ Limits: at most 128 rules, each with 1-32 patterns and 1-32 requirements,
 and unique `id`s. `labels` on a rule selects repositories by label and is
 allowed only in `floor`, where every value it names must be in the floor's
 schema. A floor has at most 128 label definitions with 1-128 values each,
-and `default` must be one of them. `max_grant_seconds` is 1 to 31,536,000.
+`default` must be one of them, and optional `max_grant` maps label values in
+`values` to a grant level (`read`, `push` or `manage`); omitting `max_grant`
+or leaving it empty sets no cap and preserves legacy floor bytes. When a
+repository's effective labels (its `labels:<repo>` head, or the floor's
+defaults when absent) match more than one `max_grant` entry, the lowest
+level applies. `max_grant_seconds` is 1 to 31,536,000.
 `trusted` names at most 128 checks with 1-128 keys each. A `labels` document
 has at most 128 entries, and the relay MUST reject a value outside the
 floor's schema.
@@ -237,22 +244,52 @@ A signed statement about one exact change: an approval, or a check result.
 ```
 
 `ref` is an exact ref, with no `*`. `head` and `base` are commit IDs of the
-same length, 40 or 64 lowercase hex. The body is one of these:
+same length, 40 or 64 lowercase hex. An approval is version 1:
 
 - `{"type":"approval","approved":true|false}`. `false` withdraws this
   signer's approval of the subject.
-- `{"type":"check","name":"<check>","passed":true|false}`. `false`
-  supersedes an earlier pass from this signer.
+
+A check result is version 2 and names one run of the check:
+
+- `{"type":"check_run","name":"<check>","run":N,"status":"pending|passed|failed"}`.
+  `run` is the producer's own sequence for this check and subject, 1 to
+  2^53−1; a higher run supersedes a lower one. A terminal status is final
+  for its run.
+
+A version 2 event also carries `["context","commit|target|merge"]`, and
+exactly in `merge` context `["merge","<merge commit ID>"]`, with the same
+length as `head`. A check result's `head` and `merge` are never all zeros;
+`base` is all zeros when the update creates the ref. The context says which fields the result binds, and only
+those are judged when the change lands:
+
+| Context | Binds | Signed provenance only |
+|---------|-------|------------------------|
+| `commit` | `head` | `ref`, `base` |
+| `target` | `head`, `ref`, `base` | |
+| `merge` | `merge`, `ref`, `base` | `head` |
+
+A version 1 `check` body (`{"type":"check","name":...,"passed":...}`) is no
+longer accepted. A relay that stored such results before reads each as a
+`commit` result in a run of its own, ordered by when it was accepted and
+older than any version 2 run.
 
 Evidence carries no claim about the signer's role or trust. The relay
-decides when the change lands: an approval counts only from an eligible
-human reviewer, and a check result only from a key the current `trusted`
-document lists for that name. An approval counts only while it is the
-signer's newest statement for the same ref, head and base. A check result
-counts for its head on any ref and base in the repository, while it is the
-newest result for that name from a trusted producer. The signer must be able
-to read the repository. Accepted evidence is private audit data and is never
-served as an event.
+decides when the change lands. An approval counts only from an eligible
+human reviewer, and only while it is the signer's newest statement for the
+same ref, head and base. For check results, the relay keeps one current run
+per producer, check and bound subject: the highest it has accepted, never
+the newest to arrive. A run passed when it has a `passed` statement. A
+`check` requirement's producers are the keys the current `trusted` document
+lists for the name, narrowed to `producer` when the rule names one. It is
+met when some producer's current run passed and no producer's current run is
+pending or failed. With a `producer`, no other key can satisfy or block it.
+A requirement with no producer is unmet.
+
+The relay accepts a lower run's statements as history; they never count. A
+statement that repeats a run's status, or a `pending` after its terminal
+status, is accepted and changes nothing. A terminal status that contradicts
+the run's is refused. The signer must be able to read the repository.
+Accepted evidence is private audit data and is never served as an event.
 
 ## Git grant command (`kind:9062`)
 
@@ -284,20 +321,25 @@ below it.
 
 - **Grant**: the signer MUST be the agent's recorded NIP-OA owner, MUST NOT
   be the agent, and MUST be admitted to the community and not itself an
-  agent. For one repository, the signer's channel role must cover `level`.
-  `guest` and above covers `read`, `member` and `bot` cover `push`, and
-  `owner` and `admin` cover `manage`. Under a floor, `expires_at` is required
-  and must fall within `max_grant_seconds`. A grant already expired is
-  rejected.
+  agent. For one repository, the signer's channel role must cover `level`,
+  and if `floor` sets a delegation ceiling for the repository's effective
+  labels below `level`, the relay MUST reject the grant. Wildcard (`*`)
+  grants are not checked against label caps at admission and are capped per
+  repository at use. `guest` and above covers `read`, `member` and `bot`
+  cover `push`, and `owner` and `admin` cover `manage`. Under a floor,
+  `expires_at` is required and must fall within `max_grant_seconds`. A grant
+  already expired is rejected.
 - **Revoke**: the issuer may always revoke its own grant. Otherwise the
   signer must not be an agent, and must be an admin of the repository's
   channel or, for `*`, a community admin. `repo` must match the grant's scope, and a grant is
   revoked once.
 
 A grant is a ceiling. At each use the relay caps it by the owner's current
-role in the repository's channel and re-reads the floor's lifetime cap, so a
-role change, a ban or a tighter cap takes effect without a revoke. Live
-grants for a repository can be listed through the bridge:
+role in the repository's channel and by the repository's current floor
+delegation ceiling, and re-reads the floor's lifetime cap, so a role change,
+a ban, a label change or a tighter cap takes effect without a revoke. Direct
+channel membership is unaffected by delegation caps. Live grants for a
+repository can be listed through the bridge:
 
 ```jsonc
 // request

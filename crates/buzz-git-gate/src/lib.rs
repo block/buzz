@@ -3,7 +3,7 @@
 //!
 //! `decide` is the relay's evaluator for one push: the role it credits each
 //! key with, the rules in force for each ref, the approvals it counts and the
-//! newest trusted check. Its `ensures` clause states that it allows a push
+//! current run of each trusted check. Its `ensures` clause states that it allows a push
 //! exactly when `lands_ok` holds, and `lands_ok` restates
 //! `LandsUnderCurrentAuthority` from `docs/spec/GitGovernance.tla` directly,
 //! without the evaluator's structure. Both directions are proved, so the
@@ -16,7 +16,8 @@
 //!
 //! The caller resolves every input from the state in force at the decision:
 //! roles from the repo's bound channel only, the owner's current standing,
-//! the level of a live grant, the floor for the repo's protected labels, the repo's rules,
+//! the level of a live grant, the floor's ceiling on delegated authority in
+//! the repo, the floor for the repo's protected labels, the repo's rules,
 //! approvals and check results, and code owners from the ref being changed.
 //! A fact the input has no field for cannot affect the verdict; that is how
 //! announcing a repo or owning its announcer is kept from granting anything.
@@ -59,6 +60,10 @@ pub struct KeyFacts {
     /// owner for this repo (read: guest, push: member, manage: admin), or
     /// none.
     pub grant: Role,
+    /// The highest role the floor lets a grant credit in this repo; `Admin`
+    /// where it sets no ceiling. It bounds the grant route only, never the
+    /// key's own role.
+    pub ceiling: Role,
     /// The key is trusted to report some check.
     pub check_key: bool,
 }
@@ -69,20 +74,42 @@ pub enum Req { AdminPush, NoForce, NoDelete, Review, FreshTarget, Check, CodeOwn
 #[derive(Clone, Copy, Debug)]
 pub enum Scope { All, Label(u64) }
 
-/// A rule naming a ref. `n` is the approvals a review needs; `check` names
-/// the check a check rule needs. `Unknown` is any requirement this relay
-/// does not implement.
+/// What a check result binds: the commit; the commit at this ref and
+/// target tip; or the published merge at this ref and target tip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Context { Commit, Target, Merge }
+
+/// A run's status as its producer signed it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status { Pending, Passed, Failed }
+
+/// The `pin` of a check rule that names no producer.
+pub const NO_PIN: u64 = 0;
+
+/// A rule naming a ref. `n` is the approvals a review needs. A check rule
+/// needs `check` in `context`, from `pin` alone unless it is `NO_PIN`.
+/// `Unknown` is any requirement this relay does not implement.
 #[derive(Clone, Copy, Debug)]
-pub struct Rule { pub req: Req, pub git_ref: u64, pub scope: Scope, pub n: u64, pub check: u64 }
+pub struct Rule {
+    pub req: Req, pub git_ref: u64, pub scope: Scope, pub n: u64,
+    pub check: u64, pub context: Context, pub pin: u64,
+}
 
 /// A review: the repo, ref and commit it approves, and the ref's tip when
 /// it was given.
 #[derive(Clone, Copy, Debug)]
 pub struct Approval { pub by: KeyFacts, pub repo: u64, pub git_ref: u64, pub head: u64, pub base: u64 }
 
-/// A check result. `seq` orders results; a later one supersedes.
+/// A statement about one run of a check, with the subject it signed.
+/// Runs are ordered by `(signed, run)`: any signed run is newer than any
+/// legacy one, whose `run` is its audit sequence. `merge` is `NO_COMMIT`
+/// outside merge context.
 #[derive(Clone, Copy, Debug)]
-pub struct Post { pub by: u64, pub check: u64, pub head: u64, pub pass: bool, pub seq: u64 }
+pub struct Post {
+    pub by: u64, pub check: u64, pub context: Context,
+    pub git_ref: u64, pub head: u64, pub base: u64, pub merge: u64,
+    pub signed: bool, pub run: u64, pub status: Status,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Reporter { pub check: u64, pub key: u64 }
@@ -155,12 +182,13 @@ pub struct Input {
 
 /// k may act at level n now: through its own role in the bound channel, or,
 /// for an agent, through a live grant at level n from an owner who may act
-/// at level n himself. An agent whose owner is not admitted may do nothing.
+/// at level n himself, within the floor's ceiling. An agent whose owner is
+/// not admitted may do nothing.
 pub open spec fn may_act(k: KeyFacts, n: Role) -> bool {
     k.admitted && match k.who {
         Who::Person => rank(k.role) >= rank(n),
         Who::Agent(o) => o.admitted && (rank(k.role) >= rank(n)
-            || (rank(k.grant) >= rank(n) && rank(o.role) >= rank(n))),
+            || (rank(k.grant) >= rank(n) && rank(o.role) >= rank(n) && rank(k.ceiling) >= rank(n))),
     }
 }
 
@@ -220,33 +248,62 @@ pub open spec fn trusted_for(i: Input, check: u64, key: u64) -> bool {
     exists|j: int| 0 <= j < i.trusted.len() && i.trusted[j].check == check && i.trusted[j].key == key
 }
 
-pub open spec fn trusted_result(i: Input, check: u64, head: u64, q: Post) -> bool {
-    q.check == check && q.head == head && trusted_for(i, check, q.by)
+/// q may report for x: a key the trusted document lists for the check,
+/// and the rule's pinned key if it names one.
+pub open spec fn producer_for(i: Input, x: Rule, k: u64) -> bool {
+    trusted_for(i, x.check, k) && (x.pin == NO_PIN || x.pin == k)
 }
 
-/// A trusted reporter's newest result for exactly this commit is a pass.
-pub open spec fn latest_trusted_pass(i: Input, check: u64, head: u64) -> bool {
-    exists|j: int| 0 <= j < i.posts.len() && trusted_result(i, check, head, i.posts[j]) && i.posts[j].pass
-        && forall|k: int| 0 <= k < i.posts.len() && k != j && trusted_result(i, check, head, i.posts[k])
-               ==> i.posts[k].seq < i.posts[j].seq
+/// q is a result for x about exactly this change, in the fields its
+/// context binds.
+pub open spec fn bears_on(i: Input, x: Rule, c: Cmd, q: Post) -> bool {
+    q.check == x.check && q.context == x.context && producer_for(i, x, q.by)
+    && match x.context {
+        Context::Commit => q.head == c.new,
+        Context::Target => q.head == c.new && q.git_ref == c.git_ref && q.base == c.old,
+        Context::Merge => q.merge == c.new && q.git_ref == c.git_ref && q.base == c.old,
+    }
 }
 
-/// Some rule in force for the ref requires check n.
-pub open spec fn requires_check(i: Input, c: Cmd, n: u64) -> bool {
-    (exists|j: int| 0 <= j < i.floor.len() && floor_governs(i, c, i.floor[j])
-        && i.floor[j].req == Req::Check && i.floor[j].check == n)
-    || (exists|j: int| 0 <= j < i.repo_rules.len() && i.repo_rules[j].git_ref == c.git_ref
-           && i.repo_rules[j].req == Req::Check && i.repo_rules[j].check == n)
+pub open spec fn later_run(a: Post, b: Post) -> bool {
+    (a.signed && !b.signed) || (a.signed == b.signed && a.run > b.run)
 }
 
-/// Post j is a pass that a check rule in force for the change relies on:
-/// the newest trusted result for its check on the change's new commit.
+/// q belongs to its producer's current run for x: no result from the same
+/// producer about the same change names a later run.
+pub open spec fn current(i: Input, x: Rule, c: Cmd, q: Post) -> bool {
+    bears_on(i, x, c, q)
+    && forall|k: int| 0 <= k < i.posts.len() && bears_on(i, x, c, i.posts[k]) && i.posts[k].by == q.by
+           ==> !later_run(i.posts[k], q)
+}
+
+/// Producer k's current run for x has a statement with status s.
+pub open spec fn run_says(i: Input, x: Rule, c: Cmd, k: u64, s: Status) -> bool {
+    exists|j: int| 0 <= j < i.posts.len() && current(i, x, c, i.posts[j])
+                   && i.posts[j].by == k && i.posts[j].status == s
+}
+
+/// Some producer's current run passed, every producer with a current run
+/// passed it, and none failed it.
+pub open spec fn check_met(i: Input, x: Rule, c: Cmd) -> bool {
+    (exists|j: int| 0 <= j < i.posts.len() && current(i, x, c, i.posts[j])
+                    && i.posts[j].status == Status::Passed)
+    && forall|j: int| 0 <= j < i.posts.len() && current(i, x, c, i.posts[j])
+           ==> i.posts[j].status != Status::Failed && run_says(i, x, c, i.posts[j].by, Status::Passed)
+}
+
+/// q is a passed statement of a current run for x that did not also fail.
+pub open spec fn result_credited(i: Input, x: Rule, c: Cmd, q: Post) -> bool {
+    current(i, x, c, q) && q.status == Status::Passed && !run_says(i, x, c, q.by, Status::Failed)
+}
+
+/// Post j is a passed current result some check rule in force for the ref
+/// relies on, whether or not the rule is met as a whole.
 pub open spec fn relied_on(i: Input, c: Cmd, j: int) -> bool {
-    requires_check(i, c, i.posts[j].check)
-    && trusted_result(i, i.posts[j].check, c.new, i.posts[j]) && i.posts[j].pass
-    && forall|k: int| 0 <= k < i.posts.len() && k != j
-           && trusted_result(i, i.posts[j].check, c.new, i.posts[k])
-           ==> i.posts[k].seq < i.posts[j].seq
+    (exists|r: int| 0 <= r < i.floor.len() && floor_governs(i, c, i.floor[r])
+        && i.floor[r].req == Req::Check && result_credited(i, i.floor[r], c, i.posts[j]))
+    || (exists|r: int| 0 <= r < i.repo_rules.len() && i.repo_rules[r].git_ref == c.git_ref
+           && i.repo_rules[r].req == Req::Check && result_credited(i, i.repo_rules[r], c, i.posts[j]))
 }
 
 pub open spec fn is_create(c: Cmd) -> bool { c.old == NO_COMMIT }
@@ -265,7 +322,7 @@ pub open spec fn satisfied(i: Input, c: Cmd, x: Rule) -> bool {
         Req::NoDelete => !is_delete(c),
         Req::Review => reviewers(i, c, i.approvals.len() as int) >= x.n,
         Req::FreshTarget => true,
-        Req::Check => latest_trusted_pass(i, x.check, c.new),
+        Req::Check => check_met(i, x, c),
         Req::CodeOwners => c.owners.len() == 0
             || exists|j: int| 0 <= j < i.approvals.len() && reviews(i, c, i.approvals[j])
                    && (exists|k: int| 0 <= k < c.owners.len() && c.owners[k] == i.approvals[j].by.key),
@@ -305,7 +362,8 @@ fn greater(a: Role, b: Role) -> (out: Role)
 }
 
 /// The role the relay credits k with: the greater of its own channel role
-/// and, for an agent, its grant's level capped by its owner's role.
+/// and, for an agent, its grant's level capped by its owner's role and the
+/// floor's ceiling.
 fn credited(k: KeyFacts) -> (out: Role)
     ensures forall|n: Role| n != Role::None ==> (rank(out) >= rank(n) <==> may_act(k, n)),
 {
@@ -313,7 +371,7 @@ fn credited(k: KeyFacts) -> (out: Role)
     match k.who {
         Who::Person => k.role,
         Who::Agent(o) => {
-            if !o.admitted { Role::None } else { greater(k.role, lesser(k.grant, o.role)) }
+            if !o.admitted { Role::None } else { greater(k.role, lesser(lesser(k.grant, o.role), k.ceiling)) }
         }
     }
 }
@@ -486,46 +544,106 @@ fn is_trusted(i: &Input, check: u64, key: u64) -> (out: bool)
     false
 }
 
-fn trusted_post(i: &Input, check: u64, head: u64, q: Post) -> (out: bool)
-    ensures out == trusted_result(*i, check, head, q),
+fn is_status(a: Status, b: Status) -> (out: bool)
+    ensures out == (a == b),
 {
-    q.check == check && q.head == head && is_trusted(i, check, q.by)
+    match a {
+        Status::Pending => matches!(b, Status::Pending),
+        Status::Passed => matches!(b, Status::Passed),
+        Status::Failed => matches!(b, Status::Failed),
+    }
 }
 
-/// No other trusted result for this check and commit is as new as post j.
-fn newest(i: &Input, check: u64, head: u64, j: usize) -> (out: bool)
-    requires j < i.posts.len(),
-    ensures out == forall|k: int| 0 <= k < i.posts.len() && k != j && trusted_result(*i, check, head, i.posts[k])
-                       ==> i.posts[k].seq < i.posts[j as int].seq,
+fn is_context(a: Context, b: Context) -> (out: bool)
+    ensures out == (a == b),
 {
+    match a {
+        Context::Commit => matches!(b, Context::Commit),
+        Context::Target => matches!(b, Context::Target),
+        Context::Merge => matches!(b, Context::Merge),
+    }
+}
+
+fn bears(i: &Input, x: Rule, c: &Cmd, q: Post) -> (out: bool)
+    ensures out == bears_on(*i, x, *c, q),
+{
+    q.check == x.check && is_context(q.context, x.context)
+    && is_trusted(i, x.check, q.by) && (x.pin == NO_PIN || x.pin == q.by)
+    && match x.context {
+        Context::Commit => q.head == c.new,
+        Context::Target => q.head == c.new && q.git_ref == c.git_ref && q.base == c.old,
+        Context::Merge => q.merge == c.new && q.git_ref == c.git_ref && q.base == c.old,
+    }
+}
+
+fn is_current(i: &Input, x: Rule, c: &Cmd, q: Post) -> (out: bool)
+    ensures out == current(*i, x, *c, q),
+{
+    if !bears(i, x, c, q) { return false; }
     let mut k: usize = 0;
     while k < i.posts.len()
-        invariant k <= i.posts.len(), j < i.posts.len(),
-            forall|m: int| 0 <= m < k && m != j && trusted_result(*i, check, head, i.posts[m])
-                ==> i.posts[m].seq < i.posts[j as int].seq,
+        invariant k <= i.posts.len(), bears_on(*i, x, *c, q),
+            forall|m: int| 0 <= m < k && bears_on(*i, x, *c, i.posts[m]) && i.posts[m].by == q.by
+                ==> !later_run(i.posts[m], q),
         decreases i.posts.len() - k,
     {
-        if k != j && trusted_post(i, check, head, i.posts[k]) && i.posts[k].seq >= i.posts[j].seq { return false; }
+        let p = i.posts[k];
+        if p.by == q.by && bears(i, x, c, p)
+            && ((p.signed && !q.signed) || (p.signed == q.signed && p.run > q.run)) {
+            return false;
+        }
         k += 1;
     }
     true
 }
 
-fn check_passes(i: &Input, check: u64, head: u64) -> (out: bool)
-    ensures out == latest_trusted_pass(*i, check, head),
+fn says(i: &Input, x: Rule, c: &Cmd, k: u64, s: Status) -> (out: bool)
+    ensures out == run_says(*i, x, *c, k, s),
 {
     let mut j: usize = 0;
     while j < i.posts.len()
         invariant j <= i.posts.len(),
-            forall|m: int| 0 <= m < j ==> !(trusted_result(*i, check, head, i.posts[m]) && i.posts[m].pass
-                && forall|k: int| 0 <= k < i.posts.len() && k != m && trusted_result(*i, check, head, i.posts[k])
-                       ==> i.posts[k].seq < i.posts[m].seq),
+            forall|m: int| 0 <= m < j ==> !(current(*i, x, *c, i.posts[m])
+                && i.posts[m].by == k && i.posts[m].status == s),
         decreases i.posts.len() - j,
     {
-        if trusted_post(i, check, head, i.posts[j]) && i.posts[j].pass && newest(i, check, head, j) { return true; }
+        let q = i.posts[j];
+        if q.by == k && is_status(q.status, s) && is_current(i, x, c, q) { return true; }
         j += 1;
     }
     false
+}
+
+fn check_holds(i: &Input, x: Rule, c: &Cmd) -> (out: bool)
+    ensures out == check_met(*i, x, *c),
+{
+    let mut passed = false;
+    let mut j: usize = 0;
+    while j < i.posts.len()
+        invariant j <= i.posts.len(),
+            passed == exists|m: int| 0 <= m < j && current(*i, x, *c, i.posts[m])
+                                     && i.posts[m].status == Status::Passed,
+            forall|m: int| 0 <= m < j && current(*i, x, *c, i.posts[m])
+                ==> i.posts[m].status != Status::Failed
+                    && run_says(*i, x, *c, i.posts[m].by, Status::Passed),
+        decreases i.posts.len() - j,
+    {
+        let q = i.posts[j];
+        if is_current(i, x, c, q) {
+            if is_status(q.status, Status::Failed) || !says(i, x, c, q.by, Status::Passed) {
+                return false;
+            }
+            if is_status(q.status, Status::Passed) { passed = true; }
+        }
+        j += 1;
+    }
+    passed
+}
+
+fn credits(i: &Input, x: Rule, c: &Cmd, q: Post) -> (out: bool)
+    ensures out == result_credited(*i, x, *c, q),
+{
+    is_status(q.status, Status::Passed) && is_current(i, x, c, q) && !says(i, x, c, q.by, Status::Failed)
 }
 
 fn meets(i: &Input, c: &Cmd, x: Rule, fresh: bool) -> (out: bool)
@@ -540,7 +658,7 @@ fn meets(i: &Input, c: &Cmd, x: Rule, fresh: bool) -> (out: bool)
         Req::NoDelete => !delete,
         Req::Review => count_reviewers(i, c, fresh) >= x.n,
         Req::FreshTarget => true,
-        Req::Check => check_passes(i, x.check, c.new),
+        Req::Check => check_holds(i, x, c),
         Req::CodeOwners => c.owners.is_empty() || owner_reviewed(i, c, fresh),
         Req::SignedCommits => matches!(c.signatures, Signatures::AllSigned),
         Req::Unknown => false,
@@ -593,37 +711,6 @@ pub fn ref_ok(i: &Input, c: &Cmd) -> (out: bool)
     c.old == c.current && holds(i.pusher, need) && rules_hold(i, c)
 }
 
-fn requires(i: &Input, c: &Cmd, n: u64) -> (out: bool)
-    ensures out == requires_check(*i, *c, n),
-{
-    let mut j: usize = 0;
-    while j < i.floor.len()
-        invariant j <= i.floor.len(),
-            forall|k: int| 0 <= k < j ==> !(floor_governs(*i, *c, i.floor[k])
-                && i.floor[k].req == Req::Check && i.floor[k].check == n),
-        decreases i.floor.len() - j,
-    {
-        if floor_on(i, c, i.floor[j]) && matches!(i.floor[j].req, Req::Check) && i.floor[j].check == n {
-            return true;
-        }
-        j += 1;
-    }
-    let mut j: usize = 0;
-    while j < i.repo_rules.len()
-        invariant j <= i.repo_rules.len(),
-            forall|k: int| 0 <= k < i.floor.len() ==> !(floor_governs(*i, *c, i.floor[k])
-                && i.floor[k].req == Req::Check && i.floor[k].check == n),
-            forall|k: int| 0 <= k < j ==> !(i.repo_rules[k].git_ref == c.git_ref
-                && i.repo_rules[k].req == Req::Check && i.repo_rules[k].check == n),
-        decreases i.repo_rules.len() - j,
-    {
-        let x = i.repo_rules[j];
-        if x.git_ref == c.git_ref && matches!(x.req, Req::Check) && x.check == n { return true; }
-        j += 1;
-    }
-    false
-}
-
 /// Whether approval j fills a human slot for the change: what its receipt
 /// records as counted.
 pub fn credits_approval(i: &Input, c: &Cmd, j: usize) -> (out: bool)
@@ -640,8 +727,31 @@ pub fn credits_post(i: &Input, c: &Cmd, j: usize) -> (out: bool)
     ensures out == relied_on(*i, *c, j as int),
 {
     let q = i.posts[j];
-    requires(i, c, q.check) && trusted_post(i, q.check, c.new, q) && q.pass
-        && newest(i, q.check, c.new, j)
+    let mut r: usize = 0;
+    while r < i.floor.len()
+        invariant r <= i.floor.len(), j < i.posts.len(), q == i.posts[j as int],
+            forall|m: int| 0 <= m < r ==> !(floor_governs(*i, *c, i.floor[m])
+                && i.floor[m].req == Req::Check && result_credited(*i, i.floor[m], *c, q)),
+        decreases i.floor.len() - r,
+    {
+        let x = i.floor[r];
+        if floor_on(i, c, x) && matches!(x.req, Req::Check) && credits(i, x, c, q) { return true; }
+        r += 1;
+    }
+    let mut r: usize = 0;
+    while r < i.repo_rules.len()
+        invariant r <= i.repo_rules.len(), j < i.posts.len(), q == i.posts[j as int],
+            forall|m: int| 0 <= m < i.floor.len() ==> !(floor_governs(*i, *c, i.floor[m])
+                && i.floor[m].req == Req::Check && result_credited(*i, i.floor[m], *c, q)),
+            forall|m: int| 0 <= m < r ==> !(i.repo_rules[m].git_ref == c.git_ref
+                && i.repo_rules[m].req == Req::Check && result_credited(*i, i.repo_rules[m], *c, q)),
+        decreases i.repo_rules.len() - r,
+    {
+        let x = i.repo_rules[r];
+        if x.git_ref == c.git_ref && matches!(x.req, Req::Check) && credits(i, x, c, q) { return true; }
+        r += 1;
+    }
+    false
 }
 
 /// The decision for a whole push: every ref change, or none.

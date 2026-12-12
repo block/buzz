@@ -238,3 +238,98 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
         .unwrap();
     assert_eq!(retry.items, 0);
 }
+
+/// A home note reports no channel in the preview's thread repairs, whether
+/// its row stores NULL (older rows) or the home id (newer rows).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn preview_reports_home_notes_without_a_channel() {
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .unwrap();
+    let db = Db::from_pool(pool.clone());
+    let community = db
+        .ensure_configured_community(Scope::Fleet, "content-home-channel.example")
+        .await
+        .unwrap()
+        .id;
+    let alice = Keys::generate();
+    db.ensure_user(Scope::Home(community), alice.public_key().as_bytes())
+        .await
+        .unwrap();
+    let channel = db
+        .create_channel(
+            Scope::Home(community),
+            "content-home-channel",
+            ChannelType::Stream,
+            ChannelVisibility::Private,
+            None,
+            alice.public_key().as_bytes(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let note = |content: &str, at: u64, tags: Vec<Tag>| {
+        EventBuilder::new(Kind::Custom(1), content)
+            .tags(tags)
+            .custom_created_at(Timestamp::from(at))
+            .sign_with_keys(&alice)
+            .unwrap()
+    };
+    let now = Timestamp::now().as_secs();
+    let legacy = note("legacy home note", now - 3, Vec::new());
+    let home = note("home note", now - 2, Vec::new());
+    let in_channel = note(
+        "channel note",
+        now - 1,
+        vec![Tag::parse(["h", &channel.to_string()]).unwrap()],
+    );
+    for event in [&legacy, &home] {
+        db.insert_event(Scope::Home(community), event)
+            .await
+            .unwrap();
+    }
+    db.insert_event(Scope::Channel(community, channel), &in_channel)
+        .await
+        .unwrap();
+    let updated = sqlx::query("UPDATE events SET channel_id=$3 WHERE community_id=$1 AND id=$2")
+        .bind(community.as_uuid())
+        .bind(home.id.as_bytes().as_slice())
+        .bind(crate::HOME_CHANNEL_ID)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(updated, 1, "the home note stores the home id");
+
+    let options = ContentBatchOptions {
+        community: *community.as_uuid(),
+        pubkey: alice.public_key().to_hex(),
+        relay_pubkey: None,
+        batch_size: 100,
+        max_items: 1000,
+    };
+    let mut preview = Vec::new();
+    db.user_deletion_store()
+        .run_message_batches(&options, ExecutionMode::ReadOnly, None, &mut preview)
+        .await
+        .unwrap();
+    let channels: std::collections::HashMap<String, Value> = std::str::from_utf8(&preview)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter_map(|record| record["thread_repairs"].as_array().cloned())
+        .flatten()
+        .map(|repair| {
+            (
+                repair["event_id"].as_str().unwrap().to_owned(),
+                repair["channel_id"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(channels.len(), 3, "one repair per selected note");
+    assert_eq!(channels[&legacy.id.to_hex()], Value::Null);
+    assert_eq!(channels[&home.id.to_hex()], Value::Null);
+    assert_eq!(channels[&in_channel.id.to_hex()], json!(channel));
+}

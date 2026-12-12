@@ -43,7 +43,7 @@ use tokio::process::Command;
 use tracing::{error, warn};
 
 use super::binding::{resolve_binding_tags, RepoBinding};
-use super::gate::{Counted, Decision};
+use super::gate::{CheckInputs, Counted, Decision};
 use super::hydrate::{get_verified_limited, load_pointer, HydrateError, MAX_MANIFEST_BYTES};
 use super::manifest::{pointer_key, Manifest};
 use super::manifest_event::{build_ref_state_event, RefStateInputs};
@@ -76,6 +76,8 @@ pub(super) struct Authority {
     pub controller: Vec<u8>,
     /// The role supplied by a live owner grant, before the owner cap.
     pub grant: Option<MemberRole>,
+    /// The repository's floor delegation ceiling, if capped (`None`: uncapped).
+    pub ceiling: Option<GrantAction>,
     /// When the authority relied on lapses with no write, if it does.
     pub valid_until: Option<chrono::DateTime<chrono::Utc>>,
     /// Whether the community admitted non-members when this was read.
@@ -153,7 +155,7 @@ pub(super) async fn land(
         + Clone,
 ) -> Result<Verdict, Response> {
     let (_guard, tracer) = LandGuard::arm(state.land_tracer.clone(), "git_land");
-    let trace = Trace::new(&tracer, &change);
+    let trace = Trace::new(&tracer, &change, lease.community_id);
     let mut tx = state
         .db
         .begin_serving_write_transaction(buzz_db::WriteScope::Community(lease.community_id), lease)
@@ -165,7 +167,14 @@ pub(super) async fn land(
     let (verdict, role, version) = match judge(state, &mut tx, &change).await? {
         Judged::Refused(reason) => {
             let denials = refuse_all(&change, reason);
-            trace.decide(&denials, 0, None, &counted);
+            trace.decide(
+                &denials,
+                0,
+                None,
+                &counted,
+                None,
+                trace::Authority::Unavailable,
+            );
             (Verdict::Refused(denials), None, None)
         }
         Judged::Held(mut authority, version) => {
@@ -196,16 +205,34 @@ pub(super) async fn land(
                     decide(&mut tx, &authority).await?
                 }
             };
-            counted = decision.counted;
-            heads = decision.heads;
+            let Decision {
+                verdict,
+                counted: credited,
+                checks,
+                heads: read,
+            } = decision;
+            counted = credited;
+            heads = read;
             principal = Some(hex::encode(&authority.controller));
-            let denials = decision.verdict.err().unwrap_or_default();
+            let denials = verdict.err().unwrap_or_default();
             // The trace bounds the land by the earliest deadline present.
             let until = [authority.valid_until, change.issuer_until]
                 .into_iter()
                 .flatten()
                 .min();
-            trace.decide(&denials, version, until, &counted);
+            trace.decide(
+                &denials,
+                version,
+                until,
+                &counted,
+                Some(&checks),
+                super::reads::trace_authority(
+                    &authority.facts,
+                    authority.facts.git_admitted(authority.open),
+                    authority.grant,
+                    authority.ceiling.map(super::authority::grant_role),
+                ),
+            );
             if !denials.is_empty() {
                 (Verdict::Refused(denials), authority.role, Some(version))
             } else {
@@ -294,9 +321,7 @@ pub(super) async fn land(
     if let Some(brought) = change.brought {
         entry.detail["brought"] = json!(brought);
     }
-    // The trace's receipt is the detail written, not what was decided.
-    let receipt = trace.observed().then(|| entry.detail.clone());
-    buzz_audit::AuditService::log_in_transaction_before(&mut tx, entry, None)
+    let receipt = buzz_audit::AuditService::log_in_transaction_before(&mut tx, entry, None)
         .await
         .map_err(|e| {
             error!(repo = %change.repo, error = %e, "git land: receipt failed; nothing landed");
@@ -305,7 +330,7 @@ pub(super) async fn land(
     tx.commit()
         .await
         .map_err(|e| outcome_unknown(e, &verdict))?;
-    trace.receipts(receipt.as_ref());
+    trace.receipts(&receipt.detail);
     if let (Some(notice), Some(stored)) = (&change.notice, stored) {
         crate::handlers::event::deliver_relay_event(state, notice.tenant, &stored).await;
     }
@@ -426,6 +451,9 @@ async fn judge(
             .map_err(unavailable)?,
         None => Vec::new(),
     };
+    let ceiling = buzz_db::governance::repo_delegation_ceiling(tx, change.repo)
+        .await
+        .map_err(unavailable)?;
     let open = !crate::members_only::in_tx(state, tx)
         .await
         .map_err(unavailable)?;
@@ -440,7 +468,7 @@ async fn judge(
     } else {
         change.actor.to_vec()
     };
-    let routes = routes(&facts, open, &grants);
+    let routes = routes(&facts, open, &grants, ceiling);
     let last = routes.last().expect("a direct route").clone();
     Ok(Judged::Held(
         Authority {
@@ -450,6 +478,7 @@ async fn judge(
             controller,
             facts,
             grant: last.grant,
+            ceiling,
             valid_until: last.valid_until,
             open,
             observed: false,
@@ -460,17 +489,21 @@ async fn judge(
 }
 
 /// The ways `facts` may act, weakest first: direct membership, then each
-/// grant level that raises the credited role, with the latest expiry among
-/// the grants that reach it. A level that credits no more than a weaker one
-/// adds nothing, so a change never relies on a stronger grant than it needs.
+/// grant level that raises the credited role under `ceiling`, with the latest
+/// expiry among the grants that reach it. Equivalent credited routes collapse
+/// to one route keeping the longest eligible deadline; when a ceiling caps a
+/// stronger grant sharing that exact deadline, the route carries that stronger
+/// grant level into the gate and trace.
 fn routes(
     facts: &git_land::KeyFacts,
     open: bool,
     grants: &[buzz_db::git_grants::Grant],
+    ceiling: Option<GrantAction>,
 ) -> Vec<Route> {
+    let ceiling_role = ceiling.map(super::authority::grant_role);
     let mut routes = vec![Route {
         grant: None,
-        role: admitted_role(facts, open, None),
+        role: admitted_role(facts, open, None, ceiling_role),
         valid_until: None,
     }];
     for level in [GrantAction::Read, GrantAction::Push, GrantAction::Manage] {
@@ -478,9 +511,17 @@ fn routes(
             continue;
         };
         let grant = Some(super::authority::grant_role(level));
-        let role = admitted_role(facts, open, grant);
-        if routes.last().is_some_and(|r| r.role == role) {
-            continue;
+        let role = admitted_role(facts, open, grant, ceiling_role);
+        if let Some(last) = routes.last_mut() {
+            if last.role == role {
+                if last.grant.is_some()
+                    && last.valid_until == valid_until
+                    && ceiling.is_some_and(|c| c < level)
+                {
+                    last.grant = grant;
+                }
+                continue;
+            }
         }
         routes.push(Route {
             grant,
@@ -496,6 +537,7 @@ fn admitted_role(
     facts: &git_land::KeyFacts,
     open: bool,
     grant: Option<MemberRole>,
+    ceiling: Option<MemberRole>,
 ) -> Option<MemberRole> {
     if !facts.git_admitted(open) {
         return None;
@@ -504,6 +546,7 @@ fn admitted_role(
         facts.key.channel_role.as_deref(),
         facts.owner.as_ref().map(|(_, o)| o.channel_role.as_deref()),
         grant,
+        ceiling,
     )
 }
 
@@ -967,8 +1010,11 @@ fn internal() -> Response {
 struct Trace<'a> {
     tracer: &'a std::sync::Arc<dyn LandTracer>,
     push: trace_id::Push,
-    /// Every ref the change publishes and the tip it publishes there.
-    refs: Vec<(String, String)>,
+    operation: &'static str,
+    /// Every ref the change publishes, the tip it replaces and the tip it
+    /// publishes there.
+    refs: Vec<(String, String, String)>,
+    community: String,
     repo: String,
     actor: String,
     /// The change moves only `HEAD`, so `refs` is that pseudo-ref.
@@ -984,20 +1030,27 @@ mod trace_id {
 }
 
 impl<'a> Trace<'a> {
-    fn new(tracer: &'a std::sync::Arc<dyn LandTracer>, change: &Change<'_>) -> Self {
+    fn new(
+        tracer: &'a std::sync::Arc<dyn LandTracer>,
+        change: &Change<'_>,
+        community: buzz_core::CommunityId,
+    ) -> Self {
         let refs = if change.updates.is_empty() {
-            vec![("HEAD".to_string(), change.new.to_string())]
+            let seen = change.seen.unwrap_or_default().to_string();
+            vec![("HEAD".to_string(), seen, change.new.to_string())]
         } else {
             change
                 .updates
                 .iter()
-                .map(|u| (u.ref_name.clone(), u.new_oid.clone()))
+                .map(|u| (u.ref_name.clone(), u.old_oid.clone(), u.new_oid.clone()))
                 .collect()
         };
         Self {
             tracer,
             push: buzz_conformance::OpaqueId(change.new.to_string()),
+            operation: change.kind,
             refs,
+            community: community.as_uuid().to_string(),
             repo: change.repo.to_string(),
             actor: hex::encode(change.actor),
             refs_are_head: change.updates.is_empty(),
@@ -1019,8 +1072,10 @@ impl<'a> Trace<'a> {
         read_version: u64,
         valid_until: Option<chrono::DateTime<chrono::Utc>>,
         counted: &BTreeMap<String, Counted>,
+        checks: Option<&CheckInputs>,
+        authority: trace::Authority,
     ) {
-        for (git_ref, tip) in &self.refs {
+        for (git_ref, base, tip) in &self.refs {
             let verdict = if denials.iter().any(|d| &d.ref_name == git_ref) {
                 trace::LandVerdict::Deny
             } else if denials.is_empty() {
@@ -1049,7 +1104,7 @@ impl<'a> Trace<'a> {
                 )),
                 None => read.then(|| (BTreeMap::new(), head_read())),
             };
-            let (evidence, checks) = c.map_or_else(Default::default, |c| {
+            let (evidence, counted_checks) = c.map_or_else(Default::default, |c| {
                 (opaque(&c.evidence), opaque(&c.checks))
             });
             let signatures = match signatures {
@@ -1070,12 +1125,65 @@ impl<'a> Trace<'a> {
                 new_tip: buzz_conformance::OpaqueId(tip.clone()),
                 actor: buzz_conformance::ActorLabel(self.actor.clone()),
                 read_version,
+                authority,
+                command: match self.operation {
+                    "default_branch" => trace::Command::Settings,
+                    "push" => c
+                        .and_then(|c| c.command)
+                        .unwrap_or(trace::Command::Unavailable),
+                    _ => trace::Command::Unavailable,
+                },
                 verdict,
                 valid_until: valid_until.and_then(|t| u64::try_from(t.timestamp_millis()).ok()),
                 evidence,
-                checks,
+                counted_checks,
+                checks: match checks {
+                    None => trace::Checks::Unavailable,
+                    Some(inputs) => self.check_inputs(inputs, git_ref, base, tip),
+                },
                 signatures,
             });
+        }
+    }
+
+    /// The check inputs `git_ref`'s decision read, as the trace states them.
+    fn check_inputs(
+        &self,
+        inputs: &CheckInputs,
+        git_ref: &str,
+        base: &str,
+        tip: &str,
+    ) -> trace::Checks {
+        let requirements = inputs
+            .requirements
+            .get(git_ref)
+            .into_iter()
+            .flatten()
+            .map(|(check, context, producers)| trace::CheckRequirement {
+                check: check.clone(),
+                context: check_context(*context),
+                producers: producers
+                    .iter()
+                    .cloned()
+                    .map(buzz_conformance::ActorLabel)
+                    .collect(),
+            })
+            .collect();
+        let statements = inputs
+            .statements
+            .iter()
+            .filter(|row| row.evidence.head == tip || row.evidence.merge.as_deref() == Some(tip))
+            .filter_map(|row| {
+                u64::try_from(row.seq)
+                    .ok()
+                    .and_then(|seq| check_statement(seq, row))
+            })
+            .collect();
+        trace::Checks::Read {
+            community: buzz_conformance::OpaqueId(self.community.clone()),
+            base: buzz_conformance::OpaqueId(base.to_string()),
+            requirements,
+            statements,
         }
     }
 
@@ -1086,7 +1194,7 @@ impl<'a> Trace<'a> {
         let refs = self
             .refs
             .iter()
-            .map(|(r, t)| (r.clone(), buzz_conformance::OpaqueId(t.clone())))
+            .map(|(r, _, t)| (r.clone(), buzz_conformance::OpaqueId(t.clone())))
             .collect();
         self.record(match swapped {
             Some(s) => LandAction::Land {
@@ -1106,12 +1214,13 @@ impl<'a> Trace<'a> {
         });
     }
 
-    /// Recorded after commit, from the detail written: a receipt exists
-    /// only once it is durable, and says only what was stored.
-    fn receipts(&self, detail: Option<&serde_json::Value>) {
-        let Some(detail) = detail else {
+    /// Recorded after commit, from the committed receipt's own `counted`,
+    /// never from what the decision held: a receipt exists only once it is
+    /// durable, and says only what it stores.
+    fn receipts(&self, detail: &serde_json::Value) {
+        if !self.tracer.enabled() {
             return;
-        };
+        }
         for (git_ref, verdict, read) in self.decided.borrow().iter() {
             let counted = &detail["counted"][git_ref];
             let ids = |field: &str| -> std::collections::BTreeSet<String> {
@@ -1214,6 +1323,60 @@ fn head_read() -> trace::SignatureDecision {
         approval_actors: Default::default(),
         owners: Default::default(),
     }
+}
+
+fn check_context(c: buzz_core::governance::CheckContext) -> trace::CheckContext {
+    use buzz_core::governance::CheckContext as C;
+    match c {
+        C::Commit => trace::CheckContext::Commit,
+        C::Target => trace::CheckContext::Target,
+        C::Merge => trace::CheckContext::Merge,
+    }
+}
+
+/// A stored check row as the trace states it; `None` for an approval.
+pub(crate) fn check_statement(
+    seq: u64,
+    row: &buzz_db::git_evidence::EvidenceRow,
+) -> Option<trace::CheckStatement> {
+    use buzz_core::governance::{CheckStatus, EvidenceBody};
+    let e = &row.evidence;
+    let (check, run, status) = match &e.body {
+        EvidenceBody::Approval { .. } => return None,
+        EvidenceBody::Check { name, passed } => (
+            name,
+            trace::CheckRun::Legacy,
+            if *passed {
+                CheckStatus::Passed
+            } else {
+                CheckStatus::Failed
+            },
+        ),
+        EvidenceBody::CheckRun { name, run, status } => {
+            (name, trace::CheckRun::Signed { run: *run }, *status)
+        }
+    };
+    let id = |s: &str| buzz_conformance::OpaqueId(s.to_string());
+    Some(trace::CheckStatement {
+        seq,
+        producer: buzz_conformance::ActorLabel(row.actor.clone()),
+        check: check.clone(),
+        subject: trace::CheckSubject {
+            community: id(&e.community.to_string()),
+            repo: id(&e.repo),
+            git_ref: e.git_ref.clone(),
+            head: id(&e.head),
+            base: id(&e.base),
+            context: check_context(e.context),
+            merge_oid: e.merge.as_deref().map(id),
+        },
+        run,
+        status: match status {
+            CheckStatus::Pending => trace::CheckStatus::Pending,
+            CheckStatus::Passed => trace::CheckStatus::Passed,
+            CheckStatus::Failed => trace::CheckStatus::Failed,
+        },
+    })
 }
 
 fn opaque(
@@ -1374,7 +1537,10 @@ mod tests {
                     verdict: trace::LandVerdict::Deny,
                     valid_until: None,
                     evidence: Default::default(),
-                    checks: Default::default(),
+                    counted_checks: Default::default(),
+                    checks: trace::Checks::Unavailable,
+                    authority: trace::Authority::Unavailable,
+                    command: trace::Command::Unavailable,
                     signatures: signatures.clone(),
                 },
                 LandAction::Receipt {
@@ -1419,6 +1585,167 @@ mod tests {
             err.to_string()
                 .contains("verification does not cover the gained commits"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn routes_preserve_stored_grant_level_under_cap() {
+        let at = |h: i64| Some(chrono::DateTime::from_timestamp(h * 3600, 0).unwrap());
+        let facts = git_land::KeyFacts {
+            key: git_land::Facts {
+                banned: false,
+                community_member: true,
+                channel_role: None,
+            },
+            owner: Some((
+                vec![1u8; 32],
+                git_land::Facts {
+                    banned: false,
+                    community_member: true,
+                    channel_role: Some("admin".into()),
+                },
+            )),
+        };
+
+        // Single push grant under a read ceiling keeps stored push grant + guest role.
+        let single = [buzz_db::git_grants::Grant {
+            level: GrantAction::Push,
+            expires_at: at(17),
+        }];
+        let r = routes(&facts, false, &single, Some(GrantAction::Read));
+        assert_eq!(
+            r,
+            vec![
+                Route {
+                    grant: None,
+                    role: None,
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Member),
+                    role: Some(MemberRole::Guest),
+                    valid_until: at(17),
+                },
+            ]
+        );
+
+        // Equivalent credited routes collapse to one route with the longest
+        // eligible deadline and its source grant.
+        let both = [
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Manage,
+                expires_at: at(12),
+            },
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Push,
+                expires_at: at(17),
+            },
+        ];
+        let r = routes(&facts, false, &both, Some(GrantAction::Push));
+        assert_eq!(
+            r,
+            vec![
+                Route {
+                    grant: None,
+                    role: None,
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Guest),
+                    role: Some(MemberRole::Guest),
+                    valid_until: at(17),
+                },
+                Route {
+                    grant: Some(MemberRole::Member),
+                    role: Some(MemberRole::Member),
+                    valid_until: at(17),
+                },
+            ]
+        );
+
+        // Under a read cap, a longer read grant beats a shorter push grant on
+        // the collapsed guest route.
+        let longer_read = [
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Read,
+                expires_at: at(20),
+            },
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Push,
+                expires_at: at(17),
+            },
+        ];
+        let r = routes(&facts, false, &longer_read, Some(GrantAction::Read));
+        assert_eq!(
+            r,
+            vec![
+                Route {
+                    grant: None,
+                    role: None,
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Guest),
+                    role: Some(MemberRole::Guest),
+                    valid_until: at(20),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn routes_keep_weakest_role_for_unexpiring_grants_without_floor() {
+        let facts = git_land::KeyFacts {
+            key: git_land::Facts {
+                banned: false,
+                community_member: true,
+                channel_role: None,
+            },
+            owner: Some((
+                vec![1u8; 32],
+                git_land::Facts {
+                    banned: false,
+                    community_member: true,
+                    channel_role: Some("admin".into()),
+                },
+            )),
+        };
+        let both = [
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Push,
+                expires_at: None,
+            },
+            buzz_db::git_grants::Grant {
+                level: GrantAction::Manage,
+                expires_at: None,
+            },
+        ];
+        let r = routes(&facts, false, &both, None);
+        assert_eq!(
+            r,
+            vec![
+                Route {
+                    grant: None,
+                    role: None,
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Guest),
+                    role: Some(MemberRole::Guest),
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Member),
+                    role: Some(MemberRole::Member),
+                    valid_until: None,
+                },
+                Route {
+                    grant: Some(MemberRole::Admin),
+                    role: Some(MemberRole::Admin),
+                    valid_until: None,
+                },
+            ],
+            "uncapped unexpiring push + manage grants must preserve the weakest-first Member route"
         );
     }
 }

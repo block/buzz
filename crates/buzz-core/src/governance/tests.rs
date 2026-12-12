@@ -103,6 +103,47 @@ fn rules_keep_freshness_explicit_and_reject_unknown_requirements() {
 }
 
 #[test]
+fn check_requirements_keep_version_1_rules_and_validate_new_fields() {
+    let id: DocumentId = format!("rules:30617:{}:repo", "a".repeat(64))
+        .parse()
+        .unwrap();
+    let rules = |req: serde_json::Value| {
+        serde_json::json!({"version":1,"body":{"type":"rules","rules":[{"id":"r","refs":["refs/heads/main"],"labels":{},"require":[req]}]}}).to_string()
+    };
+    // A rule stored before check contexts existed still reads, unchanged.
+    let old = rules(serde_json::json!({"type":"check","name":"ci"}));
+    let doc = Document::parse(&old, &id).unwrap();
+    let Body::Rules { rules: parsed } = &doc.body else {
+        panic!()
+    };
+    assert_eq!(
+        parsed[0].require[0],
+        Requirement::Check {
+            name: "ci".into(),
+            context: CheckContext::Commit,
+            producer: None
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(&doc).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&old).unwrap()
+    );
+    let key = "e".repeat(64);
+    for context in ["commit", "target", "merge"] {
+        let req = serde_json::json!({"type":"check","name":"ci","context":context,"producer":key});
+        assert!(Document::parse(&rules(req), &id).is_ok(), "{context}");
+    }
+    for req in [
+        serde_json::json!({"type":"check","name":"ci","context":"branch"}),
+        serde_json::json!({"type":"check","name":"ci","producer":"E".repeat(64)}),
+        serde_json::json!({"type":"check","name":"ci","producer":"e".repeat(63)}),
+        serde_json::json!({"type":"check","name":"ci","producers":[key]}),
+    ] {
+        assert!(Document::parse(&rules(req.clone()), &id).is_err(), "{req}");
+    }
+}
+
+#[test]
 fn repository_coordinates_match_safe_repository_names() {
     for name in ["repo", "a.b", "a-b_1"] {
         assert!(format!("30617:{}:{name}", "a".repeat(64))
@@ -175,7 +216,11 @@ fn nip_gg_names_every_kind_and_wire_variant() {
             group: None,
         },
         Requirement::FreshTarget { required: true },
-        Requirement::Check { name: "c".into() },
+        Requirement::Check {
+            name: "c".into(),
+            context: CheckContext::Target,
+            producer: Some("e".repeat(64)),
+        },
         Requirement::Codeowners,
         Requirement::SignedCommits,
     ];
@@ -223,10 +268,17 @@ fn nip_gg_names_every_kind_and_wire_variant() {
             name: "c".into(),
             passed: true,
         },
+        EvidenceBody::CheckRun {
+            name: "c".into(),
+            run: 1,
+            status: CheckStatus::Passed,
+        },
     ];
     for e in &evidence {
         match e {
-            EvidenceBody::Approval { .. } | EvidenceBody::Check { .. } => {}
+            EvidenceBody::Approval { .. }
+            | EvidenceBody::Check { .. }
+            | EvidenceBody::CheckRun { .. } => {}
         }
     }
     let tag = |v: serde_json::Value| format!("\"type\":\"{}\"", v["type"].as_str().unwrap());
@@ -248,7 +300,7 @@ fn nip_gg_names_every_kind_and_wire_variant() {
         "git_grants truncated"
     );
     for level in [GrantAction::Read, GrantAction::Push, GrantAction::Manage] {
-        let name = serde_json::to_value(&level).unwrap();
+        let name = serde_json::to_value(level).unwrap();
         assert!(
             nip.contains(&format!("`{}`", name.as_str().unwrap())),
             "{name}"
@@ -263,4 +315,117 @@ fn nip_gg_names_every_kind_and_wire_variant() {
     ] {
         assert!(nip.contains(d), "{d}");
     }
+    assert!(nip.contains("max_grant"), "NIP-GG does not name max_grant");
+}
+
+#[test]
+fn label_max_grant_validates_preserves_legacy_bytes_and_takes_strictest_ceiling() {
+    let legacy = r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{"tier":{"values":["core","prod"],"default":"core"}},"max_grant_seconds":3600}}"#;
+    let parsed = Document::parse(legacy, &DocumentId::Floor).expect("legacy floor parses");
+    assert_eq!(
+        serde_json::to_string(&parsed).unwrap(),
+        legacy,
+        "empty max_grant must not alter legacy serialized bytes"
+    );
+
+    let capped = serde_json::json!({
+        "version": 1,
+        "body": {
+            "type": "floor",
+            "rules": [],
+            "labels": {
+                "tier": {
+                    "values": ["core", "prod"],
+                    "default": "prod",
+                    "max_grant": {"prod": "push", "core": "manage"}
+                },
+                "sensitivity": {
+                    "values": ["low", "high"],
+                    "default": "low",
+                    "max_grant": {"high": "read"}
+                }
+            },
+            "max_grant_seconds": 3600
+        }
+    });
+    let doc = Document::parse(&capped.to_string(), &DocumentId::Floor).expect("capped floor");
+    let Body::Floor {
+        labels: floor_labels,
+        ..
+    } = doc.body
+    else {
+        panic!("expected floor");
+    };
+
+    // Absent repo labels head: floor defaults apply (tier=prod -> Push, sensitivity=low -> none).
+    let defaulted = effective_labels(&floor_labels, None);
+    assert_eq!(
+        delegation_ceiling(&floor_labels, &defaulted),
+        Some(GrantAction::Push)
+    );
+
+    // Multiple capped labels: strictest (minimum) ceiling wins.
+    let multi = std::collections::BTreeMap::from([
+        ("tier".into(), "prod".into()),
+        ("sensitivity".into(), "high".into()),
+    ]);
+    assert_eq!(
+        delegation_ceiling(
+            &floor_labels,
+            &effective_labels(&floor_labels, Some(&multi))
+        ),
+        Some(GrantAction::Read)
+    );
+
+    // Uncapped label combination returns None.
+    let uncapped = std::collections::BTreeMap::from([("sensitivity".into(), "low".into())]);
+    assert_eq!(
+        delegation_ceiling(
+            &floor_labels,
+            &effective_labels(&floor_labels, Some(&uncapped))
+        ),
+        None
+    );
+
+    // Reject max_grant key outside label values.
+    let bad_key = serde_json::json!({
+        "version": 1,
+        "body": {
+            "type": "floor",
+            "rules": [],
+            "labels": {
+                "tier": {
+                    "values": ["core"],
+                    "default": null,
+                    "max_grant": {"prod": "read"}
+                }
+            },
+            "max_grant_seconds": 3600
+        }
+    });
+    assert!(Document::parse(&bad_key.to_string(), &DocumentId::Floor)
+        .unwrap_err()
+        .contains("outside enum"));
+
+    // Reject unknown grant level.
+    let bad_level = serde_json::json!({
+        "version": 1,
+        "body": {
+            "type": "floor",
+            "rules": [],
+            "labels": {
+                "tier": {
+                    "values": ["core"],
+                    "default": null,
+                    "max_grant": {"core": "none"}
+                }
+            },
+            "max_grant_seconds": 3600
+        }
+    });
+    assert!(Document::parse(&bad_level.to_string(), &DocumentId::Floor).is_err());
+
+    // Reject duplicate keys inside max_grant.
+    let dup = r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{"tier":{"values":["core"],"default":null,"max_grant":{"core":"read","core":"push"}}},"max_grant_seconds":3600}}"#;
+    assert!(Document::parse(dup, &DocumentId::Floor).is_err());
 }

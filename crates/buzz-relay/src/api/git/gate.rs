@@ -18,10 +18,10 @@ use std::sync::Arc;
 
 use buzz_core::git_perms::{Denial, RefPattern, RefUpdate, UpdateKind};
 use buzz_core::governance::{
-    Body, Document, DocumentId, EvidenceBody, LabelDefinition, RepoCoordinate, Requirement,
-    Rule as DocRule,
+    effective_labels, Body, CheckContext, CheckStatus, Document, DocumentId, EvidenceBody,
+    GrantAction, LabelDefinition, RepoCoordinate, Requirement, Rule as DocRule,
 };
-use buzz_db::git_evidence::EvidenceRow;
+use buzz_db::git_evidence::{EvidenceRow, WantedCheck};
 use buzz_db::git_land;
 use buzz_db::{CommunityTx, DbError};
 use buzz_git_gate as gate;
@@ -89,12 +89,7 @@ pub(crate) async fn read_policy(
         // No head: the floor's defaults apply. No labels at all would make
         // every label-scoped floor rule inapplicable, which fails open.
         _ => Sourced {
-            value: floor
-                .value
-                .1
-                .iter()
-                .filter_map(|(k, d)| Some((k.clone(), d.default.clone()?)))
-                .collect(),
+            value: effective_labels(&floor.value.1, None),
             head: None,
         },
     };
@@ -131,9 +126,11 @@ async fn head(
 /// What one ref's decision relied on, as audit sequence numbers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Counted {
+    /// The operation judged for this ref, projected from the gate input.
+    pub command: Option<buzz_conformance::git_land::Command>,
     /// Approvals that fill a human slot for this ref change.
     pub evidence: BTreeSet<String>,
-    /// The newest trusted passing result for each check its rules require.
+    /// The passed statements of current runs its check rules rely on.
     pub checks: BTreeSet<String>,
     /// The signature facts the gate was given for this ref; `None` when
     /// it was refused before they were read.
@@ -173,10 +170,20 @@ pub(super) struct SignatureTrace {
     pub owners: Arc<BTreeMap<String, Option<String>>>,
 }
 
+/// What check evaluation read for a push: each ref's effective check
+/// requirements, and every check row the land read.
+#[derive(Debug, Clone, Default)]
+pub(super) struct CheckInputs {
+    pub requirements: BTreeMap<String, Vec<(String, CheckContext, BTreeSet<String>)>>,
+    pub statements: Vec<EvidenceRow>,
+}
+
 /// The governed verdict for a push, with what each ref relied on.
 pub(super) struct Decision {
     pub verdict: Result<(), Vec<Denial>>,
     pub counted: BTreeMap<String, Counted>,
+    /// What check evaluation read, for the trace.
+    pub checks: CheckInputs,
     /// The governance heads in force (`None`: the change consults none).
     pub heads: Option<Heads>,
 }
@@ -238,12 +245,14 @@ pub(super) async fn push(
     Ok(Decision {
         verdict,
         counted: governed.counted,
+        checks: governed.checks,
         heads: governed.heads,
     })
 }
 
-/// The floor and repo rules in force for `update`'s ref.
-fn applicable<'a>(policy: &'a Policy, update: &'a RefUpdate) -> impl Iterator<Item = &'a DocRule> {
+/// The rules in force for `update`'s ref: the floor's for the repo's labels,
+/// then the repo's own.
+fn rules_for<'a>(policy: &'a Policy, update: &'a RefUpdate) -> impl Iterator<Item = &'a DocRule> {
     policy
         .floor
         .value
@@ -263,6 +272,38 @@ fn applicable<'a>(policy: &'a Policy, update: &'a RefUpdate) -> impl Iterator<It
         })
 }
 
+/// Each check `update`'s rules require, with the keys whose results count:
+/// the trusted keys for the name, narrowed to the rule's pin. A check with
+/// none stays required, and is unmet.
+fn required_checks<'a>(policy: &'a Policy, update: &'a RefUpdate) -> Vec<WantedCheck<'a>> {
+    let mut checks: Vec<_> = rules_for(policy, update)
+        .flat_map(|r| &r.require)
+        .filter_map(|requirement| match requirement {
+            Requirement::Check {
+                name,
+                context,
+                producer,
+            } => Some(WantedCheck {
+                name,
+                context: *context,
+                producers: policy
+                    .trusted
+                    .value
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .filter(|k| producer.as_ref().is_none_or(|p| p == *k))
+                    .map(String::as_str)
+                    .collect(),
+            }),
+            _ => None,
+        })
+        .collect();
+    checks.sort();
+    checks.dedup();
+    checks
+}
+
 fn evidence_subject<'a>(
     policy: &'a Policy,
     update: &'a RefUpdate,
@@ -270,19 +311,13 @@ fn evidence_subject<'a>(
     if update.new_oid == ZERO_OID {
         return None;
     }
-    let mut reviews = false;
-    let mut checks = BTreeMap::new();
-    for requirement in applicable(policy, update).flat_map(|r| &r.require) {
-        match requirement {
-            Requirement::Review { .. } => reviews = true,
-            Requirement::Check { name } => {
-                if let Some(keys) = policy.trusted.value.get(name) {
-                    checks.insert(name.as_str(), keys);
-                }
-            }
-            _ => {}
-        }
-    }
+    let reviews = rules_for(policy, update)
+        .flat_map(|r| &r.require)
+        .any(|r| matches!(r, Requirement::Review { .. }));
+    let checks: Vec<_> = required_checks(policy, update)
+        .into_iter()
+        .filter(|c| !c.producers.is_empty())
+        .collect();
     (reviews || !checks.is_empty()).then_some(buzz_db::git_evidence::DecisionSubject {
         head: &update.new_oid,
         base: &update.old_oid,
@@ -337,6 +372,7 @@ pub(super) async fn decide(
         controller: &authority.controller,
         facts: &authority.facts,
         grant: authority.grant,
+        ceiling: authority.ceiling,
     };
     if brought.len() != updates.len() {
         return Err(DbError::InvalidData("missing ref attribution".into()));
@@ -396,6 +432,7 @@ pub(super) struct Principal<'a> {
     pub key: String,
     pub facts: &'a git_land::KeyFacts,
     pub grant: Option<buzz_core::channel::MemberRole>,
+    pub ceiling: Option<GrantAction>,
 }
 
 /// The latest approval statement per producer and subject, by audit
@@ -443,6 +480,7 @@ fn assemble(
         return Err(DbError::InvalidData("missing ref attribution".into()));
     }
     let mut ids = Interner::default();
+    let mut post_seqs = Vec::new();
     let mut trusted = Vec::new();
     for (name, keys) in &policy.trusted.value {
         for key in keys {
@@ -458,7 +496,7 @@ fn assemble(
         &pusher.key,
         pusher.facts,
         Some(pusher.controller),
-        pusher.grant,
+        (pusher.grant, pusher.ceiling),
         open,
         &trusted_keys,
     );
@@ -516,19 +554,62 @@ fn assemble(
     }
 
     let mut posts = Vec::new();
+    let mut statements = Vec::new();
     for row in rows {
         let e = &row.evidence;
-        if let EvidenceBody::Check { name, passed } = &e.body {
-            posts.push(gate::Post {
-                by: ids.key(&row.actor),
-                check: ids.check(name),
-                head: ids.oid(&e.head),
-                pass: *passed,
-                seq: u64::try_from(row.seq)
-                    .map_err(|_| DbError::InvalidData("invalid evidence sequence".into()))?,
-            });
-        }
+        let seq = u64::try_from(row.seq)
+            .map_err(|_| DbError::InvalidData("invalid evidence sequence".into()))?;
+        // A stored version 1 result is a run of its own, ordered by its
+        // audit sequence and older than every signed run.
+        let (name, signed, run, status) = match &e.body {
+            EvidenceBody::Approval { .. } => continue,
+            EvidenceBody::Check { name, passed } => {
+                let status = if *passed {
+                    gate::Status::Passed
+                } else {
+                    gate::Status::Failed
+                };
+                (name, false, seq, status)
+            }
+            EvidenceBody::CheckRun { name, run, status } => (
+                name,
+                true,
+                *run,
+                match status {
+                    CheckStatus::Pending => gate::Status::Pending,
+                    CheckStatus::Passed => gate::Status::Passed,
+                    CheckStatus::Failed => gate::Status::Failed,
+                },
+            ),
+        };
+        posts.push(gate::Post {
+            by: ids.key(&row.actor),
+            check: ids.check(name),
+            context: context(e.context),
+            git_ref: ids.git_ref(&e.git_ref),
+            head: ids.oid(&e.head),
+            base: ids.oid(&e.base),
+            merge: e.merge.as_deref().map_or(gate::NO_COMMIT, |m| ids.oid(m)),
+            signed,
+            run,
+            status,
+        });
+        post_seqs.push(seq);
+        statements.push(row.clone());
     }
+    let requirements = updates
+        .iter()
+        .map(|u| {
+            let wanted = required_checks(policy, u)
+                .into_iter()
+                .map(|c| {
+                    let keys = c.producers.into_iter().map(String::from).collect();
+                    (c.name.to_string(), c.context, keys)
+                })
+                .collect();
+            (u.ref_name.clone(), wanted)
+        })
+        .collect();
     let (mut approvals, mut approval_rows) = (Vec::new(), Vec::new());
     for row in latest_approvals(rows) {
         // Under NIP-FI every approval is a human slot (`reviews`, and the
@@ -542,7 +623,15 @@ fn assemble(
             .get(&row.actor)
             .ok_or_else(|| DbError::InvalidData("approver facts not read".into()))?;
         // An approver acts for itself; it holds no grant.
-        let by = key_facts(&mut ids, &row.actor, read, None, None, open, &trusted_keys);
+        let by = key_facts(
+            &mut ids,
+            &row.actor,
+            read,
+            None,
+            (None, None),
+            open,
+            &trusted_keys,
+        );
         let e = &row.evidence;
         approvals.push(gate::Approval {
             by,
@@ -580,7 +669,7 @@ fn assemble(
             trace: owners.as_ref().map(|owners| SignatureTrace {
                 walked: walked.clone(),
                 read: read.clone(),
-                requires_signed: applicable(policy, u)
+                requires_signed: rules_for(policy, u)
                     .flat_map(|r| &r.require)
                     .any(|r| matches!(r, Requirement::SignedCommits)),
                 principals: ids.keys(&c.signers),
@@ -593,7 +682,7 @@ fn assemble(
             }),
         });
     let approval_seqs: Vec<i64> = approval_rows.iter().map(|r| r.seq).collect();
-    let counted = counted(&input, updates, facts, &approval_seqs);
+    let counted = counted(&input, updates, facts, &approval_seqs, &post_seqs);
     let verdict = if gate::decide(&input) {
         Ok(())
     } else {
@@ -638,8 +727,20 @@ fn assemble(
     Ok(Decision {
         verdict,
         counted,
+        checks: CheckInputs {
+            requirements,
+            statements,
+        },
         heads,
     })
+}
+
+fn context(c: CheckContext) -> gate::Context {
+    match c {
+        CheckContext::Commit => gate::Context::Commit,
+        CheckContext::Target => gate::Context::Target,
+        CheckContext::Merge => gate::Context::Merge,
+    }
 }
 
 /// The gate's view of a key from the facts read under the land's locks.
@@ -648,10 +749,11 @@ fn key_facts(
     hex_key: &str,
     read: &git_land::KeyFacts,
     controller: Option<&[u8]>,
-    grant: Option<buzz_core::channel::MemberRole>,
+    delegation: (Option<buzz_core::channel::MemberRole>, Option<GrantAction>),
     open: bool,
     trusted: &BTreeSet<u64>,
 ) -> gate::KeyFacts {
+    let (grant, ceiling) = delegation;
     let key = ids.key(hex_key);
     gate::KeyFacts {
         key,
@@ -669,7 +771,17 @@ fn key_facts(
             None => gate::Who::Person,
         },
         grant: role(grant.map(|r| r.as_str())),
+        ceiling: ceiling_role(ceiling),
         check_key: trusted.contains(&key),
+    }
+}
+
+/// Map a floor delegation ceiling (`None`: uncapped) into the gate's role rank,
+/// through [`super::authority::grant_role`] so every door maps levels the same way.
+fn ceiling_role(ceiling: Option<GrantAction>) -> gate::Role {
+    match ceiling {
+        Some(cap) => role(Some(super::authority::grant_role(cap).as_str())),
+        None => gate::Role::Admin,
     }
 }
 
@@ -719,6 +831,8 @@ fn expand(
                 scope,
                 n,
                 check,
+                context: gate::Context::Commit,
+                pin: gate::NO_PIN,
             };
             if patterns.len() != rule.refs.len() {
                 out.push(mk(gate::Req::Unknown, 0, 0));
@@ -738,10 +852,15 @@ fn expand(
                     // No reviewer-group input yet.
                     Requirement::Review { group: Some(_), .. } => mk(gate::Req::Unknown, 0, 0),
                     Requirement::FreshTarget { .. } => continue,
-                    Requirement::Check { name } => {
-                        let check = ids.check(name);
-                        mk(gate::Req::Check, 0, check)
-                    }
+                    Requirement::Check {
+                        name,
+                        context: c,
+                        producer,
+                    } => gate::Rule {
+                        context: context(*c),
+                        pin: producer.as_deref().map_or(gate::NO_PIN, |k| ids.key(k)),
+                        ..mk(gate::Req::Check, 0, ids.check(name))
+                    },
                     // Owners from the old tree are not resolved yet; an
                     // empty owner list would pass vacuously.
                     Requirement::Codeowners => mk(gate::Req::Unknown, 0, 0),
@@ -761,6 +880,7 @@ fn counted(
     updates: &[RefUpdate],
     facts: impl Iterator<Item = SignatureFacts>,
     approval_seqs: &[i64],
+    post_seqs: &[u64],
 ) -> BTreeMap<String, Counted> {
     let mut out = BTreeMap::new();
     for ((u, c), facts) in updates.iter().zip(&input.cmds).zip(facts) {
@@ -779,13 +899,21 @@ fn counted(
             .collect();
         let checks = (0..input.posts.len())
             .filter(|&j| gate::credits_post(input, c, j))
-            .map(|j| input.posts[j].seq.to_string())
+            .map(|j| post_seqs[j].to_string())
             .collect();
+        let command = buzz_conformance::git_land::Command::Push {
+            create: c.old == gate::NO_COMMIT,
+            delete: c.old != gate::NO_COMMIT && c.new == gate::NO_COMMIT,
+            fast_forward: c.fast_forward,
+            is_branch: c.is_branch,
+            admin_push: gate::has_rule(input, c, gate::Req::AdminPush),
+        };
         out.insert(
             u.ref_name.clone(),
             Counted {
                 evidence,
                 checks,
+                command: Some(command),
                 signatures: Some(facts),
             },
         );

@@ -310,7 +310,7 @@ fn unavailable_signature_facts_cannot_allow() {
     let LandAction::Decide {
         signatures,
         evidence,
-        checks,
+        counted_checks,
         ..
     } = &mut trace[0].action
     else {
@@ -318,7 +318,7 @@ fn unavailable_signature_facts_cannot_allow() {
     };
     *signatures = SignatureDecision::Unavailable;
     evidence.clear();
-    checks.clear();
+    counted_checks.clear();
     rejects_signature_fixture(
         "git_land_bad_allow_without_signature_facts.jsonl",
         &trace,

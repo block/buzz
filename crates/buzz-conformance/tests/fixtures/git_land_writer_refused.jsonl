@@ -1,0 +1,2 @@
+{"schema_version":3,"action":{"type":"read","repo":"r1","actor":"w","door":"fetch","read_version":7,"authority":{"state":"read","admitted":true,"own_role":"writer","owner_role":"admin","grant_level":"member","cap":"admin"},"outcome":"refused"}}
+{"schema_version":3,"action":{"type":"read","repo":"r1","actor":"u","door":"fetch","read_version":7,"authority":{"state":"read","admitted":true,"own_role":"none","owner_role":"admin","grant_level":"member","cap":"admin"},"outcome":"shown"}}

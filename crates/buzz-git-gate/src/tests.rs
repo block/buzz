@@ -16,6 +16,7 @@ fn person(key: u64, role: Role) -> KeyFacts {
         role,
         who: Who::Person,
         grant: Role::None,
+        ceiling: Role::Admin,
         check_key: false,
     }
 }
@@ -31,6 +32,7 @@ fn agent(key: u64, role: Role, owner: u64, owner_role: Role) -> KeyFacts {
             role: owner_role,
         }),
         grant: Role::None,
+        ceiling: Role::Admin,
         check_key: false,
     }
 }
@@ -42,7 +44,41 @@ fn rule(req: Req) -> Rule {
         scope: Scope::All,
         n: 1,
         check: CI,
+        context: Context::Commit,
+        pin: NO_PIN,
     }
+}
+
+/// A signed run's statement about C1 at main over C0.
+fn post(by: u64, run: u64, status: Status) -> Post {
+    Post {
+        by,
+        check: CI,
+        context: Context::Commit,
+        git_ref: MAIN,
+        head: C1,
+        base: C0,
+        merge: NO_COMMIT,
+        signed: true,
+        run,
+        status,
+    }
+}
+
+/// A stored version 1 result: a legacy run ordered by its audit sequence.
+fn legacy(by: u64, seq: u64, pass: bool) -> Post {
+    Post {
+        signed: false,
+        run: seq,
+        status: if pass { Status::Passed } else { Status::Failed },
+        ..post(by, 0, Status::Pending)
+    }
+}
+
+fn credited_posts(i: &Input) -> Vec<usize> {
+    (0..i.posts.len())
+        .filter(|&j| credits_post(i, &i.cmds[0], j))
+        .collect()
 }
 
 fn ff() -> Cmd {
@@ -167,6 +203,45 @@ fn an_agent_acts_on_its_own_role_or_on_a_grant_capped_by_its_owner() {
 }
 
 #[test]
+fn the_floor_ceiling_caps_the_grant_route_only() {
+    let capped = |own, grant, ceiling| KeyFacts {
+        grant,
+        ceiling,
+        ..agent(3, own, 2, Role::Admin)
+    };
+    // A grant above the ceiling credits only up to it.
+    assert!(decide(&push(
+        capped(Role::None, Role::Member, Role::Member),
+        vec![]
+    )));
+    assert!(!decide(&push(
+        capped(Role::None, Role::Member, Role::Guest),
+        vec![]
+    )));
+    assert!(!decide(&push(
+        capped(Role::None, Role::Admin, Role::Member),
+        vec![rule(Req::AdminPush)]
+    )));
+    // The agent's own role is never capped.
+    assert!(decide(&push(
+        capped(Role::Member, Role::Admin, Role::None),
+        vec![]
+    )));
+    assert!(decide(&push(
+        capped(Role::Admin, Role::None, Role::Guest),
+        vec![rule(Req::AdminPush)]
+    )));
+    // Nor is a person's.
+    assert!(decide(&push(
+        KeyFacts {
+            ceiling: Role::None,
+            ..person(3, Role::Member)
+        },
+        vec![]
+    )));
+}
+
+#[test]
 fn review_counts_only_an_eligible_independent_person() {
     let b = person(2, Role::Member);
     assert!(decide(&reviewed(b, person(4, Role::Member))));
@@ -246,24 +321,165 @@ fn two_approvals_by_one_key_are_one_reviewer() {
 }
 
 #[test]
-fn the_newest_trusted_result_decides_a_check() {
+fn legacy_results_keep_newest_wins_per_producer() {
     let mut i = push(person(2, Role::Member), vec![rule(Req::Check)]);
-    let post = |by, pass, seq| Post {
-        by,
-        check: CI,
-        head: C1,
-        pass,
-        seq,
-    };
     assert!(!decide(&i));
-    i.posts = vec![post(60, true, 0)];
+    i.posts = vec![legacy(60, 0, true)];
     assert!(!decide(&i), "an untrusted pass does not count");
-    i.posts = vec![post(50, true, 0), post(50, false, 1)];
+    i.posts = vec![legacy(50, 0, true), legacy(50, 1, false)];
     assert!(!decide(&i), "a later failure supersedes a pass");
-    i.posts = vec![post(50, false, 0), post(50, true, 1)];
+    i.posts = vec![legacy(50, 0, false), legacy(50, 1, true)];
     assert!(decide(&i));
+    assert_eq!(credited_posts(&i), vec![1]);
+    i.posts.push(post(50, 1, Status::Pending));
+    assert!(!decide(&i), "any signed run is newer than a legacy one");
     i.trusted = vec![Reporter { check: 8, key: 50 }];
+    i.posts.truncate(2);
     assert!(!decide(&i), "trusted for another check");
+}
+
+#[test]
+fn the_current_run_decides_whatever_order_it_arrived_in() {
+    let mut i = push(person(2, Role::Member), vec![rule(Req::Check)]);
+    // Run 2 started after run 1 passed; run 1's pass arrives again late.
+    i.posts = vec![post(50, 1, Status::Passed), post(50, 2, Status::Pending)];
+    assert!(!decide(&i), "a pending current run blocks");
+    i.posts.push(post(50, 1, Status::Passed));
+    assert!(!decide(&i), "a late result for an older run never counts");
+    i.posts.push(post(50, 2, Status::Passed));
+    assert!(decide(&i));
+    assert_eq!(credited_posts(&i), vec![3]);
+    i.posts = vec![post(50, 2, Status::Passed), post(50, 1, Status::Failed)];
+    assert!(decide(&i), "an older run finishing late changes nothing");
+    i.posts = vec![post(50, 2, Status::Passed), post(50, 2, Status::Failed)];
+    assert!(!decide(&i), "a run that failed is not a pass");
+    assert!(credited_posts(&i).is_empty());
+}
+
+#[test]
+fn a_rerun_supersedes_only_its_own_check_and_subject() {
+    let lint = Rule {
+        check: 8,
+        ..rule(Req::Check)
+    };
+    let mut i = push(person(2, Role::Member), vec![rule(Req::Check), lint]);
+    i.trusted.push(Reporter { check: 8, key: 50 });
+    let lint_pass = Post {
+        check: 8,
+        ..post(50, 1, Status::Passed)
+    };
+    i.posts = vec![
+        post(50, 1, Status::Passed),
+        lint_pass,
+        post(50, 2, Status::Pending),
+    ];
+    assert!(!decide(&i), "ci's rerun is pending");
+    i.posts.push(post(50, 2, Status::Passed));
+    assert!(decide(&i), "lint's run 1 is still lint's current run");
+    assert_eq!(credited_posts(&i), vec![1, 3]);
+    // A rerun about another commit is another subject.
+    i.posts = vec![
+        post(50, 1, Status::Passed),
+        Post {
+            head: C2,
+            ..post(50, 2, Status::Failed)
+        },
+        lint_pass,
+    ];
+    assert!(decide(&i));
+}
+
+#[test]
+fn a_context_binds_exactly_the_fields_it_names() {
+    let target = Rule {
+        context: Context::Target,
+        ..rule(Req::Check)
+    };
+    let mut i = push(person(2, Role::Member), vec![target]);
+    let pass = Post {
+        context: Context::Target,
+        ..post(50, 1, Status::Passed)
+    };
+    i.posts = vec![Post { base: C2, ..pass }];
+    assert!(!decide(&i), "a target result for another base");
+    i.posts = vec![Post {
+        git_ref: 11,
+        ..pass
+    }];
+    assert!(!decide(&i), "a target result for another ref");
+    i.posts = vec![post(50, 1, Status::Passed)];
+    assert!(
+        !decide(&i),
+        "a commit result does not satisfy a target rule"
+    );
+    i.posts = vec![pass];
+    assert!(decide(&i));
+    // A commit rule ignores the signed ref and base.
+    let mut i = push(person(2, Role::Member), vec![rule(Req::Check)]);
+    i.posts = vec![Post {
+        base: C2,
+        git_ref: 11,
+        ..post(50, 1, Status::Passed)
+    }];
+    assert!(decide(&i));
+    // A merge result binds the published merge; its head is provenance.
+    let merge = Rule {
+        context: Context::Merge,
+        ..rule(Req::Check)
+    };
+    let mut i = push(person(2, Role::Member), vec![merge]);
+    i.cmds[0].new = 103;
+    let m = Post {
+        context: Context::Merge,
+        head: C2,
+        merge: 103,
+        ..post(50, 1, Status::Passed)
+    };
+    i.posts = vec![Post { merge: 104, ..m }];
+    assert!(!decide(&i), "a result about another merge");
+    i.posts = vec![m];
+    assert!(decide(&i));
+    i.posts = vec![
+        m,
+        Post {
+            head: C1,
+            run: 2,
+            status: Status::Failed,
+            ..m
+        },
+    ];
+    assert!(
+        !decide(&i),
+        "a rerun with another head supersedes on the same merge"
+    );
+}
+
+#[test]
+fn every_trusted_producer_must_agree_unless_the_rule_pins_one() {
+    let mut i = push(person(2, Role::Member), vec![rule(Req::Check)]);
+    i.trusted.push(Reporter { check: CI, key: 51 });
+    i.posts = vec![post(50, 1, Status::Passed)];
+    assert!(
+        decide(&i),
+        "a trusted key that has not reported does not block"
+    );
+    i.posts.push(post(51, 1, Status::Pending));
+    assert!(!decide(&i), "another trusted key's pending run blocks");
+    i.posts[1].status = Status::Failed;
+    assert!(!decide(&i), "another trusted key's failure blocks");
+    assert_eq!(credited_posts(&i), vec![0], "the pass is still credited");
+    i.floor[0].pin = 51;
+    assert!(!decide(&i), "the pinned key failed");
+    assert!(credited_posts(&i).is_empty());
+    i.floor[0].pin = 50;
+    assert!(decide(&i), "another key can neither satisfy nor veto a pin");
+    assert_eq!(credited_posts(&i), vec![0]);
+    i.floor[0].pin = 60;
+    i.posts.push(post(60, 1, Status::Passed));
+    assert!(!decide(&i), "a pin to an untrusted key is unmet");
+    i.trusted.clear();
+    i.floor[0].pin = NO_PIN;
+    assert!(!decide(&i), "a check with no trusted producer is unmet");
 }
 
 #[test]

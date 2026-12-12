@@ -40,7 +40,13 @@
 (*     agent with a recorded owner may also act under a live grant from    *)
 (*     that owner, at the lesser of the grant's level and the owner's      *)
 (*     role, and takes the higher of the two routes.  A grant never        *)
-(*     narrows, and it reaches the repo, not the channel.  An owner ban    *)
+(*     narrows, and it reaches the repo, not the channel.  The floor may   *)
+(*     cap delegated authority per label: the cap bounds the grant route   *)
+(*     only, when a grant is issued and on every use, so lowering it cuts  *)
+(*     existing grants at once; an agent's own role is never capped.  A    *)
+(*     wildcard grant is admitted whatever the caps and capped per repo at *)
+(*     use.                                                                *)
+(*     An owner ban                                                        *)
 (*     ends both routes.  The agent's work is its owner's work.            *)
 (*     Stored grants cover one repo or every repo in the community. The    *)
 (*     issuer or a direct admin of the grant's scope may revoke it.        *)
@@ -128,7 +134,7 @@ CONSTANTS
     Content,       \* Content[b]: what the governance body named b says
     NoCommit, None,
     \* The instance: its starting state and the choices each actor has.
-    Init_,         \* record of the starting values of the state below
+    Init_,         \* starting values, optionally including stored check rows
     GovChoices,    \* <<key, document, body>>: commands a key may sign
     RoleChanges,   \* <<channel, key, role>> a channel admin may apply
     Bans,          \* <<admin, key>>
@@ -138,7 +144,7 @@ CONSTANTS
     Reviews,       \* <<key, repo, ref, commit, owner>>: approvals; owner is the
                    \* person an attestation on the approval names, or None;
                    \* a sixth component is a base the approval names (Approve)
-    Posts,         \* <<key, check, repo, commit, result>>: check results
+    Posts,         \* signed check statements, before the audit sequence is assigned
     ReadChoices,   \* <<key, repo, door>>
     TagChoices,    \* <<key, repo, labels body>>: channel topic edits
     Archives,      \* repos whose channel may be archived
@@ -153,8 +159,15 @@ CommitOrNone == Commits \cup {NoCommit}
 RECURSIVE Ancestry(_)
 Ancestry(c) == IF c = NoCommit THEN {} ELSE {c} \cup Ancestry(Parent[c])
 
-ChanRoles == {"none", "guest", "member", "admin"}
+\* The ranked levels: a grant, a ceiling, or what a channel role credits.
+Levels == {"none", "guest", "member", "admin"}
+\* A "writer" may post in a channel but not read it.  It has no rank: as a
+\* key it is credited nothing whatever its grant, and as an owner it caps a
+\* grant to nothing.
+ChanRoles == Levels \cup {"writer"}
 Rank == [none |-> 0, guest |-> 1, member |-> 2, admin |-> 3]
+\* The level a channel role credits on its own.
+Level(x) == IF x = "writer" THEN "none" ELSE x
 MinRole(a, b) == IF Rank[a] <= Rank[b] THEN a ELSE b
 MaxRole(a, b) == IF Rank[a] >= Rank[b] THEN a ELSE b
 
@@ -168,6 +181,9 @@ MaxRole(a, b) == IF Rank[a] >= Rank[b] THEN a ELSE b
 (*   <<"bind", r>>        the channel whose roles are r's permissions      *)
 (*   <<"head", r>>        r's default branch; the relay changes it by a    *)
 (*                        land, not a document                             *)
+(* A ceiling is a floor entry with req "grant-cap", ref None, a label as  *)
+(* scope, and check naming the highest role a grant may credit in a repo  *)
+(* with that label; it is not a rule, so no ref is governed by it.        *)
 (* A rule is [req, ref, scope, n, check]: scope is "all", a label, or     *)
 (* "repo"; req is "admin-push", "no-force", "no-delete", "review" (n       *)
 (* approvals), "fresh-target", "check" (the check named), "codeowners",    *)
@@ -197,7 +213,7 @@ VARIABLES
     pending,    \* received pushes not yet judged
     reserved,   \* accepted pushes waiting to publish: [p, rec], one per repo
     approvals,  \* [by, repo, ref, head, base, issuer]
-    posts,      \* check results: [seq, by, name, repo, head, result]
+    posts,      \* admitted check statements and their audit sequences
     receipts,   \* the record of decisions
     audit,      \* the record of reads
     act         \* the step just taken (history, for the properties)
@@ -234,7 +250,7 @@ Init ==
     /\ pending = {}
     /\ reserved = {}
     /\ approvals = {}
-    /\ posts = {}
+    /\ posts = IF "posts" \in DOMAIN Init_ THEN Init_.posts ELSE {}
     /\ receipts = {}
     /\ audit = {}
     /\ act = [kind |-> "init"]
@@ -257,6 +273,14 @@ Owned(k) == k \in Agents /\ owner[k] # None
 
 CoversRepo(g, r) == g[2] \in {r, "*"}
 
+\* The highest role a grant may credit in repo r: the lowest ceiling the
+\* floor sets for one of r's protected labels, or admin where it sets none.
+\* The same ceiling bounds issue and use.
+Caps(r) == {x \in Floor : x.req = "grant-cap" /\ x.scope \in LabelsOf(r)}
+Ceiling(r) ==
+    IF Caps(r) = {} THEN "admin"
+    ELSE CHOOSE l \in {x.check : x \in Caps(r)} : \A x \in Caps(r) : Rank[l] <= Rank[x.check]
+
 \* The role a live grant from k's owner credits k with in repo r: the
 \* highest level among k's grants for r, capped by the owner's role there.
 ViaGrant(k, r) ==
@@ -266,11 +290,14 @@ ViaGrant(k, r) ==
         level == IF levels = {} THEN "none" ELSE CHOOSE l \in levels : \A l2 \in levels : Rank[l] >= Rank[l2]
     IN IF ~Owned(k) THEN "none"
        ELSE IF "grant-uncapped" \in Faults THEN level
-       ELSE MinRole(level, chanRole[ch][owner[k]])
+       ELSE MinRole(MinRole(level, IF "writer-owner-grants" \in Faults /\ chanRole[ch][owner[k]] = "writer"
+                                   THEN "admin" ELSE Level(chanRole[ch][owner[k]])),
+                    IF "grant-cap-ignored" \in Faults THEN "admin" ELSE Ceiling(r))
 
 \* The role the relay credits k with in repo r: the higher of k's own role
 \* in the repo's bound channel and, for an owned agent, what a live grant
-\* gives it.  A ban of k, or of its recorded owner, credits nothing.
+\* gives it.  A ban of k, or of its recorded owner, credits nothing, and so
+\* does k being a writer of the channel.
 CreditedRole(k, r) ==
     LET ch == ChanOf(r) IN
     IF commRole[k] = "none" THEN "none"
@@ -278,8 +305,9 @@ CreditedRole(k, r) ==
     ELSE IF "owner-borrows-agent-repo" \in Faults
             /\ RepoKey[r] \in Agents /\ owner[RepoKey[r]] = k THEN "admin"
     ELSE IF Owned(k) /\ commRole[owner[k]] = "none" /\ "owner-ban-ignored" \notin Faults THEN "none"
-    ELSE IF Owned(k) /\ "agent-uses-owner" \in Faults THEN chanRole[ch][owner[k]]
-    ELSE MaxRole(chanRole[ch][k], ViaGrant(k, r))
+    ELSE IF chanRole[ch][k] = "writer" /\ "writer-reads" \notin Faults THEN "none"
+    ELSE IF Owned(k) /\ "agent-uses-owner" \in Faults THEN Level(chanRole[ch][owner[k]])
+    ELSE MaxRole(Level(chanRole[ch][k]), ViaGrant(k, r))
 
 Holds(k, r, n) == Rank[CreditedRole(k, r)] >= Rank[n]
 
@@ -388,15 +416,54 @@ HumanSlot(a, p, c) ==
 Counted(p, c) ==
     {a.by : a \in {a \in approvals : Bound(a, p, c) /\ HumanSlot(a, p, c)}}
 
-TrustedPosts(n, r, x) ==
-    {q \in posts : /\ q.name = n /\ q.repo = r /\ q.head = x
-                   /\ \/ <<n, q.by>> \in Trusted
-                      \/ "untrusted-check" \in Faults
-                      \/ "trusted-for-any-check" \in Faults /\ IsCheckKey(q.by)}
-CheckPasses(n, r, x) ==
-    \E q \in TrustedPosts(n, r, x) :
-        /\ q.result = "pass"
-        /\ \A q2 \in TrustedPosts(n, r, x) : q2.seq <= q.seq \/ "first-pass-wins" \in Faults
+CheckProducers(x) ==
+    {k \in Keys :
+        /\ x.pin = None \/ k = x.pin \/ "other-producer-satisfies-pin" \in Faults
+        /\ \/ <<x.check, k>> \in Trusted
+           \/ "untrusted-check" \in Faults
+           \/ "trusted-for-any-check" \in Faults /\ IsCheckKey(k)}
+
+MatchesCheck(q, x, p, c) ==
+    /\ q.repo = p.repo /\ q.context = x.context
+    /\ CASE x.context = "commit" -> q.head = c.new
+         [] x.context = "target" -> /\ q.head = c.new /\ q.ref = c.ref
+                                    /\ q.base = c.old \/ "check-any-target" \in Faults
+         [] x.context = "merge"  -> /\ q.ref = c.ref /\ q.base = c.old
+                                    /\ q.merge = c.new \/ "merge-oid-ignored" \in Faults
+
+TrustedPosts(x, p, c) ==
+    {q \in posts : q.name = x.check /\ q.by \in CheckProducers(x) /\ MatchesCheck(q, x, p, c)}
+
+RunNumber(q) == IF q.signed THEN q.run ELSE q.seq
+
+NewerRun(later, earlier) ==
+    IF "arrival-picks-run" \in Faults THEN later.seq > earlier.seq
+    ELSE IF "first-pass-wins" \in Faults /\ ~earlier.signed /\ ~later.signed
+         THEN later.seq < earlier.seq
+    ELSE IF later.signed = earlier.signed THEN RunNumber(later) > RunNumber(earlier)
+    ELSE later.signed
+
+CurrentCheckRows(x, p, c) ==
+    LET eligible == TrustedPosts(x, p, c)
+        comparable == IF "rerun-supersedes-other-check" \in Faults
+                      THEN {q \in posts : MatchesCheck(q, x, p, c)}
+                      ELSE eligible
+    IN {q \in eligible :
+          ~\E later \in comparable :
+              /\ later.by = q.by /\ NewerRun(later, q)
+              /\ ~("late-run-counts" \in Faults /\ q.status = "passed"
+                   /\ later.seq < q.seq /\ later.status = "pending")}
+
+CheckCredits(x, p, c) ==
+    LET current == CurrentCheckRows(x, p, c) IN
+    {q \in current : q.status = "passed"
+                     /\ ~\E row \in current : row.by = q.by /\ row.status = "failed"}
+
+CheckPasses(x, p, c) ==
+    LET current == CurrentCheckRows(x, p, c)
+        passing == CheckCredits(x, p, c)
+    IN /\ passing # {}
+       /\ {q.by : q \in current} = {q.by : q \in passing}
 
 \* Code owners come from the ref being changed, never from the change.
 OwnersFor(c) == IF "codeowners-from-change" \in Faults THEN CodeOwners[c.new] ELSE CodeOwners[c.old]
@@ -407,7 +474,7 @@ Meets(x, p, c) ==
       [] x.req = "no-delete"    -> UpdateKind(c) # "delete"
       [] x.req = "review"       -> Cardinality(Counted(p, c)) >= x.n
       [] x.req = "fresh-target" -> TRUE   \* folded into Bound
-      [] x.req = "check"        -> CheckPasses(x.check, p.repo, c.new)
+      [] x.req = "check"        -> CheckPasses(x, p, c)
       [] x.req = "codeowners"   -> OwnersFor(c) = {} \/ Counted(p, c) \cap OwnersFor(c) # {}
       [] x.req = "signed-commits" ->
             \A y \in Brings(c) : SignedBy[y] # None \/ "unsigned-lands-under-signed-rule" \in Faults
@@ -503,7 +570,9 @@ Register(g) ==
 \* is immutable; equal rows are abstracted to a single effective grant.
 GrantWritable(g) == IF g[2] = "*" THEN reserved = {} ELSE ~Fenced(g[2])
 IssueLevel(k, g) ==
-    IF g[2] = "*" THEN TRUE ELSE Rank[chanRole[ChanOf(g[2])][k]] >= Rank[g[3]]
+    IF g[2] = "*" THEN TRUE ELSE Rank[Level(chanRole[ChanOf(g[2])][k])] >= Rank[g[3]]
+IssueCeiling(g) ==
+    g[2] = "*" \/ Rank[Ceiling(g[2])] >= Rank[g[3]] \/ "grant-cap-at-use-only" \in Faults
 ScopeAdmin(k, g) ==
     /\ ~Owned(k) /\ commRole[k] # "none"
     /\ IF g[2] = "*" THEN commRole[k] = "admin" ELSE chanRole[ChanOf(g[2])][k] = "admin"
@@ -511,7 +580,7 @@ ScopeAdmin(k, g) ==
 Grant(k, g) ==
     /\ g \notin grants /\ ~Owned(k) /\ commRole[k] # "none"
     /\ owner[g[1]] = k \/ "issue-by-nonowner" \in Faults
-    /\ IssueLevel(k, g) /\ GrantWritable(g)
+    /\ IssueLevel(k, g) /\ IssueCeiling(g) /\ GrantWritable(g)
     /\ grants' = grants \cup {g}
     /\ act' = [kind |-> "grant", by |-> k, grant |-> g]
     /\ UNCHANGED <<archived, commRole, chanRole, owner, gov, ver, sent, govlog, gitVars, receipts, audit>>
@@ -607,12 +676,31 @@ Approve(e) ==
     /\ UNCHANGED <<archived, commRole, chanRole, grants, gov, ver, sent, govlog,
                    refs, visible, pushed, brought, pending, reserved, posts, receipts, audit>>
 
-\* Anyone can post a check result.  Only a trusted one counts.
+\* Admission binds the same fields that the gate can judge. The merge's
+\* signed head is provenance; one merge OID has one run stream per producer.
+CheckKey(q) ==
+    <<q.by, q.name, q.repo, q.context,
+      CASE q.context = "commit" -> <<q.head>>
+        [] q.context = "target" -> <<q.ref, q.head, q.base>>
+        [] q.context = "merge"  -> <<q.ref, q.base, q.merge>>>>
+
+PostRow(e, seq) ==
+    [seq |-> seq, by |-> e.by, name |-> e.name, repo |-> e.repo, context |-> e.context,
+     ref |-> e.ref, head |-> e.head, base |-> e.base, merge |-> e.merge,
+     signed |-> e.signed, run |-> e.run, status |-> e.status]
+
+\* Exact repeats and pending after terminal succeed without changing state.
+\* They are stuttering steps, already allowed by Spec. Conflicting terminal
+\* results are refused. Finishing an older run still appends to history.
+\* The wire's integer bound is outside this model; the instances fix small runs.
 Post(e) ==
-    /\ e[4] \in visible[e[3]]
-    /\ ~\E q \in posts : <<q.by, q.name, q.repo, q.head, q.result>> = e
-    /\ posts' = posts \cup {[seq |-> Cardinality(posts), by |-> e[1], name |-> e[2],
-                             repo |-> e[3], head |-> e[4], result |-> e[5]]}
+    LET run == {q \in posts : q.signed /\ q.run = e.run /\ CheckKey(q) = CheckKey(e)} IN
+    /\ e.signed /\ e.run \in Nat /\ 1 <= e.run
+    /\ ~Fenced(e.repo) \/ "check-admission-unfenced" \in Faults
+    /\ ~\E q \in run : q.status = e.status
+    /\ \/ ~\E q \in run : q.status # "pending"
+       \/ "terminal-undone" \in Faults
+    /\ posts' = posts \cup {PostRow(e, Cardinality(posts))}
     /\ act' = [kind |-> "post"]
     /\ UNCHANGED <<govVars, refs, visible, pushed, brought, pending, reserved, approvals, receipts, audit>>
 
@@ -640,11 +728,8 @@ Decision(p, ok) ==
      evidence |-> IF "receipt-omits-evidence" \in Faults THEN {}
                   ELSE UNION {EvidenceFor(p, c) : c \in p.cmds},
      checks   |-> IF "receipt-omits-checks" \in Faults THEN {}
-                  ELSE UNION {UNION {{q \in TrustedPosts(x.check, p.repo, c.new) :
-                                         /\ q.result = "pass"
-                                         /\ \A q2 \in TrustedPosts(x.check, p.repo, c.new) :
-                                               q2.seq <= q.seq} :
-                                       x \in {x \in EffectiveRules(p.repo, c.ref) : x.req = "check"}} :
+                  ELSE UNION {UNION {CheckCredits(x, p, c) :
+                              x \in {x \in EffectiveRules(p.repo, c.ref) : x.req = "check"}} :
                               c \in p.cmds}]
 
 Stamp(x, n) ==
@@ -717,7 +802,7 @@ MayRead(k, r, door) ==
       [] door = "state" /\ "state-for-community" \in Faults       -> commRole[k] # "none"
       [] OTHER -> IF "read-skips-owner-admission" \in Faults
                   THEN commRole[k] # "none"
-                       /\ Rank[MaxRole(chanRole[ChanOf(r)][k], ViaGrant(k, r))] >= Rank["guest"]
+                       /\ Rank[MaxRole(Level(chanRole[ChanOf(r)][k]), ViaGrant(k, r))] >= Rank["guest"]
                   ELSE Holds(k, r, "guest")
 
 Shown(r, door) ==
@@ -762,24 +847,39 @@ TypeOK ==
     /\ chanRole \in [Channels -> [Keys -> ChanRoles]]
     /\ archived \in [Channels -> BOOLEAN]
     /\ owner \in [Agents -> People \cup {None}]
-    /\ grants \subseteq Agents \X (Repos \cup {"*"}) \X (ChanRoles \ {"none"})
+    /\ grants \subseteq Agents \X (Repos \cup {"*"}) \X (Levels \ {"none"})
     /\ refs \in [Repos -> [Refs -> CommitOrNone]]
     /\ \A r \in Repos : visible[r] \subseteq Commits /\ ChanOf(r) \in Channels
+    /\ \A q \in posts :
+        /\ q.by \in Keys /\ q.name \in CheckNames /\ q.repo \in Repos
+        /\ q.context \in {"commit", "target", "merge"} /\ q.ref \in Refs
+        /\ q.head \in Commits /\ q.base \in CommitOrNone
+        /\ q.merge \in (IF q.context = "merge" THEN Commits ELSE {NoCommit})
+        /\ q.status \in {"pending", "passed", "failed"} /\ q.seq \in Nat
+        /\ IF q.signed THEN q.run \in Nat /\ q.run > 0
+           ELSE q.context = "commit" /\ q.status # "pending"
     /\ \A x \in receipts : x.for \in Keys
+
+\* No ceiling the floor sets for one of repo r's labels is below level n.
+CapsAllow(r, n) ==
+    \A x \in Floor : x.req = "grant-cap" /\ x.scope \in LabelsOf(r) => Rank[x.check] >= Rank[n]
 
 \* k may act at level n in repo r now.  Authority comes only from the
 \* channel r is bound to, by one of two routes: k's own role there, or,
 \* for an agent with a recorded owner, a live grant for r at level n or
-\* above from an owner who holds level n there himself.  Neither k nor its
-\* owner is banned.
+\* above from an owner who holds level n there himself, where no ceiling
+\* the floor sets for r is below n.  Neither k nor its owner is banned, and
+\* a writer of the channel, k or its owner, holds no level there.
 MayAct(k, r, n) ==
     LET ch == ChanOf(r) IN
     /\ commRole[k] # "none"
     /\ k \in Agents /\ owner[k] # None => commRole[owner[k]] # "none"
-    /\ \/ Rank[chanRole[ch][k]] >= Rank[n]
+    /\ chanRole[ch][k] # "writer"
+    /\ \/ Rank[Level(chanRole[ch][k])] >= Rank[n]
        \/ /\ k \in Agents /\ owner[k] # None
           /\ \E x \in grants : x[1] = k /\ CoversRepo(x, r) /\ Rank[x[3]] >= Rank[n]
-          /\ Rank[chanRole[ch][owner[k]]] >= Rank[n]
+          /\ Rank[Level(chanRole[ch][owner[k]])] >= Rank[n]
+          /\ CapsAllow(r, n)
 
 Person(k) == IF k \in Agents /\ owner[k] # None THEN owner[k] ELSE k
 
@@ -818,10 +918,43 @@ Reviewer(h, p, c) ==
     /\ MayAct(h, p.repo, "member")
     /\ h \notin WorkOf(p, c)
 
-\* The newest result a trusted reporter posted for exactly this commit.
-LatestTrustedPass(n, r, x) ==
-    LET mine == {q \in posts : q.name = n /\ q.repo = r /\ q.head = x /\ <<n, q.by>> \in Trusted}
-    IN \E q \in mine : q.result = "pass" /\ ~\E q2 \in mine : q2.seq > q.seq
+\* Independent statement of the check evidence a proposed update can use.
+\* Compare each producer's own history on the bound subject, then quantify
+\* over the current results of the producers named by the policy.
+EvidenceForCheck(q, rule, p, c) ==
+    /\ q.repo = p.repo /\ q.name = rule.check /\ q.context = rule.context
+    /\ <<q.name, q.by>> \in Trusted
+    /\ rule.pin \in {None, q.by}
+    /\ (q.context = "commit" => q.head = c.new)
+    /\ (q.context = "target" => q.ref = c.ref /\ q.head = c.new /\ q.base = c.old)
+    /\ (q.context = "merge" => q.ref = c.ref /\ q.base = c.old /\ q.merge = c.new)
+
+LatestTrustedRows(rule, p, c) ==
+    LET eligible == {q \in posts : EvidenceForCheck(q, rule, p, c)} IN
+    {q \in eligible :
+        \A other \in eligible :
+            other.by = q.by =>
+                IF q.signed THEN (~other.signed \/ other.run <= q.run)
+                ELSE ~other.signed /\ other.seq <= q.seq}
+
+LatestTrustedPass(rule, p, c) ==
+    LET current == LatestTrustedRows(rule, p, c) IN
+    /\ \E q \in current : q.status = "passed"
+    /\ \A q \in current :
+         \E result \in current : result.by = q.by /\ result.status = "passed"
+    /\ \A q \in current : q.status # "failed"
+
+\* Each signed run can have one pending row and one terminal row, in that
+\* order, regardless of when it was superseded. No-op submissions add none.
+CheckRunsAdmitted ==
+    \A q, other \in posts :
+        /\ q.signed /\ other.signed /\ q.run = other.run /\ q.seq < other.seq
+        /\ q.by = other.by /\ q.name = other.name /\ q.repo = other.repo
+        /\ q.context = other.context
+        /\ (q.context # "merge" => q.head = other.head)
+        /\ (q.context # "commit" => q.ref = other.ref /\ q.base = other.base)
+        /\ (q.context = "merge" => q.merge = other.merge)
+        => q.status = "pending" /\ other.status # "pending"
 
 Satisfied(x, p, c) ==
     CASE x.req = "admin-push"   -> MayAct(p.by, p.repo, "admin")
@@ -829,7 +962,7 @@ Satisfied(x, p, c) ==
       [] x.req = "no-delete"    -> Kind(c) # "delete"
       [] x.req = "review"       -> Cardinality({h \in People : Reviewer(h, p, c)}) >= x.n
       [] x.req = "fresh-target" -> TRUE   \* a condition on approvals, above
-      [] x.req = "check"        -> LatestTrustedPass(x.check, p.repo, c.new)
+      [] x.req = "check"        -> LatestTrustedPass(x, p, c)
       [] x.req = "codeowners"   -> CodeOwners[c.old] # {} =>
                                      \E h \in CodeOwners[c.old] : Reviewer(h, p, c)
       [] x.req = "signed-commits" ->
@@ -922,7 +1055,8 @@ GrantCommandsAuthorized ==
     [][CASE act'.kind = "grant" ->
                LET k == act'.by  g == act'.grant IN
                /\ k = owner[g[1]] /\ ~Owned(k) /\ commRole[k] # "none"
-               /\ g[2] \in Repos => Rank[chanRole[ChanOf(g[2])][k]] >= Rank[g[3]]
+               /\ g[2] \in Repos => Rank[Level(chanRole[ChanOf(g[2])][k])] >= Rank[g[3]]
+               /\ g[2] \in Repos => CapsAllow(g[2], g[3])
          [] act'.kind = "revoke" ->
                LET k == act'.by  g == act'.grant IN
                k # owner[g[1]] =>
@@ -956,14 +1090,12 @@ IsReceiptOf(x, p, ok) ==
            /\ {a.by : a \in actual} = {a.by : a \in eligible}
            /\ Cardinality(actual) = Cardinality({a.by : a \in actual})
     /\ x.checks =
-          UNION {{q \in posts :
-                    /\ q.repo = p.repo /\ q.head = c.new /\ q.result = "pass"
-                    /\ <<q.name, q.by>> \in Trusted
-                    /\ \E y \in Governing(p.repo, c.ref) : y.req = "check" /\ y.check = q.name
-                    /\ ~\E q2 \in posts : /\ q2.name = q.name /\ q2.repo = q.repo
-                                          /\ q2.head = q.head /\ <<q.name, q2.by>> \in Trusted
-                                          /\ q2.seq > q.seq} :
-                 c \in p.cmds}
+          UNION {UNION {
+              LET current == LatestTrustedRows(rule, p, c) IN
+              {q \in current : q.status = "passed"
+                /\ \A other \in current : other.by = q.by => other.status # "failed"} :
+              rule \in {rule \in Governing(p.repo, c.ref) : rule.req = "check"}} :
+              c \in p.cmds}
 
 Unnumbered(x) ==
     [by |-> x.by, for |-> x.for, repo |-> x.repo, cmds |-> x.cmds, ok |-> x.ok,
@@ -995,6 +1127,7 @@ ReservationsFenced ==
           /\ commRole' = commRole /\ owner' = owner
           /\ chanRole'[ChanOf(r)] = chanRole[ChanOf(r)]
           /\ archived'[ChanOf(r)] = archived[ChanOf(r)]
+          /\ {q \in posts' : q.repo = r} = {q \in posts : q.repo = r}
           /\ \A d \in DocIds : d[2] \in {None, r} => gov'[d] = gov[d]
           /\ act'.kind # "expire" => {x \in grants : CoversRepo(x, r)} = {x \in grants' : CoversRepo(x, r)}]_vars
 
@@ -1022,6 +1155,12 @@ NeverLandsReviewed ==
     ~\E x \in receipts : x.ok /\ x.evidence # {} /\ \E y \in x.rules : \E z \in y[2] : z.req = "review"
 NeverLandsChecked ==
     ~\E x \in receipts : x.ok /\ x.checks # {} /\ \E y \in x.rules : \E z \in y[2] : z.req = "check"
+NeverLandsCurrentRerun ==
+    ~\E x \in receipts : x.ok /\ \E q \in x.checks : q.name = "ci" /\ q.run = 2
+NeverLandsMergeWithProvenance ==
+    ~\E x \in receipts : x.ok /\ \E q \in x.checks : q.context = "merge" /\ q.head # q.merge
+NeverLandsWithUnreportedProducer ==
+    ~\E x \in receipts : x.ok /\ Cardinality(x.checks) = 1
 NeverLandsSigned ==
     ~\E x \in receipts : x.ok /\ x.signers # {} /\ x.evidence # {}
                         /\ \E y \in x.rules : \E z \in y[2] : z.req = "signed-commits"
@@ -1045,6 +1184,11 @@ NeverLandsOverLowerGrant ==
           /\ (\E x \in grants : x[1] = p.by /\ CoversRepo(x, p.repo)) =>
           \E x \in grants : /\ x[1] = p.by /\ CoversRepo(x, p.repo)
                            /\ \A c \in p.cmds : Rank[x[3]] >= Rank[Baseline(c)]]_vars
+\* An owned agent is accepted while a ceiling in force for the repo is below
+\* what the push needs: its own role is never capped.
+NeverLandsOverCeiling ==
+    [][\A p \in pending : Accepted(p) /\ p.by \in Agents /\ owner[p.by] # None =>
+          \A c \in p.cmds : CapsAllow(p.repo, Baseline(c))]_vars
 \* A member agent keeps its own role when its owner leaves the channel.
 NeverLandsWithOwnerOutside ==
     [][\A p \in pending : Accepted(p) /\ p.by \in Agents /\ owner[p.by] # None =>

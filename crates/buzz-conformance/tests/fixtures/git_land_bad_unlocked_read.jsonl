@@ -1,6 +1,5 @@
-{"schema_version":4,"action":{"type":"pointer_observed","repo":"r1","refs":{"refs/heads/main":"t0"}}}
-{"schema_version":4,"action":{"type":"commits_verified","push":"p1","git_ref":"refs/heads/main","commits":{}}}
-{"schema_version":4,"action":{"type":"decide","push":"p1","repo":"r1","git_ref":"refs/heads/main","new_tip":"t1","actor":"g","read_version":7,"verdict":"allow","valid_until":9000,"evidence":["approval-d"],"checks":["ci-pass-3"],"signatures":{"state":"read","introduced":[],"walk_complete":true,"requires_signed":false,"status":"all_signed","signers":[],"approval_actors":{"approval-d":"reviewer"},"owners":{"reviewer":{"state":"unowned"}}}}}
-{"schema_version":4,"action":{"type":"land","push":"p1","refs":{"refs/heads/main":"t1"},"cas_version":8,"swapped_at":5000,"cas":"won"}}
-{"schema_version":4,"action":{"type":"receipt","push":"p1","git_ref":"refs/heads/main","verdict":"allow","evidence":["approval-d"],"checks":["ci-pass-3"],"signers":[],"signatures_complete":true}}
-{"schema_version":4,"action":{"type":"pointer_observed","repo":"r1","refs":{"refs/heads/main":"t1"}}}
+{"schema_version":3,"action":{"type":"pointer_observed","repo":"r1","refs":{"refs/heads/main":"t0"}}}
+{"schema_version":3,"action":{"type":"decide","push":"p1","repo":"r1","git_ref":"refs/heads/main","new_tip":"t1","actor":"g","read_version":7,"verdict":"allow","valid_until":9000,"evidence":["approval-d"],"counted_checks":[],"checks":{"state":"read","community":"community","base":"t0","requirements":[],"statements":[]},"authority":{"state":"read","admitted":true,"own_role":"none","owner_role":"admin","grant_level":"member","cap":"member"},"command":{"op":"push","create":false,"delete":false,"fast_forward":true,"is_branch":true,"admin_push":false}}}
+{"schema_version":3,"action":{"type":"land","push":"p1","refs":{"refs/heads/main":"t1"},"cas_version":8,"swapped_at":5000,"cas":"won"}}
+{"schema_version":3,"action":{"type":"receipt","push":"p1","git_ref":"refs/heads/main","verdict":"allow","evidence":["approval-d"],"checks":[]}}
+{"schema_version":3,"action":{"type":"pointer_observed","repo":"r1","refs":{"refs/heads/main":"t1"}}}
