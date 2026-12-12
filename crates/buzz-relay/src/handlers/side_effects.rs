@@ -5002,13 +5002,10 @@ pub(crate) async fn persist_dm_message_in_transaction(
     thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
 ) -> anyhow::Result<(StoredEvent, bool, Vec<StoredEvent>)> {
     let author = effective_message_author(event, &state.relay_keypair.public_key());
-    // Agent-only coordination (`audience: agents`) does not resurface a DM.
-    let agents_only = event.tags.iter().any(|tag| {
-        let tag = tag.as_slice();
-        tag.first().map(String::as_str) == Some("audience")
-            && tag.get(1).map(String::as_str) == Some("agents")
-    });
-    let hidden = !agents_only && buzz_db::dm::lock_dm_for_unhide(tx, channel_id, &author).await?;
+    // A message that earns no attention (agent-only coordination) does not
+    // resurface a DM.
+    let hidden = buzz_core::attention::earns_attention(event)
+        && buzz_db::dm::lock_dm_for_unhide(tx, channel_id, &author).await?;
     #[cfg(test)]
     notice_barrier::reached(channel_id, event.id.as_bytes()).await;
     let (stored, inserted) = buzz_db::event::insert_event_with_thread_metadata_in_transaction(

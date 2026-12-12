@@ -713,6 +713,122 @@ async fn activity_threads_and_mentions_follow_the_thread_position() {
     assert_eq!(f.mention_ids(false).await, []);
 }
 
+/// A message for agents only earns no attention: it moves its thread's row
+/// and shows as its preview, but the thread's unread follows the newest reply
+/// that earns attention, and a tag in it is no mention. Mutations: drop the
+/// attention lookup from the thread's unread → RED (a quiet reply after the
+/// read position makes the thread unread); drop the attention check from the
+/// mention reads → RED (the quiet tag is listed and counted).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_agents_only_replies_earn_no_attention() {
+    let f = fixture().await;
+    f.list().await;
+    let agents = || Tag::parse(["audience", "agents"]).expect("tag");
+    let root = f.post(&f.me, "my question", 10).await;
+    let answer = f.reply(&f.other, &root, "an answer", 20).await;
+    let thread = f.row(&root.id.to_hex()).await;
+    assert!(thread.unread);
+
+    // A quiet reply that tags me moves the row and is its preview, and
+    // leaves the thread unread because of the answer, not because of it.
+    let status = f.event(&f.other, 9, "agent status", 30, vec![f.tag_me(), agents()]);
+    f.store(&status, f.channel, Some((&root, false))).await;
+    let page = f.list().await;
+    let moved = page
+        .rows
+        .iter()
+        .find(|row| row.id == root.id.to_hex())
+        .expect("thread row");
+    assert!(moved.unread && moved.sort_at > thread.sort_at);
+    assert_eq!(preview_text(moved), Some("agent status"));
+    // The tag is no mention: neither counted nor in the feed.
+    let totals = page.totals.expect("totals");
+    assert_eq!((totals.thread, totals.mention), (1, 0));
+    assert_eq!(f.mention_ids(false).await, []);
+
+    // Reading through the answer reads the thread, though the quiet reply
+    // arrived after it.
+    assert_eq!(
+        f.mark_through(Some(&root), &answer).await,
+        IntentOutcome::Applied
+    );
+    let read = f.row(&root.id.to_hex()).await;
+    assert!(!read.unread);
+    assert_eq!(preview_text(&read), Some("agent status"));
+    let more = f.event(&f.other, 9, "more status", 40, vec![agents()]);
+    f.store(&more, f.channel, Some((&root, false))).await;
+    assert!(!f.row(&root.id.to_hex()).await.unread);
+    assert_eq!(f.list().await.totals.expect("totals").thread, 0);
+
+    // A reply for everyone, under a quiet one, makes it unread again.
+    let second = f.reply(&f.other, &root, "a second answer", 50).await;
+    let last = f.event(&f.other, 9, "last status", 60, vec![agents()]);
+    f.store(&last, f.channel, Some((&root, false))).await;
+    let row = f.row(&root.id.to_hex()).await;
+    assert!(row.unread);
+    assert_eq!(preview_text(&row), Some("last status"));
+    // Deleted, it no longer counts: the newest reply that earns attention
+    // is the answer I read.
+    f.delete(&second).await;
+    assert!(!f.row(&root.id.to_hex()).await.unread);
+
+    // A quiet reply that answers me, or tags me, puts no thread on my
+    // list: not my own note, and not someone else's thread, though it has
+    // a reply I have not read.
+    let note = f.post(&f.me, "my note", 70).await;
+    let quiet = f.event(&f.other, 9, "noted", 80, vec![agents()]);
+    f.store(&quiet, f.channel, Some((&note, false))).await;
+    let other_topic = f.post(&f.other, "another topic", 100).await;
+    f.reply(&f.other, &other_topic, "thinking aloud", 110).await;
+    let quiet = f.event(&f.other, 9, "fyi", 120, vec![f.tag_me(), agents()]);
+    f.store(&quiet, f.channel, Some((&other_topic, false)))
+        .await;
+    let listed: Vec<String> = f.list().await.rows.into_iter().map(|row| row.id).collect();
+    assert!(!listed.contains(&note.id.to_hex()), "answered quietly");
+    assert!(!listed.contains(&other_topic.id.to_hex()), "tagged quietly");
+}
+
+/// [`earns_attention_sql`](super::attention::earns_attention_sql) gives the
+/// answer of [`buzz_core::attention::earns_attention`] for every tag shape.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_attention_sql_matches_the_rule() {
+    let f = fixture().await;
+    let shapes: [&[&[&str]]; 7] = [
+        &[],
+        &[&["audience", "details"]],
+        &[&["audience"]],
+        &[&["audience", "Agents"]],
+        &[&["p", "agents"]],
+        &[&["audience", "agents"]],
+        &[&["t", "x"], &["audience", "agents", "extra"]],
+    ];
+    for (offset, shape) in shapes.into_iter().enumerate() {
+        let tags = shape
+            .iter()
+            .map(|parts| Tag::parse(parts.iter().copied()).expect("tag"))
+            .collect();
+        let event = f.event(&f.other, 9, "shape", offset as u64, tags);
+        f.store(&event, f.channel, None).await;
+        let sql = format!(
+            "SELECT {} FROM events WHERE community_id = $1 AND id = $2",
+            super::attention::earns_attention_sql("tags")
+        );
+        let earns: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(f.community.as_uuid())
+            .bind(event.id.as_bytes().as_slice())
+            .fetch_one(&f.pool)
+            .await
+            .expect("attention");
+        assert_eq!(
+            earns,
+            buzz_core::attention::earns_attention(&event),
+            "{shape:?}"
+        );
+    }
+}
+
 /// A cold cache with more live threads than one read checks for staleness
 /// still lists every thread: each read builds the missing rows, not the same
 /// most recently engaged ones again.
@@ -1023,9 +1139,10 @@ async fn activity_since_returns_changes_and_removals() {
     assert_eq!(ids, [root.id.to_hex()]);
     let marker = page.marker.expect("marker");
 
-    // A mention is not a row of the list. One that changes no row (it is
-    // for agents only, so it is not the conversation's preview) still
-    // refreshes the totals.
+    // A mention is not a row of the list. One that changes no row still
+    // refreshes the totals: this one is for agents only, so it is not the
+    // conversation's preview, and it earns no attention, so it counts
+    // nothing.
     f.age().await;
     let ping = f.event(
         &f.other,
@@ -1037,7 +1154,7 @@ async fn activity_since_returns_changes_and_removals() {
     f.store(&ping, f.channel, None).await;
     let page = f.read(&since(marker)).await;
     assert!(page.rows.is_empty());
-    assert_eq!(page.totals.expect("totals").mention, 1);
+    assert_eq!(page.totals.expect("totals").mention, 0);
     let marker = page.marker.expect("marker");
     f.age().await;
     assert!(f.read(&since(marker)).await.totals.is_none());

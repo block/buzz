@@ -145,15 +145,6 @@ fn id32(bytes: &[u8]) -> Option<Id> {
     bytes.try_into().ok()
 }
 
-/// The app convention for a message only agents need: not shown in previews.
-fn agents_only(event: &Event) -> bool {
-    event.tags.iter().any(|tag| {
-        let parts = tag.as_slice();
-        parts.first().map(String::as_str) == Some("audience")
-            && parts.get(1).map(String::as_str) == Some("agents")
-    })
-}
-
 /// The first valid 64-hex `e` tag in signed order, as the edit lookup uses.
 fn edit_target(event: &Event) -> Option<Id> {
     event.tags.iter().find_map(|tag| {
@@ -243,7 +234,9 @@ pub(crate) fn stage(
     };
     let top_level =
         thread.is_none_or(|meta| meta.depth == 0 || (meta.depth == 1 && meta.broadcast));
-    if top_level && !agents_only(event) {
+    let earns = buzz_core::attention::earns_attention(event);
+    // A message that earns no attention is never a conversation's preview.
+    if top_level && earns {
         keep_newer(&mut staged.head, message.clone());
     }
     if let Some(thread) = root.and_then(|root| staged.threads.get_mut(&root)) {
@@ -259,7 +252,11 @@ pub(crate) fn stage(
     for scope in scopes {
         staged.engage((author, scope), Some((received_at, id)));
     }
-    let Some(root) = root else { return };
+    // Nor does it pull anyone else into its thread, by a tag or by answering
+    // them: that would list the thread for them, unread for earlier replies.
+    let Some(root) = root.filter(|_| earns) else {
+        return;
+    };
     for person in tagged(event).filter(|p| *p != author).take(MAX_TAGGED) {
         staged.engage((person, Some(root)), None);
     }

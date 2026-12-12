@@ -80,8 +80,8 @@ those views draw; filter and re-sort the rows on the client.
 | `kind` | `id` | Listed when | `preview` |
 |---|---|---|---|
 | `channel`, `dm`, `solo` | channel UUID | you are a current member of the channel. `dm` is a DM channel, `solo` a channel labelled `buzz.solo`, `channel` the rest | newest top-level message |
-| `thread` | root event id | the thread has a reply, its channel is one you are in, and you are part of it: you replied, someone replied to your message, a reply tagged you, within the last 30 days; or you muted it or flagged it unread | newest reply |
-| `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, arrived within `retention_seconds`, is not deleted and is not yours | the message itself |
+| `thread` | root event id | the thread has a reply, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message or tagged you, within the last 30 days; or you muted it or flagged it unread | newest reply |
+| `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, arrived within `retention_seconds`, is not deleted, is not yours and [earns attention](#what-earns-attention) | the message itself |
 
 `root_id` is present on thread rows and on mentions inside a thread. Names,
 types, membership lists and archived state come from Nostr channel metadata,
@@ -105,16 +105,35 @@ not this API.
   - conversation: its preview is someone else's and arrived after your read
     position, or you flagged it unread. A reply that is not broadcast never
     makes a conversation unread.
-  - thread: its newest reply is someone else's and arrived after your read
-    position, and you were last part of it (posted, were replied to, were
-    tagged) within 30 days. Or you
-    flagged it unread.
+  - thread: its newest reply that [earns attention](#what-earns-attention)
+    is someone else's and arrived after your read position, and you were last
+    part of it (posted, were replied to, were tagged) within 30 days. Or you
+    flagged it unread. The row still moves to, and previews, a newer reply
+    that earns none.
   - mention: it arrived after the read position of the channel timeline or
     thread it is in, and was not read on its own (`mark_read`). Marking that
     scope read reads its mentions.
   - A `muted` conversation or thread is never unread. A mention row inside it
     is still unread and still counted: a mention gets through a mute.
 - **`state`** is `default` or `muted`.
+
+### What earns attention
+
+A message earns attention unless it is tagged `["audience","agents"]`: a
+message meant only for agents, such as coordination between them. One that
+earns none is stored, delivered and shown like any other, and a thread's row
+still moves to it and previews it. It never makes a conversation or thread
+unread, is never a mention row or counted in `totals.mention`, sends no push
+(NIP-PL), and does not bring back a hidden DM (NIP-DV). That holds even when
+it tags you: agents use this tag exactly when people need not look. Any other
+`audience` value, or none, is for everyone. A reply for agents only does not
+make anyone but its author part of its thread: tagging you, or answering your
+message, puts no thread on your list.
+
+The relay decides this in one place (`buzz_core::attention::earns_attention`,
+with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
+unread, mentions and push cannot disagree, and a later signal is added there.
+A client applying live events to its rows uses the same rule (below).
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and
@@ -232,8 +251,10 @@ client that reads it.
   events you already receive. A message becomes its conversation's preview and
   makes the row unread when it is top-level or a reply broadcast to the
   channel, is not yours, is not tagged `["audience","agents"]`, and the
-  conversation is not muted. A reply that is not yours does the same for its
-  thread's row, whatever its audience.
+  conversation is not muted. A reply moves its thread's row and becomes its
+  preview whatever its audience; it makes the row unread only when it is not
+  yours and earns attention. A message that tags you is a mention only when it
+  earns attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -420,8 +441,9 @@ rebuildable from the log in every case (Limits).
   per channel and writes the shared rows about 25 ms later, in its own
   transactions of 64 channels each. A busy channel costs one write per interval per relay process,
   and no message transaction holds or waits for a shared row. The same write
-  moves the author's read position and marks the thread as one the parent's
-  author and the people tagged are part of. Only a relay with
+  moves the author's read position and, for a reply that earns attention,
+  marks the thread as one the parent's author and the people tagged are part
+  of. Only a relay with
   `BUZZ_V1_ENABLED` on does this. A relay with it off, and any other process
   that stores messages (`buzz-admin`, for one), does none of it, so the API
   costs nothing until it is turned on.
@@ -520,6 +542,9 @@ These are accepted. Each is rare, and the counters above watch the first two.
   write, or a read that names it. A thread on the list only because it is
   muted or flagged unread has no engagement time and is checked last. This is
   the same loss as the lost-write limits above.
+- When a thread's newest reply earns no attention, its unread follows the
+  newest reply that does among its newest 512 replies. Past that, a run of
+  replies for agents only reads as read.
 - The rebuild examines a conversation's newest 512 events and a thread's newest
   512 replies. A conversation whose newest 512 events hold no top-level message
   (a channel where everything since is reactions, edits or thread replies)

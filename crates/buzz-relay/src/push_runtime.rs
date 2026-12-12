@@ -314,6 +314,12 @@ fn match_job(
     context: &MatchContext,
 ) -> anyhow::Result<Vec<buzz_db::push::WakeRequest>> {
     let mut wakes = Vec::new();
+    // A message that earns no attention (for agents only) wakes no one, under
+    // any lease: a wake is a notification, and the client cannot hold back
+    // one it was sent.
+    if !buzz_core::attention::earns_attention(&job.event.event) {
+        return Ok(wakes);
+    }
     // Collected once per event: the per-lease check below runs for every
     // non-member lease on every listed-channel message.
     let mentioned = match job.event.channel_id {
@@ -1146,6 +1152,54 @@ mod tests {
         };
         assert_eq!(gated(&[&agent]), 1, "one mention under the gate");
         assert_eq!(gated(&[&agent, &owner]), 0, "two mentions over the gate");
+    }
+
+    /// A message for agents only wakes no one, even a member it tags and a
+    /// lease that names its channel. Mutation: drop the attention check →
+    /// RED (both leases wake for the quiet message).
+    #[test]
+    fn a_message_for_agents_only_wakes_no_one() {
+        let person = nostr::Keys::generate();
+        let agent = nostr::Keys::generate();
+        let channel = uuid::Uuid::new_v4();
+        let person_hex = person.public_key().to_hex();
+        let lease = |filter: serde_json::Value| buzz_db::push::MatchLease {
+            author: person.public_key().to_bytes().to_vec(),
+            installation_id: "phone".into(),
+            generation: 1,
+            subscriptions: serde_json::json!([{"filter": filter, "class": "default"}]),
+            expires_at: Utc::now().timestamp() + 3600,
+        };
+        let context = MatchContext {
+            leases: vec![
+                lease(serde_json::json!({"kinds": [9], "#p": [person_hex]})),
+                lease(serde_json::json!({"kinds": [9], "#h": [channel.to_string()]})),
+            ],
+            memberships: [(channel, person.public_key().to_bytes().to_vec())]
+                .into_iter()
+                .collect(),
+            named_only: NamedOnlyChannels::default(),
+            listed: Default::default(),
+        };
+        let wakes = |audience: Option<&str>| {
+            let mut builder = EventBuilder::new(Kind::Custom(9), "status")
+                .tag(Tag::public_key(person.public_key()))
+                .tag(Tag::parse(["h", &channel.to_string()]).unwrap());
+            if let Some(audience) = audience {
+                builder = builder.tag(Tag::parse(["audience", audience]).unwrap());
+            }
+            let job = buzz_db::push::BatchedMatch {
+                event: buzz_core::StoredEvent::new(
+                    builder.sign_with_keys(&agent).unwrap(),
+                    Some(channel),
+                ),
+                attempt: 1,
+            };
+            match_job(&job, &context).unwrap().len()
+        };
+        assert_eq!(wakes(None), 2, "for everyone");
+        assert_eq!(wakes(Some("details")), 2, "details are for people");
+        assert_eq!(wakes(Some("agents")), 0, "for agents only");
     }
 
     /// A non-member's lease wakes only for a message that mentions them in a
