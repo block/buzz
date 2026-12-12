@@ -152,6 +152,7 @@ async fn exercise(store: Arc<dyn Store>) {
         draining: tokio_util::sync::CancellationToken::new(),
         public_scheme: RelayScheme::Https,
         public_host: Some(Arc::from("hooks.example.org")),
+        provider_hosts: Default::default(),
     };
     let first = crate::router(state.clone());
     let second = crate::router(state);
@@ -674,7 +675,7 @@ async fn owner_list_pages_by_encoded_size() {
             ..Default::default()
         },
     };
-    let url = |id| format!("https://example.org/v1/webhooks/{id}");
+    let url = |id, _provider| format!("https://example.org/v1/webhooks/{id}");
     let page = owned_page(stream::iter([Ok(entry(1)), Ok(entry(2))]), false, url)
         .await
         .ok()
@@ -725,6 +726,13 @@ impl Drop for Harness {
 
 impl Harness {
     async fn new() -> Self {
+        Self::with_hosts(None, Default::default()).await
+    }
+
+    async fn with_hosts(
+        public_host: Option<Arc<str>>,
+        provider_hosts: HashMap<String, String>,
+    ) -> Self {
         let agent = Keys::generate();
         let owner = Keys::generate();
         let profile = profile(&owner, &agent, "");
@@ -762,7 +770,8 @@ impl Harness {
             now: chrono::Utc::now,
             draining: tokio_util::sync::CancellationToken::new(),
             public_scheme: RelayScheme::Https,
-            public_host: None,
+            public_host,
+            provider_hosts: Arc::new(provider_hosts),
         };
         let app = crate::router(state);
         Self {
@@ -804,6 +813,41 @@ impl Harness {
             "provider": provider,
             "message_expr": "payload.message",
         })
+    }
+}
+
+#[tokio::test]
+async fn delivery_urls_follow_provider_hosts() {
+    for (provider, host) in [
+        ("internal", "internal-hooks.example.org"),
+        ("github", "hooks.example.org"),
+    ] {
+        let h = Harness::with_hosts(
+            Some(Arc::from("hooks.example.org")),
+            [("internal".into(), "internal-hooks.example.org".into())].into(),
+        )
+        .await;
+        let mut config = h.configure(provider, 1);
+        config["secret"] = "example-test-secret".into();
+        let (status, created) = h.save("POST", "/v1/integrations", &config).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let expected = format!(
+            "https://{host}/v1/webhooks/{}",
+            created["id"].as_str().unwrap()
+        );
+        assert_eq!(created["delivery_url"], expected);
+        let path = "/v1/integrations";
+        let header = signed_header(&h.owner, "GET", &format!("{ORIGIN}{path}"), Some(b""));
+        let request = Request::get(path)
+            .header("host", "gateway.example.org")
+            .header(AUTHORIZATION, header)
+            .body(Body::empty())
+            .unwrap();
+        let response = h.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page["integrations"][0]["delivery_url"], expected);
     }
 }
 

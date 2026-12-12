@@ -1,4 +1,5 @@
 //! Process configuration, read from `BUZZ_WEBHOOK_*` environment variables.
+use crate::store::Provider;
 use axum::http::uri::Authority;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nostr::Keys;
@@ -47,6 +48,8 @@ pub struct Config {
     pub public_scheme: RelayScheme,
     /// Optional hostname for every integration's public delivery URL.
     pub public_host: Option<String>,
+    /// Provider-specific intake hostnames, keyed by provider wire name.
+    pub provider_hosts: HashMap<String, String>,
     pub max_body_bytes: usize,
     /// Accepted skew between a provider's signed timestamp and gateway time.
     pub timestamp_tolerance_seconds: i64,
@@ -189,6 +192,17 @@ impl Config {
             Some(_) => return Err(ConfigError::Invalid("BUZZ_WEBHOOK_PUBLIC_HOST")),
             None => None,
         };
+        let provider_hosts: HashMap<String, String> = env
+            .get("BUZZ_WEBHOOK_PROVIDER_HOSTS")
+            .map(|value| serde_json::from_str(value))
+            .transpose()
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_PROVIDER_HOSTS"))?
+            .unwrap_or_default();
+        for (provider, host) in &provider_hosts {
+            if Provider::parse(provider).is_none() || !valid_community_host(host) {
+                return Err(ConfigError::Invalid("BUZZ_WEBHOOK_PROVIDER_HOSTS"));
+            }
+        }
         let management_origins: HashMap<String, String> = env
             .get("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS")
             .map(|value| serde_json::from_str(value))
@@ -219,6 +233,7 @@ impl Config {
             relay_auth_scheme,
             public_scheme,
             public_host,
+            provider_hosts,
             max_body_bytes: bounded_positive(env, "BUZZ_WEBHOOK_MAX_BODY_BYTES", 1 << 20, 16 << 20)?
                 as usize,
             timestamp_tolerance_seconds: bounded_positive(
@@ -359,6 +374,7 @@ mod tests {
         assert!(c.relay_ws_connect_addr.is_none());
         assert_eq!(c.public_scheme, RelayScheme::Https);
         assert_eq!(c.public_host, None);
+        assert!(c.provider_hosts.is_empty());
         assert_eq!(c.max_body_bytes, 1 << 20);
         assert_eq!(c.timestamp_tolerance_seconds, 300);
         assert_eq!(c.forward_concurrency, 16);
@@ -418,6 +434,30 @@ mod tests {
             Config::from_map(&env).unwrap().public_host.as_deref(),
             Some("hooks.example.org")
         );
+    }
+
+    #[test]
+    fn provider_hosts_are_validated() {
+        let mut env = base();
+        env.insert(
+            "BUZZ_WEBHOOK_PROVIDER_HOSTS".into(),
+            r#"{"internal":"internal-hooks.example.org"}"#.into(),
+        );
+        assert_eq!(
+            Config::from_map(&env).unwrap().provider_hosts["internal"],
+            "internal-hooks.example.org"
+        );
+        for value in [
+            r#"{"unknown":"hooks.example.org"}"#,
+            r#"{"github":"https://hooks.example.org"}"#,
+            "not-json",
+        ] {
+            env.insert("BUZZ_WEBHOOK_PROVIDER_HOSTS".into(), value.into());
+            assert_eq!(
+                Config::from_map(&env).unwrap_err(),
+                ConfigError::Invalid("BUZZ_WEBHOOK_PROVIDER_HOSTS")
+            );
+        }
     }
 
     #[test]
