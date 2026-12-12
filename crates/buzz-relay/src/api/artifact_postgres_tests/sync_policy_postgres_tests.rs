@@ -98,3 +98,47 @@ async fn incremental_access_gain_replays_existing_heads() {
         assert_eq!(gained["changes"][0]["event"]["id"], event.id.to_hex());
     }
 }
+
+/// One checkpoint stays valid across an access gain and then deletions. A
+/// sync from it first replays the opened channel's head, then removes only
+/// the channels the reader could read when they were deleted.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn incremental_checkpoint_survives_access_gain_then_delete() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let event = f.revision_as(&f.owner, f.private, Uuid::new_v4(), "create", None);
+    accept(&f, &event).await;
+    age_heads(&f).await;
+    let owner = incremental(&f, &f.owner, query(), None).await;
+    let peer = incremental(&f, &f.peer, query(), None).await;
+    assert_eq!(peer["changes"], json!([]));
+    let open = buzz_db::channel::ChannelUpdate {
+        visibility: Some("open".into()),
+        ..Default::default()
+    };
+    update(&f, f.private, open).await;
+    let gained = incremental(&f, &f.peer, query(), Some(&peer["checkpoint"])).await;
+    assert_eq!(gained["changes"].as_array().unwrap().len(), 1, "{gained}");
+    assert_eq!(gained["changes"][0]["event"]["id"], event.id.to_hex());
+    let private = buzz_db::channel::ChannelUpdate {
+        visibility: Some("private".into()),
+        ..Default::default()
+    };
+    update(&f, f.home, private).await;
+    for channel in [f.private, f.home] {
+        assert!(
+            buzz_db::channel::soft_delete_channel(&f.pool, f.community, channel)
+                .await
+                .unwrap()
+        );
+    }
+    let removed = |id: Uuid| json!({"type":"removeChannel","channelId":id});
+    let peer = incremental(&f, &f.peer, query(), Some(&peer["checkpoint"])).await;
+    assert_eq!(peer["changes"], json!([removed(f.private)]));
+    let owner = incremental(&f, &f.owner, query(), Some(&owner["checkpoint"])).await;
+    assert_eq!(
+        owner["changes"],
+        json!([removed(f.private), removed(f.home)])
+    );
+}
