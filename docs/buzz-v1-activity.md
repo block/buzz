@@ -213,7 +213,8 @@ It does not report a deletion that changes only a count, or a row whose only
 change is that it aged out. `reset: true` means the marker is older than 30
 days, more than 1,000 rows changed (conversations of every type if `kinds`
 names any, plus threads if it names them, counted together), or the changes
-would not fit in a 1 MiB response: discard the list and read page one.
+would not fit in a 1 MiB response plus room for 1,000 rows' read anchors
+(about 0.19 MiB more): discard the list and read page one.
 
 `kinds` filters `rows` and the threads in `removed`. `removed` names the
 conversations you left whatever `kinds` asks for, so a view of threads alone
@@ -555,8 +556,9 @@ These are accepted. Each is rare, and the counters above watch the first two.
   write interval, are marked part of a thread.
 - A thread stops being unread 30 days after you were last part of
   it, without a `since` change.
-- 64 KiB write body; 1 MiB response. DB statement and lock deadlines and an
-  eight-second request deadline bound the work.
+- 64 KiB write body; 1 MiB response, plus room for 1,000 rows' read
+  anchors (about 0.19 MiB) on a `since` read. DB statement and lock
+  deadlines and an eight-second request deadline bound the work.
 
 Apply every migration this build ships (or the equivalent desired schema),
 including 20261209170110. They include search's 0125 and 0126, described in
