@@ -136,6 +136,32 @@ impl Fixture {
         Self::new(index, buzz_search::backend::SHADOW_DEADLINE).await
     }
 
+    /// A fixture on a fresh index at the current [`buzz_search::opensearch::MAPPING_VERSION`].
+    async fn on_opensearch_current() -> Self {
+        let prefix = format!("relay-test-{}-", Uuid::new_v4().simple());
+        let base = SearchIndex::new(&OpenSearchConfig {
+            url: opensearch_url(),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: prefix.clone(),
+            index_settings: Default::default(),
+        })
+        .expect("OpenSearch client");
+        let version = buzz_search::opensearch::MAPPING_VERSION as i32;
+        let index_name = format!("{prefix}messages-v{version}-g1");
+        let index = base.at(&buzz_db::search_index::IndexGeneration {
+            generation: 1,
+            write_alias: format!("{index_name}-write"),
+            index_name,
+            mapping_version: version,
+            state: buzz_db::search_index::IndexState::Active,
+            created_age: None,
+            promoted_age: None,
+        });
+        index.ensure().await.expect("create index");
+        Self::new(index, buzz_search::backend::SHADOW_DEADLINE).await
+    }
+
     async fn community(&self) -> Community {
         let host = format!("search-backend-{}.local", Uuid::new_v4().simple());
         let id = self
@@ -216,6 +242,7 @@ impl Fixture {
             author_owner: None,
             thread_root: None,
             mentions: Vec::new(),
+            has: Vec::new(),
         };
         self.index
             .write(
@@ -761,6 +788,7 @@ async fn the_shadow_sample_percent_ramps_shadow_searches() {
         mode: buzz_search::SearchMode::FullText,
         sort: buzz_search::SearchSort::Relevance,
         from: None,
+        has: Vec::new(),
     };
     for ineligible in [query(vec![0], 1), query(vec![9], 2)] {
         f.state
@@ -1094,6 +1122,7 @@ async fn prefix_searches_follow_the_flag() {
         mode: buzz_search::SearchMode::Prefix,
         sort: buzz_search::SearchSort::Relevance,
         from: None,
+        has: Vec::new(),
     };
     let found = |hits: buzz_search::SearchResult| {
         hits.hits.iter().map(|hit| hit.event_id).collect::<Vec<_>>()
@@ -1167,6 +1196,7 @@ async fn searches_of_unindexed_kinds_stay_on_postgres() {
         mode,
         sort: buzz_search::SearchSort::Relevance,
         from: None,
+        has: Vec::new(),
     };
     let found = |query: buzz_search::SearchQuery| {
         let search = Arc::clone(&f.state.search);
@@ -1233,4 +1263,196 @@ async fn searches_of_unindexed_kinds_stay_on_postgres() {
         .search(&query(Some(vec![9]), prefix))
         .await
         .expect_err("a message search at 2 goes to the failing cluster");
+}
+
+/// Bridge `/query` `search_has` and NIP-11 `buzz-search-has` advertisement
+/// follow the live `buzz.relay.search.backend` switch:
+/// - Postgres (0) & Shadow (1): NIP-11 omits `buzz-search-has`, `/query` with
+///   `search_has` returns 400 Bad Request.
+/// - OpenSearch (2) with mapping v6: NIP-11 advertises `buzz-search-has`,
+///   standalone textless `search_has`, multi-facet AND, and `has:media`
+///   return 200 OK with the matching events; unknown facets and unindexed
+///   kinds return 400 Bad Request.
+#[tokio::test]
+#[ignore = "requires Postgres, Redis and OpenSearch"]
+async fn bridge_search_has_and_nip11_gating_follow_backend_switch() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let f = Fixture::on_opensearch_current().await;
+    let community = f.community().await;
+    let host = community.tenant.host().to_string();
+
+    let nip11_has_extension = || {
+        let state = f.state.clone();
+        let host = host.clone();
+        async move {
+            let doc = crate::nip11::nip11_document(&state, &host)
+                .await
+                .expect("nip11");
+            doc.supported_extensions
+                .unwrap_or_default()
+                .contains(&"buzz-search-has".to_string())
+        }
+    };
+
+    let post_bridge_query = |filter: Value| {
+        let state = f.state.clone();
+        let host = host.clone();
+        let owner = community.owner.clone();
+        async move {
+            let body = serde_json::to_vec(&[filter]).expect("json");
+            let url = format!("https://{host}/query");
+            let sha = <sha2::Sha256 as sha2::Digest>::digest(&body);
+            let auth_event = EventBuilder::new(Kind::HttpAuth, "")
+                .tags([
+                    Tag::parse(["u", &url]).expect("u"),
+                    Tag::parse(["method", "POST"]).expect("method"),
+                    Tag::parse(["payload", &hex::encode(sha)]).expect("payload"),
+                ])
+                .sign_with_keys(&owner)
+                .expect("sign nip98");
+            let encoded = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                serde_json::to_string(&auth_event).expect("json"),
+            );
+            let app = crate::router::build_router(state);
+            let req = Request::builder()
+                .method("POST")
+                .uri("/query")
+                .header("host", &host)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Nostr {encoded}"))
+                .body(Body::from(body))
+                .expect("req");
+            let resp = app.oneshot(req).await.expect("response");
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            (status, bytes)
+        }
+    };
+
+    // 1. Postgres (0): NIP-11 does NOT advertise `buzz-search-has`; `/query` returns 400.
+    f.set_backend(0);
+    assert!(!nip11_has_extension().await);
+    let (status, _) = post_bridge_query(json!({ "kinds": [9], "search_has": ["link"] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 2. Shadow (1): still serves from Postgres, so NIP-11 omits it and `/query` returns 400.
+    f.set_backend(1);
+    assert!(!nip11_has_extension().await);
+    let (status, _) = post_bridge_query(json!({ "kinds": [9], "search_has": ["link"] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. OpenSearch (2): NIP-11 advertises `buzz-search-has` and `/query` serves `search_has`.
+    f.set_backend(2);
+    assert!(nip11_has_extension().await);
+
+    let link_ev = f
+        .post(&community, community.open, "see https://example.org/docs")
+        .await;
+    let link_code_ev = f
+        .post(
+            &community,
+            community.open,
+            "docs https://example.org/api\n```rust\nfn main() {}\n```",
+        )
+        .await;
+    let img_ev = f
+        .post(&community, community.open, "screenshot attached")
+        .await;
+
+    let write_doc = |ev: &nostr::Event, has: Vec<&str>| {
+        let index = f.index.clone();
+        let community_id = community.tenant.community();
+        let channel = community.open;
+        let doc = SearchDocument {
+            event_id: ev.id.to_bytes(),
+            kind: 9,
+            pubkey: ev.pubkey.to_bytes(),
+            channel_id: Some(channel),
+            created_at: chrono::DateTime::from_timestamp(ev.created_at.as_secs() as i64, 0)
+                .expect("timestamp"),
+            content: ev.content.clone(),
+            channel_type: Some("stream".into()),
+            author_owner: None,
+            thread_root: None,
+            mentions: Vec::new(),
+            has: has.into_iter().map(String::from).collect(),
+        };
+        async move {
+            index
+                .write(
+                    community_id,
+                    &[doc],
+                    &[],
+                    chrono::Utc::now().timestamp_micros(),
+                )
+                .await
+                .expect("index doc");
+        }
+    };
+    write_doc(&link_ev, vec!["link"]).await;
+    write_doc(&link_code_ev, vec!["code", "link"]).await;
+    write_doc(&img_ev, vec!["image"]).await;
+    f.index.refresh().await.expect("refresh");
+
+    // Standalone textless `search_has: ["link"]`
+    let (status, bytes) = post_bridge_query(json!({ "kinds": [9], "search_has": ["link"] })).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let events: Vec<Value> = serde_json::from_slice(&bytes).expect("events");
+    let mut ids: Vec<String> = events
+        .iter()
+        .map(|e| e["id"].as_str().expect("id").to_string())
+        .collect();
+    ids.sort();
+    let mut expected = vec![link_ev.id.to_hex(), link_code_ev.id.to_hex()];
+    expected.sort();
+    assert_eq!(ids, expected);
+
+    // Multi-filter AND `search_has: ["link", "code"]`
+    let (status, bytes) =
+        post_bridge_query(json!({ "kinds": [9], "search_has": ["link", "code"] })).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let events: Vec<Value> = serde_json::from_slice(&bytes).expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0]["id"].as_str(),
+        Some(link_code_ev.id.to_hex().as_str())
+    );
+
+    // Grouped `search_has: ["media"]` matches `image`
+    let (status, bytes) = post_bridge_query(json!({ "kinds": [9], "search_has": ["media"] })).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let events: Vec<Value> = serde_json::from_slice(&bytes).expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["id"].as_str(), Some(img_ev.id.to_hex().as_str()));
+
+    // Invalid facet -> 400
+    let (status, _) = post_bridge_query(json!({ "kinds": [9], "search_has": ["bogus"] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Unindexed kind -> 400
+    let (status, _) = post_bridge_query(json!({ "kinds": [0], "search_has": ["link"] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    f.delete().await;
 }

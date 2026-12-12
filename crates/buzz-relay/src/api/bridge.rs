@@ -931,11 +931,43 @@ fn extract_search_sort(raw: &Value) -> buzz_search::SearchSort {
     }
 }
 
+/// Bridge-only `search_has` extension, advertised as `buzz-search-has` when
+/// OpenSearch with mapping v6+ is serving: keeps messages carrying every
+/// listed content or attachment facet (ANDed). Unknown values are refused with
+/// `400 Bad Request` rather than silently ignored.
+fn extract_search_has(raw: &Value) -> Result<Vec<buzz_search::SearchHas>, &'static str> {
+    let items = match raw.get("search_has") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err("search_has must be an array of strings"),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let facet = match item.as_str() {
+            Some("link") => buzz_search::SearchHas::Link,
+            Some("media") => buzz_search::SearchHas::Media,
+            Some("image") => buzz_search::SearchHas::Image,
+            Some("video") => buzz_search::SearchHas::Video,
+            Some("file") => buzz_search::SearchHas::File,
+            Some("code") => buzz_search::SearchHas::Code,
+            _ => {
+                return Err(
+                    "search_has values must be \"link\", \"media\", \"image\", \"video\", \"file\", or \"code\"",
+                );
+            }
+        };
+        if !out.contains(&facet) {
+            out.push(facet);
+        }
+    }
+    Ok(out)
+}
+
 /// Bridge-only `search_from` extension, advertised as `buzz-search-from`:
 /// `"people"` keeps messages people wrote, `"agents"` messages agents wrote.
-/// It is refused when unknown or on a filter without search text, which
-/// would otherwise drop it, so a client never gets unfiltered results it
-/// asked to filter.
+/// It is refused when unknown or on a filter without search text (or
+/// `search_has`), which would otherwise drop it, so a client never gets
+/// unfiltered results it asked to filter.
 fn extract_search_from(
     raw: &Value,
     filter: &nostr::Filter,
@@ -946,7 +978,8 @@ fn extract_search_from(
         Some(Value::String(value)) if value == "agents" => buzz_search::AuthorKind::Agent,
         Some(_) => return Err("search_from must be \"people\" or \"agents\""),
     };
-    if filter.search.as_deref().is_none_or(str::is_empty) {
+    let has_facets = extract_search_has(raw).is_ok_and(|facets| !facets.is_empty());
+    if filter.search.as_deref().is_none_or(str::is_empty) && !has_facets {
         return Err("search_from needs search text");
     }
     Ok(Some(kind))
@@ -2049,12 +2082,28 @@ async fn query_member_events(
     )
     .await?;
 
+    let mut any_search_has = false;
     for (raw, filter) in raw_filters.iter().zip(&filters) {
+        let has = extract_search_has(raw)
+            .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
+        if !has.is_empty() {
+            any_search_has = true;
+        }
         extract_search_from(raw, filter)
             .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
     }
-    if filters.iter().any(|f| f.search.is_some()) {
-        if has_mixed_search_filters(&filters) {
+    if any_search_has && !state.search.supports_search_has().await {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "search_has is not supported by the active search backend",
+        ));
+    }
+    if raw_filters
+        .iter()
+        .zip(&filters)
+        .any(|(raw, f)| is_search_filter(raw, f))
+    {
+        if has_mixed_search_filters(&raw_filters, &filters) {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
                 "mixed search and non-search filters not supported",
@@ -2941,8 +2990,20 @@ async fn count_member_events(
     Ok(Json(serde_json::json!({ "count": total })))
 }
 
-fn has_mixed_search_filters(filters: &[nostr::Filter]) -> bool {
-    filters.iter().any(|f| f.search.is_some()) && filters.iter().any(|f| f.search.is_none())
+fn is_search_filter(raw: &Value, filter: &nostr::Filter) -> bool {
+    filter.search.is_some() || extract_search_has(raw).is_ok_and(|facets| !facets.is_empty())
+}
+
+fn has_mixed_search_filters(raw_filters: &[Value], filters: &[nostr::Filter]) -> bool {
+    let any_search = raw_filters
+        .iter()
+        .zip(filters)
+        .any(|(raw, f)| is_search_filter(raw, f));
+    let any_non_search = raw_filters
+        .iter()
+        .zip(filters)
+        .any(|(raw, f)| !is_search_filter(raw, f));
+    any_search && any_non_search
 }
 
 /// Decide whether a search hit should be returned to the caller.
@@ -2996,8 +3057,11 @@ async fn handle_bridge_search(
     for (raw, filter) in raw_filters.iter().zip(filters) {
         let search_mode = extract_search_mode(raw);
         let search_page = extract_search_page(raw);
+        let search_has = extract_search_has(raw)
+            .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
         let search_text = match &filter.search {
             Some(s) if !s.is_empty() => s.clone(),
+            _ if !search_has.is_empty() => String::new(),
             _ => continue,
         };
 
@@ -3076,6 +3140,7 @@ async fn handle_bridge_search(
                     kind,
                     relay: state.relay_keypair.public_key().to_bytes(),
                 }),
+            has: search_has,
         };
 
         let search_result = state
@@ -3813,32 +3878,65 @@ pub(crate) mod postgres_tests {
 
     #[test]
     fn bridge_detects_mixed_search_and_non_search_filters() {
+        let raw = vec![
+            serde_json::json!({ "search": "hello" }),
+            serde_json::json!({ "kinds": [1] }),
+        ];
         let filters = vec![
             nostr::Filter::new().search("hello"),
             nostr::Filter::new().kind(Kind::TextNote),
         ];
 
-        assert!(has_mixed_search_filters(&filters));
+        assert!(has_mixed_search_filters(&raw, &filters));
+
+        // Standalone `search_has` (no `search` field) mixed with a non-search filter is also mixed.
+        let raw_has_mixed = vec![
+            serde_json::json!({ "kinds": [9], "search_has": ["link"] }),
+            serde_json::json!({ "kinds": [1] }),
+        ];
+        let filters_has_mixed = vec![
+            nostr::Filter::new().kind(Kind::Custom(9)),
+            nostr::Filter::new().kind(Kind::TextNote),
+        ];
+        assert!(has_mixed_search_filters(&raw_has_mixed, &filters_has_mixed));
     }
 
     #[test]
     fn bridge_accepts_all_search_filters() {
+        let raw = vec![
+            serde_json::json!({ "search": "hello" }),
+            serde_json::json!({ "search": "world" }),
+        ];
         let filters = vec![
             nostr::Filter::new().search("hello"),
             nostr::Filter::new().search("world"),
         ];
 
-        assert!(!has_mixed_search_filters(&filters));
+        assert!(!has_mixed_search_filters(&raw, &filters));
+
+        let raw_has = vec![
+            serde_json::json!({ "search": "hello" }),
+            serde_json::json!({ "kinds": [9], "search_has": ["code"] }),
+        ];
+        let filters_has = vec![
+            nostr::Filter::new().search("hello"),
+            nostr::Filter::new().kind(Kind::Custom(9)),
+        ];
+        assert!(!has_mixed_search_filters(&raw_has, &filters_has));
     }
 
     #[test]
     fn bridge_accepts_all_non_search_filters() {
+        let raw = vec![
+            serde_json::json!({ "kinds": [1] }),
+            serde_json::json!({ "kinds": [0] }),
+        ];
         let filters = vec![
             nostr::Filter::new().kind(Kind::TextNote),
             nostr::Filter::new().kind(Kind::Metadata),
         ];
 
-        assert!(!has_mixed_search_filters(&filters));
+        assert!(!has_mixed_search_filters(&raw, &filters));
     }
 
     /// Production-wiring seam for the Redis-outage boundary. Drives the real
@@ -4050,9 +4148,54 @@ pub(crate) mod postgres_tests {
                 serde_json::json!({ "search": "", "search_from": "people" }),
                 Err("search_from needs search text"),
             ),
+            (
+                serde_json::json!({ "kinds": [9], "search_has": ["link"], "search_from": "people" }),
+                Ok(Some(Person)),
+            ),
         ] {
             let filter: nostr::Filter = serde_json::from_value(raw.clone()).expect("filter");
             assert_eq!(extract_search_from(&raw, &filter), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn bridge_search_has_extension_validates_and_deduplicates() {
+        use buzz_search::SearchHas::{Code, File, Image, Link, Media, Video};
+        for (raw, expected) in [
+            (serde_json::json!({ "search": "pro" }), Ok(vec![])),
+            (
+                serde_json::json!({ "search": "pro", "search_has": null }),
+                Ok(vec![]),
+            ),
+            (
+                serde_json::json!({ "search": "pro", "search_has": [] }),
+                Ok(vec![]),
+            ),
+            (
+                serde_json::json!({
+                    "kinds": [9],
+                    "search_has": ["link", "media", "image", "video", "file", "code", "link"]
+                }),
+                Ok(vec![Link, Media, Image, Video, File, Code]),
+            ),
+            (
+                serde_json::json!({ "kinds": [9], "search_has": "link" }),
+                Err("search_has must be an array of strings"),
+            ),
+            (
+                serde_json::json!({ "kinds": [9], "search_has": ["audio"] }),
+                Err(
+                    "search_has values must be \"link\", \"media\", \"image\", \"video\", \"file\", or \"code\"",
+                ),
+            ),
+            (
+                serde_json::json!({ "kinds": [9], "search_has": [123] }),
+                Err(
+                    "search_has values must be \"link\", \"media\", \"image\", \"video\", \"file\", or \"code\"",
+                ),
+            ),
+        ] {
+            assert_eq!(extract_search_has(&raw), expected, "{raw}");
         }
     }
 

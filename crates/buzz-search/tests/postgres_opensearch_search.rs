@@ -2352,6 +2352,7 @@ async fn transient_parked_retry_failure_rotates_behind_other_communities() {
         content: stuck_msg.content.clone(),
         author_owner: None,
         mentions: Vec::new(),
+        has: Vec::new(),
     };
     let ahead = next_version(&db).await + 1_000;
     let planted = index
@@ -2434,6 +2435,7 @@ async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another(
         content: fail_msg.content.clone(),
         author_owner: None,
         mentions: Vec::new(),
+        has: Vec::new(),
     };
     let ahead = next_version(&db).await + 1_000;
     let planted = index
@@ -2985,5 +2987,320 @@ async fn a_probe_of_a_replaced_index_records_nothing() {
         .delete()
         .await
         .expect("delete index");
+    index.delete().await.expect("delete index");
+}
+
+/// End-to-end verification of `has:` attachment and content filters in
+/// OpenSearch (mapping v6):
+/// - single `has:` filters (`image`, `video`, `file`, `link`, `code`)
+/// - grouped `has:media` matching both `image` and `video`
+/// - multi-filter AND (`has:link` + `has:code`)
+/// - text + `has:` combined query
+/// - standalone textless `has:link` sorted newest-first (`created_at DESC, event_id ASC`)
+/// - message edit updating and clearing `has` facets via outbox re-index
+/// - Postgres-only service refusing `has:` with `SearchError::Unsupported`
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn has_filters_index_query_and_follow_edits_in_opensearch() {
+    use buzz_search::{ChannelScope, SearchError, SearchHas, SearchMode, SearchQuery, SearchSort};
+
+    let db = sync_db().await;
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let index = SearchIndex::new(&OpenSearchConfig {
+        url: opensearch_url(),
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: prefix,
+        index_settings: Default::default(),
+    })
+    .expect("OpenSearch client");
+    let community = search_suite::mk_community(db.pool(), "has-filters.example").await;
+    let channel = Uuid::new_v4();
+    let keys = Keys::generate();
+
+    let hash = "a".repeat(64);
+    let img_url = format!("https://relay.example.org/media/{hash}.png");
+    let vid_url = format!("https://relay.example.org/media/{hash}.mp4");
+    let pdf_url = format!("https://relay.example.org/media/{hash}.pdf");
+
+    // 1. Plain message (no facets)
+    let plain = channel_message(&keys, channel, 9, "release plain note", &[], -60);
+    // 2. Image attachment (media URL must NOT count as `link`)
+    let img_url_field = format!("url {img_url}");
+    let img_msg = channel_message(
+        &keys,
+        channel,
+        9,
+        &format!("release screenshot {img_url}"),
+        &[&["imeta", &img_url_field, "m image/png"]],
+        -50,
+    );
+    // 3. Video attachment
+    let vid_url_field = format!("url {vid_url}");
+    let vid_msg = channel_message(
+        &keys,
+        channel,
+        9,
+        &format!("demo recording {vid_url}"),
+        &[&["imeta", &vid_url_field, "m video/mp4"]],
+        -40,
+    );
+    // 4. Generic file attachment (PDF)
+    let pdf_url_field = format!("url {pdf_url}");
+    let file_msg = channel_message(
+        &keys,
+        channel,
+        9,
+        "quarterly report attached",
+        &[&["imeta", &pdf_url_field, "m application/pdf"]],
+        -30,
+    );
+    // 5. External HTTP link + mention links (only external link counts)
+    let link_old = channel_message(
+        &keys,
+        channel,
+        9,
+        "release notes at https://example.org/changelog",
+        &[],
+        -20,
+    );
+    // 6. Buzz message cross-link (counts as `link`) — newer than link_old
+    let link_buzz = channel_message(
+        &keys,
+        channel,
+        9,
+        "see buzz://message?channel=11111111-1111-1111-1111-111111111111&id=abcd",
+        &[],
+        -10,
+    );
+    // 7. Only `#channel` and `@user` rich-composer mentions (must NOT count as `link`)
+    let mention_only = channel_message(
+        &keys,
+        channel,
+        9,
+        "ping [@alice](buzz://profile/npub1abc) in [#general](buzz://channel/1111)",
+        &[],
+        -8,
+    );
+    // 8. Fenced code block containing a URL (counts as `code`, NOT `link`)
+    let code_only = channel_message(
+        &keys,
+        channel,
+        9,
+        "run this:\n```bash\ncurl https://example.org/inside-code\n```",
+        &[],
+        -6,
+    );
+    // 9. Both external link AND fenced code block — newest link overall
+    let link_and_code = channel_message(
+        &keys,
+        channel,
+        9,
+        "docs https://example.org/api\n```rust\nfn main() {}\n```",
+        &[],
+        -2,
+    );
+
+    for ev in [
+        &plain,
+        &img_msg,
+        &vid_msg,
+        &file_msg,
+        &link_old,
+        &link_buzz,
+        &mention_only,
+        &code_only,
+        &link_and_code,
+    ] {
+        db.insert_event(Scope::Channel(community, channel), ev)
+            .await
+            .expect("insert");
+    }
+
+    let task = tokio::spawn(
+        Indexer::new(db.clone(), index.clone())
+            .with_new_index_settle(Duration::ZERO)
+            .run(),
+    );
+    let wait_and_refresh = || async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let active = buzz_db::search_index::active(db.pool())
+                    .await
+                    .expect("read active generation");
+                let depth = search_outbox::depth(db.pool()).await.expect("outbox depth");
+                if active.is_some() && depth == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the indexer drains the outbox");
+        active_index(&db, &index)
+            .await
+            .refresh()
+            .await
+            .expect("refresh");
+    };
+    wait_and_refresh().await;
+
+    let store = buzz_db::SearchStore::from_pool(db.pool().clone());
+    let svc = SearchService::with_opensearch(store.clone(), index.clone())
+        .with_index_registry(db.search_index_store());
+    assert!(svc.supports_search_has().await);
+
+    let run = |q: &str, has: Vec<SearchHas>| {
+        let svc = svc.clone();
+        let q = q.to_string();
+        async move {
+            let res = svc
+                .search(&SearchQuery {
+                    community,
+                    q,
+                    channel_scope: ChannelScope::Channels(vec![channel]),
+                    kinds: Some(vec![9]),
+                    authors: None,
+                    since: None,
+                    until: None,
+                    page: 1,
+                    per_page: 20,
+                    mode: SearchMode::FullText,
+                    sort: SearchSort::Relevance,
+                    from: None,
+                    has,
+                })
+                .await
+                .expect("search");
+            res.hits
+                .into_iter()
+                .map(|h| h.event_id)
+                .collect::<Vec<[u8; 32]>>()
+        }
+    };
+
+    // Single facet filters
+    assert_eq!(
+        run("", vec![SearchHas::Image]).await,
+        vec![img_msg.id.to_bytes()]
+    );
+    assert_eq!(
+        run("", vec![SearchHas::Video]).await,
+        vec![vid_msg.id.to_bytes()]
+    );
+    assert_eq!(
+        run("", vec![SearchHas::File]).await,
+        vec![file_msg.id.to_bytes()]
+    );
+
+    // Grouped `has:media` matches both video (newer) and image (older), newest-first
+    assert_eq!(
+        run("", vec![SearchHas::Media]).await,
+        vec![vid_msg.id.to_bytes(), img_msg.id.to_bytes()]
+    );
+
+    // Standalone textless `has:link` returns newest-first and excludes media URLs,
+    // `#channel`/`@user` buzz:// mentions, and URLs inside fenced code blocks.
+    assert_eq!(
+        run("", vec![SearchHas::Link]).await,
+        vec![
+            link_and_code.id.to_bytes(),
+            link_buzz.id.to_bytes(),
+            link_old.id.to_bytes(),
+        ]
+    );
+
+    // `has:code` matches both fenced code messages, newest-first
+    assert_eq!(
+        run("", vec![SearchHas::Code]).await,
+        vec![link_and_code.id.to_bytes(), code_only.id.to_bytes()]
+    );
+
+    // Multi-filter AND: `has:link` + `has:code` matches only `link_and_code`
+    assert_eq!(
+        run("", vec![SearchHas::Link, SearchHas::Code]).await,
+        vec![link_and_code.id.to_bytes()]
+    );
+
+    // Combined text + `has:` query: "release" matches plain, img_msg, link_old;
+    // with `has:link` only `link_old` matches.
+    assert_eq!(
+        run("release", vec![SearchHas::Link]).await,
+        vec![link_old.id.to_bytes()]
+    );
+    assert_eq!(
+        run("release", vec![SearchHas::Media]).await,
+        vec![img_msg.id.to_bytes()]
+    );
+
+    // Message edits update/clear `has` facets:
+    // 1. Edit `img_msg` to remove its attachment (replace content & tags with plain text)
+    let img_target_hex = img_msg.id.to_hex();
+    let clear_img_edit = channel_message(
+        &keys,
+        channel,
+        40003,
+        "release screenshot removed",
+        &[&["e", &img_target_hex]],
+        -1,
+    );
+    db.insert_event(Scope::Channel(community, channel), &clear_img_edit)
+        .await
+        .expect("insert edit");
+    // 2. Edit `plain` to add a fenced code block
+    let plain_target_hex = plain.id.to_hex();
+    let add_code_edit = channel_message(
+        &keys,
+        channel,
+        40003,
+        "updated with code:\n```rust\nprintln!(\"hi\");\n```",
+        &[&["e", &plain_target_hex]],
+        0,
+    );
+    db.insert_event(Scope::Channel(community, channel), &add_code_edit)
+        .await
+        .expect("insert edit");
+
+    wait_and_refresh().await;
+
+    // `img_msg` is no longer returned by `has:image`
+    assert!(run("", vec![SearchHas::Image]).await.is_empty());
+    // `plain` is now returned by `has:code` (oldest created_at, so last)
+    assert_eq!(
+        run("", vec![SearchHas::Code]).await,
+        vec![
+            link_and_code.id.to_bytes(),
+            code_only.id.to_bytes(),
+            plain.id.to_bytes(),
+        ]
+    );
+
+    // Postgres-only SearchService refuses `has:` cleanly with Unsupported
+    let pg_svc = SearchService::new(store);
+    assert!(!pg_svc.supports_search_has().await);
+    let err = pg_svc
+        .search(&SearchQuery {
+            community,
+            q: String::new(),
+            channel_scope: ChannelScope::Channels(vec![channel]),
+            kinds: Some(vec![9]),
+            authors: None,
+            since: None,
+            until: None,
+            page: 1,
+            per_page: 20,
+            mode: SearchMode::FullText,
+            sort: SearchSort::Relevance,
+            from: None,
+            has: vec![SearchHas::Link],
+        })
+        .await
+        .expect_err("Postgres must refuse search_has");
+    assert!(
+        matches!(err, SearchError::Unsupported(_)),
+        "expected Unsupported, got {err:?}"
+    );
+
+    task.abort();
     index.delete().await.expect("delete index");
 }

@@ -14,6 +14,11 @@ pub enum SearchError {
     /// it again fails the same way. The text is a fixed description.
     #[error("search engine rejected the request: {0}")]
     Rejected(String),
+    /// The query uses an extension (such as `search_has`) that the active
+    /// search backend or index mapping cannot serve. Callers surface this as
+    /// `400 Bad Request`.
+    #[error("unsupported search filter: {0}")]
+    Unsupported(&'static str),
     /// OpenSearch ran out of time: the client gave up on the request, or
     /// OpenSearch ended the search at its own timeout (`timed_out: true`).
     /// The text is a fixed description.
@@ -47,6 +52,7 @@ impl SearchError {
             SearchError::Db(e) => e.kind(),
             SearchError::Engine(description) => format!("opensearch: {description}"),
             SearchError::Rejected(description) => format!("opensearch rejected: {description}"),
+            SearchError::Unsupported(description) => format!("unsupported: {description}"),
             SearchError::Timeout(description) => format!("opensearch: {description}"),
         }
     }

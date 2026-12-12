@@ -56,8 +56,8 @@ pub use buzz_core::CommunityId;
 #[doc(hidden)]
 pub use buzz_db::search::cancel;
 pub use buzz_db::search::{
-    AuthorFilter, AuthorKind, ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchHit,
-    SearchMode, SearchQuery, SearchResult, SearchSort, PROFILE_NAMES_PER_PAGE_MAX,
+    AuthorFilter, AuthorKind, ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchHas,
+    SearchHit, SearchMode, SearchQuery, SearchResult, SearchSort, PROFILE_NAMES_PER_PAGE_MAX,
 };
 pub use error::SearchError;
 pub use indexer::{BACKFILL_ENABLED_FLAG, INDEXER_ENABLED_FLAG, INDEXER_WORKERS_FLAG};
@@ -146,6 +146,22 @@ impl SearchService {
         self
     }
 
+    /// Whether this relay can currently answer `search_has` queries:
+    /// OpenSearch is the active serving backend and the active index
+    /// generation supports the `has` field (mapping version 6+).
+    pub async fn supports_search_has(&self) -> bool {
+        let Some(opensearch) = &self.opensearch else {
+            return false;
+        };
+        if !opensearch.is_opensearch_serving() {
+            return false;
+        }
+        match opensearch.target().resolve().await {
+            Ok(index) => index.supports_has(),
+            Err(_) => false,
+        }
+    }
+
     /// Execute a community-scoped message search.
     pub async fn search(&self, query: &SearchQuery) -> Result<SearchResult, SearchError> {
         self.search_inner(query, None).await
@@ -200,6 +216,14 @@ impl SearchService {
         git_reader: Option<buzz_db::git_visibility::Reader>,
     ) -> Result<SearchResult, SearchError> {
         use backend::{primary, Engine, Route};
+        if !query.has.is_empty() {
+            let Some(opensearch) = &self.opensearch else {
+                return Err(SearchError::Unsupported("search_has requires OpenSearch"));
+            };
+            if let Some(reason) = opensearch.opensearch_unsupported_reason(query) {
+                return Err(SearchError::Unsupported(reason));
+            }
+        }
         let route = match &self.opensearch {
             None => Route::Postgres,
             Some(opensearch) => opensearch.route(query),
@@ -242,6 +266,14 @@ impl SearchService {
     /// ranking evaluation. It asks the backend that would serve the search,
     /// Postgres while the relay shadows, and records no metrics.
     pub async fn search_scored(&self, query: &SearchQuery) -> Result<ScoredResult, SearchError> {
+        if !query.has.is_empty() {
+            let Some(opensearch) = &self.opensearch else {
+                return Err(SearchError::Unsupported("search_has requires OpenSearch"));
+            };
+            if let Some(reason) = opensearch.opensearch_unsupported_reason(query) {
+                return Err(SearchError::Unsupported(reason));
+            }
+        }
         match self
             .opensearch
             .as_ref()

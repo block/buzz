@@ -5315,6 +5315,7 @@ mod postgres_tests {
                 mode: buzz_search::SearchMode::Prefix,
                 sort: buzz_search::SearchSort::Relevance,
                 from: None,
+                has: Vec::new(),
             };
             async move { service.search(&query).await.expect("search").hits.len() }
         };

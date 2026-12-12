@@ -2011,6 +2011,7 @@ async fn kindless_replica_candidates_recheck_git_on_primary() {
         mode: crate::search::SearchMode::FullText,
         sort: crate::search::SearchSort::Newest,
         from: None,
+        has: Vec::new(),
     };
     let reader = crate::git_visibility::Reader {
         pubkey: owner.public_key().to_bytes(),

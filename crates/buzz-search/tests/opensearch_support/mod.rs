@@ -120,6 +120,7 @@ pub async fn search(
             mode: SearchMode::FullText,
             sort: SearchSort::Newest,
             from: None,
+            has: Vec::new(),
         })
         .await
 }
@@ -510,6 +511,7 @@ pub fn document_of(event: &Event, channel: Uuid, content: &str) -> SearchDocumen
         author_owner: None,
         thread_root: None,
         mentions: Vec::new(),
+        has: Vec::new(),
     }
 }
 
