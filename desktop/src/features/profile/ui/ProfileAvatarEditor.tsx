@@ -11,6 +11,7 @@ import { ProfileAvatarUploadPreview } from "@/features/profile/ui/ProfileAvatarU
 import { ProfileAvatarModeTabs } from "@/features/profile/ui/ProfileAvatarModeTabs";
 import { useAvatarSelection } from "@/features/profile/avatarPresentationStore";
 import { useAvatarUpload } from "@/features/profile/useAvatarUpload";
+import { processAvatarImage } from "@/features/profile/avatarImageUpload";
 import { cn } from "@/shared/lib/cn";
 import { Button } from "@/shared/ui/button";
 import { useEmojiBurst } from "@/shared/ui/EmojiBurstProvider";
@@ -187,7 +188,10 @@ export function ProfileAvatarEditor({
     isUploading,
     openPicker,
     uploadFile,
-  } = useAvatarUpload(uploadPreviewLifecycle);
+  } = useAvatarUpload({
+    ...uploadPreviewLifecycle,
+    processImage: processAvatarImage,
+  });
   const isInputDisabled = disabled || isUploading || isAnimatedApplyPending;
   const handleAnimatedApply = React.useCallback(
     (animatedUrl: string) => {
