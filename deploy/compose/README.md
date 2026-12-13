@@ -74,6 +74,27 @@ For an existing MinIO data volume, follow Silo's
 backup before upgrading. Replacing the container image upgrades the storage
 server as well as changing its registry.
 
+## Mobile pairing
+
+Desktop pairs a phone by QR code through the stateless `buzz-pair-relay`
+service (`pairing-relay`, same image as the relay). The relay advertises
+`BUZZ_PAIRING_RELAY_URL` in NIP-11, and members-only relays fall back to
+`/pair` on the relay host, so that path must reach the pairing relay:
+
+- With `compose.caddy.yml`, Caddy routes `/pair` to `pairing-relay` and the
+  port is not published.
+- Without Caddy, `pairing-relay` is published on `BUZZ_PAIR_RELAY_PORT`; route
+  `/pair` (WebSocket) on your proxy to it, next to the relay on
+  `BUZZ_HTTP_PORT`.
+
+## GIF search
+
+Set `BUZZ_KLIPY_API_KEY` in `.env` to enable the GIF picker in Buzz clients.
+The relay keeps the key, proxies search, and needs outbound HTTPS to
+`api.klipy.com`; clients load GIFs from KLIPY's CDN. Leave it unset to keep
+GIF search off. Pasted GIF URLs render either way. See
+[GIF search](../../docs/gif-search.md).
+
 ## Validation
 
 Before sharing an install link publicly, verify a fresh install with:
