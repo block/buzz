@@ -399,6 +399,10 @@ in constant memory:
 
 ```sh
 # 1. Provision structure and bulk-load messages into Postgres
+#    Pass --community-id <UUID> when the scenario's http_url host (e.g. a
+#    port-forwarded localhost) differs from the community's configured `host`
+#    column; unmatched hosts fail the batch via ON_ERROR_STOP instead of
+#    falling back to another community.
 cargo run --release -p buzz-test-client --bin buzz-loadgen -- \
   bulk-seed perf/scenarios/staging-search.toml --fast-sig \
   | psql "$DATABASE_URL"
@@ -412,9 +416,18 @@ buzz-admin search-index replace --active <N>
 buzz-admin search-index list
 
 # 3. Drive 20 searches/s + 120 searchable writes/s with visibility lag probes
+#    Raise file-descriptor limits (e.g. `ulimit -n 65536`) before high-client
+#    runs (>1,000 concurrent WebSocket connections).
 cargo run --release -p buzz-test-client --bin buzz-loadgen -- \
   run perf/scenarios/staging-search.toml --report /tmp/staging-search.json
 ```
+
+`bulk-seed` populates `events` and `thread_metadata` (reply/descendant counters)
+directly and skips `channel_heads`, `thread_heads`, `event_mentions`, and
+`search_outbox` — sufficient for search and thread-hydration benchmarks after
+`buzz-admin search-index replace`, though unread/activity head counts are not
+populated. Use `--fast-sig` only on dedicated load-test databases that real
+signature-verifying clients do not read.
 
 `perf/scenarios/staging-search.toml` models 3,500 private channels (with
 500-, 1,000-, and 3,000-channel power-user tiers), ~1.5–1.6 KiB average Zipf

@@ -1955,10 +1955,8 @@ fn production_event_writer_source_files() -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(crates_root).expect("read crates directory") {
         let crate_dir = entry.expect("read crates entry").path();
-        // The migration lint matches SQL keywords as text and `buzz-test-client`
-        // emits offline COPY/INSERT fixture SQL for loadgen bulk-seeding. Neither
-        // is a production relay writer or depends on SQLx (`just sqlx-boundary-check`).
-        if crate_dir.ends_with("buzz-migration-lint") || crate_dir.ends_with("buzz-test-client") {
+        // The migration lint matches SQL keywords as text; it is not a writer.
+        if crate_dir.ends_with("buzz-migration-lint") {
             continue;
         }
         let src = crate_dir.join("src");
@@ -1966,6 +1964,10 @@ fn production_event_writer_source_files() -> Vec<std::path::PathBuf> {
             collect_production_rs_files(&src, &mut files);
         }
     }
+
+    // `bulk_seed.rs` emits offline PostgreSQL COPY/INSERT fixture SQL for
+    // loadgen bulk-seeding rather than executing SQLx queries in the relay.
+    files.retain(|path| !path.ends_with(Path::new("buzz-test-client/src/loadgen/bulk_seed.rs")));
 
     files
 }
