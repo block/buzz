@@ -251,32 +251,54 @@ async fn poll_until(
             pending.forget();
             return false;
         }
-        if let Ok((status, body)) = shared
-            .net
-            .post(
-                keys,
-                &community.http_url,
-                "/query",
-                body_bytes.clone(),
-                None,
-            )
-            .await
-        {
-            if status.is_success() {
-                if let Ok(events) = serde_json::from_str::<Vec<Event>>(&body) {
-                    if predicate(&events) {
-                        pending.ok();
-                        return true;
-                    }
-                }
-            }
-        }
-        let now = Instant::now();
-        if now >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             pending.err("visibility timeout");
             return false;
         }
-        let wait = poll_gap.min(deadline.saturating_duration_since(now));
+        let post_result = tokio::select! {
+            _ = stop.changed() => {
+                pending.forget();
+                return false;
+            }
+            res = tokio::time::timeout(
+                remaining,
+                shared.net.post(
+                    keys,
+                    &community.http_url,
+                    "/query",
+                    body_bytes.clone(),
+                    None,
+                ),
+            ) => res,
+        };
+        match post_result {
+            Ok(Ok((status, body))) => {
+                if Instant::now() >= deadline {
+                    pending.err("visibility timeout");
+                    return false;
+                }
+                if status.is_success() {
+                    if let Ok(events) = serde_json::from_str::<Vec<Event>>(&body) {
+                        if predicate(&events) {
+                            pending.ok();
+                            return true;
+                        }
+                    }
+                }
+            }
+            Ok(Err(_)) => {}
+            Err(_) => {
+                pending.err("visibility timeout");
+                return false;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            pending.err("visibility timeout");
+            return false;
+        }
+        let wait = poll_gap.min(remaining);
         if sleep_or_stop(stop, wait).await {
             pending.forget();
             return false;
