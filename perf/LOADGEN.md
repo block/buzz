@@ -403,8 +403,13 @@ cargo run --release -p buzz-test-client --bin buzz-loadgen -- \
   bulk-seed perf/scenarios/staging-search.toml --fast-sig \
   | psql "$DATABASE_URL"
 
-# 2. Backfill OpenSearch from Postgres
-buzz-admin search-index replace
+# 2. Backfill OpenSearch from Postgres (see docs/opensearch-search-deployment.md#replacing-the-index)
+#    Look up the active generation <N>, schedule its replacement, and wait until
+#    `buzz-admin search-index list` reports `"created": true` and
+#    `"backfill_remaining": 0` (and the active search_outbox has drained).
+buzz-admin search-index list
+buzz-admin search-index replace --active <N>
+buzz-admin search-index list
 
 # 3. Drive 20 searches/s + 120 searchable writes/s with visibility lag probes
 cargo run --release -p buzz-test-client --bin buzz-loadgen -- \

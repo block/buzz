@@ -12,8 +12,12 @@
 #
 # Populate Postgres via `bulk-seed` (10.5M messages out of the box; raise
 # `history_messages_per_channel` to 50000 for ~175M full-year scale), then
-# backfill OpenSearch (`buzz-admin search-index replace`) before running:
+# backfill OpenSearch (`buzz-admin search-index list` to find active generation
+# `<N>`, `buzz-admin search-index replace --active <N>`, and wait until
+# `buzz-admin search-index list` shows `"created": true` and
+# `"backfill_remaining": 0`; see docs/opensearch-search-deployment.md):
 #   buzz-loadgen bulk-seed perf/scenarios/staging-search.toml --fast-sig | psql "$DATABASE_URL"
+#   buzz-admin search-index replace --active <N>
 #   buzz-loadgen run perf/scenarios/staging-search.toml --report /tmp/staging-search.json
 run_id = "staging-search"
 

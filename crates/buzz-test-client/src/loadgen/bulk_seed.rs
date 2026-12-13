@@ -9,7 +9,9 @@
 //! directly into `psql "$DATABASE_URL"`.
 //!
 //! After loading Postgres, backfill OpenSearch with `buzz-admin search-index
-//! replace` (or the relay's search indexer) before running `buzz-loadgen run`.
+//! list` and `buzz-admin search-index replace --active <N>` (waiting for
+//! `created: true` and `backfill_remaining: 0`) before running
+//! `buzz-loadgen run`.
 
 use std::io::{self, Write};
 
@@ -115,6 +117,7 @@ pub fn write_copy_sql<W: Write>(
                     &root_tags,
                     &root_content,
                     opts.fast_sig,
+                    None,
                 );
                 let root_id = root_row.id_hex.clone();
                 writer.push(&root_row)?;
@@ -156,6 +159,13 @@ pub fn write_copy_sql<W: Write>(
                         &tags,
                         &body,
                         opts.fast_sig,
+                        Some(ThreadLink {
+                            parent_id_hex: prev_id.clone(),
+                            parent_created_at_secs: opts.now_secs,
+                            root_id_hex: root_id.clone(),
+                            root_created_at_secs: opts.now_secs,
+                            depth: (depth + 1) as i32,
+                        }),
                     );
                     prev_id = row.id_hex.clone();
                     writer.push(&row)?;
@@ -177,6 +187,7 @@ pub fn write_copy_sql<W: Write>(
                     &hot_tags,
                     HOT_ROOT_PREFIX,
                     opts.fast_sig,
+                    None,
                 );
                 let hot_root_id = hot_row.id_hex.clone();
                 writer.push(&hot_row)?;
@@ -217,6 +228,13 @@ pub fn write_copy_sql<W: Write>(
                         &tags,
                         &body,
                         opts.fast_sig,
+                        Some(ThreadLink {
+                            parent_id_hex: hot_root_id.clone(),
+                            parent_created_at_secs: opts.now_secs,
+                            root_id_hex: hot_root_id.clone(),
+                            root_created_at_secs: opts.now_secs,
+                            depth: 1,
+                        }),
                     );
                     writer.push(&row)?;
                 }
@@ -256,13 +274,30 @@ pub fn write_copy_sql<W: Write>(
                     format!("lg-history {seq}")
                 };
                 let tags = [tag(["h", channel_id])];
-                let row = build_row(&host, channel_id, author, ts, &tags, &body, opts.fast_sig);
+                let row = build_row(
+                    &host,
+                    channel_id,
+                    author,
+                    ts,
+                    &tags,
+                    &body,
+                    opts.fast_sig,
+                    None,
+                );
                 writer.push(&row)?;
             }
         }
     }
 
     writer.finish()
+}
+
+struct ThreadLink {
+    parent_id_hex: String,
+    parent_created_at_secs: u64,
+    root_id_hex: String,
+    root_created_at_secs: u64,
+    depth: i32,
 }
 
 struct Row {
@@ -275,8 +310,10 @@ struct Row {
     content: String,
     sig_hex: String,
     channel_id: String,
+    thread: Option<ThreadLink>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_row(
     community_host: &str,
     channel_id: &str,
@@ -285,6 +322,7 @@ fn build_row(
     tags: &[Tag],
     content: &str,
     fast_sig: bool,
+    thread: Option<ThreadLink>,
 ) -> Row {
     let kind = Kind::Custom(9);
     let ts = Timestamp::from(created_at_secs);
@@ -314,6 +352,7 @@ fn build_row(
         content: content.to_string(),
         sig_hex,
         channel_id: channel_id.to_string(),
+        thread,
     }
 }
 
@@ -398,6 +437,7 @@ struct BatchWriter<'a, W: Write> {
     batch_size: usize,
     community_id: Option<&'a str>,
     in_batch: usize,
+    batch_has_threads: bool,
     total_rows: u64,
     batches: u64,
 }
@@ -409,6 +449,7 @@ impl<'a, W: Write> BatchWriter<'a, W> {
             batch_size,
             community_id,
             in_batch: 0,
+            batch_has_threads: false,
             total_rows: 0,
             batches: 0,
         }
@@ -428,7 +469,21 @@ impl<'a, W: Write> BatchWriter<'a, W> {
         write_csv_field(self.out, &row.tags_json)?;
         self.out.write_all(b",")?;
         write_csv_field(self.out, &row.content)?;
-        writeln!(self.out, ",\\x{},{}", row.sig_hex, row.channel_id)?;
+        write!(self.out, ",\\x{},{}", row.sig_hex, row.channel_id)?;
+        if let Some(link) = &row.thread {
+            self.batch_has_threads = true;
+            writeln!(
+                self.out,
+                ",\\x{},{},\\x{},{},{}",
+                link.parent_id_hex,
+                link.parent_created_at_secs,
+                link.root_id_hex,
+                link.root_created_at_secs,
+                link.depth
+            )?;
+        } else {
+            writeln!(self.out, ",,,,,")?;
+        }
 
         self.in_batch += 1;
         self.total_rows += 1;
@@ -451,42 +506,127 @@ impl<'a, W: Write> BatchWriter<'a, W> {
              tags JSONB NOT NULL, \
              content TEXT NOT NULL, \
              sig BYTEA NOT NULL, \
-             channel_id UUID NOT NULL\
+             channel_id UUID NOT NULL, \
+             parent_event_id BYTEA, \
+             parent_event_created_at_secs BIGINT, \
+             root_event_id BYTEA, \
+             root_event_created_at_secs BIGINT, \
+             thread_depth INT\
              ) ON COMMIT DROP;"
         )?;
         writeln!(
             self.out,
             "COPY _loadgen_bulk_events \
-             (community_host, id, pubkey, created_at_secs, kind, tags, content, sig, channel_id) \
+             (community_host, id, pubkey, created_at_secs, kind, tags, content, sig, channel_id, \
+              parent_event_id, parent_event_created_at_secs, root_event_id, root_event_created_at_secs, thread_depth) \
              FROM STDIN WITH (FORMAT csv);"
         )
     }
 
-    fn end_batch(&mut self) -> io::Result<()> {
-        writeln!(self.out, "\\.")?;
+    fn community_id_expr(&self) -> String {
         if let Some(cid) = self.community_id {
             let escaped = cid.replace('\'', "''");
-            writeln!(
-                self.out,
-                "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, channel_id) \
-                 SELECT '{escaped}'::uuid, b.id, b.pubkey, to_timestamp(b.created_at_secs), b.kind, b.tags, b.content, b.sig, b.channel_id \
-                 FROM _loadgen_bulk_events b \
-                 ON CONFLICT (community_id, created_at, id) DO NOTHING;"
-            )?;
+            format!("'{escaped}'::uuid")
         } else {
+            "COALESCE(\
+               (SELECT c.id FROM communities c WHERE lower(c.host) = lower(b.community_host) LIMIT 1), \
+               (SELECT c.id FROM communities c WHERE c.deleted_at IS NULL ORDER BY c.created_at ASC LIMIT 1)\
+             )"
+            .to_string()
+        }
+    }
+
+    fn end_batch(&mut self) -> io::Result<()> {
+        writeln!(self.out, "\\.")?;
+        let cid_expr = self.community_id_expr();
+        writeln!(
+            self.out,
+            "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, channel_id) \
+             SELECT {cid_expr}, b.id, b.pubkey, to_timestamp(b.created_at_secs), b.kind, b.tags, b.content, b.sig, b.channel_id \
+             FROM _loadgen_bulk_events b \
+             ON CONFLICT (community_id, created_at, id) DO NOTHING;"
+        )?;
+        if self.batch_has_threads {
+            // Populate thread_metadata and reply/descendant counters transactionally
+            // and idempotently: only rows actually inserted into thread_metadata
+            // enter _loadgen_new_replies, so re-running the script is a no-op.
             writeln!(
                 self.out,
-                "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, channel_id) \
-                 SELECT COALESCE(\
-                   (SELECT c.id FROM communities c WHERE lower(c.host) = lower(b.community_host) LIMIT 1), \
-                   (SELECT c.id FROM communities c WHERE c.deleted_at IS NULL ORDER BY c.created_at ASC LIMIT 1)\
-                 ), b.id, b.pubkey, to_timestamp(b.created_at_secs), b.kind, b.tags, b.content, b.sig, b.channel_id \
-                 FROM _loadgen_bulk_events b \
-                 ON CONFLICT (community_id, created_at, id) DO NOTHING;"
+                "CREATE TEMP TABLE _loadgen_new_replies (\
+                 community_id UUID NOT NULL, \
+                 event_created_at TIMESTAMPTZ NOT NULL, \
+                 channel_id UUID NOT NULL, \
+                 parent_event_id BYTEA NOT NULL, \
+                 parent_event_created_at TIMESTAMPTZ NOT NULL, \
+                 root_event_id BYTEA NOT NULL, \
+                 root_event_created_at TIMESTAMPTZ NOT NULL\
+                 ) ON COMMIT DROP;"
+            )?;
+            writeln!(
+                self.out,
+                "WITH inserted AS (\
+                   INSERT INTO thread_metadata \
+                     (community_id, event_created_at, event_id, channel_id, \
+                      parent_event_id, parent_event_created_at, \
+                      root_event_id, root_event_created_at, \
+                      depth, broadcast) \
+                   SELECT {cid_expr}, to_timestamp(b.created_at_secs), b.id, b.channel_id, \
+                          b.parent_event_id, to_timestamp(b.parent_event_created_at_secs), \
+                          b.root_event_id, to_timestamp(b.root_event_created_at_secs), \
+                          b.thread_depth, false \
+                   FROM _loadgen_bulk_events b \
+                   WHERE b.parent_event_id IS NOT NULL \
+                   ON CONFLICT (community_id, event_created_at, event_id) DO NOTHING \
+                   RETURNING community_id, event_created_at, channel_id, \
+                             parent_event_id, parent_event_created_at, \
+                             root_event_id, root_event_created_at\
+                 ) \
+                 INSERT INTO _loadgen_new_replies \
+                 SELECT * FROM inserted;"
+            )?;
+            writeln!(
+                self.out,
+                "INSERT INTO thread_metadata \
+                   (community_id, event_created_at, event_id, channel_id, \
+                    parent_event_id, parent_event_created_at, \
+                    root_event_id, root_event_created_at, \
+                    depth, broadcast) \
+                 SELECT DISTINCT community_id, parent_event_created_at, parent_event_id, channel_id, \
+                        NULL::bytea, NULL::timestamptz, NULL::bytea, NULL::timestamptz, 0, false \
+                 FROM _loadgen_new_replies \
+                 UNION \
+                 SELECT DISTINCT community_id, root_event_created_at, root_event_id, channel_id, \
+                        NULL::bytea, NULL::timestamptz, NULL::bytea, NULL::timestamptz, 0, false \
+                 FROM _loadgen_new_replies \
+                 ON CONFLICT (community_id, event_created_at, event_id) DO NOTHING;"
+            )?;
+            writeln!(
+                self.out,
+                "UPDATE thread_metadata tm \
+                 SET reply_count = tm.reply_count + c.cnt, \
+                     last_reply_at = GREATEST(COALESCE(tm.last_reply_at, c.max_ts), c.max_ts) \
+                 FROM (\
+                   SELECT community_id, parent_event_id AS event_id, COUNT(*)::int AS cnt, MAX(event_created_at) AS max_ts \
+                   FROM _loadgen_new_replies \
+                   GROUP BY community_id, parent_event_id\
+                 ) c \
+                 WHERE tm.community_id = c.community_id AND tm.event_id = c.event_id;"
+            )?;
+            writeln!(
+                self.out,
+                "UPDATE thread_metadata tm \
+                 SET descendant_count = tm.descendant_count + c.cnt \
+                 FROM (\
+                   SELECT community_id, root_event_id AS event_id, COUNT(*)::int AS cnt \
+                   FROM _loadgen_new_replies \
+                   GROUP BY community_id, root_event_id\
+                 ) c \
+                 WHERE tm.community_id = c.community_id AND tm.event_id = c.event_id;"
             )?;
         }
         writeln!(self.out, "COMMIT;")?;
         self.in_batch = 0;
+        self.batch_has_threads = false;
         self.batches += 1;
         Ok(())
     }
@@ -629,7 +769,79 @@ hold_secs = 1
             let parts: Vec<&str> = line.split(',').collect();
             assert_eq!(parts[1].len(), 2 + 64, "32-byte event id");
             assert_eq!(parts[2].len(), 2 + 64, "32-byte pubkey");
-            assert_eq!(parts[parts.len() - 2].len(), 2 + 128, "64-byte schnorr sig");
+            // Trailing 5 columns are nullable thread_metadata fields (empty for history rows).
+            assert_eq!(parts[parts.len() - 7].len(), 2 + 128, "64-byte schnorr sig");
         }
+        assert!(
+            !text.contains("INSERT INTO thread_metadata"),
+            "history-only batches should skip thread_metadata writes"
+        );
+    }
+
+    #[test]
+    fn bulk_seed_emits_thread_metadata_only_for_batches_with_replies() {
+        let toml = r#"
+run_id = "bulk-threads"
+[target]
+ws_url = "ws://localhost:3000"
+http_url = "http://localhost:3000"
+[shape]
+communities = 1
+channels_per_community = 1
+history_messages_per_channel = 6
+thread_roots_per_channel = 1
+thread_depth = 2
+[hot_thread]
+authors = 1
+seed_replies = 2
+[population]
+humans = 2
+agents = 0
+channels_per_member = 1
+[[ramp]]
+users = 1.0
+hold_secs = 1
+"#;
+        let scenario = Scenario::parse(toml).unwrap();
+        let opts = BulkSeedOptions {
+            batch_size: 6,
+            fast_sig: true,
+            community_id: Some("11111111-1111-1111-1111-111111111111".into()),
+            now_secs: 1_800_000_000,
+            ..Default::default()
+        };
+        let mut sql = Vec::new();
+        let summary = write_copy_sql(&scenario, &opts, &mut sql).unwrap();
+        // 1 root + 2 deep replies + 1 hot root + 2 hot replies + 6 history = 12 rows (2 batches of 6).
+        assert_eq!(summary.rows, 12);
+        assert_eq!(summary.batches, 2);
+
+        let text = String::from_utf8(sql).unwrap();
+        // Batch 1 contains all thread/hot-thread rows; batch 2 contains only history rows.
+        assert_eq!(
+            text.matches("CREATE TEMP TABLE _loadgen_new_replies")
+                .count(),
+            1
+        );
+        assert_eq!(
+            text.matches("SET reply_count = tm.reply_count + c.cnt")
+                .count(),
+            1
+        );
+        assert_eq!(
+            text.matches("SET descendant_count = tm.descendant_count + c.cnt")
+                .count(),
+            1
+        );
+        // Verify reply CSV rows carry parent/root ids and depth (1, 2 for deep; 1, 1 for hot).
+        let reply_depths: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("\"localhost\",\\x"))
+            .filter_map(|l| {
+                let last = l.rsplit(',').next()?;
+                (!last.is_empty()).then_some(last)
+            })
+            .collect();
+        assert_eq!(reply_depths, vec!["1", "2", "1", "1"]);
     }
 }
