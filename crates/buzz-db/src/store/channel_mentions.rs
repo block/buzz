@@ -88,18 +88,22 @@ pub(crate) async fn snapshot(
         return Ok(());
     };
     let community = tx.community();
+    // Keep user eligibility as a unique-key lookup. For a newly populated
+    // community, stale statistics can make a join repeatedly scan all of its
+    // users instead. A missing user yields NULL and remains ineligible.
     sqlx::query(
         "INSERT INTO event_channel_mentions
         (community_id,pubkey_hex,event_id,channel_id,event_created_at,received_at,root_id,audience)
         SELECT cm.community_id,encode(cm.pubkey,'hex'),$3,cm.channel_id,$4,$5,$6,'people'
         FROM channel_members cm
         JOIN channels c ON c.community_id=cm.community_id AND c.id=cm.channel_id
-        JOIN users u ON u.community_id=cm.community_id AND u.pubkey=cm.pubkey
         WHERE cm.community_id=$1 AND cm.channel_id=$2 AND cm.removed_at IS NULL
           AND cm.role IN ('owner','admin','member','guest') AND cm.pubkey<>$7
           AND c.channel_type IN ('stream','forum') AND c.deleted_at IS NULL
           AND NOT ('buzz.solo'=ANY(c.labels))
-          AND u.deactivated_at IS NULL AND u.agent_owner_pubkey IS NULL",
+          AND (SELECT u.deactivated_at IS NULL AND u.agent_owner_pubkey IS NULL
+               FROM users u
+               WHERE u.community_id=cm.community_id AND u.pubkey=cm.pubkey) IS TRUE",
     )
     .bind(community.as_uuid())
     .bind(channel)
