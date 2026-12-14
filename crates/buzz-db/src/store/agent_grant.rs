@@ -75,10 +75,12 @@ pub enum GrantRefusal {
     NotAgentOwner,
     /// An active grant's group is missing, deleted, archived or not a group.
     GroupUnavailable,
-    /// Another group already holds the agent's active `admin` grant.
+    /// Another group that is not deleted holds the agent's active `admin` grant.
     AdminHeldElsewhere,
     /// A newer grant, or a lower-id grant of the same second, is current.
     Superseded,
+    /// This exact grant was stored before and has since been replaced or deleted.
+    NoLongerCurrent,
     /// A retirement's `e` does not name the current grant.
     NotCurrentGrant,
 }
@@ -88,11 +90,15 @@ impl GrantRefusal {
     pub fn reason(self) -> &'static str {
         match self {
             Self::NotAgentOwner => "the signer is not the agent's recorded owner",
-            Self::GroupUnavailable => "the group is missing, archived or deleted",
+            Self::GroupUnavailable => "the group is missing, archived, deleted or not a group",
             Self::AdminHeldElsewhere => {
                 "another group holds this agent's active admin grant; retire it first"
             }
-            Self::Superseded => "a newer grant for this agent, role and group is current",
+            Self::Superseded => {
+                "the current grant for this agent, role and group is later, \
+                 or of the same second with a lower id"
+            }
+            Self::NoLongerCurrent => "this grant was replaced or deleted; publish a new one",
             Self::NotCurrentGrant => "the retirement's e tag does not name the current grant",
         }
     }
@@ -109,19 +115,22 @@ pub enum GrantWrite {
     Refused(GrantRefusal),
 }
 
-/// The live, active `admin` grant of the agent's recorded owner, matched by
-/// `d` prefix. Ingest keeps one live version per address, so a live row is the
-/// address's current grant.
-const LIVE_ACTIVE_ADMIN_GRANT: &str = "role_grant.kind = $2 \
-     AND role_grant.d_tag LIKE encode(agent.pubkey, 'hex') || ':admin:%' \
-     AND role_grant.deleted_at IS NULL \
+/// A live, active kind:30181 `role_grant`. Ingest keeps one live version per
+/// address, so a live row is the address's current grant.
+const LIVE_ACTIVE_GRANT: &str = "role_grant.kind = $2 AND role_grant.deleted_at IS NULL \
      AND EXISTS (SELECT 1 FROM jsonb_array_elements(role_grant.tags) tag \
                  WHERE tag->>0 = 'state' AND tag->>1 = 'active')";
 
-/// The agents in `agents` whose current active `admin` grant names a live group
-/// with `actor` on its roster. The grant, group and roster rows stay share-locked
-/// until the caller's membership write commits, so a retirement, archive or
-/// roster removal cannot slip in between the check and the write.
+/// The agents in `agents` whose current active `admin` grant names a live
+/// group with `actor` on its roster, while the grant's owner is still admitted
+/// and not banned. The owner is admitted when the community is open, or when
+/// it is a relay member under the relay's membership requirement (the
+/// `buzz.require_relay_membership` session setting, see
+/// [`crate::DbConfig::require_relay_membership`]) or the community's own.
+/// The grant is found by its exact `d`, one per group the actor is on. The
+/// grant, group and roster rows stay share-locked until the caller's
+/// membership write commits, so a retirement, archive or roster removal cannot
+/// slip in between the check and the write.
 pub(super) async fn lock_agent_admin_grants(
     tx: &mut CommunityTx,
     actor: &[u8],
@@ -134,14 +143,23 @@ pub(super) async fn lock_agent_admin_grants(
     // scope-lint: manual: multi-table FOR SHARE; agent.community_id = $1 and every join matches it
     let authorized = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT agent.pubkey FROM users agent \
-         JOIN events role_grant ON role_grant.community_id = agent.community_id \
-           AND role_grant.pubkey = agent.agent_owner_pubkey AND {LIVE_ACTIVE_ADMIN_GRANT} \
-         JOIN channels grp ON grp.community_id = agent.community_id \
-           AND grp.id = split_part(role_grant.d_tag, ':', 3)::uuid \
-           AND grp.channel_type = 'group' AND grp.archived_at IS NULL AND grp.deleted_at IS NULL \
          JOIN channel_members roster ON roster.community_id = agent.community_id \
-           AND roster.channel_id = grp.id AND roster.pubkey = $4 AND roster.removed_at IS NULL \
+           AND roster.pubkey = $4 AND roster.removed_at IS NULL \
+         JOIN channels grp ON grp.community_id = agent.community_id AND grp.id = roster.channel_id \
+           AND grp.channel_type = 'group' AND grp.archived_at IS NULL AND grp.deleted_at IS NULL \
+         JOIN events role_grant ON role_grant.community_id = agent.community_id \
+           AND role_grant.pubkey = agent.agent_owner_pubkey \
+           AND role_grant.d_tag = encode(agent.pubkey, 'hex') || ':admin:' || grp.id::text \
+           AND {LIVE_ACTIVE_GRANT} \
+         JOIN communities co ON co.id = agent.community_id \
          WHERE agent.community_id = $1 AND agent.pubkey = ANY($3) \
+           AND NOT EXISTS (SELECT 1 FROM community_bans ban \
+             WHERE ban.community_id = agent.community_id AND ban.pubkey = agent.agent_owner_pubkey \
+               AND ban.banned AND (ban.ban_expires_at IS NULL OR ban.ban_expires_at > now())) \
+           AND (NOT (co.require_relay_membership \
+                     OR current_setting('buzz.require_relay_membership', true) IS NOT DISTINCT FROM 'on') \
+             OR EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = agent.community_id \
+               AND rm.pubkey = encode(agent.agent_owner_pubkey, 'hex'))) \
          ORDER BY agent.pubkey FOR SHARE OF role_grant, grp, roster"
     )))
     .bind(community.as_uuid())
@@ -153,7 +171,9 @@ pub(super) async fn lock_agent_admin_grants(
     Ok(authorized.into_iter().collect())
 }
 
-/// Store a validated grant as its address's current event.
+/// Store a validated grant as its address's current event. An exact resend is
+/// answered before any other check, so a retry after a lost `OK` sees the
+/// first answer even once the group is archived.
 ///
 /// Lock order: the group row `FOR SHARE` (active grants), then the agent's
 /// admin slot (admin grants), then the address. The group lock orders the
@@ -172,6 +192,9 @@ async fn store_role_grant(
     )
     .await?;
     tx.set_push_enqueue(db.push_enqueue.clone());
+    if let Some(resend) = resent(&mut tx, event).await? {
+        return Ok(resend);
+    }
     let owner = event.pubkey.to_bytes();
     if let Some(refusal) = refusal_before_write(&mut tx, &owner, &grant).await? {
         return Ok(GrantWrite::Refused(refusal));
@@ -207,6 +230,26 @@ async fn store_role_grant(
         }
     };
     Ok(GrantWrite::Refused(refusal))
+}
+
+/// The answer to an exact resend: a live row is the current grant, and a
+/// deleted one was replaced or deleted. `None` when the id is new.
+async fn resent(tx: &mut CommunityTx, event: &nostr::Event) -> Result<Option<GrantWrite>> {
+    let community = tx.community();
+    let live: Option<bool> = sqlx::query_scalar(
+        "SELECT deleted_at IS NULL FROM events WHERE community_id = $1 AND id = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(event.id.as_bytes().as_slice())
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(live.map(|live| {
+        if live {
+            GrantWrite::Duplicate(Box::new(StoredEvent::new(event.clone(), None)))
+        } else {
+            GrantWrite::Refused(GrantRefusal::NoLongerCurrent)
+        }
+    }))
 }
 
 /// The owner, group and single-admin checks, taking their locks in order.
@@ -280,19 +323,22 @@ async fn lock_admin_slot(tx: &mut CommunityTx, owner: &[u8], agent_pubkey: &[u8]
     Ok(())
 }
 
-/// Whether another group already holds the agent's active `admin` grant.
+/// Whether another group that is not deleted already holds the agent's active
+/// `admin` grant. A deleted group never returns, so its grant is ignored.
 async fn admin_held_elsewhere(
     tx: &mut CommunityTx,
     owner: &[u8],
     grant: &RoleGrant<'_>,
 ) -> Result<bool> {
     let community = tx.community();
-    // scope-lint: manual: agent.community_id = $1 and role_grant.community_id matches it
+    // scope-lint: manual: role_grant.community_id = $1 and grp.community_id matches it
     let held: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT EXISTS (SELECT 1 FROM users agent \
-         JOIN events role_grant ON role_grant.community_id = agent.community_id \
-           AND role_grant.pubkey = $4 AND {LIVE_ACTIVE_ADMIN_GRANT} \
-         WHERE agent.community_id = $1 AND agent.pubkey = $3 AND role_grant.d_tag <> $5)"
+        "SELECT EXISTS (SELECT 1 FROM events role_grant \
+         JOIN channels grp ON grp.community_id = role_grant.community_id \
+           AND grp.id::text = split_part(role_grant.d_tag, ':', 3) AND grp.deleted_at IS NULL \
+         WHERE role_grant.community_id = $1 AND role_grant.pubkey = $4 \
+           AND role_grant.d_tag LIKE encode($3, 'hex') || ':admin:%' \
+           AND role_grant.d_tag <> $5 AND {LIVE_ACTIVE_GRANT})"
     )))
     .bind(community.as_uuid())
     .bind(KIND_AGENT_ROLE_GRANT as i32)
@@ -343,5 +389,29 @@ impl crate::Db {
         grant: RoleGrant<'_>,
     ) -> Result<GrantWrite> {
         store_role_grant(self, scope.home_key()?, event, grant).await
+    }
+
+    /// The answer to an exact resend of a stored kind:30181, or `None` when
+    /// its id is new.
+    ///
+    /// Scope: [`crate::Scope::Home`].
+    #[buzz_datastore_tracing::datastore_span(
+        name = "resent_agent_role_grant",
+        system = "postgresql"
+    )]
+    pub async fn resent_agent_role_grant(
+        &self,
+        scope: crate::Scope,
+        event: &nostr::Event,
+    ) -> Result<Option<GrantWrite>> {
+        let mut tx = crate::begin_community_write_transaction(
+            &self.pool,
+            scope.home_key()?,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        let resend = resent(&mut tx, event).await?;
+        tx.commit().await?;
+        Ok(resend)
     }
 }

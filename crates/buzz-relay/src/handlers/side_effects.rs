@@ -441,13 +441,14 @@ pub(crate) const DELETION_TARGET_DENIED: &str = "deletion target not found or no
 /// Kinds that no NIP-09 `kind:5` deletion request may touch, whoever sends it.
 /// Denied with [`DELETION_TARGET_DENIED`] before any authority or privacy-tag
 /// diagnostic so callers cannot learn whether a target exists or what kind it
-/// has.
+/// has. NIP-OA role grants are revoked only by retirement.
 fn undeletable_by_request(kind: u32) -> bool {
     matches!(
         kind,
         KIND_VERIFIED_PROFILE
             | buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
             | buzz_core::kind::KIND_SCHEDULE_STATUS
+            | buzz_core::kind::KIND_AGENT_ROLE_GRANT
     )
 }
 /// The kind 5 target `target_id`, including a soft-deleted one, when `actor`

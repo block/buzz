@@ -386,7 +386,7 @@ async fn only_the_recorded_owner_grants_and_the_flag_stops_only_new_grants() {
 async fn an_active_grant_needs_a_live_group_on_this_relay() {
     let grants = Grants::new(true).await;
     let agent = grants.enrolled_agent().await;
-    let unavailable = "the group is missing, archived or deleted";
+    let unavailable = "the group is missing, archived, deleted or not a group";
 
     let missing = grants.signed(&grants.grant(&agent, "use", Uuid::new_v4()));
     assert_refused(grants.publish(missing).await, unavailable);
@@ -485,8 +485,9 @@ async fn retire_archive_and_roster_removal_each_revoke_and_restore_needs_an_acti
 }
 
 /// Plan test 4. One active admin group at a time: a second is refused until
-/// the first is retired, and then the new group places the agent.
-/// Mutation: drop `admin_held_elsewhere` → RED.
+/// the first is retired, and then the new group places the agent. A deleted
+/// group's grant does not count.
+/// Mutation: drop `admin_held_elsewhere`, or its deleted-group filter → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn moving_admin_needs_the_old_grant_retired_first() {
@@ -510,6 +511,21 @@ async fn moving_admin_needs_the_old_grant_retired_first() {
         !admin_may_place(&grants, &agent).await,
         "the old group kept admin"
     );
+
+    let delete = EventBuilder::new(Kind::Custom(9008), "")
+        .tags([Tag::parse(["h", &next.to_string()]).expect("h")])
+        .sign_with_keys(&next_owner)
+        .expect("sign delete");
+    let deleted = ingest_event(
+        &grants.state,
+        &grants.tenant,
+        delete,
+        http_auth(&next_owner),
+    )
+    .await
+    .expect("delete group");
+    assert!(deleted.accepted, "{}", deleted.message);
+    grants.grant_admin(&agent, grants.group).await;
 }
 
 /// Plan tests 5 and 5a. Many groups may hold `use`, and `use` gives no
@@ -581,7 +597,117 @@ async fn a_retirement_must_name_the_current_grant() {
     grants.stored(kept).await;
     assert_refused(
         grants.publish(lost).await,
-        "a newer grant for this agent, role and group is current",
+        "the current grant for this agent, role and group is later, \
+         or of the same second with a lower id",
+    );
+}
+
+/// An exact resend gets the first answer even after the group is archived and
+/// new grants are disabled. A resend of a replaced grant is refused, not acked.
+/// Mutation: run the flag or group check before the resend check, or ack a
+/// stored but replaced id as a duplicate → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_exact_resend_is_answered_before_the_flag_and_group_checks() {
+    let grants = Grants::new(true).await;
+    let agent = grants.enrolled_agent().await;
+    let first = grants.signed(&grants.grant(&agent, "admin", grants.group));
+    let head = grants.stored(first.clone()).await;
+
+    archive(&grants, grants.group, true).await;
+    let off = grants.with_flag(false).await;
+    let resend = off.publish(first.clone()).await.expect("resend");
+    assert!(
+        resend.accepted && resend.message == "duplicate:",
+        "{}",
+        resend.message
+    );
+
+    off.store(&off.grant(&agent, "admin", off.group).retiring(head))
+        .await;
+    assert_refused(
+        off.publish(first).await,
+        "this grant was replaced or deleted; publish a new one",
+    );
+}
+
+/// Retirement is the only way to revoke: a NIP-09 deletion of a grant, by id
+/// or by address, is refused and leaves the grant in effect.
+/// Mutation: drop kind 30181 from `undeletable_by_request` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_nip09_deletion_never_revokes_a_grant() {
+    let grants = Grants::new(true).await;
+    let (agent, head) = grants.delegated_agent().await;
+    let address = format!(
+        "30181:{}:{}:admin:{}",
+        grants.owner.public_key().to_hex(),
+        agent.public_key().to_hex(),
+        grants.group
+    );
+    for target in [["e", &head.to_hex()], ["a", &address]] {
+        let delete = EventBuilder::new(Kind::Custom(5), "")
+            .tags([Tag::parse(target).expect("target")])
+            .sign_with_keys(&grants.owner)
+            .expect("sign deletion");
+        let result = ingest_event(
+            &grants.state,
+            &grants.tenant,
+            delete,
+            http_auth(&grants.owner),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(IngestError::Rejected(reason)) if reason.contains("not deletable")),
+            "{}",
+            shown(&result)
+        );
+    }
+    assert!(admin_may_place(&grants, &agent).await, "a deletion revoked");
+}
+
+/// An owner who is banned, or who is no longer a relay member of a
+/// members-only community, cannot publish a retirement, so their admin grant
+/// stops placing the agent.
+/// Mutation: drop the ban or admission predicate from the lookup → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_banned_or_removed_owner_s_grant_gives_no_placement() {
+    let grants = Grants::new(true).await;
+    let (agent, _) = grants.delegated_agent().await;
+    let community = grants.tenant.community();
+    let pool = grants.state.db.pool();
+    let owner = grants.owner.public_key();
+
+    sqlx::query("UPDATE communities SET require_relay_membership = true WHERE id = $1")
+        .bind(community.as_uuid())
+        .execute(pool)
+        .await
+        .expect("members only");
+    assert!(
+        !admin_may_place(&grants, &agent).await,
+        "a non-member owner's grant placed"
+    );
+    sqlx::query("INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')")
+        .bind(community.as_uuid())
+        .bind(owner.to_hex())
+        .execute(pool)
+        .await
+        .expect("owner joins");
+    assert!(admin_may_place(&grants, &agent).await);
+
+    sqlx::query(
+        "INSERT INTO community_bans (community_id, pubkey, banned, actor_pubkey) \
+         VALUES ($1, $2, true, $2)",
+    )
+    .bind(community.as_uuid())
+    .bind(owner.to_bytes().as_slice())
+    .execute(pool)
+    .await
+    .expect("ban owner");
+    assert!(
+        !admin_may_place(&grants, &agent).await,
+        "a banned owner's grant placed"
     );
 }
 

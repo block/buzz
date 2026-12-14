@@ -352,6 +352,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let db_defaults = DbConfig::default();
     let db_config = DbConfig {
         push_enabled: config.push_enabled,
+        require_relay_membership: config.require_relay_membership,
         database_url: config.database_url.clone(),
         read_database_url: config.read_database_url.clone(),
         replica_read_max_age_ms: config.replica_read_max_age_ms,

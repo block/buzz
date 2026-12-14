@@ -36,25 +36,29 @@ impl GrantTags {
 }
 
 /// Store a kind:30181, or refuse it with the reason. While grants are
-/// disabled, retirements are still stored, so an owner can always revoke.
+/// disabled, retirements are still stored and a resend gets its first answer.
 pub(super) async fn persist(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     event: &Event,
 ) -> Result<(StoredEvent, bool), IngestError> {
     let tags = parse(event, &state.relay_keypair.public_key())?;
-    if tags.retires.is_none() && !state.config.agent_bindings {
-        return Err(rejected("new agent role grants are disabled on this relay"));
+    let scope = Scope::Home(tenant.community());
+    let write = if tags.retires.is_none() && !state.config.agent_bindings {
+        state.db.resent_agent_role_grant(scope, event).await
+    } else {
+        state
+            .db
+            .store_agent_role_grant(scope, event, tags.grant())
+            .await
+            .map(Some)
     }
-    let write = state
-        .db
-        .store_agent_role_grant(Scope::Home(tenant.community()), event, tags.grant())
-        .await
-        .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?;
+    .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?;
     match write {
-        GrantWrite::Stored(stored) => Ok((*stored, true)),
-        GrantWrite::Duplicate(stored) => Ok((*stored, false)),
-        GrantWrite::Refused(refusal) => Err(rejected(refusal.reason())),
+        Some(GrantWrite::Stored(stored)) => Ok((*stored, true)),
+        Some(GrantWrite::Duplicate(stored)) => Ok((*stored, false)),
+        Some(GrantWrite::Refused(refusal)) => Err(rejected(refusal.reason())),
+        None => Err(rejected("new agent role grants are disabled on this relay")),
     }
 }
 
@@ -68,7 +72,8 @@ fn parse(event: &Event, relay: &PublicKey) -> Result<GrantTags, IngestError> {
     if !event.content.is_empty() {
         return Err(rejected("content must be empty"));
     }
-    let agent = hex_32(required(event, "p")?).ok_or_else(|| rejected("p must be a hex pubkey"))?;
+    let agent = hex_32(required(event, "p")?)
+        .ok_or_else(|| rejected("p must be a lowercase hex pubkey"))?;
     let role = GrantRole::parse(required(event, "role")?)
         .ok_or_else(|| rejected("role must be admin or use"))?;
     let group = group_on_relay(required(event, "a")?, relay)
@@ -76,7 +81,7 @@ fn parse(event: &Event, relay: &PublicKey) -> Result<GrantTags, IngestError> {
     let retires = match (required(event, "state")?, optional(event, "e")?) {
         ("active", None) => None,
         ("retired", Some(id)) => {
-            Some(hex_32(id).ok_or_else(|| rejected("e must be a hex event id"))?)
+            Some(hex_32(id).ok_or_else(|| rejected("e must be a lowercase hex event id"))?)
         }
         ("active", Some(_)) => return Err(rejected("an active grant takes no e tag")),
         ("retired", None) => return Err(rejected("a retired grant needs an e tag")),
@@ -113,7 +118,12 @@ fn optional<'a>(event: &'a Event, name: &str) -> Result<Option<&'a str>, IngestE
     Ok(first)
 }
 
+/// 32 bytes written as 64 lowercase hex characters, the form `d` and tag
+/// filters compare against.
 fn hex_32(value: &str) -> Option<[u8; 32]> {
+    if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return None;
+    }
     hex::decode(value).ok()?.try_into().ok()
 }
 
@@ -246,6 +256,14 @@ mod tests {
             (
                 added(base("active"), &["p", &f.agent]),
                 "has more than one p tag",
+            ),
+            (
+                with(base("active"), "p", &f.agent.to_uppercase()),
+                "p must be a lowercase hex pubkey",
+            ),
+            (
+                added(base("retired"), &["e", &"AB".repeat(32)]),
+                "e must be a lowercase hex event id",
             ),
         ];
         for (tags, reason) in cases {

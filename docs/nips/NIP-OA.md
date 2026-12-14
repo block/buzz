@@ -118,17 +118,19 @@ The relay enforces only channel placement by the `admin` group (see [Placement](
 ```
 
 `d` is `<agent pubkey>:<role>:<group id>`, so the address `(30181, <owner pubkey>, d)` holds one grant per agent, role and group.
-`p` is the agent's pubkey in hex.
+`p` is the agent's pubkey in lowercase hex.
 `role` is `admin` or `use`.
 `a` names the group by the address of its relay-signed kind `39000` event on this relay.
 `state` is `active` or `retired`.
 Each of these tags MUST appear exactly once, and `content` MUST be empty.
+`p`, and the `e` of a retirement, MUST be 64 lowercase hex characters, the form `d` and tag filters compare against.
 Relays ignore other tags.
 Publishers SHOULD sign with a `created_at` later than the grant they replace.
 
 ### Retire
 
 To revoke a grant, the owner publishes the same `d` with `state` `retired` and an `e` tag naming the id of the grant it retires.
+Retirement is the only way to revoke a grant: relays MUST refuse a NIP-09 deletion request for kind `30181`, by `e` or by `a`.
 An active grant MUST NOT carry an `e` tag.
 
 ```json
@@ -156,20 +158,34 @@ To move `admin` from group A to group B, the owner retires A's grant and then gr
 The relay checks a grant in the transaction that stores it:
 
 1. The tags are as above, and `a` names this relay's key.
-2. The signer is the agent's recorded owner.
-3. For an active grant, the group exists in this community, is a group, and is neither archived nor deleted.
+2. An exact resend of a grant the relay already stored is answered before the checks below.
+   A resend of the current grant is acknowledged as a duplicate; a resend of one that was replaced or deleted is refused.
+3. The signer is the agent's recorded owner.
+4. For an active grant, the group exists in this community, is a group, and is neither archived nor deleted.
    A retirement skips this check, so the owner can still revoke a grant whose group is gone.
-4. For an active `admin` grant, no other group holds an active `admin` grant for the agent.
-5. For a retirement, `e` names the current grant at its address.
+5. For an active `admin` grant, no other group that is not deleted holds an active `admin` grant for the agent.
+   A deleted group never returns, so its grant does not block a new one.
+6. For a retirement, `e` names the current grant at its address.
 
 A refused grant gets `OK false` with `invalid: kind 30181: <reason>`.
 So does a grant that loses a same-second tie with the current grant at its address.
-Only an exact resend of the current grant is acknowledged as a duplicate.
 
 A relay MAY stop accepting new active grants.
-It MUST still accept retirements, so an owner can always revoke.
+It MUST still accept retirements.
 Grants a relay already stored keep their effect until the owner retires them.
-A NIP-09 deletion of a grant also removes its effect.
+
+### Lifecycle
+
+A grant gives placement only while its owner is admitted to the community and not banned.
+An owner who is removed or banned can no longer publish a retirement, so the relay stops honoring their grants for placement instead.
+They apply again if the owner is readmitted or unbanned.
+
+Deleting the owner's account deletes their grants.
+Deleting only the agent's account leaves its grants stored.
+They have no effect while the agent is gone, and apply again if the same owner enrolls the key again.
+Owners SHOULD retire an agent's grants before deleting it.
+
+### Reading Grants
 
 Community members read an agent's grants with `{"kinds":[30181],"#p":["<agent pubkey>"]}` and a group's grants with `{"kinds":[30181],"#a":["39000:<relay pubkey>:<group id>"]}`.
 Readers MUST use the current grant at an address and check its `state`.
@@ -177,9 +193,15 @@ Readers MUST use the current grant at an address and check its `state`.
 ### Placement
 
 Under an agent's `owner_only` channel-add policy, its recorded owner, or a current roster member of the group holding its active `admin` grant, MAY add it through a kind `9000` invite or as an initial member in kind `9007`.
-Such a roster member MAY also remove the agent with kind `9001` if they are an active member of the destination channel.
+Under `anyone`, anyone may add the agent, and under `nobody`, no one but the agent may, so the grant changes neither.
+The grant does not reach two other adds, where `owner_only` still means only the owner: adding the agent to a group DM, and the default-channel join when someone admits it to the community.
 The `use` role grants no placement.
-The destination channel's normal access rules still apply, and the `nobody` policy still blocks third-party additions.
+The destination channel's normal access rules still apply.
+
+Removal does not depend on the channel-add policy.
+A roster member of the `admin` group MAY remove the agent with kind `9001` from a channel they are an active member of, whatever the agent's policy and even when the agent is a channel admin there, as the owner may.
+Only a channel owner may remove the agent when it is a channel owner, and no one may remove the last owner.
+The admin group never removes the agent from a DM.
 
 The relay reads the current `admin` grant, its group and the actor's roster row inside the membership write's transaction, and holds them until the write commits.
 A retirement, archive or roster removal that commits first therefore always takes effect.

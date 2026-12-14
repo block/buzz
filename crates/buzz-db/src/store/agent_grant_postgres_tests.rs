@@ -295,3 +295,41 @@ async fn of_two_concurrent_admin_grants_for_different_groups_one_is_stored() {
     assert_eq!(stored, 1);
     assert_eq!(refused, [GrantRefusal::AdminHeldElsewhere]);
 }
+
+/// The relay's membership requirement makes the owner need a relay
+/// membership, as the community's own members-only setting does.
+/// Mutation: drop the `buzz.require_relay_membership` setting from the
+/// lookup's admission predicate → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn under_the_relay_membership_requirement_only_a_member_owner_s_grant_places() {
+    let fixture = fixture().await;
+    let group = fixture.group().await;
+    fixture.grant_admin(group).await;
+    let required = Db::new(&crate::DbConfig {
+        database_url: crate::test_support::database_url(),
+        require_relay_membership: true,
+        ..crate::DbConfig::default()
+    })
+    .await
+    .expect("connect with the requirement");
+    let places = async |db: &Db| {
+        db.is_agent_admin_delegate(
+            Scope::Home(fixture.community),
+            &fixture.agent,
+            &fixture.actor,
+        )
+        .await
+        .expect("lookup")
+    };
+    assert!(places(&fixture.db).await, "open community");
+    assert!(!places(&required).await, "owner is not a relay member");
+
+    sqlx::query("INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')")
+        .bind(fixture.community.as_uuid())
+        .bind(fixture.owner.public_key().to_hex())
+        .execute(&fixture.db.pool)
+        .await
+        .expect("owner joins");
+    assert!(places(&required).await, "owner is a relay member");
+}
