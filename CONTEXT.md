@@ -30,9 +30,13 @@ A reply the user types into a [mobile push notification](#mobile-push-notificati
 
 ### Push suppression
 
-Withholding an otherwise eligible [mobile push notification](#mobile-push-notification) based on [desktop activity](#desktop-activity) and a working connection to the relevant community. It does not depend on whether desktop alerts can be shown.
+Withholding an otherwise eligible [mobile push notification](#mobile-push-notification) because another of the user's devices is [in use](#in-use) and holds a live session for the relevant community. It does not depend on whether desktop alerts can be shown.
 
 _Avoid_: Read receipt, mark as read, mute
+
+### In use
+
+The state of a device that counts for [push suppression](#push-suppression). A desktop is in use while it is unlocked and awake and its last [desktop activity](#desktop-activity) is within the duration specified in the spec. A phone or tablet is in use while it is unlocked, Buzz is in the foreground, and its last touch is within the duration specified in the spec. It does not imply that a particular Buzz message was displayed or read.
 
 ### Desktop activity
 
@@ -50,7 +54,7 @@ The state reached when the duration specified in the spec has elapsed since the 
 
 ### Additional notification delay
 
-A waiting period after [desktop inactivity](#desktop-inactivity) begins before [mobile push notifications](#mobile-push-notification) resume. This is distinct from the inactivity threshold itself.
+A waiting period after a device stops being [in use](#in-use) before [mobile push notifications](#mobile-push-notification) resume. This is distinct from the inactivity threshold itself.
 
 ### Suppressed message
 
@@ -58,7 +62,7 @@ A message whose otherwise eligible [mobile push notification](#mobile-push-notif
 
 ### Suppression activity signal
 
-Information communicated for deciding whether [desktop activity](#desktop-activity) warrants [push suppression](#push-suppression). It is distinct from [visible presence](#visible-presence) and is not a read receipt.
+Information a device communicates to the relay for deciding whether its being [in use](#in-use) warrants [push suppression](#push-suppression). It is distinct from [visible presence](#visible-presence) and is not a read receipt.
 
 ### Visible presence
 
@@ -66,11 +70,11 @@ The availability status shown to other members, such as online, away, or offline
 
 ### Suppression renewal
 
-A [suppression activity signal](#suppression-activity-signal) that extends how long [push suppression](#push-suppression) applies based on activity on one desktop.
+A [suppression activity signal](#suppression-activity-signal) that extends how long [push suppression](#push-suppression) applies based on one device being [in use](#in-use).
 
 ### Inactivity cutoff
 
-The time of the last observed [desktop activity](#desktop-activity) plus the duration specified in the spec, when [desktop inactivity](#desktop-inactivity) begins. New desktop activity moves this cutoff forward.
+The time of a device's last observed input plus the duration the spec gives for that kind of device, when the device stops being [in use](#in-use) for lack of input. On a desktop this is when [desktop inactivity](#desktop-inactivity) begins. New input moves this cutoff forward.
 
 ## Mobile builds
 
