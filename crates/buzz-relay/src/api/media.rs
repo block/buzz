@@ -24,6 +24,7 @@ use buzz_auth::DenialClass;
 use buzz_core::tenant::TenantContext;
 use buzz_media::auth::BlossomStrictness;
 use buzz_media::thumbnail::{is_animated, Variant, JPEG};
+use buzz_media::variant_build::{self, Start};
 use buzz_media::{
     BlobDescriptor, BlossomDenialKind, MediaError, UploadAttribution, UploadNetworkInfo,
 };
@@ -1347,10 +1348,6 @@ pub(crate) async fn head_blob(
     Ok(response)
 }
 
-/// Concurrent variant builds per relay process. Each holds a full-size decode
-/// in memory, so excess requests are turned away instead of waiting.
-static VARIANT_BUILDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-
 /// A stored object to serve for a media path.
 struct Resolved {
     key: String,
@@ -1445,7 +1442,7 @@ impl ReadSample {
 enum Read {
     /// The original, or a variant already in storage.
     Stored(Resolved),
-    /// A variant built for this request.
+    /// A variant built for this request, or by a build it waited for.
     Built(Resolved),
     /// A variant path answered with the original, which fits the variant or
     /// is an animation the variant keeps whole.
@@ -1575,9 +1572,10 @@ impl<'a> Original<'a> {
     }
 }
 
-/// Build and store `variant` from `original`. `Ok(false)` means the original
-/// is missing, over `max_image_bytes`, or failed to build; `VariantBusy` means
-/// every build slot is taken.
+/// Build and store `variant` from `original`, or wait for the build already in
+/// progress (an upload's, or another request's). `Ok(false)` means the
+/// original is missing, over `max_image_bytes`, or failed to build;
+/// `VariantBusy` means no build slot is free.
 async fn build_variant(
     state: &AppState,
     original: &Original<'_>,
@@ -1592,7 +1590,19 @@ async fn build_variant(
     {
         return Ok(false);
     }
-    let Ok(permit) = VARIANT_BUILDS.try_acquire() else {
+    let claim = match variant_build::start(variant.key(original.sha256)) {
+        Start::Started(build) => Some(build),
+        // Another request's build, or the upload's: its result is the file
+        // this request would build.
+        Start::InProgress(build) => {
+            if build.finished().await {
+                return Ok(true);
+            }
+            None
+        }
+        Start::Busy => None,
+    };
+    let Some(build) = claim else {
         return Err(MediaError::VariantBusy);
     };
     let started = std::time::Instant::now();
@@ -1602,7 +1612,7 @@ async fn build_variant(
     // The build runs on even if the request goes away, so it keeps its slot
     // until the work is done.
     let build = tokio::spawn(async move {
-        let _permit = permit;
+        let _build = build;
         let built = if variant.is_thumb() {
             buzz_media::upload::store_image_thumbnails(
                 &storage,
@@ -5280,7 +5290,7 @@ mod tests {
                         StatusCode::NOT_FOUND
                     );
                     f.delete_thumbs();
-                    let _slots = VARIANT_BUILDS
+                    let _slots = buzz_media::variant_build::VARIANT_BUILDS
                         .try_acquire_many(2)
                         .expect("both build slots");
                     assert_eq!(f.read("GET", "thumb.webp").0, StatusCode::NOT_FOUND);
@@ -5376,6 +5386,47 @@ mod tests {
                 );
             }
 
+            /// A request for a variant that is already being built, by an upload
+            /// or another request, waits for that build instead of starting its
+            /// own: it serves what the build stored, or 404 if the build failed.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn a_variant_being_built_is_waited_for_not_built_again() {
+                use buzz_media::variant_build::{start, Start};
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {}).with_blob(&blank_png(310, 300), "png", "image/png");
+                let key = format!("{}.emoji.webp", f.sha);
+                for (stores, want) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
+                    f.rt.block_on(f.state.media_storage.delete(&key))
+                        .expect("delete variant");
+                    let Start::Started(build) = start(key.clone()) else {
+                        panic!("nothing else builds {key}");
+                    };
+                    let (config, built) = (f.state.config.media.clone(), key.clone());
+                    // Long enough for the request to find the variant missing, which
+                    // takes a second when storage retries the miss.
+                    let elsewhere = std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(3));
+                        if stores {
+                            let storage = buzz_media::MediaStorage::new(&config).expect("storage");
+                            tokio::runtime::Runtime::new()
+                                .expect("runtime")
+                                .block_on(storage.put(&built, b"built elsewhere", "image/webp"))
+                                .expect("put variant");
+                        }
+                        drop(build);
+                    });
+                    let (status, _, body) = f.read("GET", "emoji.webp");
+                    elsewhere.join().expect("build thread");
+                    assert_eq!(status, want, "stores {stores}: {body:?}");
+                    if stores {
+                        assert_eq!(&body[..], b"built elsewhere");
+                    } else {
+                        assert!(!f.stored(&key), "the waiting request built the variant");
+                    }
+                }
+            }
+
             /// A missing variant writes nothing when it can't or needn't be built:
             /// 404 without an image original or when the original can't be built
             /// from (over `max_image_bytes` or 25 megapixels), the original when it
@@ -5435,8 +5486,10 @@ mod tests {
 
                 // No free build slot, then a free one.
                 let f = Fixture::new(|_| {}).with_blob(&blank_png(300, 300), "png", "image/png");
-                let held: Vec<_> =
-                    std::iter::from_fn(|| VARIANT_BUILDS.try_acquire().ok()).collect();
+                let held: Vec<_> = std::iter::from_fn(|| {
+                    buzz_media::variant_build::VARIANT_BUILDS.try_acquire().ok()
+                })
+                .collect();
                 assert!(!held.is_empty(), "fixture must hold a build slot");
                 all_thumbs(&f, "busy", StatusCode::NOT_FOUND);
                 assert_read(&f, "busy", "emoji.webp", StatusCode::SERVICE_UNAVAILABLE);

@@ -47,15 +47,19 @@ suffixes:
 | Variant | Suffix | Long edge | Animation | Built | Use |
 |---|---|---|---|---|---|
 | Thumbnail | `.thumb.webp` (`.thumb.jpg` for older clients) | 320 | always a still | at upload | avatars, composer previews, blurhash |
-| Emoji | `.emoji.webp` | 128 | kept | on first request | custom emoji |
-| Medium | `.medium.webp` | 1280 | original served | on first request | timeline images, mobile |
+| Emoji | `.emoji.webp` | 128 | kept | at upload for emoji, else on first request | custom emoji |
+| Medium | `.medium.webp` | 1280 | original served | at upload for still attachments, else on first request | timeline images, mobile |
 | Large | `.large.webp` | 2560 | original served | on first request | gallery on high-density screens |
 | Original | `.<ext>` | as uploaded | as uploaded | — | zoom, download |
 
-Uploads build only the thumbnails, so an upload doesn't pay for variants a
-client may never read. Other variants, and thumbnails missing from images
-uploaded before them, are built on first request. At most two are built at a
-time. A request that finds both slots busy gets:
+An upload builds the thumbnails before it responds. Right after, from the
+same decode, it builds the variant its [usage](#upload-usage) reads. Every
+other variant is built on first request.
+
+Each relay process builds at most two variants at a time, counting the ones
+uploads start, and one build per variant: a request for a variant being built
+waits up to 5 seconds for it. An upload that finds both slots busy leaves its
+variant to the first request. A request that finds both slots busy gets:
 
 - **Thumbnails:** 404, as before variants. Shipped clients then try
   `.thumb.jpg`, and show initials if that fails too.
@@ -81,7 +85,7 @@ counted [by usage](#upload-usage)):
   request, by `variant` (`original`, `thumb_webp`, `thumb_jpg`, `emoji`,
   `medium`, `large`) and `outcome`:
   - `stored`: served from storage.
-  - `built`: built for this request.
+  - `built`: built for this request, or by a build it waited for.
   - `original`: a variant path served the original, which fits the variant
     or is an animation it keeps whole.
   - `busy`: every build slot was taken.
@@ -90,8 +94,8 @@ counted [by usage](#upload-usage)):
     storage fetch.
 - `buzz_media_build_seconds` times each successful build, by `build`:
   - `upload`: everything after the original is stored, from its one decode
-    to the last thumbnail stored. Receiving and validating the body is left
-    out.
+    until its last output is stored: the thumbnails, and the variant its
+    usage reads. Receiving and validating the body is left out.
   - `thumb`, `emoji`, `medium`, `large`: a build on request, from taking a
     slot (fetching the original, decoding, resizing, encoding) until the
     variant is stored. A `thumb` build stores both thumbnail formats.
@@ -121,8 +125,7 @@ counted [by usage](#upload-usage)):
 ### Emoji variant
 
 Emoji are drawn at 56 px or smaller, so a 128 px file covers a 2× screen.
-The relay can't tell an emoji upload from a GIF attachment, so this variant
-is built only when someone requests it. In order:
+In order:
 
 1. **128 px or smaller:** serve the original. Nothing is decoded.
 2. **More than 500 frames, or more than 200 million pixels across all
@@ -144,12 +147,23 @@ size is not a useful cap: a 334 KB GIF can decode to 200 million pixels.
 An upload may say how its image will be displayed with one `usage` tag in its
 kind 24242 Blossom auth event: `emoji`, `attachment` or `avatar`
 ([NIP-B7-labels](nips/NIP-B7-labels.md)). A missing, repeated or unknown tag
-counts as no hint. The hint is meant to choose which variant, if any, to build
-before the first request. Every variant URL works for every upload, so a wrong
-or missing hint can cost a build on request, never a missing image. For now
-the relay only counts it: `buzz_media_upload_usage_total` counts accepted
-image uploads by `usage`, one of the values, `none` without a tag, or
-`unknown` for any other tag.
+counts as no hint. The hint picks the variant built right after the upload
+responds:
+
+| `usage` | Built at upload |
+|---|---|
+| `emoji` | emoji |
+| `attachment` | medium for a still, nothing for an animation |
+| `avatar` | nothing: avatars draw the thumbnail |
+| no hint | nothing |
+
+An animation's medium is its original, so an animated attachment has nothing
+to build. Only clients that send the hint read medium, so an upload without
+one builds nothing ahead of a request. Every variant URL works for every
+upload, so a wrong or missing hint costs one build on request, never a
+missing image. `buzz_media_upload_usage_total` counts accepted image uploads
+by `usage`: one of the values, `none` without a tag, or `unknown` for any
+other tag.
 
 ## Loading media in clients
 

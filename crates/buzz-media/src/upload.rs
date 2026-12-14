@@ -1,5 +1,9 @@
 //! Upload pipeline — validate, store, thumbnail, sidecar.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
 use buzz_core::tenant::TenantContext;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -9,13 +13,17 @@ use crate::auth::verify_upload_hash_only;
 use crate::config::MediaConfig;
 use crate::error::MediaError;
 use crate::storage::{BlobMeta, MediaStorage};
-use crate::thumbnail::{generate_image_metadata_sync, generate_variant_sync, Variant};
+use crate::thumbnail::{
+    generate_image_metadata_sync, generate_upload_sync, generate_variant_sync, still_variant,
+    upload_variant, Usage, Variant, MEDIUM,
+};
 use crate::types::BlobDescriptor;
 use crate::upload_record::{record_upload_event, UploadAttribution, UploadEventFacts};
 use crate::validation::{
     looks_like_mp4_iso_bmff, mime_to_ext, validate_content, validate_file_content,
     validate_video_file,
 };
+use crate::variant_build::{self, Build, Start};
 
 /// Shared buffered-upload pipeline for the image and generic-file paths.
 ///
@@ -204,14 +212,18 @@ struct MetadataInput {
 ///
 /// This is the image path — body is already fully buffered in RAM. Do NOT use
 /// this for video uploads; use [`process_video_upload`] instead.
+///
+/// An upload whose auth event names its usage also gets the variant that usage
+/// reads, written after this returns (see [`upload_variant`]).
 pub async fn process_upload(
-    storage: &MediaStorage,
+    storage: &Arc<MediaStorage>,
     config: &MediaConfig,
     ctx: &TenantContext,
     auth_event: &nostr::Event,
     body: Bytes,
     attribution: Option<UploadAttribution>,
 ) -> Result<BlobDescriptor, MediaError> {
+    let usage = Usage::from_auth(auth_event);
     process_buffered_upload(
         BufferedUploadInput {
             storage,
@@ -226,7 +238,7 @@ pub async fn process_upload(
             let ext = mime_to_ext(&mime).to_string();
             Ok((mime, ext))
         },
-        |input| async move { prepare_image_metadata(storage, config, input).await },
+        |input| async move { prepare_image_metadata(storage, config, usage, input).await },
     )
     .await
 }
@@ -512,36 +524,150 @@ pub async fn process_video_upload(
 /// Generate thumbnail and metadata without publishing the sidecar serve gate.
 /// Returns the completed [`BlobMeta`] on success.
 async fn prepare_image_metadata(
-    storage: &MediaStorage,
+    storage: &Arc<MediaStorage>,
     config: &MediaConfig,
+    usage: Option<Usage>,
     input: MetadataInput,
 ) -> Result<BlobMeta, MediaError> {
-    let started = std::time::Instant::now();
-    let mut meta = store_image_thumbnails(
-        storage,
-        config,
-        &input.sha256,
-        input.body,
-        &input.mime,
-        &input.ext,
-    )
-    .await?;
-    record_build("upload", started);
-    meta.uploaded_at = input.uploaded_at;
+    let MetadataInput {
+        sha256,
+        ext,
+        mime,
+        body,
+        uploaded_at,
+    } = input;
+    let pass = Arc::new(UploadPass {
+        started: Instant::now(),
+        failed: AtomicBool::new(false),
+    });
+    // Started before the sidecar makes the image readable, so a request for
+    // the variant waits for this build instead of decoding the original
+    // again. With every slot taken, the variant is built on request instead.
+    let build =
+        upload_variant(&body, &mime, usage).and_then(|variant| {
+            match variant_build::start(variant.key(&sha256)) {
+                Start::Started(build) => Some((variant, build)),
+                Start::InProgress(_) | Start::Busy => None,
+            }
+        });
+    let keep = build
+        .as_ref()
+        .is_some_and(|(variant, _)| *variant == MEDIUM);
+    let (cfg, sha, mime_ref, ext_ref, bytes) = (
+        config.clone(),
+        sha256.clone(),
+        mime.clone(),
+        ext.clone(),
+        body.clone(),
+    );
+    let generated = tokio::task::spawn_blocking(move || {
+        generate_upload_sync(&cfg, &sha, &bytes, &mime_ref, &ext_ref, keep)
+    })
+    .await
+    .map_err(|_| MediaError::Internal)
+    .and_then(|generated| generated);
+    let (mut meta, thumbs, decoded) = pass.check(generated)?;
+
+    if let Some((variant, build)) = build {
+        tokio::spawn(build_after_upload(BuildAfterUpload {
+            storage: Arc::clone(storage),
+            build,
+            variant,
+            source: decoded.map_or(Source::Original(body, mime), Source::Decoded),
+            sha256: sha256.clone(),
+            pass: Arc::clone(&pass),
+        }));
+    }
+    for (thumb, bytes) in thumbs {
+        pass.check(put_variant(storage, &sha256, thumb, &bytes).await)?;
+    }
+
+    meta.uploaded_at = uploaded_at;
     Ok(meta)
+}
+
+/// The upload pass, timed in `buzz_media_build_seconds` until its last output
+/// is stored: the thumbnails, or the variant built after the response. Whichever
+/// finishes last drops it, which records the pass unless any part failed.
+struct UploadPass {
+    started: Instant,
+    failed: AtomicBool,
+}
+
+impl UploadPass {
+    fn check<T>(&self, result: Result<T, MediaError>) -> Result<T, MediaError> {
+        if result.is_err() {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl Drop for UploadPass {
+    fn drop(&mut self) {
+        if !*self.failed.get_mut() {
+            record_build("upload", self.started);
+        }
+    }
 }
 
 /// Record a build in `buzz_media_build_seconds`, from its start until its last
 /// output is stored. `build` is `upload` for the upload pass, else the name of
 /// the variant built on request.
-pub fn record_build(build: &'static str, started: std::time::Instant) {
+pub fn record_build(build: &'static str, started: Instant) {
     metrics::histogram!("buzz_media_build_seconds", "build" => build)
         .record(started.elapsed().as_secs_f64());
 }
 
-/// Generate an image's metadata and store its thumbnails.
-///
-/// Shared by the upload path and on-demand regeneration of missing thumbnails.
+/// A variant [`process_upload`] builds after it responds.
+struct BuildAfterUpload {
+    storage: Arc<MediaStorage>,
+    build: Build,
+    variant: Variant,
+    source: Source,
+    sha256: String,
+    pass: Arc<UploadPass>,
+}
+
+enum Source {
+    /// The upload's own decode, for a still variant.
+    Decoded(image::DynamicImage),
+    /// The upload's bytes and type, for an emoji, which reads every frame.
+    Original(Bytes, String),
+}
+
+/// On failure the variant is built on its first request instead, as it was
+/// before uploads built it.
+async fn build_after_upload(build: BuildAfterUpload) {
+    let (sha256, variant, pass) = (build.sha256.clone(), build.variant, Arc::clone(&build.pass));
+    if let Err(e) = pass.check(build.run().await) {
+        tracing::warn!(sha256, variant = variant.name, error = %e, "variant build after upload failed");
+    }
+}
+
+impl BuildAfterUpload {
+    /// Holds the build until the variant is stored or has failed.
+    async fn run(self) -> Result<(), MediaError> {
+        let Self {
+            storage,
+            build: _build,
+            variant,
+            source,
+            sha256,
+            pass: _,
+        } = self;
+        let webp = tokio::task::spawn_blocking(move || match source {
+            Source::Decoded(img) => still_variant(img, variant),
+            Source::Original(body, mime) => generate_variant_sync(&body, &mime, variant),
+        })
+        .await
+        .map_err(|_| MediaError::Internal)??;
+        put_variant(&storage, &sha256, variant, &webp).await
+    }
+}
+
+/// Generate an image's metadata and store its thumbnails, when a request finds
+/// them missing.
 pub async fn store_image_thumbnails(
     storage: &MediaStorage,
     config: &MediaConfig,
@@ -1084,7 +1210,8 @@ mod minio_tests {
         // `nostr::Timestamp::now()` reads the OS wall clock directly.
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
-        let storage = MediaStorage::new(&minio_config()).expect("MinIO client must initialise");
+        let storage =
+            Arc::new(MediaStorage::new(&minio_config()).expect("MinIO client must initialise"));
         let ctx = test_tenant();
 
         // process_upload calls verify_upload_hash_only post-body (the repaired path).
@@ -1107,6 +1234,138 @@ mod minio_tests {
         );
     }
 
+    /// Wait for any build of `variant` in progress, then read what it stored.
+    async fn variant_after_build(
+        storage: &MediaStorage,
+        sha256: &str,
+        variant: Variant,
+    ) -> Option<Vec<u8>> {
+        use crate::variant_build::{start, Start};
+        let key = variant.key(sha256);
+        if let Start::InProgress(build) = start(key.clone()) {
+            assert!(build.finished().await, "build of {key} finished");
+        }
+        storage.get(&key).await.ok()
+    }
+
+    /// A tagged upload writes the variant its usage reads, matching a build on
+    /// request: medium for a still attachment, emoji for an animated one. An
+    /// untagged upload writes nothing beyond its thumbnails. Each records one
+    /// `upload` build, ending when its last output is stored.
+    #[tokio::test]
+    #[ignore = "requires MinIO"]
+    async fn an_upload_builds_the_variant_its_usage_reads() {
+        use crate::thumbnail::{EMOJI, MEDIUM};
+        use image::{Delay, Frame, Rgba, RgbaImage};
+
+        let photo = || {
+            let mut jpeg = Vec::new();
+            image::RgbImage::from_fn(1600, 1200, |x, y| {
+                image::Rgb([
+                    (x ^ y) as u8,
+                    (x * 3) as u8,
+                    Uuid::new_v4().as_bytes()[0] | y as u8,
+                ])
+            })
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+            jpeg
+        };
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            let salt = Uuid::new_v4().as_bytes()[0];
+            for shade in [salt, salt.wrapping_add(90)] {
+                let frame = RgbaImage::from_pixel(200, 200, Rgba([shade, 0, 0, 255]));
+                encoder
+                    .encode_frame(Frame::from_parts(
+                        frame,
+                        0,
+                        0,
+                        Delay::from_numer_denom_ms(50, 1),
+                    ))
+                    .unwrap();
+            }
+        }
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        // The test runtime runs every task on this thread.
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let storage =
+            Arc::new(MediaStorage::new(&minio_config()).expect("MinIO client must initialise"));
+        for (body, mime, usage, built, lazy) in [
+            (
+                photo(),
+                "image/jpeg",
+                Some("attachment"),
+                Some(MEDIUM),
+                &[EMOJI][..],
+            ),
+            (gif, "image/gif", Some("attachment"), None, &[MEDIUM, EMOJI]),
+            (photo(), "image/jpeg", None, None, &[MEDIUM, EMOJI]),
+        ] {
+            let sha256 = hex::encode(sha2::Sha256::digest(&body));
+            let mut auth = expired_upload_auth(&Keys::generate(), &sha256, "relay.example");
+            if let Some(usage) = usage {
+                let tags = auth
+                    .tags
+                    .iter()
+                    .cloned()
+                    .chain([Tag::parse(["usage", usage]).unwrap()]);
+                auth = EventBuilder::new(auth.kind, auth.content.clone())
+                    .tags(tags)
+                    .custom_created_at(auth.created_at)
+                    .sign_with_keys(&Keys::generate())
+                    .unwrap();
+            }
+            let body = Bytes::from(body);
+            process_upload(
+                &storage,
+                &minio_config(),
+                &test_tenant(),
+                &auth,
+                body.clone(),
+                None,
+            )
+            .await
+            .expect("upload");
+            if let Some(built) = built {
+                assert_eq!(
+                    variant_after_build(&storage, &sha256, built).await,
+                    Some(generate_variant_sync(&body, mime, built).unwrap()),
+                    "{mime} {usage:?}: {} matches a build on request",
+                    built.name
+                );
+            }
+            for &lazy in lazy {
+                assert_eq!(
+                    variant_after_build(&storage, &sha256, lazy).await,
+                    None,
+                    "{mime} {usage:?}: {} is left for a request",
+                    lazy.name
+                );
+            }
+        }
+        let builds: Vec<_> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "buzz_media_build_seconds")
+            .map(|(key, _, _, value)| {
+                let build = key.key().labels().next().unwrap().value().to_owned();
+                let metrics_util::debugging::DebugValue::Histogram(samples) = value else {
+                    unreachable!()
+                };
+                (build, samples.len())
+            })
+            .collect();
+        assert_eq!(builds, [("upload".to_owned(), 3)]);
+    }
+
     /// Case D (buffered pipeline): `verify_upload_hash_only` rejects a mismatched
     /// body hash even when the proof is otherwise structurally valid.
     ///
@@ -1127,7 +1386,8 @@ mod minio_tests {
         // The body has a hash that differs from what was signed in the auth event.
         let body = Bytes::from_static(MINIMAL_PNG);
 
-        let storage = MediaStorage::new(&minio_config()).expect("MinIO client must initialise");
+        let storage =
+            Arc::new(MediaStorage::new(&minio_config()).expect("MinIO client must initialise"));
         let ctx = test_tenant();
 
         let result = process_upload(&storage, &minio_config(), &ctx, &auth, body, None).await;
