@@ -9,12 +9,8 @@ use buzz_core::tenant::{CommunityId, TenantContext};
 use crate::config::{MediaConfig, S3AddressingStyle};
 use crate::error::MediaError;
 use bytes::Bytes;
-use s3::command::Command;
 use s3::creds::Credentials;
-use s3::error::S3Error;
-use s3::request::tokio_backend::ReqwestRequest;
 use s3::request::Request as _;
-use s3::serde_types::HeadObjectResult;
 use s3::{Bucket, Region};
 use serde::{Deserialize, Serialize};
 
@@ -231,7 +227,11 @@ impl MediaStorage {
 
     /// Check if an object exists. Returns false on 404.
     pub async fn head(&self, key: &str) -> Result<bool, MediaError> {
-        Ok(self.head_object(key).await?.is_some())
+        match self.bucket.head_object(key).await {
+            Ok(_) => Ok(true),
+            Err(s3::error::S3Error::HttpFailWithBody(404, _)) => Ok(false),
+            Err(e) => Err(MediaError::StorageError(e.to_string())),
+        }
     }
 
     /// Delete an object. Returns an error on failure — callers decide whether to propagate.
@@ -245,27 +245,11 @@ impl MediaStorage {
 
     /// HEAD with metadata — returns Content-Length (size).
     pub async fn head_with_metadata(&self, key: &str) -> Result<Option<BlobHeadMeta>, MediaError> {
-        Ok(self.head_object(key).await?.map(|head| BlobHeadMeta {
-            size: head.content_length.unwrap_or(0) as u64,
-        }))
-    }
-
-    /// HEAD `key`, or `None` when it is missing. rust-s3 sleeps a second and
-    /// retries any failed request, a 404 too, but a missing object is a common
-    /// answer here (an upload not stored yet, a variant not built yet), so a
-    /// 404 answers at once and only other failures take that retry. rust-s3
-    /// 0.38 retries only transient failures; on it, this can be
-    /// `bucket.head_object`.
-    async fn head_object(&self, key: &str) -> Result<Option<HeadObjectResult>, MediaError> {
-        let once = ReqwestRequest::new(&self.bucket, key, Command::HeadObject).await?;
-        let head = match once.response().await {
-            Ok(response) => Ok(HeadObjectResult::from(response.headers())),
-            Err(S3Error::HttpFailWithBody(404, _)) => return Ok(None),
-            Err(_) => self.bucket.head_object(key).await.map(|(head, _)| head),
-        };
-        match head {
-            Ok(head) => Ok(Some(head)),
-            Err(S3Error::HttpFailWithBody(404, _)) => Ok(None),
+        match self.bucket.head_object(key).await {
+            Ok((result, _)) => Ok(Some(BlobHeadMeta {
+                size: result.content_length.unwrap_or(0) as u64,
+            })),
+            Err(s3::error::S3Error::HttpFailWithBody(404, _)) => Ok(None),
             Err(e) => Err(MediaError::StorageError(e.to_string())),
         }
     }

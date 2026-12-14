@@ -63,10 +63,10 @@ time. A request that finds both slots busy gets:
   large file the variant exists to avoid.
 
 Before storing an upload or building a variant, the relay asks storage whether
-the object is already there (a HEAD). A missing object answers at once; only
-other storage failures are retried, so a new upload or a first variant read
-doesn't wait on a retry. GETs and sidecar reads still retry every failure, a
-missing object too; they only miss for an unknown hash.
+the object is already there. Storage reads retry only transient failures
+(timeouts, rate limiting, server errors), so a missing object answers at once
+and a new upload or first variant read doesn't wait on a retry. Writes and
+deletes aren't retried.
 
 ### Rules for every variant
 
