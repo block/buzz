@@ -10,7 +10,7 @@ use nostr::{EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
 
 use super::group_state_postgres_tests::{community, group_state_tags, http_auth, state};
-use super::membership_authority::CREATE_WITH_MEMBERS;
+use super::membership_authority::{AUTHORITY_IMMUTABLE, CREATE_WITH_MEMBERS};
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
 
@@ -24,7 +24,7 @@ pub(super) fn with_flag(base: &Arc<AppState>, enabled: bool) -> Arc<AppState> {
 }
 
 /// Ingest an event that `keys` signs; `Err` carries the refusal.
-async fn try_publish(
+pub(super) async fn try_publish(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     keys: &Keys,
@@ -98,6 +98,59 @@ async fn member_rows(state: &AppState, tenant: &TenantContext, channel: Uuid) ->
     .fetch_one(state.db.pool())
     .await
     .expect("count members")
+}
+
+pub(super) fn refused_with(result: Result<(), String>, reason: &str) {
+    match result {
+        Err(message) => assert!(message.contains(reason), "{message:?} lacks {reason:?}"),
+        Ok(()) => panic!("accepted; expected {reason:?}"),
+    }
+}
+
+/// Ingest a kind:9002 that `keys` signs for `channel` with `tags`.
+pub(super) async fn try_edit(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    keys: &Keys,
+    channel: Uuid,
+    tags: &[&[&str]],
+) -> Result<(), String> {
+    let h = channel.to_string();
+    let h_tag = ["h", h.as_str()];
+    let mut all: Vec<&[&str]> = vec![&h_tag];
+    all.extend_from_slice(tags);
+    try_publish(state, tenant, keys, 9002, &all).await
+}
+
+async fn relay_admin(state: &AppState, tenant: &TenantContext) -> Keys {
+    let admin = Keys::generate();
+    state
+        .db
+        .add_relay_member(
+            buzz_db::Scope::Home(tenant.community()),
+            &admin.public_key().to_hex(),
+            "admin",
+            None,
+            &Keys::generate(),
+        )
+        .await
+        .map(|write| write.outcome)
+        .expect("seed relay admin");
+    admin
+}
+
+/// A sealed channel on `state`, which must have the flag on.
+async fn sealed_channel(state: &Arc<AppState>, tenant: &TenantContext, creator: &Keys) -> Uuid {
+    let authority = Keys::generate().public_key().to_hex();
+    let (channel, created) = try_create(
+        state,
+        tenant,
+        creator,
+        &[&["membership_authority", &authority]],
+    )
+    .await;
+    created.expect("create a sealed channel");
+    channel
 }
 
 fn values<'a>(tags: &'a [Vec<String>], name: &str) -> Vec<&'a str> {
@@ -175,6 +228,78 @@ async fn a_flagged_create_makes_a_sealed_channel_with_no_members() {
         values(&metadata, "community"),
         vec![tenant.community().as_uuid().to_string()]
     );
+}
+
+/// Publishing a sealed channel's discovery events again, as every metadata
+/// edit and repair does, succeeds and still writes no kind:39002: the relay
+/// skips its own roster rather than trying and being refused by the store.
+/// Mutation: drop the skip from `store_group_members_event` → RED (the store
+/// refuses the roster and the emit fails).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn republishing_discovery_for_a_sealed_channel_succeeds_without_a_roster() {
+    let on = with_flag(&state().await, true);
+    let tenant = community(&on, "authority-republish").await;
+    let channel = sealed_channel(&on, &tenant, &Keys::generate()).await;
+    crate::handlers::side_effects::emit_group_discovery_events(&tenant, &on, channel)
+        .await
+        .expect("republish discovery events");
+    assert_eq!(count_events(&on, &tenant, channel, 39002).await, 0);
+}
+
+/// The create's side effects never invent a channel for an authority create
+/// whose channel row cannot be read back: the fallback path would create an
+/// ordinary channel with the creator as owner and no authority recorded. It
+/// fails instead and writes nothing. Flag off, the same event takes the
+/// fallback like any ordinary create.
+/// Mutation: drop the authority check from the fallback in
+/// `handle_create_group` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_create_fallback_never_makes_an_authority_channel_without_its_authority() {
+    let on = with_flag(&state().await, true);
+    let off = with_flag(&on, false);
+    let tenant = community(&on, "authority-fallback").await;
+    let creator = Keys::generate();
+    let authority = Keys::generate().public_key().to_hex();
+    let create = |name: &str| {
+        EventBuilder::new(Kind::Custom(9007), "")
+            .tags([
+                Tag::parse(["h", &Uuid::new_v4().to_string()]).expect("h tag"),
+                Tag::parse(["name", name]).expect("name tag"),
+                Tag::parse(["membership_authority", &authority]).expect("tag"),
+            ])
+            .sign_with_keys(&creator)
+            .expect("sign")
+    };
+    let channels = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM channels WHERE community_id = $1")
+            .bind(tenant.community().as_uuid())
+            .fetch_one(on.db.pool())
+            .await
+            .expect("count channels")
+    };
+    // The h tag names no channel: ingest did not create one for this event.
+    let refused = crate::handlers::side_effects::handle_side_effects(
+        &tenant,
+        9007,
+        &create("never-created"),
+        &on,
+        None,
+    )
+    .await;
+    assert!(refused.is_err(), "the fallback created a channel");
+    assert_eq!(channels().await, 0);
+    crate::handlers::side_effects::handle_side_effects(
+        &tenant,
+        9007,
+        &create("ordinary-fallback"),
+        &off,
+        None,
+    )
+    .await
+    .expect("flag off: an ordinary create takes the fallback");
+    assert_eq!(channels().await, 1);
 }
 
 /// The relay does not advertise the extension in this change, flag on or
@@ -305,4 +430,110 @@ async fn the_flag_and_the_tag_decide_whether_a_create_is_sealed() {
             "{case}: a refused create left a channel row"
         );
     }
+}
+
+/// No kind:9002 changes a channel's authority: the tag is refused on a
+/// sealed channel whatever the flag says, and on an ordinary channel while
+/// the flag is on (a relay that honors the NIP never lets a create-only tag
+/// in by edit). With the flag off an ordinary channel ignores the tag, as it
+/// does at create. Nothing is changed by the refused edit.
+/// Mutation: drop the `membership_authority` refusal from the kind:9002
+/// validation, or key it on the flag alone → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_edit_cannot_change_or_name_an_authority() {
+    let on = with_flag(&state().await, true);
+    let off = with_flag(&on, false);
+    let tenant = community(&on, "authority-edit").await;
+    let (creator, other) = (Keys::generate(), Keys::generate().public_key().to_hex());
+    let admin = relay_admin(&on, &tenant).await;
+    let sealed = sealed_channel(&on, &tenant, &creator).await;
+    let (ordinary, created) = try_create(&on, &tenant, &creator, &[]).await;
+    created.expect("ordinary channel");
+
+    for state in [&on, &off] {
+        refused_with(
+            try_edit(
+                state,
+                &tenant,
+                &admin,
+                sealed,
+                &[&["name", "renamed"], &["membership_authority", &other]],
+            )
+            .await,
+            AUTHORITY_IMMUTABLE,
+        );
+    }
+    refused_with(
+        try_edit(
+            &on,
+            &tenant,
+            &creator,
+            ordinary,
+            &[&["name", "renamed"], &["membership_authority", &other]],
+        )
+        .await,
+        AUTHORITY_IMMUTABLE,
+    );
+    try_edit(
+        &off,
+        &tenant,
+        &creator,
+        ordinary,
+        &[
+            &["about", "still ordinary"],
+            &["membership_authority", &other],
+        ],
+    )
+    .await
+    .expect("flag off: an ordinary channel ignores the tag");
+    for (channel, expected) in [(sealed, true), (ordinary, false)] {
+        let record = on
+            .db
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), channel))
+            .await
+            .expect("channel");
+        assert_eq!(record.membership_authority.is_some(), expected);
+        assert_ne!(
+            record.membership_authority,
+            Some(hex::decode(&other).expect("hex")),
+            "the refused edit changed the authority"
+        );
+    }
+}
+
+/// A relay admin cannot make a sealed channel a default channel: the
+/// refusal names the cause, and the column stays off. The same edit on an
+/// ordinary stream still works, so the refusal is keyed on the authority.
+/// The settings write refuses it under the channel's lock, so the edit is
+/// answered `invalid:` with the cause. Mutation: drop the guard from
+/// `update_channel_on` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_sealed_channel_cannot_become_a_default_channel() {
+    let on = with_flag(&state().await, true);
+    let off = with_flag(&on, false);
+    let tenant = community(&on, "authority-auto-join").await;
+    let creator = Keys::generate();
+    let admin = relay_admin(&on, &tenant).await;
+    let sealed = sealed_channel(&on, &tenant, &creator).await;
+    let (ordinary, created) = try_create(&on, &tenant, &creator, &[]).await;
+    created.expect("ordinary channel");
+
+    // Turning the flag off never unseals the channel.
+    for state in [&on, &off] {
+        refused_with(
+            try_edit(state, &tenant, &admin, sealed, &[&["auto_join", "true"]]).await,
+            buzz_db::channel::AUTO_JOIN_AUTHORITY_REFUSAL,
+        );
+    }
+    let record = on
+        .db
+        .get_channel(buzz_db::Scope::Channel(tenant.community(), sealed))
+        .await
+        .expect("channel");
+    assert!(!record.auto_join);
+    try_edit(&on, &tenant, &admin, ordinary, &[&["auto_join", "true"]])
+        .await
+        .expect("an ordinary stream can still be a default channel");
 }

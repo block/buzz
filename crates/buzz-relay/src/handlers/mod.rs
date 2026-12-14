@@ -72,6 +72,8 @@ pub(crate) mod membership_authority;
 #[cfg(test)]
 mod membership_authority_postgres_tests;
 #[cfg(test)]
+mod membership_authority_starter_postgres_tests;
+#[cfg(test)]
 mod membership_notice_postgres_tests;
 #[cfg(test)]
 mod mentionable_groups_postgres_tests;
