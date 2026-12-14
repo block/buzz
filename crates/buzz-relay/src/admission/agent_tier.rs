@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     admission::AdmissionError,
     settings::{
-        Live, AGENT_ELEVATED_MESSAGES_PER_MIN, AGENT_PLATFORM_MESSAGES_PER_MIN,
+        registry::Live, AGENT_ELEVATED_MESSAGES_PER_MIN, AGENT_PLATFORM_MESSAGES_PER_MIN,
         AGENT_STANDARD_MESSAGES_PER_MIN,
     },
     state::AppState,
@@ -248,16 +248,17 @@ mod tests {
         // elevated agent whose stored tier became unreadable.
         let mut state = (*crate::state::tests::test_state().await).clone();
         state.redis_pool = redis.clone();
-        state.feature_flags = std::sync::Arc::new(crate::feature_flags::FeatureFlags::fixed([
-            (
-                AGENT_STANDARD_MESSAGES_PER_MIN.key,
-                buzz_feature_flags::Value::Int(400),
-            ),
-            (
-                AGENT_ELEVATED_MESSAGES_PER_MIN.key,
-                buzz_feature_flags::Value::Int(300),
-            ),
-        ]));
+        state.feature_flags =
+            std::sync::Arc::new(crate::settings::provider::FeatureFlags::fixed([
+                (
+                    AGENT_STANDARD_MESSAGES_PER_MIN.key,
+                    crate::settings::flags::Value::Int(400),
+                ),
+                (
+                    AGENT_ELEVATED_MESSAGES_PER_MIN.key,
+                    crate::settings::flags::Value::Int(300),
+                ),
+            ]));
         let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
         let fallback = agent_messages_per_min(&state, community, &pubkey)
             .await

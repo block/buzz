@@ -730,9 +730,9 @@ async fn an_agents_release_uses_its_rate_tier() {
 
     // Spend the standard allowance with a bounded fixture: the exact quota
     // counter at the standard limit, with a TTL that outlives both passes.
-    let limits = &state.auth.config().rate_limits;
-    let standard = AgentTier::Standard.messages_per_min(limits);
-    assert!(standard + 2 <= AgentTier::Elevated.messages_per_min(limits));
+    let limit = |setting: &_| state.feature_flags.for_community(setting, community);
+    let standard = AgentTier::Standard.messages_per_min(limit);
+    assert!(standard + 2 <= AgentTier::Elevated.messages_per_min(limit));
     let key = buzz_auth::rate_limit::rate_limit_key(
         &b.f.tenant,
         &b.author.public_key(),

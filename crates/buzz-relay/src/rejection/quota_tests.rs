@@ -262,7 +262,7 @@ async fn an_agent_rate_tier_sets_its_message_limit_and_humans_ignore_it() {
     use crate::admission::agent_tier::{self, AgentTier};
 
     let mut state = state_with_limits(2, 3, 100).await;
-    state.feature_flags = Arc::new(crate::feature_flags::FeatureFlags::fixed([
+    state.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([
         (crate::settings::HUMAN_MESSAGES_PER_MIN.key, Value::Int(2)),
         (
             crate::settings::AGENT_STANDARD_MESSAGES_PER_MIN.key,
