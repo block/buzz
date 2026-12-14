@@ -6,7 +6,7 @@
 //! through the production writers; where a test needs a member row on a
 //! sealed channel to prove a removal is refused, it inserts the row directly.
 
-use crate::channel::{ChannelCreate, NewChannel};
+use crate::channel::{ChannelCreate, ChannelUpdate, NewChannel};
 use crate::{Db, DbError, Scope};
 use buzz_core::channel::{ChannelType, ChannelVisibility};
 use buzz_core::CommunityId;
@@ -211,4 +211,53 @@ async fn the_relay_cannot_store_its_own_member_list_for_an_authority_channel() {
         }
         snapshot.release().await.expect("release");
     }
+}
+
+/// The shared settings writer refuses `auto_join` on a channel with an
+/// authority, so no caller (the kind:9002 path or `update_channel`) can make
+/// one a default channel. `false` and ordinary channels are unaffected.
+/// Mutation: drop the guard from `update_channel_on` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_settings_writer_refuses_auto_join_on_an_authority_channel() {
+    let f = Fixture::new().await;
+    let owner = Fixture::key();
+    let sealed = f
+        .create(ChannelType::Stream, Some(&Fixture::key()), &[])
+        .await
+        .expect("create sealed channel");
+    let auto_join = |on| ChannelUpdate {
+        auto_join: Some(on),
+        ..Default::default()
+    };
+    let scope = || Scope::Channel(f.community, sealed);
+    let refused = f.db.update_channel(scope(), auto_join(true), &owner).await;
+    assert!(
+        matches!(&refused, Err(DbError::AccessDenied(m)) if m == crate::channel::AUTO_JOIN_AUTHORITY_REFUSAL),
+        "{refused:?}"
+    );
+    assert!(!f.db.get_channel(scope()).await.expect("channel").auto_join);
+
+    let ordinary =
+        f.db.create_channel(
+            Scope::Home(f.community),
+            &format!("ordinary-{}", Uuid::new_v4().simple()),
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner,
+            None,
+        )
+        .await
+        .expect("create ordinary open channel")
+        .id;
+    let open =
+        f.db.update_channel(
+            Scope::Channel(f.community, ordinary),
+            auto_join(true),
+            &owner,
+        )
+        .await
+        .expect("an ordinary open stream can be a default channel");
+    assert!(open.auto_join);
 }
