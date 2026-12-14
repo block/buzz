@@ -4444,6 +4444,7 @@ async fn ingest_event_in_mode(
             admin_adds: create.admin_adds,
             handle: create.handle.as_deref(),
             mentionable: create.mentionable,
+            membership_authority: None,
             members: &create.members,
         };
         match state

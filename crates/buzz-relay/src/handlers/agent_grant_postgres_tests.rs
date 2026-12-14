@@ -930,6 +930,7 @@ async fn the_create_write_rechecks_the_grant_after_validation() {
                 admin_adds: false,
                 handle: Default::default(),
                 mentionable: false,
+                membership_authority: None,
                 members: &[agent.public_key().to_bytes().to_vec()],
             },
             &event,

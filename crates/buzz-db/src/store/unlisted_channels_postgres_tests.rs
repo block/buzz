@@ -373,6 +373,7 @@ async fn channel_created_unlisted_is_never_listed() {
                 admin_adds: false,
                 handle: Default::default(),
                 mentionable: false,
+                membership_authority: None,
                 members: &[],
             },
             &event,
