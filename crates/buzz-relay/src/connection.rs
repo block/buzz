@@ -1490,6 +1490,7 @@ async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Ar
             sub_id,
             filters,
             before_ids,
+            search_correlations,
         } => {
             let conn = Arc::clone(&conn);
             let state = Arc::clone(&state);
@@ -1536,7 +1537,13 @@ async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Ar
             tokio::spawn(
                 async move {
                     handlers::req::handle_admitted_req(
-                        sub_id, owner, filters, before_ids, conn, state,
+                        sub_id,
+                        owner,
+                        filters,
+                        before_ids,
+                        search_correlations,
+                        conn,
+                        state,
                     )
                     .await;
                     drop(permit);
