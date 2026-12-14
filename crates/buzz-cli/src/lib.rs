@@ -2912,6 +2912,10 @@ pub(crate) async fn connect(
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
+    if let Cmd::Agents(AgentsCmd::DraftCreate { .. } | AgentsCmd::DraftUpdate { .. }) = cli.command
+    {
+        return Err(commands::agents::retired_draft());
+    }
     // Pack commands are local-only — no relay connection needed.
     if let Cmd::Pack(ref sub) = cli.command {
         return match sub {

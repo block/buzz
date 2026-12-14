@@ -1,18 +1,23 @@
 //! Buzz Desktop no longer accepts agent drafts from the CLI, so the legacy
 //! `agents draft-create` / `draft-update` commands must fail with a pointer to
 //! the agent tools instead of reporting a publish that no one receives.
+//!
+//! The child runs with no credentials, relay or `BUZZ_*` variables and an empty
+//! home, so an auth or pairing error would surface instead of the guidance.
 
 use std::process::Command;
 
 fn run(args: &[&str]) -> std::process::Output {
-    let key = nostr::Keys::generate().secret_key().to_secret_hex();
+    let home = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_buzz"));
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("BUZZ_") {
             cmd.env_remove(name);
         }
     }
-    cmd.args(["--relay", "http://127.0.0.1:9", "--private-key", &key]);
+    cmd.env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("XDG_RUNTIME_DIR", home.path());
     cmd.args(args);
     cmd.output().unwrap()
 }
@@ -40,6 +45,8 @@ fn agent_draft_commands_fail_and_point_to_the_agent_tools() {
             "--respond-to",
             "anyone",
         ][..],
+        &["agents", "draft-create", "--help"][..],
+        &["agents", "draft-update", "--help"][..],
     ] {
         let output = run(args);
         let stderr = String::from_utf8_lossy(&output.stderr);

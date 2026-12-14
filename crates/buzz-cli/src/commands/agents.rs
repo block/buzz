@@ -7,14 +7,20 @@ use crate::error::CliError;
 use crate::validate::validate_hex64;
 use crate::AgentsCmd;
 
+/// The error for the retired `draft-create` / `draft-update` commands, which
+/// run before credential resolution so they need no relay or identity.
+pub(crate) fn retired_draft() -> CliError {
+    CliError::Usage(
+        "Buzz Desktop no longer accepts agent drafts from the CLI, so nothing was sent. \
+         Use your agent_create tool to propose a new agent, or agent_update to propose \
+         changes to an existing one; the owner reviews and saves it in Buzz Desktop."
+            .into(),
+    )
+}
+
 pub async fn dispatch(command: AgentsCmd, client: &BuzzClient) -> Result<(), CliError> {
     match command {
-        AgentsCmd::DraftCreate { .. } | AgentsCmd::DraftUpdate { .. } => Err(CliError::Usage(
-            "Buzz Desktop no longer accepts agent drafts from the CLI, so nothing was sent. \
-             Use your agent_create tool to propose a new agent, or agent_update to propose \
-             changes to an existing one; the owner reviews and saves it in Buzz Desktop."
-                .into(),
-        )),
+        AgentsCmd::DraftCreate { .. } | AgentsCmd::DraftUpdate { .. } => Err(retired_draft()),
 
         AgentsCmd::Archive {
             target_pubkey,
