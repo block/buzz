@@ -45,10 +45,9 @@ is the list.
 
 | Kind | Name | Signer | Change |
 |------|------|--------|--------|
-| `9007` | Create group | creator | Gains `membership_authority` and `community` tags. The relay keeps it. |
+| `9007` | Create group | creator | Gains a `membership_authority` tag |
 | `39000` | Group metadata | relay | Gains `membership_authority` and `community` tags |
 | `39002` | Group members | **authority** | Signed by the authority instead of the relay |
-| NIP-11 | Relay information | relay | Gains `buzz-membership-authority` in `supported_extensions` and a top-level `community_id` |
 | `9000`, `9001`, `9021`, `9022` | Put user, remove user, join, leave | requester | Stored as requests, not applied |
 | `9023` | Request decision | authority | New: approves or declines a pending request |
 
@@ -72,27 +71,6 @@ kind:9007 carries one tag:
 ["membership_authority", "<authority pubkey, hex>"]
 ```
 
-A kind:9007 that names a membership authority MUST also carry
-`["community", "<community UUID>"]`, so the creator's signature covers which
-community the channel is in. Any other kind:9007 MAY carry it. The relay
-rejects a 9007 whose `community` isn't the one it's being created in, and a
-9007 with `membership_authority` but no `community`. A 9007 with neither tag
-is created as it is today.
-
-A client learns the community UUID from the relay's NIP-11 document, which
-a relay that supports this NIP serves for each community host:
-
-```jsonc
-{
-  "supported_extensions": ["buzz-membership-authority"],
-  "community_id": "<community UUID>"
-}
-```
-
-It's the same value Buzz already serves as `read_state_snapshot.community_id`
-([NIP-RS](NIP-RS.md)), lifted to the top level so that this NIP doesn't depend
-on another extension being enabled.
-
 - The value is a 64-character lowercase hex key. A creator who wants to be
   the authority puts its own key there.
 - The authority can't change for the life of the channel. To change
@@ -115,29 +93,11 @@ community the channel belongs to:
 }
 ```
 
-Kind:39000 is relay-signed, so it's for discovery only.
-
-### The creation event
-
-For **every** channel, whether or not it has a `membership_authority` tag,
-a relay that supports this NIP MUST keep the original creator-signed
-kind:9007 and serve it to anyone who can read the channel, with
-`{"kinds":[9007],"#h":["<channel id>"]}`.
-
-That's what lets a reader check the creator's choice without trusting the
-relay. The reader verifies the event's signature, checks that it has exactly
-one `h`, at most one `community` and at most one `membership_authority`, and
-checks that its `h` is the channel id, its `community` is the community it
-expects, and its author is the creator it expects. The 9007's
-`membership_authority` tag, or the lack of one, is then the creator's own
-statement. A channel id can repeat across communities, so a 9007 with no
-`community` tag (one created before this NIP), or one that fails any of
-these checks, proves nothing either way. Without this, a relay could strip
-the tag from 39000 and pass an authority channel off as an ordinary one.
-
-This doesn't replace pinning (see [Readers](#readers)). It's how a reader
-confirms what it pinned, or notices that a relay is misrepresenting a
-channel.
+Kind:39000 is relay-signed, so it's for discovery only. The same goes for
+the kind:9007, which never establishes an authority by itself: a relay can
+sign a fake one with a key it controls. A reader that doesn't trust the
+relay learns the authority, and the fact that a channel
+has one, from somewhere the relay doesn't control (see [Readers](#readers)).
 
 ## The member list
 
@@ -170,7 +130,9 @@ one for this channel.
   labels change without the authority.
 - `community` is the UUID of the channel's community, the value
   [NIP-GG](NIP-GG.md)'s `community` tag carries. It keeps a list from being
-  replayed into another community.
+  replayed into another community. The authority reads it from the
+  channel's kind:39000 after creation, or, if it doesn't trust the relay,
+  takes it from its own configuration.
 - `valid_until` is how long a reader outside the relay may rely on the list
   (see [Freshness](#freshness)).
 - Each `p` tag is one member, with a required role, following NIP-29's
@@ -259,9 +221,8 @@ not where it came from.
 
 ### Archive and deletion
 
-- The current list can't be deleted, and neither can a channel's kind:9007.
-  The relay rejects a kind:5 or kind:9005 that targets either, including
-  one from the event's own author.
+- The current list can't be deleted. The relay rejects a kind:5 or
+  kind:9005 that targets it.
 - While a channel is archived, the relay stores no new requests and accepts
   no decisions. It still accepts any list from the authority, so the
   authority can always remove someone, or name a new owner who can
@@ -376,8 +337,7 @@ A reader that grants something outside the relay follows these rules:
 
 1. **Pin the list.** Know the authority's key, the channel id and the
    community from somewhere the relay doesn't control, such as the
-   configuration of the thing being protected. The creation event can
-   confirm a pin, but not replace one.
+   configuration of the thing being protected.
 2. Follow the [reader algorithm](#reader-algorithm).
 3. Remember the newest valid list it has seen, durably, and never go back
    to an older one. This only protects a reader after first contact.
@@ -463,13 +423,11 @@ A list the relay never saw, or rejected, can still be `H`.
 
 ## Agent harnesses
 
-A harness MAY decide whom an agent answers from the relay's ordinary
-channel membership. If it does, it MUST make clear to the agent's owner
-that whoever runs the relay can then give anyone full control of the
-agents that answer there.
-
-A harness that wants control the relay can't grant uses a membership
-authority and follows [Readers](#readers).
+A harness that decides whom an agent answers from the relay's ordinary
+channel membership gives whoever runs the relay full control of that agent:
+the relay can add anyone to the channel. A harness that needs control the
+relay can't grant uses a membership authority and follows
+[Readers](#readers).
 
 ## One signer, on purpose
 
