@@ -364,6 +364,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         pubkey_allowlist_enabled: config.pubkey_allowlist_enabled,
         nip_fi_accept_shadow_disconnects: config.nip_fi.mode.enforces()
             && config.nip_fi.accept_shadow_disconnects,
+        nip_fi_community_policy: config.nip_fi.community_policy(),
         max_communities_per_owner: process_setting(&env, &settings::MAX_COMMUNITIES_PER_OWNER),
         database_url: config.database_url.clone(),
         read_database_url: config.read_database_url.clone(),

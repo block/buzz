@@ -101,7 +101,8 @@ pub(super) struct AdminGrant {
     pub(super) agent: Vec<u8>,
     pub(super) event_id: Vec<u8>,
     owner: Vec<u8>,
-    issuer: Option<String>,
+    pub(super) issuer: Option<String>,
+    pub(super) requires_nip_fi: bool,
 }
 
 pub(super) async fn lock_and_find_disabled(

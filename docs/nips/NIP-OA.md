@@ -187,7 +187,9 @@ A timed-out owner can still publish a retirement. A timeout blocks new active gr
 The relay fences admin delegation using the admission that carried the active grant, following [NIP-FI Deferred actions](NIP-FI.md#deferred-actions) and [NIP-SL](NIP-SL.md#release).
 A matching disconnect of the signer by the admitting issuer permanently disables that grant revision for channel placement and removal, even after the relay prunes the disconnect record.
 A new active grant published under an eligible admission can restore delegation at the same address. The disabled revision stays disabled.
-Grants accepted without NIP-FI have no disconnect fence. Retirements skip this fence.
+When the community's effective mode enforces NIP-FI, an `admin` grant accepted without NIP-FI stops authorizing placement and removal.
+The effective mode includes the relay mode, the community's stored requirement, and the shadow rollout cohort.
+The owner can restore delegation by publishing a new active grant from a NIP-FI session. Retirements skip the grant admission checks.
 The durable disable applies to the relay's admin placement and removal checks. A `use` grant stays readable until the owner retires it or their account is deleted.
 
 Deleting the owner's account deletes their grants.

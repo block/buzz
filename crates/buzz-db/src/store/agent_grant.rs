@@ -11,6 +11,7 @@ mod admission;
 use std::collections::HashSet;
 
 use buzz_core::kind::KIND_AGENT_ROLE_GRANT;
+use buzz_core::nip_fi::CommunityPolicy;
 use buzz_core::StoredEvent;
 use uuid::Uuid;
 
@@ -156,14 +157,16 @@ pub(super) async fn lock_agent_admin_grants(
     tx: &mut CommunityTx,
     actor: &[u8],
     agents: &[Vec<u8>],
+    policy: CommunityPolicy,
 ) -> Result<HashSet<Vec<u8>>> {
     if agents.is_empty() {
         return Ok(HashSet::new());
     }
     let community = tx.community();
     // scope-lint: manual: multi-table FOR SHARE; agent.community_id = $1 and every join matches it
-    let candidates = sqlx::query_as::<_, AdminGrant>(sqlx::AssertSqlSafe(format!(
-        "SELECT agent.pubkey AS agent, role_grant.id AS event_id, role_grant.pubkey AS owner, fi.issuer \
+    let mut candidates = sqlx::query_as::<_, AdminGrant>(sqlx::AssertSqlSafe(format!(
+        "SELECT agent.pubkey AS agent, role_grant.id AS event_id, role_grant.pubkey AS owner, \
+                fi.issuer, co.requires_nip_fi \
          FROM users agent \
          JOIN channel_members roster ON roster.community_id = agent.community_id \
            AND roster.pubkey = $4 AND roster.removed_at IS NULL AND roster.role IN ('owner', 'admin', 'member') \
@@ -195,6 +198,16 @@ pub(super) async fn lock_agent_admin_grants(
     .bind(actor)
     .fetch_all(tx.conn())
     .await?;
+    let Some(first) = candidates.first() else {
+        return Ok(HashSet::new());
+    };
+    let mode = policy.effective_mode(*community.as_uuid(), first.requires_nip_fi);
+    if mode.denies_unconditionally() {
+        return Ok(HashSet::new());
+    }
+    if mode.enforces() {
+        candidates.retain(|grant| grant.issuer.is_some());
+    }
     let disabled = admission::lock_and_find_disabled(tx, &candidates).await?;
     Ok(candidates
         .into_iter()
@@ -237,7 +250,7 @@ async fn store_role_grant(
             if admission.is_fenced(&mut tx, &owner).await? {
                 return Ok(GrantWrite::Refused(GrantRefusal::Disconnected));
             }
-            Some(admission)
+            (grant.role == GrantRole::Admin).then_some(admission)
         }
         None => None,
     };
@@ -417,7 +430,13 @@ impl crate::Db {
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
-        let grants = lock_agent_admin_grants(&mut tx, actor, &[agent.to_vec()]).await?;
+        let grants = lock_agent_admin_grants(
+            &mut tx,
+            actor,
+            &[agent.to_vec()],
+            self.nip_fi_community_policy,
+        )
+        .await?;
         tx.commit().await?;
         Ok(grants.contains(agent))
     }

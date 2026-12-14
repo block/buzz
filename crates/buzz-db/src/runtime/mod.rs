@@ -30,6 +30,7 @@ use sqlx::{PgPool, QueryBuilder};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+use buzz_core::nip_fi::CommunityPolicy;
 use buzz_core::{CommunityId, StoredEvent};
 
 /// Extract p-tag mentions from an event and insert into the `event_mentions` table.
@@ -284,6 +285,7 @@ pub struct Db {
     pub(crate) max_connections: u32,
     /// Active communities one owner may hold (from [`DbConfig::max_communities_per_owner`]).
     pub(crate) max_communities_per_owner: i64,
+    pub(crate) nip_fi_community_policy: CommunityPolicy,
     /// Optional read-replica pool (from [`DbConfig::read_database_url`]).
     ///
     /// `None` means no replica is configured and every read routes to the
@@ -784,6 +786,9 @@ pub struct DbConfig {
     pub pubkey_allowlist_enabled: bool,
     /// Also enforce shadow NIP-FI disconnects for deferred agent placement.
     pub nip_fi_accept_shadow_disconnects: bool,
+    /// NIP-FI policy for delegated membership writes. Defaults to Off.
+    /// Relay startup copies its mode and rollout percentage here.
+    pub nip_fi_community_policy: CommunityPolicy,
     /// Postgres connection URL (usually sourced from `DATABASE_URL`).
     pub database_url: String,
     /// Optional read-replica connection URL (usually sourced from
@@ -874,6 +879,7 @@ impl Default for DbConfig {
             require_relay_membership: false,
             pubkey_allowlist_enabled: false,
             nip_fi_accept_shadow_disconnects: false,
+            nip_fi_community_policy: CommunityPolicy::default(),
             database_url: "postgres://buzz:buzz_dev@localhost:5432/buzz".to_string(), // sadscan:disable np.postgres.1
             read_database_url: None,
             max_connections: 20,
@@ -1002,6 +1008,7 @@ impl Db {
             pool,
             max_connections: config.max_connections,
             max_communities_per_owner: config.max_communities_per_owner,
+            nip_fi_community_policy: config.nip_fi_community_policy,
             read_pool,
             read_max_connections,
             fence: std::sync::Arc::new(replica_fence::ReplicaFence::new()),
@@ -1625,6 +1632,7 @@ impl Db {
             push_enqueue: None,
             max_connections: pool.options().get_max_connections(),
             max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
+            nip_fi_community_policy: CommunityPolicy::default(),
             read_max_connections: pool.options().get_max_connections(),
             history_reads: history_reads::gate_for_read_pool(pool.options().get_max_connections()),
             strong_reads: strong_reads_gate(&pool),
@@ -1652,6 +1660,7 @@ impl Db {
             push_enqueue: None,
             max_connections: pool.options().get_max_connections(),
             max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
+            nip_fi_community_policy: CommunityPolicy::default(),
             read_max_connections: read_pool.options().get_max_connections(),
             strong_reads: strong_reads_gate(&pool),
             pool,

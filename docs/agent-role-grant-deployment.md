@@ -4,7 +4,7 @@ An agent's recorded owner can delegate the agent's `admin` or `use` role to a
 group with an owner-signed kind `30181` grant
 ([NIP-OA, Delegation](nips/NIP-OA.md#delegation)). The relay stores grants as
 ordinary addressable events. It stores verified NIP-FI admission metadata for
-active grants in `agent_grant_admissions`.
+active `admin` grants in `agent_grant_admissions`.
 
 Owners, admins and members of the group holding an active `admin` grant may
 add an `owner_only` agent to eligible channels and remove it from channels they
@@ -19,6 +19,14 @@ publish a grant durably disables that revision for relay placement and
 removal. The owner can publish a new active grant under an eligible admission
 to restore delegation. The NIP-FI maintenance leader records disables and
 retains disconnect records until affected grants have been swept.
+
+Once a community's effective mode enforces NIP-FI, an `admin` grant published
+without NIP-FI stops authorizing placement and removal. This can happen when
+the relay enters enforce mode or when a shadow-mode community requires NIP-FI
+through its stored policy or the `BUZZ_NIP_FI_ENFORCE_PERCENT` rollout. An
+owner can restore delegation by publishing a new grant from a NIP-FI session,
+at most one per affected agent in that community. The current grant can still
+be retired.
 
 ## The switch
 

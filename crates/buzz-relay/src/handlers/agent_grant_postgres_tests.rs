@@ -579,6 +579,22 @@ async fn moving_admin_needs_the_old_grant_retired_first() {
     grants.grant_admin(&agent, grants.group).await;
 }
 
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_archived_group_still_holds_the_agents_admin_grant_slot() {
+    let grants = Grants::new(true).await;
+    let (agent, _) = grants.delegated_agent().await;
+    archive(&grants, grants.group, true).await;
+    let next_owner = Keys::generate();
+    let next = make_group(&grants.state, &grants.tenant, &next_owner, &[]).await;
+    let second = grants.signed(&grants.grant(&agent, "admin", next));
+
+    assert_refused(
+        grants.publish(second).await,
+        "another group holds this agent's active admin grant; retire it first",
+    );
+}
+
 /// Plan tests 5 and 5a. Many groups may hold `use`, and `use` gives no
 /// placement. Members read an agent's grants by `#p` and a group's by `#a`.
 /// Mutation: let the lookup match any role → RED.
@@ -871,7 +887,7 @@ async fn only_owner_and_admin_group_create_a_channel_with_the_agent() {
 
 /// The create write rechecks the admin grant under its own lock, so a grant
 /// retired after validation stops the create.
-/// Mutation: drop the recheck from `insert_initial_channel_members` → RED.
+/// Mutation: drop the recheck from `insert_channel_rows` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn the_create_write_rechecks_the_grant_after_validation() {
@@ -918,6 +934,50 @@ async fn the_create_write_rechecks_the_grant_after_validation() {
         state.db.get_channel(scope).await,
         Err(buzz_db::DbError::ChannelNotFound(_))
     ));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_batch_invite_rechecks_the_agents_grant_after_validation() {
+    use crate::handlers::side_effects::{persist_put_user, validate_put_user};
+
+    let grants = Grants::new(true).await;
+    let (state, tenant, admin) = (&grants.state, &grants.tenant, &grants.group_owner);
+    let (agent, head) = grants.delegated_agent().await;
+    let person = Keys::generate();
+    let channel = create_channel(state, tenant, admin, &[]).await;
+    let event = EventBuilder::new(Kind::Custom(9000), "")
+        .tags([
+            Tag::parse(["h", &channel.to_string()]).expect("h"),
+            Tag::parse(["p", &person.public_key().to_hex()]).expect("person"),
+            Tag::parse(["p", &agent.public_key().to_hex()]).expect("agent"),
+        ])
+        .sign_with_keys(admin)
+        .expect("sign batch invite");
+    let plan = validate_put_user(tenant, &event, state)
+        .await
+        .expect("batch invite authorized before retirement");
+    grants
+        .store(&grants.grant(&agent, "admin", grants.group).retiring(head))
+        .await;
+
+    let (_, _, message) = persist_put_user(tenant, &event, state, plan, None)
+        .await
+        .expect("write the person's invite");
+    let scope = buzz_db::Scope::Channel(tenant.community(), channel);
+    assert!(state
+        .db
+        .is_member(scope.clone(), person.public_key().as_bytes())
+        .await
+        .unwrap());
+    assert!(
+        !state
+            .db
+            .is_member(scope, agent.public_key().as_bytes())
+            .await
+            .unwrap(),
+        "{message}"
+    );
 }
 
 /// A member of the admin group may remove the agent from a channel they

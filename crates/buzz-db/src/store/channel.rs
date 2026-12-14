@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::error::{DbError, Result};
 use crate::{Db, Scope};
-use buzz_core::{CommunityId, StoredEvent};
+use buzz_core::{nip_fi::CommunityPolicy, CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 
 // Re-export the canonical enum definitions from buzz-core.
@@ -249,6 +249,7 @@ pub async fn create_channel_with_id(
             admin_adds: false,
             members: &[],
         },
+        CommunityPolicy::default(),
     )
     .await?;
 
@@ -314,22 +315,21 @@ pub enum ChannelCreate {
 
 /// See [`Db::create_channel_with_event`].
 pub(crate) async fn create_channel_with_event(
-    pool: &PgPool,
-    push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
+    db: &Db,
     community_id: CommunityId,
     channel_id: Uuid,
     channel: NewChannel<'_>,
     event: &nostr::Event,
 ) -> Result<ChannelCreate> {
     let mut tx = crate::begin_community_event_write_transaction(
-        pool,
+        &db.pool,
         crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    tx.set_push_enqueue(push_enqueue);
+    tx.set_push_enqueue(db.push_enqueue.clone());
 
-    if !insert_channel_rows(&mut tx, channel_id, channel).await? {
+    if !insert_channel_rows(&mut tx, channel_id, channel, db.nip_fi_community_policy).await? {
         let resent = crate::event::live_event_exists(tx.conn(), community_id, event).await?;
         return Ok(ChannelCreate::Exists { resent });
     }
@@ -351,6 +351,7 @@ async fn insert_channel_rows(
     tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     channel: NewChannel<'_>,
+    nip_fi_policy: CommunityPolicy,
 ) -> Result<bool> {
     let NewChannel {
         name,
@@ -419,6 +420,12 @@ async fn insert_channel_rows(
     if rows_affected == 0 {
         return Ok(false);
     }
+    let refusals =
+        crate::channel_members::channel_invite_refusals(tx, members, created_by, nip_fi_policy)
+            .await?;
+    if let Some(reason) = members.iter().find_map(|member| refusals.get(member)) {
+        return Err(DbError::AccessDenied((*reason).into()));
+    }
     insert_initial_channel_members(tx, channel_id, created_by, members).await?;
     Ok(true)
 }
@@ -430,10 +437,6 @@ async fn insert_initial_channel_members(
     members: &[Vec<u8>],
 ) -> Result<()> {
     let community_id = tx.community();
-    let refusals = crate::channel_members::channel_invite_refusals(tx, members, created_by).await?;
-    if let Some(reason) = members.iter().find_map(|member| refusals.get(member)) {
-        return Err(DbError::AccessDenied((*reason).into()));
-    }
 
     // Bootstrap the creator as owner.
     sqlx::query(
@@ -2279,15 +2282,7 @@ impl Db {
         event: &nostr::Event,
     ) -> Result<ChannelCreate> {
         let (community_id, channel_id) = scope.channel_key()?;
-        create_channel_with_event(
-            &self.pool,
-            self.push_enqueue.clone(),
-            community_id,
-            channel_id,
-            channel,
-            event,
-        )
-        .await
+        create_channel_with_event(self, community_id, channel_id, channel, event).await
     }
 
     /// Stores the kind:9002 `event` for `channel_id`, applies `edit`, and
@@ -3584,7 +3579,8 @@ mod postgres_tests {
         assert!(insert_channel_rows(
             &mut first,
             channel_id,
-            new_channel(&creator_bytes, &members)
+            new_channel(&creator_bytes, &members),
+            CommunityPolicy::default(),
         )
         .await
         .expect("first create's rows"));
@@ -3606,8 +3602,7 @@ mod postgres_tests {
             );
             async move {
                 create_channel_with_event(
-                    &pool,
-                    None,
+                    &Db::from_pool(pool),
                     community,
                     channel_id,
                     new_channel(&creator_bytes, &members),
@@ -3683,11 +3678,14 @@ mod postgres_tests {
         )
         .await
         .expect("begin first create");
-        assert!(
-            insert_channel_rows(&mut first, Uuid::new_v4(), listed("race"))
-                .await
-                .expect("first create's rows")
-        );
+        assert!(insert_channel_rows(
+            &mut first,
+            Uuid::new_v4(),
+            listed("race"),
+            CommunityPolicy::default()
+        )
+        .await
+        .expect("first create's rows"));
 
         let second_id = Uuid::new_v4();
         let second = tokio::spawn({
@@ -3695,8 +3693,7 @@ mod postgres_tests {
             async move {
                 let pool = crate::test_support::named_pool("listed-name-race").await;
                 create_channel_with_event(
-                    &pool,
-                    None,
+                    &Db::from_pool(pool),
                     community,
                     second_id,
                     NewChannel {
@@ -3757,8 +3754,7 @@ mod postgres_tests {
             .expect("sign");
         let members = [random_pubkey()];
         create_channel_with_event(
-            &pool,
-            None,
+            &Db::from_pool(pool.clone()),
             community,
             channel_id,
             new_channel(&creator_bytes, &members),
@@ -3771,8 +3767,7 @@ mod postgres_tests {
             "the channel rolls back with its event"
         );
         let retry = create_channel_with_event(
-            &pool,
-            None,
+            &Db::from_pool(pool.clone()),
             community,
             channel_id,
             new_channel(&creator_bytes, &members),
@@ -3792,8 +3787,7 @@ mod postgres_tests {
         let creator_bytes = creator.public_key().to_bytes().to_vec();
         let channel_id = Uuid::new_v4();
         let first = create_channel_with_event(
-            &pool,
-            None,
+            &Db::from_pool(pool.clone()),
             community,
             channel_id,
             new_channel(&creator_bytes, &[]),
@@ -3807,8 +3801,7 @@ mod postgres_tests {
         let other_bytes = other.public_key().to_bytes().to_vec();
         let intruder = random_pubkey();
         let second = create_channel_with_event(
-            &pool,
-            None,
+            &Db::from_pool(pool.clone()),
             community,
             channel_id,
             new_channel(&other_bytes, std::slice::from_ref(&intruder)),
