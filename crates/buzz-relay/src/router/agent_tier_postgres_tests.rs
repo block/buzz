@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use axum::http::{Method, StatusCode};
-use buzz_db::Scope;
 use nostr::Keys;
 use serde_json::{json, Value};
 
@@ -53,8 +52,8 @@ async fn an_operator_sets_an_agents_rate_tier_for_every_relay_instance() {
     let state_b = build_test_state(config, pool).await;
     state_a
         .db
+        .control_plane()
         .upsert_relay_operator(
-            Scope::Fleet,
             moderator.public_key().as_bytes(),
             "moderator",
             operator.public_key().as_bytes(),
