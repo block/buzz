@@ -610,12 +610,24 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                     enabled && known_host,
                     "enabled={enabled} known_host={known_host} path={path}"
                 );
+                // A `buzz-v1-` extension names an addition to version 2, so it
+                // is listed only where `buzz_v1` is served.
+                let names_an_addition = doc["supported_extensions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|name| name.as_str().is_some_and(|n| n.starts_with("buzz-v1-")));
+                assert!(
+                    !names_an_addition || enabled,
+                    "enabled={enabled} known_host={known_host} path={path}"
+                );
                 if enabled && known_host {
                     // Exactly these fields: context and thread-cap limits are
-                    // gone. Features are added to version 2, never a new one.
+                    // gone. Additions to version 2 are named in
+                    // `supported_extensions`, not in this object.
                     assert_eq!(
                         doc["buzz_v1"],
-                        json!({"version":2,"features":[],"base_path":"/buzz/v1","retention_seconds":1234,
+                        json!({"version":2,"base_path":"/buzz/v1","retention_seconds":1234,
                             "max_rows":500,"max_intents":100,
                             "eligible_kinds":[9, 40002, 45001, 45003]})
                     );

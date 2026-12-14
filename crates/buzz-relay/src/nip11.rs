@@ -116,12 +116,8 @@ pub struct RelayInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuzzV1Descriptor {
     /// Accessory contract version, not a Nostr protocol number. Stays 2 as
-    /// features are added.
+    /// additions are made; those are named in `supported_extensions`.
     pub version: u32,
-    /// Additions to version 2 this relay serves, by name. A document from a
-    /// relay built before this field reads as an empty list.
-    #[serde(default)]
-    pub features: Vec<String>,
     /// Relay-relative API prefix; callers retain the requesting origin.
     pub base_path: String,
     /// How far back mentions are listed and counted; does not expire
@@ -553,12 +549,10 @@ pub(crate) async fn nip11_document(
         }
         if state.config.buzz_v1_enabled {
             use buzz_db::personal_read::{ELIGIBLE_KINDS, MAX_INTENTS};
+            // An addition to version 2 pushes its `buzz-v1-<name>` onto
+            // `supported_extensions` here (`docs/buzz-v1-activity.md`).
             info.buzz_v1 = Some(BuzzV1Descriptor {
                 version: crate::api::buzz_v1::VERSION,
-                features: crate::api::buzz_v1::FEATURES
-                    .iter()
-                    .map(|name| (*name).to_owned())
-                    .collect(),
                 base_path: crate::api::buzz_v1::BASE_PATH.to_owned(),
                 retention_seconds: state.config.buzz_v1_retention_seconds,
                 max_rows: buzz_db::activity::MAX_LIMIT,
