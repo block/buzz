@@ -196,7 +196,8 @@ pub enum LandingAdoption {
     /// A channel was already designated.
     Existing(Uuid),
     /// A channel was already designated but is no longer eligible: archived,
-    /// private, deleted or given a TTL past the relay's protections (a
+    /// private, deleted, or given a TTL or `admin_adds` past the relay's
+    /// protections (a
     /// direct write, or a relay from before them). It stays designated; an
     /// owner or admin moves it with kind:9002 `landing`.
     ExistingIneligible(Uuid),
@@ -368,6 +369,7 @@ async fn ensure_landing_channel(
         .await?;
         // The designation, whether it is still eligible, and whether the
         // relay already decided to leave the community without one.
+        // scope-lint: manual: communities WHERE id = $1; the subquery reads channels WHERE community_id = c.id; {ELIGIBLE_SQL} is a column predicate
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT c.landing_channel_id, EXISTS (SELECT 1 FROM channels \
              WHERE community_id = c.id AND id = c.landing_channel_id AND {ELIGIBLE_SQL}), \
@@ -425,6 +427,7 @@ async fn has_eligible_channel(pool: &PgPool, community_id: CommunityId) -> Resul
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    // scope-lint: manual: channels WHERE community_id = $1; {ELIGIBLE_SQL} is a column predicate
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 FROM channels WHERE community_id = $1 AND {ELIGIBLE_SQL})"
     )))
@@ -464,6 +467,7 @@ async fn general_name_held_by_ineligible(pool: &PgPool, community_id: CommunityI
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    // scope-lint: manual: channels WHERE community_id = $1; {ELIGIBLE_SQL} is a column predicate
     let held: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 FROM channels \
          WHERE community_id = $1 AND lower(name) = $2 \
@@ -494,6 +498,7 @@ async fn adopt(pool: &PgPool, community_id: CommunityId) -> Result<Option<Landin
                 crate::observability::WriterOperation::EventWrite,
             )
             .await?;
+            // scope-lint: manual: channels WHERE community_id = $1; {ELIGIBLE_SQL} is a column predicate
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT id FROM channels WHERE community_id = $1 AND {ELIGIBLE_SQL} \
                  AND (lower(name) = $2 OR auto_join) AND id <> ALL($3) \
@@ -529,6 +534,7 @@ async fn adopt(pool: &PgPool, community_id: CommunityId) -> Result<Option<Landin
         };
         // Under the row lock: still eligible, and still `general` or a
         // default channel. `Some(true)` for `general`.
+        // scope-lint: manual: channels WHERE community_id = $1 AND id = $2; {ELIGIBLE_SQL} is a column predicate
         let general: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT lower(name) = $3 FROM channels WHERE community_id = $1 AND id = $2 \
              AND (lower(name) = $3 OR auto_join) AND {ELIGIBLE_SQL}"
@@ -667,8 +673,11 @@ impl Db {
     /// without a landing channel, so the relay never adds an empty `general`
     /// beside the channels its members already use. That decision is
     /// recorded ([`LandingAdoption::LeftUndesignated`]), and later calls
-    /// return [`LandingAdoption::Undesignated`] without reading channels; an
-    /// owner or admin can still designate one with kind:9002 `landing`.
+    /// return [`LandingAdoption::Undesignated`] without reading channels. The
+    /// record is permanent: channel changes after it (a new `general` or
+    /// default channel, or archiving every stream) start no adoption, and a
+    /// channel change racing the record is not adopted either. An owner or
+    /// admin can still designate one with kind:9002 `landing`.
     ///
     /// A designated channel that is no longer eligible is reported
     /// ([`LandingAdoption::ExistingIneligible`]) and left designated.
@@ -1182,6 +1191,17 @@ mod postgres_tests {
             Some(3600),
         )
         .await;
+        let gated = open_stream(&db, community, "gated-room").await;
+        db.update_channel(
+            Scope::Channel(community, gated),
+            ChannelUpdate {
+                admin_adds: Some(true),
+                ..Default::default()
+            },
+            &key(),
+        )
+        .await
+        .expect("turn on admin_adds");
         let ineligible = [
             (
                 a,
@@ -1213,8 +1233,20 @@ mod postgres_tests {
                 },
                 "given a ttl by the same event",
             ),
+            (
+                a,
+                ChannelMetadataEdit {
+                    columns: ChannelUpdate {
+                        admin_adds: Some(true),
+                        ..Default::default()
+                    },
+                    ..designate()
+                },
+                "given admin_adds by the same event",
+            ),
             (private, designate(), "a private channel"),
             (ephemeral, designate(), "a channel with a ttl"),
+            (gated, designate(), "a channel with admin_adds"),
         ];
         for (target, edit, label) in ineligible {
             assert_eq!(
@@ -1243,7 +1275,7 @@ mod postgres_tests {
     }
 
     /// The landing channel cannot be archived, made private, given a TTL or
-    /// deleted on any path, while other edits stay allowed; after a move
+    /// `admin_adds`, or deleted on any path, while other edits stay allowed; after a move
     /// the previous landing channel can be.
     ///
     /// Mutations: drop the backstop in `set_archived_on`, `update_channel_on`
@@ -1286,6 +1318,16 @@ mod postgres_tests {
                 },
                 "kind:9002 ttl",
             ),
+            (
+                ChannelMetadataEdit {
+                    columns: ChannelUpdate {
+                        admin_adds: Some(true),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                "kind:9002 admin_adds",
+            ),
         ] {
             assert_eq!(
                 refusal(apply(&db, community, lobby, edit).await),
@@ -1327,6 +1369,21 @@ mod postgres_tests {
             ),
             LANDING_PROTECTED,
             "update_channel ttl"
+        );
+        assert_eq!(
+            refusal(
+                db.update_channel(
+                    Scope::Channel(community, lobby),
+                    ChannelUpdate {
+                        admin_adds: Some(true),
+                        ..Default::default()
+                    },
+                    &key()
+                )
+                .await
+            ),
+            LANDING_PROTECTED,
+            "update_channel admin_adds"
         );
         assert_eq!(
             refusal(

@@ -2072,7 +2072,7 @@ pub(crate) async fn apply_channel_metadata_event(
 }
 
 /// Whether the locked channel may be the landing channel once `edit`
-/// applies: an open, unarchived stream without a TTL.
+/// applies: an open, unarchived stream without a TTL or `admin_adds`.
 async fn landing_eligible_after(
     locked: &mut ChannelSettingsWriter<'_>,
     edit: &ChannelMetadataEdit,

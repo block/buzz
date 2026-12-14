@@ -853,6 +853,7 @@ async fn put_first_member_fenced(
     // active, or when it was removed at or after the admission: a leave
     // during this admission keeps the person out, while a membership they
     // left before a re-admission is restored.
+    // scope-lint: roster: any row, a writer's included, means the person was already placed here
     let seen: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 \
@@ -917,6 +918,7 @@ pub async fn has_entered_community(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: roster: entry evidence counts every membership, a writer's included
     let entered: bool = sqlx::query_scalar(
         "SELECT EXISTS ( \
              SELECT 1 FROM channel_members cm \

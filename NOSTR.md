@@ -465,7 +465,9 @@ be adopted (an archived `general`, a forum, or one with a TTL or
 
 A community that has such streams but none to adopt keeps no landing
 channel, so the relay never adds an empty `general` beside the channels its
-members already use. The relay records that decision and stops trying; a
+members already use. The relay records that decision and stops trying for
+good: a `general` or default channel added later is not adopted, and a
+community whose streams are all archived later does not get a `general`. A
 relay owner or admin can still designate one (below). With no landing
 channel, a client picks its own first channel, such as the first default
 channel, and shows no welcome message.

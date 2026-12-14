@@ -120,7 +120,7 @@ pub(crate) async fn ensure_landing_channel(
     match adoption {
         LandingAdoption::Existing(_) => {}
         LandingAdoption::ExistingIneligible(channel_id) => {
-            warn!(channel = %channel_id, "the landing channel is no longer eligible (archived, private, deleted or with a ttl); move the designation with a kind:9002 landing tag");
+            warn!(channel = %channel_id, "the landing channel is no longer eligible (archived, private, deleted, with a ttl or with admin_adds); move the designation with a kind:9002 landing tag");
         }
         LandingAdoption::Reused(channel_id) | LandingAdoption::AdoptedDefault(channel_id) => {
             info!(channel = %channel_id, outcome = adoption.outcome(), "adopted a landing channel");
@@ -221,9 +221,10 @@ pub(crate) async fn join_landing_on_roster_admission(
             }
             true
         }
-        // Already a member, left during this admission, or a stale admission.
+        // Already a member, left during this admission, refused (a ban, or a
+        // designation left unusable), or a stale admission.
         Ok(None) => true,
-        Err(e @ (buzz_db::DbError::AccessDenied(_) | buzz_db::DbError::ChannelNotFound(_))) => {
+        Err(e @ buzz_db::DbError::ChannelNotFound(_)) => {
             metrics::counter!("buzz_landing_join_refused_total").increment(1);
             info!(channel = %landing, %member, error = %e, "landing join refused");
             true
