@@ -10,7 +10,7 @@ use crate::signer::MessageSigner;
 use crate::store::Registration;
 use crate::store::{
     DeliveryMode, GroupKeyAction, IntegrationConfig, IntegrationExpressions, Mutation, Operation,
-    OwnedIntegration, Provider, StoreError, VerifiedOwner,
+    OwnedIntegration, OwnerEdit, Provider, StoreError, VerifiedOwner,
 };
 use axum::http::{header, Uri};
 use axum::{
@@ -376,7 +376,7 @@ async fn delete(
     // A verified caller may not be the recorded owner yet, such as a listed admin taking
     // over from a removed one; the store deletes only if that record is unchanged.
     let recorded = match verify_bound_source(&state, id, &request).await {
-        Ok((_, recorded)) => recorded.owner,
+        Ok(edit) => edit.recorded,
         Err(Reject::NotIntegrationOwner | Reject::InvalidSourceProfile) => {
             return Reject::NotFound.into_response();
         }
@@ -502,29 +502,28 @@ async fn verify_source(
     })
 }
 
-/// Verifies the caller against an existing binding and returns it as recorded.
 async fn verify_bound_source(
     state: &AppState,
     id: Uuid,
     user: &UserRequest<'_>,
-) -> Result<(VerifiedOwner, VerifiedOwner), Reject> {
+) -> Result<OwnerEdit, Reject> {
     let bound = state
         .store
         .individual_binding(id, user.community)
         .await
         .map_err(Reject::Store)?
         .ok_or(Reject::NotFound)?;
-    Ok((
-        verify_source(user, bound.agent, Some(bound.owner)).await?,
-        bound,
-    ))
+    Ok(OwnerEdit {
+        verified: verify_source(user, bound.agent, Some(bound.owner)).await?,
+        recorded: bound.owner,
+    })
 }
 
 /// An owner edit resolves the source agent from the community-scoped binding and
 /// verifies its current profile even when the operation is an idempotent retry.
 struct OwnedEdit<T> {
     id: Uuid,
-    binding: VerifiedOwner,
+    binding: OwnerEdit,
     body: T,
 }
 
@@ -545,7 +544,7 @@ impl<T: DeserializeOwned + Send> FromRequest<AppState> for OwnedEdit<T> {
             .await
             .map_err(IntoResponse::into_response)?;
         let body = parse_body(&bytes).map_err(IntoResponse::into_response)?;
-        let (binding, _) = verify_bound_source(state, id, &user)
+        let binding = verify_bound_source(state, id, &user)
             .await
             .map_err(IntoResponse::into_response)?;
         Ok(Self { id, binding, body })

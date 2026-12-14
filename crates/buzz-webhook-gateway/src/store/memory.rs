@@ -301,6 +301,9 @@ impl Store for MemoryStore {
             if s.bindings
                 .get(&r.agent)
                 .map_or(integration.is_some(), |id| *id != operation.integration_id)
+                || operation.recorded_owner().is_some_and(|recorded| {
+                    s.owners.get(&operation.integration_id) != Some(&recorded)
+                })
             {
                 return Ok(ApplyOutcome::BindingConflict);
             }

@@ -521,6 +521,27 @@ async fn exercise(store: Arc<dyn Store>) {
         StatusCode::FORBIDDEN
     );
     assert_eq!(store.integration(id).await.unwrap().unwrap().revision, 3);
+    // An edit verified against an owner the record no longer names is refused.
+    let stale = Operation {
+        operation_id: Uuid::new_v4(),
+        integration_id: id,
+        revision: 4,
+        mutation: Mutation::ReplaceExpressions {
+            binding: Some(OwnerEdit {
+                verified: VerifiedOwner {
+                    agent: agent.public_key(),
+                    owner: owner.public_key(),
+                },
+                recorded: stranger.public_key(),
+            }),
+            expressions: Default::default(),
+        },
+    };
+    assert!(matches!(
+        store.apply(stale, chrono::Utc::now()).await.unwrap(),
+        crate::store::ApplyOutcome::BindingConflict
+    ));
+    assert_eq!(store.integration(id).await.unwrap().unwrap().revision, 3);
 
     let management = |app: Router, key: &Keys, host: &str, method: &str, path: &str| {
         let proof = signed_header(key, method, &format!("https://{host}{path}"), Some(b""));

@@ -499,12 +499,16 @@ impl Store for PostgresStore {
         if let Some(r) = operation.verified_owner() {
             // The integration advisory lock covers unbound rows too. The unique agent key
             // arbitrates concurrent creates for the same agent at different URLs.
+            // An edit replaces only the owner it was verified against.
             let bound = if integration.is_some() {
-                sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_pubkey = $3 WHERE integration_id = $1 AND agent_pubkey = $2")
+                sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_pubkey = $3 WHERE integration_id = $1 AND agent_pubkey = $2 AND owner_pubkey = $4")
+                    .bind(operation.integration_id).bind(r.agent.to_hex()).bind(r.owner.to_hex())
+                    .bind(operation.recorded_owner().map(|owner| owner.to_hex()))
             } else {
                 sqlx::query("INSERT INTO webhook_gateway_agent_bindings (integration_id, agent_pubkey, owner_pubkey) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
-            }.bind(operation.integration_id).bind(r.agent.to_hex()).bind(r.owner.to_hex())
-             .execute(&mut *tx).await?;
+                    .bind(operation.integration_id).bind(r.agent.to_hex()).bind(r.owner.to_hex())
+            }
+            .execute(&mut *tx).await?;
             if bound.rows_affected() != 1 {
                 tx.rollback().await?;
                 return Ok(ApplyOutcome::BindingConflict);
