@@ -4,6 +4,7 @@ use crate::state::AppState;
 use buzz_core::TenantContext;
 use buzz_db::Scope;
 use buzz_media::{auth::BlossomStrictness, MediaError};
+use std::sync::Arc;
 
 /// Startup-selected rollout policy. Off preserves the current community gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,9 +38,50 @@ impl MediaReadMode {
     }
 }
 
+/// Shadow evaluations running off the request path at once, per pod: eight
+/// authorization slots, each with a queue eight deep. A read beyond this skips
+/// its evaluation and counts `reason="skipped"` rather than holding a task.
+const SHADOW_EVALUATIONS: usize = 64;
+static SHADOW_PERMITS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(SHADOW_EVALUATIONS);
+
 /// Authorize the parent hash before any blob/thumbnail/range information.
 /// The tenant sidecar is a cheap first gate before the new DB lookup.
+/// Shadow never refuses, so it evaluates in the background and the read
+/// proceeds without waiting for the lookup.
 pub(super) async fn enforce_read(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    path: &str,
+    pubkey: &[u8],
+    strictness: BlossomStrictness,
+) -> Result<(), MediaDenial> {
+    match state.config.media_read_mode {
+        MediaReadMode::Off => Ok(()),
+        MediaReadMode::Enforce => evaluate_read(state, tenant, path, pubkey, strictness).await,
+        MediaReadMode::Shadow => {
+            let Ok(permit) = SHADOW_PERMITS.try_acquire() else {
+                metrics::counter!("buzz_media_read_access_total", "mode" => "shadow", "reason" => "skipped")
+                    .increment(1);
+                return Ok(());
+            };
+            let (state, tenant, path, pubkey) = (
+                Arc::clone(state),
+                tenant.clone(),
+                path.to_owned(),
+                pubkey.to_vec(),
+            );
+            tokio::spawn(async move {
+                let _permit = permit;
+                // Shadow evaluation returns Ok after counting its outcome.
+                let _ = evaluate_read(&state, &tenant, &path, &pubkey, strictness).await;
+            });
+            Ok(())
+        }
+    }
+}
+
+async fn evaluate_read(
     state: &AppState,
     tenant: &TenantContext,
     path: &str,
@@ -47,9 +89,6 @@ pub(super) async fn enforce_read(
     strictness: BlossomStrictness,
 ) -> Result<(), MediaDenial> {
     let mode = state.config.media_read_mode;
-    if mode == MediaReadMode::Off {
-        return Ok(());
-    }
     let hash = path
         .split('.')
         .next()

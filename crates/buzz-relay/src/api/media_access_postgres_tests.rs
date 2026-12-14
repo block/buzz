@@ -182,6 +182,47 @@ mod reference_formats_postgres_tests;
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn shadow_read_does_not_wait_for_evaluation() {
+    // Storage accepts connections and never answers, so the sidecar lookup
+    // that starts every evaluation cannot finish.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let stalled = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let state = fixture(&endpoint, super::media_access::MediaReadMode::Shadow).await;
+    let host = format!("shadow-media-{}.example", Uuid::new_v4());
+    state
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
+    let tenant = crate::tenant::bind_community(&state.db, &host)
+        .await
+        .unwrap();
+    let (hash, reader) = ("9".repeat(64), Keys::generate().public_key());
+    let read = super::media_access::enforce_read(
+        &state,
+        &tenant,
+        &hash,
+        reader.as_bytes(),
+        buzz_media::auth::BlossomStrictness::Permissive,
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), read)
+            .await
+            .expect("shadow read must not wait for its evaluation")
+            .is_ok(),
+        "shadow never refuses a read"
+    );
+    stalled.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn private_media_revocation_http_journey() {
     let bucket = Bucket::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

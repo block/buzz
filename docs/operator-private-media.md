@@ -84,7 +84,8 @@ media access through the ordinary media endpoint.
 2. Deploy the new binary on every writer with mode `off`.
 3. Restart all writers in `shadow`; inspect
    `buzz_media_read_access_total{mode="shadow",reason="no_ref"}`,
-   `reason="not_member"`, and `reason="lookup_error"`, plus
+   `reason="not_member"`, `reason="lookup_error"`, `reason="capacity"` and
+   `reason="skipped"`, plus
    `buzz_media_publication_access_total`. Exercise avatars, icons, emoji,
    uploads, private messages and old attachments during a staging soak.
    Once all writers record uploaders successfully in shadow or enforce, run the
@@ -178,6 +179,13 @@ request reauthorizes; all events, including emoji lists and sets, have a 512-ref
 sequentially within that connection bound. Missing sidecars reject publication
 in enforce mode; shadow counts failures and accepts the write, including stale
 avatar metadata edits and upload-proof/publication-marker errors.
+
+In `shadow`, a read does not wait for authorization. The relay serves it and
+evaluates the policy in a background task, at most 64 at once per pod; a read
+beyond that skips its evaluation and counts `reason="skipped"`. Shadow
+therefore observes outcomes and lookup capacity without adding lookup time to
+reads. Enforce adds that time to every read, so judge enforce latency from the
+lookup duration and `reason="capacity"`, not from shadow read latency.
 
 Eight slots provide an upper bound of `8 / mean_lookup_seconds` lookups per
 second per pod before queueing (for example, 20 ms means about 400/s; 100 ms
