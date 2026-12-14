@@ -26,7 +26,7 @@ pub async fn create_api_token(
     channel_ids: Option<&[Uuid]>,
     expires_at: Option<DateTime<Utc>>,
 ) -> Result<Uuid> {
-    let id = Uuid::new_v4();
+    let id = buzz_core::new_row_id();
 
     let scopes_json =
         serde_json::to_value(scopes).map_err(|e| DbError::InvalidData(e.to_string()))?;
@@ -86,7 +86,7 @@ pub async fn create_api_token_if_under_limit(
     channel_ids: Option<&[Uuid]>,
     expires_at: Option<DateTime<Utc>>,
 ) -> Result<Option<Uuid>> {
-    let id = Uuid::new_v4();
+    let id = buzz_core::new_row_id();
 
     let scopes_json =
         serde_json::to_value(scopes).map_err(|e| DbError::InvalidData(e.to_string()))?;
@@ -692,7 +692,7 @@ mod postgres_tests {
     }
 
     async fn make_community(pool: &PgPool) -> Uuid {
-        let id = Uuid::new_v4();
+        let id = buzz_core::new_row_id();
         let host = format!("api-token-tenancy-{}.example", id.simple());
         sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
             .bind(id)
@@ -726,7 +726,7 @@ mod postgres_tests {
         owner_pubkey: &[u8],
         name: &str,
     ) -> Uuid {
-        let id = Uuid::new_v4();
+        let id = buzz_core::new_row_id();
         let scopes = serde_json::json!(["files:read", "files:write"]);
         sqlx::query(
             r#"
