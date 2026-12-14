@@ -789,20 +789,147 @@ async fn activity_agents_only_replies_earn_no_attention() {
     assert!(!listed.contains(&other_topic.id.to_hex()), "tagged quietly");
 }
 
+/// A thread's unread follows its newest reply that earns attention however
+/// many replies for agents only come after it. Mutation: look the reply up
+/// among the thread's newest [`FILL_SCAN`] replies, as before the row kept
+/// it → RED (the answer falls out of the window and the thread reads as read).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_thread_unread_survives_a_long_run_of_agents_only_replies() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.other, "a question", 10).await;
+    f.reply(&f.me, &root, "my take", 20).await;
+    f.reply(&f.other, &root, "an answer", 30).await;
+    let quiet = || Tag::parse(["audience", "agents"]).expect("tag");
+    for n in 0..(FILL_SCAN as u64 + 8) {
+        let status = f.event(&f.other, 9, &format!("status {n}"), 40 + n, vec![quiet()]);
+        f.insert(&status, f.channel, Some((&root, false))).await;
+    }
+    flush().await;
+    let row = f.row(&root.id.to_hex()).await;
+    assert!(row.unread, "the answer is still unread");
+    assert_eq!(f.list().await.totals.expect("totals").thread, 1);
+    assert_eq!(preview_text(&row), Some("status 519"));
+}
+
+/// Deleting the reply that made a thread unread, under a newer reply for
+/// agents only, reaches a client that reads `since` an old marker: it gets
+/// the same preview, now read, and the corrected total. Mutation: leave the
+/// thread's attention pointer out of the repair probe → RED (the thread is
+/// not reported and the client keeps its dot).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_since_reports_a_thread_whose_last_unread_answer_was_deleted() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "my question", 10).await;
+    let answer = f.reply(&f.other, &root, "an answer", 20).await;
+    let status = f.event(
+        &f.other,
+        9,
+        "agent status",
+        30,
+        vec![Tag::parse(["audience", "agents"]).expect("tag")],
+    );
+    f.store(&status, f.channel, Some((&root, false))).await;
+    let page = f.list().await;
+    assert!(f.row(&root.id.to_hex()).await.unread);
+    let marker = page.marker.expect("marker");
+    // Both replies are older than the marker's replay window.
+    f.age().await;
+    f.delete(&answer).await;
+
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let row = page
+        .rows
+        .iter()
+        .find(|row| row.id == root.id.to_hex())
+        .expect("the thread is reported");
+    assert!(!row.unread);
+    assert_eq!(preview_text(row), Some("agent status"));
+    assert_eq!(page.totals.expect("totals").thread, 0);
+}
+
+/// A thread's attention pointer counts only while its reply is live, even
+/// when the freshness check that would clear it cannot run. Mutation: drop
+/// the liveness probe from the thread read's unread → RED (the deleted answer
+/// still makes the thread unread).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_thread_unread_ignores_a_deleted_reply_when_the_check_stalls() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "my question", 10).await;
+    let answer = f.reply(&f.other, &root, "an answer", 20).await;
+    let status = f.event(
+        &f.other,
+        9,
+        "agent status",
+        30,
+        vec![Tag::parse(["audience", "agents"]).expect("tag")],
+    );
+    f.store(&status, f.channel, Some((&root, false))).await;
+    assert!(f.row(&root.id.to_hex()).await.unread);
+    // Deleted behind the row's back, as when the deletion's upkeep has not
+    // reached it yet.
+    sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(answer.id.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .expect("delete the answer");
+
+    use super::test_hooks::{set_freshness, Freshness, Query};
+    set_freshness(f.community, Some(Freshness::Stalls(Query::Threads)));
+    let row = f.row(&root.id.to_hex()).await;
+    assert!(!row.unread, "a deleted answer still made the thread unread");
+    assert_eq!(preview_text(&row), Some("agent status"));
+    set_freshness(f.community, None);
+}
+
+/// A thread row written before rows kept an attention pointer (or by a relay
+/// that does not yet) still reads unread when its newest reply earns
+/// attention. Mutation: read only the pointer → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_thread_without_an_attention_pointer_follows_its_newest_reply() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "my question", 10).await;
+    f.reply(&f.other, &root, "an answer", 20).await;
+    sqlx::query(
+        "UPDATE thread_heads SET attention_at = NULL, attention_id = NULL, \
+            attention_created_at = NULL, attention_pubkey = NULL WHERE community_id = $1",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear the pointer");
+    assert!(f.row(&root.id.to_hex()).await.unread);
+}
+
 /// [`earns_attention_sql`](super::attention::earns_attention_sql) gives the
 /// answer of [`buzz_core::attention::earns_attention`] for every tag shape.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_attention_sql_matches_the_rule() {
     let f = fixture().await;
-    let shapes: [&[&[&str]]; 7] = [
+    let shapes: [&[&[&str]]; 9] = [
         &[],
         &[&["audience", "details"]],
         &[&["audience"]],
         &[&["audience", "Agents"]],
+        &[&["Audience", "agents"]],
         &[&["p", "agents"]],
         &[&["audience", "agents"]],
         &[&["t", "x"], &["audience", "agents", "extra"]],
+        &[&["audience", "details"], &["audience", "agents"]],
     ];
     for (offset, shape) in shapes.into_iter().enumerate() {
         let tags = shape

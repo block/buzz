@@ -109,6 +109,8 @@ struct StagedThread {
     /// Author time of the newest reply of any kind.
     seen: Option<DateTime<Utc>>,
     newest: Option<Message>,
+    /// The newest reply that earns attention.
+    earning: Option<Message>,
 }
 
 /// What one transaction contributes to one channel's rows.
@@ -240,6 +242,9 @@ pub(crate) fn stage(
         keep_newer(&mut staged.head, message.clone());
     }
     if let Some(thread) = root.and_then(|root| staged.threads.get_mut(&root)) {
+        if earns {
+            keep_newer(&mut thread.earning, message.clone());
+        }
         keep_newer(&mut thread.newest, message);
     }
 
@@ -355,6 +360,9 @@ impl Staged {
             }
             if let Some(message) = thread.newest {
                 keep_newer(&mut mine.newest, message);
+            }
+            if let Some(message) = thread.earning {
+                keep_newer(&mut mine.earning, message);
             }
         }
         for (key, read) in other.people {
@@ -697,7 +705,15 @@ pub(super) async fn write_late_for_test(
             .reply
             .map(|(root, reply, received)| {
                 let newest = Some(message(reply, received));
-                (root, StagedThread { seen: None, newest })
+                let earning = newest.clone();
+                (
+                    root,
+                    StagedThread {
+                        seen: None,
+                        newest,
+                        earning,
+                    },
+                )
             })
             .into_iter()
             .collect(),
@@ -776,6 +792,7 @@ pub(super) async fn admitted_writes_for_test(
             StagedThread {
                 seen: None,
                 newest: Some(message(reply)),
+                earning: Some(message(reply)),
             },
         )]),
         ..Staged::default()
@@ -1071,11 +1088,15 @@ pub(super) fn channel_merge_sql(seen_new: &str, seen_first: &str) -> String {
     )
 }
 
-/// The same for a thread row.
+/// The same for a thread row: the newest reply, and the newest reply that
+/// earns attention, each kept by the same arrival-then-lower-id order.
 pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str) -> String {
     const ACTIVITY: &str = "((EXCLUDED.activity_at, h.activity_id) \
         > (COALESCE(h.activity_at, '-infinity'), EXCLUDED.activity_id) \
         OR (EXCLUDED.activity_id IS NOT NULL AND h.activity_id IS NULL))";
+    const ATTENTION: &str = "((EXCLUDED.attention_at, h.attention_id) \
+        > (COALESCE(h.attention_at, '-infinity'), EXCLUDED.attention_id) \
+        OR (EXCLUDED.attention_id IS NOT NULL AND h.attention_id IS NULL))";
     let (seen, seen_changed) = seen_sql(seen_new, seen_first);
     format!(
         "ON CONFLICT (community_id, root_id) DO UPDATE SET \
@@ -1090,8 +1111,17 @@ pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str) -> String {
                 THEN EXCLUDED.activity_pubkey ELSE h.activity_pubkey END, \
             activity_text = CASE WHEN {ACTIVITY} \
                 THEN EXCLUDED.activity_text ELSE h.activity_text END, \
-            updated_at = CASE WHEN {ACTIVITY} THEN clock_timestamp() ELSE h.updated_at END \
-         WHERE {seen_changed} OR {ACTIVITY}"
+            attention_at = CASE WHEN {ATTENTION} \
+                THEN EXCLUDED.attention_at ELSE h.attention_at END, \
+            attention_id = CASE WHEN {ATTENTION} \
+                THEN EXCLUDED.attention_id ELSE h.attention_id END, \
+            attention_created_at = CASE WHEN {ATTENTION} \
+                THEN EXCLUDED.attention_created_at ELSE h.attention_created_at END, \
+            attention_pubkey = CASE WHEN {ATTENTION} \
+                THEN EXCLUDED.attention_pubkey ELSE h.attention_pubkey END, \
+            updated_at = CASE WHEN {ACTIVITY} OR {ATTENTION} \
+                THEN clock_timestamp() ELSE h.updated_at END \
+         WHERE {seen_changed} OR {ACTIVITY} OR {ATTENTION}"
     )
 }
 
@@ -1103,6 +1133,10 @@ const EDIT_LIVE: &str = "WHERE community_id = $1 AND created_at = $5 AND id = $6
     AND deleted_at IS NULL";
 /// The thread's staged newest reply (`$5` at `$6`) is a live message.
 const REPLY_LIVE: &str = "WHERE community_id = $1 AND created_at = $6 AND id = $5 \
+    AND deleted_at IS NULL";
+/// The thread's staged newest reply that earns attention (`$11` at `$12`) is
+/// a live message.
+const EARNING_LIVE: &str = "WHERE community_id = $1 AND created_at = $12 AND id = $11 \
     AND deleted_at IS NULL";
 
 async fn apply_one(
@@ -1184,23 +1218,32 @@ async fn apply_one(
         .await?;
     }
     for (root, thread) in &staged.threads {
-        // The newest reply only while it is still live, as for a head.
-        // scope-lint: manual: inserts community_id $1; REPLY_LIVE binds community_id = $1; upsert on (community_id, root_id)
+        // The newest reply, and the newest that earns attention, only while
+        // each is still live, as for a head.
+        // scope-lint: manual: inserts community_id $1; REPLY_LIVE and EARNING_LIVE bind community_id = $1; upsert on (community_id, root_id)
         let sql = format!(
             "INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at, \
                 activity_id, activity_created_at, activity_pubkey, activity_text, \
+                attention_at, attention_id, attention_created_at, attention_pubkey, \
                 seen_at, updated_at) \
              SELECT $1, $2, $3, live.at, live.id, live.created_at, live.pubkey, live.text, \
+                earning.at, earning.id, earning.created_at, earning.pubkey, \
                 NULL, clock_timestamp() \
              FROM (SELECT) one \
              LEFT JOIN LATERAL ( \
                 SELECT $4::timestamptz AS at, $5::bytea AS id, $6::timestamptz AS created_at, \
                     $7::bytea AS pubkey, $8::text AS text \
                 FROM events {REPLY_LIVE} \
-             ) live ON true {merge}",
+             ) live ON true \
+             LEFT JOIN LATERAL ( \
+                SELECT $10::timestamptz AS at, $11::bytea AS id, $12::timestamptz AS created_at, \
+                    $13::bytea AS pubkey \
+                FROM events {EARNING_LIVE} \
+             ) earning ON true {merge}",
             merge = thread_merge_sql(&not_future("$9::timestamptz"), "NULL::timestamptz"),
         );
         let newest = thread.newest.as_ref();
+        let earning = thread.earning.as_ref();
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(community.as_uuid())
             .bind(root.as_slice())
@@ -1211,6 +1254,10 @@ async fn apply_one(
             .bind(newest.map(|m| m.pubkey.to_vec()))
             .bind(newest.map(|m| m.text.as_str()))
             .bind(thread.seen)
+            .bind(earning.map(|m| m.received_at))
+            .bind(earning.map(|m| m.id.to_vec()))
+            .bind(earning.map(|m| m.created_at))
+            .bind(earning.map(|m| m.pubkey.to_vec()))
             .execute(&mut *conn)
             .await?;
     }

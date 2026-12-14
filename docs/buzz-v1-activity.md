@@ -123,17 +123,19 @@ A message earns attention unless it is tagged `["audience","agents"]`: a
 message meant only for agents, such as coordination between them. One that
 earns none is stored, delivered and shown like any other, and a thread's row
 still moves to it and previews it. It never makes a conversation or thread
-unread, is never a mention row or counted in `totals.mention`, sends no push
-(NIP-PL), and does not bring back a hidden DM (NIP-DV). That holds even when
-it tags you: agents use this tag exactly when people need not look. Any other
-`audience` value, or none, is for everyone. A reply for agents only does not
-make anyone but its author part of its thread: tagging you, or answering your
-message, puts no thread on your list.
+unread, is never a mention row or counted in `totals.mention`, and does not
+bring back a hidden DM (NIP-DV). That holds even when it tags you: agents use
+this tag exactly when people need not look. Push (NIP-PL) is not governed by
+this rule yet: a wake carries no event id and today's phones choose what to
+show without skipping these messages, so push joins after a phone release
+filters them. Any other `audience` value, or none, is for everyone. A reply
+for agents only does not make anyone but its author part of its thread:
+tagging you, or answering your message, puts no thread on your list.
 
 The relay decides this in one place (`buzz_core::attention::earns_attention`,
 with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
-unread, mentions and push cannot disagree, and a later signal is added there.
-A client applying live events to its rows uses the same rule (below).
+unread, mentions and DM resurfacing cannot disagree, and a later signal is
+added there. A client applying live events to its rows uses the same rule (below).
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and
@@ -419,7 +421,7 @@ relay and agree on every device.
 | Table | One row per | Holds |
 |---|---|---|
 | `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit |
-| `thread_heads` | thread with a reply | newest reply with its arrival and text |
+| `thread_heads` | thread with a reply | newest reply with its arrival and text, and the newest reply that [earns attention](#what-earns-attention) (its arrival, id and author), which a thread's unread follows |
 | `personal_read_frontiers` | person and scope | read position, state, manual unread, when the person was last part of the thread, their change counter at their last write |
 | `personal_read_accounts` | person | when unread tracking started, their change counter, when the NIP-RS carryover closed |
 | `event_mentions` | person tagged in an event | now also the event's arrival and thread root, and when the person read it on its own (`read_at`) |
@@ -429,7 +431,9 @@ their own freshness: each row records the newest stored event it accounts for
 (`seen_at`), and a read asks the log, with index probes per row, whether
 anything newer exists, or whether a message signed in the 15 minutes before
 `seen_at` arrived after the cached one. A row that is missing, behind, or names a deleted
-message is rebuilt from history before it is returned. So a lost write is
+message (its newest reply, or its newest reply that earns attention) is rebuilt
+from history before it is returned, and a rebuild that clears a deleted
+reply's pointer reports the thread to a `since` read. So a lost write is
 found by the next read (the exceptions are under Limits), and history from
 before these tables is filled once by an operator (Rollout, below) so that
 first reads do not have to. The 15-minute window bounds that check; it is not
@@ -542,13 +546,18 @@ These are accepted. Each is rare, and the counters above watch the first two.
   write, or a read that names it. A thread on the list only because it is
   muted or flagged unread has no engagement time and is checked last. This is
   the same loss as the lost-write limits above.
-- When a thread's newest reply earns no attention, its unread follows the
-  newest reply that does among its newest 512 replies. Past that, a run of
-  replies for agents only reads as read.
 - The rebuild examines a conversation's newest 512 events and a thread's newest
   512 replies. A conversation whose newest 512 events hold no top-level message
   (a channel where everything since is reactions, edits or thread replies)
-  shows no preview until a new one arrives.
+  shows no preview until a new one arrives. A thread whose newest 512 replies
+  are all for agents only gets no attention pointer from a rebuild, and reads
+  as read until its next reply that earns attention.
+- A thread row written before the attention pointer existed has none. While
+  its newest reply earns attention it is unread as before; once a reply for
+  agents only follows, the thread reads as read until a rebuild or its next
+  reply that earns attention. The same holds for a reply that earns attention
+  and is written by a relay still running the previous release, followed by a
+  reply for agents only, during a rolling deploy.
 - A `since` read walks all of the person's thread rows, live or not. They
   grow with every thread a person has ever been part of.
 - At most 64 people tagged by one message, and 1,024 people per channel per
@@ -558,7 +567,10 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - 64 KiB write body; 1 MiB response. DB statement and lock deadlines and an
   eight-second request deadline bound the work.
 
-Apply migrations 0118 to 0124 (or the equivalent desired schema).
+Apply migrations 0118 to 0124 and `thread_heads_attention` (or the equivalent
+desired schema). `thread_heads_attention` adds four nullable columns to
+`thread_heads` with no default, check or index; the previous release never reads
+or writes them, and rows written before it have them empty (Limits).
 0123 adds two nullable columns, `event_mentions.read_at` and
 `personal_read_accounts.carry_closed_at`, with no default and no index. 0118 creates
 `channel_heads` and `thread_heads` empty, adds nullable or defaulted columns to
@@ -645,8 +657,9 @@ channels are inaccessible. None of these tables has a foreign key (migration
 deleted account's frontiers, stay until community erasure and are never read,
 because every read starts from current membership. Account deletion clears the
 previews `channel_heads` and `thread_heads` keep of the messages it erases or
-scrubs, and as its last step any preview that still names the person, such as
-one a write in flight brought back. Community erasure
+scrubs (and a thread row's attention pointer to one), and as its last step any
+preview or pointer that still names the person, such as one a write in flight
+brought back. Community erasure
 inventories these tables, `channel_heads` and `thread_heads` included. They
 are written only through the relay's community-admitted transactions and carry
 no write-fence trigger. There

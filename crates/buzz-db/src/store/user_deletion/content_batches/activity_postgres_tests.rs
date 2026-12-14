@@ -254,3 +254,135 @@ async fn account_deletion_check_refuses_either_late_preview() {
         .expect("clear the late row");
     }
 }
+
+/// The authors of the replies that thread rows point at as the newest to
+/// earn attention.
+async fn pointed_at(db: &crate::Db, community: buzz_core::CommunityId) -> Vec<Vec<u8>> {
+    sqlx::query_scalar(
+        "SELECT attention_pubkey FROM thread_heads
+            WHERE community_id = $1 AND attention_pubkey IS NOT NULL ORDER BY 1",
+    )
+    .bind(community.as_uuid())
+    .fetch_all(db.pool())
+    .await
+    .expect("read attention pointers")
+}
+
+/// A thread row whose newest reply is another person's, for agents only,
+/// still points at her reply as the newest to earn attention. Erasing her
+/// messages clears the pointer, and so does the run's last step for one that
+/// reappears; the run refuses to finish while one remains.
+///
+/// Mutation: drop the attention UPDATE from `forget_activity_previews` → RED
+/// (the pointer outlives her reply); from `forget_stale_previews` → RED (the
+/// late pointer outlives the rerun); the pointer check from `remains` → RED
+/// (the last assert fails to refuse).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn account_deletion_forgets_attention_pointers_to_her_replies() {
+    use super::scrub_postgres_tests::timestamp;
+    use nostr::{EventBuilder, Kind, Tag, Timestamp};
+    let (db, community, channel, alice, bob) = setup().await;
+    activity::set_writer_enabled(true);
+    let question = message(&db, community, channel, &bob, "bob asks", None).await;
+    message(
+        &db,
+        community,
+        channel,
+        &alice,
+        "alice answers",
+        Some((&question, &question, 1)),
+    )
+    .await;
+    let status = EventBuilder::new(Kind::Custom(9), "bob's status")
+        .tags([
+            Tag::parse(["h", &channel.to_string()]).unwrap(),
+            Tag::parse(["e", &question.id.to_hex(), "", "root"]).unwrap(),
+            Tag::parse(["e", &question.id.to_hex(), "", "reply"]).unwrap(),
+            Tag::parse(["audience", "agents"]).unwrap(),
+        ])
+        .custom_created_at(Timestamp::now())
+        .sign_with_keys(&bob)
+        .unwrap();
+    let thread = crate::event::ThreadMetadataParams {
+        event_id: status.id.as_bytes(),
+        event_created_at: timestamp(&status),
+        channel_id: channel,
+        parent_event_id: Some(question.id.as_bytes()),
+        parent_event_created_at: Some(timestamp(&question)),
+        root_event_id: Some(question.id.as_bytes()),
+        root_event_created_at: Some(timestamp(&question)),
+        depth: 1,
+        broadcast: false,
+    };
+    db.insert_event_with_thread_metadata(
+        crate::Scope::Channel(community, channel),
+        &status,
+        Some(thread),
+    )
+    .await
+    .unwrap();
+    activity::flush().await;
+    let alice_key = alice.public_key().to_bytes().to_vec();
+    let bob_key = bob.public_key().to_bytes().to_vec();
+    assert_eq!(
+        cached(&db, community).await,
+        [
+            ("bob asks".to_owned(), bob_key.clone()),
+            ("bob's status".to_owned(), bob_key.clone()),
+        ],
+        "the thread previews bob's status",
+    );
+    assert_eq!(
+        pointed_at(&db, community).await,
+        std::slice::from_ref(&alice_key)
+    );
+
+    db.user_deletion_store()
+        .run_message_batches(
+            &options(community, &alice),
+            ExecutionMode::Delete,
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect("delete alice's messages");
+    assert!(pointed_at(&db, community).await.is_empty());
+
+    // A pointer of hers that reappears, as from a write still in flight, is
+    // not planned again; the run's last step clears it, so a rerun finishes.
+    sqlx::query(
+        "INSERT INTO thread_heads (community_id, root_id, channel_id, attention_pubkey,
+            updated_at)
+         VALUES ($1, $2, $3, $4, now())",
+    )
+    .bind(community.as_uuid())
+    .bind(Uuid::new_v4().as_bytes().repeat(2))
+    .bind(channel)
+    .bind(&alice_key)
+    .execute(db.pool())
+    .await
+    .expect("a late pointer");
+    let start = serde_json::json!({
+        "target_pubkeys": [hex::encode(&alice_key)],
+        "trusted_relay_pubkey": null,
+    });
+    let refused = super::grouped::verify_remaining(
+        &mut db.pool().acquire().await.expect("connection"),
+        &options(community, &alice),
+        &start,
+    )
+    .await
+    .expect_err("a pointer of hers remains");
+    assert!(refused.to_string().contains("rows remain"), "{refused}");
+    db.user_deletion_store()
+        .run_message_batches(
+            &options(community, &alice),
+            ExecutionMode::Delete,
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect("a rerun clears what reappeared");
+    assert!(pointed_at(&db, community).await.is_empty());
+}

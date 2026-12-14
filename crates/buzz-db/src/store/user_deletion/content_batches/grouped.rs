@@ -311,6 +311,26 @@ async fn forget_activity_previews(
     .bind(number)
     .execute(&mut *conn)
     .await?;
+    // A thread row's pointer to its newest reply that earns attention, the
+    // same way.
+    sqlx::query(
+        "UPDATE thread_heads h SET attention_at = NULL, attention_id = NULL,
+            attention_created_at = NULL, attention_pubkey = NULL,
+            seen_at = NULL, updated_at = clock_timestamp()
+        FROM (SELECT DISTINCT tm.root_event_id, tm.event_id FROM content_batch_work w
+            JOIN thread_metadata tm ON tm.community_id = $1
+                AND tm.event_id = decode(w.row_key->>'id','hex')
+                AND tm.event_created_at = (w.row_key->>'created_at')::timestamptz
+            WHERE w.table_name = 'events' AND w.batch = $2
+                AND w.action IN ('would_delete','would_scrub')
+                AND tm.root_event_id IS NOT NULL) gone
+        WHERE h.community_id = $1 AND h.root_id = gone.root_event_id
+            AND h.attention_id = gone.event_id",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -365,7 +385,8 @@ pub(super) async fn stale_previews(
     .await?;
     let roots = sqlx::query_scalar(
         "SELECT root_id FROM thread_heads
-        WHERE community_id = $1 AND activity_pubkey = ANY($2) LIMIT $3",
+        WHERE community_id = $1
+            AND (activity_pubkey = ANY($2) OR attention_pubkey = ANY($2)) LIMIT $3",
     )
     .bind(community)
     .bind(targets)
@@ -408,6 +429,17 @@ pub(super) async fn forget_stale_previews(
     .bind(targets)
     .execute(&mut *conn)
     .await?;
+    sqlx::query(
+        "UPDATE thread_heads SET attention_at = NULL, attention_id = NULL,
+            attention_created_at = NULL, attention_pubkey = NULL,
+            seen_at = NULL, updated_at = clock_timestamp()
+        WHERE community_id = $1 AND root_id = ANY($2) AND attention_pubkey = ANY($3)",
+    )
+    .bind(community)
+    .bind(&stale.roots)
+    .bind(targets)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -442,7 +474,7 @@ pub(in crate::store::user_deletion) async fn remains(
         OR EXISTS(SELECT 1 FROM scheduled_sends WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM operator_listener_outbox WHERE community_id=$1 AND (target_pubkey=ANY($2) OR listener_pubkey=ANY($2)))
         OR EXISTS(SELECT 1 FROM channel_heads WHERE community_id=$1 AND head_pubkey=ANY($2))
-        OR EXISTS(SELECT 1 FROM thread_heads WHERE community_id=$1 AND activity_pubkey=ANY($2))",include_str!("authored.sql"));
+        OR EXISTS(SELECT 1 FROM thread_heads WHERE community_id=$1 AND (activity_pubkey=ANY($2) OR attention_pubkey=ANY($2)))",include_str!("authored.sql"));
     let remains: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .bind(community)
         .bind(targets)

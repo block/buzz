@@ -314,12 +314,6 @@ fn match_job(
     context: &MatchContext,
 ) -> anyhow::Result<Vec<buzz_db::push::WakeRequest>> {
     let mut wakes = Vec::new();
-    // A message that earns no attention (for agents only) wakes no one, under
-    // any lease: a wake is a notification, and the client cannot hold back
-    // one it was sent.
-    if !buzz_core::attention::earns_attention(&job.event.event) {
-        return Ok(wakes);
-    }
     // Collected once per event: the per-lease check below runs for every
     // non-member lease on every listed-channel message.
     let mentioned = match job.event.channel_id {
@@ -1154,11 +1148,15 @@ mod tests {
         assert_eq!(gated(&[&agent, &owner]), 0, "two mentions over the gate");
     }
 
-    /// A message for agents only wakes no one, even a member it tags and a
-    /// lease that names its channel. Mutation: drop the attention check →
-    /// RED (both leases wake for the quiet message).
+    /// A message for agents only still wakes, as before the attention rule.
+    /// A wake carries no event id and the shipped phones choose what to show
+    /// themselves without skipping these messages, so sending fewer wakes would
+    /// make a real message go unnotified. This waits for a phone release that
+    /// filters them; the wake then stops here and this test flips with it.
+    /// Mutation: skip a wake for `["audience","agents"]` → RED (the quiet
+    /// message wakes no one).
     #[test]
-    fn a_message_for_agents_only_wakes_no_one() {
+    fn a_message_for_agents_only_still_wakes_until_phones_filter_it() {
         let person = nostr::Keys::generate();
         let agent = nostr::Keys::generate();
         let channel = uuid::Uuid::new_v4();
@@ -1199,7 +1197,7 @@ mod tests {
         };
         assert_eq!(wakes(None), 2, "for everyone");
         assert_eq!(wakes(Some("details")), 2, "details are for people");
-        assert_eq!(wakes(Some("agents")), 0, "for agents only");
+        assert_eq!(wakes(Some("agents")), 2, "for agents only, for now");
     }
 
     /// A non-member's lease wakes only for a message that mentions them in a

@@ -94,7 +94,8 @@ fn channel_wanting() -> String {
 }
 
 /// A thread row `h` of thread `root` in `channel` (community `$1`) that is
-/// missing, behind the log, or names a deleted reply: the channel checks of
+/// missing, behind the log, or names a deleted reply (its newest, or its
+/// newest that earns attention): the channel checks of
 /// [`channel_wanting`], over the thread's replies (the newest [`FILL_SCAN`]
 /// of them for the arrival probe, as a rebuild reads).
 fn thread_wanting(root: &str, channel: &str) -> String {
@@ -116,7 +117,10 @@ fn thread_wanting(root: &str, channel: &str) -> String {
             AND e.kind IN ({kinds}) AND e.deleted_at IS NULL AND e.channel_id = {channel})
     OR (h.activity_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = $1 AND e.created_at = h.activity_created_at
-            AND e.id = h.activity_id AND e.deleted_at IS NULL)))",
+            AND e.id = h.activity_id AND e.deleted_at IS NULL))
+    OR (h.attention_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
+        WHERE e.community_id = $1 AND e.created_at = h.attention_created_at
+            AND e.id = h.attention_id AND e.deleted_at IS NULL)))",
         kinds = eligible_sql(),
     )
 }
@@ -339,6 +343,21 @@ impl Db {
                     AND NOT EXISTS (SELECT 1 FROM events e \
                         WHERE e.community_id = $1 AND e.created_at = h.activity_created_at \
                             AND e.id = h.activity_id AND e.deleted_at IS NULL)",
+            )
+            .bind(community.as_uuid())
+            .bind(&roots)
+            .execute(tx.conn())
+            .await?;
+            // The same for the newest reply that earns attention: the fill
+            // installs the next one, or none.
+            sqlx::query(
+                "UPDATE thread_heads h SET attention_at = NULL, attention_id = NULL, \
+                    attention_created_at = NULL, attention_pubkey = NULL, \
+                    updated_at = clock_timestamp() \
+                 WHERE h.community_id = $1 AND h.root_id = ANY($2) AND h.attention_id IS NOT NULL \
+                    AND NOT EXISTS (SELECT 1 FROM events e \
+                        WHERE e.community_id = $1 AND e.created_at = h.attention_created_at \
+                            AND e.id = h.attention_id AND e.deleted_at IS NULL)",
             )
             .bind(community.as_uuid())
             .bind(&roots)
@@ -573,8 +592,9 @@ async fn fill_channels(
     Ok(())
 }
 
-/// The same for threads: the newest stored reply. A
-/// thread row shows a reply as stored; edits are not applied to it.
+/// The same for threads: the newest stored reply, and the newest that earns
+/// attention. A thread row shows a reply as stored; edits are not applied to
+/// it.
 async fn fill_threads(
     conn: &mut PgConnection,
     community: CommunityId,
@@ -585,9 +605,11 @@ async fn fill_threads(
     let sql = format!(
         r#"INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at,
                 activity_id, activity_created_at, activity_pubkey, activity_text,
+                attention_at, attention_id, attention_created_at, attention_pubkey,
                 seen_at, updated_at)
             SELECT $1, t.root, t.channel, a.received_at, a.id, a.created_at, a.pubkey,
-                left(a.content, $6), newest.event_created_at, clock_timestamp()
+                left(a.content, $6), earning.received_at, earning.id, earning.created_at,
+                earning.pubkey, newest.event_created_at, clock_timestamp()
             FROM unnest($2::uuid[], $3::bytea[]) AS t(channel, root)
             LEFT JOIN LATERAL (
                 SELECT event_created_at FROM thread_metadata
@@ -605,6 +627,18 @@ async fn fill_threads(
                 WHERE e.kind = ANY($4) AND e.deleted_at IS NULL AND e.channel_id = t.channel
                 ORDER BY e.received_at DESC, e.id LIMIT 1
             ) a ON true
+            LEFT JOIN LATERAL (
+                SELECT e.id, e.created_at, e.received_at, e.pubkey FROM (
+                    SELECT event_id, event_created_at FROM thread_metadata
+                    WHERE community_id = $1 AND root_event_id = t.root
+                    ORDER BY event_created_at DESC, event_id LIMIT $5
+                ) recent
+                JOIN events e ON e.community_id = $1 AND e.created_at = recent.event_created_at
+                    AND e.id = recent.event_id
+                WHERE e.kind = ANY($4) AND e.deleted_at IS NULL AND e.channel_id = t.channel
+                    AND {earns}
+                ORDER BY e.received_at DESC, e.id LIMIT 1
+            ) earning ON true
             WHERE EXISTS (SELECT 1 FROM channels c WHERE c.community_id = $1 AND c.id = t.channel)
             ORDER BY t.root
             {merge}"#,
@@ -612,6 +646,7 @@ async fn fill_threads(
             &not_future("EXCLUDED.seen_at"),
             &not_future("EXCLUDED.seen_at")
         ),
+        earns = earns_attention_sql("e.tags"),
     );
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(community.as_uuid())

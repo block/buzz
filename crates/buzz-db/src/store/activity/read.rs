@@ -87,19 +87,18 @@ fn conversations_sql() -> String {
     )
 }
 
-// scope-lint: manual: f, cm, c, h, e, thread_metadata, r all bind community_id = $1; legacy adds a constant type list
+// scope-lint: manual: f, cm, c, h, e, a all bind community_id = $1; legacy adds a constant type list
 /// Threads the person muted, flagged, or was part of within the
 /// horizon, in channels they are still in. The horizon bounds the list by
 /// recent activity rather than by a person's whole history.
 ///
 /// A thread's row shows its newest reply, but its unread follows the newest
-/// reply that earns attention ([`buzz_core::attention`]). The row keeps only
-/// the newest reply, so when that one earns none the read looks the newest
-/// earning reply up among the thread's newest [`FILL_SCAN`] replies, as a
-/// rebuild reads them. Only such threads pay for the lookup, and only for
-/// replies after the read position: one signed more than the 900 seconds
-/// ingest allows before it cannot have arrived after it (the moderation
-/// notice exception is under Limits in `docs/buzz-v1-activity.md`).
+/// reply that earns attention ([`buzz_core::attention`]). The row keeps that
+/// reply as its attention pointer, so the read looks no replies up. A reply
+/// that earns attention and is the newest is its own pointer, whatever the
+/// row stored, so a row written before the pointer existed, or by a relay
+/// that does not keep it, still follows it. The pointer counts only while its
+/// reply is live; a rebuild clears one that is not.
 fn threads_sql() -> String {
     format!(
         r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id,
@@ -109,23 +108,13 @@ fn threads_sql() -> String {
         h.activity_text AS preview_text,
         f.state <> 'muted' AND (f.marked_unread
             OR (f.engaged_at >= $8::timestamptz - make_interval(secs => $9)
-                AND e.id IS NOT NULL AND CASE WHEN {earns_head}
+                AND e.id IS NOT NULL AND COALESCE(CASE WHEN {earns_head}
                     THEN h.activity_pubkey <> $2 AND h.activity_at > {floor}
-                    ELSE COALESCE((
-                        SELECT r.pubkey <> $2 AND r.received_at > {floor}
-                        FROM (
-                            SELECT event_id, event_created_at FROM thread_metadata
-                            WHERE community_id = $1 AND root_event_id = f.root_id
-                                AND event_created_at > {floor} - interval '900 seconds'
-                            ORDER BY event_created_at DESC, event_id LIMIT {FILL_SCAN}
-                        ) n
-                        JOIN events r ON r.community_id = $1
-                            AND r.created_at = n.event_created_at AND r.id = n.event_id
-                        WHERE r.kind = ANY($5) AND r.deleted_at IS NULL
-                            AND r.channel_id = f.channel_id AND {earns_reply}
-                            AND r.received_at > {floor}
-                        ORDER BY r.received_at DESC, r.id LIMIT 1), false)
-                END)) AS unread,
+                    ELSE h.attention_pubkey <> $2 AND h.attention_at > {floor}
+                        AND EXISTS (SELECT 1 FROM events a WHERE a.community_id = $1
+                            AND a.created_at = h.attention_created_at
+                            AND a.id = h.attention_id AND a.deleted_at IS NULL)
+                END, false))) AS unread,
         f.state
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
@@ -142,7 +131,6 @@ fn threads_sql() -> String {
         AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
         earns_head = earns_attention_sql("e.tags"),
-        earns_reply = earns_attention_sql("r.tags"),
         floor = "GREATEST(COALESCE(f.through_timestamp, '-infinity'), \
             COALESCE($4::timestamptz, 'infinity'))",
     )
@@ -1149,6 +1137,14 @@ async fn removed_threads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list read decides a thread's unread from its shared row alone: it
+    /// looks no replies up, so its cost does not grow with a thread's length
+    /// or with the number of threads whose newest reply is for agents only.
+    #[test]
+    fn the_thread_read_looks_no_replies_up() {
+        assert!(!threads_sql().contains("thread_metadata"));
+    }
 
     #[test]
     fn freshness_serves_stored_rows_only_through_transient_failures() {
