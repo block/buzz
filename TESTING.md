@@ -342,6 +342,7 @@ out of the box with `just setup` or `just relay`. Common overrides:
 | `BUZZ_AUDIT_ENABLED`            | `true`                      | Tamper-evident event/media audit log. Set `false`/`0`/`off` to skip its DB pool and writes. Does not disable the separate moderation audit trail. |
 | `BUZZ_GROUPS_ENABLED`           | `true`                      | Group creation (`channel_type = group`, NOSTR.md Groups). Set `false` to refuse group creates and leave `buzz-groups` out of NIP-11; existing groups keep every group rule. |
 | `BUZZ_MENTIONABLE_GROUPS`       | `false`                     | Mentionable groups (NOSTR.md Groups). Set `true` to let owners and admins turn a group's `mentionable` on. |
+| `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED` | `false`                 | NIP-MA: lets a kind:9007 name a membership authority, the one key that signs the new channel's member list. Gates only creating such channels; existing ones stay sealed when it is off. |
 | `BUZZ_WORKFLOW_AGENT_MENTIONS`  | `any`                       | `owner` turns on owner-only agent mentions: only runs the owner or a timer started can direct agents. Any value other than `any` or `owner` fails startup. See [docs/operator-workflow-agent-mentions.md](docs/operator-workflow-agent-mentions.md). |
 | `BUZZ_AUTO_MIGRATE`             | `false`                     | Opt in with `true`/`1`/`yes`/`on` to run embedded SQLx migrations on relay startup |
 | `RELAY_OWNER_PUBKEY`              | unset                       | Bootstrapped as `owner` in `relay_members` at first start |

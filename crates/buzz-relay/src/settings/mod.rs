@@ -549,6 +549,12 @@ pub static MENTIONABLE_GROUPS: Startup<bool> = startup(
     strict_bool!("BUZZ_MENTIONABLE_GROUPS", false),
     "Let messages mention mentionable groups.",
 );
+pub static MEMBERSHIP_AUTHORITY_ENABLED: Startup<bool> = startup(
+    "BUZZ_MEMBERSHIP_AUTHORITY_ENABLED",
+    ACCESS,
+    strict_bool!("BUZZ_MEMBERSHIP_AUTHORITY_ENABLED", false),
+    "Let new channels name a membership authority (NIP-MA).",
+);
 pub static AUDIT_ENABLED: Startup<bool> = startup(
     "BUZZ_AUDIT_ENABLED",
     ACCESS,
@@ -1806,6 +1812,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &MEDIA_READ_MODE,
     &GROUPS_ENABLED,
     &MENTIONABLE_GROUPS,
+    &MEMBERSHIP_AUTHORITY_ENABLED,
     &AUDIT_ENABLED,
     &WORKFLOW_AGENT_MENTIONS,
     &MESH_ENABLED,

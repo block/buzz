@@ -94,6 +94,7 @@ Read once at startup.
 | `BUZZ_MEDIA_READ_MODE` | `off` | Media read authorization mode. |
 | `BUZZ_GROUPS_ENABLED` | `true` | Enable groups. |
 | `BUZZ_MENTIONABLE_GROUPS` | `false` | Let messages mention mentionable groups. |
+| `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED` | `false` | Let new channels name a membership authority (NIP-MA). |
 | `BUZZ_AUDIT_ENABLED` | `true` | Write the audit log. |
 | `BUZZ_WORKFLOW_AGENT_MENTIONS` | `any` | Which agents a workflow may mention. |
 

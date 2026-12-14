@@ -3023,6 +3023,9 @@ struct ChannelCreateRequest {
     /// The handle the kind:9007 named; a group without one gets its default.
     handle: Option<String>,
     mentionable: bool,
+    /// The key that signs the channel's member list (NIP-MA), when the create
+    /// names one and the relay honors it.
+    membership_authority: Option<Vec<u8>>,
     members: Vec<Vec<u8>>,
 }
 
@@ -3947,6 +3950,13 @@ async fn ingest_event_in_mode(
             )));
         }
 
+        let membership_authority = super::membership_authority::create_authority(
+            &event,
+            state.config.membership_authority_enabled,
+            channel_type,
+        )
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+
         if let Some(client_uuid) = channel_id {
             let members = super::side_effects::initial_members(&event)
                 .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
@@ -3968,6 +3978,7 @@ async fn ingest_event_in_mode(
                 admin_adds,
                 handle: mention.handle,
                 mentionable: mention.mentionable.unwrap_or(false),
+                membership_authority,
                 members,
             });
         } else {
@@ -4360,7 +4371,7 @@ async fn ingest_event_in_mode(
             admin_adds: create.admin_adds,
             handle: create.handle.as_deref(),
             mentionable: create.mentionable,
-            membership_authority: None,
+            membership_authority: create.membership_authority.as_deref(),
             members: &create.members,
         };
         match state
