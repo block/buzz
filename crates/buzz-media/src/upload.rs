@@ -399,7 +399,6 @@ pub async fn process_video_upload(
     if !looks_like_mp4_iso_bmff(&first_bytes) {
         return Err(MediaError::UnsupportedContainer);
     }
-    let mime = "video/mp4".to_string();
 
     // --- 3. Verify Blossom auth: x tag must match computed SHA-256 ---
     let auth = auth_event.clone();
@@ -423,7 +422,8 @@ pub async fn process_video_upload(
             .await
             .map_err(|_| MediaError::Internal)??;
 
-    let ext = "mp4";
+    let mime = video_meta.mime().to_string();
+    let ext = mime_to_ext(&mime);
     let key = format!("{sha256_hex}.{ext}");
     let meta_key = MediaStorage::ctx_sidecar_key(ctx, &sha256_hex);
 
@@ -469,7 +469,11 @@ pub async fn process_video_upload(
 
     // --- 7. Build metadata (no thumbnail for video — desktop handles that) ---
     let meta = BlobMeta {
-        dim: format!("{}x{}", video_meta.width, video_meta.height),
+        dim: if video_meta.has_video {
+            format!("{}x{}", video_meta.width, video_meta.height)
+        } else {
+            String::new()
+        },
         blurhash: String::new(),
         thumb_url: String::new(),
         ext: ext.to_string(),
