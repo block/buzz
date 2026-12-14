@@ -69,10 +69,22 @@ kind:9007 carries one tag:
 ["membership_authority", "<authority pubkey, hex>"]
 ```
 
-Every kind:9007 sent to a relay that supports this NIP also carries
+A kind:9007 that names a membership authority MUST also carry
 `["community", "<community UUID>"]`, so the creator's signature covers which
-community the channel is in. The relay rejects a 9007 whose `community`
-isn't the one it's being created in.
+community the channel is in. Any other kind:9007 MAY carry it. The relay
+rejects a 9007 whose `community` isn't the one it's being created in, and a
+9007 with `membership_authority` but no `community`. A 9007 with neither tag
+is created as it is today.
+
+A client learns the community UUID from the relay's NIP-11 document, which
+a relay that supports this NIP serves for each community host:
+
+```jsonc
+{
+  "supported_extensions": ["buzz-membership-authority"],
+  "community_id": "<community UUID>"
+}
+```
 
 - The value is a 64-character lowercase hex key. A creator who wants to be
   the authority puts its own key there.
@@ -172,12 +184,13 @@ When there's no membership authority, the relay decides membership, and the
 channel's rules are the contract it enforces: the roles its type allows
 (a group stays people-only), and each agent's `channel_add_policy`. When
 there is one, the authority takes the relay's place, so it SHOULD keep that
-same contract for every addition and role change it publishes:
+same contract for every addition and role change it publishes. As today,
+any agent may ask for itself (its own kind:9021, or a kind:9000 naming
+itself), whatever its policy. Otherwise:
 
 - an `anyone` agent may be listed freely;
 - an `owner_only` agent only when its owner asked for it;
-- a `nobody` agent never, except that, as today, any agent may ask for
-  itself (its own kind:9021);
+- a `nobody` agent never;
 - a role only where the channel type allows it.
 
 Removals aren't limited by any of these.
@@ -215,7 +228,11 @@ moderation that would remove someone from the channel instead acts at the
 community level, through the community's bans and admission rules. Those
 decide who can connect to the relay at all, which is a different question
 from who's in the channel. Someone on the list whom the community has
-banned is still on the list; they just can't connect.
+banned is still on the list; they just can't connect. A relay whose
+moderation tools would remove a channel member directly (for example, a
+kick from report resolution) MUST refuse that for these channels or turn it
+into a community-level action, so the person doesn't quietly reappear with
+the next list.
 
 Until the authority publishes its first list, the channel has no members.
 
@@ -323,8 +340,9 @@ approved, it MUST also reject one whose `list` isn't a list it accepted for
 the channel **after it stored the request**, or where that list or the
 current one doesn't carry every approved change: an added or joining person
 on the list at any role, a removed or leaving person off it. The relay
-keeps the id and membership of every list it has accepted for the channel,
-so it can check a cited list after a newer one replaces it.
+keeps the id and membership of the current list and of every list accepted
+since its oldest pending request was stored, so it can check a cited list
+after a newer one replaces it. It can discard older ones.
 
 So a list published before the request can't settle it, and a renewal
 published after the approving list doesn't break the decision. But an
