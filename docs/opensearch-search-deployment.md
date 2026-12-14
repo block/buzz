@@ -191,9 +191,10 @@ relays before generations) as generation 1, at the mapping version its name
 carries, and keeps its backfill progress. Until then relays search
 `buzz-messages-v4`. An adopted index of a mapping version the relay does not
 support is never written: indexing stops until an operator
-[replaces it](#replacing-the-index), and a relay that starts before then
-refuses to start (see [Changing the mapping](#changing-the-mapping)). With
-no such index it records
+[replaces it](#replacing-the-index), and when that version is older than
+any the relay supports, a relay that starts before then refuses to start
+(see [Changing the mapping](#changing-the-mapping)). With no such index it
+records
 and creates `buzz-messages-v5-g1-<suffix>`. It also creates a
 generation an operator recorded with `buzz-admin search-index replace`.
 Nothing else changes generations: when the active generation's index is
@@ -365,24 +366,6 @@ uncalled (preserving its high-water mark in case indexing is ever re-enabled):
 ```sh
 psql -c "TRUNCATE search_outbox, search_backfill; SELECT setval('search_index_version', (SELECT last_value FROM search_index_version), false);"
 ```
-
-#### Rolling a relay back
-
-A relay refuses to start when the active generation has a mapping version its
-release does not support. To roll back to such a release:
-
-1. Set `buzz.relay.search.backend` to `0`.
-2. Run `buzz-admin search-index replace --active <N>` with the target
-   release's `buzz-admin`, so the new generation has a version that release
-   supports.
-3. Deploy the rolled-back relay, then finish from step 4 of
-   [Replacing the index](#replacing-the-index).
-
-To roll back first, for an incident elsewhere, set
-`BUZZ_OPENSEARCH_ALLOW_UNSUPPORTED_ACTIVE_MAPPING=true` on the rolled-back
-relays. They start, and their searches through OpenSearch and indexing fail
-until the index is replaced; keep `buzz.relay.search.backend` at `0`, replace
-the index as above, then unset the setting.
 
 ## Operating
 
@@ -710,13 +693,11 @@ To move from version N-1 to N:
 5. A later release drops version N-1. Ship it only once every deployment has
    promoted and retired. Community deletion, `retire` and `abort` need no
    document shape, so a forgotten N-1 generation can still be purged and
-   retired after that release. A relay refuses to start while the active
-   generation has a version its release does not support: it logs the
-   index, its version, the versions it supports and the way out, and exits,
-   so a rolling update stops at its first new pod while the old pods keep
-   serving. To start it anyway, set
-   `BUZZ_OPENSEARCH_ALLOW_UNSUPPORTED_ACTIVE_MAPPING=true`; its searches
-   through OpenSearch and its indexing then fail until the index is replaced.
+   retired after that release. A relay of that release refuses to start
+   while the active generation is still version N-1, or any version older
+   than the oldest it supports: it logs the index, its version, the
+   versions it supports and the way out, and exits, so a rolling update
+   stops at its first new pod while the old pods keep serving.
 
 **Versions.** This release builds version 5 and also reads and writes
 version 4:
@@ -738,12 +719,12 @@ but aborting leaves nothing half built. There is no binary rollback past
 `promote`: the active generation is then version N, which an older release
 cannot read. Fix forward instead. If the new mapping itself is the problem,
 there is one way back, and only while searches can still be served from
-Postgres: set `buzz.relay.search.backend` to `0`, run
-[`replace`](#replacing-the-index) with the older release's `buzz-admin`,
-then roll back the release. It builds a version N-1 generation, and searches
-run on Postgres until its backfill finishes. Replace first: the older
-release refuses to start while version N is active
-([Rolling a relay back](#rolling-a-relay-back)).
+Postgres: set `buzz.relay.search.backend` to `0`, roll back the release, and
+run [`replace`](#replacing-the-index) with the older release's `buzz-admin`.
+It builds a version N-1 generation, and searches run on Postgres until its
+backfill finishes. The older release starts while version N is active: it
+logs a warning, and its searches through OpenSearch and its indexing fail
+until the replacement is recorded.
 
 **New query features wait for `promote`.** While N-1 is active, a search
 that needs a field only version N has has no index that can answer it, and no
@@ -751,17 +732,15 @@ Postgres fallback. The release that adds version N must not expose such a
 feature until N is active; ship it behind a setting turned on after
 `promote`, or in a later release.
 
-**Relays from before the release.** Nothing stops `start` or `promote`
-while such a relay runs; only this runbook enforces "deploy everywhere
-first". A relay still on the release before version N skips the
+**Relays from before the release.** Only this runbook enforces "deploy
+everywhere first". A relay still on the release before version N skips the
 `building` generation while it holds the indexer lease, so that
 generation's rows stay queued until an upgraded relay takes the lease.
 After `promote`, such a relay fails its searches through OpenSearch and, if
 it holds the indexer lease, stops indexing and reports the index
 unavailable; rows stay queued, so no write is lost once it is upgraded.
-A relay checks the active generation's version each time it starts, so
-after `promote` every pod of that release that restarts, is rescheduled or
-is added by scaling refuses to start. Deploy everywhere before `promote`.
+Such a relay still starts after `promote`, with a warning in its log, so
+restarts and scaling keep working.
 
 ### What needs a new mapping version
 
