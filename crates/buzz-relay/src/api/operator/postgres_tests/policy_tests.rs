@@ -37,6 +37,17 @@ mod postgres_tests {
                 .status(),
             StatusCode::OK
         );
+        // Provisioning creates the landing `general`, and its post-commit
+        // dispatch holds a state clone until it finishes; the config edits
+        // below need the only one.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while Arc::strong_count(&state) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the provisioning dispatch never finished"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let community = state
             .db
             .lookup_community_by_host(Scope::Fleet, &host)

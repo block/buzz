@@ -3353,6 +3353,15 @@ mod tests {
             .require_relay_membership = true;
             let community = seeded_community(&state).await;
             let (owner, person, agent) = (Keys::generate(), Keys::generate(), Keys::generate());
+            seed_relay_member(&state, community, &owner, "owner").await;
+            // As at provisioning, the landing `general` exists before the
+            // default channel, so `recovered` is not adopted as the landing
+            // channel the roster-only person below would join.
+            state
+                .db
+                .ensure_landing_channel(Scope::Home(community))
+                .await
+                .expect("landing general");
             let channel = default_channels(&state, community, &owner, &["recovered"]).await[0];
             for keys in [&person, &agent] {
                 let _ = state

@@ -297,11 +297,14 @@ pub(crate) async fn lock_designation(tx: &mut CommunityTx) -> Result<Option<Uuid
 /// row lock ([`lock_designation`]).
 pub(crate) async fn set_designation(tx: &mut CommunityTx, channel_id: Uuid) -> Result<()> {
     let community_id = tx.community();
-    sqlx::query("UPDATE communities SET landing_channel_id = $2 WHERE id = $1")
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .execute(tx.conn())
-        .await?;
+    sqlx::query(
+        "UPDATE communities SET landing_channel_id = $2 \
+         WHERE id = $1 AND deletion_state = 'active'",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .execute(tx.conn())
+    .await?;
     Ok(())
 }
 
@@ -322,7 +325,7 @@ pub(crate) async fn set_welcome(
         "UPDATE communities SET \
          welcome_message = CASE WHEN $2 THEN $3 ELSE welcome_message END, \
          welcome_title = CASE WHEN $4 THEN $5 ELSE welcome_title END \
-         WHERE id = $1",
+         WHERE id = $1 AND deletion_state = 'active'",
     )
     .bind(community_id.as_uuid())
     .bind(message.is_some())
@@ -449,7 +452,7 @@ async fn settle_undesignated(pool: &PgPool, community_id: CommunityId) -> Result
     .await?;
     sqlx::query(
         "UPDATE communities SET landing_settled_at = now() \
-         WHERE id = $1 AND landing_settled_at IS NULL",
+         WHERE id = $1 AND deletion_state = 'active' AND landing_settled_at IS NULL",
     )
     .bind(community_id.as_uuid())
     .execute(tx.conn())

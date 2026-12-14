@@ -168,7 +168,7 @@ async fn landing_tags_need_a_relay_owner_or_admin_and_a_stream() {
             edit_channel(&state, &tenant, keys, *channel, tags)
                 .await
                 .expect_err("refused"),
-            *expected,
+            format!("Rejected({expected:?})"),
             "tags {tags:?}"
         );
     }
@@ -298,7 +298,7 @@ async fn landing_designation_is_projected_advertised_and_protected() {
             edit_channel(&state, &tenant, &owner, b, tags)
                 .await
                 .expect_err("protected"),
-            PROTECTED,
+            format!("Rejected({PROTECTED:?})"),
             "tags {tags:?}"
         );
     }
