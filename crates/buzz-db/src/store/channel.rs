@@ -1551,6 +1551,7 @@ async fn update_channel_on(
     let community_id = tx.community();
     if updates.visibility.as_deref() == Some(ChannelVisibility::Private.as_str())
         || matches!(updates.ttl_seconds, Some(Some(_)))
+        || updates.admin_adds == Some(true)
     {
         crate::landing::refuse_if_landing(tx, channel_id).await?;
     }
@@ -1999,7 +2000,8 @@ pub(crate) async fn apply_channel_metadata_event(
     // the `communities` row, locked after this channel's row. Eligibility is
     // decided here, under the row lock, on the state this event leaves
     // behind, so one event cannot designate a channel and archive it. The
-    // protections (archive, private, TTL) are enforced by the writes below.
+    // protections (archive, private, TTL, admin_adds) are enforced by the
+    // writes below.
     let mut previous_landing = None;
     if edit.landing || edit.welcome.is_some() || edit.welcome_title.is_some() {
         if edit.landing && !landing_eligible_after(&mut locked, &edit).await? {
@@ -2091,10 +2093,12 @@ async fn landing_eligible_after(
         .unwrap_or(locked.previous_visibility());
     let archived = edit.archived.unwrap_or(locked.archived());
     let ttl_seconds = edit.columns.ttl_seconds.unwrap_or(ttl_seconds);
+    let admin_adds = edit.columns.admin_adds.unwrap_or(locked.admin_adds());
     Ok(channel_type == ChannelType::Stream.as_str()
         && visibility == ChannelVisibility::Open.as_str()
         && !archived
-        && ttl_seconds.is_none())
+        && ttl_seconds.is_none()
+        && !admin_adds)
 }
 
 /// Soft-delete a channel by setting `deleted_at = NOW()`.

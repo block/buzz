@@ -37,6 +37,13 @@ mod postgres_tests {
             )
             .await
             .unwrap();
+        // As at provisioning, the landing channel exists before any default
+        // channel, so the admission does not adopt one of them.
+        state
+            .db
+            .ensure_landing_channel(Scope::Home(community))
+            .await
+            .unwrap();
         let mut channels = Vec::new();
         for _ in 0..channel_count {
             let channel = create_channel(&state, &tenant, &owner, &[]).await;
@@ -312,6 +319,9 @@ mod postgres_tests {
 
     /// Recovery preserves a leave made during partial completion, rejects stale
     /// generations after removal/re-addition, and still enforces the original actor.
+    /// `a`, the oldest default channel, is adopted as the landing channel, so
+    /// the leave also binds the landing join's fence. Mutation: write the
+    /// roster admission's landing join without the pending token → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn pending_join_preserves_leaves_and_fences_old_admissions() {

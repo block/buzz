@@ -3650,7 +3650,10 @@ mod tests {
         /// Without a roster, a person's first admission creates the landing
         /// `general` (owned by the relay owner) and joins them to it. Their
         /// own private chats (Solo) are not entry evidence; a membership in a
-        /// shared channel is, and a leave stands at the next admission.
+        /// shared channel is, and a leave stands at the next admission. The
+        /// shared channel is a forum, so the community has no channel the
+        /// relay would adopt instead and no stream that keeps it from
+        /// creating `general`.
         ///
         /// Mutations: drop the `has_entered_community` gate → the regular is
         /// joined and the leave is undone (RED); drop the own-private
@@ -3664,16 +3667,26 @@ mod tests {
             let community = seeded_community(&state).await;
             let (owner, person, regular) = (Keys::generate(), Keys::generate(), Keys::generate());
             seed_relay_member(&state, community, &owner, "owner").await;
-            for (keys, name, visibility) in [
-                (&person, "solo", ChannelVisibility::Private),
-                (&regular, "lounge", ChannelVisibility::Open),
+            for (keys, name, channel_type, visibility) in [
+                (
+                    &person,
+                    "solo",
+                    ChannelType::Stream,
+                    ChannelVisibility::Private,
+                ),
+                (
+                    &regular,
+                    "lounge",
+                    ChannelType::Forum,
+                    ChannelVisibility::Open,
+                ),
             ] {
                 state
                     .db
                     .create_channel(
                         Scope::Home(community),
                         name,
-                        ChannelType::Stream,
+                        channel_type,
                         visibility,
                         None,
                         &keys.public_key().to_bytes(),
@@ -3761,6 +3774,13 @@ mod tests {
             let community = seeded_community(&state).await;
             let (owner, person) = (Keys::generate(), Keys::generate());
             seed_relay_member(&state, community, &owner, "owner").await;
+            // As at provisioning, the empty community gets its landing
+            // `general` before any default channel exists to adopt.
+            state
+                .db
+                .ensure_landing_channel(Scope::Home(community))
+                .await
+                .expect("landing general");
             let announcements =
                 default_channels(&state, community, &owner, &["announcements"]).await[0];
             seed_pending_relay_member(&state, community, &person).await;

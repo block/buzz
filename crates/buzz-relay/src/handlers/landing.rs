@@ -7,9 +7,12 @@
 //! and the `["landing"]`, `["welcome", text]` and `["welcome_title", text]`
 //! tags on the channel's kind:39000 are a projection. A relay owner or admin
 //! moves it with a kind:9002 `landing` tag. With no designation, the relay
-//! adopts or creates `general` here, lazily: at provisioning, at boot for
-//! the deployment community, and on every human admission. A NULL
-//! designation is the retry record.
+//! adopts `general` or a default channel here, and creates `general` only in
+//! a community with no eligible channel, lazily: at provisioning, at boot for
+//! the deployment community, and on every human admission. A community it
+//! cannot adopt a channel in is left undesignated, and that is recorded; any
+//! other NULL designation is the retry record (see
+//! [`buzz_db::Db::ensure_landing_channel`]).
 
 use std::sync::Arc;
 
@@ -22,7 +25,7 @@ use buzz_core::tenant::TenantContext;
 use buzz_db::landing::LandingAdoption;
 use buzz_db::Scope;
 
-use super::side_effects::{self, SelfJoinOutcome};
+use super::side_effects;
 use crate::nip_fi_gate::SessionAdmissionGate;
 use crate::state::AppState;
 
@@ -99,7 +102,7 @@ fn validate_text_tag(
 /// [`buzz_db::Db::ensure_landing_channel`]) and announces a new designation:
 /// the channel's kind:39000 with its `landing` tag, and for a channel the
 /// relay created, the owner's membership notice. Returns the landing
-/// channel, `None` when the community has none and cannot get one yet.
+/// channel, `None` when the community has none.
 ///
 /// The designation is committed before any announcement, so a failed
 /// announcement is logged and does not fail the call.
@@ -119,8 +122,8 @@ pub(crate) async fn ensure_landing_channel(
         LandingAdoption::ExistingIneligible(channel_id) => {
             warn!(channel = %channel_id, "the landing channel is no longer eligible (archived, private, deleted or with a ttl); move the designation with a kind:9002 landing tag");
         }
-        LandingAdoption::Reused(channel_id) => {
-            info!(channel = %channel_id, "adopted general as the landing channel");
+        LandingAdoption::Reused(channel_id) | LandingAdoption::AdoptedDefault(channel_id) => {
+            info!(channel = %channel_id, outcome = adoption.outcome(), "adopted a landing channel");
             state.invalidate_all_accessible_channels(tenant);
             announce_designation(tenant, state, channel_id).await;
         }
@@ -145,11 +148,17 @@ pub(crate) async fn ensure_landing_channel(
                 warn!(channel = %channel_id, error = %e, "landing channel owner notification failed");
             }
         }
+        LandingAdoption::LeftUndesignated => {
+            info!("left without a landing channel: no general or default channel to adopt beside the existing ones");
+        }
+        LandingAdoption::Undesignated => {}
         LandingAdoption::SkippedNoSteward => {
-            debug!("no landing channel: no eligible general and no owner or admin to create one");
+            debug!(
+                "no landing channel: no eligible channel and no owner or admin to create general"
+            );
         }
         LandingAdoption::SkippedNameTaken => {
-            debug!("no landing channel: general is taken by a channel that cannot be the landing channel");
+            debug!("no landing channel: no eligible channel, and general is taken by a channel that cannot be the landing channel");
         }
     }
     Ok(adoption.channel_id())
@@ -171,20 +180,23 @@ pub async fn converge_landing_channel(tenant: &TenantContext, state: &Arc<AppSta
     }
 }
 
-/// The landing join at a roster write (invite claim, kind:9030), as a
-/// kind:9021 self-join: an earlier landing membership is restored, as the
-/// default channels' are. Returns whether the default channels should
-/// follow: `false` only when the membership write failed in a way a retry
-/// could get past, so the person keeps no entry evidence and their next
-/// AUTH joins the landing channel and then the defaults
-/// ([`admission_joins_on_auth`]). A refusal (a ban, or a designation left
-/// unusable) is final, so the defaults follow it. So does a committed row
-/// whose announcement failed: the row is entry evidence, so no AUTH would
-/// recover the defaults if they were skipped here.
+/// The landing join at a roster write (invite claim, kind:9030), written
+/// as the default channels' are ([`buzz_db::Db::put_pending_default_member`]
+/// under the admission's `pending` token): an earlier landing membership is
+/// restored, a leave during this admission stands, and a stale admission
+/// writes nothing. Returns whether the default channels should follow:
+/// `false` only when the membership write failed in a way a retry could get
+/// past, so the person keeps no entry evidence and their next AUTH joins
+/// the landing channel and then the defaults ([`admission_joins_on_auth`]).
+/// A refusal (a ban, or a designation left unusable) is final, so the
+/// defaults follow it. So does a committed row whose announcement failed:
+/// the row is entry evidence, so no AUTH would recover the defaults if they
+/// were skipped here.
 pub(crate) async fn join_landing_on_roster_admission(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     pubkey: &[u8],
+    pending: Uuid,
 ) -> bool {
     let member = hex::encode(pubkey);
     let landing = match ensure_landing_channel(tenant, state).await {
@@ -196,8 +208,12 @@ pub(crate) async fn join_landing_on_roster_admission(
             return false;
         }
     };
-    match side_effects::put_member_as_self(tenant, state, landing, pubkey).await {
-        Ok(SelfJoinOutcome::Joined) => {
+    match state
+        .db
+        .put_pending_default_member(Scope::Channel(tenant.community(), landing), pubkey, pending)
+        .await
+    {
+        Ok(Some(_)) => {
             metrics::counter!("buzz_landing_joins_total").increment(1);
             info!(channel = %landing, %member, "joined the landing channel");
             if let Err(e) = side_effects::announce_self_join(tenant, state, landing, pubkey).await {
@@ -205,8 +221,9 @@ pub(crate) async fn join_landing_on_roster_admission(
             }
             true
         }
-        Ok(SelfJoinOutcome::AlreadyMember) => true,
-        Err(e) if side_effects::is_self_join_refusal(&e) => {
+        // Already a member, left during this admission, or a stale admission.
+        Ok(None) => true,
+        Err(e @ (buzz_db::DbError::AccessDenied(_) | buzz_db::DbError::ChannelNotFound(_))) => {
             metrics::counter!("buzz_landing_join_refused_total").increment(1);
             info!(channel = %landing, %member, error = %e, "landing join refused");
             true

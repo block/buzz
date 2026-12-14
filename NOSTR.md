@@ -450,16 +450,29 @@ is never more than one. Clients read it from NIP-11:
   a client can customize either alone.
 
 **Adoption.** With no designation, the relay adopts the oldest open,
-unarchived stream named `general` (case-insensitive) without a TTL,
-preferring a listed one. If there is none, it creates a listed, open
-`general` owned by the community's earliest relay owner, else its earliest
-admin; that person gets the channel-creation kind:44100. A private `general`
-is never adopted. Nothing is created when the community has no owner or
-admin, or when `general` is taken by a listed channel that cannot be adopted
-(an archived `general`, a forum, or one with a TTL); a private or unlisted
-`general` does not hold the name. The relay tries at community provisioning,
-at boot for the deployment community, and at every person's AUTH, so an
-existing community converges at its first connection after an upgrade.
+unarchived stream named `general` (case-insensitive) without a TTL or
+`admin_adds`, else the oldest such [default channel](#default-channels),
+preferring a listed one in each case. A private `general` is never adopted.
+
+If there is nothing to adopt, the relay creates `general` only when the
+community has no open, unarchived stream without a TTL or `admin_adds` at
+all, such as a new community. It is listed, open and owned by the
+community's earliest relay owner, else its earliest admin, who gets the
+channel-creation kind:44100. Nothing is created when the community has no
+owner or admin, or when `general` is taken by a listed channel that cannot
+be adopted (an archived `general`, a forum, or one with a TTL or
+`admin_adds`); a private or unlisted `general` does not hold the name.
+
+A community that has such streams but none to adopt keeps no landing
+channel, so the relay never adds an empty `general` beside the channels its
+members already use. The relay records that decision and stops trying; a
+relay owner or admin can still designate one (below). With no landing
+channel, a client picks its own first channel, such as the first default
+channel, and shows no welcome message.
+
+The relay tries at community provisioning, at boot for the deployment
+community, and at every person's AUTH, so an existing community converges
+at its first connection after an upgrade.
 
 **Changing it.** A kind:9002 on the target channel, from a *relay* owner or
 admin (the NIP-43 roster role; the actor need not be a channel member; API
@@ -486,7 +499,7 @@ tokens need the `AdminChannels` scope):
   nothing, so a client may always send the full state (`landing`,
   `welcome` and `welcome_title`, as in the second and third examples).
 - `landing` needs a stream that the event leaves open, unarchived and
-  without a TTL, decided under the channel's lock.
+  without a TTL or `admin_adds`, decided under the channel's lock.
 - `welcome` and `welcome_title` are community configuration. Each is
   accepted on the current landing channel, or with `landing` in the same
   event, and moves with the designation. Each is a partial update: an
@@ -527,7 +540,7 @@ Refusals (`accepted: false`):
 | Title with a bidirectional control character | `invalid: welcome title must not contain bidirectional control characters` |
 | Title over 120 characters | `invalid: welcome title is too long (max 120 characters)` |
 | Title with any control character (`\n` and `\t` included) or U+2028/U+2029 | `invalid: welcome title must be a single line without control characters` |
-| Ineligible target channel | `invalid: landing requires an open, unarchived channel without a ttl` |
+| Ineligible target channel | `invalid: landing requires an open, unarchived channel without a ttl or admin_adds` |
 | `welcome` or `welcome_title` on another channel without `landing` | `invalid: welcome and welcome_title can only be set on the landing channel` |
 | A protected operation (below) | `invalid: this is the community's landing channel; make another channel the landing channel first` |
 
@@ -535,9 +548,9 @@ An `error: …` message means the outcome is uncertain: read back before
 retrying.
 
 **Protections.** While a channel is the landing channel, the relay refuses
-to archive it, make it private, give it a TTL (kind:9002 `archived`,
-`visibility` or `ttl`) or delete it (kind:9008), with the protected-operation
-message. Renames, `about`, `topic`, `purpose`, labels, `unlisted`,
+to archive it, make it private, give it a TTL, turn on `admin_adds`
+(kind:9002 `archived`, `visibility`, `ttl` or `admin_adds`) or delete it
+(kind:9008), with the protected-operation message. Renames, `about`, `topic`, `purpose`, labels, `unlisted`,
 `join_role`, `auto_join`, and member adds, removals and moderation stay
 allowed.
 

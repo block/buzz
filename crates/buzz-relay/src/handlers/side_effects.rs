@@ -3251,17 +3251,6 @@ async fn handle_delete_group(
 #[error("{0}")]
 pub(crate) struct SelfJoinRefused(&'static str);
 
-/// True when `error` is a self-join the channel's state or the person's
-/// standing refuses (a ban, a private, archived or missing channel), as
-/// opposed to a failure that a retry could get past.
-pub(crate) fn is_self_join_refusal(error: &anyhow::Error) -> bool {
-    error.is::<SelfJoinRefused>()
-        || matches!(
-            error.downcast_ref::<buzz_db::DbError>(),
-            Some(buzz_db::DbError::AccessDenied(_) | buzz_db::DbError::ChannelNotFound(_))
-        )
-}
-
 /// What [`join_channel_as_self`] did for the member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SelfJoinOutcome {
@@ -3520,7 +3509,14 @@ async fn finish_default_channel_joins(
             },
             None => None,
         };
-        if !super::landing::join_landing_on_roster_admission(tenant, state, &pubkey).await {
+        if !super::landing::join_landing_on_roster_admission(
+            tenant,
+            state,
+            &pubkey,
+            admission.token,
+        )
+        .await
+        {
             anyhow::bail!(
                 "landing membership write failed; default channels wait for the next admission"
             );

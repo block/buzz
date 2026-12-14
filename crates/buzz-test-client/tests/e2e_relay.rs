@@ -529,7 +529,8 @@ fn text_tag(tags: &[Vec<String>], name: &str) -> Option<String> {
 }
 
 /// The landing channel journey on the shared relay. A fresh person's AUTH
-/// joins them to the advertised landing channel, whose kind:39000 carries
+/// joins them to the advertised landing channel (designated first when the
+/// community has none), whose kind:39000 carries
 /// `["landing"]`. A relay owner moves the designation with the client's
 /// full-state kind:9002 (twice: it is idempotent), carrying a Markdown
 /// welcome and a title; NIP-11 and both channels' kind:39000 follow. The
@@ -546,6 +547,16 @@ async fn test_landing_channel_journey() {
     let url = relay_url();
     let owner = Keys::generate();
     seed_relay_owner(&owner).await;
+    // A community that already had streams when it was first checked keeps
+    // no landing channel, so the owner designates one for the journey.
+    if advertised_landing_channel().await.0.is_none() {
+        let landing = create_test_channel(&owner).await;
+        assert_eq!(
+            set_landing_ws(&url, &landing, &owner, "", "").await,
+            (true, String::new()),
+            "designate a landing channel"
+        );
+    }
 
     let person = Keys::generate();
     let person_hex = person.public_key().to_hex();

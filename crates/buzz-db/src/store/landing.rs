@@ -26,8 +26,10 @@ pub const LANDING_PROTECTED: &str =
     "this is the community's landing channel; make another channel the landing channel first";
 
 /// Refusal for designating a channel that is not an open, unarchived stream
-/// without a TTL, judged on the state the request leaves behind.
-pub const LANDING_INELIGIBLE: &str = "landing requires an open, unarchived channel without a ttl";
+/// without a TTL or `admin_adds`, judged on the state the request leaves
+/// behind.
+pub const LANDING_INELIGIBLE: &str =
+    "landing requires an open, unarchived channel without a ttl or admin_adds";
 
 /// Refusal for a welcome message or title sent to a channel that is not, and
 /// does not become, the landing channel.
@@ -42,7 +44,8 @@ pub const WELCOME_MAX_CHARS: usize = 4000;
 /// The longest welcome title, in Unicode scalar values.
 pub const WELCOME_TITLE_MAX_CHARS: usize = 120;
 
-/// The name of the landing channel the relay adopts or creates.
+/// The name of the channel the relay adopts first, and creates as the
+/// landing channel of a community with no eligible channel.
 pub const LANDING_CHANNEL_NAME: &str = "general";
 
 /// A community's landing designation and custom welcome message.
@@ -199,6 +202,9 @@ pub enum LandingAdoption {
     ExistingIneligible(Uuid),
     /// An eligible channel named `general` became the landing channel.
     Reused(Uuid),
+    /// With no eligible `general`, the oldest eligible default (`auto_join`)
+    /// channel became the landing channel.
+    AdoptedDefault(Uuid),
     /// The relay created `general`, owned by `steward`, as the landing
     /// channel.
     Created {
@@ -207,11 +213,20 @@ pub enum LandingAdoption {
         /// Its owner: the community's earliest owner, else earliest admin.
         steward: [u8; 32],
     },
-    /// No eligible `general` exists and the community has no owner or admin
-    /// to own a new one. The designation stays empty.
+    /// The community has eligible channels but none to adopt, so this call
+    /// left it without a landing channel and recorded that; later calls
+    /// return [`Self::Undesignated`].
+    LeftUndesignated,
+    /// An earlier call left the community without a landing channel
+    /// ([`Self::LeftUndesignated`]) and no owner or admin has designated one
+    /// since.
+    Undesignated,
+    /// The community has no eligible channel and no owner or admin to own a
+    /// new `general`. The designation stays empty.
     SkippedNoSteward,
-    /// No eligible `general` exists and the name is held by a listed channel
-    /// that cannot be the landing channel (archived, a forum, or with a TTL).
+    /// The community has no eligible channel and the name `general` is held
+    /// by a listed channel that cannot be the landing channel (archived, a
+    /// forum, with a TTL or with `admin_adds`).
     SkippedNameTaken,
 }
 
@@ -219,20 +234,28 @@ impl LandingAdoption {
     /// The landing channel after the call, if any.
     pub fn channel_id(&self) -> Option<Uuid> {
         match *self {
-            Self::Existing(id) | Self::ExistingIneligible(id) | Self::Reused(id) => Some(id),
+            Self::Existing(id)
+            | Self::ExistingIneligible(id)
+            | Self::Reused(id)
+            | Self::AdoptedDefault(id) => Some(id),
             Self::Created { channel_id, .. } => Some(channel_id),
-            Self::SkippedNoSteward | Self::SkippedNameTaken => None,
+            Self::LeftUndesignated
+            | Self::Undesignated
+            | Self::SkippedNoSteward
+            | Self::SkippedNameTaken => None,
         }
     }
 
     /// The `outcome` label of `buzz_landing_adoption_total`, or `None` when
-    /// a designation already existed.
+    /// an earlier call already settled the designation.
     pub fn outcome(&self) -> Option<&'static str> {
         match self {
-            Self::Existing(_) => None,
+            Self::Existing(_) | Self::Undesignated => None,
             Self::ExistingIneligible(_) => Some("existing_ineligible"),
             Self::Reused(_) => Some("reused"),
+            Self::AdoptedDefault(_) => Some("adopted_default"),
             Self::Created { .. } => Some("created"),
+            Self::LeftUndesignated => Some("left_undesignated"),
             Self::SkippedNoSteward => Some("skipped_no_steward"),
             Self::SkippedNameTaken => Some("skipped_name_taken"),
         }
@@ -326,38 +349,52 @@ pub(crate) async fn refuse_if_landing(tx: &mut CommunityTx, channel_id: Uuid) ->
     Ok(())
 }
 
-/// SQL that is true for a channel that may be the landing channel.
+/// SQL that is true for a channel that may be the landing channel: one
+/// anyone can join on their own and that stays.
 const ELIGIBLE_SQL: &str = "channel_type = 'stream' AND visibility = 'open' \
-     AND archived_at IS NULL AND deleted_at IS NULL AND ttl_seconds IS NULL";
+     AND archived_at IS NULL AND deleted_at IS NULL AND ttl_seconds IS NULL \
+     AND NOT admin_adds";
 
 /// See [`Db::ensure_landing_channel`].
 async fn ensure_landing_channel(
     pool: &PgPool,
     community_id: CommunityId,
 ) -> Result<LandingAdoption> {
-    let current: Option<(Uuid, bool)> = {
+    let current: Option<(Option<Uuid>, bool, bool)> = {
         let mut connection = crate::observability::acquire_writer(
             pool,
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
-        // The designation and, in the same read, whether it is still eligible.
+        // The designation, whether it is still eligible, and whether the
+        // relay already decided to leave the community without one.
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT c.landing_channel_id, EXISTS (SELECT 1 FROM channels \
-             WHERE community_id = c.id AND id = c.landing_channel_id AND {ELIGIBLE_SQL}) \
-             FROM communities c WHERE c.id = $1 AND c.landing_channel_id IS NOT NULL"
+             WHERE community_id = c.id AND id = c.landing_channel_id AND {ELIGIBLE_SQL}), \
+             c.landing_settled_at IS NOT NULL \
+             FROM communities c WHERE c.id = $1"
         )))
         .bind(community_id.as_uuid())
         .fetch_optional(&mut *connection)
         .await?
     };
     match current {
-        Some((channel_id, true)) => return Ok(LandingAdoption::Existing(channel_id)),
-        Some((channel_id, false)) => return Ok(LandingAdoption::ExistingIneligible(channel_id)),
-        None => {}
+        Some((Some(channel_id), true, _)) => return Ok(LandingAdoption::Existing(channel_id)),
+        Some((Some(channel_id), false, _)) => {
+            return Ok(LandingAdoption::ExistingIneligible(channel_id))
+        }
+        Some((None, _, true)) => return Ok(LandingAdoption::Undesignated),
+        Some((None, _, false)) | None => {}
     }
-    if let Some(adopted) = adopt_general(pool, community_id).await? {
+    if let Some(adopted) = adopt(pool, community_id).await? {
         return Ok(adopted);
+    }
+    // Channels people already use, none of them `general` or a default
+    // channel: a new `general` would be an empty room nobody is in, so the
+    // community keeps no landing channel until an owner or admin picks one.
+    if has_eligible_channel(pool, community_id).await? {
+        settle_undesignated(pool, community_id).await?;
+        return Ok(LandingAdoption::LeftUndesignated);
     }
     let Some(steward) = steward(pool, community_id).await? else {
         return Ok(LandingAdoption::SkippedNoSteward);
@@ -367,18 +404,55 @@ async fn ensure_landing_channel(
     // such a community is then one read, not a write transaction that
     // `idx_channels_listed_name` rolls back. An eligible holder is left to
     // `create_general`: one that a concurrent ensure created and designated
-    // since `adopt_general` read is found by its locked designation re-check.
+    // since `adopt` read is found by its locked designation re-check.
     if general_name_held_by_ineligible(pool, community_id).await? {
         return Ok(LandingAdoption::SkippedNameTaken);
     }
     match create_general(pool, community_id, steward).await {
         // A concurrent creator, or a rename, took the name since the read:
         // adopt its channel if it is eligible.
-        Err(DbError::ChannelNameTaken(_)) => Ok(adopt_general(pool, community_id)
+        Err(DbError::ChannelNameTaken(_)) => Ok(adopt(pool, community_id)
             .await?
             .unwrap_or(LandingAdoption::SkippedNameTaken)),
         created => created,
     }
+}
+
+/// Whether the community has any channel that could be the landing channel.
+async fn has_eligible_channel(pool: &PgPool, community_id: CommunityId) -> Result<bool> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM channels WHERE community_id = $1 AND {ELIGIBLE_SQL})"
+    )))
+    .bind(community_id.as_uuid())
+    .fetch_one(&mut *connection)
+    .await?)
+}
+
+/// Records that the relay left the community without a landing channel, so
+/// later calls skip the adoption reads. A designation committed meanwhile
+/// wins: the record is read only while the designation is empty, and nothing
+/// empties a designation.
+async fn settle_undesignated(pool: &PgPool, community_id: CommunityId) -> Result<()> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE communities SET landing_settled_at = now() \
+         WHERE id = $1 AND landing_settled_at IS NULL",
+    )
+    .bind(community_id.as_uuid())
+    .execute(tx.conn())
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Whether a listed channel that cannot be the landing channel holds the
@@ -404,67 +478,80 @@ async fn general_name_held_by_ineligible(pool: &PgPool, community_id: CommunityI
     Ok(held)
 }
 
-/// Designates the oldest eligible `general`, preferring a listed one.
-/// `None` when there is none.
-async fn adopt_general(
-    pool: &PgPool,
-    community_id: CommunityId,
-) -> Result<Option<LandingAdoption>> {
-    let candidate: Option<Uuid> = {
-        let mut connection = crate::observability::acquire_writer(
+/// Designates the oldest eligible `general`, else the oldest eligible
+/// default (`auto_join`) channel, a listed one before an unlisted one in
+/// each. `None` when there is none.
+///
+/// A candidate that stops qualifying between the read and its row lock is
+/// passed over and the next one tried, so a race never leaves the community
+/// undesignated while another candidate qualifies.
+async fn adopt(pool: &PgPool, community_id: CommunityId) -> Result<Option<LandingAdoption>> {
+    let mut passed_over: Vec<Uuid> = Vec::new();
+    loop {
+        let candidate: Option<Uuid> = {
+            let mut connection = crate::observability::acquire_writer(
+                pool,
+                crate::observability::WriterOperation::EventWrite,
+            )
+            .await?;
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT id FROM channels WHERE community_id = $1 AND {ELIGIBLE_SQL} \
+                 AND (lower(name) = $2 OR auto_join) AND id <> ALL($3) \
+                 ORDER BY lower(name) = $2 DESC, unlisted ASC, created_at ASC, id ASC LIMIT 1"
+            )))
+            .bind(community_id.as_uuid())
+            .bind(LANDING_CHANNEL_NAME)
+            .bind(&passed_over)
+            .fetch_optional(&mut *connection)
+            .await?
+        };
+        let Some(candidate) = candidate else {
+            return Ok(None);
+        };
+        passed_over.push(candidate);
+
+        let mut tx = crate::begin_community_write_transaction(
             pool,
+            community_id,
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT id FROM channels WHERE community_id = $1 AND lower(name) = $2 \
-             AND {ELIGIBLE_SQL} ORDER BY unlisted ASC, created_at ASC, id ASC LIMIT 1"
+        let mut locked = match crate::channel::lock_channel_for_settings_write(
+            &mut tx,
+            candidate,
+            &ChannelUpdate::default(),
+        )
+        .await
+        {
+            Ok(locked) => locked,
+            Err(DbError::ChannelNotFound(_)) => continue,
+            Err(error) => return Err(error),
+        };
+        // Under the row lock: still eligible, and still `general` or a
+        // default channel. `Some(true)` for `general`.
+        let general: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT lower(name) = $3 FROM channels WHERE community_id = $1 AND id = $2 \
+             AND (lower(name) = $3 OR auto_join) AND {ELIGIBLE_SQL}"
         )))
         .bind(community_id.as_uuid())
+        .bind(candidate)
         .bind(LANDING_CHANNEL_NAME)
-        .fetch_optional(&mut *connection)
-        .await?
-    };
-    let Some(candidate) = candidate else {
-        return Ok(None);
-    };
-
-    let mut tx = crate::begin_community_write_transaction(
-        pool,
-        community_id,
-        crate::observability::WriterOperation::EventWrite,
-    )
-    .await?;
-    let mut locked = match crate::channel::lock_channel_for_settings_write(
-        &mut tx,
-        candidate,
-        &ChannelUpdate::default(),
-    )
-    .await
-    {
-        Ok(locked) => locked,
-        Err(DbError::ChannelNotFound(_)) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    // Under the row lock: still eligible, and still named `general`.
-    let eligible: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT EXISTS (SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 \
-         AND lower(name) = $3 AND {ELIGIBLE_SQL})"
-    )))
-    .bind(community_id.as_uuid())
-    .bind(candidate)
-    .bind(LANDING_CHANNEL_NAME)
-    .fetch_one(locked.tx().conn())
-    .await?;
-    if !eligible {
-        return Ok(None);
+        .fetch_optional(locked.tx().conn())
+        .await?;
+        let Some(general) = general else {
+            continue;
+        };
+        if let Some(existing) = lock_designation(locked.tx()).await? {
+            return Ok(Some(LandingAdoption::Existing(existing)));
+        }
+        set_designation(locked.tx(), candidate).await?;
+        tx.commit().await?;
+        return Ok(Some(if general {
+            LandingAdoption::Reused(candidate)
+        } else {
+            LandingAdoption::AdoptedDefault(candidate)
+        }));
     }
-    if let Some(existing) = lock_designation(locked.tx()).await? {
-        return Ok(Some(LandingAdoption::Existing(existing)));
-    }
-    set_designation(locked.tx(), candidate).await?;
-    tx.commit().await?;
-    Ok(Some(LandingAdoption::Reused(candidate)))
 }
 
 /// The community's earliest owner, else its earliest admin.
@@ -557,25 +644,39 @@ impl Db {
         read_landing(&mut connection, community_id).await
     }
 
-    /// Makes sure the community has a landing channel and returns what it
-    /// found or did. Idempotent; costs one primary-key read once a channel
-    /// is designated.
+    /// Makes sure the community has a landing channel when it should, and
+    /// returns what it found or did. Idempotent; costs one primary-key read
+    /// once the designation is settled.
     ///
-    /// With no designation, the oldest eligible (open, unarchived stream
-    /// without a TTL) channel named `general` is adopted, a listed one before
-    /// an unlisted one. With none, a listed, open `general` is created, owned
-    /// by the community's earliest owner, else earliest admin
+    /// With no designation, the relay adopts the oldest eligible (open,
+    /// unarchived stream without a TTL or `admin_adds`) channel named
+    /// `general`, else the oldest eligible default (`auto_join`) channel, a
+    /// listed one before an unlisted one in each
+    /// ([`LandingAdoption::Reused`], [`LandingAdoption::AdoptedDefault`]).
+    ///
+    /// With nothing to adopt, it creates `general` only in a community with
+    /// no eligible channel at all, such as a new one: a listed, open stream
+    /// owned by the community's earliest owner, else earliest admin
     /// ([`LandingAdoption::SkippedNoSteward`] when there is neither). If the
     /// name is held by a listed channel that cannot be adopted (an archived
-    /// `general`, a forum, or one with a TTL), nothing is created
-    /// ([`LandingAdoption::SkippedNameTaken`]). A private or unlisted
+    /// `general`, a forum, or one with a TTL or `admin_adds`), nothing is
+    /// created ([`LandingAdoption::SkippedNameTaken`]). A private or unlisted
     /// `general` does not hold the name, and a private one is never adopted.
+    ///
+    /// A community that has eligible channels but none to adopt is left
+    /// without a landing channel, so the relay never adds an empty `general`
+    /// beside the channels its members already use. That decision is
+    /// recorded ([`LandingAdoption::LeftUndesignated`]), and later calls
+    /// return [`LandingAdoption::Undesignated`] without reading channels; an
+    /// owner or admin can still designate one with kind:9002 `landing`.
     ///
     /// A designated channel that is no longer eligible is reported
     /// ([`LandingAdoption::ExistingIneligible`]) and left designated.
     ///
-    /// A NULL designation is the retry record: every call that finds one
-    /// tries again.
+    /// Otherwise a NULL designation is the retry record: a skipped call is
+    /// tried again by the next one.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "ensure_landing_channel", system = "postgresql")]
     pub async fn ensure_landing_channel(&self, scope: Scope) -> Result<LandingAdoption> {
         ensure_landing_channel(&self.pool, scope.home_key()?).await
@@ -1276,6 +1377,8 @@ mod postgres_tests {
         unlisted: bool,
         archived: bool,
         ttl_seconds: Option<i32>,
+        auto_join: bool,
+        admin_adds: bool,
     }
 
     const fn general() -> Seed {
@@ -1286,6 +1389,17 @@ mod postgres_tests {
             unlisted: false,
             archived: false,
             ttl_seconds: None,
+            auto_join: false,
+            admin_adds: false,
+        }
+    }
+
+    /// An open stream named `name`, flagged as a default channel.
+    const fn default_channel(name: &'static str) -> Seed {
+        Seed {
+            name,
+            auto_join: true,
+            ..general()
         }
     }
 
@@ -1294,8 +1408,12 @@ mod postgres_tests {
 
     #[derive(Debug, Clone, Copy)]
     enum Expect {
-        /// The seed at this index is adopted.
+        /// The `general` seed at this index is adopted.
         Reused(usize),
+        /// The default-channel seed at this index is adopted.
+        AdoptedDefault(usize),
+        /// Nothing is adopted or created, and that is recorded.
+        LeftUndesignated,
         /// A new `general` is created, owned by the relay member at this
         /// index.
         Created(usize),
@@ -1303,9 +1421,20 @@ mod postgres_tests {
         NameTaken,
     }
 
-    /// `ensure_landing_channel`'s rules: which `general` is adopted, when
-    /// one is created and by whom it is owned, and when nothing is done.
-    /// A second call returns the same designation.
+    /// `ensure_landing_channel`'s rules: which `general` or default channel
+    /// is adopted, when `general` is created and by whom it is owned, when a
+    /// community is left undesignated, and when nothing is done. A second
+    /// call returns the same designation, the recorded undesignated outcome,
+    /// or retries a skip.
+    ///
+    /// Mutations: create `general` whenever nothing is adopted → "an
+    /// eligible channel that is neither" creates one → RED; drop `auto_join`
+    /// from the candidate predicate → the default-channel rows are left
+    /// undesignated → RED; order defaults before `general` → "general before
+    /// an older default channel" → RED; skip `settle_undesignated` → the
+    /// second call reads channels again and returns `LeftUndesignated` →
+    /// RED; drop `NOT admin_adds` from the eligibility predicate → "an
+    /// admin_adds stream does not count" is left undesignated → RED.
     ///
     /// Mutations: drop `unlisted ASC` from the candidate order → "listed
     /// before an older unlisted" adopts the unlisted one → RED; adopt
@@ -1388,9 +1517,115 @@ mod postgres_tests {
                 Expect::Created(0),
             ),
             (
-                "other channels do not count",
+                "a default channel is adopted without a general",
+                vec![default_channel("lobby")],
+                owner(),
+                Expect::AdoptedDefault(0),
+            ),
+            (
+                "general before an older default channel",
+                vec![default_channel("lobby"), general()],
+                owner(),
+                Expect::Reused(1),
+            ),
+            (
+                "the oldest default channel",
+                vec![default_channel("lobby"), default_channel("news")],
+                owner(),
+                Expect::AdoptedDefault(0),
+            ),
+            (
+                "a listed default channel before an older unlisted one",
+                vec![
+                    Seed {
+                        unlisted: true,
+                        ..default_channel("lobby")
+                    },
+                    default_channel("news"),
+                ],
+                owner(),
+                Expect::AdoptedDefault(1),
+            ),
+            (
+                "an archived default channel is not adopted",
+                vec![
+                    Seed {
+                        archived: true,
+                        ..default_channel("lobby")
+                    },
+                    Seed {
+                        name: "random",
+                        ..general()
+                    },
+                ],
+                owner(),
+                Expect::LeftUndesignated,
+            ),
+            (
+                "an eligible channel that is neither general nor a default",
                 vec![Seed {
                     name: "random",
+                    ..general()
+                }],
+                owner(),
+                Expect::LeftUndesignated,
+            ),
+            (
+                "an unlisted eligible channel counts too",
+                vec![Seed {
+                    name: "random",
+                    unlisted: true,
+                    ..general()
+                }],
+                owner(),
+                Expect::LeftUndesignated,
+            ),
+            (
+                "an archived general beside an eligible channel",
+                vec![
+                    Seed {
+                        archived: true,
+                        ..general()
+                    },
+                    Seed {
+                        name: "random",
+                        ..general()
+                    },
+                ],
+                owner(),
+                Expect::LeftUndesignated,
+            ),
+            (
+                "an eligible channel is left undesignated without a steward",
+                vec![Seed {
+                    name: "random",
+                    ..general()
+                }],
+                vec![],
+                Expect::LeftUndesignated,
+            ),
+            (
+                "a private or forum channel does not count",
+                vec![
+                    Seed {
+                        name: "secret",
+                        visibility: ChannelVisibility::Private,
+                        ..general()
+                    },
+                    Seed {
+                        name: "ideas",
+                        channel_type: ChannelType::Forum,
+                        ..general()
+                    },
+                ],
+                owner(),
+                Expect::Created(0),
+            ),
+            (
+                "an admin_adds stream does not count",
+                vec![Seed {
+                    name: "staff",
+                    admin_adds: true,
                     ..general()
                 }],
                 owner(),
@@ -1437,17 +1672,19 @@ mod postgres_tests {
                     seed.ttl_seconds,
                 )
                 .await;
-                if seed.unlisted {
+                if seed.unlisted || seed.auto_join || seed.admin_adds {
                     db.update_channel(
                         Scope::Channel(community, id),
                         ChannelUpdate {
-                            unlisted: Some(true),
+                            unlisted: seed.unlisted.then_some(true),
+                            auto_join: seed.auto_join.then_some(true),
+                            admin_adds: seed.admin_adds.then_some(true),
                             ..Default::default()
                         },
                         &key(),
                     )
                     .await
-                    .expect("unlist seed");
+                    .expect("flag seed");
                 }
                 if seed.archived {
                     db.archive_channel(Scope::Channel(community, id))
@@ -1461,19 +1698,22 @@ mod postgres_tests {
                 stewards.push(relay_member(&db, community, role, seconds_ago).await);
             }
 
-            assert_eq!(
-                general_name_held_by_ineligible(db.pool(), community)
-                    .await
-                    .expect("name read"),
-                matches!(expect, Expect::NameTaken),
-                "{label}: only a channel that cannot be adopted holds the name"
-            );
+            if !matches!(expect, Expect::LeftUndesignated) {
+                assert_eq!(
+                    general_name_held_by_ineligible(db.pool(), community)
+                        .await
+                        .expect("name read"),
+                    matches!(expect, Expect::NameTaken),
+                    "{label}: only a channel that cannot be adopted holds the name"
+                );
+            }
             let adoption = db
                 .ensure_landing_channel(Scope::Home(community))
                 .await
                 .unwrap_or_else(|e| panic!("{label}: {e:?}"));
             match (expect, adoption) {
-                (Expect::Reused(index), LandingAdoption::Reused(id)) => {
+                (Expect::Reused(index), LandingAdoption::Reused(id))
+                | (Expect::AdoptedDefault(index), LandingAdoption::AdoptedDefault(id)) => {
                     assert_eq!(id, seeded[index], "{label}")
                 }
                 (
@@ -1507,7 +1747,8 @@ mod postgres_tests {
                     );
                 }
                 (Expect::NoSteward, LandingAdoption::SkippedNoSteward)
-                | (Expect::NameTaken, LandingAdoption::SkippedNameTaken) => {}
+                | (Expect::NameTaken, LandingAdoption::SkippedNameTaken)
+                | (Expect::LeftUndesignated, LandingAdoption::LeftUndesignated) => {}
                 (expect, got) => panic!("{label}: expected {expect:?}, got {got:?}"),
             }
 
@@ -1517,15 +1758,29 @@ mod postgres_tests {
                 .expect("landing")
                 .channel_id;
             assert_eq!(designated, adoption.channel_id(), "{label}");
-            if let Some(id) = designated {
-                assert_eq!(
-                    db.ensure_landing_channel(Scope::Home(community))
-                        .await
-                        .expect("again"),
-                    LandingAdoption::Existing(id),
-                    "{label}: a second call keeps it"
-                );
-            }
+            let again = db
+                .ensure_landing_channel(Scope::Home(community))
+                .await
+                .expect("again");
+            let expected_again = match (designated, adoption) {
+                (Some(id), _) => LandingAdoption::Existing(id),
+                (None, LandingAdoption::LeftUndesignated) => LandingAdoption::Undesignated,
+                // A skip is not recorded, so the next call tries again.
+                (None, skipped) => skipped,
+            };
+            assert_eq!(again, expected_again, "{label}: a second call");
+            let channels: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM channels WHERE community_id = $1")
+                    .bind(community.as_uuid())
+                    .fetch_one(db.pool())
+                    .await
+                    .expect("count channels");
+            let created = usize::from(matches!(adoption, LandingAdoption::Created { .. }));
+            assert_eq!(
+                channels as usize,
+                seeded.len() + created,
+                "{label}: only a created general is new"
+            );
             for (seed, id) in seeds.iter().zip(&seeded) {
                 let after = db
                     .get_channel(Scope::Channel(community, *id))

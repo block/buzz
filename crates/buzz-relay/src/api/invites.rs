@@ -1839,6 +1839,13 @@ mod postgres_tests {
             )
             .await
             .expect("seed pending default-channel admission");
+        // As at provisioning, the landing channel exists before any default
+        // channel, so the admission does not adopt one of them.
+        state
+            .db
+            .ensure_landing_channel(Scope::Home(community))
+            .await
+            .expect("landing channel");
         let starter = create_channel(&state, &tenant, &owner, &[]).await;
         edit_channel(&state, &tenant, &owner, starter, &[&["auto_join", "true"]])
             .await
@@ -1935,6 +1942,13 @@ mod postgres_tests {
             .await
             .map(|write| write.outcome)
             .expect("seed owner");
+        // As at provisioning, the landing channel exists before any default
+        // channel, so the admission does not adopt one of them.
+        state
+            .db
+            .ensure_landing_channel(Scope::Home(community))
+            .await
+            .expect("landing channel");
         let first = create_channel(&state, &tenant, &owner, &[]).await;
         let second = create_channel(&state, &tenant, &owner, &[]).await;
         let defaults = [first, second];
