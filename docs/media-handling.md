@@ -62,6 +62,12 @@ time. A request that finds both slots busy gets:
 - **Other variants:** 503 with `Retry-After`. Falling back would fetch the
   large file the variant exists to avoid.
 
+Before storing an upload or building a variant, the relay asks storage whether
+the object is already there. Storage reads retry only transient failures
+(timeouts, rate limiting, server errors), so a missing object answers at once
+and a new upload or first variant read doesn't wait on a retry. Writes and
+deletes aren't retried.
+
 ### Rules for every variant
 
 - **Never upscale.** When the original fits within a variant's long edge, the

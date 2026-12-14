@@ -1103,12 +1103,11 @@ mod tests {
 mod fault_probe {
     //! `run_conformance_probe` against an in-process S3 fake that injects
     //! racer faults at the HTTP boundary, so the responses go through
-    //! rust-s3's real `fail-on-err` mapping and retry before the race phases
-    //! classify them.
+    //! rust-s3's real `fail-on-err` mapping before the race phases classify
+    //! them.
 
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
 
     use axum::extract::State;
     use axum::http::{HeaderMap, Method, StatusCode, Uri};
@@ -1127,24 +1126,22 @@ mod fault_probe {
         /// Every racer PUT once the winner has created the object, leaving
         /// the winner as the only classified observer.
         AllButWinner(u16),
-        /// The first PUT of each burst. Phase-3 racers send identical bytes,
-        /// so the fake can't single one out. rust-s3 retries every non-2xx
-        /// once after 1s, so the faulted slot recurs in the retry burst, and
-        /// the net effect is exactly one racer ending on this status.
-        FirstOfBurst(u16),
+        /// The first racer PUT. Phase-3 racers send identical bytes, so the
+        /// fake picks by arrival order.
+        First(u16),
     }
 
     #[derive(Clone)]
     struct Faults {
         /// `if_match_race` racer indices answered with `if_match_status`.
-        /// Their bodies carry `racer=<i>`, so the fault survives the retry.
+        /// Their bodies carry `racer=<i>`, which is how the fake finds them.
         if_match_racers: Vec<usize>,
         if_match_status: u16,
         /// A non-linearizable backend: a faulted `if_match_race` PUT whose
         /// `If-Match` is already stale is committed anyway before the fault
         /// status goes out. A faulted PUT whose `If-Match` still matches is
-        /// answered without mutating, so rust-s3's retry 1s later is the one
-        /// that lands, after the round's real winner.
+        /// answered without mutating and committed late, right after the
+        /// round's real winner.
         if_match_stale_commit: bool,
         inm: InmFault,
     }
@@ -1154,7 +1151,8 @@ mod fault_probe {
         /// key → (body, ETag)
         objects: HashMap<String, (Bytes, String)>,
         versions: u64,
-        last_inm_put: HashMap<String, Instant>,
+        inm_seen: HashSet<String>,
+        late: Option<(String, Bytes)>,
     }
 
     struct Fake {
@@ -1179,16 +1177,12 @@ mod fault_probe {
                 return hit.then_some(self.faults.if_match_status);
             }
             if key.starts_with("probe/inm-race/") {
-                let now = Instant::now();
-                let new_burst = st
-                    .last_inm_put
-                    .insert(key.to_string(), now)
-                    .is_none_or(|prev| now - prev > Duration::from_millis(500));
+                let first = st.inm_seen.insert(key.to_string());
                 return match self.faults.inm {
                     InmFault::None => None,
                     InmFault::All(code) => Some(code),
                     InmFault::AllButWinner(code) => st.objects.contains_key(key).then_some(code),
-                    InmFault::FirstOfBurst(code) => new_burst.then_some(code),
+                    InmFault::First(code) => first.then_some(code),
                 };
             }
             None
@@ -1198,6 +1192,24 @@ mod fault_probe {
             st.versions += 1;
             let etag = format!("\"v{}\"", st.versions);
             st.objects.insert(key, (body, etag.clone()));
+            etag
+        }
+
+        /// A stale write lands now; one that still matches lands after the
+        /// next winner.
+        fn stale_write(st: &mut Objects, key: String, body: Bytes, stale: bool) {
+            if stale {
+                Self::commit(st, key, body);
+            } else {
+                st.late = Some((key, body));
+            }
+        }
+
+        fn commit_winner(st: &mut Objects, key: String, body: Bytes) -> String {
+            let etag = Self::commit(st, key, body);
+            if let Some((key, body)) = st.late.take() {
+                Self::commit(st, key, body);
+            }
             etag
         }
 
@@ -1223,15 +1235,15 @@ mod fault_probe {
                         _ => false,
                     };
                     if let Some(code) = self.fault(&key, &body, &mut st) {
-                        if self.faults.if_match_stale_commit && precondition_failed {
-                            Self::commit(&mut st, key, body);
+                        if self.faults.if_match_stale_commit {
+                            Self::stale_write(&mut st, key, body, precondition_failed);
                         }
                         return status(code);
                     }
                     if precondition_failed {
                         return status(412);
                     }
-                    let etag = Self::commit(&mut st, key, body);
+                    let etag = Self::commit_winner(&mut st, key, body);
                     ([("etag", etag)], "").into_response()
                 }
                 _ => status(405),
@@ -1322,7 +1334,7 @@ mod fault_probe {
             (
                 "if_none_match_race",
                 Faults {
-                    inm: InmFault::FirstOfBurst(500),
+                    inm: InmFault::First(500),
                     ..clean()
                 },
             ),
@@ -1392,7 +1404,7 @@ mod fault_probe {
         };
         assert_probe_failure(run(if_match).await, "if_match_race", "racer 0");
         let inm = Faults {
-            inm: InmFault::FirstOfBurst(403),
+            inm: InmFault::First(403),
             ..clean()
         };
         assert_probe_failure(run(inm).await, "if_none_match_race", "backend error");

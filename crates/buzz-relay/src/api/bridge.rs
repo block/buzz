@@ -296,7 +296,10 @@ pub(crate) async fn enforce_http_admission(
     tenant: &TenantContext,
     pubkey: &nostr::PublicKey,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    let limit = state.auth.config().rate_limits.human_api_calls_per_min;
+    let limit = state.feature_flags.for_community(
+        &crate::settings::HUMAN_API_CALLS_PER_MIN,
+        tenant.community(),
+    );
     match crate::admission::check_principal(
         state.admission_rate_limiter.as_ref(),
         tenant,
@@ -2208,10 +2211,11 @@ async fn query_member_events(
                     .db
                     .query_feed_activity_routed(
                         // The feed also reads rows with no channel. The SQL binds
-                        // this list, but HOME_CHANNEL_ID matches no row: the
-                        // filter always ORs in `channel_id IS NULL`, and no
-                        // channel can have the zero id. Revisit this if
-                        // channel-less rows ever store HOME_CHANNEL_ID.
+                        // this list and always ORs in the channel-less test (NULL
+                        // or HOME_CHANNEL_ID), so the home id in the list adds
+                        // nothing: no channel can have the zero id, and the rows
+                        // that store it are channel-less rows the filter already
+                        // keeps.
                         Scope::Channels(
                             tenant.community(),
                             accessible_channels
@@ -5358,7 +5362,7 @@ pub(crate) mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -6393,7 +6397,7 @@ pub(crate) mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -6504,7 +6508,7 @@ pub(crate) mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -6550,7 +6554,7 @@ pub(crate) mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -7380,11 +7384,15 @@ pub(crate) mod postgres_tests {
         let host = with_community(&base).await;
 
         let mut quota = (*base).clone();
-        let mut auth_config = quota.config.auth.clone();
-        auth_config.rate_limits.human_api_calls_per_min = 0;
-        quota.auth = Arc::new(buzz_auth::AuthService::new(auth_config));
-        let (status, lines) =
-            signed_query_auth_lines(Arc::new(quota), &host, &Keys::generate()).await;
+        quota.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([(
+            crate::settings::HUMAN_API_CALLS_PER_MIN.key,
+            crate::settings::flags::Value::Int(1),
+        )]));
+        // A limit of one: the first query spends it, the second is refused.
+        let quota = Arc::new(quota);
+        let keys = Keys::generate();
+        signed_query_auth_lines(Arc::clone(&quota), &host, &keys).await;
+        let (status, lines) = signed_query_auth_lines(quota, &host, &keys).await;
         assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
         assert_one_auth_line(&lines, "denied", Some("quota_exceeded"));
 
@@ -9958,7 +9966,7 @@ pub(crate) mod postgres_tests {
                     .ok()?,
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -10198,7 +10206,7 @@ pub(crate) mod postgres_tests {
                     .ok()?,
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -10342,7 +10350,7 @@ pub(crate) mod postgres_tests {
                     .ok()?,
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -10945,7 +10953,7 @@ pub(crate) mod postgres_tests {
             );
             let audit =
                 buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(writer_pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(
                 writer_pool.clone(),
             ));
@@ -11199,7 +11207,7 @@ pub(crate) mod postgres_tests {
             redis_pool,
             buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(writer.clone())),
             pubsub,
-            buzz_auth::AuthService::new(config.auth.clone()),
+            buzz_auth::AuthService::new(),
             buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(search.clone())),
             Arc::new(buzz_workflow::WorkflowEngine::new(
                 db,
