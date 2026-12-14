@@ -34,7 +34,12 @@ channel-role checks with the announcement's legacy protections. The write-only
 repository-owner push shortcut. Unknown protection tokens again have the
 legacy warning-and-skip behavior. Stored grants, floors, rules, evidence,
 secret scanning, atomic lands, and governance read/refusal/land receipts are
-not enforced by this runtime.
+not enforced by this runtime. Newer clients' `buzz gov` and `buzz repos grant`
+commands are refused. Announcement keys and recorded owners regain their legacy
+push authority; an announcement no longer needs to earn push through the new
+channel-only governance rules. The dedicated `search_primary` pool and its metric
+series disappear. An existing `BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE` setting is
+retired and produces a startup warning rather than configuring a pool.
 
 **Private NIP-34 metadata filtering is also rolled back.** Git smart-HTTP reads
 still have their channel gate, but NIP-34 announcements, issues, patches, pull
@@ -52,9 +57,38 @@ closed and drain every governance/legacy writer and in-flight operation before
 changing runtime versions. If governance has served writes, reconcile its
 Postgres authoritative manifests against object-store pointers before restoring
 the legacy object-store commit path; this code does not do that reconciliation.
+There is no supported reconciliation command in this rollback. Deployment must
+wait for an inventory of environments that ran #9873 with live Git writes and a
+per-database comparison of every non-null `git_repo_names.manifest` against the
+repository's object-store pointer. An operator must resolve any mismatch through
+a separately reviewed procedure before writes resume; this document does not
+authorize accepting lost pushes.
+
 Likewise review stored bindings, rules, grants and identity-expiry expectations:
 this runtime will not enforce them as governance did. Do not reopen traffic on
 an unreconciled or privacy-incompatible deployment.
+
+## Before rolling forward again
+
+While rollback relays serve writes, `git_repo_names.manifest` and the stored
+`channel_id` authority pin stop tracking the legacy path. Re-enabling governance
+is not just deploying the newer binary:
+
+- More than 32 legacy pushes beyond the stored manifest, or a fork from it,
+  cannot be adopted by governance's bounded legacy-chain path and can refuse
+  future writes with HTTP 409.
+- Re-announcing a repository under a different channel does not update the old
+  authority pin. Governance gives that stored pin precedence over the
+  announcement, so a later rollout can snap access back to the old channel,
+  restoring its members' access and excluding the new channel's members.
+
+Keep writers drained during a future transition. Inventory manifests, pointer
+chains and announcement/pinned-channel bindings, then use a separately reviewed
+reconciliation procedure and verify the resulting access before re-enabling
+reads or writes. Neither this rollback nor its tests provide that tool or
+approve a roll-forward with stale authority.
+
+## Isolated acceptance checks
 
 On an isolated copy of the intended database:
 

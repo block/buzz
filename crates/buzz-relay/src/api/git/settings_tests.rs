@@ -31,6 +31,99 @@ mod postgres_tests {
     use nostr::{EventBuilder, Keys, Kind, Tag};
     use tower::ServiceExt;
 
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn delegated_repository_owner_with_writer_role_cannot_manage_settings() {
+        use buzz_core::{channel::MemberRole, TenantContext};
+        use buzz_db::Scope;
+
+        let state = enforce_state()
+            .await
+            .expect("isolated Postgres and Redis state");
+        let host = format!("delegated-writer-{}.example", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .expect("community")
+            .id;
+        let admin = Keys::generate();
+        let owner = Keys::generate();
+        let agent = Keys::generate();
+        for keys in [&admin, &owner, &agent] {
+            state
+                .db
+                .ensure_user(Scope::Home(community), keys.public_key().as_bytes())
+                .await
+                .expect("user");
+        }
+        let channel = uuid::Uuid::new_v4();
+        state
+            .db
+            .create_channel_with_id(
+                Scope::Channel(community, channel),
+                "delegated writer settings",
+                buzz_db::channel::ChannelType::Stream,
+                buzz_db::channel::ChannelVisibility::Private,
+                None,
+                admin.public_key().as_bytes(),
+                None,
+            )
+            .await
+            .expect("channel");
+        state
+            .db
+            .add_member(
+                Scope::Channel(community, channel),
+                agent.public_key().as_bytes(),
+                MemberRole::Member,
+                Some(admin.public_key().as_bytes()),
+            )
+            .await
+            .expect("agent member");
+        let repo = EventBuilder::new(Kind::Custom(30617), "")
+            .tags([
+                Tag::identifier("delegated-writer"),
+                Tag::parse(["buzz-channel", &channel.to_string()]).expect("tag"),
+            ])
+            .sign_with_keys(&owner)
+            .expect("announcement");
+        let auth = SettingsAuth {
+            tenant: TenantContext::resolved(community, host),
+            caller: agent.public_key(),
+            delegated_owner: Some(owner.public_key()),
+        };
+        // The delegate has independent readable membership, so only the
+        // delegated owner's write-only role distinguishes refusal from success.
+        for (role, allowed) in [
+            (MemberRole::Member, true),
+            (MemberRole::Writer, false),
+            (MemberRole::Member, true),
+        ] {
+            state
+                .db
+                .add_member(
+                    Scope::Channel(community, channel),
+                    owner.public_key().as_bytes(),
+                    role,
+                    Some(admin.public_key().as_bytes()),
+                )
+                .await
+                .expect("owner role");
+            let result = authorize_management(&state, &auth, &repo).await;
+            if allowed {
+                assert!(result.is_ok(), "readable named owner must manage settings");
+            } else {
+                assert_eq!(
+                    result
+                        .expect_err("writer owner must not delegate management")
+                        .status(),
+                    StatusCode::FORBIDDEN
+                );
+            }
+        }
+    }
+
     struct AlwaysFreshReplayGuard;
 
     impl buzz_auth::Nip98ReplayGuard for AlwaysFreshReplayGuard {

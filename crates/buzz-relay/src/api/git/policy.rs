@@ -360,22 +360,22 @@ pub async fn hook_policy_check(
     };
     // A write-only channel role must not acquire Git authority through the
     // legacy repository-owner shortcut either.
-    if let Some(channel) = channel_id {
-        match state
+    let channel_role = match channel_id {
+        Some(channel) => match state
             .db
             .get_member_role(Scope::Channel(community, channel), &pusher_bytes)
             .await
         {
-            Ok(Some(role)) if role == "writer" => {
-                return (StatusCode::FORBIDDEN, "write-only members cannot push Git")
-                    .into_response();
-            }
-            Ok(_) => {}
+            Ok(role) => role,
             Err(error) => {
-                error!(error = %error, "hook callback: writer role lookup failed");
+                error!(error = %error, "hook callback: role lookup failed");
                 return (StatusCode::FORBIDDEN, "internal error").into_response();
             }
-        }
+        },
+        None => None,
+    };
+    if channel_role.as_deref() == Some("writer") {
+        return (StatusCode::FORBIDDEN, "write-only members cannot push Git").into_response();
     }
     let is_repo_owner = req.pusher_pubkey == repo_owner_hex;
     let is_managed_agent_owner = if is_repo_owner {
@@ -408,28 +408,18 @@ pub async fn hook_policy_check(
                 // the body also repeats the legacy phrase.
                 return (StatusCode::FORBIDDEN, GIT_NO_CHANNEL_BINDING_BODY).into_response();
             }
-            Some(ch_id) => {
-                match state
-                    .db
-                    .get_member_role(Scope::Channel(community, ch_id), &pusher_bytes)
-                    .await
-                {
-                    Ok(Some(role_str)) => match role_str.parse::<MemberRole>() {
-                        Ok(role) => role,
-                        Err(_) => {
-                            error!(role = %role_str, "hook callback: unknown role");
-                            return (StatusCode::FORBIDDEN, "internal error").into_response();
-                        }
-                    },
-                    Ok(None) => {
-                        return (StatusCode::FORBIDDEN, "not a channel member").into_response();
-                    }
-                    Err(e) => {
-                        error!(error = %e, "hook callback: role lookup failed");
+            Some(_) => match channel_role {
+                Some(role_str) => match role_str.parse::<MemberRole>() {
+                    Ok(role) => role,
+                    Err(_) => {
+                        error!(role = %role_str, "hook callback: unknown role");
                         return (StatusCode::FORBIDDEN, "internal error").into_response();
                     }
+                },
+                None => {
+                    return (StatusCode::FORBIDDEN, "not a channel member").into_response();
                 }
-            }
+            },
         }
     };
 

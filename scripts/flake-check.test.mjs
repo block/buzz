@@ -295,7 +295,7 @@ test("Rust files build only the targets they can be part of, merged per package 
     ["crates/buzz-relay/src/api/mod.rs", [["--lib"], ["--bins"]]],
     ["crates/buzz-admin/src/main.rs", [["--bins"]]],
     ["crates/buzz-test-client/tests/e2e_relay.rs", [["--test", "e2e_relay"]]],
-    ["crates/buzz-test-client/tests/e2e_git/owner_boundaries.rs", []],
+    ["crates/buzz-admin/tests/media_backfill/continuation.rs", []],
   ])
     assert.deepEqual(rustTarget(file), flags, file);
   // Two integration tests keep two `--test` flags: `--test codec connection`
@@ -321,12 +321,12 @@ test("Rust files build only the targets they can be part of, merged per package 
   assert.deepEqual(
     args(
       "crates/buzz-test-client/tests/e2e_relay.rs::connects",
-      "crates/buzz-test-client/tests/e2e_git/owner_boundaries.rs::denies",
+      "crates/buzz-admin/tests/media_backfill/continuation.rs::continues",
       "crates/buzz-admin/src/main.rs::tests::parses",
     ),
     [
-      ["-p", "buzz-test-client"],
-      ["-p", "buzz-admin", "--bins"],
+      ["-p", "buzz-test-client", "--test", "e2e_relay"],
+      ["-p", "buzz-admin"],
     ],
   );
   assert.throws(
@@ -417,11 +417,11 @@ test("a helper under tests/ selects the integration binaries that include it", (
       helper,
     ),
   );
-  // The real importer of e2e_git's submodule: the root declaring it by
-  // `#[path]`, not the other suites of its package.
-  const submodule = "crates/buzz-test-client/tests/e2e_git/owner_boundaries.rs";
+  // The real importer of media_backfill's submodule: the root declaring it
+  // by `#[path]`, not the other suites of its package.
+  const submodule = "crates/buzz-admin/tests/media_backfill/continuation.rs";
   assert.deepEqual(rustImporters(submodule), {
-    importers: ["crates/buzz-test-client/tests/e2e_git.rs"],
+    importers: ["crates/buzz-admin/tests/postgres_media_backfill.rs"],
     scanned: true,
   });
   // A binary's root is tests/<stem>.rs or tests/<dir>/main.rs; anything else
