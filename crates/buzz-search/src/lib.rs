@@ -50,7 +50,9 @@ pub mod outbox_metrics;
 /// Which physical index searches read.
 pub mod target;
 
-pub use backend::{BackendSetting, SEARCH_BACKEND_FLAG, SHADOW_SAMPLE_PERCENT_FLAG};
+pub use backend::{
+    validate_search_has_filter, BackendSetting, SEARCH_BACKEND_FLAG, SHADOW_SAMPLE_PERCENT_FLAG,
+};
 pub use buzz_core::CommunityId;
 /// Cancelling abandoned Postgres searches; see [`buzz_db::search::cancel`].
 #[doc(hidden)]
@@ -146,20 +148,34 @@ impl SearchService {
         self
     }
 
-    /// Whether this relay can currently answer `search_has` queries:
+    /// Verify that this relay can currently answer `search_has` queries:
     /// OpenSearch is the active serving backend and the active index
     /// generation supports the `has` field (mapping version 6+).
-    pub async fn supports_search_has(&self) -> bool {
+    ///
+    /// Returns [`SearchError::Unsupported`] when Postgres/shadow or an older
+    /// mapping is serving, and propagates transient registry errors (e.g.
+    /// [`SearchError::Registry`]) so callers can distinguish 400 from 503.
+    pub async fn ensure_search_has_supported(&self) -> Result<(), SearchError> {
         let Some(opensearch) = &self.opensearch else {
-            return false;
+            return Err(SearchError::Unsupported("search_has requires OpenSearch"));
         };
         if !opensearch.is_opensearch_serving() {
-            return false;
+            return Err(SearchError::Unsupported("search_has requires OpenSearch"));
         }
-        match opensearch.target().resolve().await {
-            Ok(index) => index.supports_has(),
-            Err(_) => false,
+        let index = opensearch.target().resolve().await?;
+        if !index.supports_has() {
+            return Err(SearchError::Unsupported(
+                "search_has requires mapping version 6 or newer",
+            ));
         }
+        Ok(())
+    }
+
+    /// Whether this relay can currently answer `search_has` queries (for
+    /// conservative NIP-11 advertisement; transient registry errors yield
+    /// `false`).
+    pub async fn supports_search_has(&self) -> bool {
+        self.ensure_search_has_supported().await.is_ok()
     }
 
     /// Execute a community-scoped message search.
@@ -216,17 +232,12 @@ impl SearchService {
         git_reader: Option<buzz_db::git_visibility::Reader>,
     ) -> Result<SearchResult, SearchError> {
         use backend::{primary, Engine, Route};
-        if !query.has.is_empty() {
-            let Some(opensearch) = &self.opensearch else {
-                return Err(SearchError::Unsupported("search_has requires OpenSearch"));
-            };
-            if let Some(reason) = opensearch.opensearch_unsupported_reason(query) {
-                return Err(SearchError::Unsupported(reason));
-            }
-        }
         let route = match &self.opensearch {
+            None if !query.has.is_empty() => {
+                return Err(SearchError::Unsupported("search_has requires OpenSearch"));
+            }
             None => Route::Postgres,
-            Some(opensearch) => opensearch.route(query),
+            Some(opensearch) => opensearch.route(query)?,
         };
         let postgres = || {
             primary(Engine::Postgres, query, async {
@@ -266,19 +277,14 @@ impl SearchService {
     /// ranking evaluation. It asks the backend that would serve the search,
     /// Postgres while the relay shadows, and records no metrics.
     pub async fn search_scored(&self, query: &SearchQuery) -> Result<ScoredResult, SearchError> {
-        if !query.has.is_empty() {
-            let Some(opensearch) = &self.opensearch else {
+        let target = match &self.opensearch {
+            None if !query.has.is_empty() => {
                 return Err(SearchError::Unsupported("search_has requires OpenSearch"));
-            };
-            if let Some(reason) = opensearch.opensearch_unsupported_reason(query) {
-                return Err(SearchError::Unsupported(reason));
             }
-        }
-        match self
-            .opensearch
-            .as_ref()
-            .and_then(|opensearch| opensearch.serving(query))
-        {
+            None => None,
+            Some(opensearch) => opensearch.serving(query)?,
+        };
+        match target {
             Some(target) => {
                 target
                     .resolve()

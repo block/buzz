@@ -1721,11 +1721,17 @@ pub fn extract_has(content: &str, tags: &serde_json::Value) -> Vec<String> {
                     _ => {}
                 }
             }
-            match mime {
-                Some(m) if m.len() >= 6 && m[..6].eq_ignore_ascii_case("image/") => {
+            match mime.map(str::as_bytes) {
+                Some(m)
+                    if m.get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"image/")) =>
+                {
                     has_image = true;
                 }
-                Some(m) if m.len() >= 6 && m[..6].eq_ignore_ascii_case("video/") => {
+                Some(m)
+                    if m.get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"video/")) =>
+                {
                     has_video = true;
                 }
                 _ => {
@@ -2085,6 +2091,14 @@ mod tests {
             extract_has("attached all three", &mixed),
             vec!["file", "image", "video"]
         );
+
+        // Non-ASCII MIME types where byte 6 falls inside a multi-byte UTF-8
+        // character must not panic and must fall back to `file`.
+        let non_ascii = json!([
+            ["imeta", "url https://cdn.example/a", "m text/é"],
+            ["imeta", "url https://cdn.example/b", "m ééé/bin"],
+        ]);
+        assert_eq!(extract_has("", &non_ascii), vec!["file"]);
     }
 
     #[test]

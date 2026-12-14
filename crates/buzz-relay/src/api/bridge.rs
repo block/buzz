@@ -2092,11 +2092,12 @@ async fn query_member_events(
         extract_search_from(raw, filter)
             .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
     }
-    if any_search_has && !state.search.supports_search_has().await {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "search_has is not supported by the active search backend",
-        ));
+    if any_search_has {
+        state
+            .search
+            .ensure_search_has_supported()
+            .await
+            .map_err(|e| search_read_error("search error", &e))?;
     }
     if raw_filters
         .iter()
@@ -3065,6 +3066,18 @@ async fn handle_bridge_search(
             _ => continue,
         };
 
+        let kinds = filter.kinds.as_ref().and_then(|ks| {
+            if ks.is_empty() {
+                None
+            } else {
+                Some(ks.iter().map(|k| k.as_u16() as i32).collect::<Vec<_>>())
+            }
+        });
+        if !search_has.is_empty() {
+            buzz_search::validate_search_has_filter(kinds.as_deref(), &search_text, search_mode)
+                .map_err(|e| search_read_error("search error", &e))?;
+        }
+
         let limit = buzz_core::filter::clamp_limit(filter.limit, 100, 500);
         if limit == 0 {
             continue;
@@ -3103,13 +3116,6 @@ async fn handle_bridge_search(
                 }
             };
 
-        let kinds = filter.kinds.as_ref().and_then(|ks| {
-            if ks.is_empty() {
-                None
-            } else {
-                Some(ks.iter().map(|k| k.as_u16() as i32).collect::<Vec<_>>())
-            }
-        });
         let authors = filter.authors.as_ref().and_then(|au| {
             if au.is_empty() {
                 None
