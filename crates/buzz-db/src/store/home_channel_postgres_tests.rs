@@ -328,6 +328,7 @@ fn search_query(f: &Fixture, q: &str, channel_scope: ChannelScope) -> SearchQuer
         mode: SearchMode::FullText,
         sort: SearchSort::Relevance,
         from: None,
+        has: Vec::new(),
     }
 }
 
