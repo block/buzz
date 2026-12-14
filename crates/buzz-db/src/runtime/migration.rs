@@ -1586,6 +1586,8 @@ mod postgres_tests {
             "personal_read_frontiers",
             "event_mentions",
             "event_channel_mentions",
+            "user_mentions",
+            "user_mentions_activation",
             "workflow_runs",
             "workflow_approvals",
             "scheduled_workflow_fires",
@@ -2691,7 +2693,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,event_channel_mentions,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
+                "(missing=channel_heads,event_channel_mentions,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2753,7 +2755,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,event_channel_mentions,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=delivery_log,subscriptions)"
+                "(missing=channel_heads,event_channel_mentions,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );
