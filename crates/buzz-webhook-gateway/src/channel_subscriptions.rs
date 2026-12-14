@@ -21,11 +21,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const MEMBERSHIP_COUNT: &str = "membership-count";
 const NOTICES: &str = "membership-notices";
 const CHANNEL_TYPES: [&str; 5] = ["stream", "forum", "dm", "workflow", "system"];
-const MEMBERSHIP_LIMIT: usize = 1_000;
-const MAX_CHANNELS: usize = (buzz_core::relay::MAX_SUBSCRIPTIONS - 1) * CHANNELS_PER_SYNC;
+const MEMBERSHIP_PAGE_SIZE: usize = 1_000;
+const MAX_CHANNELS: usize = (1_024 - 1) * CHANNELS_PER_SYNC; // Reserve one watch for joins and leaves.
 const CHANNELS_PER_SYNC: usize = 250; // NIP-AR allows 256 tag values across all predicates
 const SYNC_TIMEOUT: Duration = Duration::from_secs(20);
 const READY_TIMEOUT: Duration = Duration::from_secs(8);
@@ -431,6 +430,13 @@ async fn initial_sync(
         .await?;
     next_reply(relay, NOTICES, Instant::now() + SYNC_TIMEOUT).await?;
     let channels = discover_channels(relay, &agent_hex).await?;
+    if channels.len() >= MEMBERSHIP_PAGE_SIZE
+        && discover_channels(relay, &agent_hex).await? != channels
+    {
+        return Err(WsClientError::UnexpectedMessage(
+            "channel memberships changed between scans".into(),
+        ));
+    }
 
     let mut rules = RuleSet::default();
     let channel_ids: Vec<_> = channels.iter().collect();
@@ -460,14 +466,17 @@ async fn discover_channels(
     relay: &mut RelaySession,
     agent_hex: &str,
 ) -> Result<BTreeSet<Uuid>, WsClientError> {
-    let filter = json!({"kinds": [39002], "#p": [agent_hex], "#t": CHANNEL_TYPES});
     let mut channels = BTreeSet::new();
     let mut cursor: Option<(Reverse<Timestamp>, EventId)> = None;
     loop {
         let start = channels.len();
-        let id = format!("membership-{}", start / MEMBERSHIP_LIMIT);
-        let mut page = filter.clone();
-        page["limit"] = json!(MEMBERSHIP_LIMIT);
+        let id = Uuid::new_v4().to_string();
+        let mut page = json!({
+            "kinds": [39002],
+            "#p": [agent_hex],
+            "#t": CHANNEL_TYPES,
+            "limit": MEMBERSHIP_PAGE_SIZE,
+        });
         if let Some((Reverse(time), event_id)) = cursor {
             page["until"] = json!(time.as_secs());
             page["before_id"] = json!(event_id);
@@ -478,7 +487,7 @@ async fn discover_channels(
         while let RelayMessage::Event { event, .. } = next_reply(relay, &id, deadline).await? {
             let key = (Reverse(event.created_at), event.id);
             if boundary.is_some_and(|last| key <= last)
-                || channels.len() - start >= MEMBERSHIP_LIMIT
+                || channels.len() - start >= MEMBERSHIP_PAGE_SIZE
             {
                 return Err(WsClientError::UnexpectedMessage(
                     "membership outside the requested page".into(),
@@ -497,20 +506,10 @@ async fn discover_channels(
             cursor = cursor.max(Some(key));
         }
         relay.close(&id).await?;
-        if channels.len() - start < MEMBERSHIP_LIMIT {
-            break;
+        if channels.len() - start < MEMBERSHIP_PAGE_SIZE {
+            return Ok(channels);
         }
     }
-    if channels.len() >= MEMBERSHIP_LIMIT {
-        relay.count(MEMBERSHIP_COUNT, filter).await?;
-        let reply = next_reply(relay, MEMBERSHIP_COUNT, Instant::now() + SYNC_TIMEOUT).await?;
-        if !matches!(reply, RelayMessage::Count { count, .. } if count == channels.len() as u64) {
-            return Err(WsClientError::UnexpectedMessage(
-                "membership count mismatch".into(),
-            ));
-        }
-    }
-    Ok(channels)
 }
 
 async fn next_reply(
@@ -539,11 +538,6 @@ async fn next_reply(
                 return Ok(reply)
             }
             RelayMessage::Eose { subscription_id } if subscription_id == subscription => {
-                return Ok(reply)
-            }
-            RelayMessage::Count {
-                subscription_id, ..
-            } if subscription_id == subscription && subscription == MEMBERSHIP_COUNT => {
                 return Ok(reply)
             }
             RelayMessage::Closed {

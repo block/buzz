@@ -151,33 +151,31 @@ async fn membership_pages_retry_a_missing_roster_before_loading_rules() {
     );
     let peer = async {
         let mut ws = admit(&relay).await;
-        for size in [1_000, 1_001] {
+        for first_size in [1_000, 1_001] {
             let watch = read(&mut ws).await;
             assert_eq!(watch[2]["kinds"], json!([44100, 44101]));
             send(&mut ws, json!(["EOSE", watch[1]])).await;
-            let filter = json!({
-                "kinds": [39002], "#p": [agent],
-                "#t": ["stream", "forum", "dm", "workflow", "system"],
-            });
-            let mut page = filter.clone();
-            page["limit"] = json!(1_000);
-            for batch in [&rosters[..1_000], &rosters[1_000..size]] {
-                let req = read(&mut ws).await;
-                assert_eq!(req, json!(["REQ", req[1], page]));
-                for (event, _) in batch {
-                    ws.feed(Message::text(json!(["EVENT", req[1], event]).to_string()))
-                        .await
-                        .unwrap();
+            for size in [first_size, 1_001] {
+                let mut page = json!({
+                    "kinds": [39002], "#p": [agent],
+                    "#t": ["stream", "forum", "dm", "workflow", "system"],
+                    "limit": 1_000,
+                });
+                for batch in [&rosters[..1_000], &rosters[1_000..size]] {
+                    let req = read(&mut ws).await;
+                    assert_eq!(req, json!(["REQ", req[1], page]));
+                    for (event, _) in batch {
+                        ws.feed(Message::text(json!(["EVENT", req[1], event]).to_string()))
+                            .await
+                            .unwrap();
+                    }
+                    send(&mut ws, json!(["EOSE", req[1]])).await;
+                    assert_eq!(read(&mut ws).await, json!(["CLOSE", req[1]]));
+                    page["until"] = json!(at);
+                    page["before_id"] = json!(rosters[999].0.id);
                 }
-                send(&mut ws, json!(["EOSE", req[1]])).await;
-                assert_eq!(read(&mut ws).await, json!(["CLOSE", req[1]]));
-                page["until"] = json!(at);
-                page["before_id"] = json!(rosters[999].0.id);
             }
-            let count = read(&mut ws).await;
-            assert_eq!(count, json!(["COUNT", count[1], filter]));
-            send(&mut ws, json!(["COUNT", count[1], {"count": 1_001}])).await;
-            if size == 1_000 {
+            if first_size == 1_000 {
                 assert_eq!(read(&mut ws).await, json!(["CLOSE", watch[1]]));
             }
         }

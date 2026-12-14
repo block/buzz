@@ -1,10 +1,7 @@
-//! Relay WebSocket limits and canonical identities shared by runtime components.
+//! Canonical relay identities shared by runtime components.
 
 use thiserror::Error;
 use url::{Host, Url};
-
-/// Maximum simultaneous Nostr subscriptions on one Buzz relay connection.
-pub const MAX_SUBSCRIPTIONS: usize = 1024;
 
 /// Errors returned while canonicalizing a relay URL for runtime identity.
 #[derive(Debug, Error, PartialEq, Eq)]

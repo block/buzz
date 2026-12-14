@@ -515,8 +515,9 @@ under `payload`, for example `payload.result`. The gateway sets `event.type` to
 ## Limits
 
 - **Channel-owned subscriptions** page through 1,000 memberships at a time.
-  Multi-page sync requires relay support for `until`, `before_id` and exact
-  NIP-45 counts. Each live rule watch covers up to 250 channels. A shared
+  When the first page is full, the gateway repeats the scan using the relay's
+  `until` and `before_id` cursors. It retries if the two channel sets differ.
+  Each live rule watch covers up to 250 channels. A shared
   custodian socket has 64 slots, so reserving one for membership changes
   leaves room for up to 15,750 channels when all other slots are available.
 
