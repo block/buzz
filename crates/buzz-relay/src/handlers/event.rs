@@ -1641,6 +1641,27 @@ const MAX_OBSERVER_FRAME_TAGS: usize = 16;
 /// HTTP bodies) in extra tags into fan-out.
 const MAX_OBSERVER_FRAME_BYTES: usize = NIP44_MAX_CONTENT_LEN + 4096;
 
+/// The length of `event`'s serialized JSON, counted without building the
+/// string. An event that fails to serialize counts as `usize::MAX`, so a size
+/// check refuses it.
+fn serialized_len(event: &Event) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    match serde_json::to_writer(&mut counter, event) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
+    }
+}
+
 /// Rejects an observer frame with more tags or serialized bytes than a real
 /// frame needs. Runs before signature verification so an oversized frame
 /// costs no Schnorr check.
@@ -1650,7 +1671,7 @@ fn check_observer_frame_size(event: &Event) -> Result<(), IngestError> {
             "invalid: observer frame has too many tags (max {MAX_OBSERVER_FRAME_TAGS})"
         )));
     }
-    if nostr::JsonUtil::as_json(event).len() > MAX_OBSERVER_FRAME_BYTES {
+    if serialized_len(event) > MAX_OBSERVER_FRAME_BYTES {
         return Err(IngestError::Rejected(format!(
             "invalid: observer frame too large (max {MAX_OBSERVER_FRAME_BYTES} bytes serialized)"
         )));
@@ -1824,7 +1845,7 @@ pub(crate) async fn publish_agent_observer_frame(
     // letting bursty telemetry starve them.
     if observer_frame_rate_limited(state, community, route.agent.to_bytes(), route.direction) {
         return Err(IngestError::Rejected(
-            "rate-limited: observer frame rate exceeded (100/sec per agent)".into(),
+            "rate-limited: observer frame rate exceeded (100/sec per agent); retry in 1s".into(),
         ));
     }
 
@@ -2194,6 +2215,11 @@ mod tests {
     #[test]
     fn observer_frame_cap_admits_the_largest_real_frame() {
         let largest = observer_frame_with("A".repeat(super::NIP44_MAX_CONTENT_LEN), vec![]);
+        assert_eq!(
+            super::serialized_len(&largest),
+            nostr::JsonUtil::as_json(&largest).len(),
+            "the counted length is the serialized length"
+        );
         super::check_observer_frame_size(&largest).expect("a full batch envelope fits");
         let padding = |n| (0..n).map(|i| Tag::parse(["x", &i.to_string()]).expect("x tag"));
         let at_tag_cap = observer_frame_with(

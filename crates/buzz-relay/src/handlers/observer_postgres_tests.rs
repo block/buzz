@@ -185,8 +185,10 @@ impl Fixture {
             .expect("sign frame")
     }
 
-    /// Uses up `limiter`'s budget for this fixture's agent in the current
-    /// one-second window, as 100 earlier frames would.
+    /// Uses up `limiter`'s budget for this fixture's agent, as 100 frames
+    /// would. The window starts 30 s from now (`Instant::duration_since`
+    /// saturates to zero), so a runner that stalls for a second during the
+    /// HTTP round trip still finds the budget spent.
     fn exhaust(&self, control: bool) {
         let limiter = if control {
             &self.state.observer_control_rate_limiter
@@ -195,7 +197,10 @@ impl Fixture {
         };
         limiter.insert(
             (self.tenant.community(), self.agent.public_key().to_bytes()),
-            (100, std::time::Instant::now()),
+            (
+                100,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            ),
         );
     }
 

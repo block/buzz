@@ -1452,7 +1452,8 @@ enum SubmitOutcome {
     },
     /// IngestError::Rejected or IngestError::CanvasConflict — log kind + truncated reason.
     ///
-    /// Generic rejections yield HTTP 400; canvas CAS conflicts yield HTTP 409.
+    /// Generic rejections yield HTTP 400, `rate-limited:` rejections HTTP 429,
+    /// and canvas CAS conflicts HTTP 409.
     /// The logged `status` reflects the actual response status carried in `response`.
     Rejected {
         kind: u32,
