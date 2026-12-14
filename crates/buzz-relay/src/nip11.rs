@@ -190,10 +190,8 @@ pub struct RelayLimitation {
 /// `AuthState::Authenticated`. This is independent of the REST API token
 /// toggle (`config.require_auth_token`).
 fn relay_limitation(max_message_length: usize, advertise_fi: bool) -> RelayLimitation {
-    let max_not_before_delta: u64 = std::env::var("SPROUT_MAX_NOT_BEFORE_DELTA")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(31_536_000); // 1 year default
+    // `nip11_document` advertises the configured value over this default.
+    let max_not_before_delta = crate::process_env::max_not_before_delta(None);
 
     RelayLimitation {
         max_message_length: Some(max_message_length as u64),
@@ -528,6 +526,13 @@ pub(crate) async fn nip11_document(
         admin_api.as_deref(),
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
+    if let Some(limitation) = info.limitation.as_mut() {
+        limitation.max_not_before_delta = Some(
+            state
+                .feature_flags
+                .startup(&crate::settings::MAX_NOT_BEFORE_DELTA),
+        );
+    }
     // `channel_type = group` (NOSTR.md, Groups). A relay without it refuses
     // the type on create; `BUZZ_GROUPS_ENABLED=false` turns creation off.
     if state.config.groups_enabled {
@@ -764,23 +769,34 @@ mod tests {
     }
 
     /// The flags that are on.
-    struct On(&'static [buzz_feature_flags::BooleanFlag]);
+    struct On(&'static [&'static crate::settings::registry::Live<bool>]);
 
-    impl buzz_feature_flags::FlagEvaluator for On {
-        fn evaluate_bool(
+    impl crate::settings::flags::FlagEvaluator for On {
+        fn bool_value(
             &self,
-            flag: buzz_feature_flags::BooleanFlag,
-            _: &buzz_feature_flags::EvaluationContext,
-        ) -> bool {
-            self.0.iter().any(|on| on.key() == flag.key())
+            key: &str,
+            _: &crate::settings::flags::EvaluationContext,
+            _: bool,
+        ) -> Option<bool> {
+            Some(self.0.iter().any(|on| on.key == key))
         }
 
-        fn evaluate_int(
+        fn int_value(
             &self,
-            flag: buzz_feature_flags::IntegerFlag,
-            _: &buzz_feature_flags::EvaluationContext,
-        ) -> i64 {
-            flag.default()
+            _: &str,
+            _: &crate::settings::flags::EvaluationContext,
+            _: i64,
+        ) -> Option<i64> {
+            None
+        }
+
+        fn str_value(
+            &self,
+            _: &str,
+            _: &crate::settings::flags::EvaluationContext,
+            _: &str,
+        ) -> Option<String> {
+            None
         }
     }
 
@@ -841,7 +857,7 @@ mod tests {
             config.relay_private_key = None;
             no_self.config = std::sync::Arc::new(config);
             no_self.feature_flags =
-                std::sync::Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+                std::sync::Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
                     "test",
                     std::sync::Arc::new(On(&[ACCEPTING_FLAG, ENABLED_FLAG])),
                 ));
@@ -857,7 +873,7 @@ mod tests {
             assert!(!extensions.contains(&serde_json::json!("nip-sl")));
         }
 
-        const CASES: [(&[buzz_feature_flags::BooleanFlag], Option<bool>); 4] = [
+        const CASES: [(&[&crate::settings::registry::Live<bool>], Option<bool>); 4] = [
             (&[], None),
             (&[ENABLED_FLAG], Some(false)),
             (&[ACCEPTING_FLAG], Some(true)),
@@ -869,7 +885,7 @@ mod tests {
             config.relay_private_key = Some(state.relay_keypair.secret_key().to_secret_hex());
             state.config = std::sync::Arc::new(config);
             state.feature_flags =
-                std::sync::Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+                std::sync::Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
                     "test",
                     std::sync::Arc::new(On(on)),
                 ));

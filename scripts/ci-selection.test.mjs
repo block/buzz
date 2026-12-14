@@ -406,3 +406,28 @@ test("PR API denial fails path selection instead of reporting no changes", async
     return true;
   });
 });
+
+test("merge queue selects every suite without path filter outputs", () => {
+  assert.match(
+    workflow,
+    /id: filter\n {8}if: github\.event_name != 'merge_group'\n/,
+  );
+  const output = join(scratch, "merge-group-output");
+  writeFileSync(output, "");
+  execFileSync(
+    process.execPath,
+    [new URL("./ci-runtime-selection.mjs", import.meta.url).pathname],
+    {
+      env: {
+        ...process.env,
+        FILTER_OUTPUTS: "{}",
+        GITHUB_EVENT_NAME: "merge_group",
+        GITHUB_OUTPUT: output,
+      },
+    },
+  );
+  assert.equal(
+    readFileSync(output, "utf8"),
+    "rust=true\ngit-gate=true\nweb=true\n",
+  );
+});
