@@ -12,9 +12,9 @@
 //! - [`launchdarkly`]: the LaunchDarkly evaluator.
 //! - [`provider`]: picks the provider from `BUZZ_FEATURE_FLAGS_PROVIDER`.
 //!
-//! Guardrails for live settings: a flag may only choose between equivalent
-//! implementations, tighten an operational limit below a startup ceiling, or
-//! pause background work whose queue is durable. It must never weaken
+//! Guardrails for live settings: a flag may raise or lower an operational
+//! limit (rate limits, concurrency caps), switch a feature such as Send
+//! Later, or pause background work whose queue is durable. It must never weaken
 //! authorization, tenant isolation, ordering or consistency, so access-control
 //! settings stay startup-only, and no safety invariant may depend on the
 //! provider being reachable.
