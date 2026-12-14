@@ -10826,11 +10826,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(deleted.get("agent_grant_admissions"), Some(&1));
     }
 
-    /// Once a community is fenced for deletion, admission refuses its writes
-    /// (and so its outbox rows), claims and backfill skip it, and its rows do
-    /// not count against the backfill bound; the purge
-    /// removes its outbox rows and backfill progress and keeps another
-    /// community's.
     async fn grant_deletion_subjects(
         db: &Db,
         community: CommunityId,
@@ -10867,6 +10862,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         (owner, agent, group)
     }
 
+    /// Once a community is fenced for deletion, admission refuses its writes
+    /// (and so its outbox rows), claims and backfill skip it, and its rows do
+    /// not count against the backfill bound; the purge
+    /// removes its outbox rows and backfill progress and keeps another
+    /// community's.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn search_outbox_is_fenced_and_purged() {

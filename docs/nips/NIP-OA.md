@@ -129,7 +129,8 @@ Publishers SHOULD sign with a `created_at` later than the grant they replace.
 
 ### Retire
 
-To revoke a grant by event, the owner publishes the same `d` with `state` `retired` and an `e` tag naming the id of the grant it retires.
+Retirement is the only way to revoke a grant.
+The owner publishes the same `d` with `state` `retired` and an `e` tag naming the id of the grant it retires.
 Relays MUST refuse a NIP-09 deletion request for kind `30181`, by `e` or by `a`.
 An active grant MUST NOT carry an `e` tag.
 

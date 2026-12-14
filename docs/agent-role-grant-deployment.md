@@ -49,7 +49,9 @@ While it is off:
 
 - **Stop new grants** by unsetting `BUZZ_AGENT_BINDINGS`. Existing grants
   continue to follow the normal placement rules.
-- **Roll back** while grant admission rows exist only with upgraded account and
-  community deletion executors and NIP-FI pruners. Those processes must keep
-  handling the rows during the rollback.
+- **Roll back** with upgraded NIP-FI pruners and account and community deletion
+  executors, or suspend the older ones while grant admission rows exist. An
+  older pruner can delete a disconnect record before the sweep disables the
+  grant. That grant could give placement again when you upgrade. Older
+  deletion executors can leave grant admission rows behind.
 
