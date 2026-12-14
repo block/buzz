@@ -179,7 +179,8 @@ impl SubscriptionScope {
                 .addressed
                 .as_ref()
                 .is_some_and(|access| access.permits(channel_id));
-        let named = route.reaches_channel_scopes() && self.channels.contains(&channel_id);
+        let named =
+            route.reaches_channel_scopes() && self.channels.binary_search(&channel_id).is_ok();
         // Fail closed: a delivery any addressed scope makes is gated.
         (addressed || named).then_some(addressed)
     }

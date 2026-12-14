@@ -150,17 +150,17 @@ fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
         if notice && tag_key_str == NOTICE_CHANNEL_TYPE_TAG {
             continue;
         }
-        let has_match = tag_values.iter().any(|filter_val| {
-            ev.event
-                .tags
-                .iter()
-                .filter(|t| {
-                    t.kind().to_string() == tag_key_str
-                        && !is_workflow_owner_attribution(&ev.event, t)
-                })
-                .filter_map(|t| t.content())
-                .any(|event_val| event_val == filter_val.as_str())
-        });
+        // Walk the event's few tags once and look each value up in the
+        // filter's set: a live subscription can name thousands of channels.
+        let has_match = ev
+            .event
+            .tags
+            .iter()
+            .filter(|t| {
+                t.kind().to_string() == tag_key_str && !is_workflow_owner_attribution(&ev.event, t)
+            })
+            .filter_map(|t| t.content())
+            .any(|event_val| tag_values.contains(event_val));
         // Fallback for #h (channel) filters: some events (reactions kind:7,
         // deletions kind:5) derive their channel from the target event and
         // don't carry an h-tag themselves. Use StoredEvent.channel_id as a
@@ -171,7 +171,7 @@ fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
             if !event_has_h_tags {
                 if let Some(ch_id) = ev.channel_id {
                     let ch_str = ch_id.to_string();
-                    if !tag_values.iter().any(|v| v.as_str() == ch_str) {
+                    if !tag_values.contains(&ch_str) {
                         return false;
                     }
                 } else {
@@ -423,6 +423,23 @@ mod tests {
         );
 
         assert!(filters_match(&[filter], &stored));
+    }
+
+    #[test]
+    fn h_tag_filter_at_the_channel_cap_matches_only_its_channels() {
+        let channels: Vec<String> = (0..2048)
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .collect();
+        let filter = Filter::new().custom_tags(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
+            channels.clone(),
+        );
+        let member = stored_with_tag(Tag::parse(["h", &channels[2047]]).unwrap());
+        let outsider =
+            stored_with_tag(Tag::parse(["h", &uuid::Uuid::new_v4().to_string()]).unwrap());
+
+        assert!(filters_match(std::slice::from_ref(&filter), &member));
+        assert!(!filters_match(&[filter], &outsider));
     }
 
     #[test]
