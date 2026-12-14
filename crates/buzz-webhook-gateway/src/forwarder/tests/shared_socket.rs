@@ -170,13 +170,18 @@ async fn membership_pages_retry_a_missing_roster_before_loading_rules() {
                             .unwrap();
                     }
                     send(&mut ws, json!(["EOSE", req[1]])).await;
-                    assert_eq!(read(&mut ws).await, json!(["CLOSE", req[1]]));
+                    let close = json!(["CLOSE", req[1]]);
+                    if size != first_size && batch.len() == 1 {
+                        // The shared socket can sweep both subscriptions in either order.
+                        let closed = [read(&mut ws).await, read(&mut ws).await];
+                        assert!(closed.contains(&close));
+                        assert!(closed.contains(&json!(["CLOSE", watch[1]])));
+                    } else {
+                        assert_eq!(read(&mut ws).await, close);
+                    }
                     page["until"] = json!(at);
                     page["before_id"] = json!(rosters[999].0.id);
                 }
-            }
-            if first_size == 1_000 {
-                assert_eq!(read(&mut ws).await, json!(["CLOSE", watch[1]]));
             }
         }
         let mut channels: Vec<_> = rosters.iter().map(|(_, channel)| *channel).collect();
