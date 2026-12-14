@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-HMoFaQe5M9Vr2eGJ4swZml5ZFK2xrdI3Hev//d0phWo='; style-src 'unsafe-inline'; frame-src https:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-DbwW5Maq0YRwuT4JHph8bzA4S/hwsi2kY8/MdZMCY9o='; style-src 'unsafe-inline'; frame-src https://www.youtube-nocookie.com">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Embedded content</title>
 <style>
@@ -12,6 +12,8 @@
 <body>
 <script>
   const PARENTS = new Set(['tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost']);
+  // Add a provider by listing its origin here and in the frame-src meta above in a reviewed PR.
+  const ORIGINS = new Set(['https://www.youtube-nocookie.com']);
 
   function destination(src, selfOrigin) {
     if (typeof src !== 'string') return null;
@@ -24,7 +26,8 @@
     if (!/^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?$/i.test(url.origin) ||
         url.protocol !== 'https:' || url.username || url.password || url.origin === selfOrigin ||
         url.hostname.endsWith('.') || url.hostname === 'localhost' || url.hostname.endsWith('.localhost') ||
-        url.hostname.startsWith('127.') || url.hostname === '0.0.0.0') return null;
+        url.hostname.startsWith('127.') || url.hostname === '0.0.0.0' ||
+        !ORIGINS.has(url.origin)) return null;
     return url;
   }
 
