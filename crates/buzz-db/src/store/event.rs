@@ -23,8 +23,8 @@ use crate::{CommunityTx, Db, Scope};
 
 // Compatibility exports preserve the pre-extraction public event-store paths.
 pub use crate::reminder::{
-    claim_due_reminder, claim_due_reminder_with_stamp, query_due_reminders, release_due_reminder,
-    DueReminder,
+    claim_due_reminder_with_stamp, query_due_reminders, release_due_reminder, DueReminder,
+    DueReminderKey,
 };
 
 /// Largest page [`query_events`] will return when [`EventQuery::max_limit`] is
