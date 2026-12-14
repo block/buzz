@@ -388,14 +388,7 @@ docker exec buzz-postgres psql -U buzz -d buzz_gateway \
 ## Channel-owned subscriptions
 
 In `channel_subscriptions` mode, the gateway syncs the current NIP-AR
-artifacts from the posting agent's channels. It watches for membership changes
-and discovers channels in pages of up to 1,000 roster events over the same
-WebSocket. A full page triggers another request, including when the total is
-exactly 1,000. When discovery takes multiple pages, the gateway checks the
-number of distinct channels against the relay's count. If a roster moved past
-the cursor and the counts differ, it retries discovery before routing.
-
-The gateway caches the channels' webhook rules in memory
+artifacts from the posting agent's channels. It caches their rules in memory
 and rebuilds the cache from the relay after a restart. A delivery waits for a
 ready snapshot before fan-out. Once a message is queued, its outbox row
 survives rule changes and gateway restarts.
@@ -521,12 +514,11 @@ under `payload`, for example `payload.result`. The gateway sets `event.type` to
 
 ## Limits
 
-- **Channel-owned subscriptions** require a relay with WebSocket `until` and
-  `before_id` cursor support and exact NIP-45 counts when membership discovery
-  takes multiple pages. Rule sync opens one live request per 250 channels and
-  keeps one request open for membership changes. A shared custodian socket has
-  64 subscription slots in total, so it can watch at most 15,750 channels when
-  all remaining slots are available.
+- **Channel-owned subscriptions** page through 1,000 memberships at a time.
+  Multi-page sync requires relay support for `until`, `before_id` and exact
+  NIP-45 counts. Each live rule watch covers up to 250 channels. A shared
+  custodian socket has 64 slots, so reserving one for membership changes
+  leaves room for up to 15,750 channels when all other slots are available.
 
 - **Local-key mode** uses one identity and sends NIP-98 proofs on relay HTTP
   requests. Communities enforcing NIP-FI require the remote signer with agent assertions.

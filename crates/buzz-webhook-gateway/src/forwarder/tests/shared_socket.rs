@@ -117,6 +117,95 @@ async fn directed_delivery_counts_membership_and_submits_a_custodied_join() {
     server.abort();
 }
 
+#[tokio::test]
+async fn membership_pages_retry_a_missing_roster_before_loading_rules() {
+    use crate::channel_subscriptions::{
+        fixtures::test_head, ChannelSubscriptions, SubscriptionSource,
+    };
+
+    async fn send(ws: &mut Socket, frame: Value) {
+        ws.send(Message::text(frame.to_string())).await.unwrap();
+    }
+
+    let keys = Keys::generate();
+    let agent = keys.public_key();
+    let at = Timestamp::now();
+    let mut rosters: Vec<_> = (0..1_001)
+        .map(|_| {
+            let channel = Uuid::new_v4();
+            let event = EventBuilder::new(Kind::Custom(39002), "")
+                .tags([Tag::identifier(channel.to_string()), Tag::public_key(agent)])
+                .custom_created_at(at)
+                .sign_with_keys(&keys)
+                .unwrap();
+            (event, channel)
+        })
+        .collect();
+    rosters.sort_by_key(|(event, _)| event.id);
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = relay.local_addr().unwrap().port();
+    let (remote, server) = custody(&keys, 1).await;
+    let source = ChannelSubscriptions::new(
+        RelayScheme::HttpOnPort(port.try_into().unwrap()),
+        Arc::new(GatewayKeySigner::configured(None, Some(remote))),
+    );
+    let peer = async {
+        let mut ws = admit(&relay).await;
+        for size in [1_000, 1_001] {
+            let watch = read(&mut ws).await;
+            assert_eq!(watch[2]["kinds"], json!([44100, 44101]));
+            send(&mut ws, json!(["EOSE", watch[1]])).await;
+            let filter = json!({
+                "kinds": [39002], "#p": [agent],
+                "#t": ["stream", "forum", "dm", "workflow", "system"],
+            });
+            let mut page = filter.clone();
+            page["limit"] = json!(1_000);
+            for batch in [&rosters[..1_000], &rosters[1_000..size]] {
+                let req = read(&mut ws).await;
+                assert_eq!(req, json!(["REQ", req[1], page]));
+                for (event, _) in batch {
+                    ws.feed(Message::text(json!(["EVENT", req[1], event]).to_string()))
+                        .await
+                        .unwrap();
+                }
+                send(&mut ws, json!(["EOSE", req[1]])).await;
+                assert_eq!(read(&mut ws).await, json!(["CLOSE", req[1]]));
+                page["until"] = json!(at);
+                page["before_id"] = json!(rosters[999].0.id);
+            }
+            let count = read(&mut ws).await;
+            assert_eq!(count, json!(["COUNT", count[1], filter]));
+            send(&mut ws, json!(["COUNT", count[1], {"count": 1_001}])).await;
+            if size == 1_000 {
+                assert_eq!(read(&mut ws).await, json!(["CLOSE", watch[1]]));
+            }
+        }
+        let mut channels: Vec<_> = rosters.iter().map(|(_, channel)| *channel).collect();
+        channels.sort();
+        let mut first = None;
+        for chunk in channels.chunks(250) {
+            let req = read(&mut ws).await;
+            assert_eq!(req[2]["#h"], json!(chunk));
+            if chunk.len() == 1 {
+                let head = test_head(channels[0], agent, "true");
+                send(&mut ws, json!(["EVENT", first, head])).await;
+            }
+            first.get_or_insert(req[1].clone());
+            send(&mut ws, json!(["EOSE", req[1]])).await;
+        }
+        ws
+    };
+    timeout(Duration::from_secs(10), async {
+        let (snapshot, _ws) =
+            tokio::join!(source.snapshot("localhost", Uuid::nil(), Some(agent)), peer);
+        assert_eq!(snapshot.unwrap().rules.rules().count(), 1);
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
 /// A single relay peer serves the real subscription source, two simultaneous
 /// forwarder submissions and an ownership query. The rule changes before either
 /// publish is acknowledged; the acknowledgements arrive in reverse wire order.

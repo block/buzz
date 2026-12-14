@@ -24,7 +24,7 @@ use uuid::Uuid;
 pub(crate) const CAPACITY: usize = 64;
 const MAX_SOCKETS: usize = 4096;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(PUBLISH_OK_TIMEOUT_SECS);
-const INBOX: usize = 1024; // one membership page is 1000 events
+const INBOX: usize = 1024; // the largest initial membership snapshot is 1000 events
 const IDLE: Duration = Duration::from_secs(60);
 type Key = (Url, PublicKey);
 

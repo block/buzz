@@ -1,15 +1,14 @@
 //! A live, complete relay subscription snapshot for each posting identity.
-mod membership;
-
 use crate::config::RelayScheme;
 use crate::filter::CompileError;
 use crate::relay_ws::RelaySession;
 use crate::signer::{Identity, MessageSigner, SignerError};
 use crate::subscription_artifact::{self, tag, Rule, RuleError};
 use buzz_ws_client::{RelayMessage, WsClientError};
-use nostr::{Event, EventId, PublicKey};
+use nostr::{Event, EventId, PublicKey, Timestamp};
 use serde_json::json;
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     sync::Arc,
@@ -22,7 +21,11 @@ use tokio::{
 };
 use uuid::Uuid;
 
+const MEMBERSHIP_COUNT: &str = "membership-count";
 const NOTICES: &str = "membership-notices";
+const CHANNEL_TYPES: [&str; 5] = ["stream", "forum", "dm", "workflow", "system"];
+const MEMBERSHIP_LIMIT: usize = 1_000;
+const MAX_CHANNELS: usize = (buzz_core::relay::MAX_SUBSCRIPTIONS - 1) * CHANNELS_PER_SYNC;
 const CHANNELS_PER_SYNC: usize = 250; // NIP-AR allows 256 tag values across all predicates
 const SYNC_TIMEOUT: Duration = Duration::from_secs(20);
 const READY_TIMEOUT: Duration = Duration::from_secs(8);
@@ -415,13 +418,22 @@ async fn initial_sync(
     agent: PublicKey,
 ) -> Result<(BTreeSet<Uuid>, RuleSet), WsClientError> {
     let agent_hex = agent.to_hex();
-    let channels = membership::discover(relay, &agent_hex).await?;
+    relay
+        .request(
+            NOTICES,
+            vec![json!({
+                "kinds": [44100, 44101],
+                "#p": [&agent_hex],
+                "#t": CHANNEL_TYPES,
+                "limit": 0,
+            })],
+        )
+        .await?;
+    next_reply(relay, NOTICES, Instant::now() + SYNC_TIMEOUT).await?;
+    let channels = discover_channels(relay, &agent_hex).await?;
 
     let mut rules = RuleSet::default();
     let channel_ids: Vec<_> = channels.iter().collect();
-    // Drain one initial rule snapshot before requesting the next. Otherwise
-    // many full chunks can overflow a shared socket's bounded inbox while
-    // the consumer is compiling rules. Earlier watches stay live throughout.
     for (index, chunk) in channel_ids.chunks(CHANNELS_PER_SYNC).enumerate() {
         let sub = format!("rules-{index}");
         relay
@@ -435,33 +447,120 @@ async fn initial_sync(
                 })],
             )
             .await?;
-        loop {
-            match relay.next(SYNC_TIMEOUT).await? {
-                RelayMessage::Eose { subscription_id } if subscription_id == sub => break,
-                RelayMessage::Event {
-                    subscription_id,
-                    event,
-                } if subscription_id.starts_with("rules-") => {
-                    rules.apply(event, &channels, agent).await?;
-                }
-                RelayMessage::Event {
-                    subscription_id, ..
-                } if subscription_id == NOTICES => {
-                    return Err(WsClientError::UnexpectedMessage(
-                        "membership changed during sync".into(),
-                    ));
-                }
-                RelayMessage::Closed {
-                    subscription_id,
-                    message,
-                } if subscription_id == NOTICES || subscription_id.starts_with("rules-") => {
-                    return Err(WsClientError::UnexpectedMessage(message));
-                }
-                _ => {}
-            }
+        while let RelayMessage::Event { event, .. } =
+            next_reply(relay, &sub, Instant::now() + SYNC_TIMEOUT).await?
+        {
+            rules.apply(event, &channels, agent).await?;
         }
     }
     Ok((channels, rules))
+}
+
+async fn discover_channels(
+    relay: &mut RelaySession,
+    agent_hex: &str,
+) -> Result<BTreeSet<Uuid>, WsClientError> {
+    let filter = json!({"kinds": [39002], "#p": [agent_hex], "#t": CHANNEL_TYPES});
+    let mut channels = BTreeSet::new();
+    let mut cursor: Option<(Reverse<Timestamp>, EventId)> = None;
+    loop {
+        let start = channels.len();
+        let id = format!("membership-{}", start / MEMBERSHIP_LIMIT);
+        let mut page = filter.clone();
+        page["limit"] = json!(MEMBERSHIP_LIMIT);
+        if let Some((Reverse(time), event_id)) = cursor {
+            page["until"] = json!(time.as_secs());
+            page["before_id"] = json!(event_id);
+        }
+        relay.request(&id, vec![page]).await?;
+        let boundary = cursor;
+        let deadline = Instant::now() + SYNC_TIMEOUT;
+        while let RelayMessage::Event { event, .. } = next_reply(relay, &id, deadline).await? {
+            let key = (Reverse(event.created_at), event.id);
+            if boundary.is_some_and(|last| key <= last)
+                || channels.len() - start >= MEMBERSHIP_LIMIT
+            {
+                return Err(WsClientError::UnexpectedMessage(
+                    "membership outside the requested page".into(),
+                ));
+            }
+            let channel = tag(&event, "d")
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or_else(|| {
+                    WsClientError::UnexpectedMessage("invalid channel membership".into())
+                })?;
+            if !channels.insert(channel) || channels.len() > MAX_CHANNELS {
+                return Err(WsClientError::UnexpectedMessage(
+                    "invalid or excess membership".into(),
+                ));
+            }
+            cursor = cursor.max(Some(key));
+        }
+        relay.close(&id).await?;
+        if channels.len() - start < MEMBERSHIP_LIMIT {
+            break;
+        }
+    }
+    if channels.len() >= MEMBERSHIP_LIMIT {
+        relay.count(MEMBERSHIP_COUNT, filter).await?;
+        let reply = next_reply(relay, MEMBERSHIP_COUNT, Instant::now() + SYNC_TIMEOUT).await?;
+        if !matches!(reply, RelayMessage::Count { count, .. } if count == channels.len() as u64) {
+            return Err(WsClientError::UnexpectedMessage(
+                "membership count mismatch".into(),
+            ));
+        }
+    }
+    Ok(channels)
+}
+
+async fn next_reply(
+    relay: &mut RelaySession,
+    subscription: &str,
+    deadline: Instant,
+) -> Result<RelayMessage, WsClientError> {
+    loop {
+        let reply = relay
+            .next(deadline.saturating_duration_since(Instant::now()))
+            .await?;
+        match &reply {
+            RelayMessage::Event {
+                subscription_id, ..
+            } if subscription_id == NOTICES => {
+                return Err(WsClientError::UnexpectedMessage(
+                    "membership changed during sync".into(),
+                ));
+            }
+            RelayMessage::Event {
+                subscription_id, ..
+            } if subscription_id == subscription
+                || (subscription.starts_with("rules-")
+                    && subscription_id.starts_with("rules-")) =>
+            {
+                return Ok(reply)
+            }
+            RelayMessage::Eose { subscription_id } if subscription_id == subscription => {
+                return Ok(reply)
+            }
+            RelayMessage::Count {
+                subscription_id, ..
+            } if subscription_id == subscription && subscription == MEMBERSHIP_COUNT => {
+                return Ok(reply)
+            }
+            RelayMessage::Closed {
+                subscription_id,
+                message,
+            } if subscription_id == subscription
+                || subscription_id == NOTICES
+                || subscription_id.starts_with("rules-") =>
+            {
+                return Err(WsClientError::UnexpectedMessage(message.clone()));
+            }
+            RelayMessage::Notice { message } => {
+                return Err(WsClientError::UnexpectedMessage(message.clone()))
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

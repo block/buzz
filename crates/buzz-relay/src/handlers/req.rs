@@ -1406,32 +1406,51 @@ pub(crate) fn count_fallback_exceeded(candidate_count: usize) -> bool {
 ///
 /// Pushed constraints: kinds, authors (single or multi), ids, since, until,
 /// authorized channel scope (#h single or multi, injected by caller), #p (single),
-/// #d (NIP-33-only kinds), #e (any), #a (any). Group-state #t with an
-/// optional single #p is exact in SQL, including when counting roster pages.
+/// #d (single, NIP-33-only kinds), #e (any), #a (any).
+///
+/// Group-state filters with #t and an optional single #p also count exactly in SQL.
 pub fn filter_fully_pushable(filter: &Filter) -> bool {
+    // Check if filter exclusively targets NIP-33 kinds (needed for #d pushability).
     let is_nip33_only = filter.kinds.as_ref().is_some_and(|ks| {
         !ks.is_empty()
             && ks
                 .iter()
                 .all(|k| buzz_core::kind::is_parameterized_replaceable(k.as_u16() as u32))
     });
-    let group_state_types = super::system_channels::filter_is_group_state_only(filter)
-        && filter
-            .generic_tags
-            .keys()
-            .all(|key| matches!(key.as_char(), 'p' | 't'));
 
-    for (key, values) in &filter.generic_tags {
-        let pushed = match key.as_char() {
-            // The caller pushes the complete authorized channel scope.
-            'h' | 'e' | 'a' => true,
-            'p' => values.len() <= 1,
-            'd' => is_nip33_only,
-            't' => group_state_types,
-            _ => false,
-        };
-        if !pushed && !values.is_empty() {
-            return false;
+    for (tag_key, tag_values) in filter.generic_tags.iter() {
+        let key = tag_key.to_string();
+        match key.as_str() {
+            "h" => {
+                // The caller pushes the complete authorized #h set through
+                // EventQuery::channel_id/channel_ids before invoking COUNT.
+            }
+            "p" => {
+                // Single #p is pushed via event_mentions join; multi is not.
+                if tag_values.len() > 1 {
+                    return false;
+                }
+            }
+            "d" => {
+                // #d is pushed (single or multi) ONLY for NIP-33-only kind filters.
+                // Otherwise it's silently ignored by SQL → overcount.
+                if !tag_values.is_empty() && !is_nip33_only {
+                    return false;
+                }
+            }
+            "e" | "a" => {
+                // #e and #a are fully pushed (any count) as exact tag matches.
+            }
+            "t" if super::system_channels::filter_is_group_state_only(filter)
+                && filter
+                    .generic_tags
+                    .keys()
+                    .all(|tag| matches!(tag.as_char(), 'p' | 't')) => {}
+            _ => {
+                if !tag_values.is_empty() {
+                    return false;
+                }
+            }
         }
     }
     // search field is not pushed by filter_to_query_params
