@@ -21,7 +21,11 @@ pub const VERSION: u32 = 2;
 /// Additions to version 2 this relay serves, by name, as discovery lists
 /// them. A client sends a new intent type or parameter only when its name is
 /// here, and ignores names it does not know. Add a name with the addition.
-pub const FEATURES: &[&str] = &[];
+pub const FEATURES: &[&str] = &[
+    // `set_follow`, the thread row's `follow` field, and the push
+    // subscription's `followed_threads` member.
+    "thread_follow",
+];
 
 /// Narrow versioned router; unknown accessory paths never return SPA HTML.
 pub fn router(state: Arc<AppState>) -> Router {

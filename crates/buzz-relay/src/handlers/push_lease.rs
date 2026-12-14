@@ -49,6 +49,11 @@ pub struct Subscription {
     #[serde(default)]
     pub ignore: Vec<Map<String, Value>>,
     pub suppress: Option<Suppress>,
+    /// Match only replies in threads the lease author follows
+    /// (`set_follow` in `/buzz/v1`). Optional; a client sends it only when
+    /// discovery lists the `thread_follow` feature.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub followed_threads: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -227,7 +232,9 @@ fn validate_subscription(sub: &Subscription, limits: &LeaseLimits<'_>) -> Result
     if !limits.supported_classes.contains(&sub.class.as_str()) {
         return Err("class not supported".into());
     }
-    validate_filter(&sub.filter, limits, true)?;
+    // Following narrows on its own: it matches only threads the author chose,
+    // in channels they are a member of.
+    validate_filter(&sub.filter, limits, !sub.followed_threads)?;
     if sub.ignore.len() > limits.max_ignore {
         return Err("ignore quota exceeded".into());
     }
@@ -680,6 +687,28 @@ mod tests {
             validate_plaintext(&body, &limits()).unwrap_err(),
             "lease filter not narrowed"
         );
+    }
+
+    #[test]
+    fn followed_threads_narrows_a_filter_on_its_own() {
+        let body = parse_plaintext(r##"{"v":1,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[{"filter":{"kinds":[9]},"class":"default","followed_threads":true}]}"##, 4096).unwrap();
+        assert!(validate_plaintext(&body, &limits()).is_ok());
+        let subscriptions = body.subscriptions.unwrap();
+        assert!(subscriptions[0].followed_threads);
+        // Stored as sent, and left out when false, so a lease without it
+        // stores exactly what it did before.
+        assert_eq!(
+            serde_json::to_value(&subscriptions[0]).unwrap()["followed_threads"],
+            serde_json::json!(true)
+        );
+        let plain = parse_plaintext(r##"{"v":1,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[{"filter":{"kinds":[9],"#p":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},"class":"default"}]}"##, 4096).unwrap();
+        let plain = serde_json::to_value(&plain.subscriptions.unwrap()[0]).unwrap();
+        assert!(plain.get("followed_threads").is_none());
+        let bad = parse_plaintext(
+            r##"{"v":1,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[{"filter":{"kinds":[9]},"class":"default","followed_threads":"yes"}]}"##,
+            4096,
+        );
+        assert!(bad.is_err());
     }
 
     #[test]

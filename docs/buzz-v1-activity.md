@@ -12,7 +12,7 @@ On a known community host, NIP-11 (`GET /` with `Accept:
 application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 
 ```json
-{"buzz_v1":{"version":2,"features":[],"base_path":"/buzz/v1",
+{"buzz_v1":{"version":2,"features":["thread_follow"],"base_path":"/buzz/v1",
 "retention_seconds":2592000,"max_rows":500,"max_intents":100,
 "eligible_kinds":[9,40002,45001,45003]}}
 ```
@@ -20,7 +20,8 @@ application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 Version 2 is the contract below, and it stays 2: the relay adds to it and
 never changes or removes what it defines, so a client built for version 2
 keeps working against every later relay. `features` names the additions this
-relay serves (see [Compatibility](#compatibility)); it is empty today. Version
+relay serves (see [Compatibility](#compatibility)): today `thread_follow`
+([Thread follows](#thread-follows)). Version
 1 (`/me/sidebar`) was never used by a released client and is gone; a client
 that finds a version other than 2 shows no read state. Use the requesting
 origin plus this relative prefix. Discovery is a configured
@@ -85,7 +86,7 @@ those views draw; filter and re-sort the rows on the client.
 | `kind` | `id` | Listed when | `preview` |
 |---|---|---|---|
 | `channel`, `dm`, `solo` | channel UUID | you are a current member of the channel. `dm` is a DM channel, `solo` a channel labelled `buzz.solo`, `channel` the rest | newest top-level message |
-| `thread` | root event id | the thread has a reply, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message or tagged you, within the last 30 days; or you muted it or flagged it unread | newest reply |
+| `thread` | root event id | the thread has a reply, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message or tagged you, within the last 30 days; or you followed it, muted it or flagged it unread | newest reply |
 | `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, arrived within `retention_seconds`, is not deleted, is not yours and [earns attention](#what-earns-attention) | the message itself |
 
 `root_id` is present on thread rows and on mentions inside a thread. Names,
@@ -112,15 +113,19 @@ not this API.
     makes a conversation unread.
   - thread: its newest reply that [earns attention](#what-earns-attention)
     is someone else's and arrived after your read position, and you were last
-    part of it (posted, were replied to, were tagged) within 30 days. Or you
-    flagged it unread. The row still moves to, and previews, a newer reply
+    part of it (posted, were replied to, were tagged) within 30 days, or you
+    follow it, however long ago that was. Or you flagged it unread. The row still moves to, and previews, a newer reply
     that earns none.
   - mention: it arrived after the read position of the channel timeline or
     thread it is in, and was not read on its own (`mark_read`). Marking that
     scope read reads its mentions.
   - A `muted` conversation or thread is never unread. A mention row inside it
     is still unread and still counted: a mention gets through a mute.
-- **`state`** is `default` or `muted`.
+- **`state`** is `default` or `muted`. A thread you unfollowed is `muted`; one
+  you follow is `default`.
+- **`follow`** is `"followed"` on a thread you follow, and on a mention inside
+  one, and absent otherwise. A client that predates follows sees only a
+  `default` thread.
 
 ### What earns attention
 
@@ -273,6 +278,9 @@ client that reads it.
   where it is written, on every device. A client that still keeps mutes in its
   own synced preferences moves them here once: one `set_state` per muted
   conversation (100 per request), then stops writing them there.
+- **Follow through this API**, where the relay lists `thread_follow`. The
+  same move, once: one `set_follow` per followed or unfollowed thread, then
+  stop writing them to the client's own synced follows.
 
 All of this is client code. The relay serves the reads; it does not make them.
 For Buzz's own clients that is buzz-app for the desktop and web app, and
@@ -290,7 +298,8 @@ buzz-mobile for the mobile app.
  {"type":"mark_unread","target":{"channel_id":"<uuid>","root_id":"<64-hex>"}},
  {"type":"mark_unread","target":{"channel_id":"<uuid>"},"message_id":"<64-hex>"},
  {"type":"carry_unread","target":{"channel_id":"<uuid>"}},
- {"type":"set_state","target":{"channel_id":"<uuid>"},"state":"muted"}
+ {"type":"set_state","target":{"channel_id":"<uuid>"},"state":"muted"},
+ {"type":"set_follow","target":{"channel_id":"<uuid>","root_id":"<64-hex>"},"follow":"followed"}
 ]}
 ```
 
@@ -326,8 +335,41 @@ The two keep independent read positions.
 - **`carry_unread`** is the one-time carryover from NIP-RS (below). It flags
   the scope unread, as `mark_unread` without a message does, but only until
   the person's first mark or unread is applied. After that it is applied and
-  changes nothing. A `set_state` does not end it.
-- **`set_state`** sets `default` or `muted`.
+  changes nothing. A `set_state` or `set_follow` does not end it.
+- **`set_state`** sets `default` or `muted`. On a followed thread either one
+  ends the follow.
+- **`set_follow`** (feature `thread_follow`) sets a thread to `followed`,
+  `unfollowed` or `auto`. It is `invalid` on a channel target. See
+  [Thread follows](#thread-follows).
+
+### Thread follows
+
+A follow is stored in the thread's own row of `personal_read_frontiers`, in
+its `state` column, so it needs no new table and no migration:
+
+| `follow` | Stored `state` | The thread |
+|---|---|---|
+| `followed` | `followed` | is listed, and unread on any reply that [earns attention](#what-earns-attention) after your read position, with no 30-day engagement window and whether or not you ever posted in it |
+| `unfollowed` | `muted` | is listed and never unread; a mention in it is still unread and counted |
+| `auto` | `default` | goes back to the engagement rule |
+
+Only `set_follow` writes `followed`, and rows report it as state `default`
+with `follow: "followed"`, so a client that predates follows never meets a
+state it does not know. Push reads the same rows ([NIP-PL](nips/NIP-PL.md)):
+a reply in a thread its lease author muted or unfollowed wakes them only when
+it tags them, and a subscription with `"followed_threads": true` matches only
+other people's replies in threads its author follows. The mute rule needs no
+opt-in: it applies to every lease, existing ones included, and to a thread
+muted with `set_state` as well as one unfollowed.
+
+A follow does not move your read position. Following a thread you have never
+read makes its earlier replies unread, back to the start of your account;
+send `mark_through` in the same batch if that is not what you want.
+
+Three choices here are defaults that wait on product answers (Open
+questions, below): that unfollowing is muting, not leaving the list; that
+followed-thread wakes are opt-in per subscription, not on for every lease;
+and that `auto` exists.
 
 Posting a message moves your own read position to it, in the thread and, for a
 top-level or broadcast message, in the channel. No intent is needed. It does not
@@ -534,8 +576,8 @@ These are accepted. Each is rare, and the counters above watch the first two.
   repair above misses such a notice only if its hand-off was lost too.
 - A message with an author time ahead of the relay's clock is checked for only
   once that time has passed.
-- Threads you neither muted nor flagged leave the list 30 days after
-  you were last part of them.
+- Threads you neither followed, muted nor flagged leave the list 30 days
+  after you were last part of them.
 - Mention rows written before this migration have no arrival time and are not
   listed or counted until the backfill below fills them, for the last 30 days.
 - The unread mention total, and each page of the mention feed, examines at
@@ -545,7 +587,8 @@ These are accepted. Each is rare, and the counters above watch the first two.
   one. For a person on more than 512 threads, an older thread whose row is
   stale (its write was lost, the row exists) stays stale until its next
   write, or a read that names it. A thread on the list only because it is
-  muted or flagged unread has no engagement time and is checked last. This is
+  followed, muted or flagged unread has no engagement time and is checked
+  last. This is
   the same loss as the lost-write limits above.
 - When a thread's newest reply earns no attention, its unread follows the
   newest reply that does among its newest 512 replies. Past that, a run of
@@ -639,8 +682,7 @@ Version 2 includes the intents `mark_read`, `mark_unread` with a
 
 Not in this version: a window of rows around a given message, search cursors,
 reading NIP-RS on the relay, per-row mention counts, reply counts, the message
-a scope was last read through, following a thread you are not part of, and
-a server-side unread filter for
+a scope was last read through, and a server-side unread filter for
 conversations and threads (the client holds that whole list and filters it).
 Each was left out because no view draws it yet; add it when one does.
 
@@ -648,6 +690,16 @@ Each was left out because no view draws it yet; add it when one does.
 
 - **Older clients.** How long must a mute set through this API also be written
   to the place older clients read it from?
+- **Unfollow.** Is unfollowing a thread the same as muting it (built: never
+  unread, a mention still gets through, still listed), or should it leave the
+  list? Leaving the list would store a new value and filter it in the list
+  query.
+- **Followed-thread wakes.** Opt-in per push subscription with
+  `followed_threads` (built), or on for every lease that reads the channel?
+  On for everyone would drop the flag and apply the follow in the matcher.
+- **`auto`.** Should a client be able to hand a thread back to the engagement
+  rule (built), or is it only follow and unfollow? Without it, `auto` is
+  removed from the intent.
 
 ## Privacy and lifecycle
 

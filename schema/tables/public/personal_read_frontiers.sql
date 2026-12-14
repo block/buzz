@@ -7,7 +7,8 @@ CREATE TABLE personal_read_frontiers (
     through_timestamp TIMESTAMPTZ,
     -- The message whose arrival is through_timestamp; NULL before 0058.
     through_message_id BYTEA CHECK (octet_length(through_message_id) = 32),
-    -- 'default' or 'muted'.
+    -- 'default' or 'muted'; a thread also 'followed' (set_follow). No CHECK,
+    -- so a new value needs no migration.
     state TEXT NOT NULL DEFAULT 'default',
     -- Manual unread; the next mark_through clears it.
     marked_unread BOOLEAN NOT NULL DEFAULT false,

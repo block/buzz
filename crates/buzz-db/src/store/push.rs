@@ -1059,6 +1059,77 @@ pub async fn active_match_leases(pool: &PgPool, community: CommunityId) -> Resul
         .collect()
 }
 
+/// A lease author's stored choice for one thread, as the push matcher reads
+/// it: followed, or muted (which is also how an unfollow is stored).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadChoice {
+    /// The thread's channel.
+    pub channel_id: Uuid,
+    /// The thread root's raw event id.
+    pub root_id: Vec<u8>,
+    /// The person's raw public key.
+    pub actor: Vec<u8>,
+    /// `true` when followed, `false` when muted or unfollowed.
+    pub followed: bool,
+}
+
+/// The people and threads a push batch asks about.
+#[derive(Debug, Clone, Copy)]
+pub struct ThreadsAmong<'a> {
+    /// The batch's channels.
+    pub channels: &'a [Uuid],
+    /// The lease authors.
+    pub actors: &'a [Vec<u8>],
+    /// The thread roots of the batch's replies.
+    pub roots: &'a [Vec<u8>],
+}
+
+impl ThreadsAmong<'_> {
+    /// Whether there is nothing to ask: no channel, person or thread.
+    fn is_empty(&self) -> bool {
+        [self.channels.len(), self.actors.len(), self.roots.len()].contains(&0)
+    }
+}
+
+/// The followed and muted threads among `among.roots` in `among.channels`,
+/// for `among.actors`, in one statement. Threads in the default state are
+/// left out: they change nothing about matching. Bounded by roots × people,
+/// and read on the read-state primary key.
+pub async fn thread_choices(
+    pool: &PgPool,
+    community: CommunityId,
+    among: ThreadsAmong<'_>,
+) -> Result<Vec<ThreadChoice>> {
+    if among.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut connection =
+        acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
+            .await?;
+    let rows = sqlx::query(
+        "SELECT channel_id, root_id, actor, state = 'followed' AS followed \
+         FROM personal_read_frontiers \
+         WHERE community_id=$1 AND actor = ANY($2) AND channel_id = ANY($3) \
+           AND root_id = ANY($4) AND state IN ('followed','muted')",
+    )
+    .bind(community.as_uuid())
+    .bind(among.actors)
+    .bind(among.channels)
+    .bind(among.roots)
+    .fetch_all(&mut *connection)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(ThreadChoice {
+                channel_id: row.try_get("channel_id")?,
+                root_id: row.try_get("root_id")?,
+                actor: row.try_get("actor")?,
+                followed: row.try_get("followed")?,
+            })
+        })
+        .collect()
+}
+
 /// Delete matcher jobs from one claimed batch while its fence is held (one
 /// statement for any number of jobs). Returns how many rows were completed;
 /// jobs whose fence was lost are left for their next claimant.
@@ -1488,6 +1559,28 @@ impl Db {
     ) -> Result<Vec<crate::push::MatchLease>> {
         let community = scope.whole_community_key()?;
         crate::push::active_match_leases(&self.pool, community).await
+    }
+
+    /// The followed and muted threads among `roots`, for the given lease
+    /// authors.
+    ///
+    /// Scope: [`Scope::Channels`], the batch's channels. A cross-scope read:
+    /// it reads each author's own read-state rows, which writes address by
+    /// [`Scope::User`].
+    #[datastore_span(name = "push_thread_choices", system = "postgresql")]
+    pub async fn push_thread_choices(
+        &self,
+        scope: Scope,
+        actors: &[Vec<u8>],
+        roots: &[Vec<u8>],
+    ) -> Result<Vec<crate::push::ThreadChoice>> {
+        let (community, channels) = scope.channels_key()?;
+        let among = crate::push::ThreadsAmong {
+            channels,
+            actors,
+            roots,
+        };
+        crate::push::thread_choices(&self.pool, community, among).await
     }
 
     /// Complete matcher jobs from one claimed batch while the fence holds.

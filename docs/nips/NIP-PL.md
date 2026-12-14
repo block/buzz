@@ -142,6 +142,15 @@ A subscription MAY carry `ignore` (≤ `max_ignore` NIP-01 filters) and `suppres
 
 Buzz's executor sends no wake for a message tagged `["audience","agents"]`, under any lease: such a message is meant only for agents and earns no person's attention (see `docs/buzz-v1-activity.md`, "What earns attention"). Unlike suppression, this is policy: a lease cannot ask for those wakes.
 
+### Thread follows and mutes (Buzz)
+
+Buzz's executor reads the lease author's thread choices from its `/buzz/v1` read state (see `docs/buzz-v1-activity.md`, "Thread follows"):
+
+- **Muted or unfollowed thread.** A reply in a thread the lease author muted or unfollowed wakes them only when it tags them with `p`. Like the agents-only rule, this is policy: a lease cannot ask for those wakes, and it applies to leases stored before the relay supported follows.
+- **`followed_threads`.** A subscription MAY carry `"followed_threads": true`. It then matches only other people's replies (by NIP-10 `reply` marker) in threads its author follows, in addition to its filter, ignore and suppress rules and the usual channel gate. Because that already confines it to threads the author chose, a filter in such a subscription needs no narrowing selector (rule 1 above), so `{"filter":{"kinds":[9]},"class":"default","followed_threads":true}` is valid. Without the member, or with `false`, a follow changes nothing about matching.
+
+`followed_threads` is a Buzz extension to the v=1 subscription schema. An executor that does not know it rejects the lease (`invalid: unknown field`), as the schema requires, so a client MUST send it only to a relay whose NIP-11 `buzz_v1.features` lists `thread_follow`.
+
 ### Priority Classes
 
 Each subscription carries exactly one `class`:

@@ -26,7 +26,8 @@ enum Op {
     At(At),
     Unread,
     Carry,
-    State(ReadState),
+    /// The stored state: `set_state`'s, or `set_follow`'s.
+    State(&'static str),
 }
 
 /// An intent that names a message: what it does, and the message's id.
@@ -68,7 +69,10 @@ fn operands(intent: &ReadIntent) -> Option<Operands> {
             message_id: None, ..
         } => Op::Unread,
         ReadIntent::CarryUnread { .. } => Op::Carry,
-        ReadIntent::SetState { state, .. } => Op::State(*state),
+        ReadIntent::SetState { state, .. } => Op::State(state.as_str()),
+        // A follow is a thread's: a channel timeline has none.
+        ReadIntent::SetFollow { target, .. } if target.root_id.is_none() => return None,
+        ReadIntent::SetFollow { follow, .. } => Op::State(follow.stored()),
     };
     Some(Operands { root, op })
 }
@@ -86,7 +90,7 @@ pub(crate) async fn deadlines(conn: &mut PgConnection) -> Result<()> {
 /// Take the person's account row, starting the account if this is their
 /// first personal write. Returns the next value of their change counter and
 /// whether their NIP-RS carryover is still open: they have made no mark or
-/// unread here, and a `set_state` of any kind leaves it open. Holding the row
+/// unread here, and a `set_state` or `set_follow` of any kind leaves it open. Holding the row
 /// serializes the person's own writes, never shared conversation rows, so
 /// counter order is commit order.
 async fn lock_account(
@@ -255,7 +259,7 @@ enum Change<'a> {
     /// Advance through a message and clear a manual unread.
     Through(&'a Message),
     Unread,
-    State(ReadState),
+    State(&'static str),
     /// Stamp the row with the counter only, so `since` reports a change
     /// made beside it (a mention read on its own).
     Touch,
@@ -273,7 +277,7 @@ async fn write(
     let (through, unread, state) = match change {
         Change::Through(msg) => (Some(msg), Some(false), None),
         Change::Unread => (None, Some(true), None),
-        Change::State(state) => (None, None, Some(state.as_str())),
+        Change::State(state) => (None, None, Some(state)),
         Change::Touch => (None, None, None),
     };
     sqlx::query(
@@ -413,8 +417,8 @@ async fn anchor(
     Ok(msg.filter(|msg| context.holds(msg)))
 }
 
-/// Close the carryover on the person's first mark or unread. A `set_state` of
-/// any kind leaves it open.
+/// Close the carryover on the person's first mark or unread. A `set_state` or
+/// `set_follow` of any kind leaves it open.
 async fn close_carry(tx: &mut CommunityTx, account: Account<'_>) -> Result<()> {
     sqlx::query(
         "UPDATE personal_read_accounts SET carry_closed_at=now()
@@ -434,14 +438,16 @@ async fn apply(
     operands: &Operands,
 ) -> Result<IntentOutcome> {
     let outcome = apply_one(tx, account, intent, operands).await?;
-    // A state change leaves it open: moving mutes over is the client's other
-    // one-time startup step, and a later carry cannot undo a mute (a muted
+    // A state change leaves it open: moving mutes and follows over is the
+    // client's other one-time startup step, and a later carry cannot undo a mute (a muted
     // scope never shows unread).
     let closes_carry = account.carry_open
         && outcome == IntentOutcome::Applied
         && !matches!(
             intent,
-            ReadIntent::CarryUnread { .. } | ReadIntent::SetState { .. }
+            ReadIntent::CarryUnread { .. }
+                | ReadIntent::SetState { .. }
+                | ReadIntent::SetFollow { .. }
         );
     if closes_carry {
         close_carry(tx, account).await?;
@@ -495,7 +501,7 @@ async fn apply_one(
             return Ok(IntentOutcome::Applied);
         }
         Op::Carry => Change::Unread,
-        Op::State(state) => Change::State(*state),
+        Op::State(state) => Change::State(state),
     };
     write(tx, account, context, change).await?;
     Ok(IntentOutcome::Applied)

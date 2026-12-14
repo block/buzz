@@ -2,7 +2,7 @@
 
 use buzz_db::Scope;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -130,12 +130,59 @@ async fn matcher_loop(state: &AppState) {
 /// Per-batch state shared by every job: the community's active leases, the
 /// exact (channel, lease author) membership pairs the jobs can consult, the
 /// batch's named-only channels (system channels and any type added later), and
-/// its listed channels, where a mention reaches a non-member.
+/// its listed channels, where a mention reaches a non-member, and the lease
+/// authors' followed and muted threads among the batch's replies.
 struct MatchContext {
     leases: Vec<buzz_db::push::MatchLease>,
     memberships: std::collections::HashSet<(uuid::Uuid, Vec<u8>)>,
     named_only: NamedOnlyChannels,
     listed: std::collections::HashSet<uuid::Uuid>,
+    threads: ThreadChoices,
+}
+
+/// By (channel, thread root), then lease author: `true` when they follow the
+/// thread, `false` when they muted or unfollowed it. Threads in the default
+/// state are absent.
+type ThreadChoices = HashMap<(uuid::Uuid, Vec<u8>), HashMap<Vec<u8>, bool>>;
+
+/// The thread a reply is in, by the rule ingest uses (`None` for a top-level
+/// message).
+fn thread_root(event: &nostr::Event) -> Option<Vec<u8>> {
+    let (root, _) = buzz_core::nip10::parse_thread_markers(&event.tags).resolve()?;
+    hex::decode(root).ok()
+}
+
+/// The batch's lease authors' stored choices for the threads its replies are
+/// in, in one statement.
+async fn load_thread_choices(
+    state: &AppState,
+    batch: &buzz_db::push::ClaimedMatchBatch,
+    channels: &[uuid::Uuid],
+    authors: &[Vec<u8>],
+) -> anyhow::Result<ThreadChoices> {
+    let mut roots: Vec<Vec<u8>> = batch
+        .jobs
+        .iter()
+        .filter_map(|job| thread_root(&job.event.event))
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    let mut threads = ThreadChoices::new();
+    for choice in state
+        .db
+        .push_thread_choices(
+            Scope::Channels(batch.community, channels.to_vec()),
+            authors,
+            &roots,
+        )
+        .await?
+    {
+        threads
+            .entry((choice.channel_id, choice.root_id))
+            .or_default()
+            .insert(choice.actor, choice.followed);
+    }
+    Ok(threads)
 }
 
 async fn load_match_context(
@@ -177,11 +224,13 @@ async fn load_match_context(
         .await?
         .into_iter()
         .collect();
+    let threads = load_thread_choices(state, batch, &channels, &authors).await?;
     Ok(MatchContext {
         leases,
         memberships,
         named_only,
         listed,
+        threads,
     })
 }
 
@@ -326,6 +375,11 @@ fn match_job(
         Some(channel) if context.listed.contains(&channel) => mentioned_readers(&job.event.event),
         _ => HashSet::new(),
     };
+    let choices = job
+        .event
+        .channel_id
+        .zip(thread_root(&job.event.event))
+        .and_then(|thread| context.threads.get(&thread));
     for lease in &context.leases {
         let author_hex = hex::encode(&lease.author);
         if !reader_authorized_for_event(&job.event.event, &author_hex) {
@@ -340,44 +394,22 @@ fn match_job(
                 continue;
             }
         }
-        let subscriptions: Vec<Subscription> = serde_json::from_value(lease.subscriptions.clone())?;
-        let mut class: Option<&str> = None;
-        for sub in &subscriptions {
-            let filter: Filter =
-                serde_json::from_value(serde_json::Value::Object(sub.filter.clone()))?;
-            if !push_filter_authorized_for_event(&filter, &job.event.event, &author_hex)
-                || !push_filter_reads_channel(&filter, job.event.channel_id, &context.named_only)
-                || !filters_match(std::slice::from_ref(&filter), &job.event)
-            {
-                continue;
-            }
-            let ignored = sub.ignore.iter().any(|raw| {
-                serde_json::from_value::<Filter>(serde_json::Value::Object(raw.clone()))
-                    .is_ok_and(|f| filters_match(&[f], &job.event))
-            });
-            let p_count = job
-                .event
-                .event
-                .tags
-                .iter()
-                .filter(|t| {
-                    t.kind().to_string() == "p"
-                        && !is_workflow_owner_attribution(&job.event.event, t)
-                })
-                .count() as u64;
-            if ignored
-                || sub
-                    .suppress
-                    .as_ref()
-                    .is_some_and(|s| p_count > s.p_tags_max)
-            {
-                continue;
-            }
-            if class.is_none_or(|old| class_rank(&sub.class) > class_rank(old)) {
-                class = Some(&sub.class);
-            }
+        let followed = choices.and_then(|choices| choices.get(&lease.author).copied());
+        // A thread the author muted or unfollowed wakes them only for a
+        // mention, as the read API counts only mentions there. That an
+        // unfollow is a mute is an open product question
+        // (`docs/buzz-v1-activity.md`, Open questions).
+        if followed == Some(false) && !mentions_reader(&job.event.event, &author_hex) {
+            continue;
         }
-        let Some(class) = class else { continue };
+        let subscriptions: Vec<Subscription> = serde_json::from_value(lease.subscriptions.clone())?;
+        let reader = Reader {
+            author_hex: &author_hex,
+            followed,
+        };
+        let Some(class) = lease_class(&subscriptions, job, context, &reader)? else {
+            continue;
+        };
         let event_deadline = job.event.event.created_at.as_secs() as i64 + EVENT_USEFUL_SECS;
         let expires_at = lease.expires_at.min(event_deadline);
         if expires_at <= Utc::now().timestamp() {
@@ -393,6 +425,78 @@ fn match_job(
         });
     }
     Ok(wakes)
+}
+
+/// A lease's author, and their choice for the event's thread.
+struct Reader<'a> {
+    author_hex: &'a str,
+    /// `Some(true)` when they follow the thread, `Some(false)` when they
+    /// muted or unfollowed it, `None` for the default or no thread.
+    followed: Option<bool>,
+}
+
+/// The highest class among the lease's subscriptions that match the event
+/// and are not suppressed, or `None` when none is.
+fn lease_class<'s>(
+    subscriptions: &'s [Subscription],
+    job: &buzz_db::push::BatchedMatch,
+    context: &MatchContext,
+    reader: &Reader<'_>,
+) -> anyhow::Result<Option<&'s str>> {
+    let mut class: Option<&str> = None;
+    for sub in subscriptions {
+        if !subscription_matches(sub, job, context, reader)? {
+            continue;
+        }
+        if class.is_none_or(|old| class_rank(&sub.class) > class_rank(old)) {
+            class = Some(&sub.class);
+        }
+    }
+    Ok(class)
+}
+
+/// Whether one subscription asks for the event: its follow opt-in, its
+/// filter's authorization and channel scope, the filter itself, and then
+/// suppression.
+fn subscription_matches(
+    sub: &Subscription,
+    job: &buzz_db::push::BatchedMatch,
+    context: &MatchContext,
+    reader: &Reader<'_>,
+) -> anyhow::Result<bool> {
+    // Followed-thread wakes are opt-in per subscription, an open product
+    // question; without the flag a follow changes nothing. Your own reply
+    // never wakes you through a follow.
+    let follow_wakes =
+        reader.followed == Some(true) && job.event.event.pubkey.to_hex() != reader.author_hex;
+    if sub.followed_threads && !follow_wakes {
+        return Ok(false);
+    }
+    let filter: Filter = serde_json::from_value(serde_json::Value::Object(sub.filter.clone()))?;
+    let matched = push_filter_authorized_for_event(&filter, &job.event.event, reader.author_hex)
+        && push_filter_reads_channel(&filter, job.event.channel_id, &context.named_only)
+        && filters_match(std::slice::from_ref(&filter), &job.event);
+    Ok(matched && !suppressed(sub, &job.event))
+}
+
+/// Whether a matched event is dropped by the subscription's `ignore`
+/// filters or its hellthread gate.
+fn suppressed(sub: &Subscription, event: &buzz_core::StoredEvent) -> bool {
+    let ignored = sub.ignore.iter().any(|raw| {
+        serde_json::from_value::<Filter>(serde_json::Value::Object(raw.clone()))
+            .is_ok_and(|f| filters_match(&[f], event))
+    });
+    let p_count = event
+        .event
+        .tags
+        .iter()
+        .filter(|t| t.kind().to_string() == "p" && !is_workflow_owner_attribution(&event.event, t))
+        .count() as u64;
+    ignored
+        || sub
+            .suppress
+            .as_ref()
+            .is_some_and(|s| p_count > s.p_tags_max)
 }
 
 /// The pubkeys `event` mentions with a `p` tag. Workflow owner attribution
@@ -990,6 +1094,7 @@ mod tests {
                 (future, "later-type".to_owned()),
             ]),
             listed: Default::default(),
+            threads: Default::default(),
         };
         let job = |channel: Option<uuid::Uuid>| {
             let mut event = EventBuilder::new(Kind::Custom(9), "hi");
@@ -1083,6 +1188,7 @@ mod tests {
                 .collect(),
             named_only: NamedOnlyChannels::default(),
             listed: Default::default(),
+            threads: Default::default(),
         };
         let relay = nostr::Keys::generate();
         let owner_hex = owner.public_key().to_hex();
@@ -1132,6 +1238,7 @@ mod tests {
                 memberships: [(channel, author(&agent))].into_iter().collect(),
                 named_only: NamedOnlyChannels::default(),
                 listed: Default::default(),
+                threads: Default::default(),
             };
             let event = EventBuilder::new(Kind::Custom(9), "workflow output")
                 .tag(Tag::parse(["p", &owner_hex, "", "owner"]).unwrap())
@@ -1180,6 +1287,7 @@ mod tests {
                 .collect(),
             named_only: NamedOnlyChannels::default(),
             listed: Default::default(),
+            threads: Default::default(),
         };
         let wakes = |audience: Option<&str>| {
             let mut builder = EventBuilder::new(Kind::Custom(9), "status")
@@ -1200,6 +1308,147 @@ mod tests {
         assert_eq!(wakes(None), 2, "for everyone");
         assert_eq!(wakes(Some("details")), 2, "details are for people");
         assert_eq!(wakes(Some("agents")), 0, "for agents only");
+    }
+
+    /// A context in which each lease's author is a member of `channel`.
+    fn member_leases(
+        channel: uuid::Uuid,
+        leases: &[(&nostr::Keys, Value)],
+        threads: ThreadChoices,
+    ) -> MatchContext {
+        let author = |keys: &nostr::Keys| keys.public_key().to_bytes().to_vec();
+        MatchContext {
+            leases: leases
+                .iter()
+                .map(|(keys, subscriptions)| buzz_db::push::MatchLease {
+                    author: author(keys),
+                    installation_id: "phone".into(),
+                    generation: 1,
+                    subscriptions: subscriptions.clone(),
+                    expires_at: Utc::now().timestamp() + 3600,
+                })
+                .collect(),
+            memberships: leases
+                .iter()
+                .map(|(keys, _)| (channel, author(keys)))
+                .collect(),
+            named_only: NamedOnlyChannels::default(),
+            listed: Default::default(),
+            threads,
+        }
+    }
+
+    /// A message in `channel`, a reply in `thread` when given, tagging
+    /// `mentioned`.
+    fn message_job(
+        sender: &nostr::Keys,
+        channel: uuid::Uuid,
+        thread: Option<&nostr::Event>,
+        mentioned: &[&nostr::Keys],
+    ) -> buzz_db::push::BatchedMatch {
+        let mut builder = EventBuilder::new(Kind::Custom(9), "hi")
+            .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+            .tags(
+                mentioned
+                    .iter()
+                    .map(|keys| Tag::public_key(keys.public_key())),
+            );
+        if let Some(thread) = thread {
+            builder = builder.tag(Tag::parse(["e", &thread.id.to_hex(), "", "reply"]).unwrap());
+        }
+        buzz_db::push::BatchedMatch {
+            event: buzz_core::StoredEvent::new(
+                builder.sign_with_keys(sender).unwrap(),
+                Some(channel),
+            ),
+            attempt: 1,
+        }
+    }
+
+    /// Thread follows and mutes: a `followed_threads` subscription wakes only
+    /// for someone else's reply in a thread its author follows; a muted or unfollowed
+    /// thread wakes its author only for a mention; a follow changes nothing
+    /// for a subscription without the flag. Mutations: drop the
+    /// `followed_threads` check → RED (the follower wakes for the top-level
+    /// message and the other thread); drop the muted skip → RED (the muter
+    /// wakes through `#h` for a reply that does not tag them); skip a muted
+    /// thread even for a mention → RED; drop the own-reply check → RED (the
+    /// follower wakes for their own reply).
+    #[test]
+    fn followed_threads_wake_and_muted_threads_wait_for_a_mention() {
+        let [follower, muter, plain, sender] = std::array::from_fn(|_| nostr::Keys::generate());
+        let channel = uuid::Uuid::new_v4();
+        let author = |keys: &nostr::Keys| keys.public_key().to_bytes().to_vec();
+        let topic = |text: &str| {
+            EventBuilder::new(Kind::Custom(9), text)
+                .sign_with_keys(&sender)
+                .unwrap()
+        };
+        let (root, other_root) = (topic("a topic"), topic("another topic"));
+        let choices = [
+            (author(&follower), true),
+            (author(&muter), false),
+            (author(&plain), true),
+        ];
+        let threads = [(
+            (channel, root.id.as_bytes().to_vec()),
+            choices.into_iter().collect(),
+        )];
+        let context = member_leases(
+            channel,
+            &[
+                (
+                    &follower,
+                    serde_json::json!([{"filter": {"kinds": [9]}, "class": "default",
+                        "followed_threads": true}]),
+                ),
+                (
+                    &muter,
+                    serde_json::json!([
+                        {"filter": {"kinds": [9], "#h": [channel.to_string()]}, "class": "default"},
+                        {"filter": {"kinds": [9], "#p": [muter.public_key().to_hex()]},
+                            "class": "default"},
+                    ]),
+                ),
+                (
+                    &plain,
+                    serde_json::json!([{"filter": {"kinds": [9],
+                        "#p": [plain.public_key().to_hex()]}, "class": "default"}]),
+                ),
+            ],
+            threads.into_iter().collect(),
+        );
+        let woken = |from: &nostr::Keys, thread: Option<&nostr::Event>, mentioned: &[_]| {
+            match_job(&message_job(from, channel, thread, mentioned), &context)
+                .unwrap()
+                .into_iter()
+                .map(|wake| wake.author)
+                .collect::<Vec<_>>()
+        };
+        let (f, m) = (author(&follower), author(&muter));
+        let cases = [
+            // A reply in the thread: only the follower.
+            woken(&sender, Some(&root), &[]),
+            // A mention in a muted thread still gets through.
+            woken(&sender, Some(&root), &[&muter]),
+            // A top-level message and a thread no one chose: the follower's
+            // subscription matches neither.
+            woken(&sender, None, &[]),
+            woken(&sender, Some(&other_root), &[]),
+            // The follower's own reply wakes no one: the muter waits for a
+            // mention.
+            woken(&follower, Some(&root), &[]),
+        ];
+        assert_eq!(
+            cases,
+            [
+                vec![f.clone()],
+                vec![f, m.clone()],
+                vec![m.clone()],
+                vec![m],
+                vec![]
+            ]
+        );
     }
 
     /// A non-member's lease wakes only for a message that mentions them in a
@@ -1228,6 +1477,7 @@ mod tests {
             memberships: Default::default(),
             named_only: NamedOnlyChannels::from_typed([(system, "system".to_owned())]),
             listed: [open].into_iter().collect(),
+            threads: Default::default(),
         };
         let wakes = |filter: Value, channel: uuid::Uuid, tags: &[&[&str]]| {
             let event = EventBuilder::new(Kind::Custom(9), "hi")
@@ -1713,6 +1963,152 @@ mod postgres_tests {
             ],
             "ordinary channel wakes its member's broad lease; system channel wakes only the lease that names it"
         );
+    }
+
+    /// A channel and thread root in one community, where members set their
+    /// follows and leases.
+    struct Room<'a> {
+        state: &'a crate::state::AppState,
+        community: buzz_core::CommunityId,
+        channel: uuid::Uuid,
+        root: &'a nostr::Event,
+    }
+
+    /// A member's follow of the room's thread, and their lease.
+    struct Follower<'a> {
+        /// Distinguishes the lease's source id and endpoint.
+        n: u8,
+        keys: &'a nostr::Keys,
+        follow: buzz_db::personal_read::Follow,
+        subscriptions: &'a serde_json::Value,
+    }
+
+    impl Room<'_> {
+        /// Add the member, set their follow through the read API, and
+        /// activate their lease.
+        async fn add(&self, who: Follower<'_>) {
+            use buzz_db::personal_read::{IntentOutcome, ReadIntent, ReadTarget};
+            let db = &self.state.db;
+            let pubkey = who.keys.public_key().to_bytes();
+            let member = buzz_core::channel::MemberRole::Member;
+            let in_channel = Scope::Channel(self.community, self.channel);
+            db.add_member(in_channel, &pubkey, member, None)
+                .await
+                .expect("add member");
+            let intent = ReadIntent::SetFollow {
+                target: ReadTarget {
+                    channel_id: self.channel,
+                    root_id: Some(self.root.id.to_hex()),
+                },
+                follow: who.follow,
+            };
+            let user = Scope::User(self.community, who.keys.public_key());
+            let applied = db.apply_personal_read_intent(user, &intent).await;
+            assert_eq!(applied.expect("set follow"), IntentOutcome::Applied);
+            let outcome = buzz_db::push::replace_active_lease(
+                db.pool(),
+                self.community,
+                &pubkey,
+                "phone",
+                buzz_db::push::LeaseVersion {
+                    source_event_id: &[who.n + 1; 32],
+                    source_created_at: 10,
+                    generation: 1,
+                    expires_at: i64::MAX / 2,
+                },
+                buzz_db::push::ActiveLease {
+                    endpoint_hash: &[who.n + 42; 32],
+                    endpoint_grant: "opaque-grant",
+                    max_class: "default",
+                    subscriptions: who.subscriptions,
+                },
+            )
+            .await;
+            assert_eq!(
+                outcome.expect("activate lease"),
+                buzz_db::push::ReplaceLeaseOutcome::Accepted
+            );
+        }
+    }
+
+    /// Stored follows reach the matcher: a `set_follow` through the read API
+    /// is loaded once per batch, so a reply wakes the member who follows its
+    /// thread through a `followed_threads` lease, and not the member who
+    /// unfollowed it through a lease naming the channel. Mutations: load no
+    /// choices → RED (no one wakes); load only followed rows → RED (the
+    /// unfollower wakes).
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn stored_thread_follows_reach_the_matcher() {
+        use crate::handlers::group_state_postgres_tests::{create_channel, http_auth};
+        use crate::handlers::ingest::ingest_event;
+        use buzz_db::personal_read::Follow;
+
+        let state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+            .await
+            .expect("local Postgres and Redis");
+        let host = format!("push-follow-{}.local", uuid::Uuid::new_v4().simple());
+        let db = &state.db;
+        let community = db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap()
+            .id;
+        let tenant = buzz_core::TenantContext::resolved(community, &host);
+        let [poster, follower, unfollower] = std::array::from_fn(|_| nostr::Keys::generate());
+        let channel = create_channel(&state, &tenant, &poster, &[]).await;
+        let h = Tag::parse(["h", &channel.to_string()]).unwrap();
+        let root = EventBuilder::new(Kind::Custom(9), "a topic").tag(h.clone());
+        let root = root.sign_with_keys(&poster).unwrap();
+        let marker = Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap();
+        let reply = EventBuilder::new(Kind::Custom(9), "more on it").tags([h, marker]);
+        let reply = reply.sign_with_keys(&poster).unwrap();
+        for event in [&root, &reply] {
+            let ingested = ingest_event(&state, &tenant, event.clone(), http_auth(&poster)).await;
+            assert!(ingested.expect("ingest message").accepted);
+        }
+        let followed = serde_json::json!([{"filter": {"kinds": [9]}, "class": "default",
+            "followed_threads": true}]);
+        let named = serde_json::json!([{"filter": {"kinds": [9], "#h": [channel]},
+            "class": "default"}]);
+        let room = Room {
+            state: &state,
+            community,
+            channel,
+            root: &root,
+        };
+        room.add(Follower {
+            n: 0,
+            keys: &follower,
+            follow: Follow::Followed,
+            subscriptions: &followed,
+        })
+        .await;
+        room.add(Follower {
+            n: 1,
+            keys: &unfollower,
+            follow: Follow::Unfollowed,
+            subscriptions: &named,
+        })
+        .await;
+        let stored = db
+            .get_event_by_id(Scope::Community(community), reply.id.as_bytes())
+            .await;
+        let job = buzz_db::push::BatchedMatch {
+            event: stored.expect("load reply").expect("stored reply"),
+            attempt: 1,
+        };
+        let batch = buzz_db::push::ClaimedMatchBatch {
+            community,
+            claim_id: uuid::Uuid::new_v4(),
+            jobs: vec![job],
+        };
+        let context = load_match_context(&state, &batch)
+            .await
+            .expect("match context");
+        let woken = match_job(&batch.jobs[0], &context).expect("match");
+        let woken: Vec<Vec<u8>> = woken.into_iter().map(|wake| wake.author).collect();
+        assert_eq!(woken, [follower.public_key().to_bytes().to_vec()]);
     }
 
     /// Real channel rows: a message that mentions a non-member wakes their
