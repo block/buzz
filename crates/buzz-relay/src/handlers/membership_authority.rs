@@ -28,6 +28,40 @@ pub(crate) fn membership_set_by_authority() -> String {
     )
 }
 
+/// Refusal for a kind:5 or kind:9005 that targets the current member list
+/// (kind:39002) of a channel with a membership authority. Such a list is
+/// replaced by a newer one from its authority, never removed: deleting it
+/// would leave the channel with no list for clients to follow.
+pub(crate) const MEMBER_LIST_UNDELETABLE: &str = "a channel's current member list can't be deleted";
+
+/// Refuses a deletion aimed at kind:39002 `kind` in `channel` when that
+/// channel names a membership authority. Any other kind, a missing channel
+/// and an ordinary channel pass. Callers run it after they have decided the
+/// sender may delete the target, so the refusal reveals nothing a sender
+/// without authority could not already see.
+pub(crate) async fn refuse_member_list_deletion(
+    state: &crate::state::AppState,
+    community: buzz_core::CommunityId,
+    kind: u32,
+    channel: Option<uuid::Uuid>,
+) -> anyhow::Result<()> {
+    let Some(channel) = channel.filter(|_| kind == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS)
+    else {
+        return Ok(());
+    };
+    match state
+        .db
+        .get_channel(buzz_db::Scope::Channel(community, channel))
+        .await
+    {
+        Ok(record) if record.membership_authority.is_some() => {
+            anyhow::bail!(MEMBER_LIST_UNDELETABLE)
+        }
+        Ok(_) | Err(buzz_db::DbError::ChannelNotFound(_)) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// The authority a kind:9007 names, if the relay honors it.
 ///
 /// With `enabled` false the tag is ignored, so the create is an ordinary one
