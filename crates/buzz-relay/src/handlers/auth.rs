@@ -1037,23 +1037,27 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             // without a membership roster (which has no roster insert to join
             // them at) the ones they have never been in, and in roster mode
             // whatever this admission's durable default-channel work has
-            // left pending. An agent is not joined to the landing channel; in
-            // roster mode its admission still finishes that pending work.
+            // left pending. An agent is not joined to the landing channel; it
+            // only finishes that pending work. An unavailable membership
+            // policy counts as roster mode, which joins nothing without a
+            // roster row. Agents skip the lookup.
+            let members_only = admitted_agent
+                || crate::members_only::for_tenant(&state, &conn.tenant)
+                    .await
+                    .unwrap_or(true);
             {
                 let state = Arc::clone(&state);
                 let tenant = conn.tenant.clone();
                 let gate = Arc::clone(&conn.nip_fi_gate);
                 tokio::spawn(async move {
                     if admitted_agent {
-                        if state.config.require_relay_membership {
-                            crate::handlers::side_effects::auto_join_default_channels(
-                                &tenant,
-                                &state,
-                                &pubkey.to_hex(),
-                                Some(&gate),
-                            )
-                            .await;
-                        }
+                        crate::handlers::side_effects::auto_join_default_channels(
+                            &tenant,
+                            &state,
+                            &pubkey.to_hex(),
+                            Some(&gate),
+                        )
+                        .await;
                         // A test waits on every admission's auto-join outcome,
                         // so an agent's admission reports here.
                         #[cfg(test)]
@@ -1064,6 +1068,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                             &state,
                             &pubkey.to_bytes(),
                             &gate,
+                            members_only,
                         )
                         .await;
                     }
@@ -3549,7 +3554,10 @@ mod tests {
         ) -> Option<String> {
             state
                 .db
-                .get_member_role(community, channel, &keys.public_key().to_bytes())
+                .get_member_role(
+                    Scope::Channel(community, channel),
+                    &keys.public_key().to_bytes(),
+                )
                 .await
                 .expect("member role")
         }
@@ -3565,11 +3573,14 @@ mod tests {
             let member_hex = keys.public_key().to_hex();
             state
                 .db
-                .query_events(&buzz_db::EventQuery {
-                    kinds: Some(vec![40099]),
-                    channel_id: Some(channel),
-                    ..buzz_db::EventQuery::for_community(community)
-                })
+                .query_events(
+                    buzz_db::Scope::Channel(community, channel),
+                    &buzz_db::EventQuery {
+                        kinds: Some(vec![40099]),
+                        channel_id: Some(channel),
+                        ..buzz_db::EventQuery::for_community(community)
+                    },
+                )
                 .await
                 .expect("query 40099")
                 .iter()
@@ -3593,7 +3604,7 @@ mod tests {
             let _ = state
                 .db
                 .add_relay_member_with_default_channels(
-                    community,
+                    Scope::Home(community),
                     &keys.public_key().to_hex(),
                     "member",
                     "invite",
@@ -3612,7 +3623,7 @@ mod tests {
             state
                 .db
                 .add_relay_member(
-                    community,
+                    Scope::Home(community),
                     &keys.public_key().to_hex(),
                     role,
                     None,
@@ -3629,7 +3640,7 @@ mod tests {
         ) -> uuid::Uuid {
             state
                 .db
-                .get_community_landing(community)
+                .get_community_landing(Scope::Home(community))
                 .await
                 .expect("landing")
                 .channel_id
@@ -3660,7 +3671,7 @@ mod tests {
                 state
                     .db
                     .create_channel(
-                        community,
+                        Scope::Home(community),
                         name,
                         ChannelType::Stream,
                         visibility,
@@ -3676,7 +3687,7 @@ mod tests {
             let landing = landing_channel(&state, community).await;
             let general = state
                 .db
-                .get_channel(community, landing)
+                .get_channel(Scope::Channel(community, landing))
                 .await
                 .expect("general");
             assert_eq!(
@@ -3708,7 +3719,7 @@ mod tests {
             let person_key = person.public_key().to_bytes();
             state
                 .db
-                .remove_member(community, landing, &person_key, &person_key)
+                .remove_member(Scope::Channel(community, landing), &person_key, &person_key)
                 .await
                 .expect("leave");
             admit_and_settle(&state, community, &person, "landing-again", None).await;
@@ -3777,7 +3788,7 @@ mod tests {
             for channel in [landing, announcements] {
                 state
                     .db
-                    .remove_member(community, channel, &person_key, &person_key)
+                    .remove_member(Scope::Channel(community, channel), &person_key, &person_key)
                     .await
                     .expect("leave");
             }
@@ -3786,7 +3797,11 @@ mod tests {
 
             state
                 .db
-                .remove_relay_member(community, &person.public_key().to_hex(), &Keys::generate())
+                .remove_relay_member(
+                    Scope::Home(community),
+                    &person.public_key().to_hex(),
+                    &Keys::generate(),
+                )
                 .await
                 .map(|write| write.outcome)
                 .expect("kind:9031 removal");
@@ -3803,13 +3818,17 @@ mod tests {
             for channel in [landing, announcements] {
                 state
                     .db
-                    .remove_member(community, channel, &person_key, &person_key)
+                    .remove_member(Scope::Channel(community, channel), &person_key, &person_key)
                     .await
                     .expect("leave");
             }
             state
                 .db
-                .remove_relay_member(community, &person.public_key().to_hex(), &Keys::generate())
+                .remove_relay_member(
+                    Scope::Home(community),
+                    &person.public_key().to_hex(),
+                    &Keys::generate(),
+                )
                 .await
                 .map(|write| write.outcome)
                 .expect("kind:9031 removal");
@@ -3843,7 +3862,11 @@ mod tests {
             .expect("the racing join");
             state
                 .db
-                .remove_member(community, announcements, &person_key, &person_key)
+                .remove_member(
+                    Scope::Channel(community, announcements),
+                    &person_key,
+                    &person_key,
+                )
                 .await
                 .expect("leave again");
             // A kind:40099 is relay-signed at one-second resolution with fixed

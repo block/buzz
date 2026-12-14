@@ -402,7 +402,31 @@ pub async fn handle_admitted_req(
     // the fan_out() invariant in subscription.rs.
     if channel_id.is_none() {
         let authed_pubkey_hex = hex::encode(&pubkey_bytes);
-        if !p_gated_filters_authorized(&filters, &authed_pubkey_hex) {
+        let candidates = observer_control_candidates(&filters, &authed_pubkey_hex);
+        let owned_agents = match owned_agents_cached(
+            &state,
+            conn.tenant.community(),
+            &pubkey_bytes,
+            candidates,
+        )
+        .await
+        {
+            Ok(owned) => owned,
+            Err(e) => {
+                warn!(conn_id = %conn_id, sub_id = %sub_id, "observer control owner lookup failed: {e}");
+                super::close::close_if_owner(
+                    &sub_id,
+                    owner,
+                    Some("error: agent ownership unavailable"),
+                    &conn,
+                    &state,
+                )
+                .await;
+                access.db_failed(&e);
+                return;
+            }
+        };
+        if !p_gated_filters_authorized_for_owner(&filters, &authed_pubkey_hex, &owned_agents) {
             super::close::close_if_owner(&sub_id, owner, Some(P_GATED_REFUSAL), &conn, &state)
                 .await;
             access.deny("p_gated");
@@ -2158,10 +2182,105 @@ fn extract_channel_id_from_filters(filters: &[Filter]) -> Option<uuid::Uuid> {
 pub(crate) const P_GATED_REFUSAL: &str =
     "restricted: p-gated events require #p or authors matching only your pubkey";
 
-/// Authorize read access for filters that can match a [`P_GATED_KINDS`] kind:
-/// gift wraps, membership notices, DM visibility snapshots, agent observer
-/// frames and agent turn metrics. A filter with no `kinds` can match all of
-/// them.
+/// Most `#p` values one kind-24200 filter may name when it names agents the
+/// reader owns. It bounds the ownership read a REQ can cause.
+pub(crate) const MAX_OBSERVER_CONTROL_AGENTS: usize = 64;
+
+/// Whether `filter` names kinds explicitly and its only P-gated kind is
+/// `KIND_AGENT_OBSERVER_FRAME`. Only such a filter may name agents the reader
+/// owns in `#p` (NIP-AO control frames); a kindless filter or one that also
+/// names another P-gated kind keeps the reader-only rule.
+fn is_observer_control_filter(filter: &Filter) -> bool {
+    filter.kinds.as_ref().is_some_and(|kinds| {
+        let kinds = || kinds.iter().map(|kind| kind.as_u16() as u32);
+        kinds().any(|kind| kind == KIND_AGENT_OBSERVER_FRAME)
+            && kinds()
+                .all(|kind| kind == KIND_AGENT_OBSERVER_FRAME || !P_GATED_KINDS.contains(&kind))
+    })
+}
+
+/// The `#p` pubkeys, other than the reader, that kind-24200 filters name and
+/// that ownership could admit. Every other REQ yields none and so pays no
+/// ownership read. Filters over [`MAX_OBSERVER_CONTROL_AGENTS`] are skipped:
+/// the gate rejects them anyway.
+pub(crate) fn observer_control_candidates(
+    filters: &[Filter],
+    authed_pubkey_hex: &str,
+) -> Vec<nostr::PublicKey> {
+    let p_tag = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
+    let mut candidates = Vec::new();
+    for filter in filters {
+        if !is_observer_control_filter(filter)
+            || filter.ids.as_ref().is_some_and(|ids| !ids.is_empty())
+        {
+            continue;
+        }
+        let Some(values) = filter.generic_tags.get(&p_tag) else {
+            continue;
+        };
+        if values.len() > MAX_OBSERVER_CONTROL_AGENTS {
+            continue;
+        }
+        for value in values {
+            if value == authed_pubkey_hex {
+                continue;
+            }
+            if let Ok(pubkey) = nostr::PublicKey::from_hex(value) {
+                if !candidates.contains(&pubkey) {
+                    candidates.push(pubkey);
+                }
+            }
+        }
+    }
+    candidates
+}
+
+/// Of `candidates`, the agents `owner` owns in `community`, as lowercase hex.
+///
+/// An owner link never changes once made, so a cached `true` in
+/// `observer_owner_cache` is final. The rest are asked in one
+/// `owned_agents_among` read, bounded by the caller's candidates; only `true`
+/// is cached, since a missing link may just not be made yet. No candidates
+/// means no read, which keeps a mass reconnect to at most one read per REQ
+/// that names agents.
+pub(crate) async fn owned_agents_cached(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    owner: &[u8],
+    candidates: Vec<nostr::PublicKey>,
+) -> Result<HashSet<String>, buzz_db::DbError> {
+    let key = |agent: &nostr::PublicKey| (community, agent.to_bytes().to_vec(), owner.to_vec());
+    let (owned, unknown): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|agent| state.observer_owner_cache.get(&key(agent)) == Some(true));
+    let mut owned: HashSet<String> = owned.iter().map(nostr::PublicKey::to_hex).collect();
+    if !unknown.is_empty() {
+        let bytes: Vec<Vec<u8>> = unknown.iter().map(|a| a.to_bytes().to_vec()).collect();
+        let linked = state
+            .db
+            .owned_agents_among(buzz_db::Scope::Home(community), owner, &bytes)
+            .await?;
+        for agent in unknown {
+            if linked.iter().any(|pubkey| pubkey[..] == agent.to_bytes()) {
+                state.observer_owner_cache.insert(key(&agent), true);
+                owned.insert(agent.to_hex());
+            }
+        }
+    }
+    Ok(owned)
+}
+
+/// The P-gate with the reader-only rule: every `#p` value must be the reader.
+/// COUNT and the HTTP bridge use it; a live REQ uses
+/// [`p_gated_filters_authorized_for_owner`].
+pub(crate) fn p_gated_filters_authorized(filters: &[Filter], authed_pubkey_hex: &str) -> bool {
+    p_gated_filters_authorized_for_owner(filters, authed_pubkey_hex, &HashSet::new())
+}
+
+/// Authorize filters that can match a [`P_GATED_KINDS`] kind: gift wraps,
+/// membership notices, DM visibility snapshots, agent observer frames and
+/// agent turn metrics. A filter with no `kinds` can match all of them. One
+/// failing filter fails them all.
 ///
 /// Such a filter is authorized when at least one of these holds:
 ///   - `authors` is non-empty and every entry equals the authed pubkey. An
@@ -2176,21 +2295,15 @@ pub(crate) const P_GATED_REFUSAL: &str =
 ///     is accepted for the once-per-device new-member read.
 ///   - `ids` is non-empty and the filter names no [`RESULT_GATED_KINDS`]
 ///     kind (see below).
-///   - `#p` is non-empty and every entry equals the authed pubkey.
+///   - `#p` is non-empty and every entry equals the authed pubkey, except
+///     that a filter whose only P-gated kind is `KIND_AGENT_OBSERVER_FRAME`
+///     may also name agents in `owned_agents`, at most
+///     [`MAX_OBSERVER_CONTROL_AGENTS`] values (NIP-AO: an owner's connection
+///     receives the control frames it sends to its agents).
 ///
 /// The per-result gate (`reader_authorized_for_event`) still applies to
 /// whatever a passing filter returns, so result-gated kinds are delivered
 /// only to the pubkey in their `#p`, whichever rule admitted the filter.
-pub(crate) fn p_gated_filters_authorized(filters: &[Filter], authed_pubkey_hex: &str) -> bool {
-    p_gated_filters_authorized_for_owner(filters, authed_pubkey_hex, &HashSet::new())
-}
-
-/// Authorize filters that can match a P-gated kind. Each such filter's `#p`
-/// values must all be the reader, except that a filter whose only P-gated kind
-/// is `KIND_AGENT_OBSERVER_FRAME` may also name agents in `owned_agents`, at
-/// most [`MAX_OBSERVER_CONTROL_AGENTS`] values (NIP-AO: an owner's connection
-/// receives the control frames it sends to its agents). One failing filter
-/// fails them all.
 pub(crate) fn p_gated_filters_authorized_for_owner(
     filters: &[Filter],
     authed_pubkey_hex: &str,

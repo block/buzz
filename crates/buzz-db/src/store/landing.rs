@@ -18,7 +18,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::channel::{ChannelType, ChannelUpdate, ChannelVisibility, NewChannel};
-use crate::{AdmittedTx, Db, DbError, Result};
+use crate::{CommunityTx, Db, DbError, Result, Scope};
 
 /// Refusal for archiving, making private, expiring or deleting the landing
 /// channel.
@@ -259,7 +259,7 @@ async fn read_landing(
 
 /// Locks the community row on `tx` and returns its landing channel. Taken
 /// after any channel row lock (see the module docs).
-pub(crate) async fn lock_designation(tx: &mut AdmittedTx) -> Result<Option<Uuid>> {
+pub(crate) async fn lock_designation(tx: &mut CommunityTx) -> Result<Option<Uuid>> {
     let community_id = tx.community();
     Ok(sqlx::query_scalar(
         "SELECT landing_channel_id FROM communities WHERE id = $1 FOR NO KEY UPDATE",
@@ -271,7 +271,7 @@ pub(crate) async fn lock_designation(tx: &mut AdmittedTx) -> Result<Option<Uuid>
 
 /// Makes `channel_id` the landing channel on `tx`, which holds the community
 /// row lock ([`lock_designation`]).
-pub(crate) async fn set_designation(tx: &mut AdmittedTx, channel_id: Uuid) -> Result<()> {
+pub(crate) async fn set_designation(tx: &mut CommunityTx, channel_id: Uuid) -> Result<()> {
     let community_id = tx.community();
     sqlx::query("UPDATE communities SET landing_channel_id = $2 WHERE id = $1")
         .bind(community_id.as_uuid())
@@ -286,7 +286,7 @@ pub(crate) async fn set_designation(tx: &mut AdmittedTx, channel_id: Uuid) -> Re
 /// update: `None` leaves it unchanged, `Some(None)` restores the default and
 /// `Some(Some(text))` sets it.
 pub(crate) async fn set_welcome(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     message: Option<Option<&str>>,
     title: Option<Option<&str>>,
 ) -> Result<()> {
@@ -313,7 +313,7 @@ pub(crate) async fn set_welcome(
 /// Refuses with [`LANDING_PROTECTED`] when `channel_id` is the landing
 /// channel. `tx` holds the channel's row lock, so the designation cannot
 /// move to the channel meanwhile; a plain read is enough.
-pub(crate) async fn refuse_if_landing(tx: &mut AdmittedTx, channel_id: Uuid) -> Result<()> {
+pub(crate) async fn refuse_if_landing(tx: &mut CommunityTx, channel_id: Uuid) -> Result<()> {
     let community_id = tx.community();
     let landing: Option<Option<Uuid>> =
         sqlx::query_scalar("SELECT landing_channel_id FROM communities WHERE id = $1")
@@ -528,6 +528,7 @@ async fn create_general(
             ttl_seconds: None,
             labels: &[],
             unlisted: false,
+            admin_adds: false,
             members: &[],
         },
     )
@@ -543,11 +544,11 @@ async fn create_general(
 impl Db {
     /// Returns the community's landing channel and welcome message and
     /// title.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_community_landing", system = "postgresql")]
-    pub async fn get_community_landing(
-        &self,
-        community_id: CommunityId,
-    ) -> Result<CommunityLanding> {
+    pub async fn get_community_landing(&self, scope: Scope) -> Result<CommunityLanding> {
+        let community_id = scope.home_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::EventWrite,
@@ -576,11 +577,8 @@ impl Db {
     /// A NULL designation is the retry record: every call that finds one
     /// tries again.
     #[datastore_span(name = "ensure_landing_channel", system = "postgresql")]
-    pub async fn ensure_landing_channel(
-        &self,
-        community_id: CommunityId,
-    ) -> Result<LandingAdoption> {
-        ensure_landing_channel(&self.pool, community_id).await
+    pub async fn ensure_landing_channel(&self, scope: Scope) -> Result<LandingAdoption> {
+        ensure_landing_channel(&self.pool, scope.home_key()?).await
     }
 }
 
@@ -862,7 +860,7 @@ mod postgres_tests {
         ttl_seconds: Option<i32>,
     ) -> Uuid {
         db.create_channel(
-            community,
+            Scope::Home(community),
             name,
             channel_type,
             visibility,
@@ -900,7 +898,7 @@ mod postgres_tests {
             .tags([nostr::Tag::parse(["h", &channel_id.to_string()]).expect("h tag")])
             .sign_with_keys(&Keys::generate())
             .expect("sign kind:9002");
-        db.apply_channel_metadata_event(community, channel_id, &event, edit, &[])
+        db.apply_channel_metadata_event(Scope::Channel(community, channel_id), &event, edit, &[])
             .await
     }
 
@@ -989,7 +987,9 @@ mod postgres_tests {
             .expect("designate a");
         assert_eq!(write.previous_landing, None);
         assert_eq!(
-            db.get_community_landing(community).await.expect("landing"),
+            db.get_community_landing(Scope::Home(community))
+                .await
+                .expect("landing"),
             landing(a, Some("Hi all"), Some("Welcome aboard"))
         );
 
@@ -999,7 +999,9 @@ mod postgres_tests {
         assert!(write.inserted);
         assert_eq!(write.previous_landing, None, "re-designating is not a move");
         assert_eq!(
-            db.get_community_landing(community).await.expect("landing"),
+            db.get_community_landing(Scope::Home(community))
+                .await
+                .expect("landing"),
             landing(a, None, None),
             "empty values restore the defaults"
         );
@@ -1019,7 +1021,9 @@ mod postgres_tests {
                 .expect("welcome or welcome_title alone on the landing channel");
         }
         assert_eq!(
-            db.get_community_landing(community).await.expect("landing"),
+            db.get_community_landing(Scope::Home(community))
+                .await
+                .expect("landing"),
             landing(a, Some("Second"), Some("Hello")),
             "each is a partial update of the other"
         );
@@ -1039,7 +1043,9 @@ mod postgres_tests {
             );
         }
         assert_eq!(
-            db.get_community_landing(community).await.expect("landing"),
+            db.get_community_landing(Scope::Home(community))
+                .await
+                .expect("landing"),
             landing(a, Some("Second"), Some("Hello"))
         );
 
@@ -1048,7 +1054,9 @@ mod postgres_tests {
             .expect("move to b");
         assert_eq!(write.previous_landing, Some(a));
         assert_eq!(
-            db.get_community_landing(community).await.expect("landing"),
+            db.get_community_landing(Scope::Home(community))
+                .await
+                .expect("landing"),
             landing(b, Some("Second"), Some("Hello")),
             "the welcome and its title move with the designation"
         );
@@ -1115,11 +1123,16 @@ mod postgres_tests {
             );
         }
         assert_eq!(
-            db.get_community_landing(community).await.expect("landing"),
+            db.get_community_landing(Scope::Home(community))
+                .await
+                .expect("landing"),
             landing(b, Some("Second"), Some("Hello")),
             "a refused move changes nothing"
         );
-        let a_after = db.get_channel(community, a).await.expect("a");
+        let a_after = db
+            .get_channel(Scope::Channel(community, a))
+            .await
+            .expect("a");
         assert!(
             a_after.archived_at.is_none(),
             "the refused archive rolled back"
@@ -1180,19 +1193,19 @@ mod postgres_tests {
             );
         }
         assert_eq!(
-            refusal(db.archive_channel(community, lobby).await),
+            refusal(db.archive_channel(Scope::Channel(community, lobby)).await),
             LANDING_PROTECTED,
             "archive_channel"
         );
         assert_eq!(
             refusal(
                 db.update_channel(
-                    community,
-                    lobby,
+                    Scope::Channel(community, lobby),
                     ChannelUpdate {
                         visibility: Some("private".into()),
                         ..Default::default()
                     },
+                    &key()
                 )
                 .await
             ),
@@ -1202,12 +1215,12 @@ mod postgres_tests {
         assert_eq!(
             refusal(
                 db.update_channel(
-                    community,
-                    lobby,
+                    Scope::Channel(community, lobby),
                     ChannelUpdate {
                         ttl_seconds: Some(Some(60)),
                         ..Default::default()
                     },
+                    &key()
                 )
                 .await
             ),
@@ -1215,14 +1228,16 @@ mod postgres_tests {
             "update_channel ttl"
         );
         assert_eq!(
-            refusal(db.soft_delete_channel(community, lobby).await),
+            refusal(
+                db.soft_delete_channel(Scope::Channel(community, lobby))
+                    .await
+            ),
             LANDING_PROTECTED,
             "soft_delete_channel"
         );
 
         db.update_channel(
-            community,
-            lobby,
+            Scope::Channel(community, lobby),
             ChannelUpdate {
                 name: Some("lobby-renamed".into()),
                 unlisted: Some(true),
@@ -1230,10 +1245,14 @@ mod postgres_tests {
                 ttl_seconds: Some(None),
                 ..Default::default()
             },
+            &key(),
         )
         .await
         .expect("rename, unlisted, auto_join and clearing a ttl stay allowed");
-        let after = db.get_channel(community, lobby).await.expect("lobby");
+        let after = db
+            .get_channel(Scope::Channel(community, lobby))
+            .await
+            .expect("lobby");
         assert!(after.archived_at.is_none() && after.deleted_at.is_none());
         assert_eq!(after.visibility, "open");
         assert_eq!(after.ttl_seconds, None);
@@ -1241,11 +1260,11 @@ mod postgres_tests {
         apply(&db, community, other, designate())
             .await
             .expect("move away");
-        db.archive_channel(community, lobby)
+        db.archive_channel(Scope::Channel(community, lobby))
             .await
             .expect("the previous landing channel can be archived");
         assert!(db
-            .soft_delete_channel(community, lobby)
+            .soft_delete_channel(Scope::Channel(community, lobby))
             .await
             .expect("and deleted"));
     }
@@ -1420,18 +1439,18 @@ mod postgres_tests {
                 .await;
                 if seed.unlisted {
                     db.update_channel(
-                        community,
-                        id,
+                        Scope::Channel(community, id),
                         ChannelUpdate {
                             unlisted: Some(true),
                             ..Default::default()
                         },
+                        &key(),
                     )
                     .await
                     .expect("unlist seed");
                 }
                 if seed.archived {
-                    db.archive_channel(community, id)
+                    db.archive_channel(Scope::Channel(community, id))
                         .await
                         .expect("archive seed");
                 }
@@ -1450,7 +1469,7 @@ mod postgres_tests {
                 "{label}: only a channel that cannot be adopted holds the name"
             );
             let adoption = db
-                .ensure_landing_channel(community)
+                .ensure_landing_channel(Scope::Home(community))
                 .await
                 .unwrap_or_else(|e| panic!("{label}: {e:?}"));
             match (expect, adoption) {
@@ -1467,7 +1486,7 @@ mod postgres_tests {
                     assert_eq!(steward.as_slice(), stewards[index].as_slice(), "{label}");
                     assert!(!seeded.contains(&channel_id), "{label}: a new channel");
                     let created = db
-                        .get_channel(community, channel_id)
+                        .get_channel(Scope::Channel(community, channel_id))
                         .await
                         .expect("created");
                     assert_eq!(created.name, "general", "{label}");
@@ -1479,7 +1498,7 @@ mod postgres_tests {
                     assert!(!created.unlisted, "{label}: listed");
                     assert_eq!(created.created_by, stewards[index], "{label}");
                     assert_eq!(
-                        db.get_member_role(community, channel_id, &stewards[index])
+                        db.get_member_role(Scope::Channel(community, channel_id), &stewards[index])
                             .await
                             .expect("steward role")
                             .as_deref(),
@@ -1493,20 +1512,25 @@ mod postgres_tests {
             }
 
             let designated = db
-                .get_community_landing(community)
+                .get_community_landing(Scope::Home(community))
                 .await
                 .expect("landing")
                 .channel_id;
             assert_eq!(designated, adoption.channel_id(), "{label}");
             if let Some(id) = designated {
                 assert_eq!(
-                    db.ensure_landing_channel(community).await.expect("again"),
+                    db.ensure_landing_channel(Scope::Home(community))
+                        .await
+                        .expect("again"),
                     LandingAdoption::Existing(id),
                     "{label}: a second call keeps it"
                 );
             }
             for (seed, id) in seeds.iter().zip(&seeded) {
-                let after = db.get_channel(community, *id).await.expect("seed");
+                let after = db
+                    .get_channel(Scope::Channel(community, *id))
+                    .await
+                    .expect("seed");
                 assert_eq!(
                     after.visibility,
                     seed.visibility.to_string(),
@@ -1529,7 +1553,7 @@ mod postgres_tests {
         relay_member(&db, community, "owner", 10).await;
         let runs = (0..8).map(|_| {
             let db = db.clone();
-            tokio::spawn(async move { db.ensure_landing_channel(community).await })
+            tokio::spawn(async move { db.ensure_landing_channel(Scope::Home(community)).await })
         });
         let mut adoptions = Vec::new();
         for run in runs.collect::<Vec<_>>() {
@@ -1725,9 +1749,15 @@ mod postgres_tests {
                 let db = db.clone();
                 let person = person.clone();
                 async move {
-                    db.has_entered_community(community, &person, admitted_at)
-                        .await
-                        .expect("evidence")
+                    db.has_entered_community(
+                        Scope::User(
+                            community,
+                            nostr::PublicKey::from_slice(&person).expect("pubkey"),
+                        ),
+                        admitted_at,
+                    )
+                    .await
+                    .expect("evidence")
                 }
             };
             assert_eq!(
@@ -1807,13 +1837,13 @@ mod postgres_tests {
                 .expect("seed row");
             }
             let wrote = db
-                .put_first_member_since(community, lobby, &person, *admitted_at)
+                .put_first_member_since(Scope::Channel(community, lobby), &person, *admitted_at)
                 .await
                 .unwrap_or_else(|e| panic!("{label}: {e:?}"))
                 .is_some();
             assert_eq!(wrote, *writes, "{label}");
             let active = db
-                .get_member_role(community, lobby, &person)
+                .get_member_role(Scope::Channel(community, lobby), &person)
                 .await
                 .expect("role")
                 .is_some();

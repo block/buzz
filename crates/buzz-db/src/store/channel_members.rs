@@ -2720,19 +2720,22 @@ impl Db {
         pubkey: &[u8],
         pending: Uuid,
     ) -> Result<Option<MemberRecord>> {
+        let (community, channel) = scope.channel_key()?;
         put_first_member_with_pending(&self.pool, community, channel, pubkey, pending).await
     }
 
     /// [`Db::put_member`] for several people in one transaction, returning
     /// the role each held just before the write (see [`put_members`]).
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "put_members", system = "postgresql")]
     pub async fn put_members(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         targets: &[MemberPut<'_>],
         invited_by: Option<&[u8]>,
     ) -> Result<Vec<Result<PutMemberResult>>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         put_members(&self.pool, community_id, channel_id, targets, invited_by).await
     }
 
@@ -2752,27 +2755,31 @@ impl Db {
 
     /// Self-joins `pubkey` with the channel's `join_role` unless a membership
     /// row from this admission exists (see [`put_first_member_since`]).
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "put_first_member_since", system = "postgresql")]
     pub async fn put_first_member_since(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         pubkey: &[u8],
         admitted_at: Option<DateTime<Utc>>,
     ) -> Result<Option<MemberRecord>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         put_first_member_since(&self.pool, community_id, channel_id, pubkey, admitted_at).await
     }
 
     /// Whether `pubkey` has entered the community (see
     /// [`has_entered_community`]).
+    ///
+    /// Scope: [`Scope::User`].
     #[datastore_span(name = "has_entered_community", system = "postgresql")]
     pub async fn has_entered_community(
         &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
+        scope: Scope,
         admitted_at: Option<DateTime<Utc>>,
     ) -> Result<bool> {
-        has_entered_community(&self.pool, community_id, pubkey, admitted_at).await
+        let (community_id, pubkey) = scope.user_key()?;
+        has_entered_community(&self.pool, community_id, &pubkey.to_bytes(), admitted_at).await
     }
 
     /// Stores a kind:9000 `event` and applies its [`put_members`] writes,

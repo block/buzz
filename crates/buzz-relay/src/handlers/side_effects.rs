@@ -842,7 +842,7 @@ pub async fn validate_admin_event(
                 .any(|t| is_metadata_tag(&t.kind().to_string()));
             if !has_recognized {
                 return Err(anyhow::anyhow!(
-                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, auto_join, landing, welcome, welcome_title)"
+                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, admin_adds, auto_join, landing, welcome, welcome_title)"
                 ));
             }
 
@@ -1005,11 +1005,19 @@ pub async fn validate_admin_event(
                 labels.map_err(|e| anyhow::anyhow!("{e}"))?;
             }
 
-            // name/about/archived/visibility/ttl/labels/join_role/unlisted
-            // require owner/admin; topic/purpose allow any member who may
-            // post; auto_join, landing, welcome and welcome_title were
-            // decided above by relay role, so an event carrying only those
-            // needs neither.
+            // A group stays open, listed and permanent with admin_adds on.
+            // Its type never changes, so this needs no lock.
+            if super::groups::is_group(&channel.channel_type) {
+                if let Some(error) = super::groups::tag_error(event) {
+                    anyhow::bail!(error);
+                }
+            }
+
+            // name/about/archived/visibility/ttl/labels/join_role/unlisted/
+            // admin_adds require owner/admin; topic/purpose allow any member
+            // who may post; auto_join, landing, welcome and welcome_title
+            // were decided above by relay role, so an event carrying only
+            // those needs neither.
             let has_member_tag = event
                 .tags
                 .iter()
@@ -1164,7 +1172,10 @@ pub async fn validate_admin_event(
             // The delete runs after the event is stored, where a refusal is
             // only logged, so refuse the landing channel here. The store
             // refuses it again under the channel lock (`soft_delete_on`).
-            let landing = state.db.get_community_landing(tenant.community()).await?;
+            let landing = state
+                .db
+                .get_community_landing(Scope::Home(tenant.community()))
+                .await?;
             if landing.channel_id == Some(channel_id) {
                 return Err(anyhow::anyhow!(buzz_db::landing::LANDING_PROTECTED));
             }
@@ -1845,7 +1856,10 @@ pub async fn emit_group_discovery_events(
 ) -> anyhow::Result<()> {
     // Read before the replacement lock, so a designation committed before
     // this emission began is reflected; a move re-emits the previous channel.
-    let landing = state.db.get_community_landing(tenant.community()).await?;
+    let landing = state
+        .db
+        .get_community_landing(Scope::Home(tenant.community()))
+        .await?;
 
     let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
     let group_id = channel_id.to_string();
@@ -2621,6 +2635,15 @@ pub(crate) async fn persist_edit_metadata(
             "welcome_title" => {
                 edit.welcome_title = Some((!val.is_empty()).then(|| val.to_string()))
             }
+            "admin_adds" => {
+                // Validated during authorization; fail closed so a bad value
+                // can never reach the column.
+                edit.columns.admin_adds = Some(match val {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(anyhow::anyhow!("invalid admin_adds value: {val}")),
+                });
+            }
             _ => {}
         }
     }
@@ -3331,8 +3354,7 @@ pub(crate) async fn put_member_as_self(
     let put = state
         .db
         .put_members(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             &[buzz_db::channel_members::MemberPut {
                 pubkey,
                 requested: None,
@@ -3462,7 +3484,7 @@ async fn finish_default_channel_joins(
     // agent check.
     let user = state
         .db
-        .get_agent_channel_policy(tenant.community(), &pubkey)
+        .get_agent_channel_policy(Scope::Home(tenant.community()), &pubkey)
         .await?;
     // Use the persisted original actor even when a retry comes from the member.
     let actor = admission
@@ -3504,7 +3526,10 @@ async fn finish_default_channel_joins(
             );
         }
     }
-    let channels = state.db.list_auto_join_channels(tenant.community()).await?;
+    let channels = state
+        .db
+        .list_auto_join_channels(Scope::Home(tenant.community()))
+        .await?;
     let mut failure = None;
     for channel in channels {
         #[cfg(test)]
@@ -3642,7 +3667,7 @@ async fn join_default_on_admission(
     };
     let joined = match state
         .db
-        .put_first_member(tenant.community(), channel_id, pubkey)
+        .put_first_member(Scope::Channel(tenant.community(), channel_id), pubkey)
         .await
     {
         Ok(None) => return true,

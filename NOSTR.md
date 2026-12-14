@@ -50,14 +50,15 @@ PGPASSWORD=buzz_dev psql -h localhost -U buzz -d buzz -c \
 | **Reactions (kind:7)** | ✅ | Standard NIP-25; channel derived from target event's `#e` tag (client `#h` ignored) |
 | **Deletions (kind:5)** | ✅ | Standard NIP-09; self-authored only. `#h` optional, `#e` required |
 | **User profiles (kind:0)** | ✅ | NIP-01 metadata; synced to users table (display_name, avatar, about, NIP-05). NIP-05 handles must canonicalize to this relay's domain — off-domain or invalid handles are silently cleared. If a NIP-05 handle collides with another user's (UNIQUE constraint), the handle is skipped but other profile fields (display_name, avatar, about) are still synced. |
-| **Group creation (kind:9007)** | ✅ | NIP-29; include an `h` tag with the new channel id and a `name` tag, optional `visibility`, `channel_type`, label `t` and `unlisted` tags. The relay refuses a 9007 without `h`. It refuses a listed channel (open, not unlisted, stream or forum) whose name another listed channel already has, ignoring case and including archived ones: `invalid: an open channel named "<name>" already exists`. |
-| **Add user (kind:9000)** | ✅ | Open: any user, subject to target's `channel_add_policy` (`owner_only`/`nobody` can block). Private: owner/admin only. Self-add bypasses agent policy but not private-channel auth. A guest cannot add anyone. A new member with no role tag gets the channel's `join_role`; a non-member adding themselves may ask for `join_role` or a lower role. One event may name up to 100 people: one `p` tag each, with an optional role as the `p` tag's third element (NIP-29), falling back to the event's `role` tag. Each person is checked and added on their own. When the event names several people, the OK message is `members: ` followed by JSON listing the non-empty `added`, `updated` (role changed), `already_member` and `rejected` (`[{"reason", "pubkeys"}]`) results. The event is refused only when it is malformed or nobody it names may be added; then one person keeps the single-add error, and several get `invalid: members: {…}`. The event and its membership changes are stored together, so an `error:` rejection stores nothing and the same event can be resent; a resent stored event returns `duplicate:` without results. Re-adding someone at their current role posts no second `member_joined` notice. |
-| **Remove user (kind:9001)** | ✅ | Self-remove allowed (with last-owner guard). Removing others: owner/admin, or an active member removing their own agent. Only a channel owner may remove another channel owner. |
-| **Edit group metadata (kind:9002)** | ✅ | `name`/`about`/label `t`/`visibility`/`ttl`/`archived`/`join_role`/`unlisted` tags: owner/admin. `topic`/`purpose` tags: any member except a guest. `auto_join`, `landing`, `welcome` and `welcome_title` tags: relay owner/admin (see [Default channels](#default-channels) and [Landing channel](#landing-channel)). A relay operator may also send a 9002 that changes only `name` on a listed channel, archived ones included, whatever its channel role, so that duplicate names can be repaired; the channel stays archived. The relay refuses a `name`, `visibility` or `unlisted` change that leaves a listed channel with a name another listed channel already has: `invalid: an open channel named "<name>" already exists`. The relay refuses a private-to-open `visibility` change while the channel has, or once had, a member who is neither the sender nor an agent the sender owns (NIP-OA); removed members count, because their posts stay in its history: `invalid: a private channel with other members cannot be made open; create a new open channel instead`. Buzz applies 9002 as a partial update: an absent tag leaves that setting unchanged. |
+| **Group creation (kind:9007)** | ✅ | NIP-29; include an `h` tag with the new channel id and a `name` tag, optional `visibility`, `channel_type`, label `t`, `unlisted` and `admin_adds` tags. The relay refuses a 9007 without `h`. It refuses a listed channel (open, not unlisted, stream or forum) whose name another listed channel already has, ignoring case and including archived ones: `invalid: an open channel named "<name>" already exists`. |
+| **Add user (kind:9000)** | ✅ | Anyone in the channel except a guest or writer may add people, in open and private channels. Anyone may join an open channel themselves. In an open channel with `join_role = member`, a non-member may also add other people; in a private channel, a non-member cannot add anyone, including themselves. Adding someone else, or changing or restating someone else's role, is subject to the target's `channel_add_policy` (`owner_only`/`nobody` can block); self-add bypasses it. An owner or admin may give a new member the admin role; only an owner may grant owner. To change an active member's role, an owner may make any change except demoting the last owner; an admin may change roles other than owner and cannot grant owner; any other member or bot may make a guest a member or bot. A guest or writer cannot add anyone, and only an owner or admin grants or changes `writer` (see [Writer role](#writer-role)). With [`admin_adds`](#admin-only-adds) on, only owners and admins can add anyone or change a role. Nobody may use kind:9000 in a DM (see kind:41011) or an archived channel. A new member with no role tag gets the channel's `join_role`; a non-member adding themselves may ask for `join_role` or a lower role. One event may name up to 100 people: one `p` tag each, with an optional role as the `p` tag's third element (NIP-29), falling back to the event's `role` tag. Each person is checked and added on their own. When the event names several people, the OK message is `members: ` followed by JSON listing the non-empty `added`, `updated` (role changed), `already_member` and `rejected` (`[{"reason", "pubkeys"}]`) results. The event is refused only when it is malformed or nobody it names may be added; then one person keeps the single-add error, and several get `invalid: members: {…}`. The event and its membership changes are stored together, so an `error:` rejection stores nothing and the same event can be resent; a resent stored event returns `duplicate:` without results. Re-adding someone at their current role posts no second `member_joined` notice. |
+| **Remove user (kind:9001)** | ✅ | Self-remove allowed (with last-owner guard). Removing others: owner/admin, or an active member removing their own agent. In a DM, any person in it may remove any agent; nobody may remove a person. Only a channel owner may remove another channel owner. |
+| **Edit group metadata (kind:9002)** | ✅ | `name`/`about`/label `t`/`visibility`/`ttl`/`archived`/`join_role`/`unlisted`/`admin_adds` tags: owner/admin. `topic`/`purpose` tags: any member except a guest or writer. `auto_join`, `landing`, `welcome` and `welcome_title` tags: relay owner/admin (see [Default channels](#default-channels) and [Landing channel](#landing-channel)). A relay operator may also send a 9002 that changes only `name` on a listed channel, archived ones included, whatever its channel role, so that duplicate names can be repaired; the channel stays archived. The relay refuses a `name`, `visibility` or `unlisted` change that leaves a listed channel with a name another listed channel already has: `invalid: an open channel named "<name>" already exists`. The relay refuses a private-to-open `visibility` change while the channel has, or once had, a member who is neither the sender nor an agent the sender owns (NIP-OA); removed members count, because their posts stay in its history: `invalid: a private channel with other members cannot be made open; create a new open channel instead`. Buzz applies 9002 as a partial update: an absent tag leaves that setting unchanged. |
 | **Admin delete event (kind:9005)** | ✅ | Event author can always delete own. Otherwise owner/admin required. Target must be in same channel. |
 | **Group deletion (kind:9008)** | ✅ | Owner only. |
 | **Leave group (kind:9022)** | ✅ | Any member. Last-owner guard prevents orphaned groups. |
-| **Group metadata (kind:39000)** | ✅ | Relay-signed; always `d`, `name`, `t`, `P`, `created_at`, `join_role`; `public` or `private`; `restricted` and `closed` per the access flags below; `unlisted` when the channel is unlisted; `about` only if description non-empty; `hidden` for DM channels and private system channels; `auto_join` while the channel is a default channel; `landing`, and `welcome` and `welcome_title` when customized, on the landing channel |
+| **Group metadata (kind:39000)** | ✅ | Relay-signed; always `d`, `name`, `t`, `P`, `created_at`, `join_role`; `public` or `private`; `restricted` and `closed` per the access flags below; `unlisted` when the channel is unlisted; `admin_adds` when only owners and admins can add people; `about` only if description non-empty; `hidden` for DM channels and private system channels; `auto_join` while the channel is a default channel; `landing`, and `welcome` and `welcome_title` when customized, on the landing channel |
+| **Groups** | ✅ | kind:9007 `["channel_type", "group"]`: a named list of people, always open, only owners and admins add people, and never agents. Read only by id (`#h`, or `#d` on 39000–39003) or with `#t:["group"]`. See [Groups](#groups). |
 | **Unlisted channels** | ✅ | kind:9002 `["unlisted", "true"\|"false"]`, owner/admin, or at creation on kind:9007. An unlisted open channel is left out of every read that does not name it, for non-members: channel lists, kind:39000 without `#d`, messages, COUNT, NIP-50 search and artifact queries. Naming it by `#h` (or `#d` on 39000–39003) reads it, and kind:9021 joins it, as for any open channel. See [Unlisted channels](#unlisted-channels). |
 | **Admin-only adds** | ✅ | kind:9002 `["admin_adds", "true"\|"false"]`, owner/admin, or at creation on kind:9007. While it is on, only owners and admins can add people (kind:9000) or change roles, and nobody joins on their own (kind:9021). See [Admin-only adds](#admin-only-adds). |
 | **Group admins (kind:39001)** | ✅ | Relay-signed; `d`, channel type `t` and creator `P` tags + `p` tags with roles (`owner`, `admin`) |
@@ -589,6 +590,92 @@ means the viewer is new. Relays must answer this read, not refuse it: a filter w
 `authors` are all the reader's own pubkey passes the `#p` rule for p-gated
 kinds (see [Membership notifications](#membership-notifications)).
 
+### Groups
+
+A **group** is a named list of people, for example "design reviewers". Other
+features can then refer to the list instead of to each person. A group is a
+channel of type `group` (kind:9007 `["channel_type", "group"]`), and the
+relay always keeps three rules for it:
+
+- **Open.** Anyone in the community can read its name, description and
+  members (kind:39000–39002). A create or edit that would make it private is
+  refused (`invalid: a group is always open`), and so is one that would make
+  it unlisted (`["unlisted", "true"]`) or give it a `ttl`, since either would
+  hide the group from people who are not members.
+- **Only owners and admins add people.** `admin_adds` is always on, so
+  nobody else can add anyone or change a role, and nobody can join on their
+  own (kind:9021). A create without the tag gets it, and a create or edit
+  with `["admin_adds", "false"]` is refused. Members can still leave
+  (kind:9022), and owners and admins remove people with kind:9001.
+- **People only.** A group's members are people, never agents. The relay
+  refuses a kind:9007 group create from an agent or naming an agent in a `p`
+  tag, and refuses each person a kind:9000 names who is an agent or asks for
+  the `bot` role, with `a group's members must be people, not agents`. An
+  agent here is a pubkey whose owner the relay has recorded from a NIP-OA
+  owner attestation or a NIP-FI agent token. The check runs when someone is
+  added, so a key added before its owner is first recorded counts as a
+  person and stays in the group. A group takes no posts, so a kind:9000 that
+  asks for the [`writer`](#writer-role) role is refused too, with
+  `a group has no writer role`.
+
+Anyone can create a group and becomes its owner. A group takes only the
+kinds that manage it: kind:5, 9000, 9001, 9002, 9005, 9007, 9008 and 9022,
+each with empty content. The relay refuses every kind:9021 join, a member's
+included, with `restricted: only owners and admins can add people to this
+channel`. Anything else naming a group, such as a message, forum post,
+canvas or huddle event, is refused with `invalid: a group is a list of
+people and takes no posts`. The same holds for the other
+ways in: a workflow (kind:30620) saved in a group or posting into one,
+joining a huddle in a group, and ephemeral events such as typing indicators.
+A sender who is not a member, a guest, or anyone writing to an archived
+group gets that earlier refusal instead. A reaction takes its channel from
+its target, so one on a group event gets the reaction's own refusal,
+`invalid: reaction target event not found`.
+
+Who added or removed whom is public, like the members themselves: the
+kind:9000, 9001, 9022 and 9007 events that changed a group stay readable by
+`#h`. The relay stores no kind:40099 join, removal or leave notices in a
+group, an operator's kick included.
+
+Group names are unique among groups, ignoring case:
+`invalid: a group named "<name>" already exists`. Names are compared after
+dropping a leading `#` and surrounding whitespace, so `#design` and `design`
+are the same name, but `@design` is a different one. An archived group keeps
+its name, and a deleted group releases it. A group may still share a name
+with a stream or forum.
+
+Owners and admins can also archive a group or set `["join_role", "guest"]`,
+as on any channel. While a group is archived, nobody can be added or
+removed, but members can still leave, and a kind:9002 can unarchive it.
+`join_role` is the role a person gets when the kind:9000 that adds them
+names none. It still matters inside a group: a guest cannot edit its
+`topic` or `purpose`.
+
+Groups are **named-only**, like system channels
+([NIP-CL](docs/nips/NIP-CL.md#groups)): every read that does not name them
+leaves them out, so they never show up as chats in clients that do not know
+about them. To find them:
+
+| To find | Filter |
+| --- | --- |
+| All groups | `{"kinds": [39000], "#t": ["group"]}` |
+| My groups | `{"kinds": [39002], "#p": ["<me>"], "#t": ["group"]}`, then their kind:39000 by `#d` |
+| One group, and its members | `{"kinds": [39000, 39002], "#d": ["<group id>"]}` |
+
+The label `group` is reserved, so `#t:["group"]` matches only groups on a
+relay with this feature. A channel created before then may carry the label,
+so a client still reads the type from the first `t` tag.
+
+A relay that creates groups advertises `buzz-groups` in NIP-11
+`supported_extensions`. A relay that does not refuses a kind:9007 with
+`["channel_type", "group"]` with an `invalid:` reason, and still enforces
+every group rule on groups it already holds. An operator turns creation off
+with `BUZZ_GROUPS_ENABLED=false`; the reason is then `invalid: group creation
+is turned off on this relay`. A client offers groups, creating, listing and
+managing them, only on a relay that advertises `buzz-groups`.
+
+The CLI manages groups with `buzz groups create|list|get|update|add|remove`.
+
 ### Group Discovery
 
 The relay emits NIP-29 group state events when channels are created, updated, or membership changes.
@@ -598,7 +685,7 @@ All discovery events include a `d` tag set to the channel UUID (NIP-29 addressab
 
 | Kind | Tags | Content |
 |------|------|---------|
-| **39000** | `d=<uuid>`, `name`, `t=<channel_type>`, `P=<creator>`, `created_at=<unix seconds>`, `join_role` (always); `public` or `private`; `restricted` (private channels, and `join_role=guest`); `closed` (private channels only); `unlisted` (unlisted channels); `about` (if description non-empty); `hidden` (DM channels and private system channels); `auto_join` (open, unarchived channels with the setting on, see [Default channels](#default-channels)); `landing`, `welcome` and `welcome_title` (the landing channel only, see [Landing channel](#landing-channel)) | Group metadata. The access flags follow the channel settings (see [Announce channels](#announce-channels)). |
+| **39000** | `d=<uuid>`, `name`, `t=<channel_type>`, `P=<creator>`, `created_at=<unix seconds>`, `join_role` (always); `public` or `private`; `restricted` (private channels, `join_role=guest`, and `admin_adds`); `closed` (private channels, and `admin_adds`); `unlisted` (unlisted channels); `admin_adds` (see [Admin-only adds](#admin-only-adds)); `about` (if description non-empty); `hidden` (DM channels and private system channels); `auto_join` (open, unarchived channels with the setting on and without `admin_adds`, see [Default channels](#default-channels)); `landing`, `welcome` and `welcome_title` (the landing channel only, see [Landing channel](#landing-channel)) | Group metadata. The access flags follow the channel settings (see [Announce channels](#announce-channels)). |
 | **39001** | `d=<uuid>`, `t=<channel_type>`, `P=<creator>`, `p` tags with role label (`owner`, `admin`) | Admin list |
 | **39002** | `d=<uuid>`, `t=<channel_type>`, `P=<creator>`, `p` tags for all members | Member list |
 

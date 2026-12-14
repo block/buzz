@@ -898,7 +898,7 @@ mod postgres_tests {
     async fn stored_icon(state: &Arc<AppState>, tenant: &TenantContext) -> Option<String> {
         state
             .db
-            .get_community_discovery(tenant.community())
+            .get_community_discovery(Scope::Home(tenant.community()))
             .await
             .expect("read icon")
             .icon
@@ -1253,17 +1253,22 @@ mod postgres_tests {
             async move {
                 state
                     .db
-                    .count_events(&buzz_db::EventQuery {
-                        kinds: Some(vec![buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32]),
-                        p_tag_hex: Some(target_hex),
-                        global_only: true,
-                        // Not the landing channel's, which the add also joins.
-                        tag_values: vec![(
-                            "h".to_owned(),
-                            vec![flagged.to_string(), control.to_string()],
-                        )],
-                        ..buzz_db::EventQuery::for_community(community)
-                    })
+                    .count_events(
+                        Scope::Home(community),
+                        &buzz_db::EventQuery {
+                            kinds: Some(vec![
+                                buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32,
+                            ]),
+                            p_tag_hex: Some(target_hex),
+                            global_only: true,
+                            // Not the landing channel's, which the add also joins.
+                            tag_values: vec![(
+                                "h".to_owned(),
+                                vec![flagged.to_string(), control.to_string()],
+                            )],
+                            ..buzz_db::EventQuery::for_community(community)
+                        },
+                    )
                     .await
                     .expect("count 44100")
             }

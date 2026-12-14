@@ -20,6 +20,7 @@ use uuid::Uuid;
 use buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION;
 use buzz_core::tenant::TenantContext;
 use buzz_db::landing::LandingAdoption;
+use buzz_db::Scope;
 
 use super::side_effects::{self, SelfJoinOutcome};
 use crate::nip_fi_gate::SessionAdmissionGate;
@@ -106,7 +107,10 @@ pub(crate) async fn ensure_landing_channel(
     tenant: &TenantContext,
     state: &Arc<AppState>,
 ) -> anyhow::Result<Option<Uuid>> {
-    let adoption = state.db.ensure_landing_channel(tenant.community()).await?;
+    let adoption = state
+        .db
+        .ensure_landing_channel(Scope::Home(tenant.community()))
+        .await?;
     if let Some(outcome) = adoption.outcome() {
         metrics::counter!("buzz_landing_adoption_total", "outcome" => outcome).increment(1);
     }
@@ -248,8 +252,9 @@ pub(crate) async fn admission_joins_on_auth(
     state: &Arc<AppState>,
     pubkey: &[u8],
     gate: &Arc<SessionAdmissionGate>,
+    members_only: bool,
 ) {
-    admission_joins(tenant, state, pubkey, gate).await;
+    admission_joins(tenant, state, pubkey, gate, members_only).await;
     #[cfg(test)]
     crate::nip_fi_test_hooks::after_auto_join(tenant.community()).await;
 }
@@ -259,6 +264,7 @@ async fn admission_joins(
     state: &Arc<AppState>,
     pubkey: &[u8],
     gate: &Arc<SessionAdmissionGate>,
+    members_only: bool,
 ) {
     let member = hex::encode(pubkey);
     let landing = match ensure_landing_channel(tenant, state).await {
@@ -271,8 +277,12 @@ async fn admission_joins(
     };
     // `Some` in roster mode, where the roster row's `created_at` bounds the
     // evidence and the default-channel history.
-    let admitted_at = if state.config.require_relay_membership {
-        match state.db.get_relay_member(tenant.community(), &member).await {
+    let admitted_at = if members_only {
+        match state
+            .db
+            .get_relay_member(Scope::Home(tenant.community()), &member)
+            .await
+        {
             Ok(Some(row)) => Some(row.created_at),
             // Removed from the roster since admission: the session is
             // being closed, so it joins nothing.
@@ -286,10 +296,11 @@ async fn admission_joins(
     } else {
         None
     };
-    let entered = match state
-        .db
-        .has_entered_community(tenant.community(), pubkey, admitted_at)
-        .await
+    let entered = match async {
+        let scope = crate::state::user_scope(tenant.community(), pubkey)?;
+        state.db.has_entered_community(scope, admitted_at).await
+    }
+    .await
     {
         Ok(entered) => entered,
         Err(e) => {
@@ -308,7 +319,11 @@ async fn admission_joins(
             };
             match state
                 .db
-                .put_first_member_since(tenant.community(), landing, pubkey, admitted_at)
+                .put_first_member_since(
+                    Scope::Channel(tenant.community(), landing),
+                    pubkey,
+                    admitted_at,
+                )
                 .await
             {
                 Ok(None) => {}

@@ -508,11 +508,11 @@ impl Db {
     /// Returns the community's workspace icon and landing channel in one
     /// read, for its NIP-11 document. Read live, so a fresh document reflects
     /// a committed kind:9002 `landing` or kind:9033.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_community_discovery", system = "postgresql")]
-    pub async fn get_community_discovery(
-        &self,
-        community_id: CommunityId,
-    ) -> Result<CommunityDiscovery> {
+    pub async fn get_community_discovery(&self, scope: Scope) -> Result<CommunityDiscovery> {
+        let community_id = scope.home_key()?;
         let row: Option<(Option<String>, Option<Uuid>)> =
             sqlx::query_as("SELECT icon, landing_channel_id FROM communities WHERE id = $1")
                 .bind(community_id.as_uuid())

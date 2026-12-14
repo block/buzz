@@ -344,7 +344,7 @@ pub(crate) async fn create_channel_with_event(
 /// Inserts the channel row, its owner and its initial members on `tx`.
 /// Returns `false`, having written nothing, when `channel_id` already exists.
 pub(crate) async fn insert_channel_rows(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     channel: NewChannel<'_>,
 ) -> Result<bool> {

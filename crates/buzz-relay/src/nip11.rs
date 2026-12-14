@@ -307,6 +307,10 @@ impl RelayInfo {
             "buzz-admin-adds".to_string(),
             // kind:9050 edits an existing Solo member's access.
             "buzz-solo-member-role".to_string(),
+            // kind:41011 `["history","agents"]`: agents join this DM in place,
+            // or nothing changes. A relay without it ignores or refuses the
+            // tag, so a client checks this before sending it.
+            "buzz-dm-agents".to_string(),
             // NIP-11 `landing_channel`, kind:9002 `landing`/`welcome`/
             // `welcome_title` and the landing kind:39000 tags (NOSTR.md,
             // Landing channel).
@@ -507,6 +511,15 @@ pub(crate) async fn nip11_document(
         }
     }
     let tenant = policy.tenant(raw_host);
+    let members_only = match tenant.as_ref() {
+        Some(tenant) => crate::members_only::for_tenant(state, tenant)
+            .await
+            .map_err(|_| {
+                crate::nip_fi_core::http_denial(buzz_auth::DenialClass::AuthorizationUnavailable)
+            })?,
+        None => state.config.require_relay_membership,
+    };
+    let (relay_self, advertise_nip43) = nip11_facts(state, members_only);
     let discovery = match tenant.as_ref() {
         Some(tenant) => community_discovery_for_tenant(state, tenant).await,
         None => Default::default(),
@@ -625,7 +638,7 @@ async fn community_discovery_for_tenant(
 ) -> buzz_db::community::CommunityDiscovery {
     state
         .db
-        .get_community_discovery(tenant.community())
+        .get_community_discovery(Scope::Home(tenant.community()))
         .await
         .unwrap_or_default()
 }
@@ -1079,10 +1092,10 @@ mod tests {
     }
 
     /// Clients refuse NIP-CL labels and system channels, newest-first
-    /// search, unlisted channels, Solo role edits and the landing channel
-    /// unless the relay says it supports them, so every document must advertise
-    /// these extensions. No `landing_channel` is serialized until one is
-    /// designated: never `null`, never `""`.
+    /// search, unlisted channels, admin-only adds, Solo role edits and the
+    /// landing channel unless the relay says it supports them, so every
+    /// document must advertise these extensions. No `landing_channel` is
+    /// serialized until one is designated: never `null`, never `""`.
     #[test]
     fn advertises_channel_and_search_extensions() {
         let info = RelayInfo::build(
@@ -1101,6 +1114,7 @@ mod tests {
         assert!(extensions.contains(&"buzz-unlisted-channels".to_string()));
         assert!(extensions.contains(&"buzz-admin-adds".to_string()));
         assert!(extensions.contains(&"buzz-solo-member-role".to_string()));
+        assert!(extensions.contains(&"buzz-dm-agents".to_string()));
         assert!(extensions.contains(&"buzz-landing-channel".to_string()));
 
         let mut info = RelayInfo::build(

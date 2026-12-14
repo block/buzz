@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
 
@@ -23,7 +24,7 @@ async fn relay_member(state: &AppState, tenant: &TenantContext, role: &str) -> K
     state
         .db
         .add_relay_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &keys.public_key().to_hex(),
             role,
             None,
@@ -174,7 +175,7 @@ async fn landing_tags_need_a_relay_owner_or_admin_and_a_stream() {
     assert_eq!(
         state
             .db
-            .get_community_landing(tenant.community())
+            .get_community_landing(Scope::Home(tenant.community()))
             .await
             .expect("landing"),
         buzz_db::landing::CommunityLanding::default(),
@@ -315,7 +316,7 @@ async fn landing_designation_is_projected_advertised_and_protected() {
     }
     let after = state
         .db
-        .get_channel(tenant.community(), b)
+        .get_channel(Scope::Channel(tenant.community(), b))
         .await
         .expect("b");
     assert!(after.deleted_at.is_none() && after.archived_at.is_none());
@@ -346,12 +347,13 @@ async fn provisioning_creates_the_landing_general() {
 
     let response = crate::handlers::community_provisioning::provision_community(
         &state,
-        &operator.public_key(),
+        &crate::api::operator::AuthorizedOperator::for_test(operator.public_key()),
         crate::handlers::community_provisioning::ProvisionCommunityRequest {
             host: host.clone(),
             initial_owner_pubkey: Some(owner.public_key().to_hex()),
             create_only: true,
             initial_requires_nip_fi: None,
+            initial_require_relay_membership: None,
         },
     )
     .await
@@ -362,14 +364,14 @@ async fn provisioning_creates_the_landing_general() {
 
     let landing = state
         .db
-        .get_community_landing(community)
+        .get_community_landing(Scope::Home(community))
         .await
         .expect("landing")
         .channel_id
         .expect("provisioning designates a landing channel");
     let general = state
         .db
-        .get_channel(community, landing)
+        .get_channel(Scope::Channel(community, landing))
         .await
         .expect("general");
     assert_eq!(general.name, "general");
@@ -377,7 +379,10 @@ async fn provisioning_creates_the_landing_general() {
     assert_eq!(
         state
             .db
-            .get_member_role(community, landing, &owner.public_key().to_bytes())
+            .get_member_role(
+                Scope::Channel(community, landing),
+                &owner.public_key().to_bytes()
+            )
             .await
             .expect("owner role")
             .as_deref(),

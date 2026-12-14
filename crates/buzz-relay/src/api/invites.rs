@@ -1483,16 +1483,19 @@ mod postgres_tests {
     ) -> i64 {
         state
             .db
-            .count_events(&buzz_db::EventQuery {
-                kinds: Some(vec![buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32]),
-                p_tag_hex: Some(member_hex.to_string()),
-                global_only: true,
-                tag_values: vec![(
-                    "h".to_owned(),
-                    channels.iter().map(Uuid::to_string).collect(),
-                )],
-                ..buzz_db::EventQuery::for_community(community)
-            })
+            .count_events(
+                Scope::Home(community),
+                &buzz_db::EventQuery {
+                    kinds: Some(vec![buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32]),
+                    p_tag_hex: Some(member_hex.to_string()),
+                    global_only: true,
+                    tag_values: vec![(
+                        "h".to_owned(),
+                        channels.iter().map(Uuid::to_string).collect(),
+                    )],
+                    ..buzz_db::EventQuery::for_community(community)
+                },
+            )
             .await
             .expect("count 44100")
     }
@@ -1694,7 +1697,7 @@ mod postgres_tests {
         );
         let landing = state
             .db
-            .get_community_landing(community)
+            .get_community_landing(Scope::Home(community))
             .await
             .expect("landing")
             .channel_id

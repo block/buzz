@@ -795,31 +795,22 @@ async fn test_dm_discovery_events_emitted() {
         .await
         .expect("membership EOSE");
 
-    // The relay may also enroll a fresh key into the landing channel; skip its
-    // notice by requiring the DM's `h` tag.
-    let membership = membership_events
-        .iter()
-        .find(|e| {
+    assert!(
+        membership_events.iter().any(|e| {
             e.kind == Kind::Custom(44100)
                 && e.tags.iter().any(|t| {
                     let p = t.as_slice();
                     p.len() >= 2 && p[0] == "p" && p[1] == a_pubkey_hex
                 })
+                // Other tests' auto-joins and the landing channel join can
+                // notify A about other channels on this shared relay; only
+                // the DM's notice counts.
                 && e.tags.iter().any(|t| {
                     let p = t.as_slice();
                     p.len() >= 2 && p[0] == "h" && p[1] == channel_id
                 })
-        })
-        .expect("kind:44100 membership notification addressed to A");
-
-    let membership_has_h = membership.tags.iter().any(|t| {
-        let p = t.as_slice();
-        p.len() >= 2 && p[0] == "h" && p[1] == channel_id
-    });
-    assert!(
-        membership_has_h,
-        "kind:44100 missing h tag = DM channel id. tags: {:?}",
-        membership.tags
+        }),
+        "kind:44100 membership notification for the DM channel addressed to A missing: {membership_events:?}"
     );
 
     let sid_discovery = sub_id("dm-discovery-39000");

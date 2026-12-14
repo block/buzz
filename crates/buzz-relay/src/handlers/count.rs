@@ -41,6 +41,7 @@ pub async fn handle_count(
 
     // P-gated kinds (gift wraps, member notifications, observer frames) require
     // #p or authors naming only the caller — same enforcement as WS REQ handler.
+    let pubkey_bytes = pubkey.to_vec();
     let authed_pubkey_hex = hex::encode(&pubkey_bytes);
     if !super::req::p_gated_filters_authorized(&filters, &authed_pubkey_hex) {
         conn.send(RelayMessage::closed(&sub_id, super::req::P_GATED_REFUSAL));
