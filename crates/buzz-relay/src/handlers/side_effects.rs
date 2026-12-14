@@ -832,6 +832,17 @@ pub async fn validate_admin_event(
             }
         }
         9002 => {
+            // A channel's membership authority is named at creation and never
+            // changes (NIP-MA). The tag is refused while the relay honors the
+            // NIP or the channel has an authority, whoever sends it.
+            if (state.config.membership_authority_enabled || channel.membership_authority.is_some())
+                && event.tags.iter().any(|t| {
+                    t.kind().to_string()
+                        == buzz_core::membership_authority::MEMBERSHIP_AUTHORITY_TAG
+                })
+            {
+                anyhow::bail!(super::membership_authority::AUTHORITY_IMMUTABLE);
+            }
             // EDIT_METADATA: require at least one recognized metadata tag.
             let has_recognized = event
                 .tags
