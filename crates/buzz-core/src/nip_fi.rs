@@ -1,7 +1,9 @@
 //! Shared NIP-FI mode and deterministic community rollout policy.
 
 /// Variant names are stable contract values; do not rename without a
-/// `VERIFIER_CONTRACT_VERSION` bump.
+/// `VERIFIER_CONTRACT_VERSION` bump. The default is `Off`, so a `Db` built
+/// without relay configuration never enforces NIP-FI on delegated writes;
+/// relay startup always sets the configured mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NipFiMode {
     /// NIP-FI is disabled. Protected ingresses are unreachable or absent.
