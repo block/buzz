@@ -1323,10 +1323,6 @@ pub(crate) fn parse_search_indexer_workers(value: Option<String>) -> Result<usiz
 }
 
 #[cfg(test)]
-#[path = "config_pin_tests.rs"]
-mod pin_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 

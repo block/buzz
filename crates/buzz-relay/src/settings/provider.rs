@@ -247,10 +247,10 @@ mod tests {
         provider_from(&snapshot(pairs))
     }
 
-    /// Prod bb-block today: the retired environment provider plus the
-    /// legacy Send Later vars. It must keep Send Later on and report static.
+    /// A legacy `environment` provider setup with the old Send Later vars.
+    /// It must keep Send Later on and report static.
     #[tokio::test]
-    async fn prod_environment_provider_setup_still_serves_send_later() {
+    async fn legacy_environment_provider_setup_still_serves_send_later() {
         let flags = FeatureFlags::from_snapshot(snapshot(&[
             (PROVIDER_ENV, "environment"),
             (

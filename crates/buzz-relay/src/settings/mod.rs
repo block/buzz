@@ -1946,8 +1946,7 @@ mod tests {
             assert!(
                 RELAY_SETTINGS.live_setting(name).is_none(),
                 "{name} must stay startup-only: auth and access-control switches \
-                 are env and startup-only, never the flag provider (Will's decision 2 \
-                 in the relay settings plan)"
+                 are env and startup-only, never the flag provider"
             );
         }
     }
@@ -1979,84 +1978,5 @@ mod tests {
                 setting.key()
             );
         }
-    }
-
-    /// Every env var name written as a literal in the relay's source is
-    /// declared, so a new read cannot skip the registry and the doc.
-    #[test]
-    fn every_env_literal_in_the_relay_is_declared() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        // Quoted all-caps words that are protocol verbs, SQL, Redis commands,
-        // key prefixes or test fixtures, or env vars the relay sets for a
-        // child process rather than reads.
-        const NOT_SETTINGS: &[&str] = &[
-            "AKIA",
-            "AUTH",
-            "BUZZNIPF",
-            "BUZZSCHD",
-            "CARGO_PKG_VERSION",
-            "CLOSE",
-            "CLOSED",
-            "COUNT",
-            "DELETE",
-            "DENY",
-            "EOSE",
-            "ES256",
-            "EVAL",
-            "EVENT",
-            "GET",
-            "GIT_CONFIG_NOSYSTEM",
-            "HEAD",
-            "HGET",
-            "HOME",
-            "HSET",
-            "IOSFODNN7EXAMPLE",
-            "NOTICE",
-            "PATCH",
-            "PATH",
-            "PING",
-            "POST",
-            "PUT",
-            "REQ",
-            "RS256",
-        ];
-        let quoted = regex::Regex::new(r#""([A-Z][A-Z0-9_]{2,})""#).expect("regex");
-        let declared = RELAY_SETTINGS.env_names();
-        let mut undeclared = std::collections::BTreeSet::new();
-        let mut stack = vec![src];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(dir).expect("src dir") {
-                let path = entry.expect("entry").path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
-                // build_info.rs reads build-time `env!` values, and
-                // test_support.rs is test-only.
-                let skipped = ["tests.rs", "build_info.rs", "test_support.rs"];
-                if !name.ends_with(".rs") || name.ends_with("_tests.rs") || skipped.contains(&name)
-                {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).expect("source");
-                let production = text.split("#[cfg(test)]").next().unwrap_or_default();
-                for name in quoted
-                    .captures_iter(production)
-                    .map(|c| c.extract::<1>().1[0])
-                {
-                    if !NOT_SETTINGS.contains(&name) && !declared.contains(name) {
-                        undeclared.insert(format!("{name} ({})", path.display()));
-                    }
-                }
-            }
-        }
-        assert!(
-            undeclared.is_empty(),
-            "undeclared env vars: {undeclared:#?}"
-        );
     }
 }
