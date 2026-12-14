@@ -4411,7 +4411,9 @@ mod postgres_tests {
     /// Community purge reaches the `active`, the `building` and a `retiring`
     /// generation, including one of a mapping version this build does not
     /// support, as a release that dropped it leaves: purge needs no document
-    /// shape, so it still clears it.
+    /// shape, so it still clears it. The `active` one is at mapping version 4
+    /// and the `building` one at the newest, as while a deployment moves
+    /// between them.
     #[tokio::test]
     #[ignore = "requires Postgres and OpenSearch"]
     async fn bluegreen_community_purge_deletes_from_every_live_generation() {
@@ -4426,16 +4428,22 @@ mod postgres_tests {
             url: opensearch_url,
             basic_auth: None,
             aws_sigv4: None,
-            index_prefix: prefix,
+            index_prefix: prefix.clone(),
             index_settings: Default::default(),
         })
         .expect("construct SearchIndex");
 
-        // Record gen 1 (`active`) with complete backfill and start gen 2 (`building`).
+        // Record gen 1 (`active`, version 4) with complete backfill and start
+        // gen 2 (`building`, the newest version).
+        assert!(buzz_search::opensearch::supports_mapping_version(4));
+        let gen1_index = format!("{prefix}messages-v4-g1-{}", Uuid::new_v4().simple());
         let gen1 = buzz_db::search_index::register_first(
             db.pool(),
-            configured.generation_names(1),
-            buzz_search::opensearch::MAPPING_VERSION as i32,
+            buzz_db::search_index::GenerationNames {
+                write_alias: format!("{gen1_index}-write"),
+                index_name: gen1_index,
+            },
+            4,
             true,
         )
         .await
@@ -4451,6 +4459,10 @@ mod postgres_tests {
         let gen2 = buzz_search::generations::start(&db, &configured)
             .await
             .expect("start building gen 2");
+        assert_eq!(
+            gen2.mapping_version,
+            buzz_search::opensearch::MAPPING_VERSION as i32
+        );
 
         let idx1 = configured.at(&gen1);
         let idx2 = configured.at(&gen2);

@@ -3,7 +3,13 @@
 With `BUZZ_OPENSEARCH_URL` set, the relay keeps an OpenSearch index of
 messages up to date through the `search_outbox` table, and backfills the
 messages stored before it was set. Searches run on Postgres unless the
-`buzz.relay.search.backend` flag says otherwise.
+`buzz.relay.search.backend` flag says otherwise. Local development and CI are
+tested against OpenSearch 3.7.
+
+From mapping version 5, which a new deployment starts at, the index stores
+the text of every message, direct messages included. Read
+[Security](#security) and restrict cluster and snapshot access before you
+deploy.
 
 | Variable | Meaning |
 | --- | --- |
@@ -92,7 +98,47 @@ next generation only. To change a live index:
 - `number_of_shards`: set the variable on every relay, then build a new
   generation with the [blue/green rebuild](#bluegreen-rebuild-zero-downtime).
 
+## Security
+
+The index holds the words of every indexed message, direct messages
+included, so anyone who can query the cluster can search them. From mapping
+version 5 it also keeps each message's text in the document's `_source`, so
+anyone with read access to the cluster can read every message verbatim, as
+it was last written, not only match its terms. That includes:
+
+- roles or users allowed to query the cluster or its `buzz-*` indexes;
+- dashboard users of the cluster;
+- operator tools that reach the cluster, such as `buzz-admin`.
+
+Limit cluster access to the relays and the operator tools that need it.
+
+Cluster snapshots include `_source`, so a snapshot keeps the text of every
+message the index held when it was taken. A message deleted later stays
+readable in every snapshot taken before, until those snapshots expire.
+Restrict who can read or restore snapshots, and set snapshot retention with
+that in mind.
+
+A removed document's text also stays in the index's segment files until
+OpenSearch merges them (see "Removed text on disk" in
+[Known gaps](#known-gaps)).
+
+A new deployment starts at version 5 with no operator step, so restrict
+cluster and snapshot access before the first deploy with
+`BUZZ_OPENSEARCH_URL`. An existing deployment gets version 5 when it moves
+to it ([Changing the mapping](#changing-the-mapping)); restrict access before
+running `buzz-admin search-index start` or `replace` with a release that
+builds version 5.
+
+The text is stored so that an index can be copied (`_reindex`) or updated
+in place (`_update_by_query`) from its own documents, which both read
+`_source`. Storing it grows the index by about the size of the compressed
+message text. Searches never ask for it, and the relay re-reads every hit
+from Postgres.
+
 ## Rollout order
+
+Before the first step, restrict cluster and snapshot access as
+[Security](#security) describes: the first index holds message text.
 
 1. Deploy a release that lists `search_outbox` and `search_backfill` as
    pending deletion-scoped tables
@@ -126,8 +172,8 @@ backfills that community again.
 
 Each index the relay creates is a numbered generation, recorded in the
 deployment-wide `search_index_generations` table: generation `N` is an
-index `buzz-messages-v4-gN-<suffix>`, written only through its own alias
-`buzz-messages-v4-gN-<suffix>-write`. The suffix is random, so neither name
+index `buzz-messages-v5-gN-<suffix>`, written only through its own alias
+`buzz-messages-v5-gN-<suffix>-write`. The suffix is random, so neither name
 is ever reused, not even when a Postgres restore hands out a generation
 number again while the cluster kept that generation's index. A cluster that
 still resolves a deleted index's name for a while (as OpenSearch Serverless
@@ -140,12 +186,13 @@ Backfill progress records the generation it was made for, so a new
 generation backfills every community without clearing the old progress.
 
 The first relay with migration `0113` to hold the indexer lease records the
-index the alias `buzz-messages` points at (such as `buzz-messages-v3`, from
-before generations) as generation 1 and keeps its backfill progress. An
-adopted index of a mapping version the relay does not support is never
-written: indexing stops until an operator
+index the alias `buzz-messages` points at (`buzz-messages-v4` from the last
+relays before generations) as generation 1, at the mapping version its name
+carries, and keeps its backfill progress. Until then relays search
+`buzz-messages-v4`. An adopted index of a mapping version the relay does not
+support is never written: indexing stops until an operator
 [replaces it](#replacing-the-index). With no such index it records
-and creates `buzz-messages-v4-g1-<suffix>`. It also creates a
+and creates `buzz-messages-v5-g1-<suffix>`. It also creates a
 generation an operator recorded with `buzz-admin search-index replace`.
 Nothing else changes generations: when the active generation's index is
 missing, or present without its write alias (created again under its old
@@ -161,7 +208,7 @@ and its `search_index_generations` rows to start over under the new one.
 Every index also carries the alias `buzz-messages`. A relay or
 `buzz-admin deletions` from before generations starts each indexing pass and
 each search purge by checking that this alias points only at its own
-index, such as `buzz-messages-v3`. So it keeps working while generation 1 is that index,
+index, such as `buzz-messages-v4`. So it keeps working while generation 1 is that index,
 and once a later generation exists its passes and purges fail with "alias
 points at ..." instead of writing. One case it does not cover: if the index
 is lost while such a relay holds the indexer lease, that relay creates
@@ -332,8 +379,13 @@ ends a transaction that idles longer, which would lose the batch while its
 request is still in flight. A lower timeout than a slow cluster needs for
 one bulk request stops indexing; the queue keeps its rows.
 
-The index holds the words of every indexed message, DMs included, so anyone
-who can query the cluster can search them. Limit cluster access to the relays.
+From mapping version 5 the index stores message text, so cluster and
+snapshot access is access to every message; see [Security](#security). The
+relay does not copy indexes yet: every rebuild still reads Postgres. A copy
+made with `_reindex` carries over whatever the old index has wrong, such as
+an edit missed during a rebuild or a delete that landed late, so a
+copy-based rebuild would need to end with a check against Postgres and is
+not equivalent to a rebuild from Postgres.
 
 If you stream Postgres changes through logical replication, leave
 `search_outbox` and `search_backfill` out of the publication. Their rows are
@@ -612,7 +664,7 @@ self-hosted or managed cluster, on its own schedule on Serverless. Postgres find
 
 ## Changing the mapping
 
-The index name carries its mapping version (`buzz-messages-v4-g2-<suffix>`),
+The index name carries its mapping version (`buzz-messages-v5-g2-<suffix>`),
 and each generation keeps the version it was built at. A release that
 introduces mapping version N also reads and writes version N-1, so a relay
 writes each generation in its own shape and searches whichever is active. A
@@ -640,6 +692,20 @@ To move from version N-1 to N:
    document shape, so a forgotten N-1 generation can still be purged and
    retired after that release.
 
+**Versions.** This release builds version 5 and also reads and writes
+version 4:
+
+- 4: word parts, accent folding, stems and recency, without prefix subfields.
+  Message text is indexed but left out of `_source`.
+- 5: version 4, keeping the message text in `_source`. Anyone with read
+  access to the cluster or its snapshots can then read every message; see
+  [Security](#security) before moving to it.
+  Searches and their results are the same.
+
+A deployment at version 4 keeps searching and indexing its version 4
+generation after upgrading, and changes nothing on its own. Move it to version
+5 with the steps above. A new deployment starts at version 5.
+
 **Rolling back.** Before `promote`, run `abort` first, then roll back the
 release: an older release ignores a `building` generation it cannot write,
 but aborting leaves nothing half built. There is no binary rollback past
@@ -665,6 +731,41 @@ After `promote`, such a relay fails its searches through OpenSearch and, if
 it holds the indexer lease, stops indexing and reports the index
 unavailable; rows stay queued, so no write is lost once it is upgraded.
 
+### What needs a new mapping version
+
+| Change | How |
+| --- | --- |
+| `refresh_interval`, `number_of_replicas` | In place, on the live index, with `PUT /<index>/_settings`, and set `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` or `BUZZ_OPENSEARCH_INDEX_REPLICAS` to match so the next generation gets it. No release. The variable takes only a positive interval, so turning refresh off (`-1`) is a live-index change only, undone after the load. Serverless manages replicas itself and refreshes on its own schedule. See [Index settings](#index-settings). |
+| Analyzers, field types, field renames, `_source`, anything else that changes how a stored document looks | A new mapping version and the [blue/green rebuild](#bluegreen-rebuild-zero-downtime), as above. |
+| Shard count, fixed when an index is created | Set `BUZZ_OPENSEARCH_INDEX_SHARDS` on every relay, then build a new generation through the blue/green rebuild, at the same mapping version unless the release also brings a new one. Not on Serverless, which manages shards itself. |
+| A new field | A new mapping version, for now. |
+
+Why a new field is not added to a live index:
+
+- The mapping is `dynamic: strict` and the index name carries its mapping
+  version, so every document in a version N index has shape N.
+- Nothing in the relay stops it, which is why this rule exists. The relay
+  never reads a live index's mapping, only the version recorded for its
+  generation, so a field added with `PUT /<index>/_mapping` neither makes it
+  report the index unavailable nor builds a new generation.
+- Order matters. With `dynamic: strict`, a relay that writes the field before
+  every writable index (`active` and `building`) has it gets those writes
+  rejected, and their rows parked.
+- A rolling deploy leaves gaps. While a relay on the previous release holds
+  the indexer lease, it writes documents without the field, and nothing fills
+  them in later.
+- Existing documents still need a full pass. A field that search filters or
+  ranks on must be filled for every stored message, which is the same
+  Postgres read a rebuild into a new generation already does.
+- Updating documents in place (`_update_by_query`) rebuilds each one from
+  `_source`. On a version 4 index, which leaves message text out of
+  `_source`, that would drop the text from the index. Only from version 5 is
+  it possible at all.
+
+Revisit this for a field whose feature tolerates older messages lacking it,
+once there is a way to add the field to every writable index and deploy
+every relay before any relay writes it.
+
 ## Known gaps
 
 - **Postgres crash or failover.** The version sequence can hand out values
@@ -686,8 +787,8 @@ unavailable; rows stay queued, so no write is lost once it is upgraded.
   carried after the new generation's backfill read that message reaches only
   the old index, until the message changes again.
 - **Removed text on disk.** A removed document can no longer be found, but
-  its text stays in the index's files until OpenSearch merges them. The
-  relay does not force that merge.
+  its words, and from version 5 its stored text, stay in the index's files
+  until OpenSearch merges them. The relay does not force that merge.
 
 In the two cases before this one, a search can match text a message no longer has. Every
 hit is re-read from Postgres before it is returned, so that text is never
@@ -755,3 +856,8 @@ curl -s 'localhost:9200/buzz-messages/_search?pretty'
 just test-search              # runs Postgres FTS + OpenSearch tests
 just test-search -E 'binary(/^postgres_opensearch_/)'
 ```
+
+The `opensearch-data` volume upgrades in-place from OpenSearch 2.x to 3.7,
+but the upgrade is one-way: if you switch back to an older branch pinned to
+2.x, OpenSearch will refuse to downgrade node metadata until you reset the
+volume with `docker compose --profile search down -v`.

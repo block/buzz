@@ -16,7 +16,7 @@ use super::group_state_postgres_tests::{
 };
 use super::groups::{
     GROUP_ADMIN_ADDS_REQUIRED, GROUP_CREATION_OFF, GROUP_MUST_BE_LISTED, GROUP_MUST_BE_OPEN,
-    GROUP_NEVER_EXPIRES, GROUP_PEOPLE_ONLY, GROUP_TAKES_NO_POSTS,
+    GROUP_NEVER_EXPIRES, GROUP_NO_WRITERS, GROUP_PEOPLE_ONLY, GROUP_TAKES_NO_POSTS,
 };
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
@@ -274,6 +274,15 @@ async fn a_group_holds_only_people_added_by_its_admins() {
         .await,
         GROUP_PEOPLE_ONLY,
     );
+    for tags in [
+        &[&["h", &h][..], &["p", &other_hex, "writer"]][..],
+        &[&["h", &h], &["p", &other_hex], &["role", "writer"]],
+    ] {
+        refused_with(
+            try_publish(&state, &tenant, &owner, 9000, tags).await,
+            GROUP_NO_WRITERS,
+        );
+    }
     // A member who is not an admin cannot add anyone, and nobody self-joins.
     assert!(
         try_publish(

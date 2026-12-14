@@ -152,6 +152,8 @@ struct FakeRelay {
     lookups: Mutex<Vec<LookupResult>>,
     seen: Mutex<Vec<Seen>>,
     asked: Mutex<Vec<(Url, Vec<String>)>>,
+    /// A store whose messages another worker claims during the next submit.
+    reclaim: Mutex<Option<Arc<MemoryStore>>>,
 }
 
 impl FakeRelay {
@@ -166,6 +168,7 @@ impl FakeRelay {
             lookups: Mutex::new(lookups),
             seen: Mutex::default(),
             asked: Mutex::default(),
+            reclaim: Mutex::default(),
         })
     }
 }
@@ -205,6 +208,12 @@ impl RelayClient for FakeRelay {
             .lock()
             .unwrap()
             .push((url.clone(), event.clone(), request_signer));
+        let reclaim = self.reclaim.lock().unwrap().take();
+        if let Some(store) = reclaim {
+            let later = t0() + Duration::hours(2);
+            let taken = store.claim_due_messages(later, CLAIM_LEASE, 8).await;
+            assert_eq!(taken.unwrap().len(), 1, "another worker takes the claim");
+        }
         next(
             &self.responses,
             SubmitResult::Retry("no scripted response".to_owned()),
@@ -454,6 +463,66 @@ async fn retry_keeps_message_queued_with_same_event_id_then_accepts() {
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[1].1.id.to_hex(), first_event_id);
     assert!(relay.asked.lock().unwrap().is_empty(), "stamp still fresh");
+}
+
+#[tokio::test]
+async fn each_attempt_records_how_long_the_message_waited() {
+    let (store, _) = seeded_store().await;
+    let relay = FakeRelay::new(vec![
+        SubmitResult::Retry("relay returned 429".to_owned()),
+        SubmitResult::Accepted,
+    ]);
+    let signer: Arc<dyn MessageSigner> = Arc::new(GatewayKeySigner::new(Keys::generate()));
+    fn five_minutes_later() -> DateTime<Utc> {
+        t0() + Duration::minutes(5)
+    }
+
+    let (recorder, handle) = crate::metrics::test_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let first = forwarder(
+        store.clone(),
+        relay.clone(),
+        signer.clone(),
+        one_second_later,
+    );
+    assert_eq!(first.run_once().await.unwrap(), 1);
+    let second = forwarder(store, relay, signer, five_minutes_later);
+    assert_eq!(second.run_once().await.unwrap(), 1);
+
+    // The webhook arrived at t0: the retry waited 1 s, the send 300 s.
+    let scrape = handle.render();
+    for (outcome, seconds) in [("retry", 1), ("accepted", 300)] {
+        let labels = format!(r#"{{stage="forward",outcome="{outcome}"}}"#);
+        for (series, expected) in [("sum", seconds), ("count", 1)] {
+            let name = format!("webhook_gateway_queue_age_seconds_{series}{labels} ");
+            let value = scrape
+                .lines()
+                .find_map(|line| line.strip_prefix(name.as_str()))
+                .and_then(|value| value.parse::<f64>().ok());
+            assert_eq!(value, Some(f64::from(expected)), "{name}\n{scrape}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_attempt_whose_claim_was_lost_records_no_queue_age() {
+    let (store, key) = seeded_store().await;
+    let relay = FakeRelay::new(vec![SubmitResult::Accepted]);
+    *relay.reclaim.lock().unwrap() = Some(store.clone());
+    let signer: Arc<dyn MessageSigner> = Arc::new(GatewayKeySigner::new(Keys::generate()));
+
+    let (recorder, handle) = crate::metrics::test_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let f = forwarder(store.clone(), relay, signer, one_second_later);
+    assert_eq!(f.run_once().await.unwrap(), 1);
+
+    let row = store.message(&key).unwrap();
+    assert_eq!(row.state, DeliveryState::Queued, "the newer claim owns it");
+    let scrape = handle.render();
+    assert!(
+        !scrape.contains(r#"webhook_gateway_queue_age_seconds_count{stage="forward""#),
+        "{scrape}"
+    );
 }
 
 #[tokio::test]

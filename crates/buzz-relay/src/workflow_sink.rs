@@ -428,6 +428,7 @@ impl ActionSink for RelayActionSink {
                 &author_pubkey_bytes,
                 &channel,
                 is_member,
+                crate::handlers::ingest::ChannelWrite::Post,
             )
             .await
             .map_err(|e| ActionSinkError::Database(e.to_string()))?

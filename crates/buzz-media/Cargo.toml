@@ -26,6 +26,8 @@ infer = "0.19"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 blurhash = "0.2"
 webp = { version = "0.3", default-features = false }
+# Animated WebP encoding; already in the graph through `webp`.
+libwebp-sys = "0.9"
 imagesize = "0.14"
 bytes = "1"
 mp4 = "0.14"
@@ -36,4 +38,5 @@ futures-core = "0.3"
 quick-xml = { version = "0.38", features = ["serialize"] }
 
 [dev-dependencies]
+png = "0.18"
 tokio = { workspace = true, features = ["test-util"] }

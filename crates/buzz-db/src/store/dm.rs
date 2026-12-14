@@ -247,6 +247,7 @@ async fn find_opened_dm(
     if by_people {
         return Ok(Some(found));
     }
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let members: HashSet<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL",
@@ -478,6 +479,7 @@ pub async fn list_dms_for_user(
 
     // Fetch DM channel IDs where this user is an active member.
     let channel_rows = if let Some(ts) = cursor_ts {
+        // scope-lint: roster: DMs refuse the writer role, so every DM member reads
         sqlx::query(
             r#"
             SELECT c.id, c.created_at, c.updated_at
@@ -503,6 +505,7 @@ pub async fn list_dms_for_user(
         .fetch_all(pool)
         .await?
     } else {
+        // scope-lint: roster: DMs refuse the writer role, so every DM member reads
         sqlx::query(
             r#"
             SELECT c.id, c.created_at, c.updated_at
@@ -535,6 +538,7 @@ pub async fn list_dms_for_user(
         let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
 
         // Fetch participants for this DM.
+        // scope-lint: roster: DMs refuse the writer role, so every DM member reads
         let member_rows = sqlx::query(
             r#"
             SELECT cm.pubkey, cm.role::text AS role, u.display_name
@@ -908,6 +912,7 @@ pub async fn fork_dm(
     )
     .await?;
     if !created {
+        // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
         let shown = sqlx::query(
             "UPDATE channel_members SET hidden_at = NULL \
              WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL",
@@ -954,6 +959,7 @@ async fn locked_dm_members(
     {
         return Err(DbError::AccessDenied("DM is archived".to_string()));
     }
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let members: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL",
@@ -1041,6 +1047,7 @@ pub(crate) async fn release_dm_identity(
     let Some(stored) = stored else {
         return Ok(());
     };
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let members: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL",
@@ -1114,6 +1121,7 @@ pub async fn hide_dm(
     // visible (see [`lock_dm_for_unhide`]): it lands before or after it.
     crate::channel_members::acquire_channel_membership_lock(tx.conn(), community_id, channel_id)
         .await?;
+    // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
     let result = sqlx::query(
         r#"
         UPDATE channel_members
@@ -1153,6 +1161,7 @@ pub async fn unhide_dm(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
     sqlx::query(
         r#"
         UPDATE channel_members
@@ -1190,6 +1199,7 @@ pub async fn lock_dm_for_unhide(
     )
     .await?;
     // A separate statement, so its snapshot is taken after the lock.
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let hidden = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND pubkey <> $3 \
@@ -1214,6 +1224,7 @@ pub async fn unhide_dm_for_recipients(
     author: &[u8],
 ) -> Result<Vec<Vec<u8>>> {
     let community_id = tx.community();
+    // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
     let mut unhidden: Vec<Vec<u8>> = sqlx::query_scalar(
         r#"
         UPDATE channel_members
@@ -1272,6 +1283,7 @@ pub async fn lock_dm_visibility(
             .execute(tx.conn()),
     )
     .await?;
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let hidden = sqlx::query_scalar(
         r#"
         SELECT cm.channel_id
@@ -1317,6 +1329,7 @@ pub async fn list_hidden_dms(
     community_id: CommunityId,
     pubkey: &[u8],
 ) -> Result<Vec<Uuid>> {
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let rows = sqlx::query(
         r#"
         SELECT cm.channel_id

@@ -41,6 +41,7 @@ pub struct MembershipSnapshot {
 }
 
 // No events, rosters, profiles, other-member aggregates or replica routing.
+// A writer's row is not a membership here: a writer has no read authority.
 // Probe one additional row; never silently certify a capped set as complete.
 // Keep the lookup dependent on the viewer row to avoid a community-wide scan.
 // Probe two rows so an accidental loss of the tenant/key predicate cannot hide
@@ -59,6 +60,7 @@ const SNAPSHOT_SQL: &str = "SELECT cm.channel_id AS id, cm.role::text AS role,
         LIMIT 2
     ) c
     WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+      AND cm.role::text <> 'writer'
     ORDER BY cm.channel_id LIMIT $4";
 
 /// Validate the explicit type scope without silently dropping unknown types.

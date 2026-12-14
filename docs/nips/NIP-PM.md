@@ -72,7 +72,7 @@ A channel's list changes through a command or through the deletion of a pinned m
 
 For each command the relay:
 
-1. Checks that the author may post a message in the channel. The rule for posting decides, not membership alone: a guest cannot pin or unpin, and nobody can in an archived channel.
+1. Checks that the author may post a message in the channel. The rule for posting decides, not membership alone: a guest or a write-only `writer` cannot pin or unpin, and nobody can in an archived channel.
 2. For a pin, checks that the target is a message in this channel that is not deleted. It puts the target at the front of the list.
 3. For an unpin, removes the target from the list.
 4. Stores the command, the new list and the notice together, then answers.

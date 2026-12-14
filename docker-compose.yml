@@ -151,7 +151,7 @@ services:
 
   # Opt-in message index; see docs/opensearch-search-deployment.md.
   opensearch:
-    image: opensearchproject/opensearch:2.19.3@sha256:e96cc6ae1500a073d973c0906f30f7cf4d9c461f32f855f9242a2da933660cdd
+    image: opensearchproject/opensearch:3.7.0@sha256:44ba7ea58a319adf61c33ab16873f9ef5dbb30b291a832d375172f0b2d24e3c9
     container_name: buzz-opensearch
     profiles: ["search"]
     environment:
