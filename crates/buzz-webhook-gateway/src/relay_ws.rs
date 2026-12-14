@@ -73,6 +73,16 @@ impl RelaySession {
         }
     }
 
+    /// Count events matching a raw NIP-45 filter on this session.
+    pub(crate) async fn count(&mut self, id: &str, filter: Value) -> Result<(), WsClientError> {
+        match &mut self.transport {
+            Transport::Remote(session) => session.count(id, filter),
+            Transport::Local(connection) => {
+                shared::send(connection, json!(["COUNT", id, filter])).await
+            }
+        }
+    }
+
     /// Close a subscription.
     pub async fn close(&mut self, id: &str) -> Result<(), WsClientError> {
         match &mut self.transport {

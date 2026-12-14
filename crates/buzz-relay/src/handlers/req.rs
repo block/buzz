@@ -23,7 +23,7 @@ use crate::protocol::RelayMessage;
 use crate::state::AppState;
 use crate::subscription::SubscriptionScope;
 
-pub(crate) const MAX_SUBSCRIPTIONS: usize = 1024;
+pub(crate) use buzz_core::relay::MAX_SUBSCRIPTIONS;
 
 /// Maximum aggregate number of explicit `#h` values accepted in one REQ,
 /// COUNT, HTTP `/query`, or HTTP `/count` request.
@@ -1406,51 +1406,32 @@ pub(crate) fn count_fallback_exceeded(candidate_count: usize) -> bool {
 ///
 /// Pushed constraints: kinds, authors (single or multi), ids, since, until,
 /// authorized channel scope (#h single or multi, injected by caller), #p (single),
-/// #d (single, NIP-33-only kinds), #e (any), #a (any).
-///
-/// Anything else (multi-#p, #t, #k, search, #d on non-NIP-33) requires
-/// post-filtering and cannot use the fast COUNT path.
+/// #d (NIP-33-only kinds), #e (any), #a (any). Group-state #t with an
+/// optional single #p is exact in SQL, including when counting roster pages.
 pub fn filter_fully_pushable(filter: &Filter) -> bool {
-    // Check if filter exclusively targets NIP-33 kinds (needed for #d pushability).
     let is_nip33_only = filter.kinds.as_ref().is_some_and(|ks| {
         !ks.is_empty()
             && ks
                 .iter()
                 .all(|k| buzz_core::kind::is_parameterized_replaceable(k.as_u16() as u32))
     });
+    let group_state_types = super::system_channels::filter_is_group_state_only(filter)
+        && filter
+            .generic_tags
+            .keys()
+            .all(|key| matches!(key.as_char(), 'p' | 't'));
 
-    for (tag_key, tag_values) in filter.generic_tags.iter() {
-        let key = tag_key.to_string();
-        match key.as_str() {
-            "h" => {
-                // The caller pushes the complete authorized #h set through
-                // EventQuery::channel_id/channel_ids before invoking COUNT.
-            }
-            "p" => {
-                // Single #p is pushed via event_mentions join; multi is not.
-                if tag_values.len() > 1 {
-                    return false;
-                }
-            }
-            "d" => {
-                // #d is pushed (single or multi) ONLY for NIP-33-only kind filters.
-                // Otherwise it's silently ignored by SQL → overcount.
-                if !tag_values.is_empty() && !is_nip33_only {
-                    return false;
-                }
-            }
-            "e" | "a" => {
-                // #e and #a are fully pushed (any count) as exact tag matches.
-            }
-            _ => {
-                // Any other generic tag (#t, #k, etc.) is not pushed exactly.
-                // #t/#P on group-state kinds are matched in SQL
-                // (`group_state_tag_values`), but this fast path does not
-                // model them, so COUNT still post-filters them.
-                if !tag_values.is_empty() {
-                    return false;
-                }
-            }
+    for (key, values) in &filter.generic_tags {
+        let pushed = match key.as_char() {
+            // The caller pushes the complete authorized channel scope.
+            'h' | 'e' | 'a' => true,
+            'p' => values.len() <= 1,
+            'd' => is_nip33_only,
+            't' => group_state_types,
+            _ => false,
+        };
+        if !pushed && !values.is_empty() {
+            return false;
         }
     }
     // search field is not pushed by filter_to_query_params
@@ -4076,13 +4057,22 @@ mod tests {
                 "kinds {kinds} must keep #t/#P as a post-filter"
             );
         }
+        let memberships: Filter = serde_json::from_value(serde_json::json!({
+            "kinds": [39002], "#t": ["stream", "system"], "#p": [creator],
+        }))
+        .unwrap();
+        assert!(
+            filter_fully_pushable(&memberships),
+            "large roster counts must bypass the bounded fallback"
+        );
         let kindless: Filter = serde_json::from_value(serde_json::json!({"#t": ["x"]})).unwrap();
+        assert!(!filter_fully_pushable(&kindless));
         assert!(query_params(&kindless, None, community)
             .tag_values
             .is_empty());
         assert!(
             !filter_fully_pushable(&filter(serde_json::json!([39000]))),
-            "containment can over-match, so COUNT must still post-filter"
+            "the COUNT fast path does not handle #P"
         );
     }
 

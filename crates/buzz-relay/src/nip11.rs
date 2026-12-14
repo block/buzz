@@ -197,7 +197,7 @@ fn relay_limitation(max_message_length: usize, advertise_fi: bool) -> RelayLimit
 
     RelayLimitation {
         max_message_length: Some(max_message_length as u64),
-        max_subscriptions: Some(1024),
+        max_subscriptions: Some(buzz_core::relay::MAX_SUBSCRIPTIONS as u32),
         max_filters: Some(10),
         max_limit: Some(buzz_db::DEFAULT_MAX_PAGE_LIMIT as u32),
         max_subid_length: Some(256),

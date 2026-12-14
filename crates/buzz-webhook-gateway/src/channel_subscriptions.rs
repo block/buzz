@@ -1,4 +1,6 @@
 //! A live, complete relay subscription snapshot for each posting identity.
+mod membership;
+
 use crate::config::RelayScheme;
 use crate::filter::CompileError;
 use crate::relay_ws::RelaySession;
@@ -20,10 +22,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const MEMBERSHIP: &str = "membership";
 const NOTICES: &str = "membership-notices";
-const CHANNEL_TYPES: [&str; 5] = ["stream", "forum", "dm", "workflow", "system"];
-const MEMBERSHIP_LIMIT: usize = 1_000; // the relay's maximum ordinary REQ page
 const CHANNELS_PER_SYNC: usize = 250; // NIP-AR allows 256 tag values across all predicates
 const SYNC_TIMEOUT: Duration = Duration::from_secs(20);
 const READY_TIMEOUT: Duration = Duration::from_secs(8);
@@ -352,7 +351,9 @@ async fn sync_session(
         Identity::Local(s) => RelaySession::connect(url, s, None, auth_url).await?,
         Identity::Remote { custodian, agent } => custodian.session(url, *agent).await?,
     };
-    let (channels, mut rules) = timeout(SYNC_TIMEOUT, initial_sync(&mut relay, agent))
+    // A healthy multi-page discovery can take longer than one request. Each
+    // page has its own timeout; cap the entire attempt at one refresh interval.
+    let (channels, mut rules) = timeout(REFRESH_INTERVAL, initial_sync(&mut relay, agent))
         .await
         .map_err(|_| WsClientError::Timeout)??;
     tracing::debug!(%url, channels = channels.len(), rules = rules.rules().count(), "webhook channel subscriptions synced");
@@ -380,7 +381,7 @@ async fn sync_session(
             RelayMessage::Closed {
                 subscription_id,
                 message,
-            } if subscription_id != MEMBERSHIP => {
+            } if subscription_id == NOTICES || subscription_id.starts_with("rules-") => {
                 return Err(WsClientError::UnexpectedMessage(message));
             }
             _ => {}
@@ -414,46 +415,13 @@ async fn initial_sync(
     agent: PublicKey,
 ) -> Result<(BTreeSet<Uuid>, RuleSet), WsClientError> {
     let agent_hex = agent.to_hex();
-    relay
-        .request(
-            NOTICES,
-            vec![json!({
-                "kinds": [44100, 44101],
-                "#p": [&agent_hex],
-                "#t": CHANNEL_TYPES,
-                "limit": 0,
-            })],
-        )
-        .await?;
-    read_snapshot(relay, NOTICES, |_| {}).await?;
-
-    relay
-        .request(
-            MEMBERSHIP,
-            vec![json!({
-                "kinds": [39002],
-                "#p": [&agent_hex],
-                "#t": CHANNEL_TYPES,
-                "limit": MEMBERSHIP_LIMIT,
-            })],
-        )
-        .await?;
-    let mut channels = BTreeSet::new();
-    let mut rows = 0;
-    read_snapshot(relay, MEMBERSHIP, |event| {
-        rows += 1;
-        if let Some(channel) = tag(&event, "d").and_then(|value| Uuid::parse_str(value).ok()) {
-            channels.insert(channel);
-        }
-    })
-    .await?;
-    check_membership_limit(rows)?;
-    relay.close(MEMBERSHIP).await?;
+    let channels = membership::discover(relay, &agent_hex).await?;
 
     let mut rules = RuleSet::default();
     let channel_ids: Vec<_> = channels.iter().collect();
-    // Open each chunk before continuing to consume the single event stream.
-    let mut pending = BTreeSet::new();
+    // Drain one initial rule snapshot before requesting the next. Otherwise
+    // many full chunks can overflow a shared socket's bounded inbox while
+    // the consumer is compiling rules. Earlier watches stay live throughout.
     for (index, chunk) in channel_ids.chunks(CHANNELS_PER_SYNC).enumerate() {
         let sub = format!("rules-{index}");
         relay
@@ -467,78 +435,33 @@ async fn initial_sync(
                 })],
             )
             .await?;
-        pending.insert(sub);
-    }
-    while !pending.is_empty() {
-        match relay.next(SYNC_TIMEOUT).await? {
-            RelayMessage::Eose { subscription_id } => {
-                pending.remove(&subscription_id);
+        loop {
+            match relay.next(SYNC_TIMEOUT).await? {
+                RelayMessage::Eose { subscription_id } if subscription_id == sub => break,
+                RelayMessage::Event {
+                    subscription_id,
+                    event,
+                } if subscription_id.starts_with("rules-") => {
+                    rules.apply(event, &channels, agent).await?;
+                }
+                RelayMessage::Event {
+                    subscription_id, ..
+                } if subscription_id == NOTICES => {
+                    return Err(WsClientError::UnexpectedMessage(
+                        "membership changed during sync".into(),
+                    ));
+                }
+                RelayMessage::Closed {
+                    subscription_id,
+                    message,
+                } if subscription_id == NOTICES || subscription_id.starts_with("rules-") => {
+                    return Err(WsClientError::UnexpectedMessage(message));
+                }
+                _ => {}
             }
-            RelayMessage::Event {
-                subscription_id,
-                event,
-            } if subscription_id.starts_with("rules-") => {
-                rules.apply(event, &channels, agent).await?;
-            }
-            RelayMessage::Event {
-                subscription_id, ..
-            } if subscription_id == NOTICES => {
-                return Err(WsClientError::UnexpectedMessage(
-                    "membership changed during sync".into(),
-                ));
-            }
-            RelayMessage::Closed {
-                subscription_id,
-                message,
-            } if subscription_id != MEMBERSHIP => {
-                return Err(WsClientError::UnexpectedMessage(message));
-            }
-            _ => {}
         }
     }
     Ok((channels, rules))
-}
-
-fn check_membership_limit(rows: usize) -> Result<(), WsClientError> {
-    if rows >= MEMBERSHIP_LIMIT {
-        tracing::error!(
-            limit = MEMBERSHIP_LIMIT,
-            "webhook channel membership sync reached its limit"
-        );
-        return Err(WsClientError::UnexpectedMessage(format!(
-            "channel membership query reached the {MEMBERSHIP_LIMIT} membership limit"
-        )));
-    }
-    Ok(())
-}
-
-async fn read_snapshot(
-    relay: &mut RelaySession,
-    subscription: &str,
-    mut on_event: impl FnMut(Box<Event>),
-) -> Result<(), WsClientError> {
-    loop {
-        match relay.next(SYNC_TIMEOUT).await? {
-            RelayMessage::Eose { subscription_id } if subscription_id == subscription => {
-                return Ok(())
-            }
-            RelayMessage::Event {
-                subscription_id, ..
-            } if subscription_id == NOTICES && subscription != NOTICES => {
-                return Err(WsClientError::UnexpectedMessage(
-                    "membership changed during discovery".into(),
-                ));
-            }
-            RelayMessage::Event {
-                subscription_id,
-                event,
-            } if subscription_id == subscription => on_event(event),
-            RelayMessage::Closed { message, .. } => {
-                return Err(WsClientError::UnexpectedMessage(message))
-            }
-            _ => {}
-        }
-    }
 }
 
 #[cfg(test)]
@@ -825,11 +748,6 @@ mod tests {
         assert_eq!(reconnect_wait(1000, false, false), (2000, 2000));
         assert_eq!(reconnect_wait(30_000, false, false), (30_000, 30_000));
         assert_eq!(reconnect_wait(8000, false, true), (1000, 1000));
-        assert!(check_membership_limit(999).is_ok());
-        assert!(check_membership_limit(1000)
-            .unwrap_err()
-            .to_string()
-            .contains("1000"));
         for _ in 0..10 {
             assert!((250..500).contains(&jitter(500).as_millis()));
         }
