@@ -5,8 +5,8 @@ group with an owner-signed kind `30181` grant
 ([NIP-OA, Delegation](nips/NIP-OA.md#delegation)). The relay stores grants as
 ordinary addressable events, so there is no table or migration.
 
-The relay enforces one thing for a grant: members of the roster of the group
-holding an agent's active `admin` grant can place an `owner_only` agent in
+The relay enforces one thing for a grant: owners, admins and members (not
+guests or writers) of the roster of the group holding an agent's active `admin` grant can place an `owner_only` agent in
 channels and remove it from channels they belong to
 (`crates/buzz-db/src/store/agent_grant.rs`, `lock_agent_admin_grants`), while
 the grant's owner is still admitted to the community and not banned. The

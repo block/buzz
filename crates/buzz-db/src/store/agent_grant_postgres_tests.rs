@@ -333,3 +333,30 @@ async fn under_the_relay_membership_requirement_only_a_member_owner_s_grant_plac
         .expect("owner joins");
     assert!(places(&required).await, "owner is a relay member");
 }
+
+/// Only an owner, admin or member of the admin group's roster places the
+/// agent. A guest or writer there holds none of the group's authority.
+/// Mutation: drop the roster role filter → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_guest_or_writer_on_the_admin_group_s_roster_cannot_place() {
+    let fixture = fixture().await;
+    let group = fixture.group().await;
+    fixture.grant_admin(group).await;
+    assert!(fixture.authorized().await, "member places");
+
+    for role in ["guest", "writer"] {
+        sqlx::query(
+            "UPDATE channel_members SET role = $4::member_role \
+             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+        )
+        .bind(fixture.community.as_uuid())
+        .bind(group)
+        .bind(fixture.actor.as_slice())
+        .bind(role)
+        .execute(&fixture.db.pool)
+        .await
+        .expect("change the actor's role");
+        assert!(!fixture.authorized().await, "a {role} placed the agent");
+    }
+}

@@ -122,7 +122,7 @@ const LIVE_ACTIVE_GRANT: &str = "role_grant.kind = $2 AND role_grant.deleted_at 
                  WHERE tag->>0 = 'state' AND tag->>1 = 'active')";
 
 /// The agents in `agents` whose current active `admin` grant names a live
-/// group with `actor` on its roster, while the grant's owner is still admitted
+/// group with `actor` as an owner, admin or member on its roster, while the grant's owner is still admitted
 /// and not banned. The owner is admitted when the community is open, or when
 /// it is a relay member under the relay's membership requirement (the
 /// `buzz.require_relay_membership` session setting, see
@@ -144,7 +144,7 @@ pub(super) async fn lock_agent_admin_grants(
     let authorized = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT agent.pubkey FROM users agent \
          JOIN channel_members roster ON roster.community_id = agent.community_id \
-           AND roster.pubkey = $4 AND roster.removed_at IS NULL \
+           AND roster.pubkey = $4 AND roster.removed_at IS NULL AND roster.role IN ('owner', 'admin', 'member') \
          JOIN channels grp ON grp.community_id = agent.community_id AND grp.id = roster.channel_id \
            AND grp.channel_type = 'group' AND grp.archived_at IS NULL AND grp.deleted_at IS NULL \
          JOIN events role_grant ON role_grant.community_id = agent.community_id \

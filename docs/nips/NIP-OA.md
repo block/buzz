@@ -192,14 +192,15 @@ Readers MUST use the current grant at an address and check its `state`.
 
 ### Placement
 
-Under an agent's `owner_only` channel-add policy, its recorded owner, or a current roster member of the group holding its active `admin` grant, MAY add it through a kind `9000` invite or as an initial member in kind `9007`.
+Under an agent's `owner_only` channel-add policy, its recorded owner, or a current owner, admin or member of the roster of the group holding its active `admin` grant, MAY add it through a kind `9000` invite or as an initial member in kind `9007`.
 Under `anyone`, anyone may add the agent, and under `nobody`, no one but the agent may, so the grant changes neither.
 The grant does not reach two other adds, where `owner_only` still means only the owner: adding the agent to a group DM, and the default-channel join when someone admits it to the community.
 The `use` role grants no placement.
+Guests and writers on the `admin` group's roster get neither placement nor removal.
 The destination channel's normal access rules still apply.
 
 Removal does not depend on the channel-add policy.
-A roster member of the `admin` group MAY remove the agent with kind `9001` from a channel they are an active member of, whatever the agent's policy and even when the agent is a channel admin there, as the owner may.
+An owner, admin or member on the `admin` group's roster MAY remove the agent with kind `9001` from a channel they are an active member of, whatever the agent's policy and even when the agent is a channel admin there, as the owner may.
 Only a channel owner may remove the agent when it is a channel owner, and no one may remove the last owner.
 The admin group never removes the agent from a DM.
 
