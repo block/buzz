@@ -226,10 +226,13 @@ impl Config {
             .transpose()
             .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_SHARED_SOURCES"))?
             .unwrap_or_default();
+        // An agent binds to one registration, so it can be shared in only one community.
+        let mut agents = HashSet::new();
         if shared_sources.iter().any(|(host, shared)| {
             !management_origins.values().any(|managed| managed == host)
                 || shared.agents.is_empty()
                 || shared.admins.is_empty()
+                || !shared.agents.iter().all(|agent| agents.insert(*agent))
         }) {
             return Err(ConfigError::Invalid("BUZZ_WEBHOOK_SHARED_SOURCES"));
         }
@@ -422,8 +425,20 @@ mod tests {
                 admins: HashSet::from([admin]),
             }
         );
+        env.insert(
+            "BUZZ_WEBHOOK_MANAGEMENT_ORIGINS".into(),
+            serde_json::json!({
+                "https://gateway.example.org": "acme.example.org",
+                "https://beta.example.org": "beta.example.org",
+            })
+            .to_string(),
+        );
         for bad in [
             serde_json::json!({"other.example.org": {"agents": [agent], "admins": [admin]}}),
+            serde_json::json!({
+                "acme.example.org": {"agents": [agent], "admins": [admin]},
+                "beta.example.org": {"agents": [agent], "admins": [admin]},
+            }),
             serde_json::json!({"acme.example.org": {"agents": [], "admins": [admin]}}),
             serde_json::json!({"acme.example.org": {"agents": [agent]}}),
             serde_json::json!({"acme.example.org": {"agents": ["not-a-key"], "admins": [admin]}}),

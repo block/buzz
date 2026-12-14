@@ -373,16 +373,18 @@ async fn delete(
         Ok(request) => request,
         Err(rejection) => return rejection.into_response(),
     };
-    match verify_bound_source(&state, id, &request).await {
-        Ok(_) => {}
+    // A verified caller may not be the recorded owner yet, such as a listed admin taking
+    // over from a removed one; the store deletes only if that record is unchanged.
+    let recorded = match verify_bound_source(&state, id, &request).await {
+        Ok((_, recorded)) => recorded.owner,
         Err(Reject::NotIntegrationOwner | Reject::InvalidSourceProfile) => {
             return Reject::NotFound.into_response();
         }
         Err(err) => return err.into_response(),
-    }
+    };
     match state
         .store
-        .delete_owned_integration(id, request.community, request.owner, request.now)
+        .delete_owned_integration(id, request.community, recorded, request.now)
         .await
     {
         Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
@@ -468,16 +470,21 @@ async fn verify_source(
         .current_profile(&query, agent)
         .await
         .map_err(|_| Reject::OwnershipUnavailable)?;
-    // An operator-listed admin registers a shared agent without owning it and is
-    // recorded as its owner. Other listed admins cannot take the registration over.
-    let shared = registered.is_none_or(|owner| owner == user.owner)
-        && user
-            .management
-            .shared_admin(user.community, agent, user.owner);
-    let Some(profile) = profile.filter(|p| {
-        individual_owner(p, agent, user.timestamp) == Some(user.owner)
-            || (shared && agent_profile(p, agent))
-    }) else {
+    let personal = profile
+        .as_ref()
+        .and_then(|p| individual_owner(p, agent, user.timestamp));
+    // The agent's current NIP-OA owner always wins, whoever registered it. A listed
+    // admin registers a shared agent without owning it and is recorded as its owner;
+    // another listed admin takes over only once that owner is neither listed nor the
+    // agent's NIP-OA owner, so a removed admin's registration isn't stranded.
+    let listed = |owner| user.management.shared_admin(user.community, agent, owner);
+    let shared = || {
+        listed(user.owner)
+            && registered.is_none_or(|o| o == user.owner || (personal != Some(o) && !listed(o)))
+    };
+    let Some(profile) =
+        profile.filter(|p| personal == Some(user.owner) || (agent_profile(p, agent) && shared()))
+    else {
         return Err(Reject::NotIntegrationOwner);
     };
     if !profile.tags.iter().any(|tag| {
@@ -495,18 +502,22 @@ async fn verify_source(
     })
 }
 
+/// Verifies the caller against an existing binding and returns it as recorded.
 async fn verify_bound_source(
     state: &AppState,
     id: Uuid,
     user: &UserRequest<'_>,
-) -> Result<VerifiedOwner, Reject> {
+) -> Result<(VerifiedOwner, VerifiedOwner), Reject> {
     let bound = state
         .store
         .individual_binding(id, user.community)
         .await
         .map_err(Reject::Store)?
         .ok_or(Reject::NotFound)?;
-    verify_source(user, bound.agent, Some(bound.owner)).await
+    Ok((
+        verify_source(user, bound.agent, Some(bound.owner)).await?,
+        bound,
+    ))
 }
 
 /// An owner edit resolves the source agent from the community-scoped binding and
@@ -534,7 +545,7 @@ impl<T: DeserializeOwned + Send> FromRequest<AppState> for OwnedEdit<T> {
             .await
             .map_err(IntoResponse::into_response)?;
         let body = parse_body(&bytes).map_err(IntoResponse::into_response)?;
-        let binding = verify_bound_source(state, id, &user)
+        let (binding, _) = verify_bound_source(state, id, &user)
             .await
             .map_err(IntoResponse::into_response)?;
         Ok(Self { id, binding, body })
