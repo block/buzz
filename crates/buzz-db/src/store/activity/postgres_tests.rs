@@ -14,7 +14,7 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-mod attention_rule;
+mod attention_rule_tests;
 
 struct Fixture {
     db: Db,
