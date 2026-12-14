@@ -733,6 +733,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     .map_err(|e| anyhow::anyhow!("Search indexer DB URL is invalid: {e}"))?;
             let indexer = buzz_search::indexer::Indexer::new(db.clone(), index)
                 .with_pool(&pool)
+                .with_batch_size(config.search_indexer_batch_size)
                 .with_flags(search_indexer_flags_getter(&feature_flags));
             Some((indexer, pool))
         }

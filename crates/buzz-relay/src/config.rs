@@ -357,6 +357,12 @@ pub struct Config {
     /// only the lease holder opens any.
     pub search_indexer_workers: usize,
 
+    /// Outbox rows claimed per search indexer batch
+    /// (`BUZZ_SEARCH_INDEXER_BATCH_SIZE`, 1 to 10000, default 2000): how many
+    /// documents each worker sends per bulk cycle and how many keys each
+    /// backfill step queues.
+    pub search_indexer_batch_size: i64,
+
     /// Allow NIP-OA owner attestation for relay membership.
     ///
     /// When `true` and `require_relay_membership` is also `true`, agents
@@ -845,6 +851,8 @@ impl Config {
         )
         .map_err(ConfigError::InvalidValue)?;
         let search_indexer_workers = env.get(&settings::SEARCH_INDEXER_WORKERS).map_err(get)?;
+        let search_indexer_batch_size =
+            env.get(&settings::SEARCH_INDEXER_BATCH_SIZE).map_err(get)?;
         if !operator_listener_delivery_urls.is_empty() && relay_operator_api_origin.is_none() {
             error!(
                 "BUZZ_OPERATOR_LISTENERS is set but RELAY_OPERATOR_API_ORIGIN is not — operator-listener registration requests will reject every request until RELAY_OPERATOR_API_ORIGIN is set"
@@ -1144,6 +1152,7 @@ impl Config {
             storage_usage_delivery_url,
             opensearch,
             search_indexer_workers,
+            search_indexer_batch_size,
             allow_nip_oa_auth,
             klipy,
             media,
@@ -1337,6 +1346,26 @@ pub(crate) fn parse_search_indexer_workers(value: Option<String>) -> Result<usiz
         .ok_or_else(|| "BUZZ_SEARCH_INDEXER_WORKERS must be a whole number from 1 to 32".into())
 }
 
+/// Parse the search indexer batch size: a whole number from 1 to
+/// [`buzz_search::indexer::MAX_BATCH_SIZE`], default
+/// [`buzz_search::indexer::DEFAULT_BATCH_SIZE`].
+pub(crate) fn parse_search_indexer_batch_size(value: Option<String>) -> Result<i64, String> {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return Ok(buzz_search::indexer::DEFAULT_BATCH_SIZE);
+    };
+    value
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|rows| (1..=buzz_search::indexer::MAX_BATCH_SIZE).contains(rows))
+        .ok_or_else(|| {
+            format!(
+                "BUZZ_SEARCH_INDEXER_BATCH_SIZE must be a whole number from 1 to {}",
+                buzz_search::indexer::MAX_BATCH_SIZE
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1356,6 +1385,24 @@ mod tests {
     }
 
     #[test]
+    fn search_indexer_batch_size_defaults_to_2000_and_is_bounded() {
+        let some = |value: &str| Some(value.to_string());
+        assert_eq!(parse_search_indexer_batch_size(None), Ok(2000));
+        assert_eq!(parse_search_indexer_batch_size(some(" ")), Ok(2000));
+        assert_eq!(parse_search_indexer_batch_size(some("500")), Ok(500));
+        assert_eq!(
+            parse_search_indexer_batch_size(some("10000")),
+            Ok(buzz_search::indexer::MAX_BATCH_SIZE)
+        );
+        for invalid in ["0", "10001", "-1", "big"] {
+            assert!(
+                parse_search_indexer_batch_size(some(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
     fn opensearch_from_env_needs_only_url() {
         let _guards = env_guards();
         let vars = [
@@ -1369,6 +1416,7 @@ mod tests {
             "BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL",
             "BUZZ_DB_POOL_SIZE",
             "BUZZ_SEARCH_INDEXER_WORKERS",
+            "BUZZ_SEARCH_INDEXER_BATCH_SIZE",
         ];
         let saved: Vec<(&str, Option<std::ffi::OsString>)> = vars
             .iter()
@@ -1385,6 +1433,7 @@ mod tests {
         // the serving pool.
         std::env::set_var("BUZZ_DB_POOL_SIZE", "4");
         std::env::set_var("BUZZ_SEARCH_INDEXER_WORKERS", "32");
+        std::env::set_var("BUZZ_SEARCH_INDEXER_BATCH_SIZE", "1000");
         let many_workers = Config::from_env();
 
         for (name, value) in saved {
@@ -1408,6 +1457,7 @@ mod tests {
         );
         let many_workers = many_workers.expect("config with more workers than the serving pool");
         assert_eq!(many_workers.search_indexer_workers, 32);
+        assert_eq!(many_workers.search_indexer_batch_size, 1000);
         assert_eq!(many_workers.db_pool_size, 4);
     }
 
