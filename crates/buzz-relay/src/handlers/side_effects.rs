@@ -16,6 +16,7 @@ use buzz_core::kind::{
 };
 use buzz_core::StoredEvent;
 use buzz_db::channel::{group_members_tags, MemberRecord, MemberRole};
+use buzz_db::channel_members::MemberPutRefusals;
 
 use super::channel_authz::{self, ChannelAuthzError, PutUserDecision, RemoveOtherDecision};
 use super::event::dispatch_persistent_event;
@@ -2077,7 +2078,8 @@ fn put_user_targets(event: &Event) -> anyhow::Result<Vec<PutUserTarget>> {
 /// refused, if they were. At least one was not.
 pub(crate) struct PutUserPlan {
     channel_id: Uuid,
-    targets: Vec<(PutUserTarget, Option<String>)>,
+    targets: Vec<PutUserTarget>,
+    refusals: MemberPutRefusals,
 }
 
 /// Validate a kind:9000 before storage, person by person, so one refused
@@ -2132,16 +2134,28 @@ pub(crate) async fn validate_put_user(
     // order `put_members` writes them in: an heir named first lets the sole
     // owner step down after, and an owner who steps down can't then grant an
     // elevated role.
-    let mut checked = Vec::with_capacity(targets.len());
-    for target in targets {
+    let mut refusals = MemberPutRefusals::default();
+    for target in &targets {
         if group {
             let owner = policies
                 .get(&target.pubkey)
                 .and_then(|(_, owner)| owner.as_deref());
             if let Some(error) = super::groups::put_error(target.role, owner) {
-                checked.push((target, Some(error.to_owned())));
+                refusals
+                    .preflight
+                    .insert(target.pubkey.clone(), error.to_owned());
                 continue;
             }
+        }
+        let agent_policy_refusal = policies.get(&target.pubkey).and_then(|(policy, owner)| {
+            channel_authz::decide_channel_add_policy(policy, owner.as_deref(), &actor_bytes)
+                .err()
+                .map(|denied| denied.to_string())
+        });
+        if let Some(reason) = &agent_policy_refusal {
+            refusals
+                .agent_policy
+                .insert(target.pubkey.clone(), reason.clone());
         }
         let actor_role: Option<MemberRole> = members
             .iter()
@@ -2161,49 +2175,43 @@ pub(crate) async fn validate_put_user(
             Err(denied) => Err(denied.to_string()),
             // Self-add: always allowed regardless of policy.
             Ok((PutUserDecision::Allow, role)) => Ok(role),
-            Ok((PutUserDecision::CheckAddPolicy, role)) => match policies.get(&target.pubkey) {
-                Some((policy, owner)) => {
-                    channel_authz::decide_channel_add_policy(policy, owner.as_deref(), &actor_bytes)
-                        .map(|()| role)
-                        .map_err(|denied| denied.to_string())
-                }
-                None => Ok(role),
-            },
-        };
-        let refusal = match outcome {
-            Ok(role) => {
-                match members.iter_mut().find(|m| m.pubkey == target.pubkey) {
-                    Some(member) => member.role = role.as_str().to_owned(),
-                    None => members.push(MemberRecord {
-                        channel_id,
-                        pubkey: target.pubkey.clone(),
-                        role: role.as_str().to_owned(),
-                        joined_at: chrono::Utc::now(),
-                        invited_by: Some(actor_bytes.clone()),
-                        removed_at: None,
-                    }),
-                }
-                None
+            Ok((PutUserDecision::CheckAddPolicy, role)) => {
+                agent_policy_refusal.map_or(Ok(role), Err)
             }
-            Err(reason) => Some(reason),
         };
-        checked.push((target, refusal));
+        match outcome {
+            Ok(role) => match members.iter_mut().find(|m| m.pubkey == target.pubkey) {
+                Some(member) => member.role = role.as_str().to_owned(),
+                None => members.push(MemberRecord {
+                    channel_id,
+                    pubkey: target.pubkey.clone(),
+                    role: role.as_str().to_owned(),
+                    joined_at: chrono::Utc::now(),
+                    invited_by: Some(actor_bytes.clone()),
+                    removed_at: None,
+                }),
+            },
+            Err(reason) => {
+                refusals.preflight.insert(target.pubkey.clone(), reason);
+            }
+        }
     }
 
-    if checked.iter().all(|(_, refusal)| refusal.is_some()) {
+    if refusals.preflight.len() == targets.len() {
         // One person keeps the single-add error text.
-        if let [(_, Some(reason))] = checked.as_slice() {
-            anyhow::bail!("{reason}");
+        if let [target] = targets.as_slice() {
+            anyhow::bail!("{}", refusals.preflight[&target.pubkey]);
         }
         let mut report = PutUserReport::default();
-        for (target, refusal) in checked {
-            report.reject(&target.pubkey, refusal.unwrap_or_default());
+        for target in targets {
+            report.reject(&target.pubkey, refusals.preflight[&target.pubkey].clone());
         }
         anyhow::bail!("{}", report.message());
     }
     Ok(PutUserPlan {
         channel_id,
-        targets: checked,
+        targets,
+        refusals,
     })
 }
 
@@ -2277,19 +2285,16 @@ pub(crate) async fn persist_put_user(
     plan: PutUserPlan,
     thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
 ) -> anyhow::Result<(buzz_core::StoredEvent, bool, String)> {
-    let channel_id = plan.channel_id;
-    let batch = plan.targets.len() > 1;
+    let PutUserPlan {
+        channel_id,
+        targets,
+        refusals,
+    } = plan;
+    let batch = targets.len() > 1;
     let actor_bytes = event.pubkey.to_bytes().to_vec();
     let actor_hex = hex::encode(&actor_bytes);
     let mut report = PutUserReport::default();
-    let mut allowed = Vec::with_capacity(plan.targets.len());
-    for (target, refusal) in plan.targets {
-        match refusal {
-            Some(reason) => report.reject(&target.pubkey, reason),
-            None => allowed.push(target),
-        }
-    }
-    let puts: Vec<_> = allowed
+    let puts: Vec<_> = targets
         .iter()
         .map(|target| buzz_db::channel_members::MemberPut {
             pubkey: &target.pubkey,
@@ -2300,9 +2305,13 @@ pub(crate) async fn persist_put_user(
         .db
         .put_members_with_event(
             Scope::Channel(tenant.community(), channel_id),
-            event,
-            &puts,
-            thread_meta,
+            buzz_db::channel_members::MemberPutCommand {
+                event,
+                targets: &puts,
+                refusals: Some(&refusals),
+                thread_meta,
+                creation_policy_relay: Some(state.relay_keypair.public_key()),
+            },
         )
         .await?
     {
@@ -2313,7 +2322,11 @@ pub(crate) async fn persist_put_user(
             return Ok((stored, false, String::new()));
         }
         buzz_db::channel_members::MemberPutEventWrite::Refused(errors) => {
-            for (target, error) in allowed.iter().zip(errors) {
+            let policy_only = !errors.is_empty()
+                && errors.iter().all(|error| {
+                    matches!(error, buzz_db::DbError::SharedChannelCreationRestricted)
+                });
+            for (target, error) in targets.iter().zip(errors) {
                 report.reject(&target.pubkey, put_refusal_reason(error));
             }
             let message = match report.rejected.as_slice() {
@@ -2321,6 +2334,12 @@ pub(crate) async fn persist_put_user(
                 [(reason, _)] if !batch => reason.clone(),
                 _ => report.message(),
             };
+            if policy_only {
+                return Err(
+                    anyhow::Error::from(buzz_db::DbError::SharedChannelCreationRestricted)
+                        .context(message),
+                );
+            }
             return Err(buzz_db::DbError::AccessDenied(message).into());
         }
     };
@@ -2349,7 +2368,7 @@ pub(crate) async fn persist_put_user(
 
     // A group gets no "joined" notices. An unknown type skips them too.
     let group = channel_type.as_deref().is_none_or(super::groups::is_group);
-    for (target, result) in allowed.iter().zip(results) {
+    for (target, result) in targets.iter().zip(results) {
         let put = match result {
             Ok(put) => put,
             Err(error) => {
@@ -2958,93 +2977,20 @@ async fn handle_create_group(
     event: &Event,
     state: &Arc<AppState>,
 ) -> anyhow::Result<()> {
-    let name =
-        extract_tag_value(event, "name").ok_or_else(|| anyhow::anyhow!("missing name tag"))?;
-    let channel_type = create_channel_type(event)?;
-    let visibility: buzz_db::channel::ChannelVisibility =
-        match extract_tag_value(event, "visibility") {
-            Some(visibility_str) => visibility_str
-                .parse()
-                .map_err(|_| anyhow::anyhow!("invalid visibility: {visibility_str}"))?,
-            None => channel_type.default_visibility(),
-        };
+    let channel_id =
+        extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing or invalid h tag"))?;
+    let channel = state
+        .db
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
+        .await?;
+    let actor_bytes = event.pubkey.to_bytes();
 
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
-    let description = extract_tag_value(event, "about");
-    let ttl_seconds = super::resolve_ttl(event, state.config.ephemeral_ttl_override);
-    let labels = channel_labels_from_tags(event)
-        .transpose()
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .unwrap_or_default();
-    let unlisted = create_flag_from_tags(event, "unlisted")?;
-    let admin_adds = super::groups::create_admin_adds(
-        channel_type,
-        event,
-        create_flag_from_tags(event, "admin_adds")?,
-    )
-    .map_err(|e| anyhow::anyhow!(e))?;
-
-    // Ingest already created the channel named by the h tag, in the same
-    // commit as this event. Fetch it rather than creating a duplicate.
-    //
-    // Double-count analysis (C5): the counter increment below does NOT
-    // double-count vs. ingest.rs. Ingest increments on was_created=true and
-    // this handler only reaches create_channel() on a DB lookup Err — an
-    // error recovery path where ingest's channel is inaccessible, so the
-    // counter correctly records a new creation.
-    // `members_added`: ingest's create also added the event's `p` tags.
-    let (channel, members_added) = if let Some(client_uuid) = extract_h_tag_channel(event) {
-        match state
-            .db
-            .get_channel_for_event_write(Scope::Channel(tenant.community(), client_uuid))
-            .await
-        {
-            Ok(ch) => (ch, true),
-            Err(_) => {
-                // Channel not found — shouldn't happen (ingest_event pre-created it),
-                // but fall back to creation to stay resilient. This path
-                // cannot store `admin_adds`, and a channel created without it
-                // would admit people the creator meant to keep out.
-                if admin_adds {
-                    anyhow::bail!("channel not found");
-                }
-                let ch = state
-                    .db
-                    .create_labeled_channel(
-                        Scope::Home(tenant.community()),
-                        &name,
-                        channel_type,
-                        visibility,
-                        description.as_deref(),
-                        &actor_bytes,
-                        ttl_seconds,
-                        &labels,
-                        unlisted,
-                    )
-                    .await?;
-                metrics::counter!(
-                    "buzz_channels_created_total",
-                    "community" => tenant.host().to_owned(),
-                    "type" => channel_type.to_string()
-                )
-                .increment(1);
-                (ch, false)
-            }
-        }
-    } else {
-        // Ingest refuses a kind:9007 without an `h` tag before storing it.
-        anyhow::bail!("missing or invalid h tag");
-    };
-
-    // Creator becomes owner — evict any stale negative membership lookup.
     state.invalidate_membership(tenant, channel.id, &actor_bytes);
-    // Open channels appear in everyone's accessible set; a private channel only
-    // affects its initial members, whose entries the invalidations here drop.
-    if visibility == buzz_db::channel::ChannelVisibility::Open {
+    if channel.visibility == "open" {
         state.invalidate_all_accessible_channels(tenant);
     }
 
-    let actor_hex = hex::encode(&actor_bytes);
+    let actor_hex = hex::encode(actor_bytes);
     emit_system_message(
         tenant,
         state,
@@ -3076,13 +3022,8 @@ async fn handle_create_group(
     // Ingest added these in the create's transaction; announce them as a
     // kind:9000 would. A failed announcement for one member must not cost the
     // rest theirs: a resend writes nothing, so nothing would retry them.
-    let members = if members_added {
-        initial_members(event)?
-    } else {
-        Vec::new()
-    };
-    let group = channel_type == buzz_core::channel::ChannelType::Group;
-    for member in members {
+    let group = super::groups::is_group(&channel.channel_type);
+    for member in initial_members(event)? {
         state.invalidate_membership(tenant, channel.id, &member);
         if let Err(e) = emit_member_notice(
             tenant,
@@ -3114,7 +3055,7 @@ async fn handle_create_group(
         }
     }
 
-    info!(channel_id = %channel.id, name = %name, "NIP-29 CREATE_GROUP processed");
+    info!(channel_id = %channel.id, name = %channel.name, "NIP-29 CREATE_GROUP processed");
     Ok(())
 }
 
