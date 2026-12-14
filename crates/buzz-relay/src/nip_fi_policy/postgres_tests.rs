@@ -112,6 +112,10 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
             10_000,
             std::time::Duration::from_millis(500),
         ));
+        pod_b.policy_host_reads = Arc::new(crate::shared_reads::SharedReads::new(
+            10_000,
+            std::time::Duration::from_millis(500),
+        ));
         let request = UpgradeRequest {
             operation_id: uuid::Uuid::new_v4(),
             community_id: *row.id.as_uuid(),
@@ -229,13 +233,23 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
             .community_auth_policy_lease_for_host(Scope::Fleet, &host.to_uppercase())
             .await
             .is_err());
-        assert_eq!(
-            sqlx::query_scalar::<_, i32>("SELECT 1")
-                .fetch_one(pod_b.db.pool())
-                .await
-                .unwrap(),
-            1
-        );
+        // The refused fill rolled back: every lease connection is usable and
+        // holds no advisory lock.
+        let lease_pool = pod_b.db.host_policy_pool();
+        let mut lease_connections = Vec::new();
+        for _ in 0..lease_pool.size() {
+            lease_connections.push(lease_pool.acquire().await.unwrap());
+        }
+        for connection in &mut lease_connections {
+            let locks: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()",
+            )
+            .fetch_one(&mut **connection)
+            .await
+            .unwrap();
+            assert_eq!(locks, 0, "a refused fill left its lease transaction open");
+        }
+        drop(lease_connections);
         assert!(
             !remap.is_finished(),
             "single/double remap must remain blocked until acceptance commits"
@@ -877,4 +891,58 @@ async fn remapped_host_uses_one_policy_tenant_for_query_and_discovery() {
             "discovery must describe the same row as its fresh optional policy"
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn policy_fill_does_not_wait_behind_a_routing_read_on_the_serving_pool() {
+    use crate::tenant::HostResolver;
+    let base = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .unwrap();
+    let host = format!("routing-gate-{}.example", uuid::Uuid::new_v4().simple());
+    base.db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
+    let mut state = (*base).clone();
+    state.db = buzz_db::Db::from_pool(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&crate::test_support::database_url())
+            .await
+            .unwrap(),
+    );
+    state.nip_fi_policy = Arc::new(state.db.clone());
+    state.tenant_host_cache = Arc::new(crate::host_cache::HostCache::new());
+    // Warm the lease pool so the budget below measures only waiting.
+    assert!(state.nip_fi_policy.lookup(&host).await.unwrap().is_some());
+    let state = Arc::new(state);
+    let _held = state.db.pool().acquire().await.unwrap();
+    // A routing miss takes the host's routing gate and queues on the full
+    // serving pool, as during a rollout reconnect storm.
+    let routing = {
+        let (state, host) = (Arc::clone(&state), host.clone());
+        tokio::spawn(async move { state.resolve_host(&host).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state
+            .tenant_host_reads
+            .gate(&host)
+            .is_none_or(|gate| gate.try_lock().is_ok())
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("routing read holds its gate");
+    let policy = cached_lookup(&state, &host)
+        .await
+        .expect("policy fill waited behind the routing read");
+    assert!(policy.is_some());
+    assert!(
+        !routing.is_finished(),
+        "routing read got a serving connection"
+    );
+    routing.abort();
 }

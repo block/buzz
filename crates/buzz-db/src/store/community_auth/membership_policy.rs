@@ -25,7 +25,9 @@ impl Db {
     ///
     /// Every flip bumps `policy_generation` so cached snapshots are ordered.
     /// Closing drains outstanding host leases before commit, so every fill
-    /// after commit observes the closed policy. Closing requires an owner.
+    /// after commit observes the closed policy, and holds the Git community
+    /// fence alone, so it is serialized with Git decisions that read the
+    /// community open. Closing requires an owner.
     /// The locked row's host must equal `expected_host`.
     ///
     /// Scope: [`Scope::Home`].
@@ -47,6 +49,16 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         crate::deletion::lock_community_deletion_shared(&mut tx, community).await?;
+        if desired {
+            // Closing withdraws Git authority that rested on open admission:
+            // take the Git community fence alone, as member removal does,
+            // so no Git decision that read the community open is in flight.
+            // Lands wait out the drain below.
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(crate::governance::community_fence_key(community))
+                .execute(&mut *tx)
+                .await?;
+        }
         let Some(row) = sqlx::query(
             "SELECT host, archived_at IS NULL AND deleted_at IS NULL
             AND deletion_state = 'active' AS active, requires_nip_fi, policy_generation,

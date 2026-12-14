@@ -23,6 +23,8 @@ pub mod event;
 pub mod filter;
 /// Git permission types — ref patterns, protection rules, policy evaluation.
 pub mod git_perms;
+/// Signed governance command and document contract.
+pub mod governance;
 /// Shared outbound HTTP client builder with safe defaults (`http-client` feature).
 #[cfg(feature = "http-client")]
 pub mod http;

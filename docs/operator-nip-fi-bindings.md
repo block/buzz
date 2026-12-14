@@ -369,7 +369,10 @@ What this covers, and what it does not:
 - `403` is a replay: this command's `jti` was already used (stored in
   `nip_fi_command_replays`).
 - `503 deny set full` means the issuer's active deny set (`deny_set_capacity`)
-  is full. Nothing was recorded, so the same command can be retried.
+  or unexpired retained historical disconnect ceiling
+  (`BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER`, default `50000`,
+  counting only rows with `retain_until_secs > now`) is full. Nothing was
+  recorded, so the same command can be retried.
 - `503 authorization unavailable` after a PostgreSQL error means the outcome
   is unknown. If PostgreSQL committed before the reply was lost, the deny is
   already stored and its `jti` is used up, so a retry returns `403`. Send a
@@ -378,11 +381,14 @@ What this covers, and what it does not:
 ### Capacity
 
 `deny_set_capacity` applies to each issuer's active rows across all pods, not
-per pod. Expired active rows are demoted to historical (`is_active = false`) in
-place without overwriting them, and past-`until` disconnects record only their
-replay claim without touching active rows or `deny_set_capacity`. A
+per pod. `BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER` (default
+`50000`) independently caps unexpired retained historical (`is_active = false`
+and `retain_until_secs > now`) rows per `(mode, issuer)`; expired active rows
+are demoted in place and past-`until` disconnects insert historical rows for
+deferred-action fencing without touching active rows or `deny_set_capacity`. A
 single-leader background pruner removes expired replays and expired historical
-rows once `retain_until_secs` elapses.
+rows once `retain_until_secs` elapses and no pending deferred action depends on
+them.
 
 If a restore doesn't fit a pod's map, the pod stays closed and
 `buzz_nip_fi_deny_restore_failures_total{reason="capacity"}` increases. This
@@ -443,3 +449,67 @@ is only carried on the verified assertion and never compared with a stored ID, s
 admission is unaffected. Anything outside the relay that recorded old policy IDs,
 such as dashboards, log queries or allow-lists, should expect new values after
 the upgrade.
+
+## Send Later (NIP-SL) and NIP-FI deferred actions
+
+### Settings and feature flags
+
+- **Process prerequisite:** `RELAY_PRIVATE_KEY` must be configured so the relay
+  advertises a stable NIP-11 `self` key for signing `kind:30361` status events.
+  Without it, Send Later stays disabled on that pod.
+- **`buzz.relay.scheduled-sends.enabled`** (per-community boolean feature flag,
+  default `false`): enables releasing pending sends and serving the NIP-11
+  `"nip-sl"` extension descriptor (`accepting: false` unless `accepting` is also
+  on).
+- **`buzz.relay.scheduled-sends.accepting`** (per-community boolean feature
+  flag, default `false`): implies `enabled` and accepts new `kind:30360`
+  schedules and edits (`accepting: true`). Turning `accepting` off while
+  keeping `enabled` on drains existing pending sends without accepting new ones.
+- **`BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER`** (default
+  `50000`): caps unexpired retained historical (`is_active = false` and
+  `retain_until_secs > now`) rows in `nip_fi_disconnects` per `(mode, issuer)`
+  so expired history waiting for the pruner never causes a `503 deny set full`.
+  The sweep-gated pruner keeps each disconnect row until
+  `ceil(max(recorded_at, until)) + max(L, 60s) + drift` and thereafter only
+  while a pending `scheduled_sends` row it fences remains in a non-tombstoned
+  community.
+- **Shadow → enforce bridge uniformity:** keep
+  `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS` uniform across the fleet during the
+  shadow → enforce switch so the scheduled-send release leader evaluates the
+  same disconnect namespaces (`enforce` + `shadow`) as pods accepting new
+  schedules.
+- **Session leader TCP keepalives:** `Db::try_lock_session_leader` sets
+  per-session `tcp_keepalives_idle = 15`, `tcp_keepalives_interval = 5`, and
+  `tcp_keepalives_count = 3` (~30 s dead-peer detection) on the detached lock
+  connection. This applies to every `SessionLeader` on the relay (scheduled-send
+  release, search indexer, storage-usage delivery, usage metrics, and NIP-FI
+  store pruner).
+
+### Rollout order
+
+1. Ensure community-deletion skip support for unlisted `community_id` tables
+   (PR #10074) is deployed on every deletion executor before applying migration
+   `0117_scheduled_sends.sql`.
+2. Deploy the PostgreSQL NIP-FI disconnect store release (migration
+   `0114_nip_fi_disconnects.sql`) fleet-wide so every pod answering
+   `POST /api/nip-fi/disconnect` writes durable records to `nip_fi_disconnects`.
+3. Apply `0117_scheduled_sends.sql` and deploy the NIP-SL relay build to every
+   pod before enabling either Send Later feature flag.
+4. Enable `buzz.relay.scheduled-sends.accepting` (or `enabled`) per community.
+
+### Config-off vs. binary rollback
+
+- **Turning Send Later off by config is safe:** setting both
+  `buzz.relay.scheduled-sends.accepting` and `buzz.relay.scheduled-sends.enabled`
+  to `false` (or a feature-flag service outage) stops new schedules and pauses
+  releases while keeping `nip_fi_disconnects` enforcement and author cancels
+  working. Sends whose `[T, T + release_window]` elapses while Send Later is off
+  are not released and end as `missed` once `T + release_window` has passed
+  (without waiting for Send Later to be re-enabled).
+- **Binary rollback below the NIP-FI Postgres disconnect / NIP-SL floor is NOT
+  safe while sends are pending:** processes that do not enforce NIP-FI deferred
+  actions MUST NOT run against storage holding pending rows in
+  `scheduled_sends` (a pre-PR build answering `POST /api/nip-fi/disconnect`
+  would not write `nip_fi_disconnects`, or a pre-PR deletion executor would skip
+  `scheduled_sends`). To stop Send Later quickly during an incident, turn the
+  feature flags off rather than rolling back the relay binary.

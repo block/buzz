@@ -41,8 +41,8 @@ pub async fn run(args: Args) -> Result<i32> {
     let canonical =
         crate::communities::normalize_host_authority(&args.host).map_err(anyhow::Error::msg)?;
     ensure!(
-        canonical == args.host && !args.host.contains(':'),
-        "host must be canonical lowercase without a port"
+        canonical == args.host,
+        "host must be a canonical lowercase authority"
     );
     let mut url = endpoint(&args.origin, PATH)?;
     let body = match args.command {
@@ -71,4 +71,34 @@ pub async fn run(args: Args) -> Result<i32> {
     );
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn run_with_host(host: &str) -> String {
+        run(Args {
+            origin: "http://127.0.0.1:1".into(),
+            key_file: PathBuf::from("/nonexistent/operator.key"),
+            community_id: Uuid::new_v4(),
+            host: host.into(),
+            command: Command::Status,
+        })
+        .await
+        .unwrap_err()
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn ported_and_ipv6_hosts_pass_validation() {
+        for host in ["localhost:3000", "[::1]", "[::1]:8443"] {
+            let error = run_with_host(host).await;
+            assert!(!error.contains("canonical"), "{host}: {error}");
+        }
+        for host in ["Localhost:3000", "relay.example:443"] {
+            let error = run_with_host(host).await;
+            assert!(error.contains("canonical"), "{host}: {error}");
+        }
+    }
 }

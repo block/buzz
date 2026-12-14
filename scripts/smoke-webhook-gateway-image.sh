@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the gateway runtime on an isolated Docker network.
+# Exercise the migration and runtime entrypoints on an isolated Docker network.
 set -euo pipefail
 
 image=${1:?usage: smoke-webhook-gateway-image.sh IMAGE}
@@ -22,9 +22,23 @@ done
 docker exec "$database" psql -v ON_ERROR_STOP=1 -U postgres -d gateway \
   -c "CREATE ROLE gateway_runtime LOGIN PASSWORD 'smoke'"
 
-gateway=$(docker run -d --read-only --network "$network" -p 127.0.0.1::8081 \
-  -e DATABASE_URL=postgres://gateway_runtime:smoke@db/gateway "$image")
+docker run --rm --read-only --network "$network" \
+  -e DATABASE_URL=postgres://postgres:smoke@db/gateway \
+  -e BUZZ_WEBHOOK_RUNTIME_DATABASE_ROLE=gateway_runtime "$image" --migrate-only
+
+# Generate disposable signing material for this run.
+BUZZ_WEBHOOK_SIGNING_KEY=$(openssl rand -hex 32)
+BUZZ_WEBHOOK_SECRET_KEYRING="smoke:$(openssl rand -base64 32)"
+export BUZZ_WEBHOOK_SIGNING_KEY BUZZ_WEBHOOK_SECRET_KEYRING
+gateway=$(docker run -d --read-only --network "$network" -p 127.0.0.1::8080 -p 127.0.0.1::8081 \
+  -e DATABASE_URL=postgres://gateway_runtime:smoke@db/gateway \
+  -e BUZZ_WEBHOOK_SIGNING_KEY -e BUZZ_WEBHOOK_SECRET_KEYRING "$image")
 address=$(docker port "$gateway" 8081/tcp)
+public_address=$(docker port "$gateway" 8080/tcp)
 curl --fail --silent --show-error --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 \
   "http://$address/_readiness" || { docker logs "$gateway"; exit 1; }
 curl --fail --silent --show-error --max-time 3 "http://$address/_liveness"
+curl --fail --silent --show-error --max-time 3 "http://$address/metrics" >/dev/null
+for path in /_liveness /_readiness /metrics; do
+  [[ $(curl --silent --show-error --max-time 3 -o /dev/null -w "%{http_code}" "http://$public_address$path") == 404 ]]
+done

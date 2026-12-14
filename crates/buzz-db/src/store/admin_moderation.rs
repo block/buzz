@@ -404,7 +404,7 @@ fn row_to_report(row: sqlx::postgres::PgRow) -> Result<AdminReport> {
             .try_get::<Option<Vec<u8>>, _>("target_author_pubkey")?
             .filter(|key| !key.is_empty())
             .map(hex::encode),
-        channel_id: row.try_get("channel_id")?,
+        channel_id: crate::channel_from_db(row.try_get("channel_id")?),
         report_type: row.try_get("report_type")?,
         note: row.try_get("note")?,
         status: row.try_get("status")?,
@@ -579,7 +579,7 @@ pub async fn get_event_preview(
             content: row.try_get("content")?,
             created_at: row.try_get("created_at")?,
             deleted_at: row.try_get("deleted_at")?,
-            channel_id: row.try_get("channel_id")?,
+            channel_id: crate::channel_from_db(row.try_get("channel_id")?),
         })
     })
     .transpose()

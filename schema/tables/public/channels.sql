@@ -42,6 +42,8 @@ CREATE TABLE channels (
     -- channel listings for non-members. Matters only while the channel is open.
     unlisted        BOOLEAN NOT NULL DEFAULT FALSE,
     auto_join       BOOLEAN NOT NULL DEFAULT false,
+    -- Only owners and admins may add people; nobody may join on their own.
+    admin_adds      BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (community_id, id),
     CONSTRAINT chk_channels_id_not_nil CHECK (id <> '00000000-0000-0000-0000-000000000000'::uuid)
 );
@@ -70,3 +72,17 @@ CREATE INDEX idx_channels_id_live ON channels (id) INCLUDE (community_id)
 CREATE UNIQUE INDEX idx_channels_listed_name ON channels (community_id, lower(name))
     WHERE visibility = 'open' AND NOT unlisted
       AND channel_type IN ('stream', 'forum') AND deleted_at IS NULL;
+-- Two groups in a community never share a name, ignoring case; an archived
+-- group still holds its name. A group may share a listed channel's name.
+-- Created by migration 0122; the relay maps a refused write to
+-- GroupNameTaken (GROUP_NAME_INDEX in crates/buzz-db/src/store/channel.rs).
+CREATE UNIQUE INDEX idx_channels_group_name ON channels (community_id, lower(name))
+    WHERE channel_type = 'group' AND deleted_at IS NULL;
+-- Effective default channels (open, unarchived, flagged streams without
+-- admin_adds), read on every AUTH to a community that does not require relay
+-- membership. Partial, so it holds only flagged rows. Created by migration
+-- 20261209192103; must match list_auto_join_channels and
+-- list_never_joined_auto_join_channels in crates/buzz-db/src/store/channel.rs.
+CREATE INDEX idx_channels_auto_join ON channels (community_id)
+    WHERE auto_join AND NOT admin_adds AND channel_type = 'stream'
+      AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL;

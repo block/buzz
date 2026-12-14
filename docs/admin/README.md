@@ -57,6 +57,19 @@ operator origin and an authorized operator’s NIP-98 signature over the full re
 The relay authenticates the operator, not a Builderlab end-user session; the
 operator is responsible for choosing the appropriate member pubkey.
 
+`POST /operator/communities/members` with
+`{"community_id": "<uuid>", "pubkey": "<64-char hex>", "action": "add" | "remove"}`
+adds a member or removes one, with the effect of a NIP-43 kind 9030 or 9031
+command. Both are idempotent and return `{community_id, pubkey, changed}`, where
+`changed` is false when the member was already present or already gone. Removing
+the owner returns `409 is_owner`. A removal that deleted the row but could not
+finish closing the member's live sessions returns `503 revoke_incomplete`; the
+caller retries the removal until it returns 200.
+`GET /operator/communities/members?community_id=<uuid>&after=<pubkey>&limit=<1-500>`
+returns `{members: [{pubkey, role}], next_after}`, ordered by pubkey; pass
+`next_after` as `after` for the next page, and it is null on the last one.
+Both use the same operator origin and NIP-98 signature as the `joined` route.
+
 `POST /operator/communities/membership-policy` with body
 `{"community_id": "<uuid>", "expected_host": "<host>", "require_relay_membership": true}`
 closes a community to non-members (`false` reopens it) and drops this pod's
@@ -144,6 +157,7 @@ can be a break-glass root, silently discarding it would be a lockout.
 | Resolve reports (dismiss, escalate, delete, kick, ban, timeout) | ✓ | ✓ |
 | Update feedback status | ✓ | ✓ |
 | Manage operator roster (`GET/PUT/DELETE /operators`) | ✓ | ✗ |
+| Read or change the deployment migration write limit | ✓ | ✗ |
 
 Capability checks are server-authoritative; the desktop console hides Staffing
 tab controls for Moderators as a UX convenience only.
@@ -187,6 +201,7 @@ Only the exact value `disabled` is accepted.
 | Moderation reads | signed, any staff role | served to anyone who can reach the relay |
 | Writes (resolve, ban, timeout, delete, lift, feedback status) | signed, role-checked | refused (`403`) |
 | Staffing (`/operators`) | signed Operator | refused (`403`) |
+| Migration write limit (`/migration-write-limit`) | signed Operator | refused (`403`) |
 
 **What disabled mode exposes**, in every community the relay hosts, to anyone
 who can send it an HTTP request:
@@ -240,6 +255,69 @@ other variables:
 | `BUZZ_ADMIN_AUTH=nip98` with a malformed `RELAY_OWNER_PUBKEY` | startup error |
 | `BUZZ_ADMIN_AUTH` junk value | startup error |
 | `BUZZ_ADMIN_AUTH` without `BUZZ_ADMIN_HOST` | warn + ignore |
+
+## Pause or throttle migration writes
+
+Use `GET /api/admin/v1/migration-write-limit` on the admin host to read the
+deployment's limit. Set it with `PUT` and a body such as
+`{"eventsPerMinute": 12}`. Both return the same JSON shape. Both require a
+NIP-98 signature from a relay Operator. Sign the exact PUT body with the
+NIP-98 payload tag.
+
+The limit is a whole number from 0 to 60,000 signed events per minute. It
+defaults to 12, which refills one permit every five seconds. Idle time can
+accumulate at most two permits. This lets an importer create a channel and send
+its first membership batch back-to-back. The relay checks the signature and
+write authorization before taking a permit. A channel create or a batch of
+membership changes uses one permit. An authorized attempt can spend a permit
+even if a storage conflict later prevents the write. The relay queues no writes.
+
+Importers label every event they send with a signed tag of the form
+`["migration","example-import"]`. Channel creation (kind 9007) and each
+membership batch (kind 9000) with this exact two-element tag and a nonempty
+source label share the budget. The relay rejects the tag on other event kinds.
+WebSocket `EVENT` and HTTP
+`POST /events` share the budget across communities, channels, senders,
+and relay replicas. The tag classifies workload. Usual signature,
+membership, and scope rules still apply. Unsigned API bodies, relay-generated
+side effects, and legacy clients that send untagged events use their
+existing paths.
+
+Set the limit to zero to block new tagged admissions. Writes that already
+received a permit can finish, including their side effects. An authorized retry
+of the same signed event returns `duplicate:` if the event is still stored.
+Raise the limit to resume admission. The relay calculates refill since the last
+grant using the new rate. The two-permit cap still applies. No restart is needed.
+
+All replicas must use the same Redis database. Redis orders changes and
+admissions atomically and supplies the clock. A successful update applies
+to every later check. The override has no expiry. Preserve the Redis key
+`buzz:ratelimit:migration_writes` across Redis restarts and failovers if the
+limit must survive them. A missing override uses the default. Give each
+independent relay deployment its own Redis database.
+
+The migration limit returns HTTP `429` for throttled or paused writes and `503`
+if it cannot check the budget. Both responses carry `Retry-After`. WebSocket
+sends a negative `OK` with the same message as the HTTP error body. The quota
+message has the form `rate-limited: quota exceeded; retry in 5s`. A pause uses
+a five-second delay. If the migration budget is unavailable, the message is
+`rate-limited: shared admission unavailable`. That `503` includes `"sent": false`
+and a five-second retry delay. When a Redis outage also prevents the earlier
+per-sender admission check on `POST /events`, that check returns `503` with the
+same error message and omits `Retry-After` and `"sent"`.
+Preserve pending work and add jitter before retrying. Sign a fresh NIP-98
+proof for each HTTP attempt.
+
+A Redis error or invalid stored value fails admission closed for tagged
+writes. GET and PUT return `503` for limit storage errors after authentication.
+If the shared Redis outage also prevents NIP-98 replay checking, the admin
+API refuses authentication through its usual path. When a PUT times out, read
+the current limit with a fresh signed GET before retrying because Redis may
+have applied the update.
+
+Roll this relay version out to all replicas before relying on this control.
+Every importer version that should respond to the pause must emit the signed
+tag on each write.
 
 ## Content Security Policy
 
@@ -345,8 +423,9 @@ the delete preview. It prints the member npubs and message `note`/`nevent` ids
 to paste. Rerunning it restores the seeded state, including deleted messages,
 restrictions, kicked message authors and feedback status. It refuses, writing
 nothing, while a seeded report or admin action is still in progress; finish or
-cancel it first. To use it from the desktop admin console with `just dev`, add
-these to `.env` and restart `just dev`:
+cancel it first. To use it from the desktop admin console (the desktop app
+lives in [block/buzz-app](https://github.com/block/buzz-app)), add these to
+`.env` and restart the relay:
 
 ```bash
 BUZZ_ADMIN_HOST=admin.localhost:3000
@@ -481,6 +560,18 @@ rejection, before authentication).
   Returns `409` if the target is config-backed.
 - `DELETE /api/admin/v1/operators/:pubkey`
   Returns `409` if the target is config-backed.
+
+### Backfill routes (Operator only)
+
+Operator-managed data backfills; `docs/data-backfills.md` has the contract.
+Every route requires `nip98` mode and a configured or roster-granted
+Operator. The relay-owner fallback alone is refused: list the owner key in
+`RELAY_OPERATOR_PUBKEYS`, or grant Operator to another key.
+
+- `GET /api/admin/v1/backfills`
+- `GET /api/admin/v1/backfills/:id`
+- `POST /api/admin/v1/backfills/:id/{start|pause|resume|retry|validate}`
+  Body: `{"requestId": "<uuid>"}`. Repeating a request ID replays its outcome.
 
 Report reads accept optional `communityId`, `status`, `reportType`, `targetKind`,
 `after`, `before`, `scope`, and `limit` parameters. Limits are capped at 200. Feedback is

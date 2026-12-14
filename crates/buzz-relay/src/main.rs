@@ -30,7 +30,8 @@ use buzz_relay::telemetry;
 use buzz_workflow::WorkflowEngine;
 use tokio_util::sync::CancellationToken;
 
-fn buzz_auto_migrate_enabled(value: Option<&str>) -> bool {
+/// Parses an opt-in boolean environment flag: off unless set to true/1/yes/on.
+fn opt_in_flag(value: Option<&str>) -> bool {
     value.map(str::trim).is_some_and(|value| {
         matches!(
             value.to_ascii_lowercase().as_str(),
@@ -43,8 +44,11 @@ fn buzz_auto_migrate_enabled(value: Option<&str>) -> bool {
 /// [`buzz_search::outbox_metrics::SAMPLE_INTERVAL`], starting at a random
 /// point in the first interval so a fleet restart does not sample in step.
 /// Only while `leading`: the relay holding the indexer lease samples for
-/// the fleet.
-async fn sample_search_outbox(db: Db, leading: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+/// the fleet, over the indexer's pool, so other relays never connect to it.
+async fn sample_search_outbox(
+    outbox: buzz_db::search_outbox::SearchOutboxStore,
+    leading: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     let interval = buzz_search::outbox_metrics::SAMPLE_INTERVAL;
     tokio::time::sleep(interval.mul_f64(rand::random::<f64>())).await;
     let mut ticks = tokio::time::interval(interval);
@@ -54,7 +58,7 @@ async fn sample_search_outbox(db: Db, leading: std::sync::Arc<std::sync::atomic:
         if !leading.load(std::sync::atomic::Ordering::Relaxed) {
             continue;
         }
-        if let Err(error) = buzz_search::outbox_metrics::record(&db).await {
+        if let Err(error) = buzz_search::outbox_metrics::record(&outbox).await {
             warn!(error_kind = %error.kind(), "search outbox sample failed");
         }
     }
@@ -354,6 +358,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         replica_fence_probe_interval_ms: config.replica_fence_probe_interval_ms,
         max_connections: config.db_pool_size,
         read_max_connections: config.db_read_pool_size,
+        primary_search_max_connections: config
+            .db_primary_search_pool_size
+            .unwrap_or(db_defaults.primary_search_max_connections),
         read_min_connections: config.db_read_pool_min,
         max_lifetime_secs: config
             .db_max_lifetime_secs
@@ -370,6 +377,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         anyhow::anyhow!("DB connection failed: {e}")
     })?;
     step.finish();
+    // Activity rows serve only `/buzz/v1`: while it is off, messages leave
+    // them alone and the writer takes no serving-pool connections.
+    buzz_db::activity::set_writer_enabled(config.buzz_v1_enabled);
     if db.has_read_pool() {
         info!("Postgres connected (writer + lazy read replica pool)");
         // Reader-down at boot must not crash or block the relay; this warn-only
@@ -381,8 +391,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("Postgres connected");
     }
 
-    let auto_migrate =
-        buzz_auto_migrate_enabled(std::env::var("BUZZ_AUTO_MIGRATE").ok().as_deref());
+    let auto_migrate = opt_in_flag(std::env::var("BUZZ_AUTO_MIGRATE").ok().as_deref());
     if auto_migrate {
         let step = StepTimer::start(StartupStep::DbMigrate);
         db.migrate().await.map_err(|e| {
@@ -696,10 +705,23 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         opensearch = search_index.is_some(),
         "Search service ready"
     );
-    let search_indexer = search_index.map(|index| {
-        buzz_search::indexer::Indexer::new(db.clone(), index)
-            .with_workers(config.search_indexer_workers)
-    });
+    // The indexer's claim transactions stay open across each bulk request,
+    // so they get a writer pool of their own; it connects only on the relay
+    // that holds the indexer lease. It is sized from the startup worker
+    // count, which the indexer's flags can lower but never raise.
+    let search_indexer = match search_index {
+        Some(index) => {
+            let pool =
+                buzz_db::SearchIndexerPool::connect(&db_config, config.search_indexer_workers)
+                    .map_err(|e| anyhow::anyhow!("Search indexer DB URL is invalid: {e}"))?;
+            let indexer = buzz_search::indexer::Indexer::new(db.clone(), index)
+                .with_pool(&pool)
+                .with_flags(feature_flags.shared_evaluator());
+            Some((indexer, pool))
+        }
+        None => None,
+    };
+    let search_indexer_metrics_pool = search_indexer.as_ref().map(|(_, pool)| pool.clone());
 
     let workflow_config = buzz_workflow::WorkflowConfig {
         agent_mentions: config.workflow_agent_mentions,
@@ -728,6 +750,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         relay_keypair,
         media_storage,
     );
+    app_state.feature_flags = Arc::clone(&feature_flags);
     // NIP-FI S4: construct deny map + command verifier from startup config,
     // before Arc::new so we can mutate app_state directly. The installer does
     // no JWKS I/O; the warm + refresh block below is the single key lifecycle
@@ -791,6 +814,23 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         } else {
             0.0
         },
+    );
+    // Data backfill definitions (docs/data-backfills.md), shared by the
+    // worker and the operator API. A duplicate stable ID fails startup.
+    app_state.backfills = Arc::new(
+        buzz_relay::backfill::registrations(opt_in_flag(
+            std::env::var("BUZZ_EXAMPLE_BACKFILL").ok().as_deref(),
+        ))
+        .and_then(|registrations| {
+            buzz_relay::backfill::Catalog::new(
+                registrations,
+                opt_in_flag(std::env::var("BUZZ_AUTOMATIC_BACKFILLS").ok().as_deref()),
+            )
+        })
+        .map_err(|e| {
+            error!("Backfill startup failed: {e:#}");
+            anyhow::anyhow!("Backfill startup failed: {e:#}")
+        })?,
     );
     let state = Arc::new(app_state);
     // Concurrency caps follow their flags from the first request: apply them
@@ -1017,8 +1057,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS (default 72; 0 turns it off). It
     // runs in the background so startup does not wait on it; replicas that
     // race on one channel are fenced by its replacement locks.
-    let discovery_lookback_hours =
-        discovery_repair_lookback_hours(std::env::var("BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS"));
+    let discovery_lookback_hours = buzz_relay::handlers::discovery_repair::lookback_hours_from_env(
+        std::env::var("BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS"),
+    );
     info!(
         lookback_hours = discovery_lookback_hours,
         enabled = discovery_lookback_hours > 0,
@@ -1030,7 +1071,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             let result =
                 buzz_relay::handlers::discovery_repair::reconcile_missing_channel_discovery(
                     &repair_state,
-                    chrono::Duration::hours(discovery_lookback_hours),
+                    buzz_relay::handlers::discovery_repair::lookback(discovery_lookback_hours),
                 )
                 .await;
             log_discovery_repair_result(discovery_lookback_hours, result);
@@ -1222,23 +1263,47 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("storage-usage delivery worker started");
     }
 
-    if let Some(indexer) = search_indexer {
+    if let Some((indexer, pool)) = search_indexer {
         let leading = indexer.leading();
         tokio::spawn(indexer.run());
         info!("search indexer started");
-        tokio::spawn(sample_search_outbox(state.db.clone(), leading));
+        tokio::spawn(sample_search_outbox(pool.search_outbox_store(), leading));
     }
 
-    // Admin outbox delivery worker — drives `relay_admin_outbox` rows.
-    // Uses DB-level leases (held_by / lease_expires_at) so multiple pods can
-    // run the worker concurrently without double-delivery.
-    {
-        let outbox_state = Arc::clone(&state);
+    // Outbox workers share one stop signal and one drain deadline: shutdown
+    // cancels `outbox_shutdown` however `serve` ends, then joins every handle
+    // in `outbox_workers` by one deadline. A worker added later pushes its
+    // handle here and is stopped and joined with the rest.
+    let outbox_shutdown = CancellationToken::new();
+    let mut outbox_workers: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
+
+    // Admin delivery worker: drives the generic outbox items that finalizing an
+    // enforcement queues (tombstones and notices). Items are leased in the
+    // database, so any number of pods may run it. Delivery is at least once:
+    // a delivery stores each event once (the same id on every retry), but a
+    // worker that stores and publishes and then loses its finish write is
+    // retried, and the retry publishes again, so live fan-out and DM dispatch
+    // are retryable and clients dedupe by event id. On shutdown the items it
+    // has not started are released without spending an attempt.
+    outbox_workers.push((
+        "admin outbox worker",
         tokio::spawn(
-            async move { buzz_relay::handlers::admin_outbox_worker::run(outbox_state).await },
-        );
-        info!("Admin outbox delivery worker started");
-    }
+            buzz_relay::handlers::admin_outbox_worker::worker(&state).run(outbox_shutdown.clone()),
+        ),
+    ));
+    info!("Admin outbox delivery worker started");
+
+    // Relays that predate the generic outbox queued deliveries in
+    // `relay_admin_outbox`, and may still do so during a rolling deploy. Drain
+    // what is left there until a later release drops the table.
+    outbox_workers.push((
+        "legacy admin outbox drain",
+        tokio::spawn(buzz_relay::handlers::admin_outbox_worker::run_legacy_drain(
+            Arc::clone(&state),
+            outbox_shutdown.clone(),
+        )),
+    ));
+    info!("Legacy admin outbox drain started");
 
     // Action recovery worker: re-drives stranded relay_admin_actions rows whose
     // action lease expired before the enforcement state machine completed.
@@ -1377,6 +1442,36 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
+    // NIP-SL: release due schedules and publish cancellation statuses only when
+    // this process meets Send Later's process-level prerequisites (configured
+    // NIP-11 self key). When NIP-FI evaluates, also keep a per-process
+    // storage-clock calibration anchor refreshed every 60 s so session
+    // admission times stay frozen (<= 70 ms bias) as sessions age.
+    if state.config.nip_fi.mode.evaluates() {
+        state.refresh_storage_clock_anchor().await;
+        let cal_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let cancel = cal_state.scheduled_release_cancel.clone();
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                        cal_state.refresh_storage_clock_anchor().await;
+                    }
+                }
+            }
+        });
+    }
+    let scheduled_release_worker =
+        if buzz_relay::handlers::scheduled_release::relay_can_run_send_later(&state) {
+            Some(tokio::spawn(buzz_relay::handlers::scheduled_release::run(
+                Arc::clone(&state),
+            )))
+        } else {
+            info!("NIP-SL scheduled release loop not started (missing relay_private_key or NIP-FI deferred actions disabled)");
+            None
+        };
+
     // NIP-AR Sync: a possible loss on the Redis link resyncs every sync.
     tokio::spawn(buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(
         &state,
@@ -1485,6 +1580,24 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         ));
     }
 
+    // Data backfills (docs/data-backfills.md). Registration and, in automatic
+    // mode, the readiness gate are settled before the health listener binds,
+    // so a required backfill never has a ready interval.
+    let backfill_cancel = CancellationToken::new();
+    let backfill_worker = {
+        let backfills = buzz_relay::backfill::Backfills::prepare(
+            &state.db,
+            Arc::clone(&state.backfills),
+            Arc::clone(&state.backfills_incomplete),
+        )
+        .await
+        .map_err(|e| {
+            error!("Backfill startup failed: {e:#}");
+            anyhow::anyhow!("Backfill startup failed: {e:#}")
+        })?;
+        tokio::spawn(backfills.run(backfill_cancel.child_token()))
+    };
+
     let router = build_router(Arc::clone(&state));
     let health_router = build_health_router(Arc::clone(&state));
 
@@ -1510,6 +1623,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                         .as_ref()
                         .map(buzz_db::AuditLog::pool_stats),
                     search: search_metrics_store.pool_stats(),
+                    search_primary: search_metrics_store.primary_pool_stats(),
+                    search_indexer: search_indexer_metrics_pool
+                        .as_ref()
+                        .map(buzz_db::SearchIndexerPool::pool_stats),
                 });
                 pool_state.db.refresh_pool_waiter_metrics();
 
@@ -1600,15 +1717,21 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
-    serve(
+    // Whatever ends `serve`, an error included, the workers stop and drain
+    // below; its result is returned last.
+    let served = serve(
         router,
         health_router,
         Arc::clone(&state),
         jwks_refresh_cancel,
         jwks_refresh_handle,
+        backfill_cancel.clone(),
     )
-    .await?;
+    .await;
+    outbox_shutdown.cancel();
+    let outbox_drain_deadline = tokio::time::Instant::now() + OUTBOX_DRAIN_TIMEOUT;
     state.push_cancel.cancel();
+    state.scheduled_release_cancel.cancel();
     state.db.cancel_push_enqueue();
     state.db.join_push_enqueue().await;
     if let Some((matcher, delivery)) = push_workers {
@@ -1618,8 +1741,37 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             }
         }
     }
+    // Each worker releases the items it has not started and finishes the rest
+    // before their leases end. Join them all by the one deadline; a worker
+    // still running at it is aborted, and its leases expire on their own.
+    join_workers(outbox_workers, outbox_drain_deadline).await;
+    if let Some(handle) = scheduled_release_worker {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "scheduled release worker failed during shutdown");
+            }
+            Err(_) => {
+                tracing::warn!("scheduled release worker timed out during shutdown");
+            }
+        }
+    }
+    // Nothing is being stored any more. Write the activity rows still held
+    // in memory, so a restart does not leave them to be rebuilt on read.
+    if !buzz_db::activity::flush_pending(ACTIVITY_FLUSH_TIMEOUT).await {
+        tracing::warn!("activity rows still unwritten at shutdown");
+    }
     state.community_revalidator_cancel.cancel();
     concurrency_limits_cancel.cancel();
+    // The shutdown handler cancelled the backfill worker when draining
+    // began (this covers any other exit path); wait for it to give its
+    // claim back so another relay takes over at once.
+    backfill_cancel.cancel();
+    match tokio::time::timeout(std::time::Duration::from_secs(5), backfill_worker).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "backfill worker ended abnormally"),
+        Err(_) => tracing::warn!("backfill worker did not stop within 5s"),
+    }
     state.dependency_sampler_cancel.cancel();
     state.dependency_completion_publisher_cancel.cancel();
 
@@ -1640,7 +1792,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         }
     }
 
-    Ok(())
+    served
 }
 
 /// Cadence state after a failed JWKS refresh (no live snapshot exists).
@@ -1710,22 +1862,6 @@ async fn run_jwks_refresh_supervisor<F, Fut>(
     }
 }
 
-fn discovery_repair_lookback_hours(value: Result<String, std::env::VarError>) -> i64 {
-    let parsed = match value {
-        Ok(value) => value.parse::<i64>().ok(),
-        Err(std::env::VarError::NotPresent) => return 72,
-        Err(std::env::VarError::NotUnicode(_)) => None,
-    };
-    if parsed.is_none() {
-        warn!(
-            setting = "BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS",
-            fallback_hours = 72,
-            "invalid discovery repair lookback; using default"
-        );
-    }
-    parsed.unwrap_or(72).min(24 * 366)
-}
-
 fn log_discovery_repair_result(
     lookback_hours: i64,
     result: anyhow::Result<buzz_relay::handlers::side_effects::ReconcileSummary>,
@@ -1786,13 +1922,26 @@ mod env_filter_tests {
     }
 
     #[test]
+    fn discovery_repair_lookback_has_no_upper_bound() {
+        assert_eq!(
+            buzz_relay::handlers::discovery_repair::lookback(24 * 400),
+            chrono::Duration::days(400)
+        );
+        assert_eq!(
+            buzz_relay::handlers::discovery_repair::lookback(i64::MAX),
+            chrono::Duration::MAX
+        );
+    }
+
+    #[test]
     fn discovery_repair_logs_invalid_settings_and_every_result() {
         for (raw, expected, warning) in [
             (None, 72, false),
             (Some("336"), 336, false),
             (Some("0"), 0, false),
             (Some("-1"), -1, false),
-            (Some("999999"), 24 * 366, false),
+            (Some("999999"), 999_999, false),
+            (Some("9223372036854775807"), i64::MAX, false),
             (Some("336h"), 72, true),
             (Some(""), 72, true),
             (Some(" 72"), 72, true),
@@ -1800,7 +1949,10 @@ mod env_filter_tests {
         ] {
             let logs = logged(log_filter(None), || {
                 let value = raw.map(str::to_owned).ok_or(std::env::VarError::NotPresent);
-                assert_eq!(super::discovery_repair_lookback_hours(value), expected);
+                assert_eq!(
+                    buzz_relay::handlers::discovery_repair::lookback_hours_from_env(value),
+                    expected
+                );
             });
             assert_eq!(
                 logs.contains("invalid discovery repair lookback"),
@@ -2232,12 +2384,19 @@ async fn run_periodic_until_cancelled<Tick, TickFuture>(
 /// teardown reaches those stages.
 const GRACEFUL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long shutdown waits for the activity rows still in memory to be
+/// written, once serving has stopped. A write is retried every 25 ms, eight
+/// times, so this covers every retry with room for a slow database. It runs
+/// after the drain above, inside the grace period's headroom.
+const ACTIVITY_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 async fn serve(
     router: axum::Router,
     health_router: axum::Router,
     state: Arc<AppState>,
     jwks_refresh_cancel: CancellationToken,
     jwks_refresh_handle: Option<tokio::task::JoinHandle<()>>,
+    shutdown_backfills: CancellationToken,
 ) -> anyhow::Result<()> {
     let config = &state.config;
 
@@ -2286,6 +2445,9 @@ async fn serve(
     let shutdown_handle = tokio::spawn(async move {
         shutdown_signal().await;
         shutdown_state.begin_shutdown();
+        // Stop claiming and running backfill batches while the pod drains.
+        // An in-flight batch rolls back.
+        shutdown_backfills.cancel();
         info!("Shutdown signal received — readiness now returns 503");
         // 5s grace: let K8s stop routing new traffic before we close listeners.
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -2444,6 +2606,32 @@ fn reminder_to_event(reminder: &buzz_db::event::DueReminder) -> nostr::Event {
     serde_json::from_value(event_json).expect("valid event JSON from DB row")
 }
 
+/// How long shutdown waits for the outbox workers to stop.
+const OUTBOX_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Join `workers` by `deadline`. A worker that has not stopped by then is
+/// aborted rather than detached, so it cannot keep claiming work.
+async fn join_workers(
+    workers: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+    deadline: tokio::time::Instant,
+) {
+    for (name, mut handle) in workers {
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, worker = name, "worker failed during shutdown")
+            }
+            Err(_) => {
+                handle.abort();
+                tracing::warn!(
+                    worker = name,
+                    "worker still running at the shutdown deadline, aborted"
+                );
+            }
+        }
+    }
+}
+
 /// Return the usage poll interval, with a floor that prevents a busy loop.
 fn usage_metrics_interval_secs() -> u64 {
     std::env::var("BUZZ_USAGE_METRICS_INTERVAL_SECS")
@@ -2584,8 +2772,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        buzz_auto_migrate_enabled, counted_partition_audit, idle_timeout_secs,
-        jwks_next_retry_after_failed_refresh, nip_fi_jwks_refresh_loop,
+        counted_partition_audit, idle_timeout_secs, join_workers,
+        jwks_next_retry_after_failed_refresh, nip_fi_jwks_refresh_loop, opt_in_flag,
         refresh_legacy_active_gauge_recency, relay_keypair_from_config,
         run_jwks_refresh_supervisor, run_periodic_until_cancelled, startup_partition_audit,
         PartitionAuditSchedule,
@@ -2595,6 +2783,43 @@ mod tests {
         debugging::DebugValue,
         registry::{GenerationalAtomicStorage, Registry},
     };
+
+    /// Workers that watch one shared token stop when it is cancelled and are
+    /// joined within the deadline. A worker that ignores it is aborted at the
+    /// deadline rather than detached, and joining the others is not held up
+    /// past that one deadline.
+    #[tokio::test(start_paused = true)]
+    async fn join_workers_stops_the_stragglers_at_one_shared_deadline() {
+        let shutdown = CancellationToken::new();
+        let mut workers: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
+        for name in ["first", "second"] {
+            let stop = shutdown.clone();
+            workers.push((name, tokio::spawn(async move { stop.cancelled().await })));
+        }
+        // Holds a sender that is dropped only when the task is dropped.
+        let (alive, gone) = tokio::sync::oneshot::channel::<()>();
+        workers.push((
+            "stuck",
+            tokio::spawn(async move {
+                let _alive = alive;
+                std::future::pending::<()>().await;
+            }),
+        ));
+
+        shutdown.cancel();
+        let start = tokio::time::Instant::now();
+        join_workers(workers, start + Duration::from_secs(10)).await;
+
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(10),
+            "the stuck worker is waited for until the deadline, once"
+        );
+        assert!(
+            gone.await.is_err(),
+            "a worker still running at the deadline is aborted, not detached"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn periodic_loop_exits_immediately_on_cancellation() {
@@ -2873,18 +3098,18 @@ mod tests {
     }
 
     #[test]
-    fn buzz_auto_migrate_is_opt_in() {
-        assert!(!buzz_auto_migrate_enabled(None));
-        assert!(!buzz_auto_migrate_enabled(Some("")));
-        assert!(!buzz_auto_migrate_enabled(Some("false")));
-        assert!(!buzz_auto_migrate_enabled(Some("0")));
-        assert!(!buzz_auto_migrate_enabled(Some("no")));
+    fn opt_in_flags_default_off() {
+        assert!(!opt_in_flag(None));
+        assert!(!opt_in_flag(Some("")));
+        assert!(!opt_in_flag(Some("false")));
+        assert!(!opt_in_flag(Some("0")));
+        assert!(!opt_in_flag(Some("no")));
 
-        assert!(buzz_auto_migrate_enabled(Some("true")));
-        assert!(buzz_auto_migrate_enabled(Some("TRUE")));
-        assert!(buzz_auto_migrate_enabled(Some(" 1 ")));
-        assert!(buzz_auto_migrate_enabled(Some("yes")));
-        assert!(buzz_auto_migrate_enabled(Some("on")));
+        assert!(opt_in_flag(Some("true")));
+        assert!(opt_in_flag(Some("TRUE")));
+        assert!(opt_in_flag(Some(" 1 ")));
+        assert!(opt_in_flag(Some("yes")));
+        assert!(opt_in_flag(Some("on")));
     }
 
     #[test]

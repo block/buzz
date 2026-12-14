@@ -15,6 +15,7 @@
 //! | `BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS` | If enforce | Per-partition limit on session lifetime. |
 //! | `BUZZ_NIP_FI_ENFORCE_PERCENT` | No | Integer 0-100 (default 0), validated in every mode. In `shadow`, communities whose stable [`rollout_bucket`] is below it are required as if stored Required. |
 //! | `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS` | No | `true` lets an enforce pod honor disconnects accepted by shadow pods, for the deploy that switches shadow → enforce. Default `false`; rejected unless the mode is `enforce`. |
+//! | `BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER` | No | Positive integer ceiling on unexpired retained historical (`is_active = false` and `retain_until_secs > now`) disconnect rows per `(mode, issuer)`. Default `50000`. |
 //! | `BUZZ_NIP_FI_PROVISION_BINDING` | No | JSON `{"host_suffix", "authorized_issuers"}` binding communities created one label under the suffix; read in every mode (see [`buzz_auth::ProvisionBindingPolicy`]). |
 //!
 //! Each `BUZZ_NIP_FI_ISSUERS` entry also carries the S4 command-API fields.
@@ -302,6 +303,10 @@ pub struct NipFiRelayConfig {
     /// `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS`: an enforce pod also receives
     /// and restores disconnects accepted by shadow pods.  Enforce mode only.
     pub accept_shadow_disconnects: bool,
+    /// `BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER`: per-issuer
+    /// ceiling on unexpired retained historical (`is_active = false` and
+    /// `retain_until_secs > now`) disconnect rows.
+    pub max_retained_disconnect_records_per_issuer: i64,
 }
 
 impl NipFiRelayConfig {
@@ -320,6 +325,15 @@ impl NipFiRelayConfig {
                     .to_string(),
             ));
         }
+        let max_retained_disconnect_records_per_issuer = parse_u64_bounded(
+            "BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER",
+            1,
+            10_000_000,
+        )?
+        .map_or(
+            buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
+            |v| v as i64,
+        );
         let source = parse_community_source()?;
         if source == CommunitySource::Database
             && !std::env::var("BUZZ_NIP_FI_COMMUNITIES")
@@ -349,6 +363,7 @@ impl NipFiRelayConfig {
                 profile_policies: Vec::new(),
                 enforce_percent,
                 accept_shadow_disconnects,
+                max_retained_disconnect_records_per_issuer,
             });
         }
 
@@ -568,6 +583,7 @@ impl NipFiRelayConfig {
             profile_policies,
             enforce_percent,
             accept_shadow_disconnects,
+            max_retained_disconnect_records_per_issuer,
         })
     }
 }
@@ -946,6 +962,7 @@ mod tests {
         "BUZZ_NIP_FI_MAXIMUM_ASSERTION_AGE_SECS",
         "BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS",
         "BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS",
+        "BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER",
     ];
 
     /// Same-process witness (plain libtest, not nextest): a fixture's
@@ -1003,6 +1020,8 @@ mod tests {
             profile_policies: Vec::new(),
             enforce_percent,
             accept_shadow_disconnects: false,
+            max_retained_disconnect_records_per_issuer:
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         }
     }
 
@@ -1128,6 +1147,41 @@ mod tests {
                 .unwrap()
                 .accept_shadow_disconnects
         );
+    }
+
+    #[test]
+    fn max_retained_disconnect_records_validates_bounds() {
+        let _guard = super::NIP_FI_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = EnvGuard::new(NIP_FI_VARS);
+        std::env::set_var("BUZZ_NIP_FI_MODE", "off");
+        assert_eq!(
+            NipFiRelayConfig::from_env()
+                .expect("default retained cap")
+                .max_retained_disconnect_records_per_issuer,
+            buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER
+        );
+        std::env::set_var(
+            "BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER",
+            "1234",
+        );
+        assert_eq!(
+            NipFiRelayConfig::from_env()
+                .expect("custom retained cap")
+                .max_retained_disconnect_records_per_issuer,
+            1234
+        );
+        for bad in ["0", "-5", "abc"] {
+            std::env::set_var(
+                "BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER",
+                bad,
+            );
+            assert!(
+                NipFiRelayConfig::from_env().is_err(),
+                "must reject invalid retained cap {bad}"
+            );
+        }
     }
 
     #[test]

@@ -115,7 +115,16 @@ impl EntityDeletionStore {
         .bind(owner)
         .bind(millis)
         .fetch_one(&mut *tx)
-        .await?;
+        .await
+        .map_err(|error| {
+            if error.as_database_error().and_then(|db| db.constraint())
+                == Some("entity_deletion_one_active_user")
+            {
+                DbError::DeletionSafety("another deletion is in progress for this user".into())
+            } else {
+                DbError::from(error)
+            }
+        })?;
         tx.commit().await?;
         Ok(Some(EntityLease {
             request_id: id,

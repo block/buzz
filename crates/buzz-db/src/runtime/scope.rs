@@ -14,6 +14,23 @@ use crate::{DbError, Result};
 /// tenant row has a full community and channel key.
 pub const HOME_CHANNEL_ID: Uuid = Uuid::nil();
 
+/// A stored `channel_id` as the rest of the code sees it: `None` for a row
+/// with no channel.
+///
+/// Channel-less rows in `events`, `event_mentions` and the moderation tables
+/// store either NULL (older rows) or [`HOME_CHANNEL_ID`]. Both read as `None`,
+/// so callers keep one representation while the stored one changes.
+pub fn channel_from_db(channel_id: Option<Uuid>) -> Option<Uuid> {
+    channel_id.filter(|id| *id != HOME_CHANNEL_ID)
+}
+
+/// SQL that matches a channel-less row on `{column}`: NULL or
+/// [`HOME_CHANNEL_ID`]. For `QueryBuilder` callers; static queries spell the
+/// same test inline.
+pub(crate) fn channel_less_sql(column: &str) -> String {
+    format!("({column} IS NULL OR {column} = '00000000-0000-0000-0000-000000000000'::uuid)")
+}
+
 /// The data a store call touches.
 ///
 /// A store call names one scope, so the caller states which rows it reads or
@@ -27,7 +44,7 @@ pub const HOME_CHANNEL_ID: Uuid = Uuid::nil();
 /// | [`Scope::Home`] | Small community-wide rows that are listed together: roster, bans, invites, tokens, channel-less events | community + [`HOME_CHANNEL_ID`] |
 /// | [`Scope::Channels`] | An explicit list of channels, such as a REQ over the viewer's readable channels | the listed channel keys |
 /// | [`Scope::Community`] | Rows in any channel of the community, found without a channel key: an unpinned query, a bulk scan, a cross-channel cleanup | every key in the community |
-/// | [`Scope::Fleet`] | Operator and background work across communities | none; the call reads every community |
+/// | [`Scope::Fleet`] | Background work across communities. Operator-global tables move to [`crate::ControlPlane`], whose calls take no scope | none; the call reads every community |
 ///
 /// [`Scope::Home`] and [`Scope::Community`] are different. A home call
 /// touches one key. A community call touches every key in the community, so
@@ -313,5 +330,19 @@ mod tests {
     #[test]
     fn home_channel_id_is_the_all_zero_uuid() {
         assert_eq!(HOME_CHANNEL_ID.as_bytes(), &[0u8; 16]);
+    }
+
+    #[test]
+    fn channel_from_db_reads_null_and_home_as_no_channel() {
+        let channel = Uuid::new_v4();
+        assert_eq!(channel_from_db(None), None);
+        assert_eq!(channel_from_db(Some(HOME_CHANNEL_ID)), None);
+        assert_eq!(channel_from_db(Some(channel)), Some(channel));
+    }
+
+    #[test]
+    fn channel_sql_spells_the_home_channel_id() {
+        let home = HOME_CHANNEL_ID.hyphenated().to_string();
+        assert!(channel_less_sql("e.channel_id").contains(&home));
     }
 }

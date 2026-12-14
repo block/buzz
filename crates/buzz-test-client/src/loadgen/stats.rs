@@ -14,6 +14,8 @@ pub enum Op {
     History,
     PublishEphemeral,
     PublishMessage,
+    PublishEdit,
+    PublishDelete,
     Deliver,
     HttpQuery,
     HttpEvents,
@@ -45,14 +47,28 @@ pub enum Op {
     DesktopNotices,
     DesktopThreadRoot,
     DesktopThreadWindow,
+    /// NIP-50 message search categories (HTTP `/query` and WS `REQ`).
+    SearchSingleWord,
+    SearchMultiWord,
+    SearchInChannel,
+    SearchByAuthor,
+    SearchNewest,
+    SearchEntity,
+    SearchZeroHit,
+    SearchWideScope,
+    SearchPage2,
+    SearchWsReq,
+    SearchFilterOnly,
 }
 
 impl Op {
-    pub const ALL: [Op; 29] = [
+    pub const ALL: [Op; 42] = [
         Op::WsConnect,
         Op::History,
         Op::PublishEphemeral,
         Op::PublishMessage,
+        Op::PublishEdit,
+        Op::PublishDelete,
         Op::Deliver,
         Op::HttpQuery,
         Op::HttpEvents,
@@ -78,6 +94,17 @@ impl Op {
         Op::DesktopNotices,
         Op::DesktopThreadRoot,
         Op::DesktopThreadWindow,
+        Op::SearchSingleWord,
+        Op::SearchMultiWord,
+        Op::SearchInChannel,
+        Op::SearchByAuthor,
+        Op::SearchNewest,
+        Op::SearchEntity,
+        Op::SearchZeroHit,
+        Op::SearchWideScope,
+        Op::SearchPage2,
+        Op::SearchWsReq,
+        Op::SearchFilterOnly,
     ];
 
     pub fn name(self) -> &'static str {
@@ -86,6 +113,8 @@ impl Op {
             Op::History => "history_eose",
             Op::PublishEphemeral => "publish_ephemeral_ok",
             Op::PublishMessage => "publish_message_ok",
+            Op::PublishEdit => "publish_edit_ok",
+            Op::PublishDelete => "publish_delete_ok",
             Op::Deliver => "deliver",
             Op::HttpQuery => "http_query",
             Op::HttpEvents => "http_events",
@@ -111,6 +140,17 @@ impl Op {
             Op::DesktopNotices => "desktop_notices",
             Op::DesktopThreadRoot => "desktop_thread_root",
             Op::DesktopThreadWindow => "desktop_thread_window",
+            Op::SearchSingleWord => "search_single_word",
+            Op::SearchMultiWord => "search_multi_word",
+            Op::SearchInChannel => "search_in_channel",
+            Op::SearchByAuthor => "search_by_author",
+            Op::SearchNewest => "search_newest",
+            Op::SearchEntity => "search_entity",
+            Op::SearchZeroHit => "search_zero_hit",
+            Op::SearchWideScope => "search_wide_scope",
+            Op::SearchPage2 => "search_page2",
+            Op::SearchWsReq => "search_ws_req",
+            Op::SearchFilterOnly => "search_filter_only",
         }
     }
 }
@@ -493,7 +533,8 @@ mod tests {
             stats.ok(Op::HttpQuery, Duration::from_millis(ms));
         }
         let base = Snapshot::default();
-        let summary = stats.snapshot().since(&base)[5].1;
+        let window = stats.snapshot().since(&base);
+        let summary = window.iter().find(|(o, _)| *o == Op::HttpQuery).unwrap().1;
         assert_eq!(summary.count, 100);
         assert!((summary.p50_ms - 50.0).abs() <= 1.1, "{summary:?}");
         assert!((summary.p99_ms - 99.0).abs() <= 2.0, "{summary:?}");

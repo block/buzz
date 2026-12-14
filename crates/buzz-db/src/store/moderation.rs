@@ -394,6 +394,14 @@ pub async fn ban_member(
     .execute(tx.conn())
     .await?;
     crate::relay_invite::revoke_banned_issuer_invites(tx.conn(), community, pubkey).await?;
+    // The ban ends the pending scheduled sends of this key and of its agents.
+    crate::scheduled_send::cancel_schedules_in_transaction(
+        &mut tx,
+        crate::scheduled_send::CancelTarget::Pubkey(pubkey),
+        "banned",
+        Utc::now().timestamp(),
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -876,7 +884,7 @@ fn row_to_report(row: sqlx::postgres::PgRow) -> Result<ReportRecord> {
         report_event_id: row.try_get("report_event_id")?,
         reporter_pubkey: row.try_get("reporter_pubkey")?,
         target,
-        channel_id: row.try_get("channel_id")?,
+        channel_id: crate::channel_from_db(row.try_get("channel_id")?),
         report_type: row.try_get("report_type")?,
         note: row.try_get("note")?,
         status: row.try_get("status")?,
@@ -907,7 +915,7 @@ fn row_to_action(row: sqlx::postgres::PgRow) -> Result<ActionRecord> {
         action: row.try_get("action")?,
         target_pubkey: row.try_get("target_pubkey")?,
         target_event_id: row.try_get("target_event_id")?,
-        channel_id: row.try_get("channel_id")?,
+        channel_id: crate::channel_from_db(row.try_get("channel_id")?),
         reason_code: row.try_get("reason_code")?,
         public_reason: row.try_get("public_reason")?,
         private_reason: row.try_get("private_reason")?,
@@ -1645,8 +1653,7 @@ mod wrong_scope_tests {
             db.lookup_community_by_host(Scope::Home(community), "example.test")
                 .await,
         );
-        // The operator-table and admin-action calls are fleet scoped.
-        invalid_data(db.list_relay_operators(Scope::Home(community)).await);
+        // The admin-action calls are fleet scoped.
         invalid_data(
             db.get_admin_action(Scope::Home(community), Uuid::new_v4())
                 .await,

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use buzz_db::search_index::SearchIndexStore;
 use tokio::sync::Mutex;
 
-use crate::opensearch::{SearchIndex, MAPPING_VERSION};
+use crate::opensearch::{supported_versions_text, supports_mapping_version, SearchIndex};
 use crate::SearchError;
 
 /// How long a relay keeps searching the generation it last read after
@@ -103,10 +103,12 @@ impl Recorded {
             None => self.base.clone(),
             Some(generation) => {
                 self.base.check_prefix(&generation.index_name)?;
-                if u32::try_from(generation.mapping_version) != Ok(MAPPING_VERSION) {
+                if !supports_mapping_version(generation.mapping_version) {
                     return Err(SearchError::Engine(format!(
-                        "search index {} has mapping version {}, this relay reads {MAPPING_VERSION}",
-                        generation.index_name, generation.mapping_version
+                        "search index {} has mapping version {}, this relay reads {}",
+                        generation.index_name,
+                        generation.mapping_version,
+                        supported_versions_text()
                     )));
                 }
                 self.base.at(&generation)

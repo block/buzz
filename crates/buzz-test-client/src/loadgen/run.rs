@@ -24,10 +24,14 @@ use nostr::{
 use serde_json::{json, Value};
 use tokio::sync::{watch, Mutex};
 
+use super::corpus::{self, AuthorKind};
 use super::desktop;
 use super::identity::{self, Role};
 use super::net::{http_reason, Net};
-use super::scenario::{AgentTurn, Community, HumanProfile, Members, Scenario, WideSplit};
+use super::scenario::{
+    AgentTurn, Community, CorpusMode, HumanProfile, Members, Scenario, SearchProfile, WideSplit,
+};
+use super::search::{self, SearchContext, SearchRequest, SEARCH_SUB_PREFIX};
 use super::seed::{
     channel_creator, find_roots, hot_root_keys, reply_tags, HOT_ROOT_PREFIX, ROOT_PREFIX,
 };
@@ -35,6 +39,25 @@ use super::stats::{abort_reason, ops_json, Op, Pending, Stats};
 
 /// Content prefix of timed messages: `lg:<send unix micros>`.
 const TIMED_PREFIX: &str = "lg:";
+
+/// Build a live message body that preserves [`TIMED_PREFIX`] for `Op::Deliver`
+/// latency tracking while emitting realistic corpus text in `zipf` mode.
+fn live_message_body(
+    scenario: &Scenario,
+    author: AuthorKind,
+    me: &str,
+    salt: u64,
+    seq: u64,
+) -> String {
+    let ts = now_micros();
+    match scenario.corpus.mode {
+        CorpusMode::Legacy => format!("{TIMED_PREFIX}{ts} {me}"),
+        CorpusMode::Zipf => {
+            let text = corpus::generate_message(&scenario.run_id, salt, seq, author);
+            format!("{TIMED_PREFIX}{ts} {text}")
+        }
+    }
+}
 /// Longest an idle client blocks on its socket before rechecking the stop flag.
 pub(super) const MAX_IDLE: Duration = Duration::from_secs(1);
 /// How long stopped clients get to settle what they have in flight and
@@ -447,7 +470,9 @@ fn live(
     subscribed: Instant,
     last_message: &mut Option<Seen>,
 ) -> Result<(), String> {
-    if subscription_of(message).is_some_and(|id| id.starts_with(HISTORY_PREFIX)) {
+    if subscription_of(message)
+        .is_some_and(|id| id.starts_with(HISTORY_PREFIX) || id.starts_with(SEARCH_SUB_PREFIX))
+    {
         return Ok(());
     }
     match message {
@@ -720,7 +745,19 @@ async fn human(shared: Arc<Shared>, global: usize) {
             }
         }
 
-        let mut activity = Activity::new(profile, &mut rng, split);
+        let peer_author_hex = peers
+            .first()
+            .copied()
+            .unwrap_or_else(|| keys.public_key())
+            .to_hex();
+        let mut activity = Activity::new(
+            profile,
+            &scenario.search,
+            &mut rng,
+            split,
+            peer_author_hex,
+            Some(subscribed),
+        );
         while ok && !stopped(&shared) {
             let wait = activity
                 .due()
@@ -759,6 +796,10 @@ async fn human(shared: Arc<Shared>, global: usize) {
             match outcome {
                 Ok(Step::Continue | Step::Answered) => {}
                 Ok(Step::SessionEnd) => break,
+                Ok(Step::LiveClosed) => {
+                    ok = false;
+                    break;
+                }
                 Err(e) => {
                     shared
                         .stats
@@ -789,6 +830,9 @@ pub(super) enum Step {
     Answered,
     /// The session reached its scheduled end; reconnect.
     SessionEnd,
+    /// The relay closed a live subscription during a finite WS search; fail
+    /// the session and back off.
+    LiveClosed,
 }
 
 /// A human's own traffic on its socket: presence heartbeats, typing,
@@ -800,12 +844,29 @@ pub(super) struct Activity {
     next_typing: Option<Instant>,
     next_message: Option<Instant>,
     next_reaction: Option<Instant>,
+    next_edit: Option<Instant>,
+    next_delete: Option<Instant>,
+    next_search: Option<Instant>,
     session_end: Option<Instant>,
     /// Set when `population.wide_activity_share` applies to this member.
     split: Option<WideSplit>,
     /// With a split, the latest message seen in a wide (0) and a regular (1)
     /// channel, so reactions follow the split too.
     recent: [Option<Seen>; 2],
+    /// Most recent message published by this client `(channel, event_id)`,
+    /// targeted by optional live edits and deletes.
+    last_sent: Option<(String, String)>,
+    /// Monotonic counter for deterministic corpus generation on live writes.
+    msg_seq: u64,
+    /// Monotonic counter for finite WebSocket search subscription IDs.
+    search_seq: u64,
+    /// Peer hex pubkey used by `search_by_author` and `search_filter_only`.
+    peer_author_hex: String,
+    /// When the basic human client opened its live subscriptions; `Some`
+    /// enables blocking WS `REQ` searches and routes unrelated frames through
+    /// [`live`]. `None` for desktop clients, which own their WS read loop and
+    /// use HTTP `/query` instead.
+    subscribed: Option<Instant>,
     /// The bound of a reply's thread root lookup ([`roots`]); `None` for the
     /// basic human.
     pub(super) root_bound: Option<Duration>,
@@ -831,7 +892,14 @@ fn pick_channel(split: Option<WideSplit>, channels: &[String], rng: &mut Rng) ->
 impl Activity {
     /// Schedules from now, the first heartbeat at a random point within one
     /// interval so clients connecting together do not beat together.
-    pub(super) fn new(profile: &HumanProfile, rng: &mut Rng, split: Option<WideSplit>) -> Self {
+    pub(super) fn new(
+        profile: &HumanProfile,
+        search: &SearchProfile,
+        rng: &mut Rng,
+        split: Option<WideSplit>,
+        peer_author_hex: String,
+        subscribed: Option<Instant>,
+    ) -> Self {
         let interval = profile.presence_interval_secs;
         Self {
             interval,
@@ -839,11 +907,19 @@ impl Activity {
             next_typing: rng.after(profile.typing_per_hour),
             next_message: rng.after(profile.messages_per_hour),
             next_reaction: rng.after(profile.reactions_per_hour),
+            next_edit: rng.after(profile.edits_per_hour),
+            next_delete: rng.after(profile.deletes_per_hour),
+            next_search: rng.after(search.queries_per_hour),
             session_end: (profile.mean_session_secs > 0.0)
                 .then(|| rng.after(3600.0 / profile.mean_session_secs))
                 .flatten(),
             split,
             recent: [None, None],
+            last_sent: None,
+            msg_seq: 0,
+            search_seq: 0,
+            peer_author_hex,
+            subscribed,
             root_bound: None,
         }
     }
@@ -855,6 +931,9 @@ impl Activity {
             self.next_typing,
             self.next_message,
             self.next_reaction,
+            self.next_edit,
+            self.next_delete,
+            self.next_search,
             self.session_end,
         ]
         .into_iter()
@@ -910,12 +989,20 @@ impl Activity {
                 }
             }
             let me = keys.public_key().to_hex();
-            let event = EventBuilder::new(
-                kind(KIND_STREAM_MESSAGE),
-                format!("{TIMED_PREFIX}{} {me}", now_micros()),
-            )
-            .tags(tags)
-            .sign_with_keys(keys);
+            let seq = self.msg_seq;
+            self.msg_seq = self.msg_seq.wrapping_add(1);
+            let salt = u64::from_le_bytes(
+                keys.public_key().to_bytes()[..8]
+                    .try_into()
+                    .unwrap_or([0; 8]),
+            );
+            let content = live_message_body(&shared.scenario, AuthorKind::Human, &me, salt, seq);
+            let event = EventBuilder::new(kind(KIND_STREAM_MESSAGE), content)
+                .tags(tags)
+                .sign_with_keys(keys);
+            if let Ok(ref ev) = event {
+                self.last_sent = Some((channel.clone(), ev.id.to_hex()));
+            }
             answered = send(&shared.stats, conn, Op::PublishMessage, event).await?;
         } else if self.next_reaction.is_some_and(|t| t <= now) {
             self.next_reaction = rng.after(profile.reactions_per_hour);
@@ -932,6 +1019,87 @@ impl Activity {
                     .tags([tag(["h", &target.channel]), tag(["e", &target.id])])
                     .sign_with_keys(keys);
                 answered = send(&shared.stats, conn, Op::PublishMessage, event).await?;
+            }
+        } else if self.next_edit.is_some_and(|t| t <= now) {
+            self.next_edit = rng.after(profile.edits_per_hour);
+            if let Some((ref channel, ref target_id)) = self.last_sent {
+                let seq = self.msg_seq;
+                self.msg_seq = self.msg_seq.wrapping_add(1);
+                let salt = u64::from_le_bytes(
+                    keys.public_key().to_bytes()[..8]
+                        .try_into()
+                        .unwrap_or([0; 8]),
+                ) ^ 0xED17;
+                let body = match shared.scenario.corpus.mode {
+                    CorpusMode::Legacy => format!("lg-edit {seq}"),
+                    CorpusMode::Zipf => corpus::generate_message(
+                        &shared.scenario.run_id,
+                        salt,
+                        seq,
+                        AuthorKind::Human,
+                    ),
+                };
+                let event = EventBuilder::new(kind(KIND_STREAM_MESSAGE_EDIT), body)
+                    .tags([tag(["h", channel]), tag(["e", target_id])])
+                    .sign_with_keys(keys);
+                answered = send(&shared.stats, conn, Op::PublishEdit, event).await?;
+            }
+        } else if self.next_delete.is_some_and(|t| t <= now) {
+            self.next_delete = rng.after(profile.deletes_per_hour);
+            if let Some((channel, target_id)) = self.last_sent.take() {
+                let event = EventBuilder::new(kind(KIND_DELETION), "")
+                    .tags([tag(["h", &channel]), tag(["e", &target_id])])
+                    .sign_with_keys(keys);
+                answered = send(&shared.stats, conn, Op::PublishDelete, event).await?;
+            }
+        } else if self.next_search.is_some_and(|t| t <= now) {
+            let sp = &shared.scenario.search;
+            self.next_search = rng.after(sp.queries_per_hour);
+            let is_wide = channels.len() >= sp.wide_scope_min_channels;
+            if let Some(cat) =
+                search::pick_category(&sp.weights, is_wide, self.subscribed.is_some(), rng.unit())
+            {
+                let span = u64::from(shared.scenario.corpus.seed_span_secs);
+                let since_window_secs = if span > 0 {
+                    (span / 2).max(1)
+                } else {
+                    7 * 86_400
+                };
+                let ctx = SearchContext {
+                    channels,
+                    peer_author_hex: &self.peer_author_hex,
+                    now_secs: search::now_secs(),
+                    since_window_secs,
+                };
+                let mut draw = |bound: usize| rng.below(bound);
+                match search::build_request(cat, &ctx, &mut draw) {
+                    SearchRequest::Http { op, filters } => {
+                        http::<Vec<Event>>(shared, op, keys, community, "/query", &filters, None)
+                            .await;
+                    }
+                    SearchRequest::WsReq { op, filter } => {
+                        let subscribed = self
+                            .subscribed
+                            .expect("WsReq only picked when subscribed is Some");
+                        let sub_id = format!("{SEARCH_SUB_PREFIX}{}", self.search_seq);
+                        self.search_seq = self.search_seq.wrapping_add(1);
+                        match ws_search(
+                            &shared.stats,
+                            conn,
+                            op,
+                            &sub_id,
+                            filter,
+                            subscribed,
+                            last_message,
+                        )
+                        .await
+                        {
+                            Ok(got) => answered = got,
+                            Err(HistoryError::LiveClosed) => return Ok(Step::LiveClosed),
+                            Err(HistoryError::Socket(e)) => return Err(e),
+                        }
+                    }
+                }
             }
         } else if self.session_end.is_some_and(|t| t <= now) {
             return Ok(Step::SessionEnd);
@@ -1033,6 +1201,63 @@ async fn history(
         }
     }
     Ok(conn.send_raw(&json!(["CLOSE", id])).await?)
+}
+
+/// Runs a finite WebSocket NIP-50 search `REQ`, times until `EOSE`, and sends
+/// `CLOSE`. Messages for the live subscriptions opened at `subscribed` go
+/// through [`live`] so a live `CLOSED` ends the session and backs off.
+async fn ws_search(
+    stats: &Stats,
+    conn: &mut NostrWsConnection,
+    op: Op,
+    id: &str,
+    filter: Filter,
+    subscribed: Instant,
+    last_message: &mut Option<Seen>,
+) -> Result<bool, HistoryError> {
+    let pending = stats.begin(op);
+    if let Err(e) = send_req(conn, id, filter).await {
+        pending.forget();
+        return Err(e.into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut answered = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match conn.next_event(remaining).await {
+            Ok(RelayMessage::Eose { subscription_id }) if subscription_id == id => {
+                pending.ok();
+                answered = true;
+                break;
+            }
+            Ok(RelayMessage::Closed {
+                subscription_id,
+                message,
+            }) if subscription_id == id => {
+                pending.err(&message);
+                return Ok(true);
+            }
+            Ok(message) if subscription_of(&message) == Some(id) => {
+                answered = true;
+            }
+            Ok(message) => {
+                if live(stats, &message, subscribed, last_message).is_err() {
+                    pending.forget();
+                    return Err(HistoryError::LiveClosed);
+                }
+            }
+            Err(WsClientError::Timeout) => {
+                pending.err("EOSE timeout");
+                break;
+            }
+            Err(e) => {
+                pending.forget();
+                return Err(e.into());
+            }
+        }
+    }
+    conn.send_raw(&json!(["CLOSE", id])).await?;
+    Ok(answered)
 }
 
 /// Global `#p` events addressed to `me`. Real clients name kinds here; a
@@ -1350,6 +1575,7 @@ async fn agent(shared: Arc<Shared>, global: usize) {
     // reconnects.
     let mut turn: Option<Turn> = None;
     let mut busy: Busy<'_> = None;
+    let mut agent_msg_seq: u64 = 0;
 
     while let Some(mut conn) = connect(
         &shared,
@@ -1508,11 +1734,17 @@ async fn agent(shared: Arc<Shared>, global: usize) {
             } else if idle && next_post.is_some_and(|t| t <= now) {
                 next_post = rng.after(profile.events_per_hour);
                 let channel = &channels[rng.below(channels.len())];
-                let event = EventBuilder::new(
-                    kind(KIND_STREAM_MESSAGE),
-                    format!("{TIMED_PREFIX}{} {me}", now_micros()),
-                )
-                .tags([tag(["h", channel])]);
+                let seq = agent_msg_seq;
+                agent_msg_seq = agent_msg_seq.wrapping_add(1);
+                let salt = u64::from_le_bytes(
+                    keys.public_key().to_bytes()[..8]
+                        .try_into()
+                        .unwrap_or([0; 8]),
+                ) ^ 0xA6E7;
+                let content =
+                    live_message_body(&shared.scenario, AuthorKind::Agent, &me, salt, seq);
+                let event = EventBuilder::new(kind(KIND_STREAM_MESSAGE), content)
+                    .tags([tag(["h", channel])]);
                 busy = Some(Box::pin(async move {
                     submit(sh, community, k, a, event, Op::HttpEvents).await;
                     Outcome::Done
@@ -1976,6 +2208,59 @@ mod tests {
         let mean = total / n as f64;
         assert!((mean - 1.0).abs() < 0.05, "mean interval {mean}s for 1/s");
         assert!(rng.after(0.0).is_none());
+    }
+
+    #[test]
+    fn timed_messages_with_zipf_corpus_record_delivery() {
+        let scenario = Scenario::parse(
+            r#"
+run_id = "zipf-live"
+[target]
+ws_url = "ws://127.0.0.1:1"
+http_url = "http://127.0.0.1:1"
+[shape]
+communities = 1
+channels_per_community = 2
+[population]
+humans = 1
+agents = 1
+channels_per_member = 1
+[corpus]
+mode = "zipf"
+[[ramp]]
+users = 1.0
+hold_secs = 1
+"#,
+        )
+        .unwrap();
+        let stats = Stats::default();
+        let keys = Keys::generate();
+        let body = live_message_body(&scenario, AuthorKind::Human, "me", 1, 0);
+        assert!(body.starts_with(TIMED_PREFIX));
+        assert!(body.split_whitespace().count() >= 9);
+
+        let event = EventBuilder::new(kind(KIND_STREAM_MESSAGE), body)
+            .tags([tag(["h", "c"])])
+            .sign_with_keys(&keys)
+            .unwrap();
+        observe(
+            &stats,
+            &RelayMessage::Event {
+                subscription_id: "live".into(),
+                event: Box::new(event),
+            },
+        )
+        .expect("zipf timed message is a reaction target");
+        let summary = stats.snapshot().since(&Default::default());
+        assert_eq!(
+            summary
+                .iter()
+                .find(|(op, _)| *op == Op::Deliver)
+                .unwrap()
+                .1
+                .count,
+            1
+        );
     }
 
     #[test]

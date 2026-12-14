@@ -270,13 +270,27 @@ async fn deliver_one<T: DeliveryTransport, S: DeliveryStore>(
             stored
         }
         // Retry rather than drop: a mention can commit just before the
-        // target is added to the channel.
+        // target is added to the channel. Once retries run out the target
+        // still cannot read the event, so the relay was right not to deliver
+        // it; count that apart from delivery failures.
         Ok(_) => {
-            retry_or_fail(store, &delivery, "target cannot read event".to_owned()).await;
+            retry_or_fail(
+                store,
+                &delivery,
+                "target cannot read event".to_owned(),
+                OUTCOME_NOT_VISIBLE,
+            )
+            .await;
             return;
         }
         Err(error) => {
-            retry_or_fail(store, &delivery, format!("event load failed: {error}")).await;
+            retry_or_fail(
+                store,
+                &delivery,
+                format!("event load failed: {error}"),
+                OUTCOME_FAILED,
+            )
+            .await;
             return;
         }
     };
@@ -295,6 +309,7 @@ async fn deliver_one<T: DeliveryTransport, S: DeliveryStore>(
                 store,
                 &delivery,
                 &format!("notification encoding failed: {error}"),
+                OUTCOME_FAILED,
             )
             .await;
             return;
@@ -307,6 +322,7 @@ async fn deliver_one<T: DeliveryTransport, S: DeliveryStore>(
                 store,
                 &delivery,
                 &format!("notification auth failed: {error}"),
+                OUTCOME_FAILED,
             )
             .await;
             return;
@@ -335,35 +351,54 @@ async fn deliver_one<T: DeliveryTransport, S: DeliveryStore>(
                 || status == StatusCode::TOO_MANY_REQUESTS
                 || status.is_server_error() =>
         {
-            retry_or_fail(store, &delivery, format!("HTTP {status}")).await
+            retry_or_fail(store, &delivery, format!("HTTP {status}"), OUTCOME_FAILED).await
         }
         Ok(status) => {
-            fail_permanently(store, &delivery, &format!("HTTP {status}")).await;
+            fail_permanently(store, &delivery, &format!("HTTP {status}"), OUTCOME_FAILED).await;
         }
-        Err(error) => retry_or_fail(store, &delivery, error.to_string()).await,
+        Err(error) => retry_or_fail(store, &delivery, error.to_string(), OUTCOME_FAILED).await,
     }
 }
+
+/// Terminal outcome for a delivery the relay or the listener could not complete.
+const OUTCOME_FAILED: &str = "failed";
+/// Terminal outcome for a delivery whose target still could not read the event
+/// after every retry, so the relay correctly withheld it.
+const OUTCOME_NOT_VISIBLE: &str = "not_visible";
 
 async fn fail_permanently<S: DeliveryStore>(
     store: &S,
     delivery: &buzz_db::operator_listener::ClaimedDelivery,
     reason: &str,
+    outcome: &'static str,
 ) {
-    error!(delivery=%delivery.id, %reason, "operator-listener delivery failed permanently");
+    error!(
+        delivery=%delivery.id,
+        event=%hex::encode(&delivery.event_id),
+        target=%hex::encode(&delivery.target_pubkey),
+        %reason,
+        "operator-listener delivery failed permanently"
+    );
     if let Err(error) = store.fail(delivery.id, delivery.claim_id).await {
         error!(delivery=%delivery.id, %error, "failed to delete terminal operator-listener delivery");
     }
-    metrics::counter!("buzz_operator_listener_deliveries_total", "outcome" => "failed")
-        .increment(1);
+    metrics::counter!("buzz_operator_listener_deliveries_total", "outcome" => outcome).increment(1);
 }
 
 async fn retry_or_fail<S: DeliveryStore>(
     store: &S,
     delivery: &buzz_db::operator_listener::ClaimedDelivery,
     reason: String,
+    exhausted_outcome: &'static str,
 ) {
     if delivery.attempt >= buzz_db::operator_listener::MAX_DELIVERY_ATTEMPTS {
-        fail_permanently(store, delivery, &format!("retries exhausted: {reason}")).await;
+        fail_permanently(
+            store,
+            delivery,
+            &format!("retries exhausted: {reason}"),
+            exhausted_outcome,
+        )
+        .await;
         return;
     }
     let delay = 2_i64.pow((delivery.attempt - 1).clamp(0, 7) as u32);
@@ -660,8 +695,42 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn unreadable_event_retries_then_fails_without_http_request() {
+    /// Runs `body` on its own runtime and returns each delivery outcome it
+    /// counted, sorted.
+    fn delivery_outcomes(body: impl std::future::Future<Output = ()>) -> Vec<(String, u64)> {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || rt.block_on(body));
+        let mut outcomes: Vec<_> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "buzz_operator_listener_deliveries_total")
+            .map(|(key, _, _, value)| {
+                let outcome = key
+                    .key()
+                    .labels()
+                    .find(|label| label.key() == "outcome")
+                    .map(|label| label.value().to_owned())
+                    .expect("outcome label");
+                let DebugValue::Counter(count) = value else {
+                    panic!("{outcome}: expected a counter, got {value:?}");
+                };
+                (outcome, count)
+            })
+            .collect();
+        outcomes.sort();
+        outcomes
+    }
+
+    #[test]
+    fn unreadable_event_retries_then_counts_not_visible_without_http_request() {
         // Author-only kinds pass the database check but not the reader check.
         for loaded in [None, Some(stored_event(Kind::Custom(30300)))] {
             for (attempt, expect_retry) in [
@@ -672,15 +741,16 @@ mod tests {
                 let store = MockStore::loading(Ok(loaded.clone()));
                 let transport = MockTransport::new(Ok(StatusCode::NO_CONTENT));
 
-                deliver_one(
+                let outcomes = delivery_outcomes(deliver_one(
                     &routes,
                     &relay_keypair,
                     &store,
                     &transport,
                     delivery.clone(),
-                )
-                .await;
+                ));
 
+                let expected = if expect_retry { "retry" } else { "not_visible" };
+                assert_eq!(outcomes, [(expected.to_owned(), 1)], "attempt {attempt}");
                 assert_eq!(transport.request_count(), 0);
                 match store.calls().as_slice() {
                     [StoreCall::Retry(id, claim_id, _)] if expect_retry => {
@@ -715,6 +785,29 @@ mod tests {
             store.calls().as_slice(),
             [StoreCall::Retry(id, claim_id, _)] if *id == delivery.id && *claim_id == delivery.claim_id
         ));
+    }
+
+    #[test]
+    fn exhausted_event_load_errors_count_as_failed() {
+        let (routes, relay_keypair, delivery) =
+            delivery_fixture(buzz_db::operator_listener::MAX_DELIVERY_ATTEMPTS);
+        let store = MockStore::loading(Err("database unavailable".to_owned()));
+        let transport = MockTransport::new(Ok(StatusCode::NO_CONTENT));
+
+        let outcomes = delivery_outcomes(deliver_one(
+            &routes,
+            &relay_keypair,
+            &store,
+            &transport,
+            delivery.clone(),
+        ));
+
+        assert_eq!(outcomes, [("failed".to_owned(), 1)]);
+        assert_eq!(transport.request_count(), 0);
+        assert_eq!(
+            store.calls(),
+            [StoreCall::Fail(delivery.id, delivery.claim_id)]
+        );
     }
 
     #[tokio::test]
@@ -954,22 +1047,22 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn exhausted_delivery_attempts_fail_permanently() {
+    #[test]
+    fn exhausted_delivery_attempts_fail_permanently() {
         let (routes, relay_keypair, delivery) =
             delivery_fixture(buzz_db::operator_listener::MAX_DELIVERY_ATTEMPTS);
         let store = MockStore::default();
         let transport = MockTransport::new(Err("connection reset".to_owned()));
 
-        deliver_one(
+        let outcomes = delivery_outcomes(deliver_one(
             &routes,
             &relay_keypair,
             &store,
             &transport,
             delivery.clone(),
-        )
-        .await;
+        ));
 
+        assert_eq!(outcomes, [("failed".to_owned(), 1)]);
         assert!(transport.take_request().is_some());
         assert_eq!(
             store.calls(),

@@ -15,6 +15,7 @@ use buzz_auth::{
 };
 use buzz_db::{
     Db, NipFiClaimOutcome, NipFiCommandClaim, NipFiDisconnectMode, SessionLeader, StoredNipFiDeny,
+    DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
 };
 use chrono::{DateTime, Utc};
 use nostr::PublicKey;
@@ -43,27 +44,38 @@ pub struct PostgresCommandReplayGuard {
     db: Db,
     mode: NipFiDisconnectMode,
     max_connection_lifetime_secs: i64,
+    max_retained_records_per_issuer: i64,
 }
 
 impl PostgresCommandReplayGuard {
     /// Enforce-mode command replay seen-set and disconnect store.
-    pub fn new(db: Db, max_connection_lifetime_secs: u64) -> Self {
+    pub fn new(
+        db: Db,
+        max_connection_lifetime_secs: u64,
+        max_retained_records_per_issuer: i64,
+    ) -> Self {
         Self {
             db,
             mode: NipFiDisconnectMode::Enforce,
             max_connection_lifetime_secs: i64::try_from(max_connection_lifetime_secs)
                 .unwrap_or(i64::MAX),
+            max_retained_records_per_issuer: max_retained_records_per_issuer.max(1),
         }
     }
 
     /// Shadow-mode command replay seen-set and disconnect store, disjoint from
     /// enforce.
-    pub fn shadow(db: Db, max_connection_lifetime_secs: u64) -> Self {
+    pub fn shadow(
+        db: Db,
+        max_connection_lifetime_secs: u64,
+        max_retained_records_per_issuer: i64,
+    ) -> Self {
         Self {
             db,
             mode: NipFiDisconnectMode::Shadow,
             max_connection_lifetime_secs: i64::try_from(max_connection_lifetime_secs)
                 .unwrap_or(i64::MAX),
+            max_retained_records_per_issuer: max_retained_records_per_issuer.max(1),
         }
     }
 
@@ -74,6 +86,7 @@ impl PostgresCommandReplayGuard {
             db,
             mode,
             max_connection_lifetime_secs: 0,
+            max_retained_records_per_issuer: DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         }
     }
 }
@@ -162,6 +175,7 @@ impl CommandReplayGuard for PostgresCommandReplayGuard {
                 until_secs: claim.until.timestamp(),
                 until_nanos: claim.until.timestamp_subsec_nanos() as i32,
                 active_capacity,
+                retained_capacity: self.max_retained_records_per_issuer,
                 max_connection_lifetime_secs: self.max_connection_lifetime_secs,
             };
             let outcome = self
@@ -385,11 +399,19 @@ mod postgres_tests {
             .expect("pruner exits promptly on cancel")
             .expect("pruner task join");
 
-        // After exit, leadership is released cleanly.
-        let reacquired = db
-            .try_lock_session_leader(NIP_FI_PRUNE_LOCK_KEY)
-            .await
-            .unwrap();
+        // After exit, leadership is released cleanly once Postgres observes the
+        // dropped detached socket; poll briefly (matching `leader_lock.rs`).
+        let release_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let reacquired = loop {
+            let attempt = db
+                .try_lock_session_leader(NIP_FI_PRUNE_LOCK_KEY)
+                .await
+                .unwrap();
+            if attempt.is_some() || tokio::time::Instant::now() >= release_deadline {
+                break attempt;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert!(reacquired.is_some(), "leader lock released after cancel");
         drop(reacquired);
 

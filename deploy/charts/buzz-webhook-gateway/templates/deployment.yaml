@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels: {{- include "webhook.runtimeLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels: {{- include "webhook.runtimeLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "webhook.runtimeLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.serviceAccountName }}
+      serviceAccountName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext: {{- include "webhook.podSecurity" . | nindent 8 }}
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: gateway
+          image: {{ include "webhook.image" . | quote }}
+          securityContext: {{- include "webhook.containerSecurity" . | nindent 12 }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.existingSecret | quote }}
+          {{- with .Values.extraEnv }}
+          env: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - { name: intake, containerPort: 8080 }
+            - { name: health, containerPort: 8081 }
+          readinessProbe:
+            httpGet: { path: /_readiness, port: health }
+          livenessProbe:
+            httpGet: { path: /_liveness, port: health }
+          startupProbe:
+            httpGet: { path: /_liveness, port: health }
+            periodSeconds: 2
+            failureThreshold: 60
+          resources: {{- toYaml .Values.resources | nindent 12 }}

@@ -43,8 +43,7 @@ for a Buzz repository, project, pull request, or issue:
   `deep-link.ts`) support `connect`, `join`,
   `add-community`, `message`, and `nostr-bind` — no git entities.
 - `buzz pr open` / `buzz issues create` return raw event ids; there is no URL
-  in their output and no guidance in the agent base prompt
-  (`crates/buzz-acp/src/base_prompt.md`) for referencing Buzz work items in
+  in their output and no guidance in the agent base prompt for referencing Buzz work items in
   chat. Agents can only say "PR up" with a hex id.
 - The relay-served web client only has `/repos/$repoId`; no PR/issue pages.
 
@@ -136,13 +135,15 @@ byte, and offers an **Open in Buzz** button and a download link if the app
 doesn't open. Desktop browsers open the app on load; phones and tablets wait
 for a tap on the button, since their browsers show an error for a scheme no
 app handles. It forwards only the navigation forms `message`, `channel`,
-`repo`, `pr` and `issue`; invite, authorization and install links get "This
-link doesn't work", and so do links missing a required field, such as a
-`message` link without its `id`. On a phone the button appears only for
+`repo`, `pr` and `issue`, and `dm/new?to=<pubkey>` with a lowercase
+64-character hex `to`, which opens a New message draft addressed to that
+person and sends nothing until they press send. Invite, authorization and
+install links get "This link doesn't work", and so do links missing a
+required field, such as a `message` link without its `id`. On a phone the button appears only for
 links Buzz mobile opens: `buzz://channel/<uuid>` with no query, and `message`
 links with no path, only the keys `channel`, `id` and `thread` (each once),
-a UUID `channel` and 64-character hex `id` and `thread`. Other links ask the
-visitor to open the link on a computer. For example,
+a UUID `channel` and 64-character hex `id` and `thread`. Other links,
+`dm/new` included, ask the visitor to open the link on a computer. For example,
 `https://relay.example/open/message?channel=<uuid>&id=<event>` opens
 `buzz://message?channel=<uuid>&id=<event>`. Like any `buzz://` navigation
 link, it opens in the community selected in the app. The page doesn't pass on
@@ -254,7 +255,7 @@ just created.
 
 ## Agent guidance
 
-One addition to `crates/buzz-acp/src/base_prompt.md`, next to the existing
+One addition to the agent base prompt, next to the existing
 `--channel` rule for PR opens:
 
 > When you announce a pull request, issue, repository, or project in a

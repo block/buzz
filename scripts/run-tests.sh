@@ -156,16 +156,6 @@ run_unit_tests() {
   run_test_step "buzz-deletion unit tests" \
     cargo test -p buzz-deletion --lib -- --nocapture
 
-  # Keep the relay-to-agent trust-boundary regressions in the fallback path
-  # when cargo-nextest is unavailable.
-  run_test_step "buzz-acp tests" \
-    cargo test -p buzz-acp -- --nocapture
-
-  # Keep MCP lifecycle coverage in step with the nextest path.
-  run_test_step "buzz-dev-mcp tests" \
-    cargo test -p buzz-dev-mcp -- --nocapture
-
-
   # buzz-db migrator/lint unit tests (no infra): guard the embedded-migrator
   # invariant (exactly the consolidated 0001; cutover/backfill stays an operator
   # script, not startup state) and the tenant-scoping lints. The Postgres-backed
@@ -186,6 +176,11 @@ run_unit_tests() {
   # PostgreSQL lane.
   run_test_step "buzz-search unit tests" \
     cargo test -p buzz-search --lib -- --nocapture
+
+  # buzz-outbox worker tests (in-memory queue, no infra). Mirrors
+  # `just test-unit`.
+  run_test_step "buzz-outbox unit tests" \
+    cargo test -p buzz-outbox --lib -- --nocapture
 
   run_test_step "buzz-media storage snapshot serialization test" \
     cargo test -p buzz-media --lib bucket_index::tests::bucket_snapshot_json_round_trip_preserves_community_keys -- --exact --nocapture
@@ -216,6 +211,9 @@ run_unit_tests() {
   run_test_step "buzz-conformance tests" \
     cargo test -p buzz-conformance -- --nocapture
 
+  run_test_step "buzz-git-gate tests" \
+    cargo test -p buzz-git-gate -- --nocapture
+
   run_test_step "buzz-push-gateway tests" \
     cargo test -p buzz-push-gateway -- --nocapture
   run_test_step "buzz-push-gateway personal development tests" \
@@ -223,29 +221,10 @@ run_unit_tests() {
   run_test_step "buzz-webhook-gateway tests" \
     cargo test -p buzz-webhook-gateway -- --nocapture
 
-  # Kubernetes backend provider: pure decision layers driven by a fake
-  # substrate, no cluster. Mirrors the nextest path in `just test-unit` —
-  # the two lists must stay in step or the fallback silently covers less.
-  run_test_step "buzz-backend-kubernetes tests" \
-    cargo test -p buzz-backend-kubernetes -- --nocapture
-
   # Keep fallback parity with `just test-unit`: one LaunchDarkly-feature run
   # exercises both default and feature-gated buzz-feature-flags tests.
   run_test_step "buzz-feature-flags tests (launchdarkly)" \
     cargo test -p buzz-feature-flags --features launchdarkly -- --nocapture
-
-  # buzz-agent model-capabilities corpus: the Rust half of the cross-language
-  # drift guard. model_capabilities.rs embeds scripts/model-capabilities.json +
-  # scripts/normative-corpus.json via include_str! and replays the full locked
-  # corpus as pure in-process tests (no infra). Mirrors the nextest path in
-  # `just test-unit` — the two lists must stay in step.
-  run_test_step "buzz-agent unit tests" \
-    cargo test -p buzz-agent --lib -- --nocapture
-
-  # ACP author-gate and queue tests are pure unit tests. Keep this fallback in
-  # step with `just test-unit`; ignored lifecycle tests run elsewhere.
-  run_test_step "buzz-acp unit tests" \
-    cargo test -p buzz-acp --lib -- --nocapture
 
   # Mirror the relay filters from `just test-unit`: the three handler modules,
   # storage-snapshot helpers, readiness and router unit suites, and the single
@@ -383,6 +362,8 @@ run_unit_tests() {
       connection::tests::shutdown_terminalizes_auth_stalled_on_database_before_late_success \
       connection::terminal_close_delivery_tests::upgrade_would_deny_line_without_auth_logs_absent_at_close \
       handlers::event::tests::observer_owner_cache_is_scoped_to_community \
+      handlers::event::tests::fanout_event_frame_matches_legacy_format_byte_for_byte \
+      handlers::event::tests::fanout_event_frame_escapes_sub_id \
       state::tests::shared_counter_between_direct_and_fanout \
       api::bridge::postgres_tests::nip98_replay_check_logs_only_its_refusal \
       api::bridge::postgres_tests::warn_only_artifact_read_lines_keep_the_filter_summary \
@@ -559,6 +540,7 @@ run_unit_tests() {
     handlers::auth::tests::shadow_root_auth_records_unavailable_owner_read
     handlers::ingest::postgres_tests::relay_admin_ban_maps_to_blocked_auth_failure
     handlers::ingest::postgres_tests::relay_admin_internal_maps_to_error_not_client_fault
+    handlers::ingest::postgres_tests::edit_admission_requires_exactly_one_valid_target
     handlers::auth::tests::shadow_root_invalid_nip42_retires_without_record
     handlers::auth::tests::nip42_denial_class_separates_internal_failure_from_bad_evidence
     handlers::event::tests::fanout_access::owner_only_kinds_keep_only_the_owner

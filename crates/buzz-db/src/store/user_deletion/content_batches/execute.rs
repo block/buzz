@@ -52,6 +52,28 @@ async fn execute_session(
     writer: &mut impl Write,
     stage: Option<(&EntityLease, Uuid)>,
 ) -> Result<ContentBatchSummary> {
+    let mut plan = prepare_session(session, options).await?;
+    plan.start["record"] = json!("delete_start");
+    plan.start["read_only"] = json!(false);
+    plan.start["execution"] =
+        json!("print each batch, commit, then print batch_committed; rerun after interruption");
+    line(writer, &plan.start)?;
+    for batch in &plan.batches {
+        execute_owned_batch(session, options, &plan.start, batch, writer, stage).await?;
+    }
+    forget_stale_previews(session, options, &plan.start, stage).await?;
+    grouped::verify_remaining(&mut *session.acquire().await?, options, &plan.start).await?;
+    plan.summary.record = "delete_complete";
+    line(writer, &plan.summary)?;
+    Ok(plan.summary)
+}
+
+/// Plan the run on the session's one connection and load the plan into its
+/// temporary worklist, in one repeatable-read snapshot.
+pub(super) async fn prepare_session(
+    session: &sqlx::PgPool,
+    options: &ContentBatchOptions,
+) -> Result<Plan> {
     let mut planning = session.begin().await?;
     sqlx::query("SET LOCAL statement_timeout='30s'")
         .execute(&mut *planning)
@@ -67,24 +89,13 @@ async fn execute_session(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *planning)
         .await?;
-    let mut plan = plan(&mut planning, options, &mut std::io::sink(), true).await?;
+    let plan = plan(&mut planning, options, &mut std::io::sink(), true).await?;
     if plan.summary.warnings != 0 {
         return Err(invalid("selected records have active-work warnings; nothing deleted; inspect --read-only output"));
     }
     grouped::prepare(&mut planning, options.community, &plan).await?;
     planning.commit().await?;
-    plan.start["record"] = json!("delete_start");
-    plan.start["read_only"] = json!(false);
-    plan.start["execution"] =
-        json!("print each batch, commit, then print batch_committed; rerun after interruption");
-    line(writer, &plan.start)?;
-    for batch in &plan.batches {
-        execute_owned_batch(session, options, &plan.start, batch, writer, stage).await?;
-    }
-    grouped::verify_remaining(&mut *session.acquire().await?, options, &plan.start).await?;
-    plan.summary.record = "delete_complete";
-    line(writer, &plan.summary)?;
-    Ok(plan.summary)
+    Ok(plan)
 }
 
 pub(super) fn items(batch: &Value) -> Result<&Vec<Value>> {
@@ -108,6 +119,7 @@ pub(super) fn selection(item: &Value) -> Result<(&'static str, &'static str)> {
         Some("workflow_approvals") => ("workflow_approvals", "token=decode($2->>'token','hex')"),
         Some("scheduled_workflow_fires") => ("scheduled_workflow_fires", "workflow_id=($2->>'workflow_id')::uuid AND scheduled_for=($2->>'scheduled_for')::timestamptz"),
         Some("push_leases") => ("push_leases", "author=decode($2->>'author','hex') AND installation_id=$2->>'installation_id'"),
+        Some("scheduled_sends") => ("scheduled_sends", "author=decode($2->>'author','hex') AND schedule_id=$2->>'schedule_id'"),
         _ => return Err(invalid("unknown internal batch table")),
     })
 }
@@ -122,6 +134,54 @@ pub(super) async fn execute_owned_batch(
 ) -> Result<()> {
     // A blocked or failed output must never hold a community write lock.
     line(writer, batch)?;
+    let mut tx = admitted(session, options, start, stage).await?;
+    grouped::execute(&mut tx, batch).await?;
+    if let Some((lease, _)) = stage {
+        crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
+    }
+    tx.commit().await?;
+    line(
+        writer,
+        &json!({"record":"batch_committed", "number":batch["number"], "items":items(batch)?.len()}),
+    )?;
+    Ok(())
+}
+
+/// Clear the cached previews that still name a target once every batch has
+/// committed (see [`grouped::stale_previews`]), so a row that slipped past a
+/// batch does not keep every rerun refusing. Found without the lock; only a
+/// run that finds some takes it, admitted like a batch.
+async fn forget_stale_previews(
+    session: &sqlx::PgPool,
+    options: &ContentBatchOptions,
+    start: &Value,
+    stage: Option<(&EntityLease, Uuid)>,
+) -> Result<()> {
+    let targets = grouped::targets(start)?;
+    let stale =
+        grouped::stale_previews(&mut *session.acquire().await?, options.community, &targets)
+            .await?;
+    if stale.is_empty() {
+        return Ok(());
+    }
+    let mut tx = admitted(session, options, start, stage).await?;
+    grouped::forget_stale_previews(tx.conn(), options.community, &targets, &stale).await?;
+    if let Some((lease, _)) = stage {
+        crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Begin a transaction holding the community's exclusive deletion lock,
+/// with the plan's ownership and any stage's approved scope rechecked, and
+/// admit it for the community's writes.
+async fn admitted(
+    session: &sqlx::PgPool,
+    options: &ContentBatchOptions,
+    start: &Value,
+    stage: Option<(&EntityLease, Uuid)>,
+) -> Result<crate::CommunityTx> {
     let community = options.community;
     let mut tx = session.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -136,8 +196,14 @@ pub(super) async fn execute_owned_batch(
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut *tx)
         .await?;
-    // Serving writers already hold the shared form of this lock. Keep the
-    // exclusive section short: at most one bounded batch, never the whole run.
+    // Serving writers hold the shared form of this lock, so taking it
+    // exclusive keeps every writer out of the community while the batch runs:
+    // that is the exclusion in force today. Keep the section short: at most one
+    // bounded batch, never the whole run. The batch does not depend on it for
+    // replies and reactions: their writers lock the event they name
+    // `FOR KEY SHARE` and the batch locks it `FOR UPDATE` (`grouped::execute`),
+    // which `parent_locks_postgres_tests` proves with this lock bypassed. The
+    // lock still orders the outbox check below against an indexer's first read.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(crate::deletion::community_deletion_lock_key(
             crate::CommunityId::from_uuid(community),
@@ -165,20 +231,10 @@ pub(super) async fn execute_owned_batch(
             return Err(invalid("content stage differs from approved scope"));
         }
     }
-    let mut tx = crate::CommunityTx::admit(
+    crate::CommunityTx::admit(
         tx,
         &crate::deletion::DeletionStore::new(session.clone()),
         crate::WriteScope::Community(crate::CommunityId::from_uuid(community)),
     )
-    .await?;
-    grouped::execute(&mut tx, batch).await?;
-    if let Some((lease, _)) = stage {
-        crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
-    }
-    tx.commit().await?;
-    line(
-        writer,
-        &json!({"record":"batch_committed", "number":batch["number"], "items":items(batch)?.len()}),
-    )?;
-    Ok(())
+    .await
 }

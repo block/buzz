@@ -78,7 +78,10 @@ then serves declared defaults while the SDK keeps connecting, and
 `buzz_feature_flags_ready{provider}` reports whether the provider has
 initialized. Once initialized, LaunchDarkly serves its last-known values
 through a later outage, so the gauge stays 1 and flag values do not revert to
-defaults until the SDK reconnects and receives new data.
+defaults until the SDK reconnects and receives new data. A consumer that must
+not act on a default before the operator's value is known (the search
+indexer's pause) checks `FlagEvaluator::initialized`, which only LaunchDarkly
+reports as `false`, before its first data.
 
 ## `buzz-db` Boundary (approved correction)
 
@@ -141,11 +144,14 @@ zero and pick the first positive-weight variation.
 
 - Evaluation context inputs are authoritative server-resolved values
   (`community`, optional `actor`), not client-supplied targeting attributes.
-- Flags may choose between **equivalent** implementations only, with one
-  exception: an operational limit (a concurrency cap) may be set by a flag
-  when the flag can only *tighten* it. The consumer clamps the value to a
-  ceiling fixed at startup, and a missing, non-positive or unavailable value
-  means the ceiling. Shedding under such a limit must be retryable.
+- Flags may choose between **equivalent** implementations only, with two
+  exceptions. First, an operational limit (a concurrency cap) may be set by a
+  flag when the flag can only *tighten* it. The consumer clamps the value to
+  a ceiling fixed at startup, and a missing, non-positive or unavailable value
+  means the ceiling. Shedding under such a limit must be retryable. Second, a
+  flag may pause background work whose queue is durable (the search indexer)
+  when pausing loses nothing, the default runs the work, and nothing that
+  must complete (such as deletion or purge) waits on it.
 - Flags must not weaken authorization, tenant isolation, ordering guarantees,
   transaction/consistency behavior, or schema invariants.
 - Declared defaults choose the established safe path.

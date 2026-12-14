@@ -6,7 +6,8 @@ WHERE e.community_id = $1 AND (e.pubkey = ANY($2::bytea[]) OR e.pubkey = decode(
     -- Hidden-DM state belongs to its viewer, not the relay signer. Require
     -- the producer's unambiguous subject shape; never infer it from actor,
     -- the first of several p tags, or a client-signed lookalike.
-    CASE WHEN e.pubkey = decode($3, 'hex') AND e.channel_id IS NULL
+    CASE WHEN e.pubkey = decode($3, 'hex')
+      AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid)
       AND e.d_tag ~ '^[0-9a-f]{64}$' AND jsonb_typeof(e.tags) = 'array'
       AND NOT EXISTS (
         SELECT 1 FROM jsonb_array_elements(

@@ -9,14 +9,14 @@ async fn pool() -> PgPool {
 }
 
 async fn request(pool: &PgPool) -> EntityLease {
+    request_for(pool, user().pubkey).await
+}
+
+async fn request_for(pool: &PgPool, subject: PublicKey) -> EntityLease {
     let db = crate::Db::from_pool(pool.clone());
     let request = db
         .user_deletion_store()
-        .submit(
-            &nostr::Keys::generate().public_key().to_hex(),
-            "operator",
-            None,
-        )
+        .submit(&subject.to_hex(), "operator", None)
         .await
         .unwrap();
     let store = db.entity_deletion_store();
@@ -131,6 +131,37 @@ async fn fences_are_atomic_idempotent_scoped_and_preserve_provenance() {
     let mut tx = pool.begin().await.unwrap();
     assert_eq!(find(&mut tx, human).await.unwrap(), Some(first));
     assert_eq!(find(&mut tx, a).await.unwrap(), Some(scoped));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn resubmitted_user_reuses_completed_fences_with_the_original_provenance() {
+    let pool = pool().await;
+    let human = user();
+    let agent = FenceIdentity::agent(CommunityId::from_uuid(Uuid::new_v4()), user().pubkey);
+    let first = request_for(&pool, human.pubkey).await;
+    let mut tx = pool.begin().await.unwrap();
+    let global = insert(&mut tx, human, &first, None).await.unwrap();
+    let scoped = insert(&mut tx, agent, &first, Some(human.pubkey))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("UPDATE entity_deletion_requests SET status='completed', completed_at=now(), lease_owner=NULL, lease_expires_at=NULL WHERE id=$1")
+        .bind(first.request_id).execute(&pool).await.unwrap();
+    let second = request_for(&pool, human.pubkey).await;
+    assert_ne!(second.request_id, first.request_id);
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(insert(&mut tx, human, &second, None).await.unwrap(), global);
+    assert_eq!(
+        insert(&mut tx, agent, &second, Some(human.pubkey))
+            .await
+            .unwrap(),
+        scoped
+    );
+    tx.commit().await.unwrap();
+    let other = request(&pool).await;
+    let mut tx = pool.begin().await.unwrap();
+    assert!(insert(&mut tx, human, &other, None).await.is_err());
 }
 
 #[tokio::test]

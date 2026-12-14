@@ -1,6 +1,9 @@
 //! User-specific submission and inventory preparation over the shared deletion tables.
 use crate::Db;
 use sqlx::PgPool;
+/// Which deletion stage handles each event kind; shared by every stage.
+#[macro_use]
+pub mod event_kinds;
 /// Bounded cleanup of one human's community account records.
 pub mod account_batches;
 mod agent_ownership;

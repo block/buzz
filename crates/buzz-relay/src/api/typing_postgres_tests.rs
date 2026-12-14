@@ -82,9 +82,13 @@ impl Fixture {
     /// Subscribes to the channel's Redis topic; acknowledged before returning,
     /// so a later publish is not missed.
     async fn subscribe_channel(&self) -> redis::aio::PubSub {
+        self.subscribe_to(self.channel).await
+    }
+
+    async fn subscribe_to(&self, channel: Uuid) -> redis::aio::PubSub {
         let topic = buzz_pubsub::EventTopicKey {
             community_id: self.community,
-            topic: buzz_pubsub::EventTopic::Channel(self.channel),
+            topic: buzz_pubsub::EventTopic::Channel(channel),
         }
         .redis_channel();
         let client = redis::Client::open(self.state.config.redis_url.as_str()).unwrap();
@@ -138,6 +142,53 @@ async fn non_member_typing_is_rejected() {
         .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"], "restricted: not a channel member", "{body}");
+}
+
+/// A group takes no posts, so a member's typing indicator into it is refused
+/// with the takes-no-posts reason (a non-member still gets the membership
+/// refusal first) and nothing reaches the group's topic, while the same
+/// member's typing in a stream is broadcast.
+/// Mutation: drop the group check from `publish_channel_ephemeral` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn typing_into_a_group_is_rejected() {
+    let f = Fixture::new().await;
+    let group = Uuid::new_v4();
+    sqlx::query("INSERT INTO channels(community_id,id,name,visibility,channel_type,created_by,admin_adds) VALUES($1,$2,$2::text,'open'::channel_visibility,'group',$3,true)")
+        .bind(f.community.as_uuid()).bind(group).bind(f.member.public_key().as_bytes().as_slice()).execute(&f.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO channel_members(community_id,channel_id,pubkey,role) VALUES($1,$2,$3,'owner')",
+    )
+    .bind(f.community.as_uuid())
+    .bind(group)
+    .bind(f.member.public_key().as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let outsider = Keys::generate();
+    let pubsub = f.subscribe_to(group).await;
+
+    for (sender, reason) in [
+        (
+            &f.member,
+            "invalid: a group is a list of people and takes no posts",
+        ),
+        // The group is open, so the gate asks a non-member to join first.
+        (
+            &outsider,
+            "restricted: only members can post in this channel",
+        ),
+    ] {
+        let (status, body) = f.post(sender, &f.typing(sender, Some(group))).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], reason, "{body}");
+    }
+    assert_nothing_published(pubsub, "typing indicator into a group").await;
+
+    let (status, body) = f
+        .post(&f.member, &f.typing(&f.member, Some(f.channel)))
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
 }
 
 #[tokio::test]

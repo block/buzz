@@ -163,6 +163,42 @@ async fn list_relay_members_with_operation(
         .map_err(crate::error::DbError::from)
 }
 
+/// Returns up to `limit` members of `community` whose pubkey sorts after
+/// `after`, ordered by pubkey: a keyset page that stays stable while members
+/// join and leave.
+pub async fn list_relay_members_page(
+    pool: &PgPool,
+    community: CommunityId,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<RelayMember>> {
+    let mut connection =
+        observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
+    let rows = sqlx::query(
+        "SELECT pubkey, role, added_by, created_at, updated_at \
+         FROM relay_members WHERE community_id = $1 AND ($2::text IS NULL OR pubkey > $2) \
+         ORDER BY pubkey LIMIT $3",
+    )
+    .bind(community.as_uuid())
+    .bind(after)
+    .bind(limit)
+    .fetch_all(&mut *connection)
+    .await?;
+
+    rows.into_iter()
+        .map(|r| -> std::result::Result<RelayMember, sqlx::Error> {
+            Ok(RelayMember {
+                pubkey: r.try_get("pubkey")?,
+                role: r.try_get("role")?,
+                added_by: r.try_get("added_by")?,
+                created_at: r.try_get("created_at")?,
+                updated_at: r.try_get("updated_at")?,
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, sqlx::Error>>()
+        .map_err(crate::error::DbError::from)
+}
+
 /// Adds a new relay member to `community`.
 ///
 /// Returns `true` if the row was actually inserted, `false` if the pubkey
@@ -290,6 +326,21 @@ pub enum RemoveResult {
     RoleMismatch,
 }
 
+/// Take the Git community fence before invite admission, as Git decisions do.
+async fn begin_member_removal(pool: &PgPool, community: CommunityId) -> Result<crate::CommunityTx> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        observability::WriterOperation::Authorization,
+    )
+    .await?;
+    // Fence the entire cascade: reciprocal owner links can make it lock
+    // member rows in the reverse order to a governance command.
+    crate::governance::fence_community_exclusive(&mut tx, community).await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
+    Ok(tx)
+}
+
 /// Deletes a membership and its join-policy acceptances inside the caller's
 /// admitted transaction.
 ///
@@ -358,13 +409,7 @@ pub async fn remove_relay_member(
     pubkey: &str,
     relay_keypair: &nostr::Keys,
 ) -> Result<MembershipWrite<RemoveResult>> {
-    let mut tx = crate::begin_community_write_transaction(
-        pool,
-        community,
-        observability::WriterOperation::Authorization,
-    )
-    .await?;
-    crate::relay_invite::lock_admission(tx.conn(), community).await?;
+    let mut tx = begin_member_removal(pool, community).await?;
     if delete_member_with_acceptances(&mut tx, pubkey, None).await? {
         return commit_membership_write(tx, RemoveResult::Removed, true, relay_keypair).await;
     }
@@ -404,13 +449,7 @@ pub async fn remove_relay_member_if_role(
     expected_role: &str,
     relay_keypair: &nostr::Keys,
 ) -> Result<MembershipWrite<RemoveResult>> {
-    let mut tx = crate::begin_community_write_transaction(
-        pool,
-        community,
-        observability::WriterOperation::Authorization,
-    )
-    .await?;
-    crate::relay_invite::lock_admission(tx.conn(), community).await?;
+    let mut tx = begin_member_removal(pool, community).await?;
     if delete_member_with_acceptances(&mut tx, pubkey, Some(expected_role)).await? {
         return commit_membership_write(tx, RemoveResult::Removed, true, relay_keypair).await;
     }
@@ -544,8 +583,9 @@ async fn lock_owner_mutation_admission(
 ) -> Result<OwnerMutationAdmission> {
     crate::deletion::lock_community_deletion_shared(tx, community).await?;
     crate::relay_invite::lock_admission(tx, community).await?;
-    // `FOR NO KEY UPDATE` still serializes with archive (`FOR NO KEY UPDATE`),
-    // unarchive and deletion admission (`FOR UPDATE`), but not with the
+    // `FOR NO KEY UPDATE` still serializes with archive and user-deletion
+    // owner removal (`FOR NO KEY UPDATE`), unarchive and deletion admission
+    // (`FOR UPDATE`), but not with the
     // `FOR KEY SHARE` that reference checks take. A membership
     // writer holding a member row or the list lock inserts its kind:13534
     // list into `events` last, so `FOR UPDATE` here would deadlock with it.
@@ -1108,14 +1148,48 @@ impl<T> MembershipWrite<T> {
     }
 }
 
+/// Take the community's membership list locks, in order: the community-wide
+/// lock, then the per-key lock. One statement, so one observed acquisition.
+pub(crate) async fn lock_membership_list(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    signer_pubkey: &[u8],
+) -> sqlx::Result<()> {
+    let per_key = replaceable::event_replacement_lock_key(
+        community,
+        buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
+        signer_pubkey,
+        None,
+    );
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('nip43-roster:' || $1::text, 0)), \
+         pg_advisory_xact_lock($2)",
+    )
+    .bind(community.as_uuid())
+    .bind(per_key)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
 /// Write the relay-signed NIP-43 membership list (kind:13534) for the
 /// transaction's community, replacing the live one.
 ///
 /// Call it as the last statement before commit of any transaction that
 /// changes `relay_members`, so the list commits or rolls back with the change.
-/// The per-community list lock is the last explicit lock: every other lock a
-/// membership transaction takes comes first, so the final writer reads every
-/// committed change. `created_at` is at least one second
+/// The list locks are the last explicit locks: every other lock a membership
+/// transaction takes comes first, so the final writer reads every committed
+/// change. There are two. The community-wide lock comes first and does not
+/// depend on the signing key, so a writer holding a different key (an operator
+/// tool with a stale configured key, say) still waits for the serving relay's
+/// writer and then sees its committed list. The per-key lock follows. Older
+/// relays take only that one, so an older and a newer writer with the same key
+/// still exclude each other during a rolling deploy. Older relays do not take
+/// the community-wide lock, so the different-key protection holds only once
+/// every roster writer runs this version: until then, a writer with a stale
+/// key can still race an older relay's first list for a community. During a
+/// rollout or rollback, run user deletion cleanup only with the serving
+/// relay's key. `created_at` is at least one second
 /// past every earlier list's, so the id is new and a client replacing by
 /// timestamp never keeps an older list from the same second. A burst of
 /// changes runs the timestamp ahead of the clock by up to one second per
@@ -1129,18 +1203,10 @@ pub(crate) async fn write_nip43_membership_snapshot(
     let community_id = tx.community();
     let kind_i32 = buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32;
     let pubkey_bytes = relay_keypair.public_key().to_bytes();
-    let lock_key = replaceable::event_replacement_lock_key(
-        community_id,
-        kind_i32,
-        pubkey_bytes.as_slice(),
-        None,
-    );
     observability::observe_event_lock(
         observability::LockType::Membership,
         kind_i32,
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .execute(tx.conn()),
+        lock_membership_list(tx.conn(), community_id, pubkey_bytes.as_slice()),
     )
     .await?;
 
@@ -1156,7 +1222,8 @@ pub(crate) async fn write_nip43_membership_snapshot(
     // live head it gives way to is always newer.
     let newest_created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         "SELECT max(created_at) FROM events \
-         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id IS NULL",
+         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
+         AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid)",
     )
     .bind(community_id.as_uuid())
     .bind(kind_i32)
@@ -1477,6 +1544,20 @@ impl Db {
         get_relay_member(&self.pool, community, pubkey).await
     }
 
+    /// Returns a keyset page of the community's members ordered by pubkey.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "list_relay_members_page", system = "postgresql")]
+    pub async fn list_relay_members_page(
+        &self,
+        scope: Scope,
+        after: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<RelayMember>> {
+        let community = scope.home_key()?;
+        list_relay_members_page(&self.pool, community, after, limit).await
+    }
+
     /// Returns all relay members of `community` ordered by `created_at` ascending.
     ///
     /// Scope: [`Scope::Home`].
@@ -1760,7 +1841,7 @@ pub(crate) async fn assert_membership_list_matches(
     let live: Vec<(Vec<u8>, serde_json::Value)> = sqlx::query_as(
         "SELECT id, tags FROM events \
          WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
-         AND channel_id IS NULL AND deleted_at IS NULL",
+         AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND deleted_at IS NULL",
     )
     .bind(community.as_uuid())
     .bind(buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32)
@@ -2843,7 +2924,7 @@ mod postgres_tests {
     ) -> Option<Vec<u8>> {
         sqlx::query_scalar(
             "SELECT id FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
-             AND channel_id IS NULL AND deleted_at IS NULL",
+             AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND deleted_at IS NULL",
         )
         .bind(community.as_uuid())
         .bind(buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32)
@@ -3045,18 +3126,21 @@ mod postgres_tests {
 
         // Hold the community's list lock, so the join blocks on its final
         // statement, then cancel that statement to fail the list write.
-        let lock_key = replaceable::event_replacement_lock_key(
-            community,
-            buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
-            keys.public_key().to_bytes().as_slice(),
-            None,
-        );
         let mut holder = pool.begin().await.expect("begin lock holder");
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *holder)
-            .await
-            .expect("hold list lock");
+        lock_membership_list(
+            &mut holder,
+            community,
+            keys.public_key().to_bytes().as_slice(),
+        )
+        .await
+        .expect("hold list lock");
+        // The join waits on the community-wide lock, the first of the two.
+        let lock_key: i64 =
+            sqlx::query_scalar("SELECT hashtextextended('nip43-roster:' || $1::text, 0)")
+                .bind(community.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("list lock key");
 
         let join = tokio::spawn({
             let pool = pool.clone();
@@ -3197,17 +3281,13 @@ mod postgres_tests {
             .fetch_one(repair.conn())
             .await
             .expect("repair pid");
-        let lock_key = replaceable::event_replacement_lock_key(
+        lock_membership_list(
+            repair.conn(),
             community,
-            buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
             keys.public_key().to_bytes().as_slice(),
-            None,
-        );
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .execute(repair.conn())
-            .await
-            .expect("hold list lock");
+        )
+        .await
+        .expect("hold list lock");
 
         // The transfer locks the community row, then waits on the list lock.
         let transfer = spawn_transfer(&pool, community, &new_owner, &owner, &keys);
