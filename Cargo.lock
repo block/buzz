@@ -1612,6 +1612,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "buzz-kinds"
+version = "0.1.0"
+dependencies = [
+ "buzz-auth",
+ "buzz-core",
+ "nostr 0.44.7",
+]
+
+[[package]]
 name = "buzz-media"
 version = "0.1.0"
 dependencies = [
@@ -1816,6 +1825,7 @@ dependencies = [
  "buzz-deletion",
  "buzz-feature-flags",
  "buzz-git-gate",
+ "buzz-kinds",
  "buzz-media",
  "buzz-outbox",
  "buzz-pubsub",

@@ -2,6 +2,7 @@
 members = [
     "crates/buzz-relay",
     "crates/buzz-core",
+    "crates/buzz-kinds",
     "crates/buzz-git-gate",
     "crates/ifc-core",
     "crates/buzz-conformance",
@@ -134,6 +135,7 @@ proptest = "1"
 
 # Internal crates
 buzz-core = { path = "crates/buzz-core" }
+buzz-kinds = { path = "crates/buzz-kinds" }
 buzz-conformance = { path = "crates/buzz-conformance" }
 buzz-db = { path = "crates/buzz-db" }
 buzz-migration-lint = { path = "crates/buzz-migration-lint" }
