@@ -197,6 +197,14 @@ pub(crate) async fn guard_channel_roster_event(
         if let Some(channel_id) = channel_id {
             let community_id = tx.community();
             acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
+            // The general writers store only the relay's own lists, and the
+            // relay signs none for a channel with a membership authority.
+            if authority_of(tx.conn(), community_id, channel_id)
+                .await?
+                .is_some()
+            {
+                return Err(DbError::AccessDenied(RELAY_SIGNED_LIST_REFUSAL.into()));
+            }
             validate_channel_roster_snapshot(tx, channel_id, tags).await?;
         }
     }
@@ -220,17 +228,30 @@ pub(crate) async fn refuse_authority_channel(
     community_id: CommunityId,
     channel_id: Uuid,
 ) -> Result<()> {
-    let sealed: Option<bool> = sqlx::query_scalar(
-        "SELECT membership_authority IS NOT NULL FROM channels WHERE community_id = $1 AND id = $2",
+    if authority_of(conn, community_id, channel_id)
+        .await?
+        .is_some()
+    {
+        return Err(authority_refusal());
+    }
+    Ok(())
+}
+
+/// The membership authority a channel names, or `None` for an ordinary
+/// channel and for a channel that does not exist.
+async fn authority_of(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+) -> Result<Option<Vec<u8>>> {
+    let authority: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+        "SELECT membership_authority FROM channels WHERE community_id = $1 AND id = $2",
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
     .fetch_optional(conn)
     .await?;
-    if sealed == Some(true) {
-        return Err(authority_refusal());
-    }
-    Ok(())
+    Ok(authority.flatten())
 }
 
 // ── Transaction-level membership helpers (for commit_participant_join) ────────
@@ -2342,6 +2363,7 @@ pub async fn list_large_channel_rosters_needing_reconciliation(
               ON ch.community_id = cm.community_id
              AND ch.id = cm.channel_id
              AND ch.deleted_at IS NULL
+             AND ch.membership_authority IS NULL
             WHERE cm.removed_at IS NULL
             GROUP BY cm.community_id, cm.channel_id
             HAVING COUNT(*) > $1

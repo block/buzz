@@ -605,3 +605,112 @@ async fn auto_join_lists_leave_out_an_authority_channel() {
             .expect("list never joined");
     assert_eq!(never_joined, vec![ordinary]);
 }
+
+/// No general event writer stores a kind:39002 for a channel with an
+/// authority: the relay signs none, and the roster check that would pass an
+/// empty list for a channel with no members must not let one in. The same
+/// roster for an ordinary channel is stored.
+/// Mutation: drop the authority check from `guard_channel_roster_event` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_general_event_writers_store_no_member_list_for_an_authority_channel() {
+    let f = Fixture::new().await;
+    let relay = Keys::generate();
+    let sealed = f
+        .create(ChannelType::Stream, Some(&Fixture::key()), &[])
+        .await
+        .expect("create sealed channel");
+    let ordinary = f
+        .create(ChannelType::Stream, None, &[])
+        .await
+        .expect("create ordinary channel");
+    for (channel, stored) in [(sealed, false), (ordinary, true)] {
+        let roster = {
+            let snapshot =
+                f.db.lock_member_snapshot(
+                    Scope::Channel(f.community, channel),
+                    &relay.public_key().to_bytes(),
+                )
+                .await
+                .expect("lock snapshot");
+            let tags = crate::channel::group_members_tags(
+                &channel.to_string(),
+                snapshot.identity.as_ref(),
+                &snapshot.members,
+            )
+            .expect("roster tags");
+            snapshot.release().await.expect("release");
+            nostr::EventBuilder::new(nostr::Kind::Custom(39002), "")
+                .tags(tags)
+                .sign_with_keys(&relay)
+                .expect("sign roster")
+        };
+        let result =
+            f.db.replace_addressable_event(Scope::Channel(f.community, channel), &roster)
+                .await;
+        if stored {
+            assert!(result.expect("ordinary roster stored").1);
+        } else {
+            assert!(
+                matches!(result, Err(DbError::AccessDenied(_))),
+                "{:?}",
+                result.map(|_| ())
+            );
+        }
+    }
+}
+
+/// The startup roster repair never picks a channel with an authority, even
+/// when its member rows outnumber a live list the relay's own key signed (an
+/// authority may name the relay's key). An ordinary channel in the same state
+/// is picked.
+/// Mutation: drop `membership_authority IS NULL` from
+/// `list_large_channel_rosters_needing_reconciliation` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_roster_repair_leaves_an_authority_channel_alone() {
+    let f = Fixture::new().await;
+    let relay = Keys::generate();
+    let relay_bytes = relay.public_key().to_bytes().to_vec();
+    let sealed = f
+        .create(ChannelType::Stream, Some(&relay_bytes), &[])
+        .await
+        .expect("create sealed channel");
+    let ordinary = f
+        .create(ChannelType::Stream, None, &[])
+        .await
+        .expect("create ordinary channel");
+    for channel in [sealed, ordinary] {
+        for _ in 0..2 {
+            f.plant_member(channel, &Fixture::key(), "member").await;
+        }
+        // A live list the relay key signed that names nobody.
+        let list = nostr::EventBuilder::new(nostr::Kind::Custom(39002), "")
+            .tags([nostr::Tag::identifier(channel.to_string())])
+            .sign_with_keys(&relay)
+            .expect("sign list");
+        sqlx::query(
+            "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, channel_id) \
+             VALUES ($1, $2, $3, now(), 39002, $4, '', $5, $6)",
+        )
+        .bind(f.community.as_uuid())
+        .bind(list.id.to_bytes().as_slice())
+        .bind(relay_bytes.as_slice())
+        .bind(serde_json::to_value(&list.tags).expect("tags"))
+        .bind(list.sig.serialize().as_slice())
+        .bind(channel)
+        .execute(&f.pool)
+        .await
+        .expect("insert list");
+    }
+
+    let picked: Vec<Uuid> =
+        f.db.list_large_channel_rosters_needing_reconciliation(Scope::Fleet, 1, &relay_bytes)
+            .await
+            .expect("list")
+            .into_iter()
+            .filter(|roster| roster.community_id == f.community)
+            .map(|roster| roster.channel_id)
+            .collect();
+    assert_eq!(picked, vec![ordinary]);
+}
