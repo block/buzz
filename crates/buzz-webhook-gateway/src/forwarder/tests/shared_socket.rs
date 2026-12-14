@@ -8,6 +8,10 @@ async fn read(socket: &mut Socket) -> Value {
     serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap()
 }
 
+async fn send(ws: &mut Socket, frame: Value) {
+    ws.send(Message::text(frame.to_string())).await.unwrap();
+}
+
 async fn custody(keys: &Keys, admissions: usize) -> (RemoteSigner, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -111,6 +115,199 @@ async fn directed_delivery_counts_membership_and_submits_a_custodied_join() {
     };
     timeout(Duration::from_secs(5), async {
         tokio::join!(peer, gateway);
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+fn membership_rosters(keys: &Keys, at: Timestamp, count: usize) -> Vec<(Event, Uuid)> {
+    let agent = keys.public_key();
+    let mut rosters: Vec<_> = (0..count)
+        .map(|_| {
+            let channel = Uuid::new_v4();
+            let event = EventBuilder::new(Kind::Custom(39002), "")
+                .tags([Tag::identifier(channel.to_string()), Tag::public_key(agent)])
+                .custom_created_at(at)
+                .sign_with_keys(keys)
+                .unwrap();
+            (event, channel)
+        })
+        .collect();
+    rosters.sort_by_key(|(event, _)| event.id);
+    rosters
+}
+
+#[tokio::test]
+async fn membership_pages_retry_a_missing_roster_before_loading_rules() {
+    use crate::channel_subscriptions::{
+        fixtures::test_head, ChannelSubscriptions, SubscriptionSource,
+    };
+
+    let keys = Keys::generate();
+    let agent = keys.public_key();
+    let at = Timestamp::now();
+    let rosters = membership_rosters(&keys, at, 1_001);
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = relay.local_addr().unwrap().port();
+    let (remote, server) = custody(&keys, 1).await;
+    let source = ChannelSubscriptions::new(
+        RelayScheme::HttpOnPort(port.try_into().unwrap()),
+        Arc::new(GatewayKeySigner::configured(None, Some(remote))),
+    );
+    let peer = async {
+        let mut ws = admit(&relay).await;
+        for first_size in [1_000, 1_001] {
+            let watch = read(&mut ws).await;
+            assert_eq!(watch[2]["kinds"], json!([44100, 44101]));
+            send(&mut ws, json!(["EOSE", watch[1]])).await;
+            for size in [first_size, 1_001] {
+                let mut page = json!({
+                    "kinds": [39002], "#p": [agent],
+                    "#t": ["stream", "forum", "dm", "workflow", "system"],
+                    "limit": 1_000,
+                });
+                for batch in [&rosters[..1_000], &rosters[1_000..size]] {
+                    let req = read(&mut ws).await;
+                    assert_eq!(req, json!(["REQ", req[1], page]));
+                    for (event, _) in batch {
+                        ws.feed(Message::text(json!(["EVENT", req[1], event]).to_string()))
+                            .await
+                            .unwrap();
+                    }
+                    send(&mut ws, json!(["EOSE", req[1]])).await;
+                    let close = json!(["CLOSE", req[1]]);
+                    if size != first_size && batch.len() == 1 {
+                        // The shared socket can sweep both subscriptions in either order.
+                        let closed = [read(&mut ws).await, read(&mut ws).await];
+                        assert!(closed.contains(&close));
+                        assert!(closed.contains(&json!(["CLOSE", watch[1]])));
+                    } else {
+                        assert_eq!(read(&mut ws).await, close);
+                    }
+                    page["until"] = json!(at);
+                    page["before_id"] = json!(rosters[999].0.id);
+                }
+            }
+        }
+        let mut channels: Vec<_> = rosters.iter().map(|(_, channel)| *channel).collect();
+        channels.sort();
+        let mut first = None;
+        for chunk in channels.chunks(250) {
+            let req = read(&mut ws).await;
+            assert_eq!(req[2]["#h"], json!(chunk));
+            if chunk.len() == 1 {
+                let head = test_head(channels[0], agent, "true");
+                send(&mut ws, json!(["EVENT", first, head])).await;
+            }
+            first.get_or_insert(req[1].clone());
+            send(&mut ws, json!(["EOSE", req[1]])).await;
+        }
+        ws
+    };
+    timeout(Duration::from_secs(10), async {
+        let (snapshot, _ws) =
+            tokio::join!(source.snapshot("localhost", Uuid::nil(), Some(agent)), peer);
+        assert_eq!(snapshot.unwrap().rules.rules().count(), 1);
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_watch_limit_leaves_room_for_membership_and_recovery() {
+    use crate::channel_subscriptions::{ChannelSubscriptions, SubscriptionSource};
+
+    let keys = Keys::generate();
+    let agent = keys.public_key();
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = relay.local_addr().unwrap().port();
+    let scheme = RelayScheme::HttpOnPort(port.try_into().unwrap());
+    let (remote, server) = custody(&keys, 1).await;
+    let signer = Arc::new(GatewayKeySigner::configured(None, Some(remote)));
+    let source = ChannelSubscriptions::new(scheme, signer.clone());
+    let rosters = membership_rosters(&keys, Timestamp::now(), 15_501);
+    let channel_id = rosters[0].1;
+    let frames: Vec<_> = rosters
+        .into_iter()
+        .map(|(event, _)| event.as_json())
+        .collect();
+    let peer = async {
+        let mut ws = admit(&relay).await;
+        // Over the limit the gateway must drop the whole sync. On retry, one
+        // fewer channel leaves room for both lookups on this same connection.
+        for (size, scans) in [(15_501, 1), (15_500, 2)] {
+            let watch = read(&mut ws).await;
+            assert_eq!(watch[2]["kinds"], json!([44100, 44101]));
+            send(&mut ws, json!(["EOSE", watch[1]])).await;
+            for _ in 0..scans {
+                for page in frames[..size].chunks(1_000) {
+                    let req = read(&mut ws).await;
+                    assert_eq!(req[2]["kinds"], json!([39002]));
+                    for event in page {
+                        ws.feed(Message::text(format!(r#"["EVENT",{},{event}]"#, req[1])))
+                            .await
+                            .unwrap();
+                    }
+                    send(&mut ws, json!(["EOSE", req[1]])).await;
+                    assert_eq!(read(&mut ws).await[0], "CLOSE");
+                }
+            }
+            if size == 15_501 {
+                assert_eq!(read(&mut ws).await[0], "CLOSE");
+            }
+        }
+        for _ in 0..62 {
+            let req = read(&mut ws).await;
+            assert_eq!(req[2]["#h"].as_array().unwrap().len(), 250);
+            send(&mut ws, json!(["EOSE", req[1]])).await;
+        }
+        let count = read(&mut ws).await;
+        assert_eq!(count[0], "COUNT");
+        send(&mut ws, json!(["COUNT", count[1], {"count":1}])).await;
+        let lookup = read(&mut ws).await;
+        assert_eq!(lookup[2]["kinds"], json!([9, 40003]));
+        send(&mut ws, json!(["EOSE", lookup[1]])).await;
+        ws
+    };
+    let gateway = async {
+        // Large scans can outlast one delivery's readiness timeout. The same
+        // background sync continues while the next delivery waits.
+        let snapshot = || source.snapshot("localhost", Uuid::nil(), Some(agent));
+        let ready = match snapshot().await {
+            Ok(ready) => ready,
+            Err(SignerError::Unavailable(_)) => snapshot().await.unwrap(),
+            Err(error) => panic!("{error}"),
+        };
+        let sender = Sender {
+            store: Arc::new(MemoryStore::default()),
+            client: Arc::new(NetworkRelayClient::new().unwrap()),
+            signer,
+            scheme,
+            retry_max_age: chrono::Duration::hours(24),
+            now: || t0() + RESTAMP_AFTER,
+        };
+        let message = ClaimedMessage {
+            community_host: "localhost".into(),
+            channel_id,
+            required_author: Some(agent),
+            ..claimed(1, Uuid::nil())
+        };
+        let author = sender.signer.identity(Some(agent)).await.unwrap();
+        let url = relay_url(scheme, "localhost", "events").unwrap();
+        sender
+            .ensure_membership(&message, &url, agent, &author)
+            .await
+            .unwrap();
+        assert!(matches!(
+            sender.attempt(&message).await,
+            ForwardOutcome::Restamp { .. }
+        ));
+        assert!(ready.is_current());
+    };
+    timeout(Duration::from_secs(20), async {
+        tokio::join!(peer, gateway)
     })
     .await
     .unwrap();
