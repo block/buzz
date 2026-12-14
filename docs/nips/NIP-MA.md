@@ -218,11 +218,12 @@ and nothing else unless its own list makes it a member.
 
 In an open channel, anyone in the community can read the list. In a private
 channel, members, the authority, anyone the current list names, and anyone
-the current list removed from the one before it can read it, except a
-`writer`. A `writer` can't read the channel at all, the list included; it
-learns its own membership from the relay's membership notices. A reader
-outside the relay can get it from anywhere: the signature is what matters,
-not where it came from.
+the current list removed from the one before it can read it, except a key
+that's a `writer` on the current list, or that the current list removed
+while it was a `writer`. A `writer` can't read the channel at all, the
+list included; it learns its own membership from the relay's membership
+notices. A reader outside the relay can get it from anywhere: the
+signature is what matters, not where it came from.
 
 ### Archive and deletion
 
