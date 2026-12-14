@@ -559,13 +559,14 @@ dependencies = [
 
 [[package]]
 name = "aws-creds"
-version = "0.39.1"
-source = "git+https://github.com/tlongwell-block/rust-s3?rev=c9fce3620dd434c1f810101d672cf384268dbb0f#c9fce3620dd434c1f810101d672cf384268dbb0f"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "886acd98f2df6e988d5428e92cdf041792ffa87a494d2b5125982502ec726a9c"
 dependencies = [
  "attohttpc",
  "home",
  "log",
- "quick-xml 0.38.4",
+ "quick-xml 0.41.0",
  "rust-ini",
  "serde",
  "thiserror 2.0.18",
@@ -599,9 +600,9 @@ dependencies = [
 
 [[package]]
 name = "aws-region"
-version = "0.28.1"
+version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "838b36c8dc927b6db1b6c6b8f5d05865f2213550b9e83bf92fa99ed6525472c0"
+checksum = "8f38493193e45cb4788ee7d479ee94a0a56721ccd28de79bbd0227bb8c11fee3"
 dependencies = [
  "thiserror 2.0.18",
 ]
@@ -1593,18 +1594,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "buzz-feature-flags"
-version = "0.1.0"
-dependencies = [
- "buzz-core",
- "http",
- "launchdarkly-server-sdk",
- "serde_json",
- "thiserror 2.0.18",
- "tokio",
-]
-
-[[package]]
 name = "buzz-git-gate"
 version = "0.1.0"
 dependencies = [
@@ -1814,7 +1803,6 @@ dependencies = [
  "buzz-datastore-tracing",
  "buzz-db",
  "buzz-deletion",
- "buzz-feature-flags",
  "buzz-git-gate",
  "buzz-media",
  "buzz-outbox",
@@ -1835,6 +1823,7 @@ dependencies = [
  "http-body-util",
  "infer",
  "jsonwebtoken",
+ "launchdarkly-server-sdk",
  "lru 0.16.4",
  "metrics",
  "metrics-exporter-prometheus",
@@ -1932,7 +1921,6 @@ dependencies = [
  "axum",
  "buzz-core",
  "buzz-db",
- "buzz-feature-flags",
  "buzz-search",
  "chrono",
  "hex",
@@ -8465,6 +8453,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9178,9 +9176,9 @@ dependencies = [
 
 [[package]]
 name = "rust-s3"
-version = "0.37.2"
+version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aeedb13abdaa7e48d391de05b0569b37fa0a7a64a668dff6ffb2141ad0c2527e"
+checksum = "15d4ed794cdfede6c59f81d485cae6bb63f47a7e35d190148d40754f783073c4"
 dependencies = [
  "async-trait",
  "aws-creds",
@@ -9197,7 +9195,7 @@ dependencies = [
  "md5",
  "minidom",
  "percent-encoding",
- "quick-xml 0.38.4",
+ "quick-xml 0.41.0",
  "reqwest 0.12.28",
  "serde",
  "serde_derive",
@@ -10838,7 +10836,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

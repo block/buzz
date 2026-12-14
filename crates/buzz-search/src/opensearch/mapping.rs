@@ -37,6 +37,12 @@ pub const TEST_MAPPING_VERSION: i32 = 1_000;
 
 /// Every mapping version this build reads and writes. [`MAPPING_VERSION`],
 /// the newest, is the one new generations are built at.
+///
+/// Remove a version only in a release after the one that added its
+/// successor, and only once every deployment has promoted and retired it
+/// (step 5 of "Changing the mapping" in
+/// `docs/opensearch-search-deployment.md`): a relay refuses to start while
+/// the active generation has a version missing from this list.
 pub const SUPPORTED_MAPPING_VERSIONS: &[i32] = &[
     MAPPING_VERSION as i32,
     5,
