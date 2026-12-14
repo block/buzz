@@ -15,7 +15,13 @@ use std::sync::Arc;
 /// Tell `actor`'s connections, on every relay node, that their read state
 /// changed. Best effort: a device that misses it reads on its next foreground.
 /// It runs off the request, so a slow Redis never delays the response.
+///
+/// It sends nothing until the operator turns the signal on: the event reaches
+/// every node, and a node without the reader checks must not see one.
 pub(super) fn spawn(state: &Arc<AppState>, tenant: &TenantContext, actor: PublicKey) {
+    if !state.config.buzz_v1_read_state_signal_enabled {
+        return;
+    }
     let (state, tenant) = (Arc::clone(state), tenant.clone());
     tokio::spawn(async move { send(&state, &tenant, &actor).await });
 }

@@ -20,8 +20,9 @@ application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 Version 2 is the contract below, and it stays 2: the relay adds to it and
 never changes or removes what it defines, so a client built for version 2
 keeps working against every later relay. `features` names the additions this
-relay serves (see [Compatibility](#compatibility)), today
-[`read_state_signal`](#read-state-signal). Version
+relay serves (see [Compatibility](#compatibility)): today
+[`read_state_signal`](#read-state-signal), once the operator has turned it on
+([Rollout](#read-state-signal-rollout)). Version
 1 (`/me/sidebar`) was never used by a released client and is gone; a client
 that finds a version other than 2 shows no read state. Use the requesting
 origin plus this relative prefix. Discovery is a configured
@@ -161,8 +162,8 @@ The feed is read when a person opens it, and paged as they scroll. It has no
 connected client already receives it as an event; whether it is unread changes
 only when a read position moves or a mention is read or unread on its own,
 which the client that did it knows and other devices learn from their next
-`since` read. To refresh the feed, read
-its first page again.
+`since` read, or from the [read-state signal](#read-state-signal). To refresh
+the feed, read its first page again.
 
 A page examines at most 2,000 of the person's mentions. With `unread=true`, or
 when many of them cannot be shown (deleted, or in a channel the person left),
@@ -224,8 +225,9 @@ sooner when they subscribe to the read-state signal.
 
 ### Read-state signal
 
-Feature `read_state_signal`. After a `POST /me/read-state` in which at least
-one intent is `applied`, the relay sends one ephemeral event, signed by the
+Feature `read_state_signal`, listed only when the operator has turned it on
+([Rollout](#read-state-signal-rollout)). After a `POST /me/read-state` in
+which at least one intent is `applied`, the relay sends one ephemeral event, signed by the
 relay's own key, to every connection of that person that asked for it, on
 every relay node, the writing device's included:
 
@@ -244,14 +246,51 @@ rejects it over WebSocket and HTTP. The event is never stored.
 
 The signal carries no ids or state. It means "read `since` now". A device
 that gets it reads `since` as it does on foreground, with at most one read in
-flight and one trailing read after it, each after a random 0–2 second delay,
-and may skip a signal that arrives within a second of its own write. One
+flight and one trailing read after it, each after a random 0–2 second delay.
+A signal that arrives while a read is in flight, one the device started for
+its own write included, is covered by that trailing read. A device does not
+skip a signal because it just wrote: its own `POST` returns only its own
+write, and another device's write a moment later is known only from the
+signal. A device with the [mention feed](#mentions) open also reads that
+feed's first page again, with the same `unread` filter, in the same
+coalesced read: `since` returns `totals.mention` but not which mention
+changed, and a count that stops at 99 can stay the same while the feed
+changes, so compare rows, not totals. One
 request sends one signal however many intents it applied, including an
 `applied` intent that changed nothing. A request with no `applied` intent
 sends none: all `invalid` or `blocked`, or `unknown` after a timeout, which
 the device's own retry or next `since` read settles. A missed signal
 costs only the next foreground read. A message from someone else sends no
 signal, since a client already receives it on its channel subscriptions.
+
+<a id="read-state-signal-rollout"></a>
+#### Rollout
+
+The signal is published on the community's global Redis topic, which every
+relay node reads. A node from before this release does not know kind 24260
+and has no reader check for it, so it could give the signal to a connection
+that subscribed to another person's `#p`, which tells that connection who read
+something and when. So a relay sends and lists the signal only when both
+`BUZZ_V1_ENABLED=true` and `BUZZ_V1_READ_STATE_SIGNAL_ENABLED=true` are set,
+and the second is off by default:
+
+1. Deploy this release to every relay with the setting off. Nothing is sent
+   or listed yet.
+2. Set `BUZZ_V1_READ_STATE_SIGNAL_ENABLED=true` on the relays. Discovery
+   lists the feature on a node once its own setting is on, and a client that
+   sees the feature subscribes.
+3. To roll back to an earlier release, unset the setting on every relay first
+   and wait for the rolling restart to finish, then roll back. A signal is
+   never stored, so none outlives the change.
+
+A relay with the setting off still delivers a signal that another node sent
+to its connections, through the same reader checks.
+
+Until every relay runs this release, a node from before it also accepts kind
+24260 from a client, so a person connected to such a node could send another
+person's devices an extra `since` read. It carries no data. Step 1 closes it
+once no earlier node is left, and a rollback to an earlier release opens it
+again.
 
 ### What a client does
 
@@ -267,7 +306,8 @@ signal, since a client already receives it on its channel subscriptions.
 - **When discovery lists `read_state_signal`, subscribe to it** on each
   connection and read `since` when it arrives (see
   [Read-state signal](#read-state-signal)), so an open device catches up
-  without waiting for focus.
+  without waiting for focus. If the mention feed is open, read its first page
+  again in the same coalesced read.
 - **While connected, apply new messages to the rows yourself**, from the
   events you already receive. A message becomes its conversation's preview and
   makes the row unread when it is top-level or a reply broadcast to the

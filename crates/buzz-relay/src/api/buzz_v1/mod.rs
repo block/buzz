@@ -24,8 +24,23 @@ pub const VERSION: u32 = 2;
 /// here, and ignores names it does not know. Add a name with the addition.
 ///
 /// `read_state_signal`: a committed write sends the person's own connections
-/// a kind-24260 event (`docs/buzz-v1-activity.md`, Read-state signal).
-pub const FEATURES: &[&str] = &["read_state_signal"];
+/// a kind-24260 event (`docs/buzz-v1-activity.md`, Read-state signal). Listed
+/// only when `BUZZ_V1_READ_STATE_SIGNAL_ENABLED` is set; see
+/// [`advertised_features`].
+pub const FEATURES: &[&str] = &[READ_STATE_SIGNAL];
+
+/// The name of the read-state signal feature.
+const READ_STATE_SIGNAL: &str = "read_state_signal";
+
+/// The names discovery lists on this relay: `FEATURES` less the ones an
+/// operator has not turned on yet.
+pub fn advertised_features(config: &crate::config::Config) -> Vec<String> {
+    FEATURES
+        .iter()
+        .filter(|name| **name != READ_STATE_SIGNAL || config.buzz_v1_read_state_signal_enabled)
+        .map(|name| (*name).to_owned())
+        .collect()
+}
 
 /// Narrow versioned router; unknown accessory paths never return SPA HTML.
 pub fn router(state: Arc<AppState>) -> Router {

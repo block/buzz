@@ -555,10 +555,7 @@ pub(crate) async fn nip11_document(
             use buzz_db::personal_read::{ELIGIBLE_KINDS, MAX_INTENTS};
             info.buzz_v1 = Some(BuzzV1Descriptor {
                 version: crate::api::buzz_v1::VERSION,
-                features: crate::api::buzz_v1::FEATURES
-                    .iter()
-                    .map(|name| (*name).to_owned())
-                    .collect(),
+                features: crate::api::buzz_v1::advertised_features(&state.config),
                 base_path: crate::api::buzz_v1::BASE_PATH.to_owned(),
                 retention_seconds: state.config.buzz_v1_retention_seconds,
                 max_rows: buzz_db::activity::MAX_LIMIT,

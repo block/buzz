@@ -570,11 +570,18 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
         .ensure_configured_community(Scope::Fleet, &host)
         .await
         .unwrap();
-    for enabled in [false, true] {
+    // The signal is listed only once its own flag is on.
+    for (enabled, signal) in [(false, false), (true, false), (true, true)] {
         let mut state = (*fixture).clone();
         let config = Arc::make_mut(&mut state.config);
         config.buzz_v1_enabled = enabled;
+        config.buzz_v1_read_state_signal_enabled = signal;
         config.buzz_v1_retention_seconds = 1234;
+        let features = if signal {
+            json!(["read_state_signal"])
+        } else {
+            json!([])
+        };
         let state = Arc::new(state);
         for known_host in [true, false] {
             let request_host = if known_host {
@@ -615,7 +622,7 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                     // gone. Features are added to version 2, never a new one.
                     assert_eq!(
                         doc["buzz_v1"],
-                        json!({"version":2,"features":["read_state_signal"],"base_path":"/buzz/v1","retention_seconds":1234,
+                        json!({"version":2,"features":features,"base_path":"/buzz/v1","retention_seconds":1234,
                             "max_rows":500,"max_intents":100,
                             "eligible_kinds":[9, 40002, 45001, 45003]})
                     );
@@ -1016,11 +1023,18 @@ struct Accessory {
 
 impl Accessory {
     async fn new() -> Self {
+        Self::with_signal(false).await
+    }
+
+    /// As [`Self::new`], with the read-state signal turned `signal`.
+    async fn with_signal(signal: bool) -> Self {
         let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
             .await
             .unwrap();
         let mut state = (*fixture).clone();
-        Arc::make_mut(&mut state.config).buzz_v1_enabled = true;
+        let config = Arc::make_mut(&mut state.config);
+        config.buzz_v1_enabled = true;
+        config.buzz_v1_read_state_signal_enabled = signal;
         buzz_db::activity::set_writer_enabled(true);
         let state = Arc::new(state);
         let host = format!("bff-message-{}.local", uuid::Uuid::new_v4());
@@ -1274,6 +1288,23 @@ impl Live {
     }
 }
 
+/// With the signal flag off, as on every relay until the whole fleet runs the
+/// signal code, a committed write publishes nothing, even to a connection that
+/// subscribed to it. Mutation: skip the flag check in `signal::spawn` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_write_signals_no_one_until_the_operator_turns_it_on() {
+    let f = Accessory::new().await;
+    let mut phone = Live::open(&f, &f.actor);
+    phone.subscribe(&f, &f.actor).await.expect("my own signal");
+    let message = f.post("hello", 1, false).await;
+    let target = json!({ "channel_id": f.channel });
+    let mark = json!({"type":"mark_through","target":target,"message_id":message});
+    let result = f.write(json!([mark])).await;
+    assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
+    assert!(phone.events().await.is_empty(), "the flag is off");
+}
+
 /// A committed write sends one read-state signal to each of the writer's
 /// connections that asked for it, and to no one else; a write that commits
 /// nothing sends none. Only the person may subscribe to their signal, and a
@@ -1286,7 +1317,7 @@ impl Live {
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn accessory_write_signals_the_writers_own_connections() {
-    let f = Accessory::new().await;
+    let f = Accessory::with_signal(true).await;
     let [mut phone, mut laptop, mut quiet] = [0; 3].map(|_| Live::open(&f, &f.actor));
     let mut other = Live::open(&f, &f.other);
     for live in [&mut phone, &mut laptop] {
