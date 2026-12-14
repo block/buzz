@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::handlers::group_state_postgres_tests::{
-    community, create_channel, edit_channel, http_auth, make_group, req_event_ids, state, test_conn,
+    community, create_channel, http_auth, make_group, req_event_ids, state, test_conn,
 };
 use crate::handlers::ingest::{
     ingest_event, HttpAuthMethod, IngestAuth, IngestError, IngestResult,
@@ -309,17 +309,24 @@ async fn admin_may_place(grants: &Grants, agent: &Keys) -> bool {
     }
 }
 
+/// Each change gets its own timestamp, so a repeat of an earlier change in
+/// the same second is not dropped as a duplicate of it.
 async fn archive(grants: &Grants, group: Uuid, archived: bool) {
     let archived = if archived { "true" } else { "false" };
-    edit_channel(
-        &grants.state,
-        &grants.tenant,
-        &grants.group_owner,
-        group,
-        &[&["archived", archived]],
-    )
-    .await
-    .expect("archive change");
+    let created_at = grants.next.fetch_add(1, Ordering::Relaxed);
+    let event = EventBuilder::new(Kind::Custom(9002), "")
+        .tags([
+            Tag::parse(["h", &group.to_string()]).expect("h"),
+            Tag::parse(["archived", archived]).expect("archived"),
+        ])
+        .custom_created_at(Timestamp::from(created_at))
+        .sign_with_keys(&grants.group_owner)
+        .expect("sign 9002");
+    let auth = http_auth(&grants.group_owner);
+    let result = ingest_event(&grants.state, &grants.tenant, event, auth)
+        .await
+        .expect("archive change");
+    assert!(result.accepted, "{}", result.message);
 }
 
 /// Plan test 1. Only the agent's recorded owner may publish a grant, and a
