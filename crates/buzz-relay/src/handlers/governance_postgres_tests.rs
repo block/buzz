@@ -363,19 +363,29 @@ async fn decision_evidence_ignores_untrusted_checks_and_superseded_issuer_facts(
         evidence.git_ref = "refs/heads/other".into();
         statements.push((seq, signer, evidence.clone(), "client"));
     }
-    for (seq, signer, evidence, issuer) in statements {
-        sqlx::query(
-            "INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,detail)
-                    VALUES ($1,100000+$2,decode(md5($2::int::text),'hex'),'git_evidence',$3,$4)",
-        )
-        .bind(tenant.community().as_uuid())
-        .bind(seq)
-        .bind(signer.public_key().to_bytes().to_vec())
-        .bind(serde_json::json!({"evidence":evidence,"issuer":issuer}))
-        .execute(state.db.pool())
-        .await
-        .unwrap();
-    }
+    // One statement: the relay's audit worker appends at the chain head + 1
+    // asynchronously, so row-by-row inserts let it take a sequence between
+    // two of them that the next insert then reuses (duplicate audit_log_pkey).
+    let rows: Vec<_> = statements
+        .into_iter()
+        .map(|(seq, signer, evidence, issuer)| {
+            serde_json::json!({
+                "seq": seq,
+                "actor": signer.public_key().to_hex(),
+                "detail": {"evidence": evidence, "issuer": issuer},
+            })
+        })
+        .collect();
+    sqlx::query(
+        "INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,detail)
+         SELECT $1,100000+r.seq,decode(md5(r.seq::text),'hex'),'git_evidence',decode(r.actor,'hex'),r.detail
+         FROM jsonb_to_recordset($2) AS r(seq int, actor text, detail jsonb)",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(serde_json::Value::Array(rows))
+    .execute(state.db.pool())
+    .await
+    .unwrap();
     let mut tx = state
         .db
         .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
