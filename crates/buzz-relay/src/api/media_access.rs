@@ -38,12 +38,12 @@ impl MediaReadMode {
     }
 }
 
-/// Shadow evaluations running off the request path at once, per pod: eight
-/// authorization slots, each with a queue eight deep. A read beyond this skips
-/// its evaluation and counts `reason="skipped"` rather than holding a task.
-const SHADOW_EVALUATIONS: usize = 64;
-static SHADOW_PERMITS: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(SHADOW_EVALUATIONS);
+/// Background shadow evaluations one relay process runs at once. This bounds
+/// spawned tasks and their memory, not database work: evaluations still share
+/// the media authorization slots, and one that waits 500 ms for a slot counts
+/// `reason="capacity"`. A read that finds no permit free is not evaluated and
+/// counts `reason="skipped"`.
+pub(crate) const SHADOW_EVALUATIONS: usize = 64;
 
 /// Authorize the parent hash before any blob/thumbnail/range information.
 /// The tenant sidecar is a cheap first gate before the new DB lookup.
@@ -60,7 +60,7 @@ pub(super) async fn enforce_read(
         MediaReadMode::Off => Ok(()),
         MediaReadMode::Enforce => evaluate_read(state, tenant, path, pubkey, strictness).await,
         MediaReadMode::Shadow => {
-            let Ok(permit) = SHADOW_PERMITS.try_acquire() else {
+            let Ok(permit) = Arc::clone(&state.media_shadow_permits).try_acquire_owned() else {
                 metrics::counter!("buzz_media_read_access_total", "mode" => "shadow", "reason" => "skipped")
                     .increment(1);
                 return Ok(());

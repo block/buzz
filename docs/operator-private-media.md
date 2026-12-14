@@ -181,11 +181,13 @@ in enforce mode; shadow counts failures and accepts the write, including stale
 avatar metadata edits and upload-proof/publication-marker errors.
 
 In `shadow`, a read does not wait for authorization. The relay serves it and
-evaluates the policy in a background task, at most 64 at once per pod; a read
-beyond that skips its evaluation and counts `reason="skipped"`. Shadow
-therefore observes outcomes and lookup capacity without adding lookup time to
-reads. Enforce adds that time to every read, so judge enforce latency from the
-lookup duration and `reason="capacity"`, not from shadow read latency.
+evaluates the policy in a background task, at most 64 at once per relay
+process. A read beyond that is never evaluated and counts `reason="skipped"`.
+Treat `skipped` as overload, like `capacity`: both mean lookups could not keep
+up, and enforce would refuse or delay those reads. A burst can show no
+`capacity` at all while most reads are skipped. Shadow adds no lookup time to
+reads, so judge enforce latency from the lookup duration and from the share of
+reads counted `capacity` or `skipped`, not from shadow read latency.
 
 Eight slots provide an upper bound of `8 / mean_lookup_seconds` lookups per
 second per pod before queueing (for example, 20 ms means about 400/s; 100 ms
@@ -199,8 +201,8 @@ every view. The synthetic query-plan times exclude storage/network/pool costs.
 
 During staging soak, abort enforcement if writer authorization acquire p95
 exceeds 50 ms for five minutes, event-write acquire p95 doubles its pre-rollout
-baseline, or media lookup_error/capacity refusal exceeds 0.1% of requests for
-five minutes. Investigate query latency, pool utilization and storage errors
+baseline, or media lookup_error, capacity or skipped reads exceed 0.1% of
+requests for five minutes. Investigate query latency, pool utilization and storage errors
 before retrying. Shadow failures must be repaired before enforce, since a failed
 recording does not establish possession. An off-mode upload omits the live
 Postgres uploader row. A later import can recover it if S3 retained a receipt.
