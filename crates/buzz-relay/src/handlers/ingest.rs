@@ -2653,6 +2653,7 @@ async fn author_type_label(
 /// signalled during a write-block), the moderation commands that lift a
 /// restriction, and schedule instructions (a timeout must not stop a cancel;
 /// the message inside an active instruction meets this gate as a message).
+/// Kind 30181 retirements are exempted by the event-specific ingest check.
 /// Bans exempt nothing.
 fn allowed_while_timed_out(kind: u32) -> bool {
     matches!(
@@ -2666,7 +2667,7 @@ fn allowed_while_timed_out(kind: u32) -> bool {
 
 /// The write-path verdict for a restriction snapshot, or `None` to admit.
 fn write_restriction_denial(
-    kind: u32,
+    allowed_during_timeout: bool,
     restriction: &buzz_db::moderation::RestrictionState,
     now: chrono::DateTime<Utc>,
 ) -> Option<IngestError> {
@@ -2677,12 +2678,9 @@ fn write_restriction_denial(
         ));
     }
     match restriction.muted_until {
-        Some(until) if until > now && !allowed_while_timed_out(kind) => {
-            Some(IngestError::AuthFailed(format!(
-                "restricted: you are timed out until {}",
-                until.timestamp()
-            )))
-        }
+        Some(until) if until > now && !allowed_during_timeout => Some(IngestError::AuthFailed(
+            format!("restricted: you are timed out until {}", until.timestamp()),
+        )),
         _ => None,
     }
 }
@@ -2708,6 +2706,15 @@ pub(crate) async fn enforce_write_restriction(
     kind: u32,
     pubkey: &nostr::PublicKey,
 ) -> Result<(), IngestError> {
+    enforce_write_restriction_for_action(state, tenant, pubkey, allowed_while_timed_out(kind)).await
+}
+
+async fn enforce_write_restriction_for_action(
+    state: &AppState,
+    tenant: &TenantContext,
+    pubkey: &nostr::PublicKey,
+    allowed_during_timeout: bool,
+) -> Result<(), IngestError> {
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_write_ban_check(tenant.community()).await;
     let restriction = state
@@ -2721,11 +2728,11 @@ pub(crate) async fn enforce_write_restriction(
                 )),
             )
         })?;
-    write_restriction_denial(kind, &restriction, Utc::now()).map_or(Ok(()), Err)
+    write_restriction_denial(allowed_during_timeout, &restriction, Utc::now()).map_or(Ok(()), Err)
 }
 
-/// Admission metadata carried from the WS session or HTTP request into NIP-SL
-/// deferred-action acceptance (NIP-SL §Acceptance checks, NIP-FI §Deferred actions).
+/// Admission metadata carried from the WS session or HTTP request into
+/// deferred-action acceptance (NIP-FI §Deferred actions).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DeferredActionAdmission {
     /// Verified NIP-FI assertion and durable-storage admission instant, if
@@ -2771,6 +2778,30 @@ impl DeferredNipFi {
             admitted_at_storage,
             owner: assertion.owner().map(|pk| pk.to_bytes()),
         }
+    }
+
+    pub(super) fn admission_context(
+        &self,
+        fallback_owner: Option<[u8; 32]>,
+    ) -> Result<buzz_db::scheduled_send::NipFiAdmissionContext<'_>, IngestError> {
+        use buzz_db::scheduled_send::{NipFiAdmissionContext, NipFiAdmissionTime};
+
+        let admission = if let Some((secs, nanos)) = self.admitted_at_storage {
+            NipFiAdmissionTime::Exact(secs, nanos)
+        } else if let Some(admitted_at_mono) = self.admitted_at_mono {
+            NipFiAdmissionTime::Monotonic(admitted_at_mono)
+        } else {
+            return Err(IngestError::Internal(
+                "error: missing NIP-FI admission instant".into(),
+            ));
+        };
+        Ok(NipFiAdmissionContext {
+            issuer: &self.issuer,
+            iat_secs: self.iat_secs,
+            iat_nanos: self.iat_nanos,
+            admission,
+            admission_owner: self.owner.or(fallback_owner),
+        })
     }
 }
 
@@ -3223,7 +3254,10 @@ async fn ingest_event_in_mode(
 
     // Ban / timeout write-block. Runs before every kind-specific branch below
     // (commands, feedback, reports, moderation) so no write returns ahead of it.
-    enforce_write_restriction(state, tenant, kind_u32, auth.pubkey()).await?;
+    let allowed_during_timeout = allowed_while_timed_out(kind_u32)
+        || (kind_u32 == KIND_AGENT_ROLE_GRANT && super::agent_grant::is_retirement(&event));
+    enforce_write_restriction_for_action(state, tenant, auth.pubkey(), allowed_during_timeout)
+        .await?;
 
     let migration_write = matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
         && crate::admission::migration::is_labeled(&event);
@@ -4385,7 +4419,8 @@ async fn ingest_event_in_mode(
         message = ok_message;
         (stored, inserted)
     } else if kind_u32 == KIND_AGENT_ROLE_GRANT {
-        super::agent_grant::persist(tenant, state, &event).await?
+        let nip_fi = deferred.and_then(|admission| admission.nip_fi.as_ref());
+        super::agent_grant::persist(tenant, state, &event, nip_fi).await?
     } else if kind_u32 == KIND_SOLO_MEMBER_ROLE {
         super::solo_member_role::persist(tenant, state, &event).await?
     } else if pin_command {

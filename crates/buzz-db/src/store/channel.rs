@@ -295,7 +295,7 @@ pub struct NewChannel<'a> {
     /// Let only owners and admins add people from the start.
     pub admin_adds: bool,
     /// 32-byte pubkeys added as ordinary members invited by the creator.
-    /// Agent placement policy is checked again in the create transaction.
+    /// Event-based creation rechecks agent placement policy in the transaction.
     pub members: &'a [Vec<u8>],
 }
 

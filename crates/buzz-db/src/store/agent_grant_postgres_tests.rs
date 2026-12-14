@@ -10,7 +10,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::agent_grant::{GrantRefusal, GrantRole, GrantWrite, RoleGrant};
-use crate::{Db, Scope};
+use crate::scheduled_send::{NipFiAdmissionContext, NipFiAdmissionTime};
+use crate::{Db, NipFiClaimOutcome, NipFiCommandClaim, NipFiDisconnectMode, Scope};
 
 struct Fixture {
     db: Db,
@@ -95,6 +96,7 @@ impl Fixture {
             role: GrantRole::Admin,
             group_channel_id: group,
             retires,
+            nip_fi: None,
         }
     }
 
@@ -169,6 +171,71 @@ impl Fixture {
         .await
         .expect("begin")
     }
+
+    async fn store_fi(
+        &self,
+        group: Uuid,
+        created_at: u64,
+        admission: NipFiAdmissionContext<'_>,
+    ) -> GrantWrite {
+        let grant = self.grant(group, None);
+        let event = self.sign(&grant, created_at);
+        self.db
+            .store_agent_role_grant(
+                Scope::Home(self.community),
+                &event,
+                RoleGrant {
+                    nip_fi: Some(admission),
+                    ..grant
+                },
+            )
+            .await
+            .expect("store a NIP-FI grant")
+    }
+}
+
+fn fi(issuer: &str, iat: (i64, i32), admitted_at: i64) -> NipFiAdmissionContext<'_> {
+    NipFiAdmissionContext {
+        issuer,
+        iat_secs: iat.0,
+        iat_nanos: iat.1,
+        admission: NipFiAdmissionTime::Exact(admitted_at, 0),
+        admission_owner: None,
+    }
+}
+
+fn issuer(owner: &[u8; 32]) -> String {
+    format!("https://issuer.example.org/{}", hex::encode(owner))
+}
+
+async fn disconnect(db: &Db, owner: [u8; 32], revoke_through: Option<i64>, until_secs: i64) {
+    let jti = Uuid::new_v4().to_string();
+    let claim = NipFiCommandClaim {
+        issuer: &issuer(&owner),
+        jti: &jti,
+        ttl_secs: 60,
+        target_pubkey: owner,
+        revoke_through,
+        until_secs,
+        until_nanos: 0,
+        active_capacity: 100,
+        retained_capacity: 100,
+        max_connection_lifetime_secs: 60,
+    };
+    assert_eq!(
+        db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &claim)
+            .await
+            .expect("record disconnect"),
+        NipFiClaimOutcome::Claimed
+    );
+}
+
+async fn disconnect_exists(db: &Db, issuer: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nip_fi_disconnects WHERE issuer = $1)")
+        .bind(issuer)
+        .fetch_one(db.pool())
+        .await
+        .expect("check disconnect retention")
 }
 
 /// Run `revoke` on its own connection while a placement transaction holds the
@@ -213,6 +280,7 @@ async fn a_placement_holding_the_lookup_orders_a_retirement_after_it() {
             role: GrantRole::Admin,
             group_channel_id: group,
             retires: Some(&head),
+            nip_fi: None,
         };
         let written = Fixture::store(&db, community, &retirement, grant).await;
         assert!(matches!(written, GrantWrite::Stored(_)), "{written:?}");
@@ -276,6 +344,7 @@ async fn of_two_concurrent_admin_grants_for_different_groups_one_is_stored() {
                 role: GrantRole::Admin,
                 group_channel_id: group,
                 retires: None,
+                nip_fi: None,
             };
             Fixture::store(&db, community, &event, grant).await
         }));
@@ -332,6 +401,152 @@ async fn under_the_relay_membership_requirement_only_a_member_owner_s_grant_plac
         .await
         .expect("owner joins");
     assert!(places(&required).await, "owner is a relay member");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_allowlist_requires_the_grant_owner_when_enabled() {
+    let fixture = fixture().await;
+    let group = fixture.group().await;
+    fixture.grant_admin(group).await;
+    let required = Db::new(&crate::DbConfig {
+        database_url: crate::test_support::database_url(),
+        pubkey_allowlist_enabled: true,
+        ..crate::DbConfig::default()
+    })
+    .await
+    .expect("connect with the allowlist");
+    let places = async |db: &Db| {
+        db.is_agent_admin_delegate(
+            Scope::Home(fixture.community),
+            &fixture.agent,
+            &fixture.actor,
+        )
+        .await
+        .expect("placement lookup")
+    };
+    assert!(places(&fixture.db).await);
+    assert!(!places(&required).await);
+
+    sqlx::query("INSERT INTO pubkey_allowlist (community_id, pubkey) VALUES ($1, $2)")
+        .bind(fixture.community.as_uuid())
+        .bind(fixture.owner.public_key().as_bytes().as_slice())
+        .execute(&fixture.db.pool)
+        .await
+        .expect("allow the owner");
+    assert!(places(&required).await);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_whole_key_disconnect_orders_placement_and_stays_effective_after_pruning() {
+    let fixture = fixture().await;
+    let group = fixture.group().await;
+    let owner = fixture.owner.public_key().to_bytes();
+    let issuer = issuer(&owner);
+    let now = chrono::Utc::now().timestamp();
+    let written = fixture
+        .store_fi(group, 1_000, fi(&issuer, (now - 5, 0), now - 4))
+        .await;
+    assert!(matches!(written, GrantWrite::Stored(_)), "{written:?}");
+
+    assert_waits_for_placement(&fixture, "grant-disconnect", move |db| async move {
+        disconnect(&db, owner, None, now - 1).await;
+    })
+    .await;
+
+    sqlx::query("UPDATE nip_fi_disconnects SET retain_until_secs = $2 WHERE issuer = $1")
+        .bind(&issuer)
+        .bind(now - 1)
+        .execute(fixture.db.pool())
+        .await
+        .expect("expire retention");
+    fixture
+        .db
+        .prune_expired_nip_fi_disconnects(100)
+        .await
+        .expect("prune");
+    assert!(
+        disconnect_exists(&fixture.db, &issuer).await,
+        "sweep has not disabled the grant"
+    );
+    let sweep = fixture
+        .db
+        .disable_disconnected_grants(
+            crate::scheduled_send::deferred_disconnect_modes(false),
+            None,
+            100,
+        )
+        .await
+        .expect("sweep disconnected grants");
+    assert_eq!(sweep.disabled, 1);
+    fixture
+        .db
+        .prune_expired_nip_fi_disconnects(100)
+        .await
+        .expect("prune swept disconnect");
+    assert!(!disconnect_exists(&fixture.db, &issuer).await);
+    assert!(!fixture.authorized().await, "pruning reactivated the grant");
+
+    let fresh = chrono::Utc::now().timestamp() + 1;
+    let written = fixture
+        .store_fi(group, 1_001, fi(&issuer, (fresh, 0), fresh))
+        .await;
+    assert!(matches!(written, GrantWrite::Stored(_)), "{written:?}");
+    assert!(fixture.authorized().await, "the new grant should place");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_cutoff_fences_only_the_covered_iat_at_placement_and_acceptance() {
+    let fixture = fixture().await;
+    let group = fixture.group().await;
+    let owner = fixture.owner.public_key().to_bytes();
+    let issuer = issuer(&owner);
+    let now = chrono::Utc::now().timestamp();
+    let admission = fi(&issuer, (now - 5, 500_000_000), now - 4);
+    let written = fixture.store_fi(group, 1_000, admission).await;
+    assert!(matches!(written, GrantWrite::Stored(_)), "{written:?}");
+
+    disconnect(&fixture.db, owner, Some(now - 5), now + 60).await;
+    assert!(
+        fixture.authorized().await,
+        "a cutoff before the fractional iat fenced the grant"
+    );
+    disconnect(&fixture.db, owner, Some(now - 4), now + 60).await;
+    assert!(
+        !fixture.authorized().await,
+        "a cutoff after the iat failed to fence"
+    );
+
+    let replacement = fixture.store_fi(group, 1_001, admission).await;
+    assert!(
+        matches!(replacement, GrantWrite::Refused(GrantRefusal::Disconnected)),
+        "{replacement:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_grant_admitted_without_nip_fi_is_never_fenced() {
+    let fixture = fixture().await;
+    let group = fixture.group().await;
+    fixture.grant_admin(group).await;
+    let owner = fixture.owner.public_key().to_bytes();
+    let now = chrono::Utc::now().timestamp();
+    disconnect(&fixture.db, owner, None, now + 60).await;
+    assert!(fixture.authorized().await);
+    let sweep = fixture
+        .db
+        .disable_disconnected_grants(
+            crate::scheduled_send::deferred_disconnect_modes(false),
+            None,
+            100,
+        )
+        .await
+        .expect("sweep disconnected grants");
+    assert_eq!(sweep.disabled, 0);
+    assert!(fixture.authorized().await);
 }
 
 /// Only an owner, admin or member of the admin group's roster places the

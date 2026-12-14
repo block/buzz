@@ -367,7 +367,7 @@ async fn only_the_recorded_owner_grants_and_the_flag_stops_only_new_grants() {
         .sign(&stranger, Timestamp::now());
     assert_refused(
         off.publish(forged).await,
-        "the signer is not the agent's recorded owner",
+        "the retirement's e tag does not name the current grant",
     );
     off.store(&off.grant(&agent, "admin", off.group).retiring(head))
         .await;
@@ -375,6 +375,57 @@ async fn only_the_recorded_owner_grants_and_the_flag_stops_only_new_grants() {
         !admin_may_place(&off, &agent).await,
         "the retirement did not revoke"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_owner_can_retire_a_grant_after_only_the_agent_is_deleted() {
+    let grants = Grants::new(true).await;
+    let agent = grants.enrolled_agent().await;
+    let head = grants.grant_admin(&agent, grants.group).await;
+    sqlx::query("DELETE FROM users WHERE community_id = $1 AND pubkey = $2")
+        .bind(grants.tenant.community().as_uuid())
+        .bind(agent.public_key().as_bytes().as_slice())
+        .execute(grants.state.db.pool())
+        .await
+        .expect("delete only the agent's user row");
+
+    grants
+        .store(&grants.grant(&agent, "admin", grants.group).retiring(head))
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_timed_out_owner_can_retire_but_cannot_publish_an_active_grant() {
+    let grants = Grants::new(true).await;
+    let (agent, head) = grants.delegated_agent().await;
+    let owner = grants.owner.public_key();
+    grants
+        .state
+        .db
+        .timeout_community_member(
+            buzz_db::Scope::Home(grants.tenant.community()),
+            owner.as_bytes(),
+            grants.group_owner.public_key().as_bytes(),
+            chrono::Utc::now() + chrono::Duration::hours(1),
+            None,
+        )
+        .await
+        .expect("timeout owner");
+    grants
+        .state
+        .invalidate_restrictions_local(grants.tenant.community());
+
+    let grant = grants.grant(&agent, "admin", grants.group);
+    let result = grants.publish(grants.signed(&grant)).await;
+    assert!(
+        matches!(&result, Err(IngestError::AuthFailed(reason)) if reason.starts_with("restricted: you are timed out")),
+        "{}",
+        shown(&result),
+    );
+    grants.store(&grant.retiring(head)).await;
+    assert!(!admin_may_place(&grants, &agent).await);
 }
 
 /// Plan test 2. An active grant must name a live group in this community on

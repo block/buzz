@@ -807,6 +807,10 @@ pub struct DbConfig {
     /// session carries it as `buzz.require_relay_membership`, which agent
     /// placement reads.
     pub require_relay_membership: bool,
+    /// Require the owner's allowlist entry when a group places its agent.
+    pub pubkey_allowlist_enabled: bool,
+    /// Also enforce shadow NIP-FI disconnects for deferred agent placement.
+    pub nip_fi_accept_shadow_disconnects: bool,
     /// Postgres connection URL (usually sourced from `DATABASE_URL`).
     pub database_url: String,
     /// Optional read-replica connection URL (usually sourced from
@@ -894,6 +898,8 @@ impl Default for DbConfig {
         Self {
             push_enabled: false,
             require_relay_membership: false,
+            pubkey_allowlist_enabled: false,
+            nip_fi_accept_shadow_disconnects: false,
             database_url: "postgres://buzz:buzz_dev@localhost:5432/buzz".to_string(), // sadscan:disable np.postgres.1
             read_database_url: None,
             max_connections: 20,
@@ -1094,6 +1100,8 @@ impl Db {
 
         let push_enabled = config.push_enabled;
         let require_relay_membership = config.require_relay_membership;
+        let pubkey_allowlist_enabled = config.pubkey_allowlist_enabled;
+        let nip_fi_accept_shadow_disconnects = config.nip_fi_accept_shadow_disconnects;
         let lock_timeout_ms = config.lock_timeout_ms;
         let idle_txn_timeout_ms = config.idle_txn_timeout_ms;
         let statement_timeout_ms = config.effective_statement_timeout_ms();
@@ -1146,7 +1154,9 @@ impl Db {
                                 set_config('default_transaction_read_only', $4, false), \
                                 set_config('buzz.push_enabled', $5, false), \
                                 set_config('buzz.push_async_enqueue', 'on', false), \
-                                set_config('buzz.require_relay_membership', $6, false)",
+                                set_config('buzz.require_relay_membership', $6, false), \
+                                set_config('buzz.pubkey_allowlist_enabled', CASE WHEN $7 THEN 'on' ELSE 'off' END, false), \
+                                set_config('buzz.nip_fi_accept_shadow_disconnects', CASE WHEN $8 THEN 'on' ELSE 'off' END, false)",
                     )
                     .bind(lock_timeout_ms.to_string())
                     .bind(idle_txn_timeout_ms.to_string())
@@ -1158,6 +1168,8 @@ impl Db {
                     })
                     .bind(if push_enabled { "on" } else { "off" })
                     .bind(if require_relay_membership { "on" } else { "off" })
+                    .bind(pubkey_allowlist_enabled)
+                    .bind(nip_fi_accept_shadow_disconnects)
                     .execute(&mut *conn)
                     .await
                     {

@@ -353,6 +353,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let db_config = DbConfig {
         push_enabled: config.push_enabled,
         require_relay_membership: config.require_relay_membership,
+        pubkey_allowlist_enabled: config.pubkey_allowlist_enabled,
+        nip_fi_accept_shadow_disconnects: config.nip_fi.mode.enforces()
+            && config.nip_fi.accept_shadow_disconnects,
         database_url: config.database_url.clone(),
         read_database_url: config.read_database_url.clone(),
         replica_read_max_age_ms: config.replica_read_max_age_ms,
@@ -1508,6 +1511,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     if state.config.nip_fi.mode.evaluates() {
         tokio::spawn(buzz_relay::nip_fi_store::run_nip_fi_store_pruner(
             state.db.clone(),
+            buzz_db::scheduled_send::deferred_disconnect_modes(
+                state.config.nip_fi.mode.enforces()
+                    && state.config.nip_fi.accept_shadow_disconnects,
+            ),
             jwks_refresh_cancel.child_token(),
         ));
     }

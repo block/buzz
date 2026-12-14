@@ -973,12 +973,9 @@ fn check_distinct_targets(targets: &[MemberPut<'_>]) -> Result<()> {
     }
 }
 
-// Under `owner_only`, only the recorded NIP-OA owner or a current member of
-// the agent's active `admin` delegation may place the agent in a channel:
-// kind:9000 invites and kind:9007 initial members alike. The `use` role grants
-// no placement, because a channel its holder creates could then carry the agent
-// anywhere. One-to-one DMs need no permission (see `dm.rs`); the agent's host
-// decides whether to answer them. This is the v1 policy.
+// Under `owner_only`, the recorded NIP-OA owner and the owners, admins and
+// members of the active admin group's roster may place the agent through
+// kind:9000 invites and kind:9007 initial membership.
 pub(super) async fn channel_invite_refusals(
     tx: &mut CommunityTx,
     targets: &[Vec<u8>],
@@ -1025,7 +1022,7 @@ pub(super) async fn channel_invite_refusals(
             .map(|agent| {
                 (
                     agent,
-                    "policy:owner_only — only the agent owner can add this agent",
+                    "policy:owner_only — only the agent owner or an admin delegate can add this agent",
                 )
             }),
     );

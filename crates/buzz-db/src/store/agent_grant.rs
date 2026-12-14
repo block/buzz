@@ -2,9 +2,11 @@
 //!
 //! The agent's recorded NIP-OA owner signs a kind:30181 grant that gives one
 //! role (`admin` or `use`) to one group. The signed event is the record: the
-//! relay checks the signer and, for an active grant, the group when it stores
-//! the grant, and reads the current grant again whenever it authorizes a
-//! channel placement. The agent keeps its owner whatever happens to a grant.
+//! relay checks the signer and group when it stores an active grant, and
+//! reads the current grant again when it authorizes placement or removal.
+//! Grant writes never change the agent's owner.
+
+mod admission;
 
 use std::collections::HashSet;
 
@@ -13,7 +15,27 @@ use buzz_core::StoredEvent;
 use uuid::Uuid;
 
 use crate::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
+use crate::scheduled_send::NipFiAdmissionContext;
 use crate::{CommunityTx, DbError, Result};
+
+pub use self::admission::GrantDisconnectSweep;
+use self::admission::{AdminGrant, GrantAdmission};
+// The grant queries alias the disconnect as d and the grant admission as a.
+macro_rules! nip_fi_grant_fence_sql {
+    () => {
+        concat!(
+            "a.issuer = d.issuer AND a.owner = d.target_pubkey AND ",
+            $crate::nip_fi_disconnect::nip_fi_fence_sql!(
+                "d.",
+                "a.iat_secs",
+                "a.iat_nanos",
+                "a.admitted_at_secs",
+                "a.admitted_at_nanos"
+            )
+        )
+    };
+}
+pub(crate) use nip_fi_grant_fence_sql;
 
 /// The role a grant gives its group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +76,8 @@ pub struct RoleGrant<'a> {
     pub group_channel_id: Uuid,
     /// For `state=retired`, the grant its `e` tag retires; `None` when active.
     pub retires: Option<&'a [u8]>,
+    /// Verified NIP-FI admission of the active grant's submitting session or request.
+    pub nip_fi: Option<NipFiAdmissionContext<'a>>,
 }
 
 impl RoleGrant<'_> {
@@ -71,7 +95,7 @@ impl RoleGrant<'_> {
 /// Why the relay refused to store a grant.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GrantRefusal {
-    /// The signer is not the agent's recorded owner, or the agent has none.
+    /// The active grant's signer is not the agent's recorded owner, or the agent has none.
     NotAgentOwner,
     /// An active grant's group is missing, deleted, archived or not a group.
     GroupUnavailable,
@@ -83,10 +107,12 @@ pub enum GrantRefusal {
     NoLongerCurrent,
     /// A retirement's `e` does not name the current grant.
     NotCurrentGrant,
+    /// A durable NIP-FI disconnect fences this active grant's admission.
+    Disconnected,
 }
 
 impl GrantRefusal {
-    /// The refusal's reason, after the `invalid:` prefix.
+    /// The refusal's reason for clients.
     pub fn reason(self) -> &'static str {
         match self {
             Self::NotAgentOwner => "the signer is not the agent's recorded owner",
@@ -100,6 +126,7 @@ impl GrantRefusal {
             }
             Self::NoLongerCurrent => "this grant was replaced or deleted; publish a new one",
             Self::NotCurrentGrant => "the retirement's e tag does not name the current grant",
+            Self::Disconnected => "authorization denied",
         }
     }
 }
@@ -121,16 +148,10 @@ const LIVE_ACTIVE_GRANT: &str = "role_grant.kind = $2 AND role_grant.deleted_at 
      AND EXISTS (SELECT 1 FROM jsonb_array_elements(role_grant.tags) tag \
                  WHERE tag->>0 = 'state' AND tag->>1 = 'active')";
 
-/// The agents in `agents` whose current active `admin` grant names a live
-/// group with `actor` as an owner, admin or member on its roster, while the grant's owner is still admitted
-/// and not banned. The owner is admitted when the community is open, or when
-/// it is a relay member under the relay's membership requirement (the
-/// `buzz.require_relay_membership` session setting, see
-/// [`crate::DbConfig::require_relay_membership`]) or the community's own.
-/// The grant is found by its exact `d`, one per group the actor is on. The
-/// grant, group and roster rows stay share-locked until the caller's
-/// membership write commits, so a retirement, archive or roster removal cannot
-/// slip in between the check and the write.
+/// The agents whose current active `admin` grant authorizes `actor` through
+/// a live group roster. The grant must pass the ban, membership, allowlist and
+/// NIP-FI checks. The grant, group and roster rows remain share-locked for the
+/// membership write, along with the NIP-FI targets for admitted grants.
 pub(super) async fn lock_agent_admin_grants(
     tx: &mut CommunityTx,
     actor: &[u8],
@@ -141,8 +162,9 @@ pub(super) async fn lock_agent_admin_grants(
     }
     let community = tx.community();
     // scope-lint: manual: multi-table FOR SHARE; agent.community_id = $1 and every join matches it
-    let authorized = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT agent.pubkey FROM users agent \
+    let candidates = sqlx::query_as::<_, AdminGrant>(sqlx::AssertSqlSafe(format!(
+        "SELECT agent.pubkey AS agent, role_grant.id AS event_id, role_grant.pubkey AS owner, fi.issuer \
+         FROM users agent \
          JOIN channel_members roster ON roster.community_id = agent.community_id \
            AND roster.pubkey = $4 AND roster.removed_at IS NULL AND roster.role IN ('owner', 'admin', 'member') \
          JOIN channels grp ON grp.community_id = agent.community_id AND grp.id = roster.channel_id \
@@ -151,6 +173,8 @@ pub(super) async fn lock_agent_admin_grants(
            AND role_grant.pubkey = agent.agent_owner_pubkey \
            AND role_grant.d_tag = encode(agent.pubkey, 'hex') || ':admin:' || grp.id::text \
            AND {LIVE_ACTIVE_GRANT} \
+         LEFT JOIN agent_grant_admissions fi ON fi.community_id = role_grant.community_id \
+           AND fi.event_id = role_grant.id \
          JOIN communities co ON co.id = agent.community_id \
          WHERE agent.community_id = $1 AND agent.pubkey = ANY($3) \
            AND NOT EXISTS (SELECT 1 FROM community_bans ban \
@@ -160,7 +184,10 @@ pub(super) async fn lock_agent_admin_grants(
                      OR current_setting('buzz.require_relay_membership', true) IS NOT DISTINCT FROM 'on') \
              OR EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = agent.community_id \
                AND rm.pubkey = encode(agent.agent_owner_pubkey, 'hex'))) \
-         ORDER BY agent.pubkey FOR SHARE OF role_grant, grp, roster"
+           AND (current_setting('buzz.pubkey_allowlist_enabled', true) IS DISTINCT FROM 'on' \
+             OR EXISTS (SELECT 1 FROM pubkey_allowlist allowed \
+               WHERE allowed.community_id = agent.community_id AND allowed.pubkey = agent.agent_owner_pubkey)) \
+         ORDER BY agent.pubkey, role_grant.id FOR SHARE OF role_grant, grp, roster"
     )))
     .bind(community.as_uuid())
     .bind(KIND_AGENT_ROLE_GRANT as i32)
@@ -168,17 +195,22 @@ pub(super) async fn lock_agent_admin_grants(
     .bind(actor)
     .fetch_all(tx.conn())
     .await?;
-    Ok(authorized.into_iter().collect())
+    let disabled = admission::lock_and_find_disabled(tx, &candidates).await?;
+    Ok(candidates
+        .into_iter()
+        .filter(|grant| !disabled.contains(&grant.event_id))
+        .map(|grant| grant.agent)
+        .collect())
 }
 
-/// Store a validated grant as its address's current event. An exact resend is
-/// answered before any other check, so a retry after a lost `OK` sees the
-/// first answer even once the group is archived.
+/// Store a validated grant as its address's current event. An exact resend
+/// precedes the grant-specific checks, so an archived group still allows a
+/// resend of the current grant.
 ///
 /// Lock order: the group row `FOR SHARE` (active grants), then the agent's
 /// admin slot (admin grants), then the address. The group lock orders the
 /// grant against archive and delete; the slot lock orders two admin grants
-/// for different groups, so at most one is active.
+/// for different groups, so only one non-deleted group holds the slot.
 async fn store_role_grant(
     db: &crate::Db,
     community: buzz_core::CommunityId,
@@ -199,6 +231,17 @@ async fn store_role_grant(
     if let Some(refusal) = refusal_before_write(&mut tx, &owner, &grant).await? {
         return Ok(GrantWrite::Refused(refusal));
     }
+    let admission = match grant.nip_fi.filter(|_| grant.retires.is_none()) {
+        Some(fi) => {
+            let admission = GrantAdmission::resolve(&mut tx, fi).await?;
+            if admission.is_fenced(&mut tx, &owner).await? {
+                return Ok(GrantWrite::Refused(GrantRefusal::Disconnected));
+            }
+            Some(admission)
+        }
+        None => None,
+    };
+    let address = grant.address();
     let precondition = match grant.retires {
         Some(current) => ParameterizedReplacePrecondition::ExpectedRevision(current),
         None => ParameterizedReplacePrecondition::Unconditional,
@@ -208,12 +251,13 @@ async fn store_role_grant(
             crate::Scope::Home(community),
             &mut tx,
             event,
-            &grant.address(),
+            &address,
             precondition,
         )
         .await?;
     let refusal = match written.status {
         ParameterizedReplaceStatus::Inserted => {
+            admission::replace(&mut tx, event, &address, admission).await?;
             tx.commit().await?;
             return Ok(GrantWrite::Stored(Box::new(written.event)));
         }
@@ -236,11 +280,15 @@ async fn store_role_grant(
 /// deleted one was replaced or deleted. `None` when the id is new.
 async fn resent(tx: &mut CommunityTx, event: &nostr::Event) -> Result<Option<GrantWrite>> {
     let community = tx.community();
+    let created_at = event.created_at.as_secs() as i64;
+    let created_at = chrono::DateTime::from_timestamp(created_at, 0)
+        .ok_or(DbError::InvalidTimestamp(created_at))?;
     let live: Option<bool> = sqlx::query_scalar(
-        "SELECT deleted_at IS NULL FROM events WHERE community_id = $1 AND id = $2",
+        "SELECT deleted_at IS NULL FROM events WHERE community_id = $1 AND id = $2 AND created_at = $3",
     )
     .bind(community.as_uuid())
     .bind(event.id.as_bytes().as_slice())
+    .bind(created_at)
     .fetch_optional(tx.conn())
     .await?;
     Ok(live.map(|live| {
@@ -258,10 +306,10 @@ async fn refusal_before_write(
     owner: &[u8],
     grant: &RoleGrant<'_>,
 ) -> Result<Option<GrantRefusal>> {
-    if !is_recorded_owner(tx, grant.agent_pubkey, owner).await? {
+    let active = grant.retires.is_none();
+    if active && !is_recorded_owner(tx, grant.agent_pubkey, owner).await? {
         return Ok(Some(GrantRefusal::NotAgentOwner));
     }
-    let active = grant.retires.is_none();
     if active && !group_is_live(tx, grant.group_channel_id).await? {
         return Ok(Some(GrantRefusal::GroupUnavailable));
     }
@@ -351,7 +399,7 @@ async fn admin_held_elsewhere(
 }
 
 impl crate::Db {
-    /// Preview whether the actor is on the agent's active admin roster.
+    /// Preview whether the agent's active admin grant and group roster authorize the actor.
     /// Scope: [`crate::Scope::Home`].
     #[buzz_datastore_tracing::datastore_span(
         name = "is_agent_admin_delegate",
@@ -374,8 +422,9 @@ impl crate::Db {
         Ok(grants.contains(agent))
     }
 
-    /// Store a kind:30181 grant whose tags the caller validated, after checking
-    /// its signer, its group and the single active admin grant.
+    /// Store a validated kind:30181 grant. An active grant must pass the signer,
+    /// group, admin-slot and NIP-FI admission checks. A retirement must name
+    /// the current revision at the signer's address.
     ///
     /// Scope: [`crate::Scope::Home`].
     #[buzz_datastore_tracing::datastore_span(

@@ -14,8 +14,7 @@ pub const CONTENT: &[i32] = &[
     // Signer-owned definitions, including shared publications. Project membership
     // grants no ownership over its repositories; their events remain excluded.
     // Kind 30181 role grants go with their owner. Deleting only the agent leaves
-    // them stored, and they apply again if the same owner re-enrolls the key, so
-    // owners retire them first (NIP-OA, Lifecycle).
+    // them stored. The owner can still retire them (NIP-OA, Lifecycle).
     30175, 30176, 30178, 30030, 30180, 30181, 30621,
     // Private per-viewer state: only the trusted relay's matching d/p snapshot.
     30622, 1063,

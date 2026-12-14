@@ -96,7 +96,7 @@ The owner signs a kind `30181` grant, and the signed grant is the record.
 A grant never changes the agent's owner or its sessions.
 
 There are two roles: `admin` and `use`, and `admin` covers `use`.
-An agent MAY have active `use` grants for many groups, but an active `admin` grant for at most one group.
+An agent's recorded owner MAY grant `use` to many groups and `admin` to at most one non-deleted group at a time.
 The agent's host enforces what each role allows within the agent.
 The relay enforces only channel placement by the `admin` group (see [Placement](#placement)).
 
@@ -129,8 +129,8 @@ Publishers SHOULD sign with a `created_at` later than the grant they replace.
 
 ### Retire
 
-To revoke a grant, the owner publishes the same `d` with `state` `retired` and an `e` tag naming the id of the grant it retires.
-Retirement is the only way to revoke a grant: relays MUST refuse a NIP-09 deletion request for kind `30181`, by `e` or by `a`.
+To revoke a grant by event, the owner publishes the same `d` with `state` `retired` and an `e` tag naming the id of the grant it retires.
+Relays MUST refuse a NIP-09 deletion request for kind `30181`, by `e` or by `a`.
 An active grant MUST NOT carry an `e` tag.
 
 ```json
@@ -155,40 +155,49 @@ To move `admin` from group A to group B, the owner retires A's grant and then gr
 
 ### Relay Checks
 
-The relay checks a grant in the transaction that stores it:
+The relay validates grant tags before applying the storage checks:
 
 1. The tags are as above, and `a` names this relay's key.
 2. An exact resend of a grant the relay already stored is answered before the checks below.
    A resend of the current grant is acknowledged as a duplicate; a resend of one that was replaced or deleted is refused.
-3. The signer is the agent's recorded owner.
+3. For an active grant, the signer is the agent's recorded owner.
+   A retirement skips this check because it can only replace a grant at the signer's own address.
 4. For an active grant, the group exists in this community, is a group, and is neither archived nor deleted.
    A retirement skips this check, so the owner can still revoke a grant whose group is gone.
-5. For an active `admin` grant, no other group that is not deleted holds an active `admin` grant for the agent.
-   A deleted group never returns, so its grant does not block a new one.
+5. For an active `admin` grant, no other non-deleted group holds an active `admin` grant for the agent from this owner.
+   An archived group's grant still holds the slot. A deleted group's grant does not block a new one.
 6. For a retirement, `e` names the current grant at its address.
+7. The relay refuses a new active grant if a NIP-FI disconnect fences the admission used to publish it.
 
-A refused grant gets `OK false` with `invalid: kind 30181: <reason>`.
+The grant validation and storage checks return `OK false` with `invalid: kind 30181: <reason>` on refusal.
 So does a grant that loses a same-second tie with the current grant at its address.
+A NIP-FI fence refusal uses `restricted: authorization denied`.
 
-A relay MAY stop accepting new active grants.
-It MUST still accept retirements.
-Grants a relay already stored keep their effect until the owner retires them.
+A relay MAY stop accepting new active grants without withdrawing grants it already stored.
+It MUST still accept retirements that pass the other checks.
 
 ### Lifecycle
 
-A grant gives placement only while its owner is admitted to the community and not banned.
-An owner who is removed or banned can no longer publish a retirement, so the relay stops honoring their grants for placement instead.
-They apply again if the owner is readmitted or unbanned.
+A grant gives placement only while its owner passes the relay's ban, relay membership and pubkey allowlist checks.
+Membership is required when the relay or the community requires it. An allowlist entry is required when the relay enables the allowlist.
+A grant suspended for any of these checks can give placement again once its owner passes them, subject to the other placement checks.
+A timed-out owner can still publish a retirement. A timeout blocks new active grants and leaves existing grants in effect.
+
+The relay fences admin delegation using the admission that carried the active grant, following [NIP-FI Deferred actions](NIP-FI.md#deferred-actions) and [NIP-SL](NIP-SL.md#release).
+A matching disconnect of the signer by the admitting issuer permanently disables that grant revision for channel placement and removal, even after the relay prunes the disconnect record.
+A new active grant published under an eligible admission can restore delegation at the same address. The disabled revision stays disabled.
+Grants accepted without NIP-FI have no disconnect fence. Retirements skip this fence.
+The durable disable applies to the relay's admin placement and removal checks. A `use` grant stays readable until the owner retires it or their account is deleted.
 
 Deleting the owner's account deletes their grants.
 Deleting only the agent's account leaves its grants stored.
-They have no effect while the agent is gone, and apply again if the same owner enrolls the key again.
-Owners SHOULD retire an agent's grants before deleting it.
+They have no effect while the agent is gone. If the same owner enrolls the key again, a stored grant can apply when it still passes the placement checks.
+The owner can still retire those grants after the agent is deleted.
 
 ### Reading Grants
 
 Community members read an agent's grants with `{"kinds":[30181],"#p":["<agent pubkey>"]}` and a group's grants with `{"kinds":[30181],"#a":["39000:<relay pubkey>:<group id>"]}`.
-Readers MUST use the current grant at an address and check its `state`.
+Readers MUST use the current grant at an address, check its `state`, and verify that its `pubkey` matches the agent's current recorded owner on that relay.
 
 ### Placement
 
@@ -206,13 +215,15 @@ The admin group never removes the agent from a DM.
 
 The relay reads the current `admin` grant, its group and the actor's roster row inside the membership write's transaction, and holds them until the write commits.
 A retirement, archive or roster removal that commits first therefore always takes effect.
+The relay serializes the NIP-FI check with durable disconnect recording.
 
 Archiving or deleting a group writes nothing to its grants.
 While a group is archived or deleted, its grants give no placement.
-Restoring the group brings placement back only while its current grant is still active.
+Restoring the group brings placement back when the grant and its owner still pass the placement checks.
 Existing channel memberships follow the channel's normal rules.
 
-A host that gates on a role, such as a mention by a `use` group's members, SHOULD check the current grant, then its `state`, then the group's live roster, without caching rosters.
+A host that gates on a role, such as a mention by a `use` group's members, MUST check the current grant and its owner and state, then check the group's live roster without caching rosters.
+An archived or deleted group gives no access.
 
 ## Security Properties
 

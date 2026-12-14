@@ -1,18 +1,18 @@
 //! Ingest for NIP-OA kind:30181 agent role grants.
 //!
-//! This module checks the tags; the store checks the signer, the group and
-//! the single active admin grant in the transaction that stores the grant.
+//! This module checks the tags. The store checks active grants and applies
+//! retirements at the signer's address in the grant transaction.
 
 use std::sync::Arc;
 
 use buzz_core::kind::KIND_NIP29_GROUP_METADATA;
 use buzz_core::{StoredEvent, TenantContext};
-use buzz_db::agent_grant::{GrantRole, GrantWrite, RoleGrant};
+use buzz_db::agent_grant::{GrantRefusal, GrantRole, GrantWrite, RoleGrant};
 use buzz_db::Scope;
 use nostr::{Event, PublicKey};
 use uuid::Uuid;
 
-use super::ingest::IngestError;
+use super::ingest::{DeferredNipFi, IngestError};
 use crate::state::AppState;
 
 /// A kind:30181 whose tags are well formed.
@@ -31,25 +31,43 @@ impl GrantTags {
             role: self.role,
             group_channel_id: self.group,
             retires: self.retires.as_ref().map(<[u8; 32]>::as_slice),
+            nip_fi: None,
         }
     }
 }
 
-/// Store a kind:30181, or refuse it with the reason. While grants are
-/// disabled, retirements are still stored and a resend gets its first answer.
+/// Whether a grant requests retirement. Full tag validation still runs at ingest.
+pub(super) fn is_retirement(event: &Event) -> bool {
+    matches!(optional(event, "state"), Ok(Some("retired")))
+}
+
+/// Store a kind:30181 or refuse it. The acceptance switch limits new active
+/// grants. Retirements and exact resends still reach the store.
 pub(super) async fn persist(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     event: &Event,
+    nip_fi: Option<&DeferredNipFi>,
 ) -> Result<(StoredEvent, bool), IngestError> {
     let tags = parse(event, &state.relay_keypair.public_key())?;
     let scope = Scope::Home(tenant.community());
     let write = if tags.retires.is_none() && !state.config.agent_bindings {
         state.db.resent_agent_role_grant(scope, event).await
     } else {
+        let nip_fi = nip_fi
+            .filter(|_| tags.retires.is_none())
+            .map(|fi| fi.admission_context(None))
+            .transpose()?;
         state
             .db
-            .store_agent_role_grant(scope, event, tags.grant())
+            .store_agent_role_grant(
+                scope,
+                event,
+                RoleGrant {
+                    nip_fi,
+                    ..tags.grant()
+                },
+            )
             .await
             .map(Some)
     }
@@ -57,6 +75,9 @@ pub(super) async fn persist(
     match write {
         Some(GrantWrite::Stored(stored)) => Ok((*stored, true)),
         Some(GrantWrite::Duplicate(stored)) => Ok((*stored, false)),
+        Some(GrantWrite::Refused(GrantRefusal::Disconnected)) => Err(IngestError::NipFiDenied(
+            "restricted: authorization denied".into(),
+        )),
         Some(GrantWrite::Refused(refusal)) => Err(rejected(refusal.reason())),
         None => Err(rejected("new agent role grants are disabled on this relay")),
     }

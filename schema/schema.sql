@@ -181,6 +181,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i seeds/backfill_audit.sql
 
 \i tables/public/scheduled_sends.sql
+\i tables/public/agent_grant_admissions.sql
 
 \i tables/public/channel_heads.sql
 \i tables/public/thread_heads.sql

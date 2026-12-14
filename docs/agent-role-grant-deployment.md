@@ -3,20 +3,22 @@
 An agent's recorded owner can delegate the agent's `admin` or `use` role to a
 group with an owner-signed kind `30181` grant
 ([NIP-OA, Delegation](nips/NIP-OA.md#delegation)). The relay stores grants as
-ordinary addressable events, so there is no table or migration.
+ordinary addressable events. It stores verified NIP-FI admission metadata for
+active grants in `agent_grant_admissions`.
 
-The relay enforces one thing for a grant: owners, admins and members (not
-guests or writers) of the roster of the group holding an agent's active `admin` grant can place an `owner_only` agent in
-channels and remove it from channels they belong to
-(`crates/buzz-db/src/store/agent_grant.rs`, `lock_agent_admin_grants`), while
-the grant's owner is still admitted to the community and not banned. The
-relay does not decide who may delegate, and does not enforce `use`; the
-agent's host does.
+Owners, admins and members of the group holding an active `admin` grant may
+add an `owner_only` agent to eligible channels and remove it from channels they
+belong to. The relay checks the grant signer against the agent's recorded
+owner and applies the owner's ban, membership, allowlist and NIP-FI checks.
+The agent's host enforces the `use` role.
 
 Under `BUZZ_REQUIRE_RELAY_MEMBERSHIP`, or in a members-only community, the
-owner is admitted only as a relay member. The relay copies the setting into
-`DbConfig::require_relay_membership`, and every writer connection carries it as
-the `buzz.require_relay_membership` session setting, which the lookup reads.
+owner must be a relay member. Under `BUZZ_PUBKEY_ALLOWLIST`, the owner also
+needs an allowlist entry. A NIP-FI disconnect that fences the admission used to
+publish a grant durably disables that revision for relay placement and
+removal. The owner can publish a new active grant under an eligible admission
+to restore delegation. The NIP-FI maintenance leader records disables and
+retains disconnect records until affected grants have been swept.
 
 ## The switch
 
@@ -29,14 +31,15 @@ While it is off:
   `invalid: kind 30181: new agent role grants are disabled on this relay`.
 - A retirement is still checked and stored. Retirement is the only way to
   revoke a grant; the relay refuses NIP-09 deletions of kind `30181`.
-- Grants stored while it was on keep working until their owner retires them.
-  Turning the flag off stops new delegation; it does not undo existing grants.
+- Grants stored while it was on continue to grant placement while they pass the
+  normal checks.
 
 ## Turn it on
 
-1. Upgrade every serving relay to a release with kind `30181` support. Leave
-   `BUZZ_AGENT_BINDINGS` unset during the rollout. An older release refuses
-   kind `30181` as an unknown kind and never reads grants.
+1. Apply the `agent_grant_admissions` migration and upgrade every serving
+   relay and account or community deletion executor before enabling grant writes. Leave
+   `BUZZ_AGENT_BINDINGS` unset during the rollout. Every process that prunes
+   NIP-FI disconnect records must retain them for fenced grants.
 2. Set `BUZZ_AGENT_BINDINGS=true` on every relay.
 3. Check it: as an agent's owner, grant `admin` to a test group. A roster
    member adds the `owner_only` agent to a channel and removes it. Retire the
@@ -44,9 +47,9 @@ While it is off:
 
 ## Turn it off or roll back
 
-- **Stop new grants:** unset `BUZZ_AGENT_BINDINGS`. Existing grants keep
-  working until owners retire them.
-- **Roll back a release:** an older release ignores stored grants, so admin
-  groups lose placement. The grant events stay, and they take effect again
-  if the relay is upgraded later, unless their owners retire them first.
+- **Stop new grants** by unsetting `BUZZ_AGENT_BINDINGS`. Existing grants
+  continue to follow the normal placement rules.
+- **Roll back** while grant admission rows exist only with upgraded account and
+  community deletion executors and NIP-FI pruners. Those processes must keep
+  handling the rows during the rollback.
 

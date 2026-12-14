@@ -25,6 +25,7 @@ use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgConnection, Row};
 
+use crate::agent_grant::nip_fi_grant_fence_sql;
 use crate::error::{DbError, Result};
 use crate::observability::WriterOperation;
 use crate::Db;
@@ -695,7 +696,7 @@ impl Db {
 
     /// Delete up to `limit` expired rows from `nip_fi_disconnects` whose
     /// `retain_until_secs` has elapsed, that are no longer active, and that no
-    /// longer fence any pending row in `scheduled_sends`.
+    /// longer fence any pending schedule or enabled grant in that mode.
     ///
     /// Sweep-gated retention keeps disconnect rows around `max(L, 60s) + drift`
     /// in steady state while holding them for up to the full 120-day schedule
@@ -746,6 +747,14 @@ impl Db {
                 "s.admitted_at_secs",
                 "s.admitted_at_nanos"
             ),
+            "      ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM agent_grant_admissions a \
+                       JOIN communities c ON c.id = a.community_id \
+                       WHERE NOT a.disabled AND c.deletion_state <> 'tombstone' \
+                         AND (d.mode = 'enforce' OR current_setting('buzz.nip_fi_accept_shadow_disconnects', true) IS NOT DISTINCT FROM 'on') \
+                         AND ",
+            nip_fi_grant_fence_sql!(),
             "      ) \
                  ORDER BY d.retain_until_secs, d.id \
                  LIMIT $3 \
