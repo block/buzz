@@ -1,5 +1,7 @@
 //! Bounded recipient evidence reads. No server read-state or mute authority.
-use crate::{activity::Cursor, observability, Db, DbError, Result};
+use crate::{
+    activity::Cursor, observability, store::personal_read::ELIGIBLE_KINDS, Db, DbError, Result,
+};
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -38,7 +40,7 @@ pub struct EvidencePage {
 const EVIDENCE: &str = "WITH direct AS MATERIALIZED (
     SELECT event_id,event_created_at,channel_id,root_id,received_at,0 AS rank,NULL::text AS audience
     FROM event_mentions WHERE community_id=$1 AND pubkey_hex=$2
-      AND event_kind IN (9,40002) AND channel_id IS NOT NULL AND received_at>$3
+      AND event_kind=ANY($6) AND channel_id IS NOT NULL AND received_at>$3
       AND received_at<=COALESCE($4::timestamptz,'infinity')
       AND ($4::timestamptz IS NULL OR received_at<$4 OR event_id>$5)
     ORDER BY received_at DESC,event_id LIMIT 2000
@@ -116,6 +118,9 @@ impl Db {
             .bind(Utc::now() - chrono::Duration::seconds(i64::from(retention_seconds)))
             .bind(before_at)
             .bind(before_id)
+            // The same message kinds as the direct-mention reader, forum posts
+            // and comments included.
+            .bind(ELIGIBLE_KINDS.to_vec())
             .fetch_all(&mut *tx)
             .await?;
         let scanned = found.len();

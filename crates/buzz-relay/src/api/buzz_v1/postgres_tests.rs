@@ -1355,3 +1355,58 @@ async fn channel_evidence_workflow_owner_is_attribution_unless_also_personally_a
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn channel_evidence_keeps_direct_forum_post_and_comment_mentions() {
+    let mut f = Accessory::new().await;
+    Arc::make_mut(&mut Arc::make_mut(&mut f.state).config).channel_mentions_enabled = true;
+    buzz_db::channel_mentions::set_enabled(true);
+    let forum = f
+        .state
+        .db
+        .create_channel(
+            Scope::Home(f.community),
+            "forum",
+            buzz_db::channel::ChannelType::Forum,
+            buzz_db::channel::ChannelVisibility::Open,
+            None,
+            &f.actor.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let actor = f.actor.public_key().to_hex();
+    let mut ids = Vec::new();
+    for kind in [45001, 45003] {
+        let event = EventBuilder::new(Kind::Custom(kind), format!("forum {kind}"))
+            .tags([
+                Tag::parse(["h", &forum.to_string()]).unwrap(),
+                Tag::parse(["p", &actor]).unwrap(),
+            ])
+            .sign_with_keys(&f.other)
+            .unwrap();
+        let db = &f.state.db;
+        db.insert_event(Scope::Channel(f.community, forum), &event)
+            .await
+            .unwrap();
+        db.insert_mentions(Scope::Channel(f.community, forum), &event)
+            .await
+            .unwrap();
+        ids.push(event.id.to_hex());
+    }
+    let page = f
+        .get("/buzz/v1/me/mentions?include_channel_mentions=true")
+        .await;
+    for id in &ids {
+        let row = page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| &row["id"] == id)
+            .unwrap_or_else(|| panic!("missing forum mention {id}: {page}"));
+        assert_eq!(row["mention_kind"], "direct");
+        assert_eq!(row["channel_id"], forum.to_string());
+    }
+}
