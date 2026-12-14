@@ -56,10 +56,10 @@ is the list.
 ## Scope
 
 A membership authority can be named on a stream, forum or group channel.
-DMs, solo chats and system channels can't have one. Roles are the five Buzz
-already uses: `owner`, `admin`, `member`, `guest` and `bot`. The usual
-limits by channel type (a group stays people-only) are part of the contract
-the authority SHOULD keep (see [What the authority
+DMs, solo chats and system channels can't have one. Roles are the six Buzz
+already uses: `owner`, `admin`, `member`, `guest`, `bot` and `writer`. The
+usual limits by channel type (a group stays people-only) are part of the
+contract the authority SHOULD keep (see [What the authority
 promises](#what-the-authority-promises)).
 
 ## Naming the authority
@@ -116,9 +116,9 @@ one for this channel.
     ["P", "<creator pubkey>"],
     ["community", "<community UUID>"],
     ["valid_until", "1770076400"],
-    ["p", "<member pubkey>", "owner"],
-    ["p", "<member pubkey>", "admin"],
-    ["p", "<member pubkey>", "member"]
+    ["p", "<member pubkey>", "", "owner"],
+    ["p", "<member pubkey>", "", "admin"],
+    ["p", "<member pubkey>", "", "member"]
   ]
 }
 ```
@@ -135,8 +135,10 @@ one for this channel.
   takes it from its own configuration.
 - `valid_until` is how long a reader outside the relay may rely on the list
   (see [Freshness](#freshness)).
-- Each `p` tag is one member, with a required role, following NIP-29's
-  convention of putting roles after the pubkey. A key appears at most once.
+- Each `p` tag is one member: `["p", <pubkey>, "", <role>]`. The third
+  slot is NIP-01's relay hint and stays empty; the role comes fourth. That's
+  the shape Buzz's relay-signed kind:39002 already uses, so a kind:39002
+  reads the same whoever signed it. A key appears at most once.
   Roles come only from the list, never from channel settings like
   `join_role`, so every reader gets the same answer from the same bytes.
 - The list names at least one `owner`. Owners and admins keep their usual
@@ -273,6 +275,9 @@ A request stays pending until the authority decides it (kind:9023) or the
 requester withdraws it with a NIP-09 kind:5. Nobody else can remove one:
 the relay refuses a kind:9005 that targets a pending request. The relay
 keeps a request, and its decision, for as long as it keeps the channel.
+Deleting an account doesn't edit the list either: the deleted key stays on
+it until the authority publishes one without it, and it can't connect in
+the meantime.
 
 The authority can also change the list without any request.
 
@@ -287,20 +292,22 @@ The authority can also change the list without any request.
     ["h", "<channel id>"],
     ["e", "<request event id>", "", "request"],
     ["e", "<list event id>", "", "list"],
-    ["p", "<target pubkey>", "approved"],
-    ["p", "<target pubkey>", "declined"]
+    ["p", "<target pubkey>", "", "approved"],
+    ["p", "<target pubkey>", "", "declined"]
   ]
 }
 ```
 
 - The `request` `e` names one pending request.
-- There's one `p` for each target, each `approved` or `declined`. For a
-  kind:9021 or kind:9022 the target is the request's author. For a
-  kind:9000 or kind:9001, the targets are the people it names. A decision
-  settles the whole request.
+- There's one `p` for each target, with an empty relay hint and then
+  `approved` or `declined`. For a kind:9021 or kind:9022 the target is the
+  request's author. For a kind:9000 or kind:9001, the targets are the
+  people it names. A decision settles the whole request.
 - The `list` `e` names the list that carries the approved changes. It's
   required when anything is approved, and omitted when everything is
   declined.
+- The reason is allowed in a group too. A group otherwise takes no event
+  with content, but a decision is the authority's answer, not a post.
 
 A relay MUST reject a kind:9023 that isn't signed by the channel's
 authority, whose `request` doesn't name a pending request in the channel,
@@ -378,9 +385,9 @@ kind:39002 it sees like this:
    exactly one `t` whose value is `stream`, `forum` or `group`, exactly one
    `P` holding a 64-character lowercase hex key, at most one `valid_until`
    holding a decimal integer,
-   and `p` tags each with a 64-character lowercase hex key and one of the
-   five roles, no key twice, and at least one `owner`. A malformed list
-   doesn't count toward `H`.
+   and `p` tags each with exactly four elements (a 64-character lowercase
+   hex key, an empty relay hint, and one of the six roles), no key twice,
+   and at least one `owner`. A malformed list doesn't count toward `H`.
 2. **Lists from the future wait.** A list more than 10 minutes ahead of the
    reader's clock is set aside and checked again later.
 3. **Older lists are ignored.** A list that isn't newer than `H` by NIP-01's
@@ -415,6 +422,7 @@ A list the relay never saw, or rejected, can still be `H`.
 | 9 | nothing | list from `A` with a role `superuser` | ignored (malformed) |
 | 9a | nothing | list from `A` with a bare `["t"]` or two `P` tags | ignored (malformed) |
 | 9b | knows the type is `group` | list from `A` with `t` = `stream` | ignored (malformed) |
+| 9c | nothing | list from `A` with a `p` tag `["p", <key>, "member"]` (no relay hint) | ignored (malformed) |
 | 10 | nothing | list from `A` at T+3600 | set aside until within 10 minutes |
 | 11 | nothing | list from `A`, no `valid_until` | becomes `H`, grants nothing |
 | 12 | `H` with `valid_until` T−1 | nothing newer | grants nothing |
