@@ -337,6 +337,14 @@ pub struct Config {
     /// indexer keeps the index up to date; searches still use Postgres.
     pub opensearch: Option<buzz_search::opensearch::OpenSearchConfig>,
 
+    /// Start even when the active search index generation has a mapping
+    /// version this build does not support
+    /// (`BUZZ_OPENSEARCH_ALLOW_UNSUPPORTED_ACTIVE_MAPPING`, default `false`).
+    /// Off, such a relay refuses to start; on, it logs a warning and starts,
+    /// and its searches through OpenSearch and indexing fail until the index
+    /// is replaced. For emergency rollbacks only.
+    pub opensearch_allow_unsupported_active_mapping: bool,
+
     /// Search indexer workers on the lease-holding instance
     /// (`BUZZ_SEARCH_INDEXER_WORKERS`, 1 to 32, default 1): how many bulk
     /// requests, each holding a database connection, it keeps in flight.
@@ -1173,6 +1181,8 @@ impl Config {
             optional_utf8_env("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL")?,
         )
         .map_err(ConfigError::InvalidValue)?;
+        let opensearch_allow_unsupported_active_mapping =
+            parse_bool("BUZZ_OPENSEARCH_ALLOW_UNSUPPORTED_ACTIVE_MAPPING", false)?;
         let search_indexer_workers =
             parse_search_indexer_workers(optional_utf8_env("BUZZ_SEARCH_INDEXER_WORKERS")?)
                 .map_err(ConfigError::InvalidValue)?;
@@ -1735,6 +1745,7 @@ impl Config {
             operator_listener_delivery_urls,
             storage_usage_delivery_url,
             opensearch,
+            opensearch_allow_unsupported_active_mapping,
             search_indexer_workers,
             allow_nip_oa_auth,
             klipy,

@@ -20,6 +20,7 @@ use buzz_db::{search_outbox, Db, Scope};
 use buzz_search::generations::{self, GenerationError, Retired};
 use buzz_search::indexer::{Indexer, UNAVAILABLE_GAUGE};
 use buzz_search::opensearch::{IndexSettings, OpenSearchConfig, SearchIndex, MAPPING_VERSION};
+use buzz_search::target::{check_active_mapping_at_startup, StartupCheckError};
 use buzz_search::SearchService;
 use nostr::Keys;
 use opensearch::indices::{IndicesCreateParts, IndicesGetSettingsParts};
@@ -134,7 +135,8 @@ async fn wait_for_generation(
 
 /// An unsupported active index: the indexer adopts an index of a mapping
 /// version it does not support but never writes it, searches refuse it, it
-/// reports the index unavailable, and a blue/green `start` refuses it. The
+/// reports the index unavailable, a blue/green `start` refuses it, and a
+/// relay refuses to start on it unless the override is set. The
 /// operator replaces it with a generation of this version, which the indexer
 /// creates and backfills, then retires the old one; only a replaced
 /// generation can be retired.
@@ -184,6 +186,10 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
         .await
         .expect("insert");
     }
+    // A relay starts while no generation is recorded.
+    check_active_mapping_at_startup(&db.search_index_store(), false)
+        .await
+        .expect("no generation recorded");
     let indexer = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
             .with_new_index_settle(Duration::ZERO)
@@ -212,6 +218,17 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
         matches!(&refused, GenerationError::Refused(message) if message.contains("mapping version")),
         "{refused}"
     );
+    // A relay refuses to start on it, unless the override is set.
+    let refused = check_active_mapping_at_startup(&db.search_index_store(), false)
+        .await
+        .expect_err("a relay does not start on an unsupported active index");
+    assert!(
+        matches!(&refused, StartupCheckError::UnsupportedActive(message) if message.contains(&unsupported_index)),
+        "{refused}"
+    );
+    check_active_mapping_at_startup(&db.search_index_store(), true)
+        .await
+        .expect("the override starts the relay");
 
     // The active generation cannot be retired.
     let refused = generations::retire(&db, &index, 1)
@@ -302,6 +319,10 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
         generation_states(&db).await,
         vec![(1, "retiring".into()), (2, "active".into())]
     );
+    // Only the active generation decides whether a relay starts.
+    check_active_mapping_at_startup(&db.search_index_store(), false)
+        .await
+        .expect("a retiring unsupported generation does not block startup");
 
     // Retiring the old one deletes its index, then marks it, even with its
     // write alias moved to another index. Community deletion then checks
