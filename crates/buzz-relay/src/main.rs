@@ -689,6 +689,14 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!("search outbox: {e}"))?;
             info!(url = %opensearch.url, "search outbox enabled");
+            // Exiting here halts a rolling update on its first new pod while
+            // the old pods keep serving the active index.
+            buzz_search::target::check_active_mapping_at_startup(&db.search_index_store())
+                .await
+                .map_err(|e| {
+                    error!("Search index startup check failed: {e}");
+                    anyhow::anyhow!("search index startup check: {e}")
+                })?;
             Some(index)
         }
         None => None,
