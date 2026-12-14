@@ -136,6 +136,10 @@ pub async fn create_channel(
         return Err(DbError::InvalidData("channel name is required".into()));
     }
 
+    // Channel ids stay UUIDv4, not `buzz_core::new_row_id()`: push leases
+    // accept only v4 `#h` values (`h_grammar` in nip11.rs, see
+    // docs/buzz-push.md), so a v7 channel id would stop its members' leases
+    // from renewing.
     let id = Uuid::new_v4();
 
     let mut tx = crate::begin_community_write_transaction(
