@@ -786,6 +786,9 @@ pub async fn execute_kick_with_marker(
     // order holds.
     crate::channel_members::acquire_channel_membership_lock(tx.conn(), community_id, channel_id)
         .await?;
+    // A moderation kick never changes who is in a channel with a membership
+    // authority, and is not turned into a ban: the action fails.
+    crate::channel_members::refuse_authority_channel(tx.conn(), community_id, channel_id).await?;
 
     // scope-lint: roster: a kick removes any active member, writers included
     let kick = sqlx::query(
@@ -1753,6 +1756,7 @@ pub async fn deploy_kick_member(
     // commits before the removal.
     crate::channel_members::acquire_channel_membership_lock(tx.conn(), community_id, channel_id)
         .await?;
+    crate::channel_members::refuse_authority_channel(tx.conn(), community_id, channel_id).await?;
     // Use a direct UPDATE to avoid the tenant ownership check in channel::remove_member.
     // This is the deployment-authority primitive: no actor role check.
     // scope-lint: roster: a kick removes any active member, writers included

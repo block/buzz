@@ -203,6 +203,36 @@ pub(crate) async fn guard_channel_roster_event(
     Ok(())
 }
 
+/// The refusal every membership writer returns for a channel that names a
+/// membership authority (NIP-MA): only the authority's own list changes who
+/// is in it.
+fn authority_refusal() -> DbError {
+    DbError::AccessDenied(buzz_core::membership_authority::MEMBERSHIP_SET_BY_AUTHORITY.to_owned())
+}
+
+/// Refuses, with [`DbError::AccessDenied`], a membership write to a channel
+/// that names a membership authority. Called by every writer of
+/// `channel_members` that does not already hold the channel row, on its own
+/// transaction and under the membership lock, so the answer holds for the
+/// write. A missing channel passes: each writer already handles it.
+pub(crate) async fn refuse_authority_channel(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+) -> Result<()> {
+    let sealed: Option<bool> = sqlx::query_scalar(
+        "SELECT membership_authority IS NOT NULL FROM channels WHERE community_id = $1 AND id = $2",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .fetch_optional(conn)
+    .await?;
+    if sealed == Some(true) {
+        return Err(authority_refusal());
+    }
+    Ok(())
+}
+
 // ── Transaction-level membership helpers (for commit_participant_join) ────────
 
 /// Proof that a caller-owned transaction holds the membership locks of a set
@@ -257,6 +287,7 @@ impl ChannelMembershipLocks<'_> {
         let community_id = self.tx.community();
         crate::store::reference_check::require_channel(self.tx.conn(), community_id, channel_id)
             .await?;
+        refuse_authority_channel(self.tx.conn(), community_id, channel_id).await?;
         sqlx::query(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
@@ -1079,6 +1110,11 @@ async fn put_members_on(
     let private = channel.visibility == "private";
     let join_role = buzz_core::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
     let admin_adds = channel.admin_adds;
+    // Only the authority's own list changes who is in such a channel: every
+    // target is refused and nothing is written.
+    if channel.membership_authority.is_some() {
+        return Ok(targets.iter().map(|_| Err(authority_refusal())).collect());
+    }
 
     // Active roles of everyone the decisions read: the targets and the actor.
     let mut involved: Vec<Vec<u8>> = targets.iter().map(|t| t.pubkey.to_vec()).collect();
@@ -1373,6 +1409,7 @@ async fn remove_member_on(
     actor_may_remove_target: bool,
 ) -> Result<()> {
     let community_id = tx.community();
+    refuse_authority_channel(tx.conn(), community_id, channel_id).await?;
     let is_self_remove = pubkey == actor_pubkey;
     let target_role = get_active_role_tx(tx.conn(), community_id, channel_id, pubkey).await?;
     if !is_self_remove {
@@ -2929,6 +2966,9 @@ impl Db {
         if channel.channel_type != "stream"
             || channel.visibility != "private"
             || !channel.labels.iter().any(|label| label == "buzz.solo")
+            // A label alone makes no channel a Solo chat: one with a
+            // membership authority never changes members by any other route.
+            || channel.membership_authority.is_some()
         {
             return Err(denied("channel is not a Solo chat"));
         }
