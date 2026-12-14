@@ -42,7 +42,6 @@ use crate::access::{auth_error_code, AccessSlot, AuthMethod, AuthReason, AuthRes
 use axum::http::{header, HeaderMap, Method, Uri};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use buzz_db::Scope;
 
 use super::error::ApiError;
 use crate::config::{AdminAuth, AdminConfig};
@@ -448,7 +447,8 @@ async fn lookup_explicit_principal(
 
     let row = state
         .db
-        .get_relay_operator(Scope::Fleet, &pubkey)
+        .control_plane()
+        .get_relay_operator(&pubkey)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "relay_operators DB lookup failed");

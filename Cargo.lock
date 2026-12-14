@@ -1540,6 +1540,7 @@ dependencies = [
  "buzz-core",
  "buzz-datastore-tracing",
  "buzz-migration-lint",
+ "buzz-scope-lint",
  "chrono",
  "futures-util",
  "hex",
@@ -1625,8 +1626,10 @@ dependencies = [
  "image",
  "imagesize",
  "infer",
+ "libwebp-sys",
  "mp4",
  "nostr 0.44.7",
+ "png",
  "quick-xml 0.38.4",
  "rust-s3",
  "serde",
@@ -1663,6 +1666,23 @@ dependencies = [
 [[package]]
 name = "buzz-migration-lint"
 version = "0.1.0"
+
+[[package]]
+name = "buzz-outbox"
+version = "0.1.0"
+dependencies = [
+ "buzz-core",
+ "buzz-db",
+ "chrono",
+ "futures-util",
+ "metrics",
+ "metrics-util",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "buzz-pair-relay"
@@ -1797,6 +1817,7 @@ dependencies = [
  "buzz-feature-flags",
  "buzz-git-gate",
  "buzz-media",
+ "buzz-outbox",
  "buzz-pubsub",
  "buzz-relay-mesh",
  "buzz-sdk",
@@ -1993,6 +2014,7 @@ dependencies = [
  "base64 0.22.1",
  "buzz-core",
  "buzz-sdk",
+ "buzz-webhook-gateway",
  "buzz-ws-client",
  "cel",
  "chrono",
@@ -3345,9 +3367,9 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -10816,7 +10838,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

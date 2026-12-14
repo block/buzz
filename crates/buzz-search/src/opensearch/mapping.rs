@@ -1,7 +1,7 @@
 //! The document shape of each mapping version this build supports.
 //!
 //! A [`Mapping`] owns everything that depends on how an index of one version
-//! stores a message: its settings and field mapping, a document's source, the
+//! stores a message: its analysis settings and field mapping, a document's source, the
 //! query a search sends and how a hit is read back. A [`super::SearchIndex`]
 //! aimed at a generation dispatches on that generation's version, so one
 //! relay can write a `building` generation of the newest version while it
@@ -30,7 +30,8 @@ use crate::{AuthorKind, ChannelScope, SearchError, SearchHit, SearchQuery, Searc
 /// The version number of the mapping only tests can select. It is far above
 /// any real version so it never collides with one; it says nothing about
 /// age. New generations are always built at [`MAPPING_VERSION`], so tests
-/// record a generation of this version by hand as the older (`N-1`) one.
+/// record a generation of this version by hand as an older one whose shape
+/// differs from the newest in every field a search reads.
 #[cfg(feature = "test-support")]
 pub const TEST_MAPPING_VERSION: i32 = 1_000;
 
@@ -38,6 +39,7 @@ pub const TEST_MAPPING_VERSION: i32 = 1_000;
 /// the newest, is the one new generations are built at.
 pub const SUPPORTED_MAPPING_VERSIONS: &[i32] = &[
     MAPPING_VERSION as i32,
+    4,
     #[cfg(feature = "test-support")]
     TEST_MAPPING_VERSION,
 ];
@@ -60,8 +62,13 @@ pub(crate) fn supported_versions_text() -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mapping {
     /// Version 4: word parts, accent folding, stems and recency (see
-    /// [`relevance`]), without the `content.prefix` subfield.
+    /// [`relevance`]), without the `content.prefix` subfield. The message
+    /// text is indexed but left out of `_source`.
     V4,
+    /// Version 5: version 4, keeping the message text in `_source` so an
+    /// index can be copied (`_reindex`) or updated in place
+    /// (`_update_by_query`) from its own documents.
+    V5,
     /// A test-only shape: renamed fields, plain standard analysis and a
     /// plain match query, so tests can tell each index got its own shape.
     #[cfg(feature = "test-support")]
@@ -77,12 +84,13 @@ pub(crate) struct SearchRequest {
     pub age_at: Option<i64>,
 }
 
-const _: () = assert!(MAPPING_VERSION == 4, "add the new version to `Mapping`");
+const _: () = assert!(MAPPING_VERSION == 5, "add the new version to `Mapping`");
 
 impl Mapping {
     /// The mapping of `version`, if this build supports it.
     pub(crate) fn of(version: i32) -> Option<Self> {
         match version {
+            5 => Some(Self::V5),
             4 => Some(Self::V4),
             #[cfg(feature = "test-support")]
             TEST_MAPPING_VERSION => Some(Self::Test),
@@ -90,21 +98,19 @@ impl Mapping {
         }
     }
 
-    /// Settings, mapping and aliases of a new index.
+    /// Analysis settings, mapping and aliases of a new index: what is the
+    /// same in every environment. The per-environment `settings.index`
+    /// (shards, replicas, refresh interval) is added when the index is
+    /// created, from [`super::IndexSettings`].
     pub(crate) fn index_definition(self, aliases: &[&str]) -> Value {
         let aliases: serde_json::Map<String, Value> = aliases
             .iter()
             .map(|alias| ((*alias).to_string(), json!({})))
             .collect();
         let (settings, mappings) = match self {
-            Self::V4 => (
-                json!({
-                    "index": { "refresh_interval": "30s" },
-                    "analysis": relevance::analysis()
-                }),
-                json!({
+            Self::V4 | Self::V5 => {
+                let mut mappings = json!({
                     "dynamic": "strict",
-                    "_source": { "excludes": ["content"] },
                     "properties": {
                         "community": { "type": "keyword" },
                         "event_id": { "type": "keyword" },
@@ -119,11 +125,17 @@ impl Mapping {
                         "created_at": { "type": "date", "format": "epoch_second" },
                         "content": relevance::content_mapping()
                     }
-                }),
-            ),
+                });
+                // The only difference between the two: version 4 leaves the
+                // message text out of the stored source, version 5 keeps it.
+                if self == Self::V4 {
+                    mappings["_source"] = json!({ "excludes": ["content"] });
+                }
+                (json!({ "analysis": relevance::analysis() }), mappings)
+            }
             #[cfg(feature = "test-support")]
             Self::Test => (
-                json!({ "index": { "refresh_interval": "30s" } }),
+                json!({}),
                 json!({
                     "dynamic": "strict",
                     "_source": { "excludes": ["body"] },
@@ -150,7 +162,7 @@ impl Mapping {
         document: &SearchDocument,
     ) -> Value {
         match self {
-            Self::V4 => json!({
+            Self::V4 | Self::V5 => json!({
                 "community": community.as_uuid().to_string(),
                 "event_id": hex::encode(document.event_id),
                 "kind": document.kind,
@@ -193,7 +205,7 @@ impl Mapping {
     ) -> Option<SearchRequest> {
         let relevance = query.sort == SearchSort::Relevance;
         match self {
-            Self::V4 => {
+            Self::V4 | Self::V5 => {
                 let text = relevance::text_query(text, query.mode, relevance)?;
                 // Every relevance search stops at the rescore window so all
                 // relevance queries share the same depth and rescored pages
@@ -239,7 +251,7 @@ impl Mapping {
     /// One hit of a search this mapping built.
     pub(crate) fn parse_hit(self, hit: &Value) -> Result<SearchHit, SearchError> {
         let fields = match self {
-            Self::V4 => &V4_FIELDS,
+            Self::V4 | Self::V5 => &V4_FIELDS,
             #[cfg(feature = "test-support")]
             Self::Test => &TEST_FIELDS,
         };
@@ -332,7 +344,7 @@ fn filters(query: &SearchQuery, fields: &Fields) -> Vec<Value> {
     filter
 }
 
-/// The request body of a version 4 search: `text` decides what matches and
+/// The request body of a version 4 or 5 search: `text` decides what matches and
 /// its Q. Relevance order multiplies Q by the age factor when `age_at` is
 /// `Some` (omitted when `since` or `until` is set); newest order is by time
 /// alone.
@@ -350,6 +362,7 @@ fn v4_search_body(
         // No hit count: counting would visit every match.
         "track_total_hits": false,
         "timeout": format!("{}ms", timeout.as_millis()),
+        // Only what a hit needs: never `content`, which version 5 stores.
         "_source": ["event_id", "kind", "author", "channel", "created_at"],
         "query": { "bool": { "filter": filters(query, &V4_FIELDS), "must": [text.matched.clone()] } },
     });
@@ -387,7 +400,10 @@ mod tests {
         for version in SUPPORTED_MAPPING_VERSIONS {
             assert!(supports_mapping_version(*version), "{version}");
         }
-        assert!(!supports_mapping_version(MAPPING_VERSION as i32 - 1));
+        // The version before the newest stays supported for one release, so
+        // a blue/green rebuild can move off it.
+        assert!(supports_mapping_version(MAPPING_VERSION as i32 - 1));
+        assert!(!supports_mapping_version(MAPPING_VERSION as i32 - 2));
         assert!(!supports_mapping_version(MAPPING_VERSION as i32 + 1));
     }
 }

@@ -818,10 +818,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Data backfill definitions (docs/data-backfills.md), shared by the
     // worker and the operator API. A duplicate stable ID fails startup.
     app_state.backfills = Arc::new(
-        buzz_relay::backfill::Catalog::new(
-            buzz_relay::backfill::registrations(),
-            opt_in_flag(std::env::var("BUZZ_AUTOMATIC_BACKFILLS").ok().as_deref()),
-        )
+        buzz_relay::backfill::registrations(opt_in_flag(
+            std::env::var("BUZZ_EXAMPLE_BACKFILL").ok().as_deref(),
+        ))
+        .and_then(|registrations| {
+            buzz_relay::backfill::Catalog::new(
+                registrations,
+                opt_in_flag(std::env::var("BUZZ_AUTOMATIC_BACKFILLS").ok().as_deref()),
+            )
+        })
         .map_err(|e| {
             error!("Backfill startup failed: {e:#}");
             anyhow::anyhow!("Backfill startup failed: {e:#}")
@@ -1265,16 +1270,40 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         tokio::spawn(sample_search_outbox(pool.search_outbox_store(), leading));
     }
 
-    // Admin outbox delivery worker — drives `relay_admin_outbox` rows.
-    // Uses DB-level leases (held_by / lease_expires_at) so multiple pods can
-    // run the worker concurrently without double-delivery.
-    {
-        let outbox_state = Arc::clone(&state);
+    // Outbox workers share one stop signal and one drain deadline: shutdown
+    // cancels `outbox_shutdown` however `serve` ends, then joins every handle
+    // in `outbox_workers` by one deadline. A worker added later pushes its
+    // handle here and is stopped and joined with the rest.
+    let outbox_shutdown = CancellationToken::new();
+    let mut outbox_workers: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
+
+    // Admin delivery worker: drives the generic outbox items that finalizing an
+    // enforcement queues (tombstones and notices). Items are leased in the
+    // database, so any number of pods may run it. Delivery is at least once:
+    // a delivery stores each event once (the same id on every retry), but a
+    // worker that stores and publishes and then loses its finish write is
+    // retried, and the retry publishes again, so live fan-out and DM dispatch
+    // are retryable and clients dedupe by event id. On shutdown the items it
+    // has not started are released without spending an attempt.
+    outbox_workers.push((
+        "admin outbox worker",
         tokio::spawn(
-            async move { buzz_relay::handlers::admin_outbox_worker::run(outbox_state).await },
-        );
-        info!("Admin outbox delivery worker started");
-    }
+            buzz_relay::handlers::admin_outbox_worker::worker(&state).run(outbox_shutdown.clone()),
+        ),
+    ));
+    info!("Admin outbox delivery worker started");
+
+    // Relays that predate the generic outbox queued deliveries in
+    // `relay_admin_outbox`, and may still do so during a rolling deploy. Drain
+    // what is left there until a later release drops the table.
+    outbox_workers.push((
+        "legacy admin outbox drain",
+        tokio::spawn(buzz_relay::handlers::admin_outbox_worker::run_legacy_drain(
+            Arc::clone(&state),
+            outbox_shutdown.clone(),
+        )),
+    ));
+    info!("Legacy admin outbox drain started");
 
     // Action recovery worker: re-drives stranded relay_admin_actions rows whose
     // action lease expired before the enforcement state machine completed.
@@ -1289,13 +1318,21 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("Admin action recovery worker started");
     }
 
-    // NIP-ER reminder scheduler — polls for due reminders and publishes them
-    // to Redis pub/sub for cross-pod fan-out. Each pod's existing
-    // subscribe_local consumer picks them up and applies the author-only gate.
-    // Mirrors the channel reaper pattern. Cross-pod dedup via `delivered_at`
-    // column: only the pod that wins the atomic claim publishes.
+    // NIP-ER due items: each stored reminder queued a `reminder.due` outbox item,
+    // and the worker is the only code that claims and publishes a reminder. The
+    // scan below queues an item for the pending reminders stored before relays
+    // queued them, which it finds with a cursor so rows that stay undelivered
+    // cannot fill every batch. It stays until those are backfilled.
+    outbox_workers.push((
+        "reminder worker",
+        tokio::spawn(buzz_relay::handlers::reminder_delivery::run_worker(
+            Arc::clone(&state),
+            outbox_shutdown.clone(),
+        )),
+    ));
     {
         let scheduler_state = Arc::clone(&state);
+        let scheduler_shutdown = outbox_shutdown.clone();
         let scheduler_interval_secs: u64 = std::env::var("SPROUT_REMINDER_SCHEDULER_INTERVAL_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1304,113 +1341,36 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(100);
-        tokio::spawn(async move {
-            info!(
-                interval_secs = scheduler_interval_secs,
-                batch_limit = scheduler_batch_limit,
-                "NIP-ER reminder scheduler started"
-            );
-            // The scheduler is a background sweep with no inbound connection,
-            // so it cannot use a request Host header as tenant provenance. Each
-            // DueReminder row carries `(community_id, host)` from the DB row's
-            // community join (mirroring the ephemeral-channel reaper); publish
-            // each reminder to that row's community-global topic.
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(scheduler_interval_secs)).await;
-
-                let now_secs = chrono::Utc::now().timestamp();
-                let due = match scheduler_state
-                    .db
-                    .query_due_reminders(Scope::Fleet, now_secs, scheduler_batch_limit)
+        outbox_workers.push((
+            "reminder scan",
+            tokio::spawn(async move {
+                info!(
+                    interval_secs = scheduler_interval_secs,
+                    batch_limit = scheduler_batch_limit,
+                    "NIP-ER reminder scan started"
+                );
+                let mut cursor = None;
+                loop {
+                    tokio::select! {
+                        () = scheduler_shutdown.cancelled() => break,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(
+                            scheduler_interval_secs,
+                        )) => {}
+                    }
+                    match buzz_relay::handlers::reminder_delivery::scan_pass(
+                        &scheduler_state,
+                        chrono::Utc::now().timestamp(),
+                        scheduler_batch_limit,
+                        cursor.as_ref(),
+                    )
                     .await
-                {
-                    Ok(reminders) => reminders,
-                    Err(e) => {
-                        error!("Reminder scheduler tick failed: {e}");
-                        continue;
-                    }
-                };
-
-                if due.is_empty() {
-                    continue;
-                }
-
-                info!(count = due.len(), "Reminder scheduler: due reminders found");
-
-                for reminder in due {
-                    // Claim before side effect (§5c: claim-before-publish). A
-                    // unique per-attempt stamp lets a failed publish roll back
-                    // exactly this pod's claim via compare-and-clear, without a
-                    // racing pod's later claim being clobbered. `delivered_at`
-                    // is only ever read as a NULL/non-NULL sentinel (the
-                    // due-reminder query guard and the partial index), never as
-                    // a wall-clock value, so an opaque stamp is safe to store.
-                    let reminder_tenant = buzz_core::tenant::TenantContext::resolved(
-                        reminder.community_id,
-                        reminder.host.clone(),
-                    );
-                    let delivery_stamp = chrono::Utc::now()
-                        .timestamp_nanos_opt()
-                        .unwrap_or_else(|| chrono::Utc::now().timestamp())
-                        ^ rand::random::<i64>();
-
-                    match scheduler_state
-                        .db
-                        .claim_due_reminder_with_stamp(
-                            Scope::channel_or_home(reminder.community_id, reminder.channel_id),
-                            &reminder.id,
-                            reminder.created_at,
-                            delivery_stamp,
-                        )
-                        .await
                     {
-                        Ok(true) => {}         // We won the claim — proceed to publish.
-                        Ok(false) => continue, // Another pod claimed it; no side effect here.
-                        Err(e) => {
-                            warn!(
-                                event_id = hex::encode(&reminder.id),
-                                "Reminder scheduler: claim failed, skipping publish: {e}"
-                            );
-                            continue;
-                        }
-                    }
-
-                    // Publish the single side effect. On failure, release our
-                    // claim so the next tick (this pod or another) can retry —
-                    // the stamp guard ensures we only clear our own claim.
-                    if let Err(e) = scheduler_state
-                        .pubsub
-                        .publish_event(
-                            &reminder_tenant,
-                            buzz_pubsub::EventTopic::Global,
-                            &reminder_to_event(&reminder),
-                        )
-                        .await
-                    {
-                        error!(
-                            event_id = hex::encode(&reminder.id),
-                            "Reminder scheduler: Redis publish failed after claim, releasing: {e}"
-                        );
-                        if let Err(release_err) = scheduler_state
-                            .db
-                            .release_due_reminder(
-                                Scope::channel_or_home(reminder.community_id, reminder.channel_id),
-                                &reminder.id,
-                                reminder.created_at,
-                                delivery_stamp,
-                            )
-                            .await
-                        {
-                            warn!(
-                                event_id = hex::encode(&reminder.id),
-                                "Reminder scheduler: release after failed publish errored \
-                                 (reminder stays claimed, will not retry): {release_err}"
-                            );
-                        }
+                        Ok(next) => cursor = next,
+                        Err(e) => error!("Reminder scan pass failed: {e}"),
                     }
                 }
-            }
-        });
+            }),
+        ));
     }
 
     // NIP-SL: release due schedules and publish cancellation statuses only when
@@ -1688,7 +1648,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
-    serve(
+    // Whatever ends `serve`, an error included, the workers stop and drain
+    // below; its result is returned last.
+    let served = serve(
         router,
         health_router,
         Arc::clone(&state),
@@ -1696,7 +1658,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         jwks_refresh_handle,
         backfill_cancel.clone(),
     )
-    .await?;
+    .await;
+    outbox_shutdown.cancel();
+    let outbox_drain_deadline = tokio::time::Instant::now() + OUTBOX_DRAIN_TIMEOUT;
     state.push_cancel.cancel();
     state.scheduled_release_cancel.cancel();
     state.db.cancel_push_enqueue();
@@ -1708,6 +1672,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             }
         }
     }
+    // Each worker releases the items it has not started and finishes the rest
+    // before their leases end. Join them all by the one deadline; a worker
+    // still running at it is aborted, and its leases expire on their own.
+    join_workers(outbox_workers, outbox_drain_deadline).await;
     if let Some(handle) = scheduled_release_worker {
         match tokio::time::timeout(std::time::Duration::from_secs(10), handle).await {
             Ok(Ok(())) => {}
@@ -1755,7 +1723,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         }
     }
 
-    Ok(())
+    served
 }
 
 /// Cadence state after a failed JWKS refresh (no live snapshot exists).
@@ -2554,19 +2522,31 @@ async fn shutdown_signal() {
         tokio::signal::ctrl_c().await.ok();
     }
 }
-/// Reconstruct a `nostr::Event` from a [`DueReminder`] row for Redis pub/sub.
-fn reminder_to_event(reminder: &buzz_db::event::DueReminder) -> nostr::Event {
-    let event_json = serde_json::json!({
-        "id": hex::encode(&reminder.id),
-        "pubkey": hex::encode(&reminder.pubkey),
-        "created_at": reminder.created_at.timestamp(),
-        "kind": reminder.kind as u16,
-        "tags": reminder.tags,
-        "content": reminder.content,
-        "sig": hex::encode(&reminder.sig),
-    });
 
-    serde_json::from_value(event_json).expect("valid event JSON from DB row")
+/// How long shutdown waits for the outbox workers to stop.
+const OUTBOX_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Join `workers` by `deadline`. A worker that has not stopped by then is
+/// aborted rather than detached, so it cannot keep claiming work.
+async fn join_workers(
+    workers: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+    deadline: tokio::time::Instant,
+) {
+    for (name, mut handle) in workers {
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, worker = name, "worker failed during shutdown")
+            }
+            Err(_) => {
+                handle.abort();
+                tracing::warn!(
+                    worker = name,
+                    "worker still running at the shutdown deadline, aborted"
+                );
+            }
+        }
+    }
 }
 
 /// Return the usage poll interval, with a floor that prevents a busy loop.
@@ -2709,16 +2689,54 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        counted_partition_audit, idle_timeout_secs, jwks_next_retry_after_failed_refresh,
-        nip_fi_jwks_refresh_loop, opt_in_flag, refresh_legacy_active_gauge_recency,
-        relay_keypair_from_config, run_jwks_refresh_supervisor, run_periodic_until_cancelled,
-        startup_partition_audit, PartitionAuditSchedule,
+        counted_partition_audit, idle_timeout_secs, join_workers,
+        jwks_next_retry_after_failed_refresh, nip_fi_jwks_refresh_loop, opt_in_flag,
+        refresh_legacy_active_gauge_recency, relay_keypair_from_config,
+        run_jwks_refresh_supervisor, run_periodic_until_cancelled, startup_partition_audit,
+        PartitionAuditSchedule,
     };
     use metrics::GaugeFn;
     use metrics_util::{
         debugging::DebugValue,
         registry::{GenerationalAtomicStorage, Registry},
     };
+
+    /// Workers that watch one shared token stop when it is cancelled and are
+    /// joined within the deadline. A worker that ignores it is aborted at the
+    /// deadline rather than detached, and joining the others is not held up
+    /// past that one deadline.
+    #[tokio::test(start_paused = true)]
+    async fn join_workers_stops_the_stragglers_at_one_shared_deadline() {
+        let shutdown = CancellationToken::new();
+        let mut workers: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
+        for name in ["first", "second"] {
+            let stop = shutdown.clone();
+            workers.push((name, tokio::spawn(async move { stop.cancelled().await })));
+        }
+        // Holds a sender that is dropped only when the task is dropped.
+        let (alive, gone) = tokio::sync::oneshot::channel::<()>();
+        workers.push((
+            "stuck",
+            tokio::spawn(async move {
+                let _alive = alive;
+                std::future::pending::<()>().await;
+            }),
+        ));
+
+        shutdown.cancel();
+        let start = tokio::time::Instant::now();
+        join_workers(workers, start + Duration::from_secs(10)).await;
+
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(10),
+            "the stuck worker is waited for until the deadline, once"
+        );
+        assert!(
+            gone.await.is_err(),
+            "a worker still running at the deadline is aborted, not detached"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn periodic_loop_exits_immediately_on_cancellation() {

@@ -129,6 +129,7 @@ impl Fixture {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: format!("relay-test-{}-", Uuid::new_v4().simple()),
+            index_settings: Default::default(),
         })
         .expect("OpenSearch client");
         index.ensure().await.expect("create index");
@@ -439,6 +440,7 @@ impl FakeCluster {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: "fake-".into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         Self { index, connections }
@@ -1037,6 +1039,7 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: format!("relay-test-{}-", Uuid::new_v4().simple()),
+        index_settings: Default::default(),
     })
     .expect("OpenSearch client");
     index.ensure().await.expect("create index");

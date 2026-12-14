@@ -1327,7 +1327,7 @@ async fn read_documents_with_xmin(
             event_id: bytes32(row.try_get("id")?)?,
             kind: row.try_get("kind")?,
             pubkey: bytes32(row.try_get("pubkey")?)?,
-            channel_id: row.try_get("channel_id")?,
+            channel_id: crate::channel_from_db(row.try_get("channel_id")?),
             created_at: row.try_get("created_at")?,
             content: row.try_get("content")?,
             channel_type: row.try_get("channel_type")?,

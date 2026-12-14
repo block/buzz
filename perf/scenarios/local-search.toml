@@ -1,0 +1,67 @@
+# Local search A/B smoke run against a local relay (`just search=1 relay`).
+#
+# Run Postgres FTS (backend=0) vs OpenSearch (backend=2) on the same fixture:
+#   BUZZ_FEATURE_FLAGS_PROVIDER=environment BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=0 just search=1 relay
+#   cargo run -p buzz-test-client --bin buzz-loadgen -- seed perf/scenarios/local-search.toml
+#   cargo run -p buzz-test-client --bin buzz-loadgen -- run perf/scenarios/local-search.toml --report /tmp/search-pg.json
+#
+#   BUZZ_FEATURE_FLAGS_PROVIDER=environment BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=2 just search=1 relay
+#   cargo run -p buzz-test-client --bin buzz-loadgen -- run perf/scenarios/local-search.toml --report /tmp/search-os.json
+run_id = "local-search"
+
+[target]
+ws_url = "ws://localhost:3000"
+http_url = "http://localhost:3000"
+
+[shape]
+communities = 1
+channels_per_community = 40
+history_messages_per_channel = 100
+thread_roots_per_channel = 2
+thread_depth = 10
+private_channels = true
+wide_channels = 2
+
+[population]
+humans = 30
+agents = 4
+channels_per_member = 5
+connect_rate_per_sec = 30.0
+wide_member_fraction = 0.5
+# 20% of humans join 20 regular channels (+2 wide = 22) to exercise wide_scope.
+tiers = [{ fraction = 0.20, channels = 20 }]
+
+[human]
+presence_interval_secs = 15.0
+typing_per_hour = 120.0
+messages_per_hour = 60.0
+reactions_per_hour = 30.0
+edits_per_hour = 30.0
+deletes_per_hour = 15.0
+history_limit = 20
+
+[agent]
+query_interval_secs = 5.0
+events_per_hour = 120.0
+observer_frames_per_hour = 60.0
+
+[corpus]
+mode = "zipf"
+seed_span_secs = 600
+agent_share = 0.70
+
+[search]
+queries_per_hour = 600.0
+wide_scope_min_channels = 20
+
+[[ramp]]
+users = 1.0
+hold_secs = 45
+
+[[ramp]]
+users = 2.0
+hold_secs = 45
+
+[abort]
+max_p99_ms = 3000.0
+max_error_rate = 0.05

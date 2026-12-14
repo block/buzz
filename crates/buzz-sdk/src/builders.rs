@@ -4098,6 +4098,15 @@ mod tests {
     }
 
     #[test]
+    fn add_member_with_writer_role() {
+        let cid = uuid();
+        let pubkey = "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234";
+        let ev = sign(build_add_member(cid, pubkey, Some(MemberRole::Writer)).unwrap());
+        assert!(has_tag(&ev, "role", "writer"));
+        assert_eq!("writer".parse::<MemberRole>(), Ok(MemberRole::Writer));
+    }
+
+    #[test]
     fn add_member_without_role() {
         let cid = uuid();
         let pubkey = "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234";

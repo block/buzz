@@ -3,7 +3,13 @@
 With `BUZZ_OPENSEARCH_URL` set, the relay keeps an OpenSearch index of
 messages up to date through the `search_outbox` table, and backfills the
 messages stored before it was set. Searches run on Postgres unless the
-`buzz.relay.search.backend` flag says otherwise.
+`buzz.relay.search.backend` flag says otherwise. Local development and CI are
+tested against OpenSearch 3.7.
+
+A new deployment's index stores the text of every message, direct messages
+included. Read
+[Security](#security) and restrict cluster and snapshot access before you
+deploy.
 
 | Variable | Meaning |
 | --- | --- |
@@ -11,6 +17,9 @@ messages stored before it was set. Searches run on Postgres unless the
 | `BUZZ_OPENSEARCH_USERNAME`, `BUZZ_OPENSEARCH_PASSWORD` | Optional basic auth. Set both or neither. |
 | `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | Optional AWS SigV4 request signing, for Amazon OpenSearch Service: `es` for a managed domain, `aoss` for a Serverless collection. Unset turns signing off. Not combined with basic auth. |
 | `BUZZ_OPENSEARCH_AWS_REGION` | Region to sign for. Defaults to `AWS_REGION`, then `AWS_DEFAULT_REGION`. Signing needs one of them. |
+| `BUZZ_OPENSEARCH_INDEX_SHARDS` | `index.number_of_shards` of each index the relay creates: a positive integer. Unset leaves the cluster's default. Refused with `aoss` signing. See [Index settings](#index-settings). |
+| `BUZZ_OPENSEARCH_INDEX_REPLICAS` | `index.number_of_replicas` of each index the relay creates: a non-negative integer. Unset leaves the cluster's default. Refused with `aoss` signing. |
+| `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` | `index.refresh_interval` of each index the relay creates: a positive OpenSearch time value such as `30s`, `1s` or `500ms`; `-1` and zero are refused. Default `30s`. |
 | `BUZZ_SEARCH_INDEXER_WORKERS` | Indexer workers on the relay that holds the lease: 1 to 32, default 1. Each holds one connection, in an open transaction, for the length of a bulk request. The connections come from the indexer's own writer pool, not `BUZZ_DB_POOL_SIZE`, so a slow cluster never takes connections from serving writes. That pool allows the workers plus two (the lease holder's other queries and the outbox depth sampler) and opens connections only on the relay that holds the lease. A relay that loses the lease keeps its idle ones until the pool's reaper finds them older than `BUZZ_DB_MAX_LIFETIME_SECS` or idle for 10 minutes; the reaper runs every `BUZZ_DB_MAX_LIFETIME_SECS` or every 10 minutes, whichever is shorter, so with the default 300-second lifetime they close within about 10 minutes. Budget Postgres `max_connections` for up to that many writer connections beyond `BUZZ_DB_POOL_SIZE` on the lease holder, and on the previous one until its connections close. The `buzz.relay.search.indexer-workers` flag can lower the count while the relay runs, never raise it ([Controlling the indexer at runtime](#controlling-the-indexer-at-runtime)). |
 
 ## AWS request signing
@@ -29,7 +38,111 @@ When a load fails, the relay logs only the kind of error. For the cause, add
 secrets. A helper should also bound its own run time: the relay gives up on a
 load that takes too long but does not stop a helper that hangs.
 
+## Index settings
+
+The mapping (analysis and fields) is part of the release and the same in
+every deployment. Three index settings depend on the cluster instead, so they
+come from the relay's environment and are added to the request that creates
+an index:
+
+| Setting | Variable | Unset |
+| --- | --- | --- |
+| `number_of_shards` | `BUZZ_OPENSEARCH_INDEX_SHARDS` | left out: the cluster's default |
+| `number_of_replicas` | `BUZZ_OPENSEARCH_INDEX_REPLICAS` | left out: the cluster's default |
+| `refresh_interval` | `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` | `30s` |
+
+With none set, the relay creates the same index it always has. Empty values
+count as unset. An invalid value, or any of them without
+`BUZZ_OPENSEARCH_URL`, stops the relay at startup. The relay that holds the
+indexer lease creates each new generation, including one an operator
+recorded with `buzz-admin search-index start` or `replace`, so set the same
+values on every relay.
+
+Choosing values:
+
+- **Shards** are fixed when an index is created. Set them before the first
+  index is built, or before the generation that should have them. Managed
+  services can default to a different shard count than upstream OpenSearch,
+  and cluster settings do not always report it, so check what an index the
+  cluster already created got (`GET /<index>/_settings`) rather than assume
+  it.
+- **Replicas** follow the cluster's layout: `0` on a single node, where `1`
+  can never be assigned and leaves the index yellow; `1` across two
+  availability zones; `2` across three zones with a standby zone.
+- **Refresh interval** bounds how long a new message takes to become
+  searchable. Shorter intervals cost the cluster more work per write. It
+  must be positive: OpenSearch takes `-1` (or zero) to turn periodic refresh
+  off, but the relay never changes the setting after it creates an index, so
+  a generation created that way would never make new messages searchable.
+  To turn refresh off for a bulk load, set it on the live index with
+  `PUT /<index>/_settings` (`{"index": {"refresh_interval": "-1"}}`) and set
+  it back when the load is done.
+
+On Amazon OpenSearch Serverless (`BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE=aoss`)
+the collection manages shards and replicas itself, so
+`BUZZ_OPENSEARCH_INDEX_SHARDS` and `BUZZ_OPENSEARCH_INDEX_REPLICAS` stop the
+relay at startup there. The relay still sends `refresh_interval` in the
+create request, as it does to every cluster, but Serverless refreshes on its
+own schedule, so the variable does not set how soon a new message becomes
+searchable there. Measure that with
+[`buzz_search_visibility_seconds`](#time-to-searchable).
+
+The relay applies these settings only when it creates an index and never
+reads or changes the settings of a live one; changing a variable affects the
+next generation only. To change a live index:
+
+- `refresh_interval` and `number_of_replicas`: set them on the index with
+  `PUT /<index>/_settings`, for example
+  `{"index": {"number_of_replicas": 1}}`, and set the variables to match so
+  the next generation gets them too.
+- `number_of_shards`: set the variable on every relay, then build a new
+  generation with the [blue/green rebuild](#bluegreen-rebuild-zero-downtime).
+
+## Security
+
+The index holds the words of every indexed message, direct messages
+included, so anyone who can query the cluster can search them. The newest
+mapping also keeps each message's text in the document's `_source`, so
+anyone with read access to the cluster can read every message verbatim, as
+it was last written, not only match its terms. That includes:
+
+- roles or users allowed to query the cluster or its `buzz-*` indexes;
+- dashboard users of the cluster;
+- operator tools that reach the cluster, such as `buzz-admin`.
+
+Limit cluster access to the relays and the operator tools that need it.
+
+Cluster snapshots include `_source`, so a snapshot keeps the text of every
+message the index held when it was taken. A message deleted later stays
+readable in every snapshot taken before, until those snapshots expire.
+Restrict who can read or restore snapshots, and set snapshot retention with
+that in mind.
+
+A removed document's text also stays in the index's segment files until
+OpenSearch merges them (see "Removed text on disk" in
+[Known gaps](#known-gaps)).
+
+A new deployment starts at the newest mapping version with no operator
+step, so restrict cluster and snapshot access before the first deploy with
+`BUZZ_OPENSEARCH_URL`. An existing deployment whose index was built before
+the text was kept gets it when it moves to a newer mapping version
+([Changing the mapping](#changing-the-mapping)); restrict access before
+running `buzz-admin search-index start` or `replace` with a release that
+builds one. `buzz-admin search-index list` shows the mapping version of each
+generation, and the comment on `MAPPING_VERSION` in
+`crates/buzz-search/src/opensearch.rs` lists what each version changed,
+including the one that began keeping the text.
+
+The text is stored so that an index can be copied (`_reindex`) or updated
+in place (`_update_by_query`) from its own documents, which both read
+`_source`. Storing it grows the index by about the size of the compressed
+message text. Searches never ask for it, and the relay re-reads every hit
+from Postgres.
+
 ## Rollout order
+
+Before the first step, restrict cluster and snapshot access as
+[Security](#security) describes: the first index holds message text.
 
 1. Deploy a release that lists `search_outbox` and `search_backfill` as
    pending deletion-scoped tables
@@ -63,8 +176,8 @@ backfills that community again.
 
 Each index the relay creates is a numbered generation, recorded in the
 deployment-wide `search_index_generations` table: generation `N` is an
-index `buzz-messages-v4-gN-<suffix>`, written only through its own alias
-`buzz-messages-v4-gN-<suffix>-write`. The suffix is random, so neither name
+index `buzz-messages-v<V>-gN-<suffix>`, written only through its own alias
+`buzz-messages-v<V>-gN-<suffix>-write`. The suffix is random, so neither name
 is ever reused, not even when a Postgres restore hands out a generation
 number again while the cluster kept that generation's index. A cluster that
 still resolves a deleted index's name for a while (as OpenSearch Serverless
@@ -75,14 +188,24 @@ counts `buzz_search_index_misrouted_total`. Searches read the active
 generation's index by name, checking the table at most every 5 seconds.
 Backfill progress records the generation it was made for, so a new
 generation backfills every community without clearing the old progress.
+`V` is the mapping version the generation was recorded at, not the newest
+one this release builds, so it differs between generations recorded by
+different releases. `buzz-admin search-index list`
+shows each generation's `mapping_version` and index name. The versions a
+release builds and supports are `MAPPING_VERSION` in
+`crates/buzz-search/src/opensearch.rs` and `SUPPORTED_MAPPING_VERSIONS` in
+`crates/buzz-search/src/opensearch/mapping.rs`. Once a `building`
+generation's index is created, the alias `buzz-messages` points at both its
+index and the active one.
 
 The first relay with migration `0113` to hold the indexer lease records the
-index the alias `buzz-messages` points at (such as `buzz-messages-v3`, from
-before generations) as generation 1 and keeps its backfill progress. An
-adopted index of a mapping version the relay does not support is never
-written: indexing stops until an operator
+index the alias `buzz-messages` points at (`buzz-messages-v4` from the last
+relays before generations) as generation 1, at the mapping version its name
+carries, and keeps its backfill progress. Until then relays search
+`buzz-messages-v4`. An adopted index of a mapping version the relay does not
+support is never written: indexing stops until an operator
 [replaces it](#replacing-the-index). With no such index it records
-and creates `buzz-messages-v4-g1-<suffix>`. It also creates a
+and creates generation 1 at its newest mapping version. It also creates a
 generation an operator recorded with `buzz-admin search-index replace`.
 Nothing else changes generations: when the active generation's index is
 missing, or present without its write alias (created again under its old
@@ -98,7 +221,7 @@ and its `search_index_generations` rows to start over under the new one.
 Every index also carries the alias `buzz-messages`. A relay or
 `buzz-admin deletions` from before generations starts each indexing pass and
 each search purge by checking that this alias points only at its own
-index, such as `buzz-messages-v3`. So it keeps working while generation 1 is that index,
+index, such as `buzz-messages-v4`. So it keeps working while generation 1 is that index,
 and once a later generation exists its passes and purges fail with "alias
 points at ..." instead of writing. One case it does not cover: if the index
 is lost while such a relay holds the indexer lease, that relay creates
@@ -166,7 +289,10 @@ and the new one, from before `start` until after `promote`: see
    verifies it is gone, and marks `<B>` `retired`. Leftover rows tagged for
    `<B>` are dropped at claim time. (If the OpenSearch delete fails, `<B>` stays
    `retiring` and can be cleaned up with
-   `buzz-admin search-index retire --generation <B>`.)
+   `buzz-admin search-index retire --generation <B>`.) A community created
+   after `start` that the build's backfill had not reached has no
+   `search_backfill` row to restore, so `active` backfills it after the
+   abort; `start` refuses until that finishes.
 5. **To cut over**, run `buzz-admin search-index promote --generation <B>`.
    Before switching, `promote` checks four guards (each with an explicit CLI
    override):
@@ -269,8 +395,13 @@ ends a transaction that idles longer, which would lose the batch while its
 request is still in flight. A lower timeout than a slow cluster needs for
 one bulk request stops indexing; the queue keeps its rows.
 
-The index holds the words of every indexed message, DMs included, so anyone
-who can query the cluster can search them. Limit cluster access to the relays.
+The index stores message text, so cluster and snapshot access is access to
+every message; see [Security](#security). The
+relay does not copy indexes yet: every rebuild still reads Postgres. A copy
+made with `_reindex` carries over whatever the old index has wrong, such as
+an edit missed during a rebuild or a delete that landed late, so a
+copy-based rebuild would need to end with a check against Postgres and is
+not equivalent to a rebuild from Postgres.
 
 If you stream Postgres changes through logical replication, leave
 `search_outbox` and `search_backfill` out of the publication. Their rows are
@@ -368,12 +499,12 @@ while OpenSearch is unhealthy. Alert on `buzz_search_indexer_enabled` being
 | `buzz_search_index_lag_seconds` | It keeps growing: the indexer is failing or too slow. Measures active (`parked_at IS NULL`) rows only. After an outage it stays up for up to a minute. |
 | `buzz_search_visibility_seconds` | Its p95 stays above 2 minutes: new messages take too long to show up in search. A sampled histogram of the time from when the relay began storing a message until a search returns it, refresh included ([below](#time-to-searchable)). It has no samples while the indexer is paused or stalled; watch `buzz_search_index_lag_seconds` then. |
 | `buzz_search_visibility_probes_total` | `outcome="timed_out"` rises: a sampled message was not searchable 5 minutes after it was written. `outcome="visible"` counts the probes that succeeded. |
-| `buzz_search_outbox_depth` | It keeps growing, as with the lag. Active (`parked_at IS NULL`) rows counted up to 100,000. |
+| `buzz_search_outbox_depth` | It keeps growing, as with the lag. Active (`parked_at IS NULL`) rows counted up to 100,000, including rows tagged for a `building` generation: while a build is skipped it grows with `buzz_search_building_outbox_depth` even though `active` indexing is healthy. |
 | `buzz_search_building_outbox_depth` | It keeps growing while a blue/green build is not progressing: unparked `search_outbox` rows tagged for the `building` generation accumulate while `building` is skipped (not created, settling, backing off, or broken). A steady non-zero value up to the 2,000-row backfill bound is normal during an active backfill because backfill rows carry the same tag. If it keeps growing while the build stalls, fix the `building` index or run `buzz-admin search-index abort --generation <B>`, which retires the generation so claims drop its rows. `0` when no build exists; only the indexer lease holder sets it. |
 | `buzz_search_outbox_parked` | Above `0` for a community: OpenSearch refused those documents for good and the indexer parked their outbox rows. |
 | `buzz_search_index_rejected_total` | It rises steadily: the cluster refuses those documents for good (including rate-limited retries of parked rows). |
 | `buzz_search_index_version_conflicts_total` | It is not zero: the version sequence handed out values again (below). |
-| `buzz_search_index_unavailable` | It is `1` for more than a few minutes: the active generation's index is gone, was created again without its write alias, or has a mapping version this relay does not support, so nothing is indexed and `buzz_search_outbox_depth` grows. The relay's error log names the index. [Replace the index](#replacing-the-index). Only the indexer lease holder sets it, and a relay that loses the lease sets it to `0`. |
+| `buzz_search_index_unavailable` | It is `1` for more than a few minutes: the active generation's index is gone, was created again without its write alias, has a write alias that points at another index, or has a mapping version this relay does not support, so nothing is indexed and `buzz_search_outbox_depth` grows. The relay's error log names the index. [Replace the index](#replacing-the-index). Only the indexer lease holder sets it, and a relay that loses the lease sets it to `0`. |
 | `buzz_search_index_misrouted_total` | It is not zero: the cluster acknowledged writes in an index other than the active generation's. Their rows stay queued and are retried on every pass, so a steady rise stops indexing and grows `buzz_search_outbox_depth`. A short burst after an index is replaced is expected. If it keeps rising, check that the active generation's write alias points only at its index (`GET _alias/<index>-write`) and that the cluster's bulk responses name the physical index in `_index`. If they do not, set `buzz.relay.search.backend` to `0` and turn indexing off until that is fixed. |
 | `buzz_search_backfill_remaining_communities` | It is the number of communities with stored messages not yet queued; `0` means every stored message is queued, not yet indexed. Move searches to OpenSearch once it is `0`, active `search_outbox` rows (`parked_at IS NULL`) have emptied, and `buzz_search_outbox_parked` is `0` (or any parked rows are understood). Right after a replacement it still describes the old generation, so check the new one with `buzz-admin search-index list` instead. Only the relay that holds the indexer lease sets it, once a pass; a relay that lost the lease stops reporting it after `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`, so until then two relays may report it: read the largest (`max`). A missing series is not `0`. |
 | `buzz_search_shadow_comparison_total` | In shadow mode: counts each comparison by `outcome` (`both_hits`, `both_empty`, `pg_only`, `os_only`, `pg_failed`, `os_failed`, `os_timeout`), `mode` (`fulltext`, `prefix`), and `sort` (`relevance`, `newest`). Watch `outcome="pg_only"` (Postgres found hits, OpenSearch returned none) and `os_failed` / `os_timeout`; triage anomalies via the `"search shadow comparison"` log line (`pg_only_ids` and `min_pg_only_age_secs`). |
@@ -453,8 +584,16 @@ The relay that holds the indexer lease samples it:
 
 The histogram has its own buckets, from 0.5 seconds to 10 minutes (0.5, 1, 2,
 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 600), and no community
-label. With refresh every 30 seconds, a healthy index records most samples
-between 1 and 30 seconds.
+label. The index refreshes every `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL`
+(default `30s`, see [Index settings](#index-settings)), so with the default a
+healthy index records most samples between 1 and 30 seconds; with another
+interval, most samples fall between 1 second and that interval. The 2-minute
+alert below assumes the default: with an interval above 2 minutes it would
+fire even on a healthy index, so raise its threshold to well above the
+interval. With an interval near or above 5 minutes, probes that start just
+after a refresh give up before the next one and count as `timed_out`, so the
+timed-out alert fires too. Serverless refreshes on its own
+schedule whatever the variable says.
 
 Suggested alerts:
 
@@ -536,13 +675,13 @@ from 3 characters, whereas OpenSearch matches whole words and stems without
 prefix expansion.
 
 A new message is searchable on OpenSearch only after the index refreshes:
-every 30 seconds on a self-hosted cluster, on its own schedule on
-Serverless. Postgres finds it as soon as it is stored.
+every `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` (default 30 seconds) on a
+self-hosted or managed cluster, on its own schedule on Serverless. Postgres finds it as soon as it is stored.
 
 ## Changing the mapping
 
-The index name carries its mapping version (`buzz-messages-v4-g2-<suffix>`),
-and each generation keeps the version it was built at. A release that
+The index name carries its mapping version (see
+[Index generations](#index-generations)), and each generation keeps the version it was built at. A release that
 introduces mapping version N also reads and writes version N-1, so a relay
 writes each generation in its own shape and searches whichever is active. A
 relay refuses to search or write documents to a generation of any version it
@@ -569,9 +708,33 @@ To move from version N-1 to N:
    document shape, so a forgotten N-1 generation can still be purged and
    retired after that release.
 
+**Versions.** This guide names no version numbers; read them from the
+release you run:
+
+- The version a release builds is `MAPPING_VERSION` in
+  `crates/buzz-search/src/opensearch.rs`. Its comment lists what each
+  version changed.
+- The versions a release reads and writes are `SUPPORTED_MAPPING_VERSIONS`
+  in `crates/buzz-search/src/opensearch/mapping.rs`.
+- The version of each recorded generation is in
+  `buzz-admin search-index list`.
+
+Before moving to a version, read what it changes. One that changes what the
+index stores, as keeping the message text in `_source` did, changes who can
+read messages: see [Security](#security) first.
+
+A deployment keeps searching and indexing its active generation after
+upgrading, and changes nothing on its own. Move it to the newer version with
+the steps above. A new deployment starts at the newest version.
+
 **Rolling back.** Before `promote`, run `abort` first, then roll back the
 release: an older release ignores a `building` generation it cannot write,
-but aborting leaves nothing half built. There is no binary rollback past
+but aborting leaves nothing half built. The older release cannot run
+migrations against a database the newer one has migrated: with
+`BUZZ_AUTO_MIGRATE` on, the relay stops at startup ("was previously applied
+but is missing in the resolved migrations"), and so does its
+`buzz-admin migrate`. Turn `BUZZ_AUTO_MIGRATE` off for the rolled-back
+relays; they then run on the newer schema. There is no binary rollback past
 `promote`: the active generation is then version N, which an older release
 cannot read. Fix forward instead. If the new mapping itself is the problem,
 there is one way back, and only while searches can still be served from
@@ -590,9 +753,49 @@ feature until N is active; ship it behind a setting turned on after
 everywhere first". A relay still on the release before version N skips the
 `building` generation while it holds the indexer lease, so that
 generation's rows stay queued until an upgraded relay takes the lease.
+Its warning names `buzz-admin search-index replace --active <B>` for the
+`building` generation; that command would refuse. Upgrade the relay, or run
+`abort --generation <B>`.
 After `promote`, such a relay fails its searches through OpenSearch and, if
 it holds the indexer lease, stops indexing and reports the index
 unavailable; rows stay queued, so no write is lost once it is upgraded.
+Each of its failed searches reads `search_index_generations` again: the
+5-second cache holds only a generation the relay can search.
+
+### What needs a new mapping version
+
+| Change | How |
+| --- | --- |
+| `refresh_interval`, `number_of_replicas` | In place, on the live index, with `PUT /<index>/_settings`, and set `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` or `BUZZ_OPENSEARCH_INDEX_REPLICAS` to match so the next generation gets it. No release. The variable takes only a positive interval, so turning refresh off (`-1`) is a live-index change only, undone after the load. Serverless manages replicas itself and refreshes on its own schedule. See [Index settings](#index-settings). |
+| Analyzers, field types, field renames, `_source`, anything else that changes how a stored document looks | A new mapping version and the [blue/green rebuild](#bluegreen-rebuild-zero-downtime), as above. |
+| Shard count, fixed when an index is created | Set `BUZZ_OPENSEARCH_INDEX_SHARDS` on every relay, then build a new generation through the blue/green rebuild, at the same mapping version unless the release also brings a new one. Not on Serverless, which manages shards itself. |
+| A new field | A new mapping version, for now. |
+
+Why a new field is not added to a live index:
+
+- The mapping is `dynamic: strict` and the index name carries its mapping
+  version, so every document in a version N index has shape N.
+- Nothing in the relay stops it, which is why this rule exists. The relay
+  never reads a live index's mapping, only the version recorded for its
+  generation, so a field added with `PUT /<index>/_mapping` neither makes it
+  report the index unavailable nor builds a new generation.
+- Order matters. With `dynamic: strict`, a relay that writes the field before
+  every writable index (`active` and `building`) has it gets those writes
+  rejected, and their rows parked.
+- A rolling deploy leaves gaps. While a relay on the previous release holds
+  the indexer lease, it writes documents without the field, and nothing fills
+  them in later.
+- Existing documents still need a full pass. A field that search filters or
+  ranks on must be filled for every stored message, which is the same
+  Postgres read a rebuild into a new generation already does.
+- Updating documents in place (`_update_by_query`) rebuilds each one from
+  `_source`. On an index whose mapping leaves message text out of
+  `_source`, that would drop the text from the index. It is possible only
+  where the mapping keeps the text.
+
+Revisit this for a field whose feature tolerates older messages lacking it,
+once there is a way to add the field to every writable index and deploy
+every relay before any relay writes it.
 
 ## Known gaps
 
@@ -615,8 +818,9 @@ unavailable; rows stay queued, so no write is lost once it is upgraded.
   carried after the new generation's backfill read that message reaches only
   the old index, until the message changes again.
 - **Removed text on disk.** A removed document can no longer be found, but
-  its text stays in the index's files until OpenSearch merges them. The
-  relay does not force that merge.
+  its words, and its stored text where the mapping keeps it, stay in the
+  index's files until OpenSearch merges them. The relay does not force that
+  merge.
 
 In the two cases before this one, a search can match text a message no longer has. Every
 hit is re-read from Postgres before it is returned, so that text is never
@@ -684,3 +888,8 @@ curl -s 'localhost:9200/buzz-messages/_search?pretty'
 just test-search              # runs Postgres FTS + OpenSearch tests
 just test-search -E 'binary(/^postgres_opensearch_/)'
 ```
+
+The `opensearch-data` volume upgrades in-place from OpenSearch 2.x to 3.7,
+but the upgrade is one-way: if you switch back to an older branch pinned to
+2.x, OpenSearch will refuse to downgrade node metadata until you reset the
+volume with `docker compose --profile search down -v`.

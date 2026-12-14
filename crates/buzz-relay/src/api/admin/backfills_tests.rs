@@ -442,13 +442,8 @@ async fn the_owner_fallback_needs_an_explicit_operator_grant() {
     let owner_bytes = owner.public_key().to_bytes();
     state
         .db
-        .upsert_relay_operator(
-            buzz_db::Scope::Fleet,
-            &owner_bytes,
-            "operator",
-            &owner_bytes,
-            true,
-        )
+        .control_plane()
+        .upsert_relay_operator(&owner_bytes, "operator", &owner_bytes, true)
         .await
         .expect("seed owner roster grant");
     let (status, body) = signed(&state, &owner, "GET", &path, None).await;

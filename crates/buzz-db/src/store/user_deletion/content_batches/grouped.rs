@@ -97,6 +97,12 @@ pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
     for table in tables(batch)? {
         let pred = predicate(table)?;
         let active = active(table);
+        // `FOR UPDATE`, never a weaker lock: it must conflict with the
+        // `FOR KEY SHARE` that reply and reaction writers take on the event
+        // they name (`reference_check::lock_event`), so a writer in flight
+        // finishes before this batch rechecks for references, and a later one
+        // finds the event gone. The lock order matches theirs: side rows,
+        // reactions among them, sort before events (`tables`).
         let query = format!(
             "SELECT w.fingerprint=md5(to_jsonb(t)::text) AND NOT({active})
             FROM {table} t JOIN content_batch_work w ON w.table_name=$2 AND {pred}
@@ -182,6 +188,9 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
     let community = *tx.community().as_uuid();
     // Only a currently unreferenced row may be physically removed. Also check
     // selected rows in later batches; a concurrent reply must never lose a link.
+    // The events are locked `FOR UPDATE` (see `execute`), and this is a later
+    // statement under READ COMMITTED: it sees every reply or reaction that
+    // committed while that lock waited for its writer.
     let referenced: bool = sqlx::query_scalar(include_str!("recheck.sql"))
         .bind(community)
         .bind(number)
@@ -275,7 +284,8 @@ async fn forget_activity_previews(
                 AND e.created_at = (w.row_key->>'created_at')::timestamptz
             WHERE w.table_name = 'events' AND w.batch = $2
                 AND w.action IN ('would_delete','would_scrub')
-                AND e.channel_id IS NOT NULL) gone
+                AND e.channel_id IS NOT NULL
+                AND e.channel_id <> '00000000-0000-0000-0000-000000000000'::uuid) gone
         WHERE h.community_id = $1 AND h.channel_id = gone.channel_id
             AND (h.head_id = gone.id OR h.head_edit_id = gone.id)",
     )

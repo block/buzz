@@ -61,6 +61,7 @@ pub async fn sync_index() -> (SearchIndex, String) {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix.clone(),
+        index_settings: Default::default(),
     })
     .expect("OpenSearch client");
     index.ensure().await.unwrap_or_else(|err| {
@@ -304,11 +305,13 @@ pub enum Create {
 }
 
 /// An HTTP proxy in front of the test cluster that can throttle or hold
-/// bulk requests, and refuse or lose an index creation.
+/// bulk requests, and refuse or lose an index creation. It keeps the last
+/// search response, as the relay received it.
 pub struct Proxy {
     url: String,
     bulk: std::sync::Arc<tokio::sync::Mutex<Bulk>>,
     create: std::sync::Arc<tokio::sync::Mutex<Option<Create>>>,
+    searched: std::sync::Arc<tokio::sync::Mutex<Option<serde_json::Value>>>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -316,9 +319,11 @@ impl Proxy {
     pub async fn start() -> Self {
         let bulk = std::sync::Arc::new(tokio::sync::Mutex::new(Bulk::Pass));
         let create = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let searched = std::sync::Arc::new(tokio::sync::Mutex::new(None));
         let state = (
             bulk.clone(),
             create.clone(),
+            searched.clone(),
             reqwest::Client::new(),
             opensearch_url(),
         );
@@ -336,6 +341,7 @@ impl Proxy {
             url,
             bulk,
             create,
+            searched,
             server,
         }
     }
@@ -347,6 +353,7 @@ impl Proxy {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: prefix.into(),
+            index_settings: Default::default(),
         })
         .expect("proxied client")
     }
@@ -357,6 +364,11 @@ impl Proxy {
 
     pub async fn set_create(&self, create: Create) {
         *self.create.lock().await = Some(create);
+    }
+
+    /// The body of the last `_search` response the cluster sent back.
+    pub async fn last_search(&self) -> Option<serde_json::Value> {
+        self.searched.lock().await.clone()
     }
 }
 
@@ -369,6 +381,7 @@ impl Drop for Proxy {
 pub type ProxyState = (
     std::sync::Arc<tokio::sync::Mutex<Bulk>>,
     std::sync::Arc<tokio::sync::Mutex<Option<Create>>>,
+    std::sync::Arc<tokio::sync::Mutex<Option<serde_json::Value>>>,
     reqwest::Client,
     String,
 );
@@ -381,7 +394,9 @@ pub fn unavailable() -> axum::response::Response {
 }
 
 pub async fn proxy_request(
-    axum::extract::State((bulk, create, client, upstream)): axum::extract::State<ProxyState>,
+    axum::extract::State((bulk, create, searched, client, upstream)): axum::extract::State<
+        ProxyState,
+    >,
     request: axum::extract::Request,
 ) -> axum::response::Response {
     let (parts, body) = request.into_parts();
@@ -450,6 +465,7 @@ pub async fn proxy_request(
             }
         }
     }
+    let searches = parts.uri.path().ends_with("/_search");
     let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
     let mut forward = client
         .request(parts.method, format!("{upstream}{path}"))
@@ -472,10 +488,12 @@ pub async fn proxy_request(
     if let Some(content_type) = response.headers().get("content-type") {
         builder = builder.header("content-type", content_type);
     }
+    let bytes = response.bytes().await.expect("OpenSearch response");
+    if searches {
+        *searched.lock().await = serde_json::from_slice(&bytes).ok();
+    }
     builder
-        .body(axum::body::Body::from(
-            response.bytes().await.expect("OpenSearch response"),
-        ))
+        .body(axum::body::Body::from(bytes))
         .expect("proxied response")
 }
 

@@ -155,6 +155,7 @@ pub async fn test_index() -> SearchIndex {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
+        index_settings: Default::default(),
     })
     .expect("OpenSearch client");
     index.ensure().await.unwrap_or_else(|err| {

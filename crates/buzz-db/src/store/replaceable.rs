@@ -263,7 +263,7 @@ async fn replace_parameterized_event_in_transaction_impl(
         .bind(&event.content)
         .bind(sig_bytes.as_slice())
         .bind(received_at)
-        .bind(channel_id)
+        .bind(crate::channel_to_db(channel_id))
         .bind(d_tag)
         .bind(crate::event::extract_not_before(event))
         .execute(tx.conn())
@@ -396,7 +396,7 @@ macro_rules! replacement_scope {
     };
     (global) => {
         "community_id = $1 AND kind = $2 AND pubkey = $3 \
-         AND channel_id IS NULL AND deleted_at IS NULL"
+         AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND deleted_at IS NULL"
     };
 }
 
@@ -570,7 +570,7 @@ pub(crate) async fn replace_addressable_event_under_lock(
     .bind(&event.content)
     .bind(sig_bytes.as_slice())
     .bind(received_at)
-    .bind(channel_id)
+    .bind(crate::channel_to_db(channel_id))
     .bind(d_tag.as_deref())
     .execute(tx.conn())
     .await?;

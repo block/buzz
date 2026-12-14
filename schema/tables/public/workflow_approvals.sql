@@ -6,6 +6,7 @@ CREATE TABLE workflow_approvals (
     community_id    UUID NOT NULL,
     token           BYTEA NOT NULL,
     workflow_id     UUID NOT NULL,
+    channel_id      UUID,
     run_id          UUID NOT NULL,
     step_id         VARCHAR(64) NOT NULL,
     step_index      INT NOT NULL,
