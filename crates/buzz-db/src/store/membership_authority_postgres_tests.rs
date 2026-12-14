@@ -1,0 +1,163 @@
+//! A channel that names a membership authority (NIP-MA) starts with no
+//! members, and nothing but the authority's own list (a later change) ever
+//! writes its membership. Every writer of `channel_members` refuses such a
+//! channel here, in the database layer, so a caller added later cannot
+//! unseal one by forgetting a check. The rows these tests inspect are written
+//! through the production writers; where a test needs a member row on a
+//! sealed channel to prove a removal is refused, it inserts the row directly.
+
+use crate::channel::{ChannelCreate, NewChannel};
+use crate::{Db, DbError, Scope};
+use buzz_core::channel::{ChannelType, ChannelVisibility};
+use buzz_core::CommunityId;
+use nostr::Keys;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+struct Fixture {
+    pool: PgPool,
+    db: Db,
+    community: CommunityId,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let pool = PgPool::connect(&crate::test_support::database_url())
+            .await
+            .expect("connect to test DB");
+        if std::env::var("BUZZ_TEST_SCHEMA_MODE").as_deref() != Ok("desired") {
+            crate::migration::run_migrations(&pool)
+                .await
+                .expect("migrate test DB");
+        }
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        sqlx::query("INSERT INTO communities(id,host) VALUES($1,$2)")
+            .bind(community.as_uuid())
+            .bind(format!("membership-authority-{}.test", community.as_uuid()))
+            .execute(&pool)
+            .await
+            .expect("insert community");
+        Self {
+            db: Db::from_pool(pool.clone()),
+            pool,
+            community,
+        }
+    }
+
+    fn key() -> Vec<u8> {
+        Keys::generate().public_key().to_bytes().to_vec()
+    }
+
+    /// Creates a channel through the production create path. With an
+    /// `authority`, the channel names it and starts with no members.
+    async fn create(
+        &self,
+        channel_type: ChannelType,
+        authority: Option<&[u8]>,
+        members: &[Vec<u8>],
+    ) -> crate::Result<Uuid> {
+        let channel_id = Uuid::new_v4();
+        let creator = Keys::generate();
+        let creator_bytes = creator.public_key().to_bytes().to_vec();
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(9007), "")
+            .tags([
+                nostr::Tag::parse(["h", &channel_id.to_string()]).expect("h tag"),
+                nostr::Tag::parse(["name", "sealed"]).expect("name tag"),
+            ])
+            .sign_with_keys(&creator)
+            .expect("sign 9007");
+        let outcome = self
+            .db
+            .create_channel_with_event(
+                Scope::Channel(self.community, channel_id),
+                NewChannel {
+                    name: &format!("sealed-{}", channel_id.simple()),
+                    channel_type,
+                    visibility: ChannelVisibility::Private,
+                    description: None,
+                    created_by: &creator_bytes,
+                    ttl_seconds: None,
+                    labels: &[],
+                    unlisted: false,
+                    admin_adds: false,
+                    handle: None,
+                    mentionable: false,
+                    membership_authority: authority,
+                    members,
+                },
+                &event,
+            )
+            .await?;
+        assert!(matches!(outcome, ChannelCreate::Created(_)));
+        Ok(channel_id)
+    }
+
+    /// Active member rows, in pubkey order.
+    async fn active_members(&self, channel: Uuid) -> Vec<Vec<u8>> {
+        sqlx::query_scalar(
+            "SELECT pubkey FROM channel_members WHERE community_id = $1 AND channel_id = $2 \
+             AND removed_at IS NULL ORDER BY pubkey",
+        )
+        .bind(self.community.as_uuid())
+        .bind(channel)
+        .fetch_all(&self.pool)
+        .await
+        .expect("read members")
+    }
+}
+
+/// A channel created with an authority stores the key and starts with no
+/// members, not even its creator; an ordinary channel keeps its owner. The
+/// community id travels with the record for the `community` tag.
+/// Mutation: let `insert_channel_rows` add the owner and members whatever
+/// the authority → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_authority_channel_is_created_with_no_members() {
+    let f = Fixture::new().await;
+    let authority = Fixture::key();
+
+    let sealed = f
+        .create(ChannelType::Stream, Some(&authority), &[])
+        .await
+        .expect("create sealed channel");
+    assert!(
+        f.active_members(sealed).await.is_empty(),
+        "the creator is not made an owner"
+    );
+    let record =
+        f.db.get_channel(Scope::Channel(f.community, sealed))
+            .await
+            .expect("read channel");
+    assert_eq!(record.membership_authority.as_deref(), Some(&authority[..]));
+    assert_eq!(record.community_id, *f.community.as_uuid());
+
+    let ordinary = f
+        .create(ChannelType::Stream, None, &[])
+        .await
+        .expect("create ordinary channel");
+    assert_eq!(f.active_members(ordinary).await.len(), 1);
+    let record =
+        f.db.get_channel(Scope::Channel(f.community, ordinary))
+            .await
+            .expect("read channel");
+    assert_eq!(record.membership_authority, None);
+}
+
+/// The create refuses what would put a member in a sealed channel: initial
+/// members, and a key that is not 32 bytes.
+/// Mutation: drop the `members` or length check in `insert_channel_rows` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_authority_channel_refuses_initial_members_and_short_keys() {
+    let f = Fixture::new().await;
+    let authority = Fixture::key();
+    let result = f
+        .create(ChannelType::Stream, Some(&authority), &[Fixture::key()])
+        .await;
+    assert!(matches!(result, Err(DbError::InvalidData(_))), "{result:?}");
+    let result = f
+        .create(ChannelType::Stream, Some(&authority[..31]), &[])
+        .await;
+    assert!(matches!(result, Err(DbError::InvalidData(_))), "{result:?}");
+}
