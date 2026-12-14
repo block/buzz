@@ -13,6 +13,16 @@ use std::sync::Arc;
 /// Public accessory prefix, shared by routing and capability discovery.
 pub const BASE_PATH: &str = "/buzz/v1";
 
+/// The contract version discovery advertises. It stays 2: an addition never
+/// changes what version 2 defines, so a client built for 2 keeps working
+/// against every later relay (`docs/buzz-v1-activity.md`, Compatibility).
+pub const VERSION: u32 = 2;
+
+/// Additions to version 2 this relay serves, by name, as discovery lists
+/// them. A client sends a new intent type or parameter only when its name is
+/// here, and ignores names it does not know. Add a name with the addition.
+pub const FEATURES: &[&str] = &[];
+
 /// Narrow versioned router; unknown accessory paths never return SPA HTML.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
