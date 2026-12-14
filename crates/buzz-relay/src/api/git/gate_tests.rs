@@ -1247,6 +1247,7 @@ fn a_writer_neither_approves_nor_escapes_its_own_signature() {
     c.signed = vec![signed_by(&[verified(BOB), verified(BOB)])];
     c.rows = vec![approve(1, ALICE)];
     assert!(!c.lands(), "nor a writer who signed nothing");
+    assert!(trace_of(&c.decide(), MAIN).principals.contains(BOB));
     c.approvers.insert(BOB.into(), person("member"));
     c.rows = vec![approve(2, BOB)];
     assert!(

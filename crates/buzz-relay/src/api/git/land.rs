@@ -1075,6 +1075,9 @@ impl<'a> Trace<'a> {
         checks: Option<&CheckInputs>,
         authority: trace::Authority,
     ) {
+        if !self.tracer.enabled() {
+            return;
+        }
         for (git_ref, base, tip) in &self.refs {
             let verdict = if denials.iter().any(|d| &d.ref_name == git_ref) {
                 trace::LandVerdict::Deny
@@ -1086,14 +1089,6 @@ impl<'a> Trace<'a> {
             };
             let c = counted.get(git_ref);
             let facts = c.and_then(|c| c.signatures.as_ref());
-            // A default-branch change brings no commits and has no rules.
-            let read = facts.is_some() || self.refs_are_head;
-            self.decided
-                .borrow_mut()
-                .push((git_ref.clone(), verdict, read));
-            if !self.tracer.enabled() {
-                continue;
-            }
             // An observed decision always carries its trace facts; without
             // them the decision reads as unavailable rather than panicking.
             debug_assert!(
@@ -1105,8 +1100,12 @@ impl<'a> Trace<'a> {
                     .trace
                     .as_ref()
                     .map(|trace| signature_decision(trace, facts.status)),
-                None => read.then(|| (BTreeMap::new(), head_read())),
+                // A default-branch change brings no commits and has no rules.
+                None => self.refs_are_head.then(|| (BTreeMap::new(), head_read())),
             };
+            self.decided
+                .borrow_mut()
+                .push((git_ref.clone(), verdict, signatures.is_some()));
             let (evidence, counted_checks) = c.map_or_else(Default::default, |c| {
                 (opaque(&c.evidence), opaque(&c.checks))
             });
