@@ -818,4 +818,62 @@ mod tests {
             assert!(doc.contains(name), "{name}: {doc}");
         }
     }
+
+    #[test]
+    fn test_env_bool_accepts_words_digits_and_blank() {
+        for raw in ["true", "1", "on", "TRUE", " on "] {
+            assert_eq!(bool::parse_env(raw), Ok(true), "{raw:?}");
+        }
+        for raw in ["false", "0", "off", ""] {
+            assert_eq!(bool::parse_env(raw), Ok(false), "{raw:?}");
+        }
+        assert!(bool::parse_env("yes").is_err());
+    }
+
+    #[test]
+    fn test_legacy_bool_alias_accepts_only_true_or_false() {
+        assert_eq!(bool::parse_alias(" TRUE "), Ok(true));
+        assert!(bool::parse_alias("1").is_err());
+    }
+
+    #[test]
+    fn test_env_integer_is_trimmed_and_may_be_negative() {
+        assert_eq!(i64::parse_env(" -5 "), Ok(-5));
+    }
+
+    #[test]
+    fn test_search_backend_reads_numbers_from_env_but_only_names_from_the_provider() {
+        use crate::settings::{BackendMode, SEARCH_BACKEND_MODE};
+        static BACKEND: Registry = Registry {
+            startup: &[],
+            live: &[&SEARCH_BACKEND_MODE],
+            retired: &[],
+        };
+        let mode = |pairs: &[(&str, &str)], provider: Option<Value>| {
+            let values = FixedValues::default();
+            values.set(SEARCH_BACKEND_MODE.key, provider);
+            let snapshot = EnvSnapshot::from_pairs(&BACKEND, pairs.iter().copied()).unwrap();
+            Settings::new(Arc::new(snapshot), Arc::new(values))
+                .get(&SEARCH_BACKEND_MODE, &EvaluationContext::for_process())
+                .0
+        };
+        assert_eq!(
+            mode(&[("BUZZ_SEARCH_BACKEND", "1")], None),
+            BackendMode::Shadow
+        );
+        assert_eq!(
+            mode(
+                &[("BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND", "7")],
+                None
+            ),
+            BackendMode::Postgres
+        );
+        assert_eq!(
+            mode(
+                &[("BUZZ_SEARCH_BACKEND", "shadow")],
+                Some(Value::Str("2".into()))
+            ),
+            BackendMode::Shadow
+        );
+    }
 }
