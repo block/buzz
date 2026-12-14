@@ -55,6 +55,11 @@ jobs:
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
     permissions:
       contents: read
+    # Same sccache setup as _ci-relay.yml: pushes write, everything else reads.
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: ${{ github.event_name == 'push' && 'READ_WRITE' || 'READ_ONLY' }}
+      SCCACHE_IDLE_TIMEOUT: "0"
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: $/.github/actions/setup
@@ -83,7 +88,22 @@ jobs:
       - name: Verify Git gate
         if: github.event_name == 'push' || inputs.git_gate
         run: just verify-git-gate
+      - name: Set up sccache
+        uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+      - name: Start sccache
+        id: sccache
+        run: |
+          if sccache --start-server; then
+            echo "wrapper=sccache" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::sccache did not start; building without it"
+            echo "wrapper=" >> "$GITHUB_OUTPUT"
+          fi
       - name: Unit tests
+        env:
+          RUSTC_WRAPPER: ${{ steps.sccache.outputs.wrapper }}
         run: just test-unit
 
   server-cross-compile:
