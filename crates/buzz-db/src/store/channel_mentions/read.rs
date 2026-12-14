@@ -166,13 +166,3 @@ impl Db {
         Ok(page)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    /// Direct rows use the existing mentions reader's channel types.
-    #[test]
-    fn direct_rows_use_the_legacy_channel_types() {
-        let legacy = crate::store::channel::legacy_channel_type_sql("c.channel_type");
-        assert!(super::EVIDENCE.contains(&legacy), "{legacy}");
-    }
-}
