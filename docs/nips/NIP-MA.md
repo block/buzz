@@ -48,6 +48,7 @@ is the list.
 | `9007` | Create group | creator | Gains `membership_authority` and `community` tags. The relay keeps it. |
 | `39000` | Group metadata | relay | Gains `membership_authority` and `community` tags |
 | `39002` | Group members | **authority** | Signed by the authority instead of the relay |
+| NIP-11 | Relay information | relay | Gains `buzz-membership-authority` in `supported_extensions` and a top-level `community_id` |
 | `9000`, `9001`, `9021`, `9022` | Put user, remove user, join, leave | requester | Stored as requests, not applied |
 | `9023` | Request decision | authority | New: approves or declines a pending request |
 
@@ -57,8 +58,9 @@ is the list.
 
 A membership authority can be named on a stream, forum or group channel.
 DMs, solo chats and system channels can't have one. Roles are the five
-Buzz already uses: `owner`, `admin`, `member`, `guest` and `bot`, limited
-as usual by channel type (a group stays people-only).
+Buzz already uses: `owner`, `admin`, `member`, `guest` and `bot`. The usual
+limits by channel type (a group stays people-only) are part of the contract
+the authority SHOULD keep (see [What the authority promises](#what-the-authority-promises)).
 
 ## Naming the authority
 
@@ -85,6 +87,10 @@ a relay that supports this NIP serves for each community host:
   "community_id": "<community UUID>"
 }
 ```
+
+It's the same value Buzz already serves as `read_state_snapshot.community_id`
+([NIP-RS](NIP-RS.md)), lifted to the top level so that this NIP doesn't depend
+on another extension being enabled.
 
 - The value is a 64-character lowercase hex key. A creator who wants to be
   the authority puts its own key there.
@@ -228,11 +234,12 @@ moderation that would remove someone from the channel instead acts at the
 community level, through the community's bans and admission rules. Those
 decide who can connect to the relay at all, which is a different question
 from who's in the channel. Someone on the list whom the community has
-banned is still on the list; they just can't connect. A relay whose
-moderation tools would remove a channel member directly (for example, a
-kick from report resolution) MUST refuse that for these channels or turn it
-into a community-level action, so the person doesn't quietly reappear with
-the next list.
+banned is still on the list; they just can't connect. A relay MUST refuse
+any moderation action that would remove a channel member directly (for
+example, a kick from report resolution) for these channels, and MUST NOT
+turn it into a community ban on its own. Removing someone from the channel
+goes through the authority. A community ban is its own action, taken by
+whoever is allowed to ban.
 
 Until the authority publishes its first list, the channel has no members.
 
@@ -342,7 +349,9 @@ current one doesn't carry every approved change: an added or joining person
 on the list at any role, a removed or leaving person off it. The relay
 keeps the id and membership of the current list and of every list accepted
 since its oldest pending request was stored, so it can check a cited list
-after a newer one replaces it. It can discard older ones.
+after a newer one replaces it. It can discard older ones. Checking the
+current list and storing the decision happen as one atomic step, so a list
+accepted in between can't slip past the check.
 
 So a list published before the request can't settle it, and a renewal
 published after the approving list doesn't break the decision. But an
