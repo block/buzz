@@ -1,17 +1,19 @@
-# aiGentis addition (not part of upstream block/buzz): publishes the Colmenis relay and push
-# gateway images to the aiGentis Amazon ECR (dev). Upstream workflows are left untouched so
+# aiGentis addition (not part of upstream block/buzz): publishes the Colmenis relay, push
+# gateway and sprig (agent pod) images to the aiGentis Amazon ECR (dev). Upstream workflows are left untouched so
 # upstream merges stay clean; they publish to ghcr.io/block/* and are not used by Colmenis.
 #
 # Images (same Dockerfiles and targets as upstream docker.yml):
 #   buzz-relay         Dockerfile, target runtime  -> dev-ecr-relay
 #   buzz-push-gateway  Dockerfile.push-gateway     -> dev-ecr-push-gateway
+#   sprig              Dockerfile.sprig, final stage -> dev-ecr-sprig (agent pods run by cl-agents-runtime)
 #
 # Triggers: push to main (skipping paths .dockerignore keeps out of the build context, as in
 # docker.yml) and manual workflow_dispatch from main; any other ref is skipped.
 #
 # AWS access uses GitHub OIDC, never static keys: the role in the repository variable
 # AWS_ECR_PUSH_ROLE_ARN is dev-iam-gha-ecr-push (buzz-infrastructure output
-# `github_ecr_push_role_arn`), trusted only for `repo:aigentis-global-services/buzz:ref:refs/heads/main`.
+# `github_ecr_push_role_arn`), trusted only for this repository's main branch. The repository is
+# being renamed buzz -> cl-agents-core (REQ-007); both names are accepted until the rename is done.
 # Jobs are skipped until the variable is set.
 #
 # Tags: the 7-character commit SHA only. The ECR repositories are IMMUTABLE, so there is never
@@ -42,7 +44,7 @@ concurrency:
 jobs:
   publish:
     name: Publish ${{ matrix.image }}
-    if: ${{ github.repository == 'aigentis-global-services/buzz' && vars.AWS_ECR_PUSH_ROLE_ARN != '' && github.ref == 'refs/heads/main' }}
+    if: ${{ contains(fromJSON('["aigentis-global-services/buzz", "aigentis-global-services/cl-agents-core"]'), github.repository) && vars.AWS_ECR_PUSH_ROLE_ARN != '' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -60,6 +62,10 @@ jobs:
             repository: dev-ecr-push-gateway
             file: ./Dockerfile.push-gateway
             target: runtime
+          - image: sprig
+            repository: dev-ecr-sprig
+            file: ./Dockerfile.sprig
+            target: "" # single runtime stage after the builder
     env:
       AWS_REGION: us-east-2
       ECR_REGISTRY: 350146358209.dkr.ecr.us-east-2.amazonaws.com
