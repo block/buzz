@@ -9,6 +9,7 @@
 use crate::admission::AdmissionError;
 use crate::connection::{AuthState, ConnectionState};
 use crate::protocol::{ClientMessage, RelayMessage};
+use crate::settings;
 use crate::state::AppState;
 use buzz_auth::LimitType;
 
@@ -73,9 +74,11 @@ pub(crate) async fn enforce_ws_admission(
         }
     };
 
-    let limits = &state.auth.config().rate_limits;
-    let (ws_window_secs, ws_limit) =
-        crate::admission::ws_admission_budget(limits.human_ws_events_per_sec);
+    let flags = &state.feature_flags;
+    let community = conn.tenant.community();
+    let (ws_window_secs, ws_limit) = crate::admission::ws_admission_budget(
+        flags.for_community(&settings::HUMAN_WS_EVENTS_PER_SEC, community),
+    );
     let ws_result = crate::admission::check_principal(
         state.admission_rate_limiter.as_ref(),
         &conn.tenant,
@@ -90,9 +93,9 @@ pub(crate) async fn enforce_ws_admission(
     if matches!(msg, ClientMessage::Event(event) if !buzz_core::kind::is_ephemeral(event.kind.as_u16() as u32))
     {
         let message_limit = if is_agent {
-            crate::admission::agent_tier::agent_messages_per_min(state, &pubkey).await
+            crate::admission::agent_tier::agent_messages_per_min(state, community, &pubkey).await
         } else {
-            Ok(limits.human_messages_per_min)
+            Ok(flags.for_community(&settings::HUMAN_MESSAGES_PER_MIN, community))
         };
         let message_result = match message_limit {
             Ok(limit) => {
