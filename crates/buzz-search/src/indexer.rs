@@ -117,6 +117,13 @@ pub const UNAVAILABLE_GAUGE: &str = "buzz_search_index_unavailable";
 /// generation is skipped (settling, backing off, or broken).
 pub const BUILDING_OUTBOX_DEPTH_GAUGE: &str = "buzz_search_building_outbox_depth";
 
+/// Counter of documents the indexer wrote (`op="write"`) to or removed
+/// (`op="remove"`) from the `building` generation's index. It is apart from
+/// `buzz_search_indexed_documents_total`, which counts the `active` generation
+/// only, so summing that counter by `op` does not count a dual-written
+/// document twice. It shows a blue/green build's write throughput.
+pub const BUILDING_INDEXED_DOCUMENTS_COUNTER: &str = "buzz_search_building_indexed_documents_total";
+
 /// The indexer flags' values for one pass, as the relay reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexerFlags {
@@ -1298,6 +1305,11 @@ impl Indexer {
             .increment(active_written);
         metrics::counter!("buzz_search_indexed_documents_total", "op" => "remove")
             .increment(active_removed);
+        // Every generation that is not `active` is the `building` one.
+        metrics::counter!(BUILDING_INDEXED_DOCUMENTS_COUNTER, "op" => "write")
+            .increment(total_written - active_written);
+        metrics::counter!(BUILDING_INDEXED_DOCUMENTS_COUNTER, "op" => "remove")
+            .increment(total_removed - active_removed);
         report.batches += 1;
         report.written += total_written;
         report.removed += total_removed;
