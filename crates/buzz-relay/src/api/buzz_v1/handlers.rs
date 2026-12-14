@@ -168,6 +168,22 @@ enum Shape {
     Mentions,
 }
 
+/// The most a row's read anchor adds to its serialized row: both ids and the
+/// longest `at`.
+const ANCHOR_BYTES: usize = 196;
+
+impl Shape {
+    /// The response limit. A `since` read has room for every changed row's
+    /// read anchor on top of the usual limit, so a delta does not start over
+    /// only because its rows carry anchors.
+    fn limit(self) -> usize {
+        match self {
+            Shape::Since => auth::MAX_RESPONSE_BYTES + activity::MAX_SINCE_ROWS * ANCHOR_BYTES,
+            Shape::Page | Shape::Mentions => auth::MAX_RESPONSE_BYTES,
+        }
+    }
+}
+
 /// The serialized response body, at most `limit` bytes unless a single row
 /// is larger. A page too large is cut and continues from `next`; a `since`
 /// read too large asks the caller to start over.
@@ -223,7 +239,7 @@ pub(super) async fn activity(
             Select::Since(_) => Shape::Since,
             _ => Shape::Page,
         };
-        auth::json_response(body(page, &filter, shape, auth::MAX_RESPONSE_BYTES)?)
+        auth::json_response(body(page, &filter, shape, shape.limit())?, shape.limit())
     })
     .await
     .map_err(|_| Error::unavailable())?
@@ -242,12 +258,8 @@ pub(super) async fn mentions(
         let Query(query) = query.map_err(|_| Error::invalid())?;
         let (query, filter) = parse_mentions(query).ok_or_else(Error::invalid)?;
         let page = read(&state, &headers, &principal, &query).await?;
-        auth::json_response(body(
-            page,
-            filter,
-            Shape::Mentions,
-            auth::MAX_RESPONSE_BYTES,
-        )?)
+        let shape = Shape::Mentions;
+        auth::json_response(body(page, filter, shape, shape.limit())?, shape.limit())
     })
     .await
     .map_err(|_| Error::unavailable())?
@@ -509,6 +521,76 @@ mod tests {
         fields.sort();
         assert_eq!(fields, ["next", "rows"]);
         assert_eq!(feed["rows"].as_array().unwrap().len(), kept.len());
+    }
+
+    #[test]
+    fn a_since_read_that_fit_before_anchors_still_fits_with_them() {
+        let page = |text: &str, anchor: Option<&activity::Anchor>| Page {
+            rows: (0..activity::MAX_SINCE_ROWS)
+                .map(|i| Row {
+                    anchor: anchor.cloned(),
+                    ..row(i, text)
+                })
+                .collect(),
+            totals: Some(Totals::default()),
+            marker: Some(Marker {
+                seq: i64::MAX,
+                micros: i64::MAX,
+            }),
+            ..Page::default()
+        };
+        let filter = filter_tag(&RowKind::LIST);
+        let size = |page: Page| {
+            body(page, &filter, Shape::Since, usize::MAX)
+                .unwrap_or_else(|_| panic!("body"))
+                .len()
+        };
+
+        // Previews as long as fit the response limit without anchors.
+        let slack = auth::MAX_RESPONSE_BYTES - size(page("", None));
+        let preview_bytes = slack / activity::MAX_SINCE_ROWS;
+        let wide = "\u{4e2d}".repeat(preview_bytes / 3);
+        let text = wide + &"x".repeat(preview_bytes % 3);
+        assert!(text.chars().count() <= activity::PREVIEW_CHARS);
+
+        // The anchor a read row carries pushes them over it.
+        let read = activity::Anchor {
+            read_through: Some(activity::ReadThrough {
+                id: Some("ab".repeat(32)),
+                at: 1_700_000_000,
+            }),
+            unread_from: None,
+        };
+        assert!(size(page(&text, None)) <= auth::MAX_RESPONSE_BYTES);
+        assert!(size(page(&text, Some(&read))) > auth::MAX_RESPONSE_BYTES);
+
+        // No anchor adds more than `ANCHOR_BYTES` to its row.
+        let largest = activity::Anchor {
+            read_through: Some(activity::ReadThrough {
+                id: Some("ab".repeat(32)),
+                at: i64::MIN,
+            }),
+            unread_from: Some("ab".repeat(32)),
+        };
+        let row_bytes = |row: &Row| serde_json::to_vec(row).unwrap().len();
+        let plain = row(0, &text);
+        let anchored = Row {
+            anchor: Some(largest.clone()),
+            ..plain.clone()
+        };
+        assert!(row_bytes(&anchored) <= row_bytes(&plain) + ANCHOR_BYTES);
+
+        // A `since` read returns every row, each with the largest anchor.
+        let since = Shape::Since.limit();
+        let bytes = body(page(&text, Some(&largest)), &filter, Shape::Since, since)
+            .unwrap_or_else(|_| panic!("body"));
+        let parsed = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(parsed["reset"], json!(false));
+        assert_eq!(
+            parsed["rows"].as_array().unwrap().len(),
+            activity::MAX_SINCE_ROWS
+        );
+        assert!(auth::json_response(bytes, since).is_ok());
     }
 
     #[test]
