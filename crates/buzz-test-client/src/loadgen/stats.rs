@@ -14,6 +14,7 @@ pub enum Op {
     History,
     PublishEphemeral,
     PublishMessage,
+    PublishReaction,
     PublishEdit,
     PublishDelete,
     Deliver,
@@ -59,14 +60,19 @@ pub enum Op {
     SearchPage2,
     SearchWsReq,
     SearchFilterOnly,
+    /// End-to-end search visibility lag (publish/edit/delete -> `/query`).
+    SearchVisibilityPublish,
+    SearchVisibilityEdit,
+    SearchVisibilityDelete,
 }
 
 impl Op {
-    pub const ALL: [Op; 42] = [
+    pub const ALL: [Op; 46] = [
         Op::WsConnect,
         Op::History,
         Op::PublishEphemeral,
         Op::PublishMessage,
+        Op::PublishReaction,
         Op::PublishEdit,
         Op::PublishDelete,
         Op::Deliver,
@@ -105,7 +111,17 @@ impl Op {
         Op::SearchPage2,
         Op::SearchWsReq,
         Op::SearchFilterOnly,
+        Op::SearchVisibilityPublish,
+        Op::SearchVisibilityEdit,
+        Op::SearchVisibilityDelete,
     ];
+
+    pub fn is_visibility(self) -> bool {
+        matches!(
+            self,
+            Op::SearchVisibilityPublish | Op::SearchVisibilityEdit | Op::SearchVisibilityDelete
+        )
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -113,6 +129,7 @@ impl Op {
             Op::History => "history_eose",
             Op::PublishEphemeral => "publish_ephemeral_ok",
             Op::PublishMessage => "publish_message_ok",
+            Op::PublishReaction => "publish_reaction_ok",
             Op::PublishEdit => "publish_edit_ok",
             Op::PublishDelete => "publish_delete_ok",
             Op::Deliver => "deliver",
@@ -151,36 +168,58 @@ impl Op {
             Op::SearchPage2 => "search_page2",
             Op::SearchWsReq => "search_ws_req",
             Op::SearchFilterOnly => "search_filter_only",
+            Op::SearchVisibilityPublish => "search_visibility_publish",
+            Op::SearchVisibilityEdit => "search_visibility_edit",
+            Op::SearchVisibilityDelete => "search_visibility_delete",
         }
     }
 }
 
 /// Why a step crossed the abort thresholds, if it did. Every operation but
 /// seeding counts toward the latency limit; delivery has no error signal of
-/// its own, so it is left out of the error-rate limit. Operations in flight
-/// when the window ends are reported but not judged: they have not failed
-/// yet. The run stops and each one settles, so a stalled operation shows up
-/// as an error in the shutdown window.
+/// its own, so it is left out of the error-rate limit. Visibility lag probes
+/// are judged against `abort.max_visibility_p95_ms` instead of the request
+/// latency ceilings. Operations in flight when the window ends are reported
+/// but not judged: they have not failed yet. The run stops and each one
+/// settles, so a stalled operation shows up as an error in the shutdown window.
 pub fn abort_reason(
     summaries: &[(Op, OpSummary)],
-    max_error_rate: f64,
-    max_p99_ms: f64,
+    abort: &super::scenario::Abort,
 ) -> Option<String> {
     summaries
         .iter()
         .filter(|(op, s)| *op != Op::Seed && s.count + s.errors > 0)
         .find_map(|(op, s)| {
-            if *op != Op::Deliver && s.error_rate() > max_error_rate {
+            if *op != Op::Deliver && s.error_rate() > abort.max_error_rate {
                 Some(format!(
-                    "{} error rate {:.3} > {max_error_rate}",
+                    "{} error rate {:.3} > {}",
                     op.name(),
-                    s.error_rate()
+                    s.error_rate(),
+                    abort.max_error_rate
                 ))
-            } else if s.p99_ms > max_p99_ms {
+            } else if op.is_visibility() {
+                if s.p95_ms > abort.max_visibility_p95_ms {
+                    Some(format!(
+                        "{} p95 {:.1} ms > {} ms",
+                        op.name(),
+                        s.p95_ms,
+                        abort.max_visibility_p95_ms
+                    ))
+                } else {
+                    None
+                }
+            } else if let Some(max_p95_ms) = abort.max_p95_ms.filter(|&lim| s.p95_ms > lim) {
                 Some(format!(
-                    "{} p99 {:.1} ms > {max_p99_ms} ms",
+                    "{} p95 {:.1} ms > {max_p95_ms} ms",
                     op.name(),
-                    s.p99_ms
+                    s.p95_ms
+                ))
+            } else if s.p99_ms > abort.max_p99_ms {
+                Some(format!(
+                    "{} p99 {:.1} ms > {} ms",
+                    op.name(),
+                    s.p99_ms,
+                    abort.max_p99_ms
                 ))
             } else {
                 None
@@ -404,6 +443,7 @@ pub struct OpSummary {
     pub pending: u64,
     pub p50_ms: f64,
     pub p90_ms: f64,
+    pub p95_ms: f64,
     pub p99_ms: f64,
     pub max_ms: f64,
 }
@@ -484,6 +524,7 @@ fn summarize(buckets: &[u64], errors: u64, throttled: u64, pending: u64) -> OpSu
         pending,
         p50_ms: pct(0.50),
         p90_ms: pct(0.90),
+        p95_ms: pct(0.95),
         p99_ms: pct(0.99),
         max_ms: buckets
             .iter()
@@ -510,6 +551,7 @@ pub fn ops_json(summaries: &[(Op, OpSummary)], secs: f64) -> Value {
                 "per_sec": round(s.count as f64 / secs.max(1e-9)),
                 "p50_ms": round(s.p50_ms),
                 "p90_ms": round(s.p90_ms),
+                "p95_ms": round(s.p95_ms),
                 "p99_ms": round(s.p99_ms),
                 "max_ms": round(s.max_ms),
             }),
@@ -581,18 +623,51 @@ mod tests {
 
     #[test]
     fn abort_judges_error_rate_and_every_latency_including_delivery() {
+        use super::super::scenario::Abort;
+
+        let abort = |max_error_rate, max_p99_ms| Abort {
+            max_error_rate,
+            max_p99_ms,
+            max_p95_ms: None,
+            max_visibility_p95_ms: 120_000.0,
+        };
+
         let stats = Stats::default();
         stats.ok(Op::PublishMessage, Duration::from_millis(2));
         stats.ok(Op::Deliver, Duration::from_millis(900));
         let base = Snapshot::default();
         let slow_delivery = stats.snapshot().since(&base);
-        let reason = abort_reason(&slow_delivery, 0.05, 500.0).expect("slow delivery aborts");
+        let reason =
+            abort_reason(&slow_delivery, &abort(0.05, 500.0)).expect("slow delivery aborts");
         assert!(reason.starts_with("deliver p99"), "{reason}");
-        assert_eq!(abort_reason(&slow_delivery, 0.05, 5_000.0), None);
+        assert_eq!(abort_reason(&slow_delivery, &abort(0.05, 5_000.0)), None);
+
+        // Optional max_p95_ms trips when p95 exceeds the budget.
+        let p95_abort = Abort {
+            max_p95_ms: Some(800.0),
+            ..abort(0.05, 5_000.0)
+        };
+        let reason = abort_reason(&slow_delivery, &p95_abort).expect("p95 limit aborts");
+        assert!(reason.starts_with("deliver p95"), "{reason}");
+
+        // Visibility ops are judged against max_visibility_p95_ms, not max_p95_ms/max_p99_ms.
+        let vis = Stats::default();
+        vis.ok(Op::SearchVisibilityPublish, Duration::from_secs(2));
+        let vis_window = vis.snapshot().since(&base);
+        assert_eq!(abort_reason(&vis_window, &p95_abort), None);
+        let tight_vis = Abort {
+            max_visibility_p95_ms: 1_000.0,
+            ..p95_abort
+        };
+        let reason = abort_reason(&vis_window, &tight_vis).expect("slow visibility aborts");
+        assert!(
+            reason.starts_with("search_visibility_publish p95"),
+            "{reason}"
+        );
 
         stats.err(Op::PublishMessage, "error: boom");
         let failing = stats.snapshot().since(&base);
-        let reason = abort_reason(&failing, 0.05, 5_000.0).expect("errors abort");
+        let reason = abort_reason(&failing, &abort(0.05, 5_000.0)).expect("errors abort");
         assert!(
             reason.starts_with("publish_message_ok error rate"),
             "{reason}"
@@ -601,7 +676,7 @@ mod tests {
         let seeding = Stats::default();
         seeding.err(Op::Seed, "error: boom");
         assert_eq!(
-            abort_reason(&seeding.snapshot().since(&base), 0.05, 1.0),
+            abort_reason(&seeding.snapshot().since(&base), &abort(0.05, 1.0)),
             None
         );
     }
@@ -643,14 +718,24 @@ mod tests {
         let straddling = stats.begin(Op::PublishEphemeral);
         let window = stats.snapshot().since(&Snapshot::default());
         // One healthy operation still in flight is not a 100% error rate.
-        assert_eq!(abort_reason(&window, 0.0, 5_000.0), None);
+        assert_eq!(
+            abort_reason(
+                &window,
+                &super::super::scenario::Abort {
+                    max_error_rate: 0.0,
+                    ..Default::default()
+                },
+            ),
+            None
+        );
         assert_eq!(summary(&stats, Op::PublishEphemeral).error_rate(), 0.0);
         assert_eq!(ops_json(&window, 1.0)["publish_ephemeral_ok"]["pending"], 1);
 
         // Once it settles as a failure, it counts.
         straddling.err("OK timeout");
         let window = stats.snapshot().since(&Snapshot::default());
-        let reason = abort_reason(&window, 0.05, 5_000.0).expect("a settled error aborts");
+        let reason = abort_reason(&window, &super::super::scenario::Abort::default())
+            .expect("a settled error aborts");
         assert!(
             reason.starts_with("publish_ephemeral_ok error rate 1.000"),
             "{reason}"

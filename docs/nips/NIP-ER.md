@@ -146,6 +146,8 @@ For authenticated author subscriptions matching a latest event with a valid `not
 
 If a replacement with a future `not_before` is accepted while an authenticated author subscription is open, the relay SHOULD send that replacement immediately as state sync. The relay SHOULD send it again when it becomes due. Clients MUST deduplicate persisted reminder state by event `id` and address.
 
+Due-time delivery is at least once. A relay that cannot confirm that it delivered a due event, because it or its store failed in between, MAY send it again, so a client can receive the same due event more than once. Clients MUST deduplicate by event `id`, as above.
+
 Relays MAY implement due-time delivery with a timer, cron, sorted queue, or lazy query-time evaluation. Lazy implementations that do not proactively push due events still conform if they preserve the author-only privacy rules and return due reminders on later authenticated queries. Relays SHOULD advertise `limitation.due_delivery_mode` as `"push"` when they proactively emit due signals and `"lazy"` when they only surface due reminders on query.
 
 ## Client behavior
