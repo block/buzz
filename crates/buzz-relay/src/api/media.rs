@@ -728,6 +728,18 @@ async fn upload_blob_result(
     }
 
     serving_write.finish().await.map_err(serving_lease_lost)?;
+    // Counted only once the upload is accepted, so a retry after a failure
+    // isn't counted twice.
+    if matches!(
+        descriptor.mime_type.as_str(),
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+    ) {
+        metrics::counter!(
+            "buzz_media_upload_usage_total",
+            "usage" => buzz_media::thumbnail::Usage::label(&auth.auth_event)
+        )
+        .increment(1);
+    }
     Ok(Json(descriptor))
 }
 
@@ -5290,6 +5302,38 @@ mod tests {
                         &["variant", "outcome"]
                     ),
                     want
+                );
+            }
+
+            /// An accepted image upload counts once under its usage; other
+            /// files aren't counted.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn accepted_image_uploads_are_counted_by_usage() {
+                use metrics_util::debugging::DebuggingRecorder;
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {});
+                let recorder = DebuggingRecorder::new();
+                let snapshotter = recorder.snapshotter();
+                metrics::with_local_recorder(&recorder, || {
+                    for body in [blank_png(64, 3), b"plain text notes".to_vec()] {
+                        let sha = sha256_hex(&body);
+                        let proof = blossom_upload_auth_value(&Keys::generate(), &f.host, &sha);
+                        let (status, _, response) = upload_request_with(
+                            &f.rt,
+                            &f.state,
+                            "/upload",
+                            &f.host,
+                            (Some(&sha), &body),
+                            &[&proof],
+                            None,
+                        );
+                        assert_eq!(status, StatusCode::OK, "upload: {response:?}");
+                    }
+                });
+                assert_eq!(
+                    series(&snapshotter, "buzz_media_upload_usage_total", &["usage"]),
+                    [(vec!["none".to_owned()], 1)]
                 );
             }
 

@@ -452,8 +452,12 @@ pub(crate) fn describe_redis_metrics() {
     );
 }
 
-/// Register the media read and build metrics.
+/// Register the media upload, read and build metrics.
 pub(crate) fn describe_media_metrics() {
+    metrics::describe_counter!(
+        "buzz_media_upload_usage_total",
+        "Accepted image uploads by the usage their auth event names"
+    );
     metrics::describe_counter!(
         "buzz_media_reads_total",
         "Media GET and HEAD requests by variant and how they were answered"

@@ -176,6 +176,55 @@ fn is_apng(bytes: &[u8]) -> bool {
     false
 }
 
+/// What an upload is for, from the `usage` tag of its Blossom auth event
+/// (docs/nips/NIP-B7-labels.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Usage {
+    Emoji,
+    Attachment,
+    Avatar,
+}
+
+impl Usage {
+    /// The value of the event's one `usage` tag. None when the tag is
+    /// missing, repeated or unknown, so new values don't break older relays.
+    pub fn from_auth(event: &nostr::Event) -> Option<Self> {
+        let mut values = event
+            .tags
+            .iter()
+            .filter(|tag| tag.kind().to_string() == "usage")
+            .map(|tag| tag.content());
+        let value = values.next()??;
+        if values.next().is_some() {
+            return None;
+        }
+        match value {
+            "emoji" => Some(Self::Emoji),
+            "attachment" => Some(Self::Attachment),
+            "avatar" => Some(Self::Avatar),
+            _ => None,
+        }
+    }
+
+    /// The `usage` label of `buzz_media_upload_usage_total` for an upload's auth
+    /// event: its usage, `none` without a `usage` tag, or `unknown`.
+    pub fn label(event: &nostr::Event) -> &'static str {
+        match Self::from_auth(event) {
+            Some(Self::Emoji) => "emoji",
+            Some(Self::Attachment) => "attachment",
+            Some(Self::Avatar) => "avatar",
+            None if event
+                .tags
+                .iter()
+                .any(|tag| tag.kind().to_string() == "usage") =>
+            {
+                "unknown"
+            }
+            None => "none",
+        }
+    }
+}
+
 /// Generate an image's metadata and its thumbnails, the variants stored at
 /// upload.
 ///
@@ -412,6 +461,41 @@ mod tests {
         ));
         let webp = generate_variant_sync(&bytes, "image/gif", EMOJI).unwrap();
         assert!(!is_animated(&webp, "image/webp"));
+    }
+
+    #[test]
+    fn usage_is_read_from_one_known_usage_tag() {
+        let keys = nostr::Keys::generate();
+        let usage = |tags: &[&[&str]]| {
+            let tags = tags
+                .iter()
+                .map(|t| nostr::Tag::parse(t.iter().copied()).unwrap());
+            let event = nostr::EventBuilder::new(nostr::Kind::from(24242), "Upload")
+                .tags(tags)
+                .sign_with_keys(&keys)
+                .unwrap();
+            (Usage::from_auth(&event), Usage::label(&event))
+        };
+        assert_eq!(
+            usage(&[&["t", "upload"], &["usage", "emoji"]]),
+            (Some(Usage::Emoji), "emoji")
+        );
+        assert_eq!(
+            usage(&[&["usage", "attachment"]]),
+            (Some(Usage::Attachment), "attachment")
+        );
+        assert_eq!(
+            usage(&[&["usage", "avatar"]]),
+            (Some(Usage::Avatar), "avatar")
+        );
+        assert_eq!(usage(&[&["t", "upload"]]), (None, "none"), "missing");
+        assert_eq!(usage(&[&["usage", "banner"]]), (None, "unknown"), "unknown");
+        assert_eq!(usage(&[&["usage"]]), (None, "unknown"), "valueless");
+        assert_eq!(
+            usage(&[&["usage", "emoji"], &["usage", "avatar"]]),
+            (None, "unknown"),
+            "repeated"
+        );
     }
 
     fn gif(size: u32, delays: &[u32]) -> Vec<u8> {
