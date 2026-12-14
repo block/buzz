@@ -689,6 +689,102 @@ async fn an_agents_schedule_is_sent_and_ends_with_its_owners_ban() {
     );
 }
 
+/// An agent's release meets the message limit of its rate tier.
+/// Mutation: release agents at the standard limit regardless of tier → RED
+/// (the elevated agent's schedule is never sent).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn an_agents_release_uses_its_rate_tier() {
+    use crate::admission::agent_tier::{self, AgentTier};
+
+    let mut b = bench().await;
+    let owner = std::mem::replace(&mut b.author, Keys::generate());
+    let (state, community) = (&b.f.state, b.f.tenant.community());
+    let (agent, owner) = (
+        b.author.public_key().to_bytes(),
+        owner.public_key().to_bytes(),
+    );
+    for user in [&agent, &owner] {
+        state
+            .db
+            .ensure_user(buzz_db::Scope::Home(community), user)
+            .await
+            .expect("user");
+    }
+    assert!(state
+        .db
+        .set_agent_owner(buzz_db::Scope::Home(community), &agent, &owner)
+        .await
+        .expect("set the owner"));
+    state
+        .db
+        .add_member(
+            buzz_db::Scope::Channel(community, b.channel),
+            &agent,
+            MemberRole::Member,
+            None,
+        )
+        .await
+        .expect("join");
+    state.invalidate_membership(&b.f.tenant, b.channel, &agent);
+
+    // Spend the standard allowance with a bounded fixture: the exact quota
+    // counter at the standard limit, with a TTL that outlives both passes.
+    let limits = &state.auth.config().rate_limits;
+    let standard = AgentTier::Standard.messages_per_min(limits);
+    assert!(standard + 2 <= AgentTier::Elevated.messages_per_min(limits));
+    let key = buzz_auth::rate_limit::rate_limit_key(
+        &b.f.tenant,
+        &b.author.public_key(),
+        &LimitType::Messages,
+    );
+    let mut redis = state.redis_pool.clone();
+    let _: () = redis::cmd("SET")
+        .arg(&key)
+        .arg(standard)
+        .arg("EX")
+        .arg(120)
+        .query_async(&mut redis)
+        .await
+        .expect("seed the quota counter");
+
+    let due = b.now + 3600;
+    let message = note(&b, b.channel, due, "from an elevated agent", &[]);
+    let address = schedule(&b, &message).await;
+    pass(state, due).await;
+    assert_eq!(outcome(&b, &address).await, None);
+
+    agent_tier::set(
+        &state.redis_pool,
+        &b.author.public_key(),
+        AgentTier::Elevated,
+    )
+    .await
+    .expect("raise the tier");
+    // The standard release spent one more attempt, and the window is still
+    // open, so only the elevated limit lets the second attempt through.
+    let (count, ttl_ms): (u64, i64) = redis::pipe()
+        .cmd("GET")
+        .arg(&key)
+        .cmd("PTTL")
+        .arg(&key)
+        .query_async(&mut redis)
+        .await
+        .expect("read the quota counter");
+    assert_eq!(count, standard + 1);
+    assert!(ttl_ms > 0, "the quota window expired between passes");
+    // The deferral holds the schedule until the counter's TTL (at most 120 s).
+    pass(state, due + 121).await;
+    assert_eq!(outcome(&b, &address).await, sent(&message));
+    agent_tier::set(
+        &state.redis_pool,
+        &b.author.public_key(),
+        AgentTier::Standard,
+    )
+    .await
+    .expect("reset the tier");
+}
+
 /// NIP-SL §Release: removing a direct member or an agent's stored owner from
 /// `relay_members`, or removing an author from `pubkey_allowlist`, ends the
 /// pending send as `failed/not_permitted` at release time instead of posting.
