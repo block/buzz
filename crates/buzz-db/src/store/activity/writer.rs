@@ -113,6 +113,17 @@ struct StagedThread {
     earning: Option<Message>,
 }
 
+impl StagedThread {
+    /// A reply of the thread: its newest, and its newest that earns attention
+    /// when it does.
+    fn keep(&mut self, message: Message, earns: bool) {
+        if earns {
+            keep_newer(&mut self.earning, message.clone());
+        }
+        keep_newer(&mut self.newest, message);
+    }
+}
+
 /// What one transaction contributes to one channel's rows.
 #[derive(Debug, Default)]
 pub(crate) struct Staged {
@@ -242,10 +253,7 @@ pub(crate) fn stage(
         keep_newer(&mut staged.head, message.clone());
     }
     if let Some(thread) = root.and_then(|root| staged.threads.get_mut(&root)) {
-        if earns {
-            keep_newer(&mut thread.earning, message.clone());
-        }
-        keep_newer(&mut thread.newest, message);
+        thread.keep(message, earns);
     }
 
     // The author has read their own message. A broadcast reply sits in both

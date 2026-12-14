@@ -271,6 +271,65 @@ async fn pointed_at(db: &crate::Db, community: buzz_core::CommunityId) -> Vec<Ve
     .expect("read attention pointers")
 }
 
+/// A channel of a community, for the rows a test adds to it.
+struct Room<'a> {
+    db: &'a crate::Db,
+    community: buzz_core::CommunityId,
+    channel: Uuid,
+}
+
+impl Room<'_> {
+    /// A reply to `question` that is for agents only, so it earns no
+    /// attention.
+    async fn reply_for_agents(&self, author: &nostr::Keys, question: &nostr::Event) {
+        use super::scrub_postgres_tests::timestamp;
+        use nostr::{EventBuilder, Kind, Tag, Timestamp};
+        let status = EventBuilder::new(Kind::Custom(9), "bob's status")
+            .tags([
+                Tag::parse(["h", &self.channel.to_string()]).unwrap(),
+                Tag::parse(["e", &question.id.to_hex(), "", "root"]).unwrap(),
+                Tag::parse(["e", &question.id.to_hex(), "", "reply"]).unwrap(),
+                Tag::parse(["audience", "agents"]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::now())
+            .sign_with_keys(author)
+            .unwrap();
+        let thread = crate::event::ThreadMetadataParams {
+            event_id: status.id.as_bytes(),
+            event_created_at: timestamp(&status),
+            channel_id: self.channel,
+            parent_event_id: Some(question.id.as_bytes()),
+            parent_event_created_at: Some(timestamp(question)),
+            root_event_id: Some(question.id.as_bytes()),
+            root_event_created_at: Some(timestamp(question)),
+            depth: 1,
+            broadcast: false,
+        };
+        let scope = crate::Scope::Channel(self.community, self.channel);
+        self.db
+            .insert_event_with_thread_metadata(scope, &status, Some(thread))
+            .await
+            .unwrap();
+    }
+
+    /// A thread row that points at a reply of `key`'s, as a write in flight
+    /// leaves one after an erasure.
+    async fn late_pointer(&self, key: &[u8]) {
+        sqlx::query(
+            "INSERT INTO thread_heads (community_id, root_id, channel_id, attention_pubkey,
+                updated_at)
+             VALUES ($1, $2, $3, $4, now())",
+        )
+        .bind(self.community.as_uuid())
+        .bind(Uuid::new_v4().as_bytes().repeat(2))
+        .bind(self.channel)
+        .bind(key)
+        .execute(self.db.pool())
+        .await
+        .expect("a late pointer");
+    }
+}
+
 /// A thread row whose newest reply is another person's, for agents only,
 /// still points at her reply as the newest to earn attention. Erasing her
 /// messages clears the pointer, and so does the run's last step for one that
@@ -285,8 +344,6 @@ async fn pointed_at(db: &crate::Db, community: buzz_core::CommunityId) -> Vec<Ve
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn account_deletion_forgets_attention_pointers_to_her_replies() {
-    use super::scrub_postgres_tests::timestamp;
-    use nostr::{EventBuilder, Kind, Tag, Timestamp};
     let (db, community, channel, alice, bob) = setup().await;
     activity::set_writer_enabled(true);
     let question = message(&db, community, channel, &bob, "bob asks", None).await;
@@ -299,34 +356,12 @@ async fn account_deletion_forgets_attention_pointers_to_her_replies() {
         Some((&question, &question, 1)),
     )
     .await;
-    let status = EventBuilder::new(Kind::Custom(9), "bob's status")
-        .tags([
-            Tag::parse(["h", &channel.to_string()]).unwrap(),
-            Tag::parse(["e", &question.id.to_hex(), "", "root"]).unwrap(),
-            Tag::parse(["e", &question.id.to_hex(), "", "reply"]).unwrap(),
-            Tag::parse(["audience", "agents"]).unwrap(),
-        ])
-        .custom_created_at(Timestamp::now())
-        .sign_with_keys(&bob)
-        .unwrap();
-    let thread = crate::event::ThreadMetadataParams {
-        event_id: status.id.as_bytes(),
-        event_created_at: timestamp(&status),
-        channel_id: channel,
-        parent_event_id: Some(question.id.as_bytes()),
-        parent_event_created_at: Some(timestamp(&question)),
-        root_event_id: Some(question.id.as_bytes()),
-        root_event_created_at: Some(timestamp(&question)),
-        depth: 1,
-        broadcast: false,
+    let room = Room {
+        db: &db,
+        community,
+        channel,
     };
-    db.insert_event_with_thread_metadata(
-        crate::Scope::Channel(community, channel),
-        &status,
-        Some(thread),
-    )
-    .await
-    .unwrap();
+    room.reply_for_agents(&bob, &question).await;
     activity::flush().await;
     let alice_key = alice.public_key().to_bytes().to_vec();
     let bob_key = bob.public_key().to_bytes().to_vec();
@@ -356,18 +391,7 @@ async fn account_deletion_forgets_attention_pointers_to_her_replies() {
 
     // A pointer of hers that reappears, as from a write still in flight, is
     // not planned again; the run's last step clears it, so a rerun finishes.
-    sqlx::query(
-        "INSERT INTO thread_heads (community_id, root_id, channel_id, attention_pubkey,
-            updated_at)
-         VALUES ($1, $2, $3, $4, now())",
-    )
-    .bind(community.as_uuid())
-    .bind(Uuid::new_v4().as_bytes().repeat(2))
-    .bind(channel)
-    .bind(&alice_key)
-    .execute(db.pool())
-    .await
-    .expect("a late pointer");
+    room.late_pointer(&alice_key).await;
     let start = serde_json::json!({
         "target_pubkeys": [hex::encode(&alice_key)],
         "trusted_relay_pubkey": null,
