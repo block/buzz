@@ -190,8 +190,9 @@ list, as if it had applied the adds, role changes and removals one at a
 time. People the list drops are removed the way kind:9001 removes them, so
 their history stays. The same notices fire as for those individual changes,
 and none fire when a request is only stored. Everything the relay says
-about membership (access checks, the kind:39001 admins it derives, NIP-CL's
-`#p` channel lists and compact membership modes) follows the list.
+about membership (access checks, the kind:39001 admins it derives, in the
+shape it uses today, NIP-CL's `#p` channel lists and compact membership
+modes) follows the list.
 
 Nothing else changes membership in these channels. The relay doesn't
 auto-join anyone into one (a default channel can't have a membership
@@ -217,7 +218,9 @@ and nothing else unless its own list makes it a member.
 
 In an open channel, anyone in the community can read the list. In a private
 channel, members, the authority, anyone the current list names, and anyone
-the current list removed from the one before it can read it. A reader
+the current list removed from the one before it can read it, except a
+`writer`. A `writer` can't read the channel at all, the list included; it
+learns its own membership from the relay's membership notices. A reader
 outside the relay can get it from anywhere: the signature is what matters,
 not where it came from.
 
