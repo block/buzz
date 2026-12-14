@@ -57,10 +57,11 @@ is the list.
 ## Scope
 
 A membership authority can be named on a stream, forum or group channel.
-DMs, solo chats and system channels can't have one. Roles are the five
-Buzz already uses: `owner`, `admin`, `member`, `guest` and `bot`. The usual
+DMs, solo chats and system channels can't have one. Roles are the five Buzz
+already uses: `owner`, `admin`, `member`, `guest` and `bot`. The usual
 limits by channel type (a group stays people-only) are part of the contract
-the authority SHOULD keep (see [What the authority promises](#what-the-authority-promises)).
+the authority SHOULD keep (see [What the authority
+promises](#what-the-authority-promises)).
 
 ## Naming the authority
 
@@ -124,14 +125,15 @@ kind:9007 and serve it to anyone who can read the channel, with
 `{"kinds":[9007],"#h":["<channel id>"]}`.
 
 That's what lets a reader check the creator's choice without trusting the
-relay. The reader verifies the event's signature, and checks that its `h`
-is the channel id, its `community` is the community it expects, and its
-author is the creator it expects. The 9007's `membership_authority` tag, or
-the lack of one, is then the creator's own statement. A channel id can
-repeat across communities, so a 9007 with no `community` tag (one created
-before this NIP), or one that fails any of these checks, proves nothing
-either way. Without this, a relay could strip the tag from
-39000 and pass an authority channel off as an ordinary one.
+relay. The reader verifies the event's signature, checks that it has exactly
+one `h`, at most one `community` and at most one `membership_authority`, and
+checks that its `h` is the channel id, its `community` is the community it
+expects, and its author is the creator it expects. The 9007's
+`membership_authority` tag, or the lack of one, is then the creator's own
+statement. A channel id can repeat across communities, so a 9007 with no
+`community` tag (one created before this NIP), or one that fails any of
+these checks, proves nothing either way. Without this, a relay could strip
+the tag from 39000 and pass an authority channel off as an ordinary one.
 
 This doesn't replace pinning (see [Readers](#readers)). It's how a reader
 confirms what it pinned, or notices that a relay is misrepresenting a
@@ -230,16 +232,15 @@ about membership (access checks, the kind:39001 admins it derives, NIP-CL's
 Nothing else changes membership in these channels. The relay doesn't
 auto-join anyone into one (a default channel can't have a membership
 authority, and a 9002 that would make one a default is rejected), and
-moderation that would remove someone from the channel instead acts at the
-community level, through the community's bans and admission rules. Those
-decide who can connect to the relay at all, which is a different question
-from who's in the channel. Someone on the list whom the community has
-banned is still on the list; they just can't connect. A relay MUST refuse
-any moderation action that would remove a channel member directly (for
-example, a kick from report resolution) for these channels, and MUST NOT
-turn it into a community ban on its own. Removing someone from the channel
-goes through the authority. A community ban is its own action, taken by
-whoever is allowed to ban.
+moderation can't remove someone from the channel. The community's bans and
+admission rules decide who can connect to the relay at all, which is a
+different question from who's in the channel. Someone on the list whom the
+community has banned is still on the list; they just can't connect. A relay
+MUST refuse any moderation action that would remove a channel member
+directly (for example, a kick from report resolution) for these channels,
+and MUST NOT turn it into a community ban on its own. Removing someone from
+the channel goes through the authority. A community ban is its own action,
+taken by whoever is allowed to ban.
 
 Until the authority publishes its first list, the channel has no members.
 
@@ -285,15 +286,15 @@ them**.
 | `9001` remove user | Applied | Stored as pending |
 | `9022` leave | Applied | Stored as pending |
 
-The relay applies the checks it would apply to the same event in any
-channel (for example, `admin_adds` still limits who can send a kind:9000),
-and rejects a request that fails them. In particular, a private channel
-still takes no kind:9021, so the way into a private authority channel is a
-kind:9000 from a member, or the authority adding someone on its own. A request that passes is stored, and
-the relay answers `OK` true with a message that starts with `pending:`. A
-client MUST read that as "stored", not "applied". A relay MAY cap how many
-pending requests one key has in a channel, and reject more with
-`rate-limited:`.
+The relay applies the checks it would apply to the same event in any channel
+(for example, `admin_adds` still limits who can send a kind:9000), and
+rejects a request that fails them. In particular, a private channel still
+takes no kind:9021, so the way into a private authority channel is a
+kind:9000 from a member, or the authority adding someone on its own. A
+request that passes is stored, and the relay answers `OK` true with a
+message that starts with `pending:`. A client MUST read that as "stored",
+not "applied". A relay MAY cap how many pending requests one key has in a
+channel, and reject more with `rate-limited:`.
 
 A role in a kind:9000 is what the requester asked for. The role the person
 gets is whatever the authority's list says. So approving a kind:9000 that
