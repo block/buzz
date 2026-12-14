@@ -60,11 +60,13 @@ impl AgentTier {
     /// limit, which keeps the standard fallback for an unreadable tier safe.
     pub(crate) fn messages_per_min(self, limit: impl Fn(&Live<u64>) -> u64) -> u64 {
         let standard = limit(&AGENT_STANDARD_MESSAGES_PER_MIN);
+        if self == Self::Standard {
+            return standard;
+        }
         let elevated = limit(&AGENT_ELEVATED_MESSAGES_PER_MIN).max(standard);
         match self {
-            Self::Standard => standard,
-            Self::Elevated => elevated,
             Self::Platform => limit(&AGENT_PLATFORM_MESSAGES_PER_MIN).max(elevated),
+            _ => elevated,
         }
     }
 }
