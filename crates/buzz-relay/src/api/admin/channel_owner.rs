@@ -148,7 +148,7 @@ pub(super) async fn grant(
             return Err(match refusal {
                 OwnerGrantRefusal::ChannelNotGrantable => conflict(
                     "channel_excluded",
-                    "the channel is missing, archived, or a DM, group, Solo, workflow or system channel",
+                    "the channel is missing, archived, has a membership authority, or is a DM, group, Solo, workflow or system channel",
                 ),
                 OwnerGrantRefusal::NoUserRecord => ApiError {
                     status: StatusCode::NOT_FOUND,

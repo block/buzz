@@ -627,7 +627,8 @@ rejection, before authentication).
   it for a different request is `409 request_id_conflict`. Refusals: `404
   channel_not_found` when no grantable channel has the name, `404
   user_not_found` for a key with no user record, `409 channel_excluded`
-  for a missing or excluded `channelId`, and `409` for an ambiguous name or a receiver who is an agent,
+  for a missing or excluded `channelId` (a channel with a membership
+  authority, NIP-MA, is excluded), and `409` for an ambiguous name or a receiver who is an agent,
   banned, relay staff, or already an owner. `buzz-admin channel-owner`
   signs and sends it.
 - `GET /api/admin/v1/agents/:pubkey/rate-tier`

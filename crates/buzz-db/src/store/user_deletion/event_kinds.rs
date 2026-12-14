@@ -30,6 +30,24 @@ pub const CONTENT: &[i32] = &[
     9007, 9021, 9022,
 ];
 
+/// A `channel_members` selector narrowed to channels without a membership
+/// authority (NIP-MA). Account deletion leaves the rows of a channel with an
+/// authority in place, because only the authority's list changes who is in
+/// it: the deleted key stays on the list until the authority drops it. Every
+/// stage that decides whether membership rows remain uses this text, so
+/// cleanup can finish without them.
+macro_rules! account_memberships {
+    ($selector:literal) => {
+        concat!(
+            $selector,
+            " AND NOT EXISTS (SELECT 1 FROM channels authority_channel \
+             WHERE authority_channel.community_id=channel_members.community_id \
+             AND authority_channel.id=channel_members.channel_id \
+             AND authority_channel.membership_authority IS NOT NULL)"
+        )
+    };
+}
+
 /// SQL list of the personal-state kinds `purge_account` deletes.
 macro_rules! account_personal_kinds {
     () => {

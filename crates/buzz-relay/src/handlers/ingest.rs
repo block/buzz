@@ -3571,6 +3571,25 @@ async fn ingest_event_in_mode(
         }
     }
 
+    // A channel with a membership authority (NIP-MA) changes membership only
+    // by its authority's own list. Put user, remove user, join and leave are
+    // refused for anyone who got past the gate above. A private channel still
+    // takes no kind:9021, which keeps its own refusal below.
+    if matches!(
+        kind_u32,
+        KIND_NIP29_PUT_USER
+            | KIND_NIP29_REMOVE_USER
+            | KIND_NIP29_JOIN_REQUEST
+            | KIND_NIP29_LEAVE_REQUEST
+    ) && channel_row.as_ref().is_some_and(|channel| {
+        channel.membership_authority.is_some()
+            && !(kind_u32 == KIND_NIP29_JOIN_REQUEST && channel.visibility == "private")
+    }) {
+        return Err(IngestError::Rejected(
+            super::membership_authority::membership_set_by_authority(),
+        ));
+    }
+
     // Handled directly — these mutate relay_members and do NOT get stored.
     // The handler enforces the durable community ban itself: the write-path
     // gate above exempts relay-admin kinds so timed-out admins keep their

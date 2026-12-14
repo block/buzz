@@ -589,3 +589,327 @@ async fn a_sealed_channel_cannot_become_a_default_channel() {
         .await
         .expect("an ordinary stream can still be a default channel");
 }
+
+/// Seed an active member row on `channel` that no writer would have made, so
+/// the author passes the membership gate and only the authority rule can
+/// refuse what follows.
+async fn plant_owner(state: &AppState, tenant: &TenantContext, channel: Uuid, owner: &Keys) {
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+         VALUES ($1, $2, $3, 'owner')",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .bind(owner.public_key().to_bytes().as_slice())
+    .execute(state.db.pool())
+    .await
+    .expect("plant owner");
+}
+
+/// Put user, remove user, join and leave on a channel with an authority are
+/// refused, whatever the flag says, for an author who passes the membership
+/// gate (a planted owner) and for one who does not, and write nothing. The
+/// same commands on an ordinary channel still work. A private channel keeps
+/// its own refusal for a join request.
+/// Mutation: drop the authority check from `ingest_event_in_mode` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn membership_commands_are_refused_on_a_sealed_channel() {
+    let on = with_flag(&state().await, true);
+    let off = with_flag(&on, false);
+    let tenant = community(&on, "authority-membership").await;
+    let creator = Keys::generate();
+    let owner = Keys::generate();
+    let person = Keys::generate().public_key().to_hex();
+    let sealed_text = "restricted: membership in this channel is set by its membership authority";
+
+    for channel_type in ["stream", "forum", "group"] {
+        let authority = Keys::generate().public_key().to_hex();
+        let (channel, created) = try_create(
+            &on,
+            &tenant,
+            &creator,
+            &[
+                &["channel_type", channel_type],
+                &["visibility", "open"],
+                &["membership_authority", &authority],
+            ],
+        )
+        .await;
+        created.unwrap_or_else(|error| panic!("{channel_type}: {error}"));
+        plant_owner(&on, &tenant, channel, &owner).await;
+        let h = channel.to_string();
+
+        for state in [&on, &off] {
+            for author in [&owner, &creator] {
+                for (kind, tags) in [
+                    (9000, vec![vec!["h", &h], vec!["p", &person]]),
+                    (9001, vec![vec!["h", &h], vec!["p", &person]]),
+                    (9021, vec![vec!["h", &h]]),
+                    (9022, vec![vec!["h", &h]]),
+                ] {
+                    let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+                    let result = try_publish(state, &tenant, author, kind, &tags).await;
+                    // The creator is not a member: for kinds that need one
+                    // the gate answers first, and either way nothing is
+                    // written. The planted owner reaches the authority rule.
+                    if std::ptr::eq(author, &owner) || kind == 9021 {
+                        refused_with(result, sealed_text);
+                    } else {
+                        assert!(result.is_err(), "{channel_type} {kind}: {result:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            member_rows(&on, &tenant, channel).await,
+            1,
+            "{channel_type}"
+        );
+    }
+
+    // A private channel with an authority still takes no join request, and
+    // keeps refusing everything else to its planted owner.
+    let authority = Keys::generate().public_key().to_hex();
+    let (private, created) = try_create(
+        &on,
+        &tenant,
+        &creator,
+        &[
+            &["visibility", "private"],
+            &["membership_authority", &authority],
+        ],
+    )
+    .await;
+    created.expect("private sealed channel");
+    // A fresh key: the relay caches who belongs where, per person.
+    let private_owner = Keys::generate();
+    plant_owner(&on, &tenant, private, &private_owner).await;
+    let h = private.to_string();
+    refused_with(
+        try_publish(
+            &on,
+            &tenant,
+            &private_owner,
+            9000,
+            &[&["h", &h], &["p", &person]],
+        )
+        .await,
+        sealed_text,
+    );
+    refused_with(
+        try_publish(&on, &tenant, &private_owner, 9021, &[&["h", &h]]).await,
+        "restricted: channel is private",
+    );
+    assert_eq!(member_rows(&on, &tenant, private).await, 1);
+
+    // The control: an ordinary channel adds its member.
+    let (ordinary, created) = try_create(&on, &tenant, &creator, &[&["visibility", "open"]]).await;
+    created.expect("ordinary channel");
+    let h = ordinary.to_string();
+    try_publish(&on, &tenant, &creator, 9000, &[&["h", &h], &["p", &person]])
+        .await
+        .expect("an ordinary channel adds a member");
+    assert_eq!(member_rows(&on, &tenant, ordinary).await, 2);
+}
+
+/// Every member row of `channel`: who, in what role, and whether removed.
+async fn roster_rows(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: Uuid,
+) -> Vec<(Vec<u8>, String, bool)> {
+    sqlx::query_as(
+        "SELECT pubkey, role::text, removed_at IS NOT NULL FROM channel_members \
+         WHERE community_id = $1 AND channel_id = $2 ORDER BY pubkey",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .fetch_all(state.db.pool())
+    .await
+    .expect("member rows")
+}
+
+/// An agent's NIP-OA owner who is only a member can't remove the agent that
+/// holds the owner role of a channel with an authority: not by a kind:9001,
+/// nor by either removal write, and it is not promoted in the agent's place.
+/// No row changes and no kind:39002 is written.
+/// Mutation: drop the authority check from `remove_member_on` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_agents_owner_cannot_remove_it_from_a_sealed_channel() {
+    let on = with_flag(&state().await, true);
+    let tenant = community(&on, "authority-owner-removal").await;
+    let scope = buzz_db::Scope::Home(tenant.community());
+    let (agent, human) = (Keys::generate(), Keys::generate());
+    let (agent_key, human_key) = (agent.public_key().to_bytes(), human.public_key().to_bytes());
+    for key in [&agent_key, &human_key] {
+        on.db
+            .ensure_user(scope.clone(), key)
+            .await
+            .expect("ensure user");
+    }
+    assert!(on
+        .db
+        .set_agent_owner(scope, &agent_key, &human_key)
+        .await
+        .expect("record owner"));
+    let channel = sealed_channel(&on, &tenant, &Keys::generate()).await;
+    plant_owner(&on, &tenant, channel, &agent).await;
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+         VALUES ($1, $2, $3, 'member')",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .bind(human_key.as_slice())
+    .execute(on.db.pool())
+    .await
+    .expect("plant member");
+    let before = roster_rows(&on, &tenant, channel).await;
+
+    let h = channel.to_string();
+    let target = agent.public_key().to_hex();
+    let tags: &[&[&str]] = &[&["h", &h], &["p", &target]];
+    refused_with(
+        try_publish(&on, &tenant, &human, 9001, tags).await,
+        buzz_core::membership_authority::MEMBERSHIP_SET_BY_AUTHORITY,
+    );
+
+    let channel_scope = buzz_db::Scope::Channel(tenant.community(), channel);
+    let removal = EventBuilder::new(Kind::Custom(9001), "")
+        .tags(
+            tags.iter()
+                .map(|tag| Tag::parse(tag.iter().copied()).expect("tag")),
+        )
+        .sign_with_keys(&human)
+        .expect("sign");
+    for error in [
+        on.db
+            .remove_member(channel_scope.clone(), &agent_key, &human_key)
+            .await
+            .expect_err("remove_member"),
+        on.db
+            .remove_member_with_event(channel_scope, &agent_key, &removal, None)
+            .await
+            .expect_err("remove_member_with_event"),
+    ] {
+        assert!(
+            error
+                .to_string()
+                .contains(buzz_core::membership_authority::MEMBERSHIP_SET_BY_AUTHORITY),
+            "{error}"
+        );
+    }
+
+    assert_eq!(roster_rows(&on, &tenant, channel).await, before);
+    assert_eq!(count_events(&on, &tenant, channel, 39002).await, 0);
+    assert_eq!(count_events(&on, &tenant, channel, 9001).await, 0);
+}
+
+/// A report resolved with `kick` on a channel with an authority is refused
+/// before it is claimed: the report stays open, no action is recorded, the
+/// member stays, and nothing falls back to a ban. A `kick` of the same report
+/// shape on an ordinary channel still works.
+/// Mutation: drop the guard from `resolve_report_with_enforcement` → the
+/// DB-layer refusal turns it into a failed action and a claimed report → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_report_kick_is_refused_on_a_sealed_channel() {
+    use crate::handlers::report_resolution::{resolve_report_with_enforcement, ResolutionError};
+
+    let on = with_flag(&state().await, true);
+    let tenant = community(&on, "authority-kick").await;
+    let creator = Keys::generate();
+    let operator = Keys::generate().public_key().to_bytes().to_vec();
+    let target = Keys::generate().public_key().to_bytes().to_vec();
+    let sealed = sealed_channel(&on, &tenant, &creator).await;
+    let (ordinary, created) = try_create(&on, &tenant, &creator, &[]).await;
+    created.expect("ordinary channel");
+
+    let mut reports = Vec::new();
+    for channel in [sealed, ordinary] {
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+             VALUES ($1, $2, $3, 'member')",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel)
+        .bind(&target)
+        .execute(on.db.pool())
+        .await
+        .expect("plant member");
+        let report: Uuid = sqlx::query_scalar(
+            "INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, \
+             target_kind, target_pubkey, channel_id, report_type) \
+             VALUES ($1, $2, $3, 'pubkey', $4, $5, 'harassment') RETURNING id",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(Uuid::new_v4().as_bytes().repeat(2))
+        .bind(vec![0u8; 32])
+        .bind(&target)
+        .bind(channel)
+        .fetch_one(on.db.pool())
+        .await
+        .expect("insert report");
+        reports.push(report);
+    }
+
+    let resolve = |report: Uuid| {
+        let on = on.clone();
+        let tenant = tenant.clone();
+        let operator = operator.clone();
+        async move {
+            let detail = on
+                .db
+                .admin_get_report(buzz_db::Scope::Fleet, report)
+                .await
+                .expect("load report")
+                .expect("report exists");
+            let result = resolve_report_with_enforcement(
+                &on,
+                &tenant,
+                &detail,
+                "kick",
+                None,
+                None,
+                Uuid::new_v4(),
+                &operator,
+                "operator",
+                "relay_operator",
+            )
+            .await;
+            (result, detail)
+        }
+    };
+
+    let (result, _) = resolve(reports[0]).await;
+    assert!(
+        matches!(&result, Err(ResolutionError::InvalidAction(m)) if m == buzz_core::membership_authority::MEMBERSHIP_SET_BY_AUTHORITY),
+        "{result:?}"
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM moderation_reports WHERE id = $1")
+        .bind(reports[0])
+        .fetch_one(on.db.pool())
+        .await
+        .expect("report status");
+    assert_eq!(status, "open", "the report stays open for another action");
+    let actions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM relay_admin_actions WHERE report_id = $1")
+            .bind(reports[0])
+            .fetch_one(on.db.pool())
+            .await
+            .expect("count actions");
+    assert_eq!(actions, 0);
+    assert_eq!(member_rows(&on, &tenant, sealed).await, 1);
+    let bans: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM community_bans WHERE community_id = $1")
+            .bind(tenant.community().as_uuid())
+            .fetch_one(on.db.pool())
+            .await
+            .expect("count bans");
+    assert_eq!(bans, 0, "a refused kick is not turned into a ban");
+
+    let (result, _) = resolve(reports[1]).await;
+    result.expect("the same kick on an ordinary channel is enforced");
+}
