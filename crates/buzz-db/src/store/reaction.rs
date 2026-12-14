@@ -173,8 +173,9 @@ async fn add_reaction_tx(
 /// Atomically insert a kind:7 reaction event and its reaction row.
 ///
 /// Ordering is load-bearing: resolve target, upsert/reactivate the reaction row,
-/// check `rows_affected`, then insert the kind:7 event. Active duplicates return
-/// before event insertion so duplicate reactions never store a duplicate kind:7.
+/// check `rows_affected`, lock the target `FOR KEY SHARE`, then insert the
+/// kind:7 event. Active duplicates return before event insertion so duplicate
+/// reactions never store a duplicate kind:7.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_reaction_event_with_thread_metadata(
     pool: &PgPool,
@@ -192,7 +193,46 @@ pub async fn insert_reaction_event_with_thread_metadata(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    let outcome = insert_reaction_event_in_transaction(
+        &mut tx,
+        reaction_event,
+        channel_id,
+        thread_meta,
+        target_event_id,
+        actor_pubkey,
+        emoji,
+    )
+    .await?;
+    match outcome {
+        ReactionEventInsertOutcome::Inserted { .. } => tx.commit().await?,
+        ReactionEventInsertOutcome::TargetMissing | ReactionEventInsertOutcome::Duplicate => {
+            tx.rollback().await?
+        }
+    }
+    Ok(outcome)
+}
 
+/// The body of [`insert_reaction_event_with_thread_metadata`] on a caller-owned
+/// transaction. The caller commits an `Inserted` outcome and rolls back the
+/// others.
+///
+/// Lock order: the reaction row (the child) first, then the target event
+/// `FOR KEY SHARE`, then the kind:7 event and its metadata. A user-deletion
+/// content batch locks reaction rows before events too, so neither side holds
+/// the event while it waits for a reaction row. The lock makes the batch wait
+/// for this write and then see its reaction, or run first and make this
+/// write report `TargetMissing`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn insert_reaction_event_in_transaction(
+    tx: &mut CommunityTx,
+    reaction_event: &Event,
+    channel_id: Option<Uuid>,
+    thread_meta: Option<ThreadMetadataParams<'_>>,
+    target_event_id: &[u8],
+    actor_pubkey: &[u8],
+    emoji: &str,
+) -> Result<ReactionEventInsertOutcome> {
+    let community_id = tx.community();
     let target_row = sqlx::query(
         "SELECT created_at, channel_id FROM events \
          WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL \
@@ -204,7 +244,6 @@ pub async fn insert_reaction_event_with_thread_metadata(
     .await?;
 
     let Some(target_row) = target_row else {
-        tx.rollback().await?;
         return Ok(ReactionEventInsertOutcome::TargetMissing);
     };
     let target_created_at: DateTime<Utc> = target_row.get("created_at");
@@ -213,7 +252,7 @@ pub async fn insert_reaction_event_with_thread_metadata(
 
     // New / re-activate / active-duplicate semantics: see `add_reaction_tx`.
     let reaction_inserted = add_reaction_tx(
-        &mut tx,
+        tx,
         target_channel,
         target_event_id,
         target_created_at,
@@ -224,21 +263,31 @@ pub async fn insert_reaction_event_with_thread_metadata(
     .await?;
 
     if !reaction_inserted {
-        tx.rollback().await?;
         return Ok(ReactionEventInsertOutcome::Duplicate);
     }
 
-    crate::event::acquire_canvas_event_write_lock_if_needed(&mut tx, reaction_event, channel_id)
-        .await?;
-    let (stored_event, was_inserted) =
-        insert_event_with_thread_metadata_tx(&mut tx, reaction_event, channel_id, thread_meta)
-            .await?;
-
-    if was_inserted {
-        crate::insert_mentions_in_transaction(&mut tx, reaction_event, channel_id).await?;
+    // The target was resolved without a lock, and a content batch may have
+    // erased it since. Lock it now that the reaction row is written, and
+    // refuse a target that is gone.
+    if !crate::store::reference_check::lock_event(
+        tx.conn(),
+        community_id,
+        target_event_id,
+        target_created_at,
+        true,
+    )
+    .await?
+    {
+        return Ok(ReactionEventInsertOutcome::TargetMissing);
     }
 
-    tx.commit().await?;
+    crate::event::acquire_canvas_event_write_lock_if_needed(tx, reaction_event, channel_id).await?;
+    let (stored_event, was_inserted) =
+        insert_event_with_thread_metadata_tx(tx, reaction_event, channel_id, thread_meta).await?;
+
+    if was_inserted {
+        crate::insert_mentions_in_transaction(tx, reaction_event, channel_id).await?;
+    }
 
     Ok(ReactionEventInsertOutcome::Inserted {
         stored_event: Box::new(stored_event),
