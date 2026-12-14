@@ -1738,9 +1738,9 @@ fn profile_tag_values(filter: &Filter) -> Vec<(String, Vec<String>)> {
         .iter()
         .filter(|(key, values)| {
             !values.is_empty()
-                && match key.to_string().as_str() {
-                    "h" | "e" | "a" => false,
-                    "p" => values.len() > 1,
+                && match key.as_char() {
+                    'h' | 'e' | 'a' => false,
+                    'p' => values.len() > 1,
                     _ => true,
                 }
         })
@@ -4187,6 +4187,30 @@ mod tests {
                 "kinds {kinds} must keep tags as a post-filter"
             );
         }
+        for filter in [
+            serde_json::json!({"#t": ["x"]}),
+            serde_json::json!({"kinds": [], "#t": ["x"]}),
+        ] {
+            let filter: Filter = serde_json::from_value(filter).unwrap();
+            assert!(
+                query_params(&filter, None, community).tag_values.is_empty(),
+                "kindless and empty kinds must keep tags as a post-filter"
+            );
+        }
+        // The skip list is lowercase: `#H` and `#P` are ordinary tags.
+        let uppercase: Filter = serde_json::from_value(serde_json::json!({
+            "kinds": [0],
+            "#H": ["x"],
+            "#P": [key],
+        }))
+        .unwrap();
+        let tag_values = query_params(&uppercase, None, community).tag_values;
+        assert!(tag_values.contains(&("H".to_string(), vec!["x".to_string()])));
+        assert!(tag_values.contains(&("P".to_string(), vec![key.clone()])));
+        assert!(
+            !filter_fully_pushable(&filter(serde_json::json!([0]), serde_json::json!([key]))),
+            "COUNT does not model profile tags, so it must still post-filter"
+        );
     }
 
     /// A group-state filter without `authors` reads by the relay's key, so the
