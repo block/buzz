@@ -115,10 +115,18 @@ reports their objects with the `null` version id.
 7. If a run fails or times out, fix the recorded dependency or permission
    failure. Do not add Kubernetes retries: the next scheduled drain consults the
    durable retry/checkpoint state and resumes only when the store allows it.
-7. Use `buzz-admin deletions abort` as privileged recovery while a request is
-   still at `submitted` or `inventoried` when safe preparation cannot continue.
-   Abort preserves the archived community and immutable request evidence. An
-   operator may also `unblock` a remediated preparation failure.
+7. Use `buzz-admin deletions abort` as privileged recovery when safe preparation
+   cannot continue, or when a deletion must be stopped. Run `buzz-admin
+   deletions inspect <request-id>` first: abort is accepted only while the
+   request is still reversible, at `submitted`, `inventoried`, `approved` or
+   `fenced` (quiescing begins at `approved`), and only once the community's
+   serving-write leases have cleared; with a lease still active it is refused,
+   so retry after the leases drain. From `drained` onward abort is refused
+   because tenant data may already be destroyed; complete the purge instead.
+   Abort reverses the deletion, not the owner's archive decision: the community
+   stays archived until the owner restores it, and the immutable request
+   evidence is kept. An operator may also `unblock` a remediated preparation
+   failure.
 
 ## Deadlines, termination, and the retry budget
 
