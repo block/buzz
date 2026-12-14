@@ -44,7 +44,7 @@ concurrency:
 jobs:
   publish:
     name: Publish ${{ matrix.image }}
-    if: ${{ contains(fromJSON('["aigentis-global-services/buzz", "aigentis-global-services/cl-agents-core"]'), github.repository) && vars.AWS_ECR_PUSH_ROLE_ARN != '' && github.ref == 'refs/heads/main' }}
+    if: ${{ github.repository == 'aigentis-global-services/cl-agents-core' && vars.AWS_ECR_PUSH_ROLE_ARN != '' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
