@@ -1517,7 +1517,6 @@ mod postgres_tests {
             pubkey: f.member.public_key(),
             scopes: vec![buzz_auth::Scope::ChannelsRead],
             auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
-            issuer: None,
         };
         crate::handlers::ingest::ingest_event(&f.state, &f.tenant, signed_leave(&f.member), auth)
             .await

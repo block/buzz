@@ -67,7 +67,6 @@ Read once at startup.
 | `REDIS_URL` | secret | Redis URL. |
 | `BUZZ_DB_POOL_SIZE` | `50` | Primary pool size. |
 | `BUZZ_DB_READ_POOL_SIZE` | `not set` | Replica pool size; defaults to the primary pool size. |
-| `BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE` | `not set` | Primary pool reserved for search reads. |
 | `BUZZ_DB_READ_POOL_MIN` | `not set` | Minimum idle replica connections. |
 | `BUZZ_DB_MAX_LIFETIME_SECS` | `not set` | Maximum connection lifetime in seconds. |
 | `BUZZ_DB_MAX_LIFETIME_JITTER_SECS` | `not set` | Random spread added to the connection lifetime. |

@@ -106,8 +106,8 @@ pub const RETAINED: &[i32] = &[30617, 30618, 40100];
 /// They survive deletion and do not block it. Moving one into a stage is a
 /// product decision; listing it here keeps that gap visible.
 pub const NOT_DELETED: &[i32] = &[
-    // Repository governance and NIP-34 patches, pull requests, issues, statuses.
-    9060, 9061, 9062, 1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633,
+    // NIP-34 patches, pull requests, issues, statuses.
+    1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633,
     // Channel and community administration and moderation commands.
     9000, 9001, 9002, 9005, 9008, 9050, 9030, 9031, 9032, 9033, 9040, 9041, 9042, 9043, 9044,
     // Huddle lifecycle and guidelines.
@@ -115,6 +115,11 @@ pub const NOT_DELETED: &[i32] = &[
     // Artifacts, and NIP-59 gift wraps (signed by a one-time key, not the user).
     45010, 1059,
 ];
+
+/// Historical governance commands retained in existing databases. New
+/// publications are rejected while governance is rolled back; their existing
+/// records retain the same deletion disposition as before the rollback.
+pub const RETIRED: &[i32] = &[9060, 9061, 9062];
 
 /// Kinds users can publish that are kept outside `events`: reports go to
 /// `moderation_reports`, and product feedback to `product_feedback`, which
@@ -176,6 +181,7 @@ mod tests {
         let others = [
             ("RETAINED", RETAINED),
             ("NOT_DELETED", NOT_DELETED),
+            ("RETIRED", RETIRED),
             ("STORED_ELSEWHERE", STORED_ELSEWHERE),
             ("NOT_STORED", NOT_STORED),
             ("RELAY_SIGNED", RELAY_SIGNED),

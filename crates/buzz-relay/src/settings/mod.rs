@@ -432,12 +432,6 @@ pub static DB_READ_POOL_SIZE: Startup<Option<u32>> = startup(
     Parse::Lenient(None, some_positive),
     "Replica pool size; defaults to the primary pool size.",
 );
-pub static DB_PRIMARY_SEARCH_POOL_SIZE: Startup<Option<u32>> = startup(
-    "BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE",
-    DATABASE,
-    Parse::Lenient(None, some_trimmed),
-    "Primary pool reserved for search reads.",
-);
 pub static DB_READ_POOL_MIN: Startup<Option<u32>> = startup(
     "BUZZ_DB_READ_POOL_MIN",
     DATABASE,
@@ -1747,7 +1741,6 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &MAX_COMMUNITIES_PER_OWNER,
     &DB_POOL_SIZE,
     &DB_READ_POOL_SIZE,
-    &DB_PRIMARY_SEARCH_POOL_SIZE,
     &DB_READ_POOL_MIN,
     &DB_MAX_LIFETIME_SECS,
     &DB_MAX_LIFETIME_JITTER_SECS,
