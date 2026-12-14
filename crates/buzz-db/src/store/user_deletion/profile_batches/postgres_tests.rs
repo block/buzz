@@ -2168,3 +2168,58 @@ async fn reaction_being_added_keeps_its_event() {
             .unwrap();
     assert!(kept, "the reacted-to event is kept");
 }
+
+/// Profile removal is not held up by membership rows that account deletion
+/// leaves in a channel with a membership authority: the user is removed and
+/// the row stays.
+/// Mutation: drop `account_memberships!` from the `channel_members` check in
+/// `dependencies` or from the account operation → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn profile_removal_is_not_blocked_by_authority_channel_memberships() {
+    let f = Fixture::new().await;
+    f.profiles().await;
+    let channel = Uuid::new_v4();
+    sqlx::query("INSERT INTO channels(community_id,id,name,created_by,membership_authority) VALUES($1,$2,'sealed',$3,$4)")
+        .bind(f.community)
+        .bind(channel)
+        .bind(f.other.public_key().to_bytes().as_slice())
+        .bind(Keys::generate().public_key().to_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO channel_members(community_id,channel_id,pubkey) VALUES($1,$2,$3)")
+        .bind(f.community)
+        .bind(channel)
+        .bind(f.human.public_key().to_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    f.store
+        .run_profile_batches(
+            &f.options(2),
+            true,
+            Some(&f.relay.secret_key().to_secret_hex()),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    let users: Vec<Vec<u8>> = sqlx::query_scalar("SELECT pubkey FROM users WHERE community_id=$1")
+        .bind(f.community)
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(users, vec![f.other.public_key().to_bytes().to_vec()]);
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM channel_members WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3",
+    )
+    .bind(f.community)
+    .bind(channel)
+    .bind(f.human.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, 1);
+}

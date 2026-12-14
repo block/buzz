@@ -279,6 +279,26 @@ pub async fn resolve_report_with_enforcement(
         )));
     }
 
+    // A kick never changes who is in a channel with a membership authority
+    // (NIP-MA), and is never turned into a ban. Refuse before claiming, so
+    // the report stays open for another action.
+    if let (true, Some(channel)) = (action == "kick", channel_id) {
+        let sealed = match state
+            .db
+            .get_channel(Scope::Channel(community_id, channel))
+            .await
+        {
+            Ok(channel) => channel.membership_authority.is_some(),
+            Err(buzz_db::DbError::ChannelNotFound(_)) => false,
+            Err(error) => return Err(ResolutionError::from(error)),
+        };
+        if sealed {
+            return Err(ResolutionError::InvalidAction(
+                buzz_core::membership_authority::MEMBERSHIP_SET_BY_AUTHORITY.to_string(),
+            ));
+        }
+    }
+
     let audit_action = enforcement_audit_action(action);
 
     // Claim: one transaction — audit row + action record + report CAS open→processing.
