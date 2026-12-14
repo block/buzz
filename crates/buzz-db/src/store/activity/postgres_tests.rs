@@ -854,6 +854,16 @@ async fn activity_since_reports_a_thread_whose_last_unread_answer_was_deleted() 
     assert!(!row.unread);
     assert_eq!(preview_text(row), Some("agent status"));
     assert_eq!(page.totals.expect("totals").thread, 0);
+    // The repair cleared the pointer, so no later read finds it wanting again.
+    let pointer: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT attention_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("read the pointer");
+    assert_eq!(pointer, None);
 }
 
 /// A thread's attention pointer counts only while its reply is live, even
@@ -893,6 +903,73 @@ async fn activity_thread_unread_ignores_a_deleted_reply_when_the_check_stalls() 
     set_freshness(f.community, None);
 }
 
+/// A rebuilt thread row points at the newest reply that earns attention, not
+/// at the newest reply. Mutation: drop the attention check from the thread
+/// fill → RED (the pointer names the reply for agents only, which arrived
+/// after the read position, so the thread is unread again).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_rebuild_points_a_thread_at_the_reply_that_earns_attention() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "my question", 10).await;
+    let answer = f.reply(&f.other, &root, "an answer", 20).await;
+    let status = f.event(
+        &f.other,
+        9,
+        "agent status",
+        30,
+        vec![Tag::parse(["audience", "agents"]).expect("tag")],
+    );
+    f.store(&status, f.channel, Some((&root, false))).await;
+    assert_eq!(
+        f.mark_through(Some(&root), &answer).await,
+        IntentOutcome::Applied
+    );
+    f.forget().await;
+    let row = f.row(&root.id.to_hex()).await;
+    assert!(!row.unread, "the rebuilt row follows the answer I read");
+    assert_eq!(preview_text(&row), Some("agent status"));
+}
+
+/// A late write of the newest reply that earns attention, which arrived
+/// before the row's newest reply, still moves the row's pointer. Mutation:
+/// leave the pointer out of the upsert's change condition → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_late_write_moves_the_attention_pointer_behind_the_newest_reply() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "my question", 10).await;
+    // The answer arrives first, but its write is still on its way.
+    set_writer_enabled(false);
+    let answer = f.event(&f.other, 9, "an answer", 20, vec![]);
+    f.insert(&answer, f.channel, Some((&root, false))).await;
+    set_writer_enabled(true);
+    let status = f.event(
+        &f.other,
+        9,
+        "agent status",
+        30,
+        vec![Tag::parse(["audience", "agents"]).expect("tag")],
+    );
+    f.store(&status, f.channel, Some((&root, false))).await;
+    let late = super::writer::LateWrite {
+        reply: Some((*root.id.as_bytes(), &answer, f.received(&answer).await)),
+        ..Default::default()
+    };
+    super::writer::write_late_for_test(&f.pool, f.community, f.channel, late).await;
+    let pointer: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT attention_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("read the pointer");
+    assert_eq!(pointer.as_deref(), Some(answer.id.as_bytes().as_slice()));
+}
+
 /// A thread row written before rows kept an attention pointer (or by a relay
 /// that does not yet) still reads unread when its newest reply earns
 /// attention. Mutation: read only the pointer → RED.
@@ -903,6 +980,9 @@ async fn activity_thread_without_an_attention_pointer_follows_its_newest_reply()
     f.list().await;
     let root = f.post(&f.me, "my question", 10).await;
     f.reply(&f.other, &root, "an answer", 20).await;
+    // A read verifies the row, so it is not rebuilt (and given a pointer) by
+    // the read below.
+    assert!(f.row(&root.id.to_hex()).await.unread);
     sqlx::query(
         "UPDATE thread_heads SET attention_at = NULL, attention_id = NULL, \
             attention_created_at = NULL, attention_pubkey = NULL WHERE community_id = $1",

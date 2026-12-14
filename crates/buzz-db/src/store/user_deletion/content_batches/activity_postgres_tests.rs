@@ -96,7 +96,8 @@ async fn account_deletion_forgets_cached_previews() {
 /// preview. Only the batch that erases the message clears that preview; the
 /// last step looks for her key.
 ///
-/// Mutation: drop either UPDATE from `forget_activity_previews` → RED.
+/// Mutation: drop any of the three UPDATEs from `forget_activity_previews` →
+/// RED (the third clears the thread row's attention pointer).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn account_deletion_forgets_previews_of_messages_relayed_for_her() {
@@ -147,9 +148,10 @@ async fn account_deletion_forgets_previews_of_messages_relayed_for_her() {
         cached(&db, community).await,
         [
             ("relayed answer".to_owned(), relay_key.clone()),
-            ("relayed sign-off".to_owned(), relay_key),
+            ("relayed sign-off".to_owned(), relay_key.clone()),
         ]
     );
+    assert_eq!(pointed_at(&db, community).await, [relay_key]);
 
     let mut options = options(community, &alice);
     options.relay_pubkey = Some(relay.public_key().to_hex());
@@ -158,6 +160,7 @@ async fn account_deletion_forgets_previews_of_messages_relayed_for_her() {
         .await
         .expect("delete the messages relayed for alice");
     assert!(cached(&db, community).await.is_empty());
+    assert!(pointed_at(&db, community).await.is_empty());
 }
 
 /// Where a late preview of hers goes: a new row in a cache table.
@@ -273,10 +276,12 @@ async fn pointed_at(db: &crate::Db, community: buzz_core::CommunityId) -> Vec<Ve
 /// messages clears the pointer, and so does the run's last step for one that
 /// reappears; the run refuses to finish while one remains.
 ///
-/// Mutation: drop the attention UPDATE from `forget_activity_previews` → RED
-/// (the pointer outlives her reply); from `forget_stale_previews` → RED (the
-/// late pointer outlives the rerun); the pointer check from `remains` → RED
-/// (the last assert fails to refuse).
+/// Mutation: drop the attention UPDATE from `forget_stale_previews` → RED
+/// (the late pointer outlives the rerun); the pointer check from `remains` →
+/// RED (the check does not refuse it); the pointer owner from
+/// `stale_previews` → RED. The batch's own clearing is covered by
+/// [`account_deletion_forgets_previews_of_messages_relayed_for_her`], since
+/// the run's last step clears her own pointers too.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn account_deletion_forgets_attention_pointers_to_her_replies() {
