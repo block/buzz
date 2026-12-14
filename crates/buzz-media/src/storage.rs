@@ -253,7 +253,9 @@ impl MediaStorage {
     /// HEAD `key`, or `None` when it is missing. rust-s3 sleeps a second and
     /// retries any failed request, a 404 too, but a missing object is a common
     /// answer here (an upload not stored yet, a variant not built yet), so a
-    /// 404 answers at once and only other failures take that retry.
+    /// 404 answers at once and only other failures take that retry. rust-s3
+    /// 0.38 retries only transient failures; on it, this can be
+    /// `bucket.head_object`.
     async fn head_object(&self, key: &str) -> Result<Option<HeadObjectResult>, MediaError> {
         let once = ReqwestRequest::new(&self.bucket, key, Command::HeadObject).await?;
         let head = match once.response().await {
