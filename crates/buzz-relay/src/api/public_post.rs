@@ -25,9 +25,14 @@ pub(crate) const LATEST_PATH: &str = "/channels/latest-public-post";
 #[serde(deny_unknown_fields)]
 struct Request {
     channel: Uuid,
+    /// Only a request that asks for the text gets it, so a client that
+    /// approved only a reference never receives it.
+    #[serde(default)]
+    include_content: bool,
 }
 
-/// Return the latest post reference in one public channel to a signed-in member.
+/// Return the latest post in one public channel to a signed-in member, with
+/// its text only when the request asks for it.
 pub(crate) async fn latest(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -39,7 +44,11 @@ pub(crate) async fn latest(
             Ok(admitted) => admitted,
             Err(response) => return response,
         };
-    let Ok(Request { channel }) = serde_json::from_slice(&body) else {
+    let Ok(Request {
+        channel,
+        include_content,
+    }) = serde_json::from_slice(&body)
+    else {
         return api_error(StatusCode::BAD_REQUEST, "expected a channel UUID").into_response();
     };
     let community = tenant.community();
@@ -59,7 +68,16 @@ pub(crate) async fn latest(
         "community_id": community.as_uuid(),
         "channel_id": channel,
         "reader": reader.to_hex(),
-        "post": post.map(|(id, time)| json!({ "id": hex::encode(id), "created_at": time.timestamp() })),
+        "post": post.map(|post| {
+            let mut reference = json!({
+                "id": hex::encode(post.id),
+                "created_at": post.created_at.timestamp(),
+            });
+            if include_content {
+                reference["content"] = post.content.into();
+            }
+            reference
+        }),
     }))
     .into_response()
 }
