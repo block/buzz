@@ -146,18 +146,26 @@ fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
     }
 
     for (tag_key, tag_values) in f.generic_tags.iter() {
-        let tag_key_str = tag_key.to_string();
+        let tag_key_str = tag_key.as_str();
         if notice && tag_key_str == NOTICE_CHANNEL_TYPE_TAG {
             continue;
         }
+        // An empty value set matches nothing, so skip the tag walk.
+        if tag_values.is_empty() {
+            return false;
+        }
         // Walk the event's few tags once and look each value up in the
         // filter's set: a live subscription can name thousands of channels.
+        // Compare the raw tag name: `tag_key` is a single letter, which
+        // `Tag::kind()` round-trips unchanged, and formatting it per tag
+        // costs more than the lookup.
         let has_match = ev
             .event
             .tags
             .iter()
             .filter(|t| {
-                t.kind().to_string() == tag_key_str && !is_workflow_owner_attribution(&ev.event, t)
+                t.as_slice().first().map(String::as_str) == Some(tag_key_str)
+                    && !is_workflow_owner_attribution(&ev.event, t)
             })
             .filter_map(|t| t.content())
             .any(|event_val| tag_values.contains(event_val));
@@ -167,7 +175,11 @@ fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
         // fallback ONLY when the event has no h-tags at all — if the event
         // has explicit h-tags, those are authoritative and must match.
         if !has_match && tag_key_str == "h" {
-            let event_has_h_tags = ev.event.tags.iter().any(|t| t.kind().to_string() == "h");
+            let event_has_h_tags = ev
+                .event
+                .tags
+                .iter()
+                .any(|t| t.as_slice().first().map(String::as_str) == Some("h"));
             if !event_has_h_tags {
                 if let Some(ch_id) = ev.channel_id {
                     let ch_str = ch_id.to_string();
@@ -427,19 +439,22 @@ mod tests {
 
     #[test]
     fn h_tag_filter_at_the_channel_cap_matches_only_its_channels() {
-        let channels: Vec<String> = (0..2048)
-            .map(|_| uuid::Uuid::new_v4().to_string())
-            .collect();
+        let channel = |n: u128| uuid::Uuid::from_u128(n).to_string();
         let filter = Filter::new().custom_tags(
             nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
-            channels.clone(),
+            (1..=2048).map(channel),
         );
-        let member = stored_with_tag(Tag::parse(["h", &channels[2047]]).unwrap());
-        let outsider =
-            stored_with_tag(Tag::parse(["h", &uuid::Uuid::new_v4().to_string()]).unwrap());
+        let matches = |n| {
+            filters_match(
+                std::slice::from_ref(&filter),
+                &stored_with_tag(Tag::parse(["h", &channel(n)]).unwrap()),
+            )
+        };
 
-        assert!(filters_match(std::slice::from_ref(&filter), &member));
-        assert!(!filters_match(&[filter], &outsider));
+        assert!(matches(1));
+        assert!(matches(1024));
+        assert!(matches(2048));
+        assert!(!matches(4096));
     }
 
     #[test]
