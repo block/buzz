@@ -16,6 +16,9 @@ use nostr::{Event, PublicKey};
 pub(crate) const CREATE_WITH_MEMBERS: &str = "a channel with a membership authority starts with \
      no members; its authority publishes the member list";
 
+/// Refusal for a kind:9002 that carries `membership_authority`.
+pub(crate) const AUTHORITY_IMMUTABLE: &str = "a channel's membership authority can't be changed";
+
 /// The authority a kind:9007 names, if the relay honors it.
 ///
 /// With `enabled` false the tag is ignored, so the create is an ordinary one
