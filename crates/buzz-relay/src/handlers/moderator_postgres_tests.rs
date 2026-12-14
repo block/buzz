@@ -399,14 +399,13 @@ async fn revoking_a_moderator_mid_action_refuses_the_pending_timeout() {
     .expect("revoke the grant");
     // Like every roster writer, the revoke holds the membership-list lock
     // until it commits.
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(buzz_db::relay_members::membership_list_lock_key(
-            home.tenant.community(),
-            &state.relay_keypair.public_key().to_bytes(),
-        ))
-        .execute(&mut *revoke)
-        .await
-        .expect("hold the membership list");
+    buzz_db::relay_members::lock_membership_list(
+        &mut revoke,
+        home.tenant.community(),
+        &state.relay_keypair.public_key().to_bytes(),
+    )
+    .await
+    .expect("hold the membership list");
 
     let pending = {
         let (state, home, moderator, member) =
@@ -550,14 +549,13 @@ async fn revoking_a_moderator_mid_removal_denies_the_pending_removal() {
     .execute(&mut *revoke)
     .await
     .expect("revoke the grant");
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(buzz_db::relay_members::membership_list_lock_key(
-            home.tenant.community(),
-            &state.relay_keypair.public_key().to_bytes(),
-        ))
-        .execute(&mut *revoke)
-        .await
-        .expect("hold the membership list");
+    buzz_db::relay_members::lock_membership_list(
+        &mut revoke,
+        home.tenant.community(),
+        &state.relay_keypair.public_key().to_bytes(),
+    )
+    .await
+    .expect("hold the membership list");
 
     let pending = {
         let (state, home, moderator, message) =
@@ -724,14 +722,13 @@ async fn assert_removal_orders_channel_row_before_membership_list(archived: bool
         .execute(&mut *roster)
         .await
         .expect("bound the wait");
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(buzz_db::relay_members::membership_list_lock_key(
-            home.tenant.community(),
-            &state.relay_keypair.public_key().to_bytes(),
-        ))
-        .execute(&mut *roster)
-        .await
-        .expect("a roster writer takes the membership list while the removal waits");
+    buzz_db::relay_members::lock_membership_list(
+        &mut roster,
+        home.tenant.community(),
+        &state.relay_keypair.public_key().to_bytes(),
+    )
+    .await
+    .expect("a roster writer takes the membership list while the removal waits");
     roster.commit().await.expect("commit roster write");
 
     settings.commit().await.expect("commit settings edit");

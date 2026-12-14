@@ -565,7 +565,7 @@ pub(crate) async fn community_authority_at_commit(
 
 /// A moderation write's authority, rechecked in the write's transaction under
 /// the membership-list lock every roster change takes before it commits
-/// ([`membership_list_lock_key`]). A grant change, role change, admission or
+/// ([`lock_membership_list`]). A grant change, role change, admission or
 /// removal therefore commits before the recheck and is judged by it, or waits
 /// until the write has committed. The recheck takes no row locks, so it cannot
 /// deadlock with a writer that holds roster rows.
@@ -596,9 +596,7 @@ pub(crate) async fn require_standing_on(
     observability::observe_event_lock(
         observability::LockType::Membership,
         buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(membership_list_lock_key(community, check.relay_pubkey))
-            .execute(&mut *conn),
+        lock_membership_list(&mut *conn, community, check.relay_pubkey),
     )
     .await?;
     let actor = hex::encode(check.actor);
