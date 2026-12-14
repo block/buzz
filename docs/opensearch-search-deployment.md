@@ -194,9 +194,9 @@ different releases. `buzz-admin search-index list`
 shows each generation's `mapping_version` and index name. The versions a
 release builds and supports are `MAPPING_VERSION` in
 `crates/buzz-search/src/opensearch.rs` and `SUPPORTED_MAPPING_VERSIONS` in
-`crates/buzz-search/src/opensearch/mapping.rs`. While a `building`
-generation exists, the alias `buzz-messages` points at both its index and
-the active one.
+`crates/buzz-search/src/opensearch/mapping.rs`. Once a `building`
+generation's index is created, the alias `buzz-messages` points at both its
+index and the active one.
 
 The first relay with migration `0113` to hold the indexer lease records the
 index the alias `buzz-messages` points at (`buzz-messages-v4` from the last
