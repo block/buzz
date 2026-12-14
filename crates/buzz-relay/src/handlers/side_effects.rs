@@ -579,6 +579,19 @@ pub async fn validate_standard_deletion_event(
         {
             return Err(anyhow::anyhow!(DELETION_TARGET_DENIED));
         }
+        // The coordinate of a channel's member list names the channel in its
+        // `d` tag. Whoever may delete the coordinate, a channel with a
+        // membership authority keeps its list.
+        if let Some(Ok(target_kind)) = parts.first().map(|kind| kind.parse::<u32>()) {
+            let channel = parts.get(2).and_then(|d| Uuid::parse_str(d).ok());
+            super::membership_authority::refuse_member_list_deletion(
+                state,
+                tenant.community(),
+                target_kind,
+                channel,
+            )
+            .await?;
+        }
         return Ok(());
     }
 
@@ -625,6 +638,13 @@ pub async fn validate_standard_deletion_event(
             anyhow::bail!("cannot delete a private deletion request");
         }
         check_deletion_privacy_k_tag(event, event_kind_u32(&target_event.event))?;
+        super::membership_authority::refuse_member_list_deletion(
+            state,
+            tenant.community(),
+            event_kind_u32(&target_event.event),
+            target_event.channel_id,
+        )
+        .await?;
     }
 
     Ok(())
@@ -1147,6 +1167,13 @@ pub async fn validate_admin_event(
             if event_kind_u32(&target_event.event) == buzz_core::kind::KIND_CHANNEL_PINS {
                 return Err(anyhow::anyhow!("the pin list cannot be deleted"));
             }
+            super::membership_authority::refuse_member_list_deletion(
+                state,
+                tenant.community(),
+                event_kind_u32(&target_event.event),
+                Some(channel_id),
+            )
+            .await?;
             Ok(())
         }
         9008 => {
