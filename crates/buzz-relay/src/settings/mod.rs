@@ -474,6 +474,12 @@ pub static PARTITION_MANAGER_ADVANCE_ENABLED: Startup<bool> = startup(
     strict_bool!("BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED", true),
     "Replace the catch-all partition with monthly ones.",
 );
+pub static USER_MENTIONS_INDEX: Startup<bool> = startup(
+    "BUZZ_USER_MENTIONS_INDEX",
+    DATABASE,
+    strict_bool!("BUZZ_USER_MENTIONS_INDEX", false),
+    "Run the per-user mentions index worker; turn on one release after the table ships.",
+);
 
 // ── Access ─────────────────────────────────────────────────────────────────
 
@@ -1761,6 +1767,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &PARTITION_AUDIT_INTERVAL_SECS,
     &PARTITION_MANAGER_CREATE_ENABLED,
     &PARTITION_MANAGER_ADVANCE_ENABLED,
+    &USER_MENTIONS_INDEX,
     &REQUIRE_AUTH_TOKEN,
     &PUBKEY_ALLOWLIST,
     &REQUIRE_RELAY_MEMBERSHIP,

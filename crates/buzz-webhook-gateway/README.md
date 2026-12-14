@@ -533,8 +533,14 @@ under `payload`, for example `payload.result`. The gateway sets `event.type` to
 
 ## Limits
 
-- **Channel-owned subscriptions:** a posting identity must have fewer than 1,000
-  channel memberships; reaching the limit prevents subscription sync.
+- **Channel-owned subscriptions** page through 1,000 memberships at a time.
+  When the first page is full, the gateway repeats the scan using the relay's
+  `until` and `before_id` cursors. It retries if the two channel sets differ.
+  Each live rule watch covers up to 250 channels. A shared custodian socket
+  reserves one of its 64 slots for membership changes and one for delivery
+  checks and recovery. That leaves 62 rule watches for **15,500 channels**.
+  Above this limit, the gateway retries the entire sync and keeps channel-owned
+  rules unavailable for that identity until its membership count drops.
 
 - **Local-key mode** uses one identity and sends NIP-98 proofs on relay HTTP
   requests. Communities enforcing NIP-FI require the remote signer with agent assertions.

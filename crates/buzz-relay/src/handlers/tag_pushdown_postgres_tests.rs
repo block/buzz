@@ -158,6 +158,98 @@ async fn address_reaction_reqs_over_several_channels() {
     assert_eq!(count(&state, &tenant, &member, filter).await, 1);
 }
 
+/// A kind:0 profile by `keys` with `tags`, created at `at`.
+fn profile(keys: &Keys, tags: &[[&str; 2]], at: u64) -> Event {
+    EventBuilder::new(Kind::Metadata, "{}")
+        .tags(tags.iter().map(|tag| Tag::parse(*tag).unwrap()))
+        .custom_created_at(Timestamp::from(at))
+        .sign_with_keys(keys)
+        .unwrap()
+}
+
+/// A selective tag REQ on kind:0 returns its match even when the match is
+/// older than a full page of other profiles, including a multi-value `#p`.
+/// Values for one tag name are ORed and tag names are ANDed (NIP-01). COUNT
+/// counts exactly the match.
+/// Mutation: drop `profile_tag_values` from `filter_to_query_params` → RED
+/// (the page holds only the newest unrelated profiles, which the post-filter
+/// drops).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn profile_tag_reqs_are_not_starved_by_limit() {
+    let state = state().await;
+    let tenant = community(&state, "profile-tag-pushdown").await;
+    let reader = Keys::generate();
+    let now = Timestamp::now().as_secs();
+
+    let followed = Keys::generate().public_key().to_hex();
+    let needle = profile(
+        &Keys::generate(),
+        &[["t", "needle"], ["k", "github"], ["p", &followed]],
+        now - 100,
+    );
+    let expected = vec![needle.id.to_hex()];
+    state
+        .db
+        .insert_event(Scope::Home(tenant.community()), &needle)
+        .await
+        .expect("insert needle profile");
+    for i in 0..6 {
+        state
+            .db
+            .insert_event(
+                Scope::Home(tenant.community()),
+                &profile(
+                    &Keys::generate(),
+                    &[["t", "hay"], ["p", &Keys::generate().public_key().to_hex()]],
+                    now - 50 + i,
+                ),
+            )
+            .await
+            .expect("insert hay profile");
+    }
+
+    for filter in [
+        serde_json::json!({"kinds": [0], "#t": ["needle"], "limit": 2}),
+        serde_json::json!({"kinds": [0], "#t": ["needle", "missing"], "limit": 2}),
+        serde_json::json!({"kinds": [0], "#t": ["needle"], "#k": ["github"], "limit": 2}),
+        // A single `#p` reads `event_mentions`; several go through `tags`.
+        serde_json::json!({
+            "kinds": [0],
+            "#p": [followed, Keys::generate().public_key().to_hex()],
+            "limit": 2
+        }),
+    ] {
+        assert_eq!(
+            req_event_ids(&state, &tenant, &reader, filter.clone()).await,
+            expected,
+            "{filter}"
+        );
+    }
+    assert!(
+        req_event_ids(
+            &state,
+            &tenant,
+            &reader,
+            serde_json::json!({"kinds": [0], "#t": ["hay"], "#k": ["github"], "limit": 2}),
+        )
+        .await
+        .is_empty(),
+        "#t and #k must both match"
+    );
+    assert_eq!(
+        count(
+            &state,
+            &tenant,
+            &reader,
+            serde_json::json!({"kinds": [0], "#t": ["needle"]})
+        )
+        .await,
+        1,
+        "COUNT fallback"
+    );
+}
+
 /// POST one filter to the HTTP bridge as `reader` and return the JSON reply.
 async fn bridge(
     state: &Arc<AppState>,

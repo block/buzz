@@ -63,6 +63,9 @@ pub(crate) fn search_read_error(
     context: &str,
     e: &buzz_search::SearchError,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    if let buzz_search::SearchError::Unsupported(message) = e {
+        return api_error(StatusCode::BAD_REQUEST, message);
+    }
     read_error(context, e.is_timeout(), e.kind())
 }
 

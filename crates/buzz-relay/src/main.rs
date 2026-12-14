@@ -1407,6 +1407,21 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             None
         };
 
+    // The per-user mentions index: applies the outbox items event writers
+    // queue. Off until `BUZZ_USER_MENTIONS_INDEX` is set, because this worker
+    // is the only writer of the table. When on, every pod runs it; a claim
+    // leases an item to one worker. The worker task activates the index first
+    // (a durable marker that makes every process queue items) and stays idle
+    // until that commits; serving never waits for it.
+    if state.config.user_mentions_index {
+        outbox_workers.push((
+            "user mentions worker",
+            buzz_relay::user_mentions_index::spawn(&state.db, outbox_shutdown.clone()).await,
+        ));
+    } else {
+        info!("User mentions index worker not started (BUZZ_USER_MENTIONS_INDEX is off)");
+    }
+
     // NIP-AR Sync: a possible loss on the Redis link resyncs every sync.
     tokio::spawn(buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(
         &state,

@@ -11,6 +11,10 @@ pub(super) async fn setup() -> (Db, CommunityId, Uuid, Keys, Keys) {
     let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
         .await
         .unwrap();
+    setup_on(pool).await
+}
+
+pub(super) async fn setup_on(pool: sqlx::PgPool) -> (Db, CommunityId, Uuid, Keys, Keys) {
     let db = Db::from_pool(pool);
     let community = db
         .ensure_configured_community(
