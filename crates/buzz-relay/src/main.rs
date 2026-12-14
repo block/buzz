@@ -367,9 +367,6 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         replica_fence_probe_interval_ms: config.replica_fence_probe_interval_ms,
         max_connections: config.db_pool_size,
         read_max_connections: config.db_read_pool_size,
-        primary_search_max_connections: config
-            .db_primary_search_pool_size
-            .unwrap_or(db_defaults.primary_search_max_connections),
         read_min_connections: config.db_read_pool_min,
         max_lifetime_secs: config
             .db_max_lifetime_secs
@@ -1561,7 +1558,6 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                         .as_ref()
                         .map(buzz_db::AuditLog::pool_stats),
                     search: search_metrics_store.pool_stats(),
-                    search_primary: search_metrics_store.primary_pool_stats(),
                     search_indexer: search_indexer_metrics_pool
                         .as_ref()
                         .map(buzz_db::SearchIndexerPool::pool_stats),

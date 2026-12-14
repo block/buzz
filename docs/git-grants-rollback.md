@@ -1,98 +1,112 @@
-# Rolling back stored Git grants
+# Git governance rollback compatibility
 
-Stored grants (kind:9062, the `git_grants` table) replaced the NIP-OA `git=`
-tag grant. This is how to return to the tag grant on a database that has
-already applied migrations 20261209170202 and 20261209170203.
-
-## Rolling out
-
-A deletion executor from a release before stored grants doesn't purge
-`git_grants`. It can complete a community deletion and leave that
-community's grants behind. So follow the rollout order in
-[database.md](database.md#checklist-adding-a-tenant-owned-community_id-table):
-
-1. Apply migrations 20261209170202 and 20261209170203.
-2. Upgrade every deletion executor that can run, including a drain job
-   pinned to its own image, or suspend them and wait until no run is in
-   flight.
-3. Then deploy the relays that accept grants (kind:9062).
-4. Check it on a disposable community made for the test: issue one grant
-   there, delete that community with an upgraded executor, and confirm its
-   `git_grants` rows are gone.
-
-The rollback below keeps `git_grants` in the deletion catalogs, so every
-executor after it still purges the table.
+This rollback removes the Git governance runtime introduced by #9873, but keeps
+its database expansion. It is not the earlier grant-only rollback procedure:
+that procedure reverted intermediate commits on the feature branch and restored
+NIP-OA `git=` grants. The parent of the squash merge did not implement those
+grants, and this rollback does not add them.
 
 ## What stays
 
-A plain `git revert` of the grant commits removes three things that a
-database which ran them still needs:
+- All five migrations `20261209170200` through `20261209170204`, byte-for-byte,
+  with their desired-state schema. SQLx auto-migration must still recognize
+  versions and checksums already recorded in a migrated database.
+- All six governance/Git audit actions and the general `buzz-admin audit-verify`
+  verifier. Existing governance and grant rows must remain readable and their
+  audit chain verifiable.
+- `git_grants` in the community deletion inventory and purge catalogs, with
+  its fencing/purge regression and migration/schema-drift assertions. Every
+  deletion executor must retain this compatibility while the table exists.
+- Historical governance event kind registrations and user-deletion dispositions.
+  New governance commands/evidence/grants (9060–9062) are refused, not stored as
+  ordinary content. Existing records are not rewritten or deleted.
 
-- `migrations/20261209170202_git_grants.sql` and
-  `migrations/20261209170203_git_grants_revoke_event.sql`. With
-  auto-migration on, a relay without them refuses to start: `migration
-  20261209170202 was previously applied but is missing in the resolved
-  migrations`. The grant commits added these files as 0114 and 0115, and
-  merges of `main` moved them after `main`'s later migrations, then to UTC
-  timestamp names. Reverting the commits that added them deletes the moved
-  files or stops on a conflict, so keep all of `migrations/` as it is.
-- The `git_grant_changed` audit action in `crates/buzz-audit/src/action.rs`.
-  Without it, `buzz-admin audit-verify` fails with `unknown audit action in
-  database` for any community that ever issued or revoked a grant. Keep the
-  whole `crates/buzz-audit` crate: the range below also lists a fix there
-  that governance needs.
-- `git_grants` in the deletion catalogs (`EXPECTED_SCOPED_TABLES` and
-  `PURGE_SCOPED_TABLES` in `crates/buzz-db/src/store/deletion.rs`). Without
-  it, community deletion leaves the table's rows.
+No new migration, data repair, trigger, function, or foreign key is introduced.
+The retained grant and repository-authority columns become unused runtime data;
+they are not dropped, backfilled, or interpreted as legacy authorization.
 
-Keep them, and the schema files that describe the table and its indexes. The table stays
-in place and nothing reads it.
+## Restored behavior and limits
 
-## Steps
+Git reads require current readable membership in the channel named by the
+announcement. Push policy restores repository-key/recorded-owner authority and
+channel-role checks with the announcement's legacy protections. The write-only
+`writer` role is denied on the restored read and push paths, including the
+repository-owner push shortcut. Unknown protection tokens again have the
+legacy warning-and-skip behavior. Stored grants, floors, rules, evidence,
+secret scanning, atomic lands, and governance read/refusal/land receipts are
+not enforced by this runtime. Newer clients' `buzz gov` and `buzz repos grant`
+commands are refused. Announcement keys and recorded owners regain their legacy
+push authority; an announcement no longer needs to earn push through the new
+channel-only governance rules. The dedicated `search_primary` pool and its metric
+series disappear. An existing `BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE` setting is
+retired and produces a startup warning rather than configuring a pool.
 
-The grant commits are the 15 commits on block/buzz#9873 from `f47c34b49`
-(exclusive) to `2d8893be8` (inclusive), skipping merges of `main`. Both
-ends are pinned: later commits on the PR, such as the land's deadline and
-read-order fixes, are not grant commits and must stay. A squash merge does
-not put them on `main`, so revert each one's patch rather than the squash
-commit, which also carries the rest of #9873. They remain reachable from
-`refs/pull/9873/head`, and `git rev-list` lists them newest first, the order
-to revert them in. The block stops at the first failed step, so a failed
-check reverts nothing.
+**Private NIP-34 metadata filtering is also rolled back.** Git smart-HTTP reads
+still have their channel gate, but NIP-34 announcements, issues, patches, pull
+requests, statuses and ref-state events no longer inherit a private repository's
+channel visibility on history, search, COUNT or live delivery. Do not treat a
+private Git channel as a metadata privacy boundary on this rollback.
 
-```sh
-base=$(git rev-parse HEAD) &&
-git fetch origin refs/pull/9873/head &&
-git merge-base --is-ancestor 2d8893be8 FETCH_HEAD &&
-test "$(git rev-list --first-parent --no-merges --count f47c34b49..2d8893be8)" = 15 &&
-git revert --no-commit \
-  $(git rev-list --first-parent --no-merges f47c34b49..2d8893be8)
-```
+This change intentionally steps back from the target in `VISION_GOVERNANCE.md`;
+it is a rollback option, not completion of that design.
 
-If a later change on `main` touched the same lines, `git revert` stops
-with a conflict. Keep `main`'s side, remove only what the grant commits
-added, `git add` the file and run `git revert --continue` until it
-finishes. Then put back what stays and make one commit:
+## Before deploying
 
-```sh
-git reset --soft "$base"
-git restore --source="$base" --staged --worktree -- \
-  migrations schema \
-  crates/buzz-audit \
-  crates/buzz-db/src/store/deletion.rs \
-  crates/buzz-db/src/runtime/migration.rs
-git commit --signoff -m "Roll back stored Git grants"
-```
+A Draft PR and automated checks do not authorize deployment. Keep Git writes
+closed and drain every governance/legacy writer and in-flight operation before
+changing runtime versions. If governance has served writes, reconcile its
+Postgres authoritative manifests against object-store pointers before restoring
+the legacy object-store commit path; this code does not do that reconciliation.
+There is no supported reconciliation command in this rollback. Deployment must
+wait for an inventory of environments that ran #9873 with live Git writes and a
+per-database comparison of every non-null `git_repo_names.manifest` against the
+repository's object-store pointer. An operator must resolve any mismatch through
+a separately reviewed procedure before writes resume; this document does not
+authorize accepting lost pushes.
 
-`migration.rs` is kept for its migration assertions. Everything else returns to
-the tag grant. Agents must then carry a NIP-OA `git=` grant again, since
-stored grants no longer count.
+Likewise review stored bindings, rules, grants and identity-expiry expectations:
+this runtime will not enforce them as governance did. Do not reopen traffic on
+an unreconciled or privacy-incompatible deployment.
 
-## Check it
+## Before rolling forward again
 
-On a copy of a database that has applied 20261209170202 and 20261209170203 and holds grants:
+While rollback relays serve writes, `git_repo_names.manifest` and the stored
+`channel_id` authority pin stop tracking the legacy path. Re-enabling governance
+is not just deploying the newer binary:
 
-1. `buzz-admin migrate` completes.
-2. `buzz-admin audit-verify` reports `"verified": true`.
-3. A relay with `BUZZ_AUTO_MIGRATE=true` starts, and a push credited by a
-   NIP-OA `git=` grant lands.
+- For an **ungoverned** repository only, governance can adopt a legacy push
+  chain built on the stored manifest within 32 parents. A fork or a chain
+  beyond that bound refuses further pushes and default-branch changes with
+  HTTP 409.
+- For an **already governed** repository, even one legacy push outside the
+  stored manifest cannot be adopted: further pushes and default-branch changes
+  return HTTP 409. This includes a repository with an accepted rules, labels
+  or binding document, or one in a community with an accepted floor. The
+  32-parent allowance does not apply. Reads continue serving the stored
+  committed manifest, not the legacy pointer's newer state.
+- Re-announcing a repository under a different channel does not update the old
+  authority pin. Governance gives that stored pin precedence over the
+  announcement, so a later rollout can snap access back to the old channel,
+  restoring its members' access and excluding the new channel's members.
+
+Keep writers drained during a future transition. Inventory manifests, pointer
+chains and announcement/pinned-channel bindings, then use a separately reviewed
+reconciliation procedure and verify the resulting access before re-enabling
+reads or writes. Neither this rollback nor its tests provide that tool or
+approve a roll-forward with stale authority.
+
+## Isolated acceptance checks
+
+On an isolated copy of the intended database:
+
+1. Run `buzz-admin migrate` twice; all retained versions/checksums must match.
+2. Run `buzz-admin audit-verify` for communities with historical governance and
+   grant actions; require `"verified": true`.
+3. Start the rollback relay with `BUZZ_AUTO_MIGRATE=true` and confirm readiness.
+4. Exercise clone/fetch/push/default-branch management as a permitted member;
+   downgrade to `writer` and verify refusal. Stored grants must not add access.
+5. Delete a disposable community containing grants with the rollback deletion
+   executor and verify its `git_grants` rows are purged.
+
+Require independent review and human acceptance of these behavior changes
+before marking the PR ready or deploying it.

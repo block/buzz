@@ -432,12 +432,6 @@ pub static DB_READ_POOL_SIZE: Startup<Option<u32>> = startup(
     Parse::Lenient(None, some_positive),
     "Replica pool size; defaults to the primary pool size.",
 );
-pub static DB_PRIMARY_SEARCH_POOL_SIZE: Startup<Option<u32>> = startup(
-    "BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE",
-    DATABASE,
-    Parse::Lenient(None, some_trimmed),
-    "Primary pool reserved for search reads.",
-);
 pub static DB_READ_POOL_MIN: Startup<Option<u32>> = startup(
     "BUZZ_DB_READ_POOL_MIN",
     DATABASE,
@@ -1165,7 +1159,11 @@ pub static LAUNCHDARKLY_RELAY_PROXY_URL: Startup<Option<Text>> = startup(
 // ── Inert ──────────────────────────────────────────────────────────────────
 
 /// Vars that are no longer read.
-pub static RETIRED: [Retired; 4] = [
+pub static RETIRED: [Retired; 5] = [
+    Retired {
+        name: "BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE",
+        note: "the dedicated primary search pool is no longer used",
+    },
     Retired {
         name: "BUZZ_RATE_LIMIT_AGENT_STANDARD_API_CALLS_PER_MIN",
         note: "agent API calls are not rate limited",
@@ -1753,7 +1751,6 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &MAX_COMMUNITIES_PER_OWNER,
     &DB_POOL_SIZE,
     &DB_READ_POOL_SIZE,
-    &DB_PRIMARY_SEARCH_POOL_SIZE,
     &DB_READ_POOL_MIN,
     &DB_MAX_LIFETIME_SECS,
     &DB_MAX_LIFETIME_JITTER_SECS,

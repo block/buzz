@@ -164,8 +164,6 @@ pub struct Config {
     /// independently so reader capacity can be tuned against the replica's
     /// headroom without touching the writer pool.
     pub db_read_pool_size: Option<u32>,
-    /// Dedicated primary search pool ceiling (BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE).
-    pub db_primary_search_pool_size: Option<u32>,
     /// Warm floor of the read-replica pool (`BUZZ_DB_READ_POOL_MIN`). `None`
     /// keeps one fifth of the reader ceiling. See
     /// [`buzz_db::DbConfig::read_min_connections`].
@@ -747,9 +745,6 @@ impl Config {
         let redis_url = env.get(&settings::REDIS_URL).map_err(get)?.into_owned();
         let db_pool_size = env.get(&settings::DB_POOL_SIZE).map_err(get)?;
         let db_read_pool_size = env.get(&settings::DB_READ_POOL_SIZE).map_err(get)?;
-        let db_primary_search_pool_size = env
-            .get(&settings::DB_PRIMARY_SEARCH_POOL_SIZE)
-            .map_err(get)?;
         let db_read_pool_min = env.get(&settings::DB_READ_POOL_MIN).map_err(get)?;
         let db_max_lifetime_secs = env.get(&settings::DB_MAX_LIFETIME_SECS).map_err(get)?;
         let db_max_lifetime_jitter_secs = env
@@ -1099,7 +1094,6 @@ impl Config {
             redis_url,
             db_pool_size,
             db_read_pool_size,
-            db_primary_search_pool_size,
             db_read_pool_min,
             db_max_lifetime_secs,
             db_max_lifetime_jitter_secs,
