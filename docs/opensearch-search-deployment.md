@@ -184,10 +184,15 @@ counts `buzz_search_index_misrouted_total`. Searches read the active
 generation's index by name, checking the table at most every 5 seconds.
 Backfill progress records the generation it was made for, so a new
 generation backfills every community without clearing the old progress.
-The version in a name is the mapping version of the release that recorded
-the generation, so one recorded by a release that builds version 4 is
-`buzz-messages-v4-gN-<suffix>`. While a `building` generation exists, the
-alias `buzz-messages` points at both its index and the active one.
+The version in a name is the mapping version the generation was recorded
+at, not the newest one this release builds, so it differs between
+generations recorded by different releases. `buzz-admin search-index list`
+shows each generation's `mapping_version` and index name. The versions a
+release builds and supports are `MAPPING_VERSION` in
+`crates/buzz-search/src/opensearch.rs` and `SUPPORTED_MAPPING_VERSIONS` in
+`crates/buzz-search/src/opensearch/mapping.rs`. While a `building`
+generation exists, the alias `buzz-messages` points at both its index and
+the active one.
 
 The first relay with migration `0113` to hold the indexer lease records the
 index the alias `buzz-messages` points at (`buzz-messages-v4` from the last
