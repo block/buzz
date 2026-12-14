@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  appendFileSync,
   copyFileSync,
   mkdirSync,
   mkdtempSync,
@@ -1067,4 +1068,72 @@ test("feature-gated Rust tests repeat in every graph the regular lanes test them
     ["list", "list"],
   );
   assert.doesNotMatch(unlisted.summary, /nothing to repeat/);
+});
+
+test("select repeats every binary sharing a helper and the tests a root includes", () => {
+  // A throwaway repository: binaries a and b both import tests/common, and b
+  // gets its only test through a module it includes by `#[path]`.
+  const repo = mkdtempSync(join(tmpdir(), "flake-fixture-"));
+  const files = {
+    "scripts/flake-check.mjs": read("./flake-check.mjs"),
+    "crates/fx/Cargo.toml": '[package]\nname = "fx"\n',
+    "crates/fx/src/lib.rs": "pub fn x() {}\n",
+    "crates/fx/tests/common/mod.rs": "pub fn helper() -> u8 {\n    1\n}\n",
+    "crates/fx/tests/a.rs":
+      "mod common;\n\n#[test]\nfn a_uses_helper() {\n    assert_eq!(common::helper(), 1);\n}\n",
+    "crates/fx/tests/b.rs":
+      'mod common;\n#[path = "b_cases/cases.rs"]\nmod cases;\n',
+    "crates/fx/tests/b_cases/cases.rs":
+      "#[test]\nfn b_included() {\n    assert_eq!(super::common::helper(), 1);\n}\n",
+  };
+  const run = (args, options = {}) =>
+    execFileSync(args[0], args.slice(1), {
+      cwd: repo,
+      encoding: "utf8",
+      ...options,
+    });
+  const gitIn = (...args) =>
+    run([
+      "git",
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=f@x",
+      "-c",
+      "commit.gpgsign=false",
+      ...args,
+    ]);
+  try {
+    for (const [file, text] of Object.entries(files)) {
+      mkdirSync(join(repo, file, ".."), { recursive: true });
+      writeFileSync(join(repo, file), text);
+    }
+    gitIn("init", "-q");
+    gitIn("add", "-A");
+    gitIn("commit", "-qm", "fixture", "--no-verify");
+    const select = (file) => {
+      appendFileSync(join(repo, file), "// edit\n");
+      gitIn("add", "-A");
+      const tree = gitIn("write-tree").trim();
+      gitIn("reset", "-q", "--hard");
+      const { GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, ...env } = process.env;
+      const out = run(
+        [process.execPath, "scripts/flake-check.mjs", "select", "HEAD", tree],
+        { env },
+      );
+      return out
+        .match(/^rust=(.*)$/m)[1]
+        .split(" ")
+        .filter(Boolean);
+    };
+    assert.deepEqual(select("crates/fx/tests/common/mod.rs"), [
+      "crates/fx/tests/a.rs::a_uses_helper",
+      "crates/fx/tests/b.rs::cases::b_included",
+    ]);
+    assert.deepEqual(select("crates/fx/tests/b.rs"), [
+      "crates/fx/tests/b.rs::cases::b_included",
+    ]);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
 });
