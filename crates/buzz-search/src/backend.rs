@@ -1,16 +1,16 @@
 //! Which engine answers a message search, chosen for the whole relay by the
-//! `buzz.relay.search.backend` flag, and the shadow comparison between the two.
+//! relay's search backend setting, and the shadow comparison between the two.
 //!
-//! | Flag value | Setting | Who serves | OpenSearch |
-//! |---|---|---|---|
-//! | 0 (default, and unknown values) | [`BackendSetting::Postgres`] | Postgres | not queried |
-//! | 1 | [`BackendSetting::Shadow`] | Postgres | queried off the response path and compared |
-//! | 2 | [`BackendSetting::OpenSearch`] | OpenSearch | its failures fail the search |
+//! | Setting | Who serves | OpenSearch |
+//! |---|---|---|
+//! | [`BackendSetting::Postgres`] (default) | Postgres | not queried |
+//! | [`BackendSetting::Shadow`] | Postgres | queried off the response path and compared |
+//! | [`BackendSetting::OpenSearch`] | OpenSearch | its failures fail the search |
 //!
-//! The flag is evaluated for the relay process, not the searched community,
-//! so a relay never serves some communities from one engine and some from
-//! the other. It is read on every search, so a provider that changes values
-//! while the relay runs switches it without a restart.
+//! The relay reads the setting for its process, not the searched community,
+//! so it never serves some communities from one engine and some from the
+//! other. It is read on every search, so a value that changes while the
+//! relay runs switches it without a restart.
 //!
 //! A search that names a kind outside
 //! [`buzz_db::search_outbox::SEARCHABLE_KINDS`], or names no kinds, stays on
@@ -20,10 +20,10 @@
 //! before the search runs, not a fallback: an
 //! OpenSearch failure at setting 2 still fails the search.
 //!
-//! At setting 1, [`SHADOW_SAMPLE_PERCENT_FLAG`] sets the share of
-//! shadow-eligible searches that are shadowed, so shadow load can be ramped
-//! without a deploy. It is read per search, for the relay process, like the backend
-//! flag; a search sampled out runs on Postgres alone.
+//! In shadow mode the sample percent read alongside the setting gives the
+//! share of shadow-eligible searches that are shadowed, so shadow load can be
+//! ramped without a deploy. Out-of-range values clamp to `0..=100`; a search
+//! sampled out runs on Postgres alone.
 //!
 //! Metrics and the shadow log line never carry query text.
 
@@ -31,7 +31,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use buzz_feature_flags::{EvaluationContext, FlagEvaluator, IntegerFlag};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
@@ -41,20 +40,8 @@ use crate::opensearch::SearchIndex;
 use crate::target::IndexTarget;
 use crate::{ChannelScope, SearchError, SearchMode, SearchQuery, SearchResult, SearchSort};
 
-/// Integer flag choosing the search backend for the relay; see the module
-/// docs. Environment form: `BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND`.
-pub const SEARCH_BACKEND_FLAG: IntegerFlag = IntegerFlag::new("buzz.relay.search.backend", 0);
-
-/// Integer flag giving the percentage (`0..=100`, out-of-range values clamp)
-/// of shadow-eligible searches that run the shadow OpenSearch query at
-/// setting 1. The default, 100, shadows every eligible search, so a relay
-/// without a flag provider shadows as it did before this flag existed.
-/// The flag only changes off-path shadow work and never a response, so it
-/// is not an operational limit under the feature-flag guardrails: 0 is a
-/// valid value, not a stand-in for the ceiling.
-/// Environment form: `BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_SHADOW_SAMPLE_PERCENT`.
-pub const SHADOW_SAMPLE_PERCENT_FLAG: IntegerFlag =
-    IntegerFlag::new("buzz.relay.search.shadow-sample-percent", 100);
+/// Reads the backend setting and the shadow sample percent, on every search.
+pub type BackendGetter = Arc<dyn Fn() -> (BackendSetting, i64) + Send + Sync>;
 
 /// Longest a shadow OpenSearch query may run before it is abandoned and
 /// counted as a timeout.
@@ -67,31 +54,18 @@ pub const SHADOW_MAX_IN_FLIGHT: usize = 32;
 /// How many top hits the shadow overlap compares.
 pub const OVERLAP_TOP: usize = 10;
 
-/// What the relay's `buzz.relay.search.backend` value asks for.
+/// Which engine the relay's search backend setting asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendSetting {
-    /// Postgres serves; OpenSearch is not queried (0, and unknown values).
+    /// Postgres serves; OpenSearch is not queried.
     Postgres,
-    /// Postgres serves; OpenSearch runs alongside and is compared (1).
+    /// Postgres serves; OpenSearch runs alongside and is compared.
     Shadow,
-    /// OpenSearch serves (2).
+    /// OpenSearch serves.
     OpenSearch,
 }
 
 impl BackendSetting {
-    /// The setting a flag value selects. Unknown values select Postgres.
-    pub fn from_flag_value(value: i64) -> Self {
-        match value {
-            0 => Self::Postgres,
-            1 => Self::Shadow,
-            2 => Self::OpenSearch,
-            _ => {
-                metrics::counter!("buzz_search_backend_flag_invalid_total").increment(1);
-                Self::Postgres
-            }
-        }
-    }
-
     fn label(self) -> &'static str {
         match self {
             Self::Postgres => "postgres",
@@ -104,43 +78,30 @@ impl BackendSetting {
 /// How the setting is chosen.
 #[derive(Clone)]
 pub(crate) enum Selection {
-    /// Always this setting (tests and tools).
+    /// Always this setting, shadowing every search (tests and tools).
     Fixed(BackendSetting),
-    /// [`SEARCH_BACKEND_FLAG`], evaluated for the relay process.
-    Flag(Arc<dyn FlagEvaluator>),
+    /// The relay's getter, read on every search.
+    Live(BackendGetter),
 }
 
 impl std::fmt::Debug for Selection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Fixed(setting) => f.debug_tuple("Fixed").field(setting).finish(),
-            Self::Flag(_) => f.write_str("Flag"),
+            Self::Live(_) => f.write_str("Live"),
         }
     }
 }
 
 impl Selection {
-    /// The one place the switch is read.
-    fn setting(&self) -> BackendSetting {
+    /// The one place the switch is read: the setting, and the percentage of
+    /// shadow-eligible searches to shadow, clamped to `0..=100`.
+    fn read(&self) -> (BackendSetting, u8) {
         match self {
-            Self::Fixed(setting) => *setting,
-            Self::Flag(flags) => BackendSetting::from_flag_value(
-                flags.evaluate_int(SEARCH_BACKEND_FLAG, &EvaluationContext::for_process()),
-            ),
-        }
-    }
-
-    /// The percentage of shadow-eligible searches to shadow, in `0..=100`.
-    /// A fixed selection names no flags, so it shadows every one.
-    fn shadow_sample_percent(&self) -> u8 {
-        match self {
-            Self::Fixed(_) => 100,
-            Self::Flag(flags) => {
-                let value = flags.evaluate_int(
-                    SHADOW_SAMPLE_PERCENT_FLAG,
-                    &EvaluationContext::for_process(),
-                );
-                u8::try_from(value.clamp(0, 100)).unwrap_or(100)
+            Self::Fixed(setting) => (*setting, 100),
+            Self::Live(get) => {
+                let (setting, percent) = get();
+                (setting, u8::try_from(percent.clamp(0, 100)).unwrap_or(100))
             }
         }
     }
@@ -220,13 +181,13 @@ impl OpenSearchBackend {
     /// The index serving `query`, if the setting is OpenSearch and the
     /// index can serve it.
     pub(crate) fn serving(&self, query: &SearchQuery) -> Option<&IndexTarget> {
-        (self.selection.setting() == BackendSetting::OpenSearch && postgres_only(query).is_none())
+        (self.selection.read().0 == BackendSetting::OpenSearch && postgres_only(query).is_none())
             .then_some(&self.index)
     }
 
     /// Decide where `query` runs, starting the shadow search if it gets one.
     pub(crate) fn route(&self, query: &SearchQuery) -> Route<'_> {
-        let setting = self.selection.setting();
+        let (setting, shadow_percent) = self.selection.read();
         if setting == BackendSetting::Postgres {
             return Route::Postgres;
         }
@@ -244,10 +205,7 @@ impl OpenSearchBackend {
         }
         // Sample before taking a slot, so a search sampled out never holds
         // one or counts as `shadow_busy`.
-        if !sampled_in(
-            self.selection.shadow_sample_percent(),
-            rand::random_range(0..100),
-        ) {
+        if !sampled_in(shadow_percent, rand::random_range(0..100)) {
             skipped(setting, "shadow_sampled_out");
             return Route::Postgres;
         }
@@ -629,19 +587,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flag_values_select_settings_and_unknown_values_mean_postgres() {
-        for (value, setting) in [
-            (0, BackendSetting::Postgres),
-            (1, BackendSetting::Shadow),
-            (2, BackendSetting::OpenSearch),
-            (3, BackendSetting::Postgres),
-            (-1, BackendSetting::Postgres),
-        ] {
-            assert_eq!(BackendSetting::from_flag_value(value), setting, "{value}");
-        }
-    }
-
-    #[test]
     fn sampled_in_admits_exactly_percent_of_the_draws() {
         for percent in 0..=100u8 {
             let admitted = (0..100u8).filter(|&draw| sampled_in(percent, draw)).count();
@@ -649,32 +594,12 @@ mod tests {
         }
     }
 
-    /// Answers [`SHADOW_SAMPLE_PERCENT_FLAG`] with its value, and only for
-    /// the process context.
-    struct SamplePercent(i64);
-
-    impl FlagEvaluator for SamplePercent {
-        fn evaluate_bool(
-            &self,
-            flag: buzz_feature_flags::BooleanFlag,
-            _: &EvaluationContext,
-        ) -> bool {
-            flag.default()
-        }
-
-        fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64 {
-            assert_eq!(*context, EvaluationContext::for_process());
-            if flag == SHADOW_SAMPLE_PERCENT_FLAG {
-                self.0
-            } else {
-                1
-            }
-        }
+    fn sample_percent(percent: i64) -> Selection {
+        Selection::Live(Arc::new(move || (BackendSetting::Shadow, percent)))
     }
 
     #[test]
-    fn the_sample_percent_clamps_and_defaults_to_every_search() {
-        let flagged = |value| Selection::Flag(Arc::new(SamplePercent(value)));
+    fn the_sample_percent_clamps_and_fixed_selections_shadow_every_search() {
         for (value, percent) in [
             (i64::MIN, 0),
             (-1, 0),
@@ -684,14 +609,9 @@ mod tests {
             (101, 100),
             (i64::MAX, 100),
         ] {
-            assert_eq!(flagged(value).shadow_sample_percent(), percent, "{value}");
+            assert_eq!(sample_percent(value).read().1, percent, "{value}");
         }
-        let unprovided = Selection::Flag(Arc::new(buzz_feature_flags::StaticEvaluator));
-        assert_eq!(unprovided.shadow_sample_percent(), 100);
-        assert_eq!(
-            Selection::Fixed(BackendSetting::Shadow).shadow_sample_percent(),
-            100
-        );
+        assert_eq!(Selection::Fixed(BackendSetting::Shadow).read().1, 100);
     }
 
     #[test]
@@ -930,10 +850,7 @@ mod tests {
 
         let all_slots = u32::try_from(SHADOW_MAX_IN_FLIGHT).expect("slot count fits u32");
         let route_with_full_slots = |percent| {
-            let backend = OpenSearchBackend::new(
-                index.clone(),
-                Selection::Flag(Arc::new(SamplePercent(percent))),
-            );
+            let backend = OpenSearchBackend::new(index.clone(), sample_percent(percent));
             let _held = backend
                 .shadow_slots
                 .try_acquire_many(all_slots)

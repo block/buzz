@@ -38,7 +38,8 @@ impl TierEntry {
         Self {
             pubkey: pubkey.to_hex(),
             tier,
-            messages_per_minute: tier.messages_per_min(&state.auth.config().rate_limits),
+            messages_per_minute: tier
+                .messages_per_min(|setting| state.feature_flags.deployment_default(setting)),
         }
     }
 }

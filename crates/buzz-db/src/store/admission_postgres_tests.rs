@@ -800,7 +800,8 @@ async fn owner_mutations_report_pending_deletion_when_admission_refuses() {
             quiescing,
             &next_owner,
             &owner,
-            &nostr::Keys::generate()
+            &nostr::Keys::generate(),
+            super::relay_members::MAX_COMMUNITIES_PER_OWNER
         )
         .await
         .map(|write| write.outcome)
@@ -823,7 +824,8 @@ async fn owner_mutations_report_pending_deletion_when_admission_refuses() {
             fenced,
             &next_owner,
             &owner,
-            &nostr::Keys::generate()
+            &nostr::Keys::generate(),
+            super::relay_members::MAX_COMMUNITIES_PER_OWNER
         )
         .await
         .map(|write| write.outcome)
