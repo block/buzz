@@ -204,7 +204,10 @@ relays before generations) as generation 1, at the mapping version its name
 carries, and keeps its backfill progress. Until then relays search
 `buzz-messages-v4`. An adopted index of a mapping version the relay does not
 support is never written: indexing stops until an operator
-[replaces it](#replacing-the-index). With no such index it records
+[replaces it](#replacing-the-index), and when that version is older than
+any the relay supports, a relay that starts before then refuses to start
+(see [Changing the mapping](#changing-the-mapping)). With no such index it
+records
 and creates generation 1 at its newest mapping version. It also creates a
 generation an operator recorded with `buzz-admin search-index replace`.
 Nothing else changes generations: when the active generation's index is
@@ -706,7 +709,11 @@ To move from version N-1 to N:
 5. A later release drops version N-1. Ship it only once every deployment has
    promoted and retired. Community deletion, `retire` and `abort` need no
    document shape, so a forgotten N-1 generation can still be purged and
-   retired after that release.
+   retired after that release. A relay of that release refuses to start
+   while the active generation is still version N-1, or any version older
+   than the oldest it supports: it logs the index, its version, the
+   versions it supports and the way out, and exits, so a rolling update
+   stops at its first new pod while the old pods keep serving.
 
 **Versions.** This guide names no version numbers; read them from the
 release you run:
@@ -741,7 +748,9 @@ there is one way back, and only while searches can still be served from
 Postgres: set `buzz.relay.search.backend` to `0`, roll back the release, and
 run [`replace`](#replacing-the-index) with the older release's `buzz-admin`.
 It builds a version N-1 generation, and searches run on Postgres until its
-backfill finishes.
+backfill finishes. The older release starts while version N is active: it
+logs a warning, and its searches through OpenSearch and its indexing fail
+until the replacement is recorded.
 
 **New query features wait for `promote`.** While N-1 is active, a search
 that needs a field only version N has has no index that can answer it, and no
@@ -761,6 +770,8 @@ it holds the indexer lease, stops indexing and reports the index
 unavailable; rows stay queued, so no write is lost once it is upgraded.
 Each of its failed searches reads `search_index_generations` again: the
 5-second cache holds only a generation the relay can search.
+Such a relay still starts after `promote`, with a warning in its log, so
+restarts and scaling keep working.
 
 ### What needs a new mapping version
 
