@@ -577,8 +577,12 @@ run_unit_tests() {
 
   run_test_step "buzz-relay runtime concurrency caps" \
     cargo test -p buzz-relay --lib concurrency_limits::tests:: -- --nocapture
-  run_test_step "buzz-relay feature-flag provider selection" \
-    cargo test -p buzz-relay --lib feature_flags::tests:: -- --nocapture
+  run_test_step "buzz-relay settings registry and provider" \
+    cargo test -p buzz-relay --lib settings:: -- --nocapture
+  run_test_step "buzz-relay process env parse rules" \
+    cargo test -p buzz-relay --lib process_env:: -- --nocapture
+  run_test_step "buzz-relay clippy env-read ban config" \
+    cargo test -p buzz-relay --lib clippy_ban_witness:: -- --nocapture
   run_test_step "buzz-relay AUTH concurrency shed" \
     cargo test -p buzz-relay --lib handlers::auth::tests::auth_cap_sheds_a_verified_login_with_a_bare_close -- --exact --nocapture
 
