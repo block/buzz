@@ -59,6 +59,9 @@ mod event_floor_postgres_tests;
 #[cfg(test)]
 mod home_channel_postgres_tests;
 
+#[cfg(test)]
+mod home_channel_writers_postgres_tests;
+
 /// Home feed queries.
 pub mod feed;
 /// The governed Git land transaction.

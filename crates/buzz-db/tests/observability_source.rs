@@ -2062,9 +2062,9 @@ fn event_insert_hook_inventory_carries_the_insert_timestamp() {
 // Exemptions match by function header, so a kind 39002 insert added inside one
 // of these functions would pass the policy; keep them single-purpose.
 const EVENT_INSERT_ROSTER_GUARD_EXCEPTIONS: [&str; 2] = [
-    // NIP-43 membership is kind 13534 with channel_id NULL.
+    // NIP-43 membership is kind 13534 with the home channel id.
     "pub(crate) async fn write_nip43_membership_snapshot(",
-    // Push leases are kind 30350 with channel_id NULL.
+    // Push leases are kind 30350 with the home channel id.
     "pub async fn accept_lease_event(",
 ];
 
@@ -2394,19 +2394,23 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
     );
 }
 
-// The two serving channel-NULL writers are exempt only while their INSERT
-// remains structurally channel-NULL (checked below).
+// The two serving home-row writers are exempt only while their INSERT
+// remains structurally home-only: the channel_id value is the literal home id
+// (the nil UUID), never a bind (checked below). Home rows skip the floor.
+const HOME_UUID_LITERAL: &str = "'00000000-0000-0000-0000-000000000000'::uuid";
 
 fn is_channel_null_event_writer(function: &str) -> bool {
     let header = function_header(function);
     let sql = normalized_sql(function).replace(' ', "");
     if header.starts_with("pub(crate) async fn write_nip43_membership_snapshot(") {
-        // Kind 13534: channel_id is the tenth value, a literal NULL.
-        return sql.contains("values($1,$2,$3,$4,$5,$6,$7,$8,$9,null,$10)");
+        // Kind 13534: channel_id is the tenth value, the literal home id.
+        return sql.contains(&format!(
+            "values($1,$2,$3,$4,$5,$6,$7,$8,$9,{HOME_UUID_LITERAL},$10)"
+        ));
     }
     if header.starts_with("pub async fn accept_lease_event(") {
-        // Kind 30350: channel_id is the literal NULL after received_at.
-        return sql.contains("now(),null,$8)");
+        // Kind 30350: channel_id is the literal home id after received_at.
+        return sql.contains(&format!("now(),{HOME_UUID_LITERAL},$8)"));
     }
     false
 }
@@ -3037,17 +3041,31 @@ async fn events_prefixed_table(tx: &mut CommunityTx) {
 }
 
 #[test]
-fn event_floor_policy_requires_nip43_channel_null_at_its_insert_position() {
-    let literal_null = r#"
+fn event_floor_policy_requires_nip43_home_id_at_its_insert_position() {
+    let literal_home = r#"
 pub(crate) async fn write_nip43_membership_snapshot(tx: &mut CommunityTx) {
-    sqlx::query("INSERT INTO events (community_id,id,pubkey,kind,content,tags,sig,created_at,received_at,channel_id,d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,$10)");
+    sqlx::query("INSERT INTO events (community_id,id,pubkey,kind,content,tags,sig,created_at,received_at,channel_id,d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'00000000-0000-0000-0000-000000000000'::uuid,$10)");
 }
 "#;
-    assert!(event_floor_policy_violations(literal_null).is_empty());
-    let unrelated_null_bind = literal_null.replace("$9,NULL,$10", "$9,$10,$11").replace(
-        "sqlx::query(",
-        "let unrelated = query.bind::<Option<Uuid>>(None); sqlx::query(",
+    assert!(event_floor_policy_violations(literal_home).is_empty());
+    let bound_channel = literal_home.replace(
+        "'00000000-0000-0000-0000-000000000000'::uuid,$10",
+        "$10,$11",
     );
+    assert_eq!(
+        event_floor_policy_violations(&bound_channel).len(),
+        1,
+        "a bound channel must not exempt a channel-bearing INSERT"
+    );
+    let unrelated_null_bind = literal_home
+        .replace(
+            "'00000000-0000-0000-0000-000000000000'::uuid,$10",
+            "$10,$11",
+        )
+        .replace(
+            "sqlx::query(",
+            "let unrelated = query.bind::<Option<Uuid>>(None); sqlx::query(",
+        );
     assert_eq!(
         event_floor_policy_violations(&unrelated_null_bind).len(),
         1,

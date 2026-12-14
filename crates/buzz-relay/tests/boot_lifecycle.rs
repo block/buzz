@@ -40,7 +40,9 @@ impl RelayProcess {
     fn spawn(environment: &[(&str, &str)]) -> Self {
         let scratch_dir =
             std::env::temp_dir().join(format!("buzz-boot-lifecycle-{}", uuid::Uuid::new_v4()));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_buzz-relay"));
+        let binary = std::env::var_os("NEXTEST_BIN_EXE_buzz_relay")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_buzz-relay").into());
+        let mut command = Command::new(binary);
         command
             .env_clear()
             .env("RUST_BACKTRACE", "0")
