@@ -31,7 +31,7 @@ fn opensearch_url() -> String {
     std::env::var("BUZZ_TEST_OPENSEARCH_URL").unwrap_or_else(|_| "http://localhost:9200".into())
 }
 
-/// The relay's `buzz.relay.search.backend-mode` (0 Postgres, 1 shadow,
+/// The relay's `buzz.relay.search.backend` (0 Postgres, 1 shadow,
 /// 2 OpenSearch) and `buzz.relay.search.shadow-sample-percent` values,
 /// changeable while the relay runs, like a LaunchDarkly flag.
 struct BackendFlags {

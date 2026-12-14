@@ -1275,12 +1275,12 @@ impl SettingEnum for BackendMode {
 pub static SEARCH_BACKEND_MODE: Live<Choice<BackendMode>> = Live {
     env: "BUZZ_SEARCH_BACKEND",
     alias: Some("BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND"),
-    key: "buzz.relay.search.backend-mode",
+    key: "buzz.relay.search.backend",
     default: Choice(BackendMode::Postgres),
     scope: Scope::Process,
     check: crate::settings::registry::any,
     group: SEARCH,
-    doc: "Search backend: postgres, shadow or opensearch (0, 1, 2 also accepted).",
+    doc: "Search backend: 0 postgres, 1 shadow, 2 opensearch (the env var also accepts the names).",
 };
 pub static SEARCH_SHADOW_SAMPLE_PERCENT: Live<i64> = Live {
     env: "BUZZ_SEARCH_SHADOW_SAMPLE_PERCENT",

@@ -641,7 +641,8 @@ impl LiveValue for u64 {
     }
 }
 
-/// A closed set of named values, served by the provider as strings.
+/// A closed set of named values. The provider serves a variant's index in
+/// [`SettingEnum::VARIANTS`]; the env var takes its name.
 pub trait SettingEnum: Copy + PartialEq + fmt::Debug + Send + Sync + 'static {
     /// Every variant with its name.
     const VARIANTS: &'static [(&'static str, Self)];
@@ -686,8 +687,18 @@ impl<E: SettingEnum> LiveValue for Choice<E> {
         context: &EvaluationContext,
         fallback: Self,
     ) -> Option<Result<Self, String>> {
-        let value = provider.str_value(key, context, &fallback.render())?;
-        Some(variant(&value).map(Choice).ok_or(value))
+        let index = E::VARIANTS
+            .iter()
+            .position(|(_, value)| *value == fallback.0)
+            .unwrap_or_default();
+        let served = provider.int_value(key, context, i64::try_from(index).unwrap_or_default())?;
+        Some(
+            usize::try_from(served)
+                .ok()
+                .and_then(|index| E::VARIANTS.get(index))
+                .map(|(_, value)| Choice(*value))
+                .ok_or_else(|| served.to_string()),
+        )
     }
     fn render(self) -> String {
         E::VARIANTS
@@ -842,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn test_search_backend_reads_numbers_from_env_but_only_names_from_the_provider() {
+    fn test_search_backend_reads_names_or_numbers_from_env_and_only_numbers_from_the_provider() {
         use crate::settings::{BackendMode, SEARCH_BACKEND_MODE};
         static BACKEND: Registry = Registry {
             startup: &[],
@@ -869,9 +880,17 @@ mod tests {
             BackendMode::Postgres
         );
         assert_eq!(
+            mode(&[("BUZZ_SEARCH_BACKEND", "postgres")], Some(Value::Int(1))),
+            BackendMode::Shadow
+        );
+        assert_eq!(
+            mode(&[("BUZZ_SEARCH_BACKEND", "shadow")], Some(Value::Int(7))),
+            BackendMode::Shadow
+        );
+        assert_eq!(
             mode(
                 &[("BUZZ_SEARCH_BACKEND", "shadow")],
-                Some(Value::Str("2".into()))
+                Some(Value::Str("opensearch".into()))
             ),
             BackendMode::Shadow
         );
