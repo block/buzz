@@ -74,9 +74,16 @@ While rollback relays serve writes, `git_repo_names.manifest` and the stored
 `channel_id` authority pin stop tracking the legacy path. Re-enabling governance
 is not just deploying the newer binary:
 
-- More than 32 legacy pushes beyond the stored manifest, or a fork from it,
-  cannot be adopted by governance's bounded legacy-chain path and can refuse
-  future writes with HTTP 409.
+- For an **ungoverned** repository only, governance can adopt a legacy push
+  chain built on the stored manifest within 32 parents. A fork or a chain
+  beyond that bound refuses further pushes and default-branch changes with
+  HTTP 409.
+- For an **already governed** repository, even one legacy push outside the
+  stored manifest cannot be adopted: further pushes and default-branch changes
+  return HTTP 409. This includes a repository with an accepted rules, labels
+  or binding document, or one in a community with an accepted floor. The
+  32-parent allowance does not apply. Reads continue serving the stored
+  committed manifest, not the legacy pointer's newer state.
 - Re-announcing a repository under a different channel does not update the old
   authority pin. Governance gives that stored pin precedence over the
   announcement, so a later rollout can snap access back to the old channel,

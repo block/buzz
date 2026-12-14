@@ -263,7 +263,7 @@ Read once at startup.
 
 Setting one logs a warning.
 
-- `BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE`: the governance primary search pool is not used by the rollback runtime
+- `BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE`: the dedicated primary search pool is no longer used
 - `BUZZ_RATE_LIMIT_AGENT_STANDARD_API_CALLS_PER_MIN`: agent API calls are not rate limited
 - `BUZZ_REQUIRE_MEDIA_GET_AUTH`: GET/HEAD /media/* always require Blossom t=get auth plus relay membership; a value of `false` does not re-open unauthenticated media reads
 - `BUZZ_REQUIRE_MEDIA_READ_AUTH`: GET/HEAD /media/* always require Blossom t=get auth plus relay membership; a value of `false` does not re-open unauthenticated media reads

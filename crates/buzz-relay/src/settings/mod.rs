@@ -1162,7 +1162,7 @@ pub static LAUNCHDARKLY_RELAY_PROXY_URL: Startup<Option<Text>> = startup(
 pub static RETIRED: [Retired; 5] = [
     Retired {
         name: "BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE",
-        note: "the governance primary search pool is not used by the rollback runtime",
+        note: "the dedicated primary search pool is no longer used",
     },
     Retired {
         name: "BUZZ_RATE_LIMIT_AGENT_STANDARD_API_CALLS_PER_MIN",
