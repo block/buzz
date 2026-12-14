@@ -1,9 +1,9 @@
 //! NIP-AR lifecycle entry point.
 use super::ingest::{IngestAuth, IngestError, IngestResult};
 use crate::state::AppState;
-use buzz_core::artifact::ArtifactOp;
+use buzz_core::artifact::{ArtifactEnvelope, ArtifactOp};
 use buzz_core::{StoredEvent, TenantContext};
-use buzz_db::artifact::ArtifactOutcome;
+use buzz_db::artifact::{ArtifactOutcome, ArtifactWrite};
 use buzz_db::Scope;
 use nostr::Event;
 use std::sync::Arc;
@@ -18,33 +18,30 @@ pub(crate) async fn accept(
 ) -> Result<IngestResult, IngestError> {
     let env = buzz_core::artifact::validate(event)
         .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+    if auth.channel_ids().is_some()
+        && event.tags.iter().any(|tag| {
+            tag.as_slice()
+                .first()
+                .is_some_and(|name| name == buzz_core::artifact_source::TAG)
+        })
+    {
+        return Err(IngestError::AuthFailed(
+            "restricted: artifact source admission requires an unscoped credential".into(),
+        ));
+    }
     verify_revision_auth(event)?;
-    let source = if env.op == ArtifactOp::Move {
-        let source = state
-            .db
-            .artifact_home(Scope::Community(tenant.community()), env.id)
-            .await
-            .map_err(|e| IngestError::Internal(format!("artifact storage: {e}")))?
-            .ok_or_else(head_unavailable)?;
-        // A source the sender cannot write answers like a missing artifact.
-        super::ingest::check_channel_write(tenant, state, auth, source)
-            .await
-            .map_err(|e| match e {
-                IngestError::Internal(_) => e,
-                _ => head_unavailable(),
-            })?;
-        Some(source)
-    } else {
-        None
-    };
+    let source = authorize_move_source(state, tenant, auth, &env).await?;
     let outcome = state
         .db
         .accept_artifact(
             Scope::Channel(tenant.community(), env.home),
-            event,
-            &env,
-            source,
-            &state.relay_keypair,
+            ArtifactWrite {
+                event,
+                envelope: &env,
+                authorized_source: source,
+                relay_keys: &state.relay_keypair,
+                source_epoch: state.config.artifact_source_epoch,
+            },
         )
         .await
         .map_err(|e| IngestError::Internal(format!("artifact storage: {e}")))?;
@@ -67,6 +64,31 @@ pub(crate) async fn accept(
         accepted: true,
         message: String::new(),
     })
+}
+
+async fn authorize_move_source(
+    state: &AppState,
+    tenant: &TenantContext,
+    auth: &IngestAuth,
+    env: &ArtifactEnvelope,
+) -> Result<Option<uuid::Uuid>, IngestError> {
+    if env.op != ArtifactOp::Move {
+        return Ok(None);
+    }
+    let source = state
+        .db
+        .artifact_home(Scope::Community(tenant.community()), env.id)
+        .await
+        .map_err(|e| IngestError::Internal(format!("artifact storage: {e}")))?
+        .ok_or_else(head_unavailable)?;
+    // A source the sender cannot write answers like a missing artifact.
+    super::ingest::check_channel_write(tenant, state, auth, source)
+        .await
+        .map_err(|e| match e {
+            IngestError::Internal(_) => e,
+            _ => head_unavailable(),
+        })?;
+    Ok(Some(source))
 }
 
 fn head_unavailable() -> IngestError {

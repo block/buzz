@@ -385,6 +385,9 @@ pub struct Config {
     /// enforcing every group rule on groups that already exist.
     pub groups_enabled: bool,
 
+    /// Shared rollout epoch for new artifact source admissions. Absent in recovery mode.
+    pub artifact_source_epoch: Option<uuid::Uuid>,
+
     /// Which workflow runs may direct agents. With `owner` (owner-only agent
     /// mentions), a workflow message carries `buzz:workflow-mention` tags only
     /// if its run was started by the workflow's owner or by a timer and every
@@ -1745,6 +1748,7 @@ impl Config {
             media_uploads_per_minute,
             audit_enabled,
             groups_enabled,
+            artifact_source_epoch: parse_artifact_source_epoch()?,
             workflow_agent_mentions,
             workflow_allow_http_webhooks: parse_optional_bool("BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS")?,
             ephemeral_ttl_override,
@@ -1800,6 +1804,18 @@ impl Config {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::from_env().expect("default config must load for test fixture")
     }
+}
+
+fn parse_artifact_source_epoch() -> Result<Option<uuid::Uuid>, ConfigError> {
+    const NAME: &str = "BUZZ_ARTIFACT_SOURCE_EPOCH";
+    optional_utf8_env(NAME)?
+        .map(|value| {
+            buzz_core::artifact::canonical_uuid(&value)
+                .ok()
+                .filter(|epoch| !epoch.is_nil())
+                .ok_or_else(|| ConfigError::InvalidValue(format!("{NAME} must be a non-nil UUID")))
+        })
+        .transpose()
 }
 
 /// An environment variable that must be UTF-8 if set.

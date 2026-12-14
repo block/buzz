@@ -399,3 +399,137 @@ rejects invalid requests or tokens. HTTP 503 `incremental_unavailable` reports a
 service or work-budget failure. These failures do not advance progress.
 
 Incremental completion does not establish a live subscription to every channel.
+
+## Source admission
+
+Two installations can process one external resource under a shared source scope.
+The relay serializes dispatch and sweeps for that resource. It stores scope
+membership separately from the artifact home, so a move does not lose the binding.
+
+A relay advertises this extension as `artifacts.source.version = 1` in NIP-11,
+along with `command_kind`, `enrollment_enabled`, `max_inventory`,
+`max_inventory_row_bytes`, and `proof_seconds`. Clients must require the
+extension before they send a guarded write. A relay in recovery mode advertises
+`enrollment_enabled: false`. Clients can still read and release held operations
+on existing scopes. The authenticated relay host selects the community. The event signer
+selects the owner. Hosts must grant automation access using runtime-issued
+installation provenance and bind the namespace to that grant. The relay cannot
+derive plugin provenance from a namespace string on its own.
+
+### Enroll and reconcile coverage
+
+Send an owner-signed kind 45012 event through the normal authenticated
+`EVENT` or `POST /events` path. It has one `["h", "<origin-channel-uuid>"]`
+tag and one JSON object in its content. The relay accepts commands as private
+writes. It does not store them as public events or deliver them to subscribers.
+
+| `action` | Additional fields |
+|---|---|
+| `enroll` | `scope`, `namespace`, `artifact_type` |
+| `coverage` | `scope`, `expected_generation`, `complete` |
+| `reserve` | `scope`, `operation`, `resource`, `mode`, `proof` for a sweep |
+| `release` | `scope`, `operation` |
+
+The scope UUID is stable and shared by participating installations. An exact
+enrollment replay succeeds. The namespace uses the same grammar as an
+artifact type. The owner must be able to read and write the origin channel.
+
+Enrollment requires an explicit source annotation from this owner for every
+later write of the enrolled artifact type in the community, including writes in
+other homes. This fence is needed because a legacy revision has no authoritative
+origin field. It does not affect unrelated owners or types. Older clients using
+the enrolled owner and type must stop writing before enrollment. A modern client
+uses `["ar-source","unbound"]` for a revision with no external source.
+
+Enrollment starts with incomplete coverage. The owner can classify an existing
+artifact by publishing an update with its exact `prev` while coverage is
+incomplete. The owner checks the original dispatch receipts and the current
+artifact for every legacy worker, including workers that moved and dispatches
+that could still start. The relay cannot interpret the client's opaque history.
+Keep coverage incomplete when that history cannot be reconciled.
+
+Apply the schema before deploying the release. Leave `BUZZ_ARTIFACT_SOURCE_EPOCH`
+unset while older relay writers or deletion executors can run. Upgrade every
+executor, including ad hoc drain jobs pinned to an older image, or suspend them
+and wait for in-flight work to finish. Drain older relay writers before enabling
+enrollment. Set the same fresh UUID as `BUZZ_ARTIFACT_SOURCE_EPOCH` on all serving
+relays. Verify enrollment and deletion using a disposable community.
+
+Before rollback to a binary that does not enforce source admission, stop the
+source workflows and drain relays serving the old epoch. Leave the epoch unset
+on source-capable relays during rollback. They still enforce existing write
+guards and support recovery. Keep upgraded deletion executors in service while
+source records exist. Drain older writers before enabling source admission again
+and use a fresh epoch. Older writers can accept artifacts that the source index
+has never seen. Reusing the earlier epoch after rollback is unsafe.
+
+The coverage command uses `generation` from an inventory read, even if that read
+is incomplete. After an epoch change, first publish `complete: false` to open
+reconciliation under the new epoch. The relay preserves the scope's fence and
+held operations but refuses new reservations or worker admission. Reconcile
+legacy records and in-flight work, then read the new generation and publish
+`complete: true`. A delayed certification from before the epoch change cannot
+reopen admission. An initial enrollment still permits dispatch while its
+coverage is incomplete.
+
+### Guard revisions
+
+Add one `["ar-source","<ciphertext>"]` tag to a kind 45010 revision.
+Use NIP-44 v2 with the owner and the relay's advertised key. The plaintext is a
+JSON object with these fields.
+
+| Field | Meaning |
+|---|---|
+| `scope` | Enrolled scope UUID. Immutable after binding. |
+| `resource` | Canonical resource key as 64 lowercase SHA-256 hex characters. Immutable after binding. Use the same key for every operation on this resource. |
+| `source` | Opaque UTF-8 payload, 1–1024 bytes, with no NUL. Immutable after binding. It can carry a versioned provider reference and client task ID. |
+| `worker` | Worker public key. |
+| `channel` and `root` | Current work channel UUID and optional existing conversation anchor event ID. |
+| `archived` | True when the client has confirmed that the worker is inactive. |
+| `dispatch` | Exact dispatch operation UUID for a new or reactivated worker. Otherwise omit it. |
+
+A bound artifact's owner must annotate every revision. A bound deletion
+requires the worker to be archived first. The relay applies the source check to
+the same transaction that performs the usual `prev` comparison and commits the
+head. An ordinary update or move keeps the worker key. A new or reactivated
+worker needs a dispatch reservation. Legacy adoption requires the resource to
+have no held reservation. The dispatch operation can admit one artifact. Confirm its acceptance
+before publishing a worker-start signal. Duplicate revision acknowledgements
+report historical acceptance. They confer no new dispatch authority.
+
+### Read inventory and reserve
+
+Submit one authenticated `POST /query` filter
+`{"artifact":"source","#h":["<origin-channel-uuid>"],"scope":"<scope-uuid>"}`.
+An inventory returns `rows`, `coverage` and, for a readable enrollment, a
+coverage `generation`. Each row has `resource`, `source`, `artifact` (the
+stable `d` UUID), `revision` (the exact head event ID), `home`, `worker`,
+`channel`, nullable `root`, and `archived`. A client that cannot map the
+opaque source or task reference must treat coverage as incomplete.
+
+The relay reads bounded keyset pages within one writer snapshot and returns one
+response. An interrupted response must restart from the beginning. A missing
+head, a head that differs from the bound revision, a restricted home or route,
+a budget overrun, or uncertified legacy
+coverage prevents completion. Restricted rows are omitted. The response gives
+no hidden identifiers or counts. Only the origin named by `#h` gets explicit
+channel access. Other homes and routes follow ordinary discovery rules. A head
+that has diverged from its binding requires operator reconciliation. The relay
+refuses a guarded update against that head. An authorized `"coverage":"complete"` response
+contains a relay-signed `proof` over the snapshot generation, owner, community,
+scope, origin and start time. Read and validate the whole response before using
+its proof. It represents state at the cut.
+
+Reserve with a new operation UUID and `mode` of `dispatch` or `sweep`. A sweep
+also includes the exact signed `proof` from the response. The relay checks its
+age and scope, current coverage and visibility across the full scope, and any active or in-flight
+dispatch before acquiring the reservation. A stale proof must be refreshed.
+A held sweep fences new worker admission until release.
+
+Read an operation by adding its `operation` UUID to the same query filter.
+The result is `{"operation":null}` or an object under `operation` with
+`held`, `mode` and `admitted`. This reports only relay reservation and artifact
+admission state. It carries no external result. After a lost response, reconcile
+the same operation UUID. Only release after a confirmed terminal external result
+or proof that the external operation never started. A timeout or a restart
+does not release the reservation. A released UUID cannot reserve again.

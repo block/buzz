@@ -58,25 +58,46 @@ async fn execute(
             "artifact queries require exactly one filter",
         ));
     }
-    if filters[0].get("artifact").and_then(Value::as_str) == Some("summary") {
-        if count {
+    let filter = &filters[0];
+    match (filter.get("artifact").and_then(Value::as_str), count) {
+        (Some("source"), true) => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "artifact source requires /query",
+            ))
+        }
+        (Some("summary"), true) => {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
                 "summary requires /query",
-            ));
+            ))
         }
-        return summaries(state, tenant, reader, &filters[0]).await;
-    }
-    if filters[0].get("artifact").and_then(Value::as_str) == Some("incremental") {
-        if count {
+        (Some("incremental"), true) => {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
                 "incremental requires /query",
-            ));
+            ))
         }
-        return super::artifact_sync::query(state, tenant, reader, &filters[0]).await;
+        (Some("source"), false) => {
+            return super::artifact_source::query(state, tenant, reader, filter).await
+        }
+        (Some("summary"), false) => return summaries(state, tenant, reader, filter).await,
+        (Some("incremental"), false) => {
+            return super::artifact_sync::query(state, tenant, reader, filter).await
+        }
+        _ => {}
     }
-    let query = buzz_core::artifact::parse_query(&filters[0])
+    ordinary_query(state, tenant, reader, filter, count).await
+}
+
+async fn ordinary_query(
+    state: &AppState,
+    tenant: &TenantContext,
+    reader: &nostr::PublicKey,
+    filter: &Value,
+    count: bool,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let query = buzz_core::artifact::parse_query(filter)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
     // The query's statement_timeout is the enforced execution budget.
     let (events, n) = state

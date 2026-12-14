@@ -104,6 +104,7 @@ pub(crate) use runtime::{
     begin_community_write_transaction, insert_mentions_in_transaction, observability, route_proof,
     sweep_admitted_communities, LiveHistoryRoute, ReadSessionInner, RouteDecision, RoutePredicate,
 };
+pub use store::artifact_source;
 pub use store::{
     activity, admin_moderation, allowlist, api_token, archived_identities, artifact, artifact_sync,
     audit, audit_log, backfill, channel, channel_members, community, community_auth, deletion, dm,
