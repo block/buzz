@@ -254,8 +254,14 @@ async fn handle_remaining_stage(
     subject: &str,
 ) -> Result<serde_json::Value> {
     match row.stage.as_str() {
-        "gate_user" | "delete_account" if !options.delete => {
+        "gate_user" if !options.delete => {
             Ok(serde_json::json!({"execution_mode":"read-only", "skipped":true}))
+        }
+        "delete_account" if !options.delete => {
+            let gaps = super::delete_account::report_coverage_gaps();
+            Ok(
+                serde_json::json!({"execution_mode":"read-only", "skipped":true, "coverage_gaps":gaps}),
+            )
         }
         "wait_for_completion" => Ok(serde_json::json!({})),
         "global_cleanup" => {

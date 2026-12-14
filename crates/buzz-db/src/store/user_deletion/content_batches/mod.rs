@@ -355,6 +355,26 @@ async fn plan(
     })
 }
 
+/// Tables content cleanup repairs or queues work in when it deletes or erases
+/// messages, beyond the rows it selects in [`execute::SELECTIONS`].
+#[cfg(test)]
+const REPAIRED_TABLES: &[&str] = &[
+    "thread_metadata",
+    "channel_heads",
+    "thread_heads",
+    "search_outbox",
+];
+
+/// Every table content cleanup changes, for the table registry's check.
+#[cfg(test)]
+pub(super) fn cleaned_tables() -> Vec<&'static str> {
+    execute::SELECTIONS
+        .iter()
+        .map(|(table, _)| *table)
+        .chain(REPAIRED_TABLES.iter().copied())
+        .collect()
+}
+
 #[cfg(test)]
 mod postgres_tests;
 

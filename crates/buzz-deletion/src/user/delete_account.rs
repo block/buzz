@@ -70,7 +70,8 @@ pub(super) async fn handle(
             .start_stage_with_waiting(
                 lease,
                 row.id,
-                Some(json!({"reason":"awaiting_verified_buzz_cleanup"})),
+                Some(json!({"reason":"awaiting_verified_buzz_cleanup",
+                    "coverage_gaps":report_coverage_gaps()})),
             )
             .await?;
         return Ok(HandlerProgress::Waiting);
@@ -100,7 +101,8 @@ pub(super) async fn handle(
             .start_stage_with_waiting(
                 lease,
                 row.id,
-                Some(json!({"reason":"awaiting_verified_buzz_cleanup"})),
+                Some(json!({"reason":"awaiting_verified_buzz_cleanup",
+                    "coverage_gaps":report_coverage_gaps()})),
             )
             .await?;
         gate_result.clone()
@@ -117,6 +119,25 @@ fn matches_receipt(receipt: &Value, id: uuid::Uuid, target: &str) -> bool {
     receipt["request_id"] == json!(id)
         && receipt["pubkey"] == target
         && receipt["account_deleted"] == true
+}
+
+/// Print the tables automated cleanup does not fully cover, and return them
+/// for the stage's saved result. Shown in preview and before the operator
+/// verifies cleanup; it never blocks deletion.
+pub(super) fn report_coverage_gaps() -> Value {
+    let gaps = buzz_db::user_deletion::table_registry::coverage_gaps();
+    let tables: Vec<&str> = gaps["tables"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|gap| gap["table"].as_str())
+        .collect();
+    eprintln!(
+        "{} {}",
+        gaps["message"].as_str().unwrap_or_default(),
+        tables.join(", ")
+    );
+    gaps
 }
 
 #[cfg(test)]
