@@ -55,6 +55,46 @@ async fn incremental_channel_delete_removes_it_for_prior_readers_only() {
     assert_eq!(peer["changes"], removed(&[f.home]));
 }
 
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn incremental_unlisted_open_delete_requires_prior_query_access() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    update(
+        &f,
+        f.private,
+        buzz_db::channel::ChannelUpdate {
+            visibility: Some("open".into()),
+            unlisted: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    let event = f.revision_as(&f.owner, f.private, Uuid::new_v4(), "create", None);
+    accept(&f, &event).await;
+    age_heads(&f).await;
+
+    let named = json!({"artifact":"current","#h":[f.private]});
+    let known = incremental(&f, &f.peer, named.clone(), None).await;
+    assert_eq!(known["changes"][0]["event"]["id"], event.id.to_hex());
+    let broad = incremental(&f, &f.peer, query(), None).await;
+    assert_eq!(broad["changes"], json!([]));
+
+    assert!(
+        buzz_db::channel::soft_delete_channel(&f.pool, f.community, f.private)
+            .await
+            .unwrap()
+    );
+
+    let known = incremental(&f, &f.peer, named, Some(&known["checkpoint"])).await;
+    assert_eq!(
+        known["changes"],
+        json!([{"type":"removeChannel","channelId":f.private}])
+    );
+    let broad = incremental(&f, &f.peer, query(), Some(&broad["checkpoint"])).await;
+    assert_eq!(broad["changes"], json!([]));
+}
+
 /// A channel that gains readers replays its existing artifacts to them in
 /// the next delta, with no reset. Other edits replay nothing.
 #[tokio::test]
@@ -97,12 +137,11 @@ async fn incremental_access_gain_replays_existing_heads() {
     }
 }
 
-/// One checkpoint stays valid across an access gain and then deletions. A
-/// sync from it first replays the opened channel's head, then removes the
-/// channel each reader loses to a settings change or deletion.
+/// Each pass keeps the checkpoint through changes to visibility, listing,
+/// and TTL, and through channel deletion.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn incremental_checkpoint_survives_access_gain_then_delete() {
+async fn incremental_checkpoint_survives_successive_channel_changes() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let event = f.revision_as(&f.owner, f.private, Uuid::new_v4(), "create", None);
@@ -119,6 +158,51 @@ async fn incremental_checkpoint_survives_access_gain_then_delete() {
     let gained = incremental(&f, &f.peer, query(), Some(&peer["checkpoint"])).await;
     assert_eq!(gained["changes"].as_array().unwrap().len(), 1, "{gained}");
     assert_eq!(gained["changes"][0]["event"]["id"], event.id.to_hex());
+
+    let removed = |id: Uuid| json!({"type":"removeChannel","channelId":id});
+    let mut checkpoint = gained["checkpoint"].clone();
+    for (change, expected) in [
+        (
+            buzz_db::channel::ChannelUpdate {
+                unlisted: Some(true),
+                ..Default::default()
+            },
+            "removeChannel",
+        ),
+        (
+            buzz_db::channel::ChannelUpdate {
+                unlisted: Some(false),
+                ..Default::default()
+            },
+            "upsert",
+        ),
+        (
+            buzz_db::channel::ChannelUpdate {
+                ttl_seconds: Some(Some(3600)),
+                ..Default::default()
+            },
+            "removeChannel",
+        ),
+        (
+            buzz_db::channel::ChannelUpdate {
+                ttl_seconds: Some(None),
+                ..Default::default()
+            },
+            "upsert",
+        ),
+    ] {
+        update(&f, f.private, change).await;
+        let delta = incremental(&f, &f.peer, query(), Some(&checkpoint)).await;
+        assert_eq!(delta["changes"].as_array().unwrap().len(), 1, "{delta}");
+        assert_eq!(delta["changes"][0]["type"], expected);
+        if expected == "upsert" {
+            assert_eq!(delta["changes"][0]["event"]["id"], event.id.to_hex());
+        } else {
+            assert_eq!(delta["changes"][0], removed(f.private));
+        }
+        checkpoint = delta["checkpoint"].clone();
+    }
+
     let private = buzz_db::channel::ChannelUpdate {
         visibility: Some("private".into()),
         ..Default::default()
@@ -131,8 +215,7 @@ async fn incremental_checkpoint_survives_access_gain_then_delete() {
                 .unwrap()
         );
     }
-    let removed = |id: Uuid| json!({"type":"removeChannel","channelId":id});
-    let peer = incremental(&f, &f.peer, query(), Some(&peer["checkpoint"])).await;
+    let peer = incremental(&f, &f.peer, query(), Some(&checkpoint)).await;
     assert_eq!(
         peer["changes"],
         json!([removed(f.home), removed(f.private)])
