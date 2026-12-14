@@ -1148,6 +1148,26 @@ impl<T> MembershipWrite<T> {
     }
 }
 
+/// The newest `created_at` among the relay's kind:13534 lists for `community`,
+/// live or superseded, stored with NULL or the home id.
+pub(crate) async fn newest_membership_list_created_at(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    kind: i32,
+    pubkey: &[u8],
+) -> Result<Option<DateTime<Utc>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT max(created_at) FROM events \
+         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
+         AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid)",
+    )
+    .bind(community_id.as_uuid())
+    .bind(kind)
+    .bind(pubkey)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// Take the community's membership list locks, in order: the community-wide
 /// lock, then the per-key lock. One statement, so one observed acquisition.
 pub(crate) async fn lock_membership_list(
@@ -1220,16 +1240,8 @@ pub(crate) async fn write_nip43_membership_snapshot(
     // Soft-deleted lists count too: a list newer than every prior one can't
     // repeat an earlier list's id. A superseded list is deleted below, but the
     // live head it gives way to is always newer.
-    let newest_created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT max(created_at) FROM events \
-         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
-         AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid)",
-    )
-    .bind(community_id.as_uuid())
-    .bind(kind_i32)
-    .bind(pubkey_bytes.as_slice())
-    .fetch_one(tx.conn())
-    .await?;
+    let newest_created_at =
+        newest_membership_list_created_at(tx.conn(), community_id, kind_i32, &pubkey_bytes).await?;
 
     let mut tags: Vec<Tag> = Vec::with_capacity(rows.len() + 1);
     // NIP-70 protected-event marker.
@@ -1273,7 +1285,7 @@ pub(crate) async fn write_nip43_membership_snapshot(
         .await?;
     sqlx::query(
         "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '00000000-0000-0000-0000-000000000000'::uuid, $10)",
     )
     .bind(community_id.as_uuid())
     .bind(event.id.as_bytes().as_slice())
