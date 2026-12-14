@@ -237,31 +237,29 @@ impl<T: LiveValue> LiveSetting for Live<T> {
                 checked(self.env, value)
             })
             .transpose()?;
-        let legacy = match (self.alias, alias) {
-            (Some(name), Some(raw)) => {
-                let value = T::parse_alias(utf8(name, raw)?).map_err(|e| format!("{name} {e}"))?;
-                Some((name, checked(name, value)?))
-            }
-            _ => None,
-        };
-        let value = match (primary, legacy) {
-            (Some(a), Some((name, b))) if a != b => {
-                return Err(format!(
-                    "{} and {name} are both set and disagree; remove {name}",
-                    self.env
-                ))
-            }
+        // A legacy alias is a fallback that never fails startup: it is
+        // ignored when the new name is set, and an unusable value is ignored.
+        let value = match (primary, self.alias.zip(alias)) {
             (Some(a), Some((name, _))) => {
                 warn.push(format!(
-                    "{name} is deprecated and duplicates {}; remove it",
+                    "{name} is deprecated and ignored because {} is set; remove {name}",
                     self.env
                 ));
                 a
             }
-            (None, Some((name, b))) => {
-                warn.push(format!("{name} is deprecated; rename it to {}", self.env));
-                b
-            }
+            (None, Some((name, raw))) => match utf8(name, raw)
+                .and_then(|raw| T::parse_alias(raw).map_err(|e| format!("{name} {e}")))
+                .and_then(|value| checked(name, value))
+            {
+                Ok(value) => {
+                    warn.push(format!("{name} is deprecated; rename it to {}", self.env));
+                    value
+                }
+                Err(error) => {
+                    warn.push(format!("{error}; ignoring it"));
+                    self.default
+                }
+            },
             (Some(a), None) => a,
             (None, None) => self.default,
         };
@@ -764,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn test_alias_alone_equal_or_conflicting() {
+    fn test_alias_is_a_fallback_that_never_fails_startup() {
         let warnings = |pairs: &[(&str, &str)]| snapshot(pairs).unwrap().warnings().to_vec();
         assert_eq!(limit(&[("TEST_LEGACY_LIMIT", "9")], None), 9);
         assert_eq!(warnings(&[("TEST_LEGACY_LIMIT", "9")]).len(), 1);
@@ -772,9 +770,17 @@ mod tests {
             warnings(&[("TEST_LIMIT", "9"), ("TEST_LEGACY_LIMIT", "9")]).len(),
             1
         );
-        let conflict = snapshot(&[("TEST_LIMIT", "9"), ("TEST_LEGACY_LIMIT", "8")]);
-        assert!(conflict.unwrap_err().contains("disagree"));
-        assert!(snapshot(&[("TEST_LEGACY_LIMIT", "lots")]).is_err());
+        let conflict = [("TEST_LIMIT", "9"), ("TEST_LEGACY_LIMIT", "8")];
+        assert_eq!(limit(&conflict, None), 9);
+        assert!(warnings(&conflict)[0].contains("ignored because TEST_LIMIT is set"));
+        assert_eq!(
+            warnings(&[("TEST_LIMIT", "9"), ("TEST_LEGACY_LIMIT", "")]).len(),
+            1
+        );
+        for bad in ["lots", "", "0"] {
+            assert_eq!(limit(&[("TEST_LEGACY_LIMIT", bad)], None), 60, "{bad:?}");
+            assert!(warnings(&[("TEST_LEGACY_LIMIT", bad)])[0].contains("ignoring"));
+        }
         assert!(snapshot(&[("TEST_LIMIT", "0")]).is_err());
     }
 
