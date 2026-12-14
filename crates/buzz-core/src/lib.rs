@@ -46,6 +46,8 @@ pub mod presence;
 pub mod private_managed_agent;
 /// Canonical relay runtime identities.
 pub mod relay;
+/// Application-generated row ids (UUIDv7).
+pub mod row_id;
 /// Tenant identity — the server-resolved community key carried on scoped paths.
 pub mod tenant;
 /// NIP-CW thread-mode normalized newest-first window contract.
@@ -57,6 +59,7 @@ pub use error::VerificationError;
 pub use event::StoredEvent;
 pub use nostr::{Event, EventId, Filter, Keys, Kind, PublicKey};
 pub use presence::PresenceStatus;
+pub use row_id::new_row_id;
 pub use tenant::{normalize_host, CommunityId, TenantContext};
 pub use verification::verify_event;
 

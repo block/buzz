@@ -363,17 +363,17 @@ async fn decision_evidence_ignores_untrusted_checks_and_superseded_issuer_facts(
         evidence.git_ref = "refs/heads/other".into();
         statements.push((signer, evidence.clone(), "client"));
     }
-    let mut fixture_tx = state
-        .db
-        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
-        .await
-        .unwrap();
-    let mut sequences = Vec::with_capacity(statements.len());
-    // Use the chain lock so fixture rows cannot take the sequence of a live
-    // audit writer in this community.
+    // Write through the production audit path: the relay's own audit worker
+    // appends to this community's chain while the fixture runs.
+    let mut seqs = Vec::new();
     for (signer, evidence, issuer) in statements {
-        let row = buzz_audit::AuditService::log_in_transaction(
-            &mut fixture_tx,
+        let mut tx = state
+            .db
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
+            .await
+            .unwrap();
+        let entry = buzz_audit::AuditService::log_in_transaction(
+            &mut tx,
             buzz_audit::NewAuditEntry {
                 community_id: tenant.community(),
                 action: buzz_audit::AuditAction::GitEvidence,
@@ -384,9 +384,9 @@ async fn decision_evidence_ignores_untrusted_checks_and_superseded_issuer_facts(
         )
         .await
         .unwrap();
-        sequences.push(row.seq);
+        tx.commit().await.unwrap();
+        seqs.push(entry.seq);
     }
-    fixture_tx.commit().await.unwrap();
     let mut tx = state
         .db
         .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
@@ -409,7 +409,7 @@ async fn decision_evidence_ignores_untrusted_checks_and_superseded_issuer_facts(
         .unwrap();
     assert_eq!(
         rows.iter().map(|r| r.seq).collect::<Vec<_>>(),
-        [sequences[2], sequences[4]]
+        [seqs[2], seqs[4]]
     );
 }
 
