@@ -24,6 +24,16 @@ pub fn channel_from_db(channel_id: Option<Uuid>) -> Option<Uuid> {
     channel_id.filter(|id| *id != HOME_CHANNEL_ID)
 }
 
+/// The `channel_id` to store for a row whose channel is `channel_id`:
+/// [`HOME_CHANNEL_ID`] for a channel-less row, so new rows never store NULL.
+///
+/// The inverse of [`channel_from_db`] for new rows. Writers keep `None` in
+/// Rust (lock keys, floor checks and fan-out keys are unchanged) and convert
+/// only where they bind the column.
+pub(crate) fn channel_to_db(channel_id: Option<Uuid>) -> Uuid {
+    channel_id.unwrap_or(HOME_CHANNEL_ID)
+}
+
 /// SQL that matches a channel-less row on `{column}`: NULL or
 /// [`HOME_CHANNEL_ID`]. For `QueryBuilder` callers; static queries spell the
 /// same test inline.
@@ -44,7 +54,7 @@ pub(crate) fn channel_less_sql(column: &str) -> String {
 /// | [`Scope::Home`] | Small community-wide rows that are listed together: roster, bans, invites, tokens, channel-less events | community + [`HOME_CHANNEL_ID`] |
 /// | [`Scope::Channels`] | An explicit list of channels, such as a REQ over the viewer's readable channels | the listed channel keys |
 /// | [`Scope::Community`] | Rows in any channel of the community, found without a channel key: an unpinned query, a bulk scan, a cross-channel cleanup | every key in the community |
-/// | [`Scope::Fleet`] | Operator and background work across communities | none; the call reads every community |
+/// | [`Scope::Fleet`] | Background work across communities. Operator-global tables move to [`crate::ControlPlane`], whose calls take no scope | none; the call reads every community |
 ///
 /// [`Scope::Home`] and [`Scope::Community`] are different. A home call
 /// touches one key. A community call touches every key in the community, so

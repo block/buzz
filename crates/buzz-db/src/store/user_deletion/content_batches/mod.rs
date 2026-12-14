@@ -389,3 +389,6 @@ mod activity_postgres_tests;
 
 #[cfg(test)]
 mod user_mentions_postgres_tests;
+
+#[cfg(test)]
+mod parent_locks_postgres_tests;

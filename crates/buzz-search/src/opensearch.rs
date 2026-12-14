@@ -7,8 +7,9 @@
 //! index, so a cluster resolving names from a stale view after an index is
 //! replaced cannot send a write or a search to the wrong one, and every bulk
 //! item is checked against the index it landed in. The first generation may
-//! be the index from before generations, `{prefix}messages-v{MAPPING_VERSION}`
-//! behind the alias `{prefix}messages`, adopted as it is. Every index the
+//! be the index from before generations, such as
+//! `{prefix}messages-v{PRE_GENERATIONS_MAPPING_VERSION}`, behind the alias
+//! `{prefix}messages`, adopted as it is. Every index the
 //! relay creates also carries `{prefix}messages`, which the relay never
 //! reads, so a relay from before generations refuses it instead of creating
 //! an index of its own.
@@ -23,9 +24,11 @@
 //! evenly over shards, and every search filters on the community first: that
 //! filter, not routing, is the multi-tenant fence.
 //!
-//! Message text is indexed but not kept in the stored document source. The
-//! relay re-reads every hit from Postgres, so the index holds only what search
-//! needs.
+//! From mapping version 5, a document's stored source (`_source`) keeps the
+//! message text, so an index can be copied or updated from its own documents;
+//! earlier versions index the text without storing it. Searches ask only for
+//! the fields a hit needs, never the text, and the relay re-reads every hit
+//! from Postgres.
 
 mod config;
 mod errors;
@@ -75,7 +78,17 @@ use buzz_db::search::{normalized_search_text, page_bounds, PageBounds};
 /// 2: word parts, accent folding, stems, prefixes and recency.
 /// 3: the agent owner of each message's author (`author_owner`).
 /// 4: drop the `content.prefix` edge n-gram subfield.
-pub const MAPPING_VERSION: u32 = 4;
+/// 5: keep the message text (`content`) in `_source`.
+pub const MAPPING_VERSION: u32 = 5;
+
+/// The mapping version of the index from before generations, which
+/// [`SearchIndex::new`] names `{prefix}messages-v4`: the last relays from
+/// before generations built at version 4 (an older one's index has a
+/// version no release supports any more either way). Unlike
+/// [`MAPPING_VERSION`] it never changes, so across a mapping change a relay
+/// keeps searching that index until the indexer records it as generation 1,
+/// and community deletion keeps purging it.
+pub const PRE_GENERATIONS_MAPPING_VERSION: u32 = 4;
 
 /// Index names used when the configuration sets no prefix.
 pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
@@ -184,8 +197,8 @@ impl std::fmt::Debug for SearchIndex {
 
 impl SearchIndex {
     /// A client for the index from before generations described by
-    /// `config`: `{prefix}messages-v{MAPPING_VERSION}`, written through
-    /// `{prefix}messages`. The indexer and the relay's searches move to the
+    /// `config`: `{prefix}messages-v{PRE_GENERATIONS_MAPPING_VERSION}`,
+    /// written through `{prefix}messages`. The indexer and the relay's searches move to the
     /// recorded generation with [`SearchIndex::at`]. Makes no request.
     pub fn new(config: &OpenSearchConfig) -> Result<Self, SearchError> {
         let url = Url::parse(&config.url)
@@ -221,10 +234,13 @@ impl SearchIndex {
             client: OpenSearch::new(transport),
             prefix: config.index_prefix.clone(),
             write_alias: stable_alias(&config.index_prefix),
-            index: format!("{}messages-v{MAPPING_VERSION}", config.index_prefix),
+            index: format!(
+                "{}messages-v{PRE_GENERATIONS_MAPPING_VERSION}",
+                config.index_prefix
+            ),
             is_serverless,
             unrecorded: false,
-            mapping_version: Some(MAPPING_VERSION as i32),
+            mapping_version: Some(PRE_GENERATIONS_MAPPING_VERSION as i32),
             index_settings: config.index_settings.clone(),
         })
     }
@@ -942,7 +958,7 @@ mod tests {
                             axum::http::StatusCode::OK,
                             json!({ "errors": false, "items": [
                                 { "index": {
-                                    "_index": format!("buzz-messages-v{MAPPING_VERSION}"),
+                                    "_index": format!("buzz-messages-v{PRE_GENERATIONS_MAPPING_VERSION}"),
                                     "status": 201
                                 } }
                             ] })
@@ -1034,7 +1050,7 @@ mod tests {
                     .iter()
                     .map(|(op, _)| {
                         json!({ op.as_str(): {
-                            "_index": format!("buzz-messages-v{MAPPING_VERSION}"),
+                            "_index": format!("buzz-messages-v{PRE_GENERATIONS_MAPPING_VERSION}"),
                             "status": 200
                         } })
                     })

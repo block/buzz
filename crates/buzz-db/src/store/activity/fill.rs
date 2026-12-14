@@ -166,7 +166,7 @@ pub(super) async fn wanting_channels(
         r#"SELECT c.id FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
             LEFT JOIN channel_heads h ON h.community_id = c.community_id AND h.channel_id = c.id
-            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
                 AND c.deleted_at IS NULL AND {legacy}
                 AND ($3::uuid[] IS NULL OR c.id = ANY($3))
                 AND {wanting}
@@ -200,7 +200,7 @@ pub(super) async fn wanting_threads(
                 -- Ranked only among threads the read lists, so a left or
                 -- deleted channel's threads take no probe and are not rebuilt.
                 JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
-                    AND cm.pubkey = $2 AND cm.removed_at IS NULL
+                    AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
                 JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id
                     AND c.deleted_at IS NULL AND {legacy}
                 WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea

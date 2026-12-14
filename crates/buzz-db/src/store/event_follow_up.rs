@@ -1,6 +1,6 @@
 //! App-owned follow-up work for a newly inserted `events` row.
 //!
-//! Three pieces of work follow every durable event insert:
+//! Four pieces of work follow every durable event insert:
 //!
 //! - **Push match enqueue.** Eligible event IDs and signed timestamps are staged
 //!   in memory. Commit submits them to a bounded best-effort worker using a
@@ -9,6 +9,9 @@
 //! - **Search outbox.** A searchable event queues a durable `search_outbox`
 //!   row in the same transaction when search indexing is enabled (see
 //!   [`crate::search_outbox`]).
+//! - **Reminder due item.** A reminder (`kind:30300`) with a `not_before` queues
+//!   a due item in the generic outbox in the same transaction (see
+//!   [`crate::reminder`]).
 //! - **Channel TTL refresh.** A channel-scoped event pushes its ephemeral
 //!   channel's `ttl_deadline` forward. [`CommunityTx`] records the channel and
 //!   runs the refresh as the last statement before COMMIT (see
@@ -44,7 +47,7 @@ const SQLSTATE_LOCK_NOT_AVAILABLE: &str = "55P03";
 /// Call only when the INSERT affected a row, after releasing any savepoint
 /// that may roll it back. `created_at` must be the signed timestamp bound by
 /// the INSERT, not receipt time. Stages push work for after commit, queues the
-/// search outbox row, records TTL work, and tells the channel's activity row an
+/// search outbox row and a reminder's due item, records TTL work, and tells the channel's activity row an
 /// event exists.
 pub(crate) async fn after_admitted_insert(
     tx: &mut CommunityTx,
@@ -55,6 +58,9 @@ pub(crate) async fn after_admitted_insert(
 ) -> Result<()> {
     tx.record_push_event(event_id, created_at, kind);
     crate::search_outbox::enqueue_in_transaction(tx, event_id, created_at, kind).await?;
+    if kind == buzz_core::kind::KIND_EVENT_REMINDER as i32 {
+        crate::reminder::enqueue_due_in_transaction(tx, event_id, created_at, channel_id).await?;
+    }
     tx.record_channel_event(channel_id, kind);
     crate::store::activity::seen(tx, created_at, channel_id);
     Ok(())

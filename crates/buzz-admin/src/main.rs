@@ -23,6 +23,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 mod backfills;
+mod clean_gin;
 mod communities;
 mod deletions;
 mod media_backfill;
@@ -125,6 +126,8 @@ enum Command {
         #[arg(long, default_value_t = buzz_db::partition::PARTITION_MANAGER_MONTHS_AHEAD)]
         months_ahead: u32,
     },
+    /// Flush GIN pending lists on the writer, one bounded transaction per leaf.
+    CleanGinPendingLists(clean_gin::CleanGinArgs),
     /// Verify this relay community's audit hash chain from its first entry
     /// and print its head. Record the head elsewhere: a later run that
     /// reports an earlier head means entries were cut from the end.
@@ -261,6 +264,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Command::StorageSnapshot { max_objects } => cmd_storage_snapshot(max_objects).await,
         Command::PartitionAudit { months_ahead } => cmd_partition_audit(months_ahead).await,
+        Command::CleanGinPendingLists(args) => clean_gin::run(args).await,
         Command::AuditVerify => cmd_audit_verify().await,
         Command::AddMember { pubkey, role } => cmd_add_member(pubkey, role).await,
         Command::RemoveMember { pubkey, role } => cmd_remove_member(pubkey, role).await,

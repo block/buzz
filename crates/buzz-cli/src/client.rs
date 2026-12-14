@@ -257,7 +257,9 @@ fn is_safe_media_path_segment(sha256_ext: &str) -> bool {
     match segments.as_slice() {
         [hash] => is_lower_hex_sha256(hash),
         [hash, ext] => is_lower_hex_sha256(hash) && is_safe_media_ext(ext),
-        [hash, "thumb", "webp" | "jpg"] => is_lower_hex_sha256(hash),
+        [hash, "thumb", "webp" | "jpg"] | [hash, "emoji" | "medium" | "large", "webp"] => {
+            is_lower_hex_sha256(hash)
+        }
         _ => false,
     }
 }
@@ -289,7 +291,8 @@ fn media_url_from_input(relay_url: &str, input: &str) -> Result<String, CliError
         };
         if !is_safe_media_path_segment(sha256_ext) {
             return Err(CliError::Usage(
-                "media path must be sha256, sha256.ext, or sha256.thumb.{webp,jpg}".to_string(),
+                "media path must be sha256, sha256.ext, or an image variant like sha256.thumb.webp"
+                    .to_string(),
             ));
         }
         let relay = url::Url::parse(relay_url)
@@ -318,7 +321,8 @@ fn media_url_from_input(relay_url: &str, input: &str) -> Result<String, CliError
     }
     if !is_safe_media_path_segment(sha256_ext) {
         return Err(CliError::Usage(
-            "media input must be sha256, sha256.ext, or sha256.thumb.{webp,jpg}".to_string(),
+            "media input must be sha256, sha256.ext, or an image variant like sha256.thumb.webp"
+                .to_string(),
         ));
     }
     Ok(format!(
@@ -383,6 +387,30 @@ mod media_download_tests {
             media_url_from_input("https://relay.example/", &format!("/media/{hash}.jpg")).unwrap(),
             format!("https://relay.example/media/{hash}.jpg")
         );
+    }
+
+    #[test]
+    fn media_url_accepts_image_variants() {
+        let hash = "a".repeat(64);
+        for variant in [
+            "thumb.webp",
+            "thumb.jpg",
+            "emoji.webp",
+            "medium.webp",
+            "large.webp",
+        ] {
+            assert!(
+                media_url_from_input("https://relay.example", &format!("{hash}.{variant}")).is_ok(),
+                "{variant}"
+            );
+        }
+        for variant in ["emoji.jpg", "small.webp", "thumb.png"] {
+            assert!(
+                media_url_from_input("https://relay.example", &format!("{hash}.{variant}"))
+                    .is_err(),
+                "{variant}"
+            );
+        }
     }
 
     #[test]

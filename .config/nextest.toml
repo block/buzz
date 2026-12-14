@@ -74,3 +74,10 @@ max-threads = 1
 [[profile.default.overrides]]
 filter = "package(buzz-cli) and test(/^desktop_provider::/)"
 test-group = "desktop-same-user-check"
+
+[[profile.default.overrides]]
+# These turn the shared e2e relay's community auto_join on, which adds every
+# user who connects meanwhile to the default channel. Run them alone so other
+# e2e binaries' membership checks see only their own channels.
+filter = "binary(e2e_relay) & (test(=test_invite_claim_auto_joins_default_channel) | test(=test_nip29_announce_channel_wire))"
+threads-required = "num-test-threads"

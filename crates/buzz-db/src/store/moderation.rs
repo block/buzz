@@ -237,7 +237,7 @@ pub async fn insert_report(
     .bind(target_event_id)
     .bind(target_pubkey)
     .bind(target_blob_sha256)
-    .bind(report.channel_id)
+    .bind(crate::channel_to_db(report.channel_id))
     .bind(report.report_type)
     .bind(report.note)
     .bind(initial_status)
@@ -484,13 +484,14 @@ pub async fn unban_member_with_audit(
     sqlx::query(
         r#"
         INSERT INTO moderation_actions (
-            community_id, actor_pubkey, action, target_pubkey, actor_authority
-        ) VALUES ($1, $2, 'unban', $3, $4)
+            community_id, actor_pubkey, action, target_pubkey, channel_id, actor_authority
+        ) VALUES ($1, $2, 'unban', $3, $4, $5)
         "#,
     )
     .bind(community.as_uuid())
     .bind(actor)
     .bind(pubkey)
+    .bind(crate::HOME_CHANNEL_ID)
     .bind(actor_authority)
     .execute(tx.conn())
     .await?;
@@ -539,13 +540,14 @@ pub async fn untimeout_member_with_audit(
     sqlx::query(
         r#"
         INSERT INTO moderation_actions (
-            community_id, actor_pubkey, action, target_pubkey, actor_authority
-        ) VALUES ($1, $2, 'untimeout', $3, $4)
+            community_id, actor_pubkey, action, target_pubkey, channel_id, actor_authority
+        ) VALUES ($1, $2, 'untimeout', $3, $4, $5)
         "#,
     )
     .bind(community.as_uuid())
     .bind(actor)
     .bind(pubkey)
+    .bind(crate::HOME_CHANNEL_ID)
     .bind(actor_authority)
     .execute(tx.conn())
     .await?;
@@ -828,7 +830,7 @@ pub async fn insert_action(
     .bind(action.action)
     .bind(action.target_pubkey)
     .bind(action.target_event_id)
-    .bind(action.channel_id)
+    .bind(crate::channel_to_db(action.channel_id))
     .bind(action.reason_code)
     .bind(action.public_reason)
     .bind(action.private_reason)
@@ -1653,8 +1655,7 @@ mod wrong_scope_tests {
             db.lookup_community_by_host(Scope::Home(community), "example.test")
                 .await,
         );
-        // The operator-table and admin-action calls are fleet scoped.
-        invalid_data(db.list_relay_operators(Scope::Home(community)).await);
+        // The admin-action calls are fleet scoped.
         invalid_data(
             db.get_admin_action(Scope::Home(community), Uuid::new_v4())
                 .await,

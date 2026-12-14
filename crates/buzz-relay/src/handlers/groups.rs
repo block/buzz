@@ -47,6 +47,8 @@ pub(crate) const GROUP_ADMIN_ADDS_REQUIRED: &str =
     "a group always lets only owners and admins add people (admin_adds)";
 /// Refusal for an agent in a group.
 pub(crate) const GROUP_PEOPLE_ONLY: &str = "a group's members must be people, not agents";
+/// Refusal for the write-only `writer` role in a group, which takes no posts.
+pub(crate) const GROUP_NO_WRITERS: &str = "a group has no writer role";
 
 /// Refusal for a group create on a relay run with `BUZZ_GROUPS_ENABLED=false`.
 /// Only creation is off: every group rule still holds for existing groups.
@@ -125,11 +127,14 @@ pub(crate) fn tag_error(event: &Event) -> Option<&'static str> {
 
 /// Why one person named by a kind:9000 may not be put in a group: they are
 /// an agent (`agent_owner` is their recorded owner), or the event asks
-/// for the `bot` role.
+/// for the `bot` role, or for `writer`, which means nothing in a group.
 pub(crate) fn put_error(
     requested: Option<MemberRole>,
     agent_owner: Option<&[u8]>,
 ) -> Option<&'static str> {
+    if requested == Some(MemberRole::Writer) {
+        return Some(GROUP_NO_WRITERS);
+    }
     (requested == Some(MemberRole::Bot) || agent_owner.is_some()).then_some(GROUP_PEOPLE_ONLY)
 }
 
@@ -260,6 +265,10 @@ mod tests {
         assert_eq!(
             put_error(Some(MemberRole::Bot), None),
             Some(GROUP_PEOPLE_ONLY)
+        );
+        assert_eq!(
+            put_error(Some(MemberRole::Writer), None),
+            Some(GROUP_NO_WRITERS)
         );
     }
 }

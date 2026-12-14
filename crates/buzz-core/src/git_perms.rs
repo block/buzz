@@ -344,10 +344,13 @@ pub fn parse_protection_tag_with_warnings(
             let role: MemberRole = role_str
                 .parse()
                 .map_err(|_| RuleParseError::InvalidRole(role_str.to_string()))?;
-            // Reject push:bot and push:guest — nonsensical rules.
+            // Reject push:bot, push:guest and push:writer — nonsensical rules.
             // Bot is promoted to Member at the policy layer; push:bot is meaningless.
-            // Guest cannot push regardless; push:guest would be confusing.
-            if matches!(role, MemberRole::Bot | MemberRole::Guest) {
+            // Guest and Writer cannot push regardless; naming them would be confusing.
+            if matches!(
+                role,
+                MemberRole::Bot | MemberRole::Guest | MemberRole::Writer
+            ) {
                 return Err(RuleParseError::InvalidRole(role_str.to_string()));
             }
             // Take the strictest (highest permission level).
@@ -944,6 +947,20 @@ mod tests {
         // evaluate_push, so bots in a channel CAN push in practice. This test
         // verifies the raw evaluator behavior; the promotion is tested in policy.
         assert!(evaluate_ref_update(&update, MemberRole::Bot, &rules).is_err());
+    }
+
+    #[test]
+    fn writer_never_pushes_and_cannot_be_named_in_a_rule() {
+        assert!(parse_protection_tag(&["refs/heads/main", "push:writer"]).is_err());
+        let update = RefUpdate {
+            ref_name: "refs/heads/main".to_string(),
+            kind: UpdateKind::FastForward,
+            old_oid: "a".repeat(40),
+            new_oid: "b".repeat(40),
+        };
+        assert!(evaluate_ref_update(&update, MemberRole::Writer, &[]).is_err());
+        let rules = vec![parse_protection_tag(&["refs/heads/main", "no-force-push"]).unwrap()];
+        assert!(evaluate_ref_update(&update, MemberRole::Writer, &rules).is_err());
     }
 
     #[test]
