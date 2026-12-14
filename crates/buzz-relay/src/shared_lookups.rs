@@ -77,6 +77,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         authors,
         ids,
         e_tags,
+        reaction_read_model,
         a_tags,
         d_tag_values,
         custom_tag,
@@ -101,6 +102,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         || before_id.is_some()
         || ids.is_some()
         || e_tags.is_some()
+        || *reaction_read_model
         || a_tags.is_some()
         || d_tag_values.is_some()
         || custom_tag.is_some()
