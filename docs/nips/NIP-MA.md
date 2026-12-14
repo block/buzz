@@ -388,10 +388,14 @@ kind:39002 it sees like this:
    by `A`, has exactly one `d` equal to `C`, one `community` equal to `G`,
    exactly one `t` whose value is `stream`, `forum` or `group`, exactly one
    `P` holding a 64-character lowercase hex key, at most one `valid_until`
-   holding a decimal integer,
-   and `p` tags each with exactly four elements (a 64-character lowercase
-   hex key, an empty relay hint, and one of the six roles), no key twice,
-   and at least one `owner`. A malformed list doesn't count toward `H`.
+   holding a decimal integer (digits only, no sign or leading zeros, at
+   most 2^63−1), and `p` tags each with exactly four elements (a
+   64-character lowercase hex key, an empty relay hint, and one of the six
+   roles), no key twice, and at least one `owner`. `d`, `community`, `t`,
+   `P` and `valid_until` each have exactly two elements, the name and the
+   value. `community` is a lowercase, hyphenated UUID and must equal `G`
+   exactly. Tags this NIP doesn't name, such as `alt`, are ignored. A
+   malformed list doesn't count toward `H`.
 2. **Lists from the future wait.** A list more than 10 minutes ahead of the
    reader's clock is set aside and checked again later.
 3. **Older lists are ignored.** A list that isn't newer than `H` by NIP-01's
@@ -427,6 +431,7 @@ A list the relay never saw, or rejected, can still be `H`.
 | 9a | nothing | list from `A` with a bare `["t"]` or two `P` tags | ignored (malformed) |
 | 9b | knows the type is `group` | list from `A` with `t` = `stream` | ignored (malformed) |
 | 9c | nothing | list from `A` with a `p` tag `["p", <key>, "member"]` (no relay hint) | ignored (malformed) |
+| 9d | nothing | list from `A` with `["d", C, "extra"]` | ignored (malformed) |
 | 10 | nothing | list from `A` at T+3600 | set aside until within 10 minutes |
 | 11 | nothing | list from `A`, no `valid_until` | becomes `H`, grants nothing |
 | 12 | `H` with `valid_until` T−1 | nothing newer | grants nothing |
