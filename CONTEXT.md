@@ -30,13 +30,19 @@ A reply the user types into a [mobile push notification](#mobile-push-notificati
 
 ### Push suppression
 
-Withholding an otherwise eligible [mobile push notification](#mobile-push-notification) because another of the user's devices is [in use](#in-use) and holds a live session for the relevant community. It does not depend on whether desktop alerts can be shown.
+Withholding an otherwise eligible [mobile push notification](#mobile-push-notification) because another of the user's devices is [in use](#in-use) and holds a live [suppression session](#suppression-session) for the relevant community. It does not depend on whether the device in use can show alerts.
 
 _Avoid_: Read receipt, mark as read, mute
 
 ### In use
 
 The state of a device that counts for [push suppression](#push-suppression). A desktop is in use while it is unlocked and awake and its last [desktop activity](#desktop-activity) is within the duration specified in the spec. A phone or tablet is in use while it is unlocked, Buzz is in the foreground, and its last touch is within the duration specified in the spec. It does not imply that a particular Buzz message was displayed or read.
+
+### Suppression session
+
+The relay's short-lived record that one of a user's devices is [in use](#in-use) in one community. The device keeps it alive with [suppression renewals](#suppression-renewal). It ends when the device signals that it has stopped being in use or when its last renewal runs out, so it can outlive a lost connection until then. [Push suppression](#push-suppression) applies while another of the user's devices holds a live one.
+
+_Avoid_: Connection, desktop session, login session
 
 ### Desktop activity
 
@@ -66,7 +72,7 @@ Information a device communicates to the relay for deciding whether its being [i
 
 ### Visible presence
 
-The availability status shown to other members, such as online, away, or offline. A chosen visible presence status does not necessarily reflect actual [desktop activity](#desktop-activity).
+The availability status shown to other members, such as online, away, or offline. A chosen visible presence status does not necessarily reflect whether any of the user's devices is [in use](#in-use).
 
 ### Suppression renewal
 

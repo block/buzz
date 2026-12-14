@@ -1,10 +1,12 @@
 # Mobile push suppression
 
+Status: requirements agreed for the first milestone. The wire contract is a separate document, not yet written. For what remains open, see [Deferred product questions and remaining design work](#deferred-product-questions-and-remaining-design-work).
+
 Terminology is defined in [CONTEXT.md](../CONTEXT.md#notifications).
 
 ## Purpose
 
-Keep a user's other devices quiet while they use Buzz on one device. A device that is [in use](../CONTEXT.md#in-use) suppresses [mobile push notifications](../CONTEXT.md#mobile-push-notification) to the user's other phones and tablets in each community where it holds a session with the relay. For a desktop, the intended behavior follows Slack's desktop-first notification model; it does not require proof that each message was visible or read. Suppression does not guarantee an alert on another device. If desktop alerts are disabled or silenced, the user may receive no alert on either device, including for DMs and mentions. The message remains unread, and its suppressed mobile push notification is not replayed later.
+Keep a user's other devices quiet while they use Buzz on one device. A device that is [in use](../CONTEXT.md#in-use) suppresses [mobile push notifications](../CONTEXT.md#mobile-push-notification) to the user's other phones and tablets in each community where it holds a [session](../CONTEXT.md#suppression-session) with the relay. For a desktop, the intended behavior follows Slack's desktop-first notification model; it does not require proof that each message was visible or read. Suppression does not guarantee an alert on another device. If alerts on the device in use are disabled or silenced, the user may receive no alert on any device, including for DMs and mentions. The message remains unread, and its suppressed mobile push notification is not replayed later.
 
 The work ships in two milestones. The rules below are the requirements for the first, which suppresses pushes and never delays one. The second will hold a suppressed push instead of discarding it, so that walking away from an unlocked device makes an alert late, not lost. Rules 13, 19, and 21 note where it will differ; this spec does not yet state its requirements.
 
@@ -14,7 +16,7 @@ The work ships in two milestones. The rules below are the requirements for the f
 
 1. Any device [in use](../CONTEXT.md#in-use) suppresses alerts on the user's other devices: desktop, phone, and tablet, in every direction. More than one device can be in use at once, and each suppresses the others. A device never suppresses itself. For phones and tablets, the relay withholds their mobile push notifications. Desktop banners and sounds are produced on the desktop, where the relay cannot withhold them, so a desktop skips its own while another of the user's devices is in use. One exception: a desktop with input in the last minute still shows its own banners, so that two computers used in turn do not silence each other. What the relay tells a desktop about the user's other devices remains to be specified.
 
-2. The native desktop app and the mobile app, on phones and tablets, originate [suppression activity signals](../CONTEXT.md#suppression-activity-signal). Browser clients do not suppress mobile push notifications.
+2. The native desktop app and the mobile app, on phones and tablets, originate [suppression activity signals](../CONTEXT.md#suppression-activity-signal). Browser clients do not send signals, so they suppress nothing.
 
 3. Apply the same suppression rule to all otherwise eligible mobile push notifications for messages, including DMs, mentions, and thread replies, without special exceptions. Calls and other non-message alerts are outside this spec's initial scope.
 
@@ -24,17 +26,17 @@ The work ships in two milestones. The rules below are the requirements for the f
 
 6. A future Do Not Disturb feature could expose the user's DND status to other members and potentially allow them to push through it. Both visible DND and any sender override are outside this spec; neither is an exception to the suppression rules defined here.
 
-### Desktop activity and eligibility
+### Activity and eligibility
 
-7. On a desktop, activity in another application counts while Buzz runs in the background. A phone or tablet counts only while Buzz is in the foreground and the device is unlocked. The notified conversation need not be open. Suppression does not check whether desktop alerts can be shown: desktop notification permissions, Buzz alert settings, and OS Focus/Do Not Disturb modes do not affect eligibility.
+7. On a desktop, activity in another application counts while Buzz runs in the background. A phone or tablet counts only while Buzz is in the foreground and the device is unlocked. The notified conversation need not be open. Suppression does not check whether the device in use can show alerts: on a desktop, phone, or tablet, its notification permissions, Buzz alert settings, and OS Focus/Do Not Disturb modes do not affect eligibility. This is the behavior for the first milestone, to be revisited after feedback.
 
-8. Suppression requires the device in use to hold a session for the relevant community, renewed over a working connection to that community. A lost connection does not end the session at once: suppression for that community stops when the session's last renewal runs out, at most 30 seconds later (rule 15), even if the user remains active on the device. A device that reconnects within that time, for example to another relay node during a deploy, keeps its session. Other connected communities may remain suppressed.
+8. Suppression requires the device in use to hold a [session](../CONTEXT.md#suppression-session) for the relevant community, renewed over a working connection to that community. A lost connection does not end the session at once: suppression for that community stops when the session's last renewal runs out, at most 30 seconds later (rule 15), even if the user remains active on the device. A device that reconnects within that time, for example to another relay node during a deploy, keeps its session. Other connected communities may remain suppressed.
 
 9. Work within existing permissions. Buzz must not request additional permissions solely to observe cursor or keyboard activity outside the app. If computer-wide activity cannot be established within existing permissions, [in-app activity](../CONTEXT.md#in-app-activity) within the desktop threshold in rule 13 suffices. Buzz need not still be focused when suppression is evaluated. Available signals still need to be established for each supported platform.
 
-10. Any other device of the user that is in use and holds a session for the relevant community suffices to suppress a mobile push notification for that community. One device ceasing to be in use or becoming unavailable does not cancel another device's eligibility. Each session names its device, so that a phone's or tablet's own session never suppresses its own push: a phone or tablet names the installation its push lease belongs to, and a desktop, which has no lease, names a random identifier made when the app is installed.
+10. Any other device of the user that is in use and holds a session for the relevant community suffices to suppress a mobile push notification for that community. One device ceasing to be in use or becoming unavailable does not cancel another device's eligibility. Each session names its device, so that the relay can tell the user's devices apart and no device's own session suppresses its own alerts: a phone or tablet names the installation its push lease belongs to, and a desktop, which has no lease, names a random identifier made when the app is installed.
 
-11. [Desktop activity](../CONTEXT.md#desktop-activity) applies across all communities connected in that client, regardless of which community the user is viewing: a desktop holds a session in every community it has a connection to. Each community still requires its own session under rule 8. A phone or tablet connects only to its selected community, so it suppresses the user's other devices there and nowhere else.
+11. A device holds a session in each community it has a working connection to, regardless of which community the user is viewing. Each community still requires its own session under rule 8. A desktop keeps a connection to each of its communities, so [desktop activity](../CONTEXT.md#desktop-activity) applies across all communities connected in that client. The desktop app must also produce banners for every community it is connected to, not only the one on screen, so that a desktop never suppresses the user's other devices in a community where it would not alert itself. That is a requirement on what the desktop app does, not an eligibility check: rule 7 still applies when its alerts are disabled or silenced. A phone or tablet that connects only to its selected community suppresses the user's other devices there and nowhere else.
 
 12. Choosing to appear offline to other members does not stop [push suppression](../CONTEXT.md#push-suppression) while the device otherwise qualifies. [Visible presence](../CONTEXT.md#visible-presence) controls what others see; suppression controls whether the user's other devices receive alerts.
 
@@ -42,15 +44,15 @@ The work ships in two milestones. The rules below are the requirements for the f
 
 13. A desktop stays [in use](../CONTEXT.md#in-use) until five minutes after the last observed user interaction; this is the [desktop inactivity](../CONTEXT.md#desktop-inactivity) threshold. A phone or tablet stays in use until two minutes after the last touch. Each client applies the threshold for its own kind of device. Resume mobile push notifications as soon as the device is no longer in use, with no [additional notification delay](../CONTEXT.md#additional-notification-delay), subject to the bounded timing tolerance in rule 17. The second milestone will hold a push that arrives while another device is in use for up to that device's threshold; that hold is the only delay it adds.
 
-14. Locking or sleeping the computer, or quitting Buzz, immediately ends that desktop session's eligibility to suppress pushes, regardless of recent activity. On a phone or tablet, Buzz going to the background or the screen locking does the same for that device's session. Detection and propagation bounds remain to be specified.
+14. Locking or sleeping the computer, or quitting Buzz, immediately ends that desktop session's eligibility to suppress pushes, regardless of recent activity. On a phone or tablet, Buzz going to the background or the screen locking does the same for that device's session. The device sends a signal that ends its session on these transitions, and the session ends when the relay receives it. The send is best effort: if the signal does not arrive, the session lapses under rule 15, at most 30 seconds after its last renewal. Detection bounds remain to be specified.
 
-15. A session's suppression eligibility expires at most 30 seconds after the last reliable confirmation that it qualifies. This bounds stale suppression after an unannounced crash or loss of connectivity. Another qualifying device may still sustain suppression under rule 10. This expiry is separate from the inactivity thresholds in rule 13 and adds no grace period after a known lock, sleep, quit, or inactivity transition.
+15. A session's suppression eligibility expires at most 30 seconds after the last reliable confirmation that it qualifies. This bounds stale suppression after an unannounced crash or loss of connectivity. Another qualifying device may still sustain suppression under rule 10. This expiry is separate from the inactivity thresholds in rule 13 and adds no grace period once the relay has been told of a lock, sleep, quit, or move to the background, or once the inactivity cutoff passes.
 
 16. Send a [suppression renewal](../CONTEXT.md#suppression-renewal) every ten seconds while a renewal is needed. This generates about six small signals per minute per community connection of a device in use.
 
 17. A maximum delay of five seconds past the [inactivity cutoff](../CONTEXT.md#inactivity-cutoff) set by rule 13 is acceptable to simplify network-delay handling. Reject stale signals rather than allow them to prolong suppression beyond that limit. This tolerance does not relax the separate 30-second stale-session expiry requirement; delayed signals must not extend either limit.
 
-18. When activity or connection status is uncertain, favor sending a potentially redundant mobile push notification over withholding an alert.
+18. When activity or connection status is uncertain, favor sending a potentially redundant mobile push notification over withholding an alert. Rules 8, 14, and 15 bound the case where the relay cannot yet tell: a session can outlive a lost connection, a lost end signal, or a crash by at most 30 seconds, and a push may be withheld in that time.
 
 ### Queued pushes and unread state
 
@@ -62,7 +64,7 @@ The work ships in two milestones. The rules below are the requirements for the f
 
 ### Privacy and activity signaling
 
-22. For each identity and community, every device [in use](../CONTEXT.md#in-use) sends suppression activity signals while it otherwise qualifies, whether or not the user has another device that could alert. A device does not first check that a mobile installation has push enabled, and an installation's push enablement setting (rule 28) neither starts nor stops signaling. This does not affect unrelated connection maintenance traffic or presence events governed by visible-presence settings. Signaling does not wait for evidence that another device could alert, for two reasons:
+22. For each identity and community, every device [in use](../CONTEXT.md#in-use) sends suppression activity signals while it otherwise qualifies, whether or not the user has another device that could alert. A device does not first check that a mobile installation has push enabled, and an installation's push enablement setting (rule 28) neither starts nor stops signaling. A client must send signals only to a relay that advertises support for suppression, because a relay without that support would broadcast them to other members, which rule 23 forbids. A relay with suppression turned off does not advertise support, so clients send it no signals and every device alerts as it would without suppression. How a relay advertises support belongs to the wire contract. This does not affect unrelated connection maintenance traffic or presence events governed by visible-presence settings. Signaling does not wait for evidence that another device could alert, for two reasons:
 
     - **A session tells the relay little that it cannot already tell.** The requests a client makes as the user works already show the relay, roughly, when that client is awake and in use. Visible presence adds more: a desktop goes `away` after ten minutes without input, and every member of the community can see it. A session is a sharper version of the same information, held in memory and seen only by the relay.
     - **Signaling only when needed would mean storing more about a user's devices.** A device would have to know whether the user has another device that could alert. A phone can be found through its push registration, but a desktop has none. Desktops would have to publish an event declaring each installation, only to decide whether to signal, and the relay would then store a record of each user's desktops that it does not keep today.
@@ -79,7 +81,7 @@ The work ships in two milestones. The rules below are the requirements for the f
 
 27. No user-facing suppression override is required for the initial version.
 
-28. Each mobile installation has its own push enablement setting for an identity and community, consistent with its distinct push lease. Disabling push on one installation must not disable it on another. Mobile OS notification permissions remain device-specific; whether they affect the installation's need for suppression stays explicitly TBD. Desktop notification permissions do not affect eligibility (rule 7).
+28. Each mobile installation has its own push enablement setting for an identity and community, consistent with its distinct push lease. Disabling push on one installation must not disable it on another. Mobile OS notification permissions remain device-specific. Like desktop notification permissions, they do not affect whether a device in use suppresses the user's other devices (rule 7).
 
 29. Preference changes require relay confirmation and do not support offline queuing. Show a pending state for up to approximately ten seconds while attempting the change. If the client knows it cannot submit the change, or receives a rejection, show failure immediately; otherwise show failure when the attempt times out. Restore the previously confirmed value and clearly explain that the change was not confirmed. For a disable attempt, state: "Could not confirm that notifications were turned off. Notifications may continue." Do not silently restore the switch or claim that a local choice stopped remote delivery. Do not retain the attempt for later submission or automatic retry, including across restart. The user may explicitly retry or pursue the separate recourse described in rule 5. A timeout does not prove the relay rejected the change; its acknowledgment may have been lost. On the next successful sync, show the relay's actual setting, even if it differs from the value restored after timeout. This flow applies only to this installation's preference (rule 28) and does not submit cached state as a new choice (rule 31).
 
@@ -94,8 +96,10 @@ The work ships in two milestones. The rules below are the requirements for the f
 | Situation | Agreed outcome |
 | --- | --- |
 | User works in an editor; Buzz runs in the background and receives community activity | Suppress otherwise eligible mobile push notifications for that community |
-| User works in another app while Buzz qualifies for suppression, but desktop alerts are disabled, blocked by OS permissions, or silenced by Focus/Do Not Disturb | Suppress mobile push notifications even though neither device may alert; the message remains unread and the suppressed notification is not replayed |
+| User works in another app while Buzz qualifies for suppression, but desktop alerts are disabled, blocked by OS permissions, or silenced by Focus/Do Not Disturb | Suppress mobile push notifications even though no device may alert; the message remains unread and the suppressed notification is not replayed |
+| User is using Buzz on a phone whose notifications are turned off, blocked by OS permissions, or silenced by Focus/Do Not Disturb | Still suppress alerts on the user's other devices in that community |
 | A mobile installation disables push for an identity and community, or none has it enabled | Devices in use still send suppression activity signals for that identity and community |
+| A relay does not advertise support for suppression, or has suppression turned off | Send no suppression activity signals to that relay; every device alerts as it would without suppression |
 | User views one channel; a DM arrives elsewhere in the same connected community | The DM need not be visible for its mobile push notification to be suppressed |
 | Desktop loses its connection to one community while the user stays active | Stop suppression for that community when the session's last renewal runs out, at most 30 seconds later, unless the desktop reconnects first; do not invalidate other connected communities solely because of that failure |
 | User reaches five minutes of inactivity on a desktop, or two minutes on a phone or tablet | Resume pushes for new eligible messages without an additional delay |
@@ -103,10 +107,10 @@ The work ships in two milestones. The rules below are the requirements for the f
 | Observing computer-wide input would require new permission | Do not request it; use in-app activity within the last five minutes |
 | Buzz loses focus on a desktop after recent in-app activity | Losing focus alone does not end suppression; the five-minute activity window still applies |
 | Activity or connection status is uncertain | Favor sending the otherwise eligible mobile push |
-| The only eligible desktop locks, sleeps, or quits Buzz | End suppression immediately, regardless of recent activity |
+| The only eligible desktop locks, sleeps, or quits Buzz | End suppression as soon as the relay receives the desktop's signal ending its session, regardless of recent activity; if that signal does not arrive, within 30 seconds of the session's last renewal |
 | One desktop locks while another remains active and connected to the community | Continue suppression based on the other desktop |
-| User is using Buzz on a phone, unlocked and in the foreground | Suppress otherwise eligible mobile push notifications to the user's other phones and tablets in that community; the phone's own session never suppresses its own push |
-| Buzz on that phone goes to the background, or the phone locks | End that phone's suppression immediately, regardless of recent touches |
+| User is using Buzz on a phone, unlocked and in the foreground | Suppress alerts on the user's other devices in that community: withhold otherwise eligible mobile push notifications to other phones and tablets, and desktops skip their own banners and sounds (rule 1); the phone's own session never suppresses its own push |
+| Buzz on that phone goes to the background, or the phone locks | End that phone's suppression the same way, regardless of recent touches |
 | Two of the user's devices are in use at once | Each suppresses the user's other devices and neither suppresses itself; a desktop with input in the last minute still shows its own banners |
 | User leaves a computer unlocked; a message arrives within five minutes of the last input | Suppress its mobile push notification and do not replay it. The second milestone will hold that push and send it once the desktop is no longer in use |
 | User views one community on a desktop while other communities remain connected | Suppress mobile push notifications across all those connected communities |
@@ -120,13 +124,13 @@ The work ships in two milestones. The rules below are the requirements for the f
 
 - **Logout:** define its effect on identity-scoped suppression state.
 - **Multiple sessions:** define how contradictory or stale evidence about an individual session is handled; eligibility across sessions follows rule 10.
-- **Mobile notification permissions:** decide whether mobile OS notification permissions affect an installation's need for suppression. Desktop notification permissions, alert settings, and Focus modes do not affect eligibility (rule 7).
+- **A device in use that cannot alert:** in the first milestone a device in use suppresses the user's other devices whatever its own notification permissions, alert settings, or Focus/Do Not Disturb mode (rule 7), so the user may get no banner, sound, or push on any device. Revisit this after feedback.
 - **Timing races:** define the decision point for a newly arriving message and ordering against concurrent suppression updates. Queued pushes are rechecked and discarded when suppressed (rule 21); pushes already sent by the relay are not recalled (rule 20).
-- **Failure handling:** the stale-suppression bound is 30 seconds under rule 15, and rule 8 settles a lost connection and a reconnect within that bound; define reliable confirmation and propagation of known transitions.
+- **Failure handling:** the stale-suppression bound is 30 seconds under rule 15, rule 8 settles a lost connection and a reconnect within that bound, and rule 14 settles how a known transition reaches the relay; define reliable confirmation and the detection bounds for those transitions.
 - **Identity and isolation:** define scope across identities, communities, relays, and installations. Connected communities need not be selected in the UI to qualify under rule 11.
 - **Privacy:** define the minimum contents of suppression activity signals. Recipients and visibility are settled by rule 23; retention is settled by rule 24. Suppression must not imply read receipts. Rule 22 does not require a device to learn whether any mobile installation has push enabled.
 - **Desktop alerts:** define what the relay tells a desktop about the user's other devices, so that it can skip its own banners and sounds under rule 1.
-- **Second milestone:** state the requirements for holding a suppressed push; rules 13, 19, and 21 note where they will differ.
+- **Second milestone:** state the requirements for holding a suppressed push; rules 13, 19, and 21 note where they will differ. They include how a renewal states how long its device counts as in use after an input, and the five-minute cap the relay puts on that time because it does not know the kind of device.
 
 ## Research context, not additional requirements
 
@@ -136,7 +140,7 @@ The public documentation does not fully specify OS-wide versus app-focused activ
 
 ## Architecture status
 
-The relay is the selected suppression authority; the push gateway is outside suppression entirely. Short-lived renewals are the design direction, subject to the timing trade-offs below. Storage, authentication, and event kinds remain unresolved; the wire contract for suppression activity signals belongs in a separate document that is not yet written. This document does not describe current implementation behavior.
+The relay is the selected suppression authority; the push gateway is outside suppression entirely. Short-lived renewals are the design direction, subject to the timing trade-offs below. Sessions are held in relay memory only, and each signal is signed and checked by the relay as any event is. The event kind and encoding of a signal, and how a relay advertises support, remain unresolved; they belong to the wire contract for suppression activity signals, a separate document that is not yet written. This document does not describe current implementation behavior.
 
 ### Short-lived suppression renewals
 
@@ -144,7 +148,7 @@ A device computes the remaining time until its [inactivity cutoff](../CONTEXT.md
 
 The cadence is a renewal every ten seconds, beginning as soon as the session qualifies. This leaves room for delay or a missed renewal before the 30-second expiry. Once the relay's confirmed expiry reaches the inactivity cutoff, further renewals that do not extend it can be omitted unless new activity occurs. Confirmation, lost renewals, ordering, and timing mechanics remain to be designed; merely sending a signal does not prove the relay received it.
 
-The following example assumes instant delivery and successful receipt. The device is a desktop. Last activity is at 12:00, making the inactivity cutoff 12:05. The example isolates renewal timing; the session otherwise qualifies and push settings permit signaling.
+The following example assumes instant delivery and successful receipt. The device is a desktop. Last activity is at 12:00, making the inactivity cutoff 12:05. The example isolates renewal timing; the session otherwise qualifies.
 
 ```mermaid
 sequenceDiagram
@@ -169,13 +173,13 @@ sequenceDiagram
     Note over R: 12:05: suppression expires
 ```
 
-If desktop crashes, renewals stop and the last expiry stands. Starting a relative validity duration upon receipt would extend suppression by transit delay. The maximum five-second tolerance at the inactivity cutoff and separate 30-second stale-session bound still apply. Protection against delayed or stale renewals remains to be designed; this diagram is not a complete wire protocol.
+If the device crashes, renewals stop and the last expiry stands. Starting a relative validity duration upon receipt would extend suppression by transit delay. The maximum five-second tolerance at the inactivity cutoff and separate 30-second stale-session bound still apply. Protection against delayed or stale renewals remains to be designed; this diagram is not a complete wire protocol.
 
-Immediate invalidation on known lock, sleep, or quit still applies (rule 14). Renewal expiry handles a lost connection (rule 8) and failures that cannot be reported. Renewals are sent whether or not any mobile installation has push enabled (rule 22).
+Ending a session on a known lock, sleep, quit, or move to the background still applies (rule 14). Renewal expiry handles a lost connection (rule 8), an end signal that does not arrive (rule 14), and failures that cannot be reported. Renewals are sent whether or not any mobile installation has push enabled (rule 22).
 
 ### Activity authority and visible presence
 
-The relay enforces suppression without gateway involvement. Appearing offline must not prevent suppression when push settings warrant it. Signals go only to the relay, without broadcast to other members. Cooperating relays retain no activity history; every device in use signals, whether or not any mobile installation has push enabled (rule 22).
+The relay enforces suppression without gateway involvement. Appearing offline must not prevent suppression (rule 12). Signals go only to the relay, without broadcast to other members. Cooperating relays retain no activity history; every device in use signals, whether or not any mobile installation has push enabled (rule 22).
 
 These choices have separate dimensions: local activity detection, the service that enforces suppression, and the status disclosed to other members. Sharing local detection does not require sharing public status, storage, or recipients.
 
@@ -185,7 +189,7 @@ Repository observations during discovery (not desired-behavior requirements):
 
 - Desktop presence (`src/features/presence/hooks.ts` in the legacy desktop app, since removed from this repository; the desktop app lives in [block/buzz-app](https://github.com/block/buzz-app)) derives automatic activity separately from manual away/offline preferences. It uses OS idle information when available and in-app activity otherwise.
 - Presence timing (`src/features/presence/lib/presence.ts` in the same app) already uses a ten-minute idle threshold, but a 60-second public-presence heartbeat.
-- [Relay presence storage](../crates/buzz-pubsub/src/presence.rs) is scoped by community and user, with a 180-second expiry. That existing state alone does not satisfy the 30-second, per-desktop-session suppression requirement.
+- [Relay presence storage](../crates/buzz-pubsub/src/presence.rs) is scoped by community and user, with a 180-second expiry. That existing state alone does not satisfy the 30-second, per-device-session suppression requirement.
 - [Push matching](../crates/buzz-relay/src/push_runtime.rs) currently happens at the relay, where event, user, community, and installation information meet.
 - [Gateway delivery requests](../crates/buzz-push-gateway/src/model.rs) carry an opaque grant, request identifier, and expiry, with no event payload. Gateway [authority](../crates/buzz-push-gateway/src/authority.rs) binds installations to relay delegations rather than maintaining desktop activity state.
 
