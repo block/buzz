@@ -865,3 +865,105 @@ async fn discovery_repair_expects_no_member_list_for_a_sealed_channel() {
     assert!(missing(ordinary).await);
     assert!(swept(ordinary).await);
 }
+
+/// Store a kind:39002 that `signer` signed for `channel`, as a list from the
+/// channel's authority would be stored, and return its id. Written straight
+/// into `events`: no ingest path stores an authority's list yet.
+async fn store_member_list(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: Uuid,
+    signer: &Keys,
+) -> nostr::EventId {
+    let list = EventBuilder::new(Kind::Custom(39002), "")
+        .tags([Tag::identifier(channel.to_string())])
+        .sign_with_keys(signer)
+        .expect("sign list");
+    sqlx::query(
+        "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, \
+         channel_id, d_tag) VALUES ($1, $2, $3, now(), 39002, $4, '', $5, $6, $7)",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(list.id.to_bytes().as_slice())
+    .bind(signer.public_key().to_bytes().as_slice())
+    .bind(serde_json::to_value(&list.tags).expect("tags"))
+    .bind(list.sig.serialize().as_slice())
+    .bind(channel)
+    .bind(channel.to_string())
+    .execute(state.db.pool())
+    .await
+    .expect("store list");
+    list.id
+}
+
+/// No deletion removes the current member list of a channel with an
+/// authority, though the sender may delete the event in any other channel:
+/// not a kind:5 naming its id, not a kind:5 naming its coordinate, not a
+/// kind:9005. The sender here owns the channel and signed the list, so only
+/// the rule can refuse it. The same three deletions of the same list in an
+/// ordinary channel are accepted.
+/// Mutation: drop the check from the kind:5 `e` branch, the kind:5 `a`
+/// branch, or the kind:9005 arm → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_sealed_channels_member_list_cannot_be_deleted() {
+    let on = with_flag(&state().await, true);
+    let tenant = community(&on, "authority-deletion").await;
+    let creator = Keys::generate();
+    let owner = Keys::generate();
+    let (ordinary, created) = try_create(&on, &tenant, &creator, &[&["visibility", "open"]]).await;
+    created.expect("ordinary channel");
+    let authority = owner.public_key().to_hex();
+    let (sealed, created) = try_create(
+        &on,
+        &tenant,
+        &creator,
+        &[
+            &["visibility", "open"],
+            &["membership_authority", &authority],
+        ],
+    )
+    .await;
+    created.expect("sealed channel");
+    for channel in [sealed, ordinary] {
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+             VALUES ($1, $2, $3, 'owner') ON CONFLICT DO NOTHING",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel)
+        .bind(owner.public_key().to_bytes().as_slice())
+        .execute(on.db.pool())
+        .await
+        .expect("plant owner");
+    }
+    let refusal = format!(
+        "invalid: {}",
+        super::membership_authority::MEMBER_LIST_UNDELETABLE
+    );
+
+    for (channel, sealed_channel) in [(sealed, true), (ordinary, false)] {
+        let (h, coordinate) = (
+            channel.to_string(),
+            format!("39002:{}:{channel}", owner.public_key().to_hex()),
+        );
+        for attempt in 0..3 {
+            // A fresh live list each time: an accepted deletion removes it.
+            let list = store_member_list(&on, &tenant, channel, &owner)
+                .await
+                .to_hex();
+            let (kind, tags): (u16, Vec<Vec<&str>>) = match attempt {
+                0 => (5, vec![vec!["e", &list]]),
+                1 => (5, vec![vec!["a", &coordinate]]),
+                _ => (9005, vec![vec!["h", &h], vec!["e", &list]]),
+            };
+            let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+            let result = try_publish(&on, &tenant, &owner, kind, &tags).await;
+            if sealed_channel {
+                refused_with(result, &refusal);
+            } else {
+                result.unwrap_or_else(|error| panic!("ordinary kind:{kind}: {error}"));
+            }
+        }
+    }
+}
