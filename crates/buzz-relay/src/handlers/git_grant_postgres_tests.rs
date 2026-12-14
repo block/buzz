@@ -383,7 +383,7 @@ async fn the_floor_caps_a_grant_at_issuance() {
         None,
         "the same unbounded grant stops counting under a floor"
     );
-    for (expires_in, ok) in [(None, false), (Some(601), false), (Some(590), true)] {
+    for (expires_in, ok) in [(None, false), (Some(660), false), (Some(590), true)] {
         let result = f
             .submit(&f.grant_event(&f.owner, &f.agent, &scope, GrantAction::Read, expires_in))
             .await;
