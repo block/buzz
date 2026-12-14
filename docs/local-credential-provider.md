@@ -19,7 +19,8 @@ interoperates with both.
   The desktop never decides on the caller's behalf which identity to use.
 - **An agent's process gets only that agent's token.** The desktop gives a
   process it launches for an agent a token for that agent alone. Acting as the
-  owner takes the owner's own approval, given when pairing.
+  owner takes the owner's own approval, given when pairing. Posting as the
+  owner takes a separate grant in that approval, off by default.
 - **The desktop sees what it signs.** The caller sends the complete unsigned
   event; the desktop classifies it into an operation and applies a policy before
   signing. There is no blind signing of opaque bytes.
@@ -58,9 +59,10 @@ token and a reachable endpoint is used.
 
 An inherited token decides the identity. A caller that has one MUST use only
 it: when it is revoked, does not apply to the relay or fails, the caller fails.
-It MUST NOT go on to a paired token, which acts as the human. This keeps a
-well-behaved caller from acting as the owner by accident. It is not a boundary
-against an agent that can run its own commands. See
+It MUST NOT go on to a paired token, which acts as the human and posts as the
+human only if the human granted it posting. This keeps a well-behaved caller
+from acting as the owner by accident. It is not a boundary against an agent
+that can run its own commands. See
 [Security considerations](#security-considerations).
 
 ### 1. Inherited token
@@ -91,8 +93,11 @@ and only in their own environment. It MUST NOT write the token to disk.
 ### 2. Paired token
 
 A human's own terminal, or a service the human runs such as slack2buzz, gets a
-token by [pairing](#pairing). The caller stores the token in the OS keychain
-(Keychain on macOS, the Secret Service on Linux), never in a file:
+token by [pairing](#pairing). The token acts as the human: it reads as them and
+posts as them only if the human approved the pairing with the posting grant
+(see [Posting as the owner](#posting-as-the-owner)). The caller stores the
+token in the OS keychain (Keychain on macOS, the Secret Service on Linux),
+never in a file:
 
 - The CLI keeps one keychain entry, service `buzz-cli` and account
   `desktop-pairings`, that maps each instance to its token, identity and bound
@@ -268,6 +273,22 @@ provider that predates it, and SHOULD tell the human to name the relay.
 A caller SHOULD skip an advertised provider that does not answer before
 counting the running desktops.
 
+### Posting as the owner
+
+The approval MUST also offer a posting grant, labeled "Can post as you" in Buzz
+Desktop, and it MUST be off unless the human turns it on. The provider stores
+the answer with the pairing and keeps it for the life of the pairing; a human
+who wants to change it revokes the pairing and pairs again. Without the grant,
+the `owner` token signs the quiet kinds and auth proofs and is denied the
+posting kinds in [Ordinary content](#ordinary-content). A provider MAY treat a
+pairing made before it supported the grant as granted, so existing callers such
+as slack2buzz keep working; Buzz Desktop does.
+
+The grant makes a stray tool's default behavior safer: a CLI paired for
+reading, or run by mistake, does not speak as the human. It is a safer default,
+not a security boundary; see
+[Security considerations](#security-considerations).
+
 ## Operation policy
 
 The provider classifies each `sign_event` request before signing. Callers MUST
@@ -292,13 +313,26 @@ provider gets NIP-FI evidence from `federated_identity` and never mints its own.
 
 ### Ordinary content
 
-Kinds an identity uses for everyday work are signed without a prompt: messages
-and their edits, reactions, threads and forum posts, typing and presence, read
-state and user status, the identity's own lists (mute, pin, bookmark, emoji,
-follow sets), canvases, artifacts, git patches, issues and status events, DM
-open and hide, archive requests, workflow triggers, jobs, agent memory
-(`30174`) and observer frames. The provider keeps the exact table, keyed by the
-constants in `crates/buzz-core/src/kind.rs`.
+Kinds an identity uses for everyday work are signed without a prompt. They
+split in two by who is asking.
+
+**Quiet kinds** are signed for every token: typing and presence, read state and
+user status, the identity's own lists (mute, pin, bookmark, emoji, follow
+sets), DM open and hide, archive requests, agent memory (`30174`) and observer
+frames.
+
+**Posting kinds** publish content others read as the identity's own words, or
+start work under its name: messages and their edits (including channel
+pin commands, schedules and reminders), reactions, threads and forum posts,
+shared notes, git patches, pull requests, issues and status events, workflow
+triggers, jobs, canvases and artifacts. They are signed for an `agent` token.
+For an `owner` token they are signed only when the pairing carries the
+[posting grant](#posting-as-the-owner); without it the provider answers
+`denied`, and its `message` SHOULD name the kind and say how to get the kind
+signed: post as an agent identity, or pair again with the grant.
+
+The provider keeps the exact table, keyed by the constants in
+`crates/buzz-core/src/kind.rs`.
 
 ### Sensitive operations
 
@@ -428,5 +462,11 @@ an access control list is the planned Windows transport.
   reach the owner's keychain, or run them as a separate OS user with their own
   key. The desktop serves only callers running as its own user, so a
   separate-user agent cannot use it.
+- **The posting grant is a default, not a boundary.** An `owner` token without
+  the grant cannot post, which keeps a tool paired for reading from posting as
+  the human by accident. It does not stop an agent or process running as the
+  same OS user: that process can read the paired tokens, or ask for a new
+  pairing with the grant and hope the human approves it. The sandbox or
+  separate-OS-user guidance above is still the real guard.
 - **Approval fatigue.** The provider prompts only for sensitive operations,
   never for every signature, so prompts stay meaningful.
