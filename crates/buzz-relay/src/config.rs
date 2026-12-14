@@ -1474,7 +1474,7 @@ mod tests {
     /// acquiring them separately to guarantee the order is never inverted.
     ///
     /// [FI-TRACE-ENV-RACE]
-    pub(super) fn env_guards() -> (
+    fn env_guards() -> (
         std::sync::MutexGuard<'static, ()>,
         std::sync::MutexGuard<'static, ()>,
     ) {
