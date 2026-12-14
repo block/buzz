@@ -36,7 +36,6 @@ pub struct EvidencePage {
     pub next: Option<Cursor>,
 }
 
-// scope-lint: manual: both candidate tables bind community_id=$1; all authorization joins bind the same tenant
 const EVIDENCE: &str = "WITH direct AS MATERIALIZED (
     SELECT event_id,event_created_at,channel_id,root_id,received_at,0 AS rank,NULL::text AS audience
     FROM event_mentions WHERE community_id=$1 AND pubkey_hex=$2
