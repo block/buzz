@@ -255,13 +255,18 @@ them**.
 
 The relay applies the checks it would apply to the same event in any channel
 (for example, `admin_adds` still limits who can send a kind:9000), and
-rejects a request that fails them. In particular, a private channel still
-takes no kind:9021, so the way into a private authority channel is a
-kind:9000 from a member, or the authority adding someone on its own. A
-request that passes is stored, and the relay answers `OK` true with a
-message that starts with `pending:`. A client MUST read that as "stored",
-not "applied". A relay MAY cap how many pending requests one key has in a
-channel, and reject more with `rate-limited:`.
+rejects a request that fails them. Unlike other channels, a kind:9000
+or kind:9001 that names several people is rejected whole if the checks
+refuse any one of them. Each person is checked against the current list;
+earlier people in the same request don't count as added. So a stored
+request's targets are exactly the people it names. In particular, a
+private channel still takes no kind:9021, so the way into a private
+authority channel is a kind:9000 from a member, or the authority adding
+someone on its own. A request that passes is stored, and the relay
+answers `OK` true with a message that starts with `pending:`. A client
+MUST read that as "stored", not "applied". A relay MAY cap how many
+pending requests one key has in a channel, and reject more with
+`rate-limited:`.
 
 A role in a kind:9000 is what the requester asked for. The role the person
 gets is whatever the authority's list says. So approving a kind:9000 that
