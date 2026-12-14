@@ -24,7 +24,6 @@ use uuid::Uuid;
 const NOTICES: &str = "membership-notices";
 const CHANNEL_TYPES: [&str; 5] = ["stream", "forum", "dm", "workflow", "system"];
 const MEMBERSHIP_PAGE_SIZE: usize = 1_000;
-const MAX_CHANNELS: usize = (1_024 - 1) * CHANNELS_PER_SYNC; // Reserve one watch for joins and leaves.
 const CHANNELS_PER_SYNC: usize = 250; // NIP-AR allows 256 tag values across all predicates
 const SYNC_TIMEOUT: Duration = Duration::from_secs(20);
 const READY_TIMEOUT: Duration = Duration::from_secs(8);
@@ -466,6 +465,8 @@ async fn discover_channels(
     relay: &mut RelaySession,
     agent_hex: &str,
 ) -> Result<BTreeSet<Uuid>, WsClientError> {
+    // One live subscription watches membership changes throughout the sync.
+    let max_channels = (relay.live_subscription_limit() - 1) * CHANNELS_PER_SYNC;
     let mut channels = BTreeSet::new();
     let mut cursor: Option<(Reverse<Timestamp>, EventId)> = None;
     loop {
@@ -498,9 +499,14 @@ async fn discover_channels(
                 .ok_or_else(|| {
                     WsClientError::UnexpectedMessage("invalid channel membership".into())
                 })?;
-            if !channels.insert(channel) || channels.len() > MAX_CHANNELS {
+            if channels.len() == max_channels {
+                return Err(WsClientError::UnexpectedMessage(format!(
+                    "channel memberships exceed the socket limit of {max_channels}"
+                )));
+            }
+            if !channels.insert(channel) {
                 return Err(WsClientError::UnexpectedMessage(
-                    "invalid or excess membership".into(),
+                    "duplicate channel membership".into(),
                 ));
             }
             cursor = cursor.max(Some(key));
