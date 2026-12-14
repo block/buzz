@@ -104,6 +104,14 @@ pub struct ChannelRecord {
     /// mention the group ([`buzz_core::channel::parse_group_handle`]), unique
     /// among the community's groups. `None` until the group has one.
     pub handle: Option<String>,
+    /// The 32-byte x-only key that signs this channel's member list
+    /// (NIP-MA), or `None` for a channel whose membership the relay decides.
+    /// Set when the channel is created and never changed. Every membership
+    /// rule keys on this column, never on a config flag.
+    pub membership_authority: Option<Vec<u8>>,
+    /// The community the channel belongs to: the `community` tag on its
+    /// kind:39000 when it has a membership authority.
+    pub community_id: Uuid,
 }
 
 impl ChannelRecord {
@@ -220,7 +228,8 @@ pub async fn create_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle,
+               membership_authority, community_id
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -273,6 +282,7 @@ pub async fn create_channel_with_id(
             admin_adds: false,
             handle: Default::default(),
             mentionable: false,
+            membership_authority: None,
             members: &[],
         },
         CommunityPolicy::default(),
@@ -287,7 +297,8 @@ pub async fn create_channel_with_id(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle,
+               membership_authority, community_id
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -327,6 +338,10 @@ pub struct NewChannel<'a> {
     pub handle: Option<&'a str>,
     /// Groups only: let messages mention the group from the start.
     pub mentionable: bool,
+    /// The 32-byte key that signs the channel's member list (NIP-MA). When
+    /// set, the channel starts with no members at all, not even its creator,
+    /// and `members` must be empty.
+    pub membership_authority: Option<&'a [u8]>,
     /// 32-byte pubkeys added as ordinary members invited by the creator.
     /// Event-based creation rechecks agent placement policy in the transaction.
     pub members: &'a [Vec<u8>],
@@ -397,6 +412,7 @@ async fn insert_channel_rows(
         admin_adds,
         handle,
         mentionable,
+        membership_authority,
         members,
     } = channel;
     let community_id = tx.community();
@@ -411,6 +427,20 @@ async fn insert_channel_rows(
         return Err(DbError::InvalidData(
             "channel_id must not be the all-zero UUID (reserved for the community home)".into(),
         ));
+    }
+
+    if let Some(authority) = membership_authority {
+        if authority.len() != 32 {
+            return Err(DbError::InvalidData(format!(
+                "membership authority must be 32 bytes, got {}",
+                authority.len()
+            )));
+        }
+        if !members.is_empty() {
+            return Err(DbError::InvalidData(
+                "a channel with a membership authority starts with no members".into(),
+            ));
+        }
     }
 
     let name = buzz_core::channel::canonical_channel_name(name);
@@ -445,9 +475,9 @@ async fn insert_channel_rows(
 
     let rows_affected = sqlx::query(
         r#"
-        INSERT INTO channels (id, community_id, name, channel_type, visibility, description, created_by, ttl_seconds, ttl_deadline, labels, unlisted, admin_adds, mentionable, handle)
+        INSERT INTO channels (id, community_id, name, channel_type, visibility, description, created_by, ttl_seconds, ttl_deadline, labels, unlisted, admin_adds, mentionable, handle, membership_authority)
         VALUES ($1, $2, $3, $4::channel_type, $5::channel_visibility, $6, $7, $8,
-                CASE WHEN $8 IS NOT NULL THEN NOW() + ($8 || ' seconds')::interval ELSE NULL END, $9, $10, $11, $12, $13)
+                CASE WHEN $8 IS NOT NULL THEN NOW() + ($8 || ' seconds')::interval ELSE NULL END, $9, $10, $11, $12, $13, $14)
         ON CONFLICT (community_id, id) DO NOTHING
         "#,
     )
@@ -464,6 +494,7 @@ async fn insert_channel_rows(
     .bind(admin_adds)
     .bind(mentionable)
     .bind(handle)
+    .bind(membership_authority)
     .execute(tx.conn())
     .await
     .map_err(|e| name_or_handle_taken(e, Some(name), handle))?
@@ -478,7 +509,8 @@ async fn insert_channel_rows(
     if let Some(reason) = members.iter().find_map(|member| refusals.get(member)) {
         return Err(DbError::AccessDenied((*reason).into()));
     }
-    insert_initial_channel_members(tx, channel_id, created_by, members).await?;
+    insert_initial_channel_members(tx, channel_id, created_by, membership_authority, members)
+        .await?;
     Ok(true)
 }
 
@@ -486,8 +518,16 @@ async fn insert_initial_channel_members(
     tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     created_by: &[u8],
+    membership_authority: Option<&[u8]>,
     members: &[Vec<u8>],
 ) -> Result<()> {
+    // A channel with a membership authority has no members until the
+    // authority publishes its list: neither the creator nor anyone else is
+    // added here. `members` is empty for such a channel, so main's invite
+    // policy check above has nothing to refuse.
+    if membership_authority.is_some() {
+        return Ok(());
+    }
     let community_id = tx.community();
 
     // Bootstrap the creator as owner.
@@ -762,7 +802,8 @@ pub(crate) async fn select_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle,
+               membership_authority, community_id
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -851,7 +892,8 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle,
+               membership_authority, community_id
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL AND visibility::text = $2
             ORDER BY created_at DESC
@@ -871,7 +913,8 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle,
+               membership_authority, community_id
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL
             ORDER BY created_at DESC
@@ -912,7 +955,8 @@ pub async fn list_auto_join_channels(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle,
+               membership_authority, community_id
         FROM channels
         WHERE community_id = $1 AND auto_join AND NOT admin_adds AND channel_type = 'stream'
           AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL
@@ -1025,6 +1069,8 @@ pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<Channe
         admin_adds: row.try_get("admin_adds")?,
         mentionable: row.try_get("mentionable")?,
         handle: row.try_get("handle")?,
+        membership_authority: row.try_get("membership_authority")?,
+        community_id: row.try_get("community_id")?,
     })
 }
 
@@ -2911,6 +2957,8 @@ mod group_metadata_tag_tests {
             mentionable: false,
             handle: None,
             auto_join: false,
+            membership_authority: None,
+            community_id: Uuid::nil(),
         }
     }
 
@@ -3827,6 +3875,7 @@ mod postgres_tests {
             admin_adds: false,
             handle: Default::default(),
             mentionable: false,
+            membership_authority: None,
             members,
         }
     }
