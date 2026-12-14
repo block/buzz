@@ -267,6 +267,17 @@ pub struct Config {
     /// service lands.
     pub huddle_audio_available: bool,
 
+    /// Turn on the per-user mentions index (`BUZZ_USER_MENTIONS_INDEX`). Off
+    /// by default. A relay with it on activates the index at startup (a
+    /// durable marker in Postgres) and runs the worker that fills the
+    /// `user_mentions` table. From activation on, every process queues the
+    /// index's work, whatever its own setting, so a deletion or admin process
+    /// needs no variable. Every community-deletion executor must purge that
+    /// table before any worker writes it (`docs/database.md`, tenant-table
+    /// rollout): turn it on one release after the release that lists the
+    /// table, once no older executor can run.
+    pub user_mentions_index: bool,
+
     /// Inter-relay mesh configuration (`BUZZ_MESH`, `BUZZ_MESH_BIND_ADDR`).
     /// Opt-in: mesh forms only when `BUZZ_MESH=on` is explicit. The default
     /// (absent/off) is exact single-instance behavior — no bind, no Redis
@@ -755,6 +766,9 @@ impl Config {
         // horizontally-scaled deployment sets this false; see the field doc.
         let huddle_audio_available = env.get(&settings::HUDDLE_AUDIO_AVAILABLE).map_err(get)?;
 
+        // The index worker is the table's only writer; see the field doc.
+        let user_mentions_index = env.get(&settings::USER_MENTIONS_INDEX).map_err(get)?;
+
         // Mesh opt-in: default OFF. An image upgrade with untouched env must
         // not bind a new UDP port or write a new Redis key.
         let mesh = buzz_relay_mesh::MeshConfig {
@@ -1113,6 +1127,7 @@ impl Config {
             pubkey_allowlist_enabled,
             require_relay_membership,
             huddle_audio_available,
+            user_mentions_index,
             mesh,
             mesh_demo_echo,
             relay_owner_pubkey,
@@ -1767,6 +1782,10 @@ mod tests {
         assert!(
             config.huddle_audio_available,
             "huddle_audio_available should default to true so single-pod (N=1) keeps today's huddle behavior"
+        );
+        assert!(
+            !config.user_mentions_index,
+            "the user mentions index worker must default off until every deletion executor purges its table"
         );
     }
 
@@ -3076,6 +3095,18 @@ mod tests {
             !config.huddle_audio_available,
             "BUZZ_HUDDLE_AUDIO_AVAILABLE=false must disable huddle audio (multi-pod deployments)"
         );
+    }
+
+    #[test]
+    fn user_mentions_index_worker_is_opt_in() {
+        let _guards = env_guards();
+        std::env::set_var("BUZZ_USER_MENTIONS_INDEX", "on");
+        let on = Config::from_env().expect("config");
+        std::env::set_var("BUZZ_USER_MENTIONS_INDEX", "maybe");
+        let invalid = Config::from_env();
+        std::env::remove_var("BUZZ_USER_MENTIONS_INDEX");
+        assert!(on.user_mentions_index);
+        assert!(matches!(invalid, Err(ConfigError::InvalidValue(_))));
     }
 
     #[test]

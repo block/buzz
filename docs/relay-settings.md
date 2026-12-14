@@ -73,6 +73,7 @@ Read once at startup.
 | `BUZZ_PARTITION_AUDIT_INTERVAL_SECS` | `900` | Partition audit interval in seconds, clamped to 60..=86400. |
 | `BUZZ_PARTITION_MANAGER_CREATE_ENABLED` | `true` | Create future event partitions. |
 | `BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED` | `true` | Replace the catch-all partition with monthly ones. |
+| `BUZZ_USER_MENTIONS_INDEX` | `false` | Run the per-user mentions index worker; turn on one release after the table ships. |
 | `BUZZ_DB_LOCK_TIMEOUT_MS` | `not set` | Postgres lock_timeout; 0 disables; invalid keeps the default. |
 | `BUZZ_DB_IDLE_TXN_TIMEOUT_MS` | `not set` | Postgres idle_in_transaction_session_timeout; 0 disables. |
 | `BUZZ_DB_STATEMENT_TIMEOUT_MS` | `not set` | Postgres statement_timeout, clamped at connect. |
