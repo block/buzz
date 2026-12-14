@@ -45,7 +45,7 @@ is the list.
 
 | Kind | Name | Signer | Change |
 |------|------|--------|--------|
-| `9007` | Create group | creator | Gains a `membership_authority` tag. The relay keeps it. |
+| `9007` | Create group | creator | Gains `membership_authority` and `community` tags. The relay keeps it. |
 | `39000` | Group metadata | relay | Gains `membership_authority` and `community` tags |
 | `39002` | Group members | **authority** | Signed by the authority instead of the relay |
 | `9000`, `9001`, `9021`, `9022` | Put user, remove user, join, leave | requester | Stored as requests, not applied |
@@ -68,6 +68,11 @@ kind:9007 carries one tag:
 ```jsonc
 ["membership_authority", "<authority pubkey, hex>"]
 ```
+
+Every kind:9007 sent to a relay that supports this NIP also carries
+`["community", "<community UUID>"]`, so the creator's signature covers which
+community the channel is in. The relay rejects a 9007 whose `community`
+isn't the one it's being created in.
 
 - The value is a 64-character lowercase hex key. A creator who wants to be
   the authority puts its own key there.
@@ -101,10 +106,13 @@ kind:9007 and serve it to anyone who can read the channel, with
 `{"kinds":[9007],"#h":["<channel id>"]}`.
 
 That's what lets a reader check the creator's choice without trusting the
-relay. The reader verifies the event's signature, checks that its `h` is
-the channel id, and checks that its author is the creator it expects. The
-9007's `membership_authority` tag, or the lack of one, is then the
-creator's own statement. Without this, a relay could strip the tag from
+relay. The reader verifies the event's signature, and checks that its `h`
+is the channel id, its `community` is the community it expects, and its
+author is the creator it expects. The 9007's `membership_authority` tag, or
+the lack of one, is then the creator's own statement. A channel id can
+repeat across communities, so a 9007 with no `community` tag (one created
+before this NIP), or one that fails any of these checks, proves nothing
+either way. Without this, a relay could strip the tag from
 39000 and pass an authority channel off as an ordinary one.
 
 This doesn't replace pinning (see [Readers](#readers)). It's how a reader
@@ -160,22 +168,30 @@ and any list the relay signs can never replace each other.
 
 ### What the authority promises
 
-When there's no membership authority, the relay decides membership, and an
-agent's `channel_add_policy` describes the contract the relay enforces.
-When there is one, the authority takes that place. An authority SHOULD
-honor every agent's `channel_add_policy` as if it were the one adding the
-agent: it lists an `owner_only` agent only when the agent's owner, or the
-agent itself, asked for it, and it never lists a `nobody` agent.
+When there's no membership authority, the relay decides membership, and the
+channel's rules are the contract it enforces: the roles its type allows
+(a group stays people-only), and each agent's `channel_add_policy`. When
+there is one, the authority takes the relay's place, so it SHOULD keep that
+same contract for every addition and role change it publishes:
 
-Nothing can enforce that, just as nothing can enforce that a relay behaves.
+- an `anyone` agent may be listed freely;
+- an `owner_only` agent only when its owner asked for it;
+- a `nobody` agent never, except that, as today, any agent may ask for
+  itself (its own kind:9021);
+- a role only where the channel type allows it.
+
+Removals aren't limited by any of these.
+
+The authority still has the final say. It may choose membership that breaks
+the contract, and the relay applies it anyway: that's what being the
+authority means. Nothing can enforce the contract, just as nothing can
+enforce that a relay behaves.
 An agent that doesn't want to rely on either decides for itself whom it
 answers (see [Agent harnesses](#agent-harnesses)).
 
 ### What the relay does with it
 
-The authority's list and access to the relay are separate questions. The
-list says who the authority considers a member. The relay still decides
-who can use its server.
+The relay respects whatever the authority's list says.
 
 A relay MUST accept a kind:39002 for a channel with a membership authority
 when the list is [well-formed](#reader-algorithm), is signed by the
@@ -184,18 +200,22 @@ is newer than every list it has accepted for the channel (by NIP-01's
 ordering), and is no more than 10 minutes ahead of its clock. It MUST
 reject every other kind:39002 for the channel.
 
-When it accepts one, the relay brings the channel's membership in line with
-it, as if it had applied the adds, role changes and removals one at a time.
-People the list drops are removed the way kind:9001 removes them, so their
-history stays. The same notices fire as for those individual changes, and
-none fire when a request is only stored. The relay derives the channel's
-kind:39001 (admins) from the roles in the list.
+When it accepts one, the relay makes the channel's membership exactly the
+list, as if it had applied the adds, role changes and removals one at a
+time. People the list drops are removed the way kind:9001 removes them, so
+their history stays. The same notices fire as for those individual changes,
+and none fire when a request is only stored. Everything the relay says
+about membership (access checks, the kind:39001 admins it derives, NIP-CL's
+`#p` channel lists and compact membership modes) follows the list.
 
-The relay's own access rules still apply to each person on the list:
-community membership, bans, admission, and the roles the channel type
-allows. Someone the list names but those rules refuse doesn't get in. They
-stay on the list, and the relay MUST say who it refused in its `OK`
-message. The list stays authoritative for anyone reading it off the relay.
+Nothing else changes membership in these channels. The relay doesn't
+auto-join anyone into one (a default channel can't have a membership
+authority, and a 9002 that would make one a default is rejected), and
+moderation that would remove someone from the channel instead acts at the
+community level, through the community's bans and admission rules. Those
+decide who can connect to the relay at all, which is a different question
+from who's in the channel. Someone on the list whom the community has
+banned is still on the list; they just can't connect.
 
 Until the authority publishes its first list, the channel has no members.
 
@@ -207,17 +227,20 @@ and nothing else unless its own list makes it a member.
 ### Who can read the list
 
 In an open channel, anyone in the community can read the list. In a private
-channel, members, the authority, and anyone the list names or just removed
-can read it. A reader outside the relay can get it from anywhere: the
-signature is what matters, not where it came from.
+channel, members, the authority, anyone the current list names, and anyone
+the current list removed from the one before it can read it. A reader
+outside the relay can get it from anywhere: the signature is what matters,
+not where it came from.
 
 ### Archive and deletion
 
-- The current list can't be deleted. The relay rejects a kind:5 or kind:9005
-  that targets it.
+- The current list can't be deleted, and neither can a channel's kind:9007.
+  The relay rejects a kind:5 or kind:9005 that targets either, including
+  one from the event's own author.
 - While a channel is archived, the relay stores no new requests and accepts
-  no decisions. It still accepts a list that only removes people or keeps
-  them as they are, so the authority can always remove someone.
+  no decisions. It still accepts any list from the authority, so the
+  authority can always remove someone, or name a new owner who can
+  unarchive the channel.
 - When a channel is deleted, its pending requests go with it, and the relay
   stops serving its list.
 
@@ -240,14 +263,18 @@ them**.
 
 The relay applies the checks it would apply to the same event in any
 channel (for example, `admin_adds` still limits who can send a kind:9000),
-and rejects a request that fails them. A request that passes is stored, and
+and rejects a request that fails them. In particular, a private channel
+still takes no kind:9021, so the way into a private authority channel is a
+kind:9000 from a member, or the authority adding someone on its own. A request that passes is stored, and
 the relay answers `OK` true with a message that starts with `pending:`. A
 client MUST read that as "stored", not "applied". A relay MAY cap how many
 pending requests one key has in a channel, and reject more with
 `rate-limited:`.
 
 A role in a kind:9000 is what the requester asked for. The role the person
-gets is whatever the authority's list says.
+gets is whatever the authority's list says. So approving a kind:9000 that
+asks to change someone's role says only that they're still on the list; it
+says nothing about the role.
 
 Leaving is a request too. The list might mirror an outside source, such as
 a company directory, and a self-leave the authority never saw would make
@@ -293,12 +320,17 @@ A relay MUST reject a kind:9023 that isn't signed by the channel's
 authority, whose `request` doesn't name a pending request in the channel,
 or whose `p` tags don't match the request's targets. When anything is
 approved, it MUST also reject one whose `list` isn't a list it accepted for
-the channel **after it stored the request**, or whose list doesn't carry
-every approved change: an added or joining person on the list at any role,
-a removed or leaving person off it.
+the channel **after it stored the request**, or where that list or the
+current one doesn't carry every approved change: an added or joining person
+on the list at any role, a removed or leaving person off it. The relay
+keeps the id and membership of every list it has accepted for the channel,
+so it can check a cited list after a newer one replaces it.
 
 So a list published before the request can't settle it, and a renewal
-published after the approving list doesn't break the decision.
+published after the approving list doesn't break the decision. But an
+approval can't land after the change was undone: someone removed again
+before the decision can't be told they joined. A later list can still undo
+an approved change, and the current list is always the answer to who's in.
 
 The requester and every target can always read a decision that names them,
 even after it removes them from a private channel.
@@ -347,13 +379,17 @@ arrives.
 
 ### Reader algorithm
 
-Given the pinned authority `A`, channel `C`, community `G`, and the
+Given the pinned authority `A`, channel `C`, community `G` (and, if it
+knows them, the channel type and creator, which `t` and `P` must then
+equal), and the
 newest valid list it remembers (`H`, if any), a reader handles each
 kind:39002 it sees like this:
 
 1. **Malformed lists are ignored.** A list is malformed unless it's signed
    by `A`, has exactly one `d` equal to `C`, one `community` equal to `G`,
-   one `t`, one `P`, at most one `valid_until` holding a decimal integer,
+   exactly one `t` whose value is `stream`, `forum` or `group`, exactly one
+   `P` holding a 64-character lowercase hex key, at most one `valid_until`
+   holding a decimal integer,
    and `p` tags each with a 64-character lowercase hex key and one of the
    five roles, no key twice, and at least one `owner`. A malformed list
    doesn't count toward `H`.
@@ -372,7 +408,7 @@ Then, to decide whether `H` grants anything:
    an older list.
 8. Otherwise, a key is a member at the role `H` gives it.
 
-A list the relay refused for its own access reasons can still be `H`.
+A list the relay never saw, or rejected, can still be `H`.
 
 ### Examples
 
@@ -389,6 +425,8 @@ A list the relay refused for its own access reasons can still be `H`.
 | 7 | nothing | list from `A` naming one key twice | ignored (malformed) |
 | 8 | nothing | list from `A` with no `owner` | ignored (malformed) |
 | 9 | nothing | list from `A` with a role `superuser` | ignored (malformed) |
+| 9a | nothing | list from `A` with a bare `["t"]` or two `P` tags | ignored (malformed) |
+| 9b | knows the type is `group` | list from `A` with `t` = `stream` | ignored (malformed) |
 | 10 | nothing | list from `A` at T+3600 | set aside until within 10 minutes |
 | 11 | nothing | list from `A`, no `valid_until` | becomes `H`, grants nothing |
 | 12 | `H` with `valid_until` T−1 | nothing newer | grants nothing |
