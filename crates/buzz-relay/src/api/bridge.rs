@@ -2196,10 +2196,11 @@ async fn query_member_events(
                     .db
                     .query_feed_activity_routed(
                         // The feed also reads rows with no channel. The SQL binds
-                        // this list, but HOME_CHANNEL_ID matches no row: the
-                        // filter always ORs in `channel_id IS NULL`, and no
-                        // channel can have the zero id. Revisit this if
-                        // channel-less rows ever store HOME_CHANNEL_ID.
+                        // this list and always ORs in the channel-less test (NULL
+                        // or HOME_CHANNEL_ID), so the home id in the list adds
+                        // nothing: no channel can have the zero id, and the rows
+                        // that store it are channel-less rows the filter already
+                        // keeps.
                         Scope::Channels(
                             tenant.community(),
                             accessible_channels
