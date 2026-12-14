@@ -71,7 +71,7 @@ SELECT s.*, (s.rank=0 OR EXISTS (
         AND e.id=s.event_id AND e.created_at=s.event_created_at
     WHERE cm.community_id=$1 AND cm.channel_id=s.channel_id AND cm.pubkey=decode($2,'hex')
       AND cm.removed_at IS NULL AND cm.role<>'writer' AND c.deleted_at IS NULL
-      AND c.channel_type IN ('stream','forum','dm','group')
+      AND c.channel_type IN ('stream', 'forum', 'dm', 'workflow')
       AND (s.rank=0 OR c.channel_type IN ('stream','forum'))
       AND e.deleted_at IS NULL AND e.pubkey<>decode($2,'hex')
 ) AS visible FROM scanned s ORDER BY received_at DESC,event_id";
@@ -164,5 +164,15 @@ impl Db {
         }
         tx.commit().await?;
         Ok(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Direct rows use the existing mentions reader's channel types.
+    #[test]
+    fn direct_rows_use_the_legacy_channel_types() {
+        let legacy = crate::store::channel::legacy_channel_type_sql("c.channel_type");
+        assert!(super::EVIDENCE.contains(&legacy), "{legacy}");
     }
 }

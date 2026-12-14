@@ -1358,55 +1358,110 @@ async fn channel_evidence_workflow_owner_is_attribution_unless_also_personally_a
 
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
-async fn channel_evidence_keeps_direct_forum_post_and_comment_mentions() {
+async fn channel_evidence_direct_rows_match_the_mentions_reader() {
     let mut f = Accessory::new().await;
     Arc::make_mut(&mut Arc::make_mut(&mut f.state).config).channel_mentions_enabled = true;
     buzz_db::channel_mentions::set_enabled(true);
-    let forum = f
-        .state
-        .db
-        .create_channel(
-            Scope::Home(f.community),
-            "forum",
-            buzz_db::channel::ChannelType::Forum,
-            buzz_db::channel::ChannelVisibility::Open,
-            None,
-            &f.actor.public_key().to_bytes(),
-            None,
-        )
-        .await
-        .unwrap()
-        .id;
     let actor = f.actor.public_key().to_hex();
-    let mut ids = Vec::new();
-    for kind in [45001, 45003] {
-        let event = EventBuilder::new(Kind::Custom(kind), format!("forum {kind}"))
-            .tags([
-                Tag::parse(["h", &forum.to_string()]).unwrap(),
-                Tag::parse(["p", &actor]).unwrap(),
-            ])
+    let channel = |name: &'static str, kind| {
+        let db = f.state.db.clone();
+        let (community, owner) = (f.community, f.actor.public_key().to_bytes());
+        async move {
+            db.create_channel(
+                Scope::Home(community),
+                name,
+                kind,
+                buzz_db::channel::ChannelVisibility::Open,
+                None,
+                &owner,
+                None,
+            )
+            .await
+            .unwrap()
+            .id
+        }
+    };
+    let forum = channel("forum", buzz_db::channel::ChannelType::Forum).await;
+    let workflow = channel("workflow", buzz_db::channel::ChannelType::Workflow).await;
+    let group = channel("group", buzz_db::channel::ChannelType::Group).await;
+    let mention = |channel: uuid::Uuid, kind: u16, extra: Vec<Tag>| {
+        let mut tags = vec![
+            Tag::parse(["h", &channel.to_string()]).unwrap(),
+            Tag::parse(["p", &actor]).unwrap(),
+        ];
+        tags.extend(extra);
+        EventBuilder::new(Kind::Custom(kind), format!("{channel} {kind}"))
+            .tags(tags)
             .sign_with_keys(&f.other)
-            .unwrap();
+            .unwrap()
+    };
+    let post = mention(forum, 45001, vec![]);
+    let comment = mention(
+        forum,
+        45003,
+        vec![Tag::parse(["e", &post.id.to_hex(), "", "reply"]).unwrap()],
+    );
+    let in_workflow = mention(workflow, 9, vec![]);
+    let in_group = mention(group, 9, vec![]);
+    let at = |event: &nostr::Event| {
+        chrono::DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).unwrap()
+    };
+    for (channel, event) in [
+        (forum, &post),
+        (forum, &comment),
+        (workflow, &in_workflow),
+        (group, &in_group),
+    ] {
         let db = &f.state.db;
-        db.insert_event(Scope::Channel(f.community, forum), &event)
+        // The comment is stored as a reply rooted in the post, as ingest does.
+        let thread = (event.id == comment.id).then(|| buzz_db::event::ThreadMetadataParams {
+            event_id: comment.id.as_bytes(),
+            event_created_at: at(&comment),
+            channel_id: forum,
+            parent_event_id: Some(post.id.as_bytes()),
+            parent_event_created_at: Some(at(&post)),
+            root_event_id: Some(post.id.as_bytes()),
+            root_event_created_at: Some(at(&post)),
+            depth: 1,
+            broadcast: false,
+        });
+        db.insert_event_with_thread_metadata(Scope::Channel(f.community, channel), event, thread)
             .await
             .unwrap();
-        db.insert_mentions(Scope::Channel(f.community, forum), &event)
+        db.insert_mentions(Scope::Channel(f.community, channel), event)
             .await
             .unwrap();
-        ids.push(event.id.to_hex());
     }
+    let direct = f.get("/buzz/v1/me/mentions").await.to_string();
     let page = f
         .get("/buzz/v1/me/mentions?include_channel_mentions=true")
         .await;
-    for id in &ids {
-        let row = page["rows"]
+    let row = |id: String| {
+        page["rows"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| &row["id"] == id)
-            .unwrap_or_else(|| panic!("missing forum mention {id}: {page}"));
-        assert_eq!(row["mention_kind"], "direct");
-        assert_eq!(row["channel_id"], forum.to_string());
+            .find(|row| row["id"] == id)
+            .cloned()
+    };
+    // Every direct mention the existing reader lists, and only those, keeps
+    // its row when a client opts into channel-wide evidence.
+    for (event, listed) in [
+        (&post, true),
+        (&comment, true),
+        (&in_workflow, true),
+        (&in_group, false),
+    ] {
+        let id = event.id.to_hex();
+        assert_eq!(direct.contains(&id), listed, "mentions reader: {direct}");
+        let found = row(id);
+        assert_eq!(found.is_some(), listed, "evidence: {page}");
+        if let Some(found) = found {
+            assert_eq!(found["mention_kind"], "direct");
+        }
     }
+    assert_eq!(
+        row(comment.id.to_hex()).unwrap()["root_id"],
+        post.id.to_hex()
+    );
 }
