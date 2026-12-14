@@ -26,14 +26,15 @@ enum State {
     Failed,
 }
 
-/// A build slot and the sole right to build one variant, held until dropped.
-/// Dropped without [`Build::stored`] or [`Build::failed`], it is abandoned.
+/// The sole right to build one variant, and a build slot unless the build is
+/// small enough to run without one, held until dropped. Dropped without
+/// [`Build::stored`] or [`Build::failed`], it is abandoned.
 pub struct Build {
     key: String,
     // Fields drop in order: the slot is free before dropping `state` wakes
     // waiters of an abandoned build, so the one that builds again isn't
     // turned away as busy.
-    _slot: SemaphorePermit<'static>,
+    _slot: Option<SemaphorePermit<'static>>,
     state: watch::Sender<State>,
 }
 
@@ -74,13 +75,31 @@ pub fn start(key: String) -> Start {
     let Ok(slot) = VARIANT_BUILDS.try_acquire() else {
         return Start::Busy;
     };
+    Start::Started(insert(&mut building, key, Some(slot)))
+}
+
+/// Start building the variant stored at `key` without a build slot, for a
+/// build that never holds a full-size decode.
+pub fn claim(key: String) -> Result<Build, InProgress> {
+    let mut building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(state) = building.get(&key) {
+        return Err(InProgress(state.clone()));
+    }
+    Ok(insert(&mut building, key, None))
+}
+
+fn insert(
+    building: &mut HashMap<String, watch::Receiver<State>>,
+    key: String,
+    slot: Option<SemaphorePermit<'static>>,
+) -> Build {
     let (state, receiver) = watch::channel(State::Building);
     building.insert(key.clone(), receiver);
-    Start::Started(Build {
+    Build {
         key,
         state,
         _slot: slot,
-    })
+    }
 }
 
 impl Build {
@@ -157,6 +176,18 @@ mod tests {
             assert_eq!(waiter.await.unwrap(), want);
             assert!(matches!(start(key), Start::Started(_)), "key is free again");
         }
+    }
+
+    #[tokio::test]
+    async fn a_claim_excludes_other_builds_of_its_key() {
+        let key = key("thumb");
+        let Ok(claimed) = claim(key.clone()) else {
+            panic!("first claim");
+        };
+        assert!(matches!(start(key.clone()), Start::InProgress(_)));
+        assert!(claim(key.clone()).is_err(), "one build per key");
+        drop(claimed);
+        assert!(claim(key).is_ok(), "key is free again");
     }
 
     #[tokio::test(start_paused = true)]

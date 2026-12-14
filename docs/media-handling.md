@@ -46,16 +46,21 @@ suffixes:
 
 | Variant | Suffix | Long edge | Animation | Built | Use |
 |---|---|---|---|---|---|
-| Thumbnail | `.thumb.webp` (`.thumb.jpg` for older clients) | 320 | always a still | at upload | avatars, composer previews, blurhash |
+| Thumbnail | `.thumb.webp` (`.thumb.jpg` for older clients) | 320 | always a still | WebP at upload, JPEG converted from it on first request | avatars, composer previews, blurhash |
 | Emoji | `.emoji.webp` | 128 | kept | at upload for emoji, else on first request | custom emoji |
 | Medium | `.medium.webp` | 1280 | original served | at upload for still attachments, else on first request | timeline images, mobile |
 | Large | `.large.webp` | 2560 | original served | on first request | gallery on high-density screens |
 | Original | `.<ext>` | as uploaded | as uploaded | — | zoom, download |
 
-An upload builds the thumbnails before it responds. Right after, from the
+An upload builds the WebP thumbnail before it responds. Right after, from the
 same decode, it builds the variant its [usage](#upload-usage) reads, holding
 the upload's lease until that variant is stored, so deleting the uploader's
 media waits for it. Every other variant is built on first request.
+
+The JPEG thumbnail, read only by desktops older than 0.7.14, is converted from
+the stored WebP thumbnail on its first request and stored. Older uploads
+already have one. The conversion decodes only 320 px, so it takes no build
+slot and is never turned away.
 
 Each relay process builds at most two variants at a time, counting the ones
 uploads start, and one build per variant: a request for a variant being built
@@ -103,7 +108,9 @@ counted [by usage](#upload-usage)):
     usage reads. Receiving and validating the body is left out.
   - `thumb`, `emoji`, `medium`, `large`: a build on request, from taking a
     slot (fetching the original, decoding, resizing, encoding) until the
-    variant is stored. A `thumb` build stores both thumbnail formats.
+    variant is stored.
+  - `thumb_jpg`: a JPEG thumbnail converted from the stored WebP one, from
+    fetching the WebP until the JPEG is stored. It takes no slot.
 
   Waiting for a slot is not a build; a request turned away counts as `busy`.
 

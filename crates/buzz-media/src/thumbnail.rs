@@ -34,7 +34,8 @@ pub const WEBP: Variant = Variant {
     edge: 320,
 };
 
-/// JPEG drops alpha. It stays for clients that derive `{sha256}.thumb.jpg`.
+/// JPEG drops alpha. Converted from the WebP thumbnail on request, for
+/// desktops older than 0.7.14, which derive `{sha256}.thumb.jpg`.
 pub const JPEG: Variant = Variant {
     name: "thumb",
     ext: "jpg",
@@ -65,9 +66,6 @@ pub const LARGE: Variant = Variant {
     mime: "image/webp",
     edge: 2560,
 };
-
-/// The thumbnail formats written for every image.
-pub const THUMBS: [Variant; 2] = [WEBP, JPEG];
 
 /// Every variant a `/media/` path can name.
 pub const VARIANTS: [Variant; 5] = [WEBP, JPEG, EMOJI, MEDIUM, LARGE];
@@ -235,8 +233,6 @@ pub fn generate_upload_sync(
 
     let rgba = thumb.to_rgba8();
     let webp = encode_webp(&rgba, WEBP_QUALITY)?;
-    let mut jpeg = Vec::new();
-    thumb.write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)?;
 
     // Blurhash from thumbnail (faster than full image)
     let bh =
@@ -252,14 +248,14 @@ pub fn generate_upload_sync(
             size: bytes.len() as u64,
             ..BlobMeta::default() // uploaded_at set by caller (process_upload)
         },
-        vec![(WEBP, webp), (JPEG, jpeg)],
+        vec![(WEBP, webp)],
         img,
     ))
 }
 
-/// Build `variant` (emoji, medium or large) of an image bigger than its edge.
-/// An animated emoji within [`EMOJI_CAP`] stays animated; everything else is a
-/// still of the first frame.
+/// Build `variant` of an image bigger than its edge, or of any image for a
+/// thumbnail. An animated emoji within [`EMOJI_CAP`] stays animated;
+/// everything else is a still of the first frame.
 pub fn generate_variant_sync(
     bytes: &[u8],
     mime: &str,
@@ -275,8 +271,16 @@ pub fn generate_variant_sync(
     still_variant(decode_upright(bytes)?, variant)
 }
 
-/// Build a still `variant` from a decoded image bigger than its edge.
+/// Build a still `variant` from a decoded image. One within the variant's
+/// edge keeps its size.
 pub fn still_variant(img: DynamicImage, variant: Variant) -> Result<Vec<u8>, MediaError> {
+    if variant == JPEG {
+        let thumb = shrink(&img, variant.edge);
+        drop(img);
+        let mut jpeg = Vec::new();
+        thumb.write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)?;
+        return Ok(jpeg);
+    }
     let quality = if variant == LARGE {
         LARGE_QUALITY
     } else {
@@ -287,6 +291,14 @@ pub fn still_variant(img: DynamicImage, variant: Variant) -> Result<Vec<u8>, Med
     let rgba = shrink(&img, variant.edge).to_rgba8();
     drop(img);
     encode_webp(&rgba, quality)
+}
+
+/// The JPEG thumbnail, converted from the WebP one.
+pub fn jpeg_from_webp_thumb(webp: &[u8]) -> Result<Vec<u8>, MediaError> {
+    let thumb = image::load_from_memory_with_format(webp, ImageFormat::WebP)?;
+    let mut jpeg = Vec::new();
+    thumb.write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)?;
+    Ok(jpeg)
 }
 
 /// `None` for a single frame, or when the animation exceeds `cap`.
@@ -542,10 +554,7 @@ mod tests {
             generate_image_metadata_sync(&config(), &"a".repeat(64), &bytes, "image/jpeg", "jpg")
                 .unwrap();
         assert_eq!(meta.dim, "3000x2000");
-        assert_eq!(
-            sizes(&variants),
-            [("thumb", "webp", (320, 213)), ("thumb", "jpg", (320, 213))]
-        );
+        assert_eq!(sizes(&variants), [("thumb", "webp", (320, 213))]);
     }
 
     /// Fine detail that shows where a resize misplaces pixels: text-like
@@ -655,10 +664,10 @@ mod tests {
         let (_, variants) =
             generate_image_metadata_sync(&config(), &"a".repeat(64), &bytes, "image/png", "png")
                 .unwrap();
-        assert_eq!(
-            sizes(&variants),
-            [("thumb", "webp", (100, 60)), ("thumb", "jpg", (100, 60))]
-        );
+        assert_eq!(sizes(&variants), [("thumb", "webp", (100, 60))]);
+        let jpeg = generate_variant_sync(&bytes, "image/png", JPEG).unwrap();
+        let jpeg = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((jpeg.width(), jpeg.height()), (100, 60), "JPEG on request");
     }
 
     #[test]

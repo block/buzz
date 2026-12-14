@@ -23,7 +23,7 @@ use buzz_audit::{AuditAction, NewAuditEntry};
 use buzz_auth::DenialClass;
 use buzz_core::tenant::TenantContext;
 use buzz_media::auth::BlossomStrictness;
-use buzz_media::thumbnail::{is_animated, Variant, JPEG};
+use buzz_media::thumbnail::{is_animated, Variant, JPEG, WEBP};
 use buzz_media::variant_build::{self, Build, Start, Waited};
 use buzz_media::{
     BlobDescriptor, BlossomDenialKind, MediaError, UploadAttribution, UploadNetworkInfo,
@@ -1521,6 +1521,11 @@ async fn read_media(
     if !original.meta.mime_type.starts_with("image/") {
         return Ok(Read::Missing);
     }
+    if variant == JPEG {
+        if let Some(resolved) = convert_webp_thumb(storage, sha256).await? {
+            return Ok(Read::Built(resolved));
+        }
+    }
     if !original.needs_build(storage, variant).await? {
         return Ok(original
             .resolve(storage)
@@ -1535,6 +1540,47 @@ async fn read_media(
         Err(MediaError::VariantBusy) => Ok(Read::Busy),
         Err(e) => Err(e),
     }
+}
+
+/// Store and serve the JPEG thumbnail converted from the WebP one, or wait for
+/// the conversion already in progress. A 320 px decode needs no build slot, so
+/// busy slots never turn this away. `None` when there is no WebP thumbnail to
+/// convert, or the conversion failed.
+async fn convert_webp_thumb(
+    storage: &Arc<buzz_media::MediaStorage>,
+    sha256: &str,
+) -> Result<Option<Resolved>, MediaError> {
+    let key = JPEG.key(sha256);
+    let converted = match variant_build::claim(key.clone()) {
+        Ok(build) => {
+            let (storage, sha256) = (Arc::clone(storage), sha256.to_owned());
+            // Spawned at once, so the conversion runs on even if the request
+            // goes away. Unless it stores the JPEG, it leaves the thumbnail to
+            // a build from the original.
+            let task = tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                let webp = match storage.get(&WEBP.key(&sha256)).await {
+                    Err(MediaError::NotFound) => return Ok(false),
+                    webp => webp?,
+                };
+                let converted =
+                    buzz_media::upload::store_jpeg_thumbnail(&storage, &sha256, webp).await;
+                if let Err(e) = converted {
+                    tracing::warn!(sha256, error = %e, "JPEG thumbnail conversion failed");
+                    return Ok(false);
+                }
+                buzz_media::upload::record_build("thumb_jpg", started);
+                build.stored();
+                Ok::<_, MediaError>(true)
+            });
+            task.await.unwrap_or(Ok(false))?
+        }
+        Err(converting) => converting.wait().await == Waited::Stored,
+    };
+    if !converted {
+        return Ok(None);
+    }
+    stored(storage, key, JPEG.mime).await
 }
 
 async fn stored(
@@ -1653,7 +1699,7 @@ async fn build_claimed(
     build: Build,
 ) -> Result<bool, MediaError> {
     let started = std::time::Instant::now();
-    let (storage, config) = (Arc::clone(&state.media_storage), Arc::clone(&state.config));
+    let storage = Arc::clone(&state.media_storage);
     let (sha256, meta) = (original.sha256.to_owned(), original.meta.clone());
     let original_key = original.key.clone();
     // Spawned at once, so the build runs on even if the request goes away, and
@@ -1664,21 +1710,9 @@ async fn build_claimed(
             return Ok(true);
         }
         let body = bytes::Bytes::from(storage.get(&original_key).await?);
-        let built = if variant.is_thumb() {
-            buzz_media::upload::store_image_thumbnails(
-                &storage,
-                &config.media,
-                &sha256,
-                body,
-                &meta.mime_type,
-                &meta.ext,
-            )
-            .await
-            .map(drop)
-        } else {
+        let built =
             buzz_media::upload::store_variant(&storage, &sha256, variant, body, &meta.mime_type)
-                .await
-        };
+                .await;
         Ok(match built {
             Ok(()) => {
                 buzz_media::upload::record_build(variant.name, started);
@@ -5299,7 +5333,8 @@ mod tests {
             }
 
             /// A thumbnail variant missing from storage while its image original
-            /// exists is rebuilt and served, by GET and by HEAD, for each variant.
+            /// exists is rebuilt and served, by GET and by HEAD. Each format is
+            /// built only when it is asked for.
             #[test]
             #[ignore = "requires Postgres and MinIO"]
             fn missing_thumbnail_is_regenerated_from_image_original() {
@@ -5318,8 +5353,12 @@ mod tests {
                     if method == "GET" {
                         assert!(!body.is_empty(), "{ext} body");
                     }
-                    for ext in ["webp", "jpg"] {
-                        assert!(f.stored(&f.thumb_key(ext)), "{method} {ext}: {ext} stored");
+                    for other in ["webp", "jpg"] {
+                        assert_eq!(
+                            f.stored(&f.thumb_key(other)),
+                            other == ext,
+                            "{method} {ext}: {other} stored"
+                        );
                     }
                 }
             }
@@ -5720,6 +5759,45 @@ mod tests {
                     f.stored(&key),
                     "the variant is stored before the lease ends"
                 );
+            }
+
+            /// A missing JPEG thumbnail is converted from the stored WebP one and
+            /// stored, even while every build slot is taken. A stored one, as
+            /// older uploads have, is served as it is.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn jpeg_thumbnail_is_converted_from_the_webp_one_without_a_slot() {
+                use metrics_util::debugging::DebuggingRecorder;
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {});
+                assert_eq!(f.read("GET", "thumb.webp").0, StatusCode::OK);
+                let _slots = buzz_media::variant_build::VARIANT_BUILDS
+                    .try_acquire_many(2)
+                    .expect("both build slots");
+
+                let recorder = DebuggingRecorder::new();
+                let snapshotter = recorder.snapshotter();
+                let (status, headers, body) =
+                    metrics::with_local_recorder(&recorder, || f.read("GET", "thumb.jpg"));
+                assert_eq!(
+                    series(&snapshotter, "buzz_media_build_seconds", &["build"]),
+                    [(vec!["thumb_jpg".to_owned()], 1)]
+                );
+                assert_eq!(status, StatusCode::OK, "{body:?}");
+                assert_eq!(headers["content-type"], "image/jpeg");
+                assert_eq!(&body[..3], b"\xff\xd8\xff", "JPEG");
+                assert!(f.stored(&f.thumb_key("jpg")), "converted JPEG stored");
+
+                let legacy = b"stored by an older upload";
+                f.rt.block_on(
+                    f.state
+                        .media_storage
+                        .put(&f.thumb_key("jpg"), legacy, "image/jpeg"),
+                )
+                .expect("put JPEG thumbnail");
+                let (status, _, body) = f.read("GET", "thumb.jpg");
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(&body[..], legacy);
             }
 
             /// A missing variant writes nothing when it can't or needn't be built:

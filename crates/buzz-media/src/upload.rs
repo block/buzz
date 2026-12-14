@@ -13,8 +13,8 @@ use crate::config::MediaConfig;
 use crate::error::MediaError;
 use crate::storage::{BlobMeta, MediaStorage};
 use crate::thumbnail::{
-    generate_image_metadata_sync, generate_upload_sync, generate_variant_sync, still_variant,
-    upload_variant, Variant, MEDIUM,
+    generate_upload_sync, generate_variant_sync, jpeg_from_webp_thumb, still_variant,
+    upload_variant, Variant, JPEG, MEDIUM,
 };
 use crate::types::BlobDescriptor;
 use crate::upload_record::{record_upload_event, UploadAttribution, UploadEventFacts};
@@ -663,37 +663,19 @@ impl AfterUpload {
     }
 }
 
-/// Generate an image's metadata and store its thumbnails, when a request finds
-/// them missing.
-pub async fn store_image_thumbnails(
+/// Convert an image's stored WebP thumbnail to its JPEG one, and store it.
+pub async fn store_jpeg_thumbnail(
     storage: &MediaStorage,
-    config: &MediaConfig,
     sha256: &str,
-    body: Bytes,
-    mime: &str,
-    ext: &str,
-) -> Result<BlobMeta, MediaError> {
-    let (cfg_ref, sha256_ref, mime_ref, ext_ref) = (
-        config.clone(),
-        sha256.to_owned(),
-        mime.to_owned(),
-        ext.to_owned(),
-    );
-    let (meta, thumbs) = tokio::task::spawn_blocking(move || {
-        generate_image_metadata_sync(&cfg_ref, &sha256_ref, &body, &mime_ref, &ext_ref)
-    })
-    .await
-    .map_err(|_| MediaError::Internal)??;
-
-    for (thumb, bytes) in thumbs {
-        put_variant(storage, sha256, thumb, &bytes).await?;
-    }
-
-    Ok(meta)
+    webp: Vec<u8>,
+) -> Result<(), MediaError> {
+    let jpeg = tokio::task::spawn_blocking(move || jpeg_from_webp_thumb(&webp))
+        .await
+        .map_err(|_| MediaError::Internal)??;
+    put_variant(storage, sha256, JPEG, &jpeg).await
 }
 
-/// Build and store an image's emoji, medium or large variant, on its first
-/// request.
+/// Build and store an image's variant on its first request.
 pub async fn store_variant(
     storage: &MediaStorage,
     sha256: &str,
@@ -743,6 +725,7 @@ fn build_descriptor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thumbnail::generate_image_metadata_sync;
 
     fn test_config() -> MediaConfig {
         MediaConfig {
@@ -900,8 +883,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(meta.dim, dim, "orientation {orientation}");
+            let jpeg =
+                generate_variant_sync(&jpeg_with_orientation(orientation), "image/jpeg", JPEG)
+                    .unwrap();
             let color = |pixel: &image::Rgb<u8>| if pixel[0] > pixel[2] { "red" } else { "blue" };
-            for (_, thumb) in thumbs {
+            for thumb in thumbs.into_iter().map(|(_, bytes)| bytes).chain([jpeg]) {
                 let thumb = image::load_from_memory(&thumb).unwrap().to_rgb8();
                 let (width, height) = thumb.dimensions();
                 assert_eq!((width, height), size, "orientation {orientation}");
@@ -915,26 +901,21 @@ mod tests {
     }
 
     #[test]
-    fn image_thumbnails_are_alpha_webp_and_jpeg() {
+    fn image_thumbnails_are_alpha_webp_at_upload_and_jpeg_on_request() {
         for (format, mime, ext) in [
             (image::ImageFormat::Png, "image/png", "png"),
             (image::ImageFormat::Gif, "image/gif", "gif"),
         ] {
             let sha = "a".repeat(64);
-            let (meta, thumbs) = generate_image_metadata_sync(
-                &test_config(),
-                &sha,
-                &image_with_alpha(0, format),
-                mime,
-                ext,
-            )
-            .unwrap();
+            let image = image_with_alpha(0, format);
+            let (meta, thumbs) =
+                generate_image_metadata_sync(&test_config(), &sha, &image, mime, ext).unwrap();
             assert_eq!(
                 meta.thumb_url,
                 format!("https://media.example.com/{sha}.thumb.webp"),
                 "{ext}"
             );
-            let [(_, webp), (_, jpeg)] = thumbs.try_into().unwrap();
+            let [(_, webp)] = thumbs.try_into().unwrap();
             assert_eq!(
                 image::guess_format(&webp).unwrap(),
                 image::ImageFormat::WebP,
@@ -952,11 +933,14 @@ mod tests {
                 255,
                 "{ext}: opaque stays opaque"
             );
+            let jpeg = jpeg_from_webp_thumb(&webp).unwrap();
             assert_eq!(
                 image::guess_format(&jpeg).unwrap(),
                 image::ImageFormat::Jpeg,
                 "{ext}: JPEG stays for installed clients"
             );
+            let decoded = image::load_from_memory(&jpeg).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (320, 320), "{ext}");
         }
     }
 

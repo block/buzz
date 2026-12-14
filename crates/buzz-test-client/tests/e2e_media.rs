@@ -241,7 +241,7 @@ fn transparent_png() -> (Vec<u8>, [u8; 3]) {
 }
 
 /// A transparent image's descriptor points at a WebP thumbnail that keeps its
-/// alpha, and the JPEG thumbnail installed clients derive is still served.
+/// alpha, and the JPEG thumbnail older desktops derive is built on request.
 #[tokio::test]
 #[ignore]
 async fn test_transparent_png_thumbnail_is_webp_with_alpha() {
