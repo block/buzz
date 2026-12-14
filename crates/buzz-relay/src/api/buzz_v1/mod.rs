@@ -2,6 +2,7 @@
 
 mod auth;
 mod handlers;
+mod signal;
 
 use crate::state::AppState;
 use axum::{
@@ -21,7 +22,10 @@ pub const VERSION: u32 = 2;
 /// Additions to version 2 this relay serves, by name, as discovery lists
 /// them. A client sends a new intent type or parameter only when its name is
 /// here, and ignores names it does not know. Add a name with the addition.
-pub const FEATURES: &[&str] = &[];
+///
+/// `read_state_signal`: a committed write sends the person's own connections
+/// a kind-24260 event (`docs/buzz-v1-activity.md`, Read-state signal).
+pub const FEATURES: &[&str] = &["read_state_signal"];
 
 /// Narrow versioned router; unknown accessory paths never return SPA HTML.
 pub fn router(state: Arc<AppState>) -> Router {

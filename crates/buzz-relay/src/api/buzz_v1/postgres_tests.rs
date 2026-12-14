@@ -615,7 +615,7 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                     // gone. Features are added to version 2, never a new one.
                     assert_eq!(
                         doc["buzz_v1"],
-                        json!({"version":2,"features":[],"base_path":"/buzz/v1","retention_seconds":1234,
+                        json!({"version":2,"features":["read_state_signal"],"base_path":"/buzz/v1","retention_seconds":1234,
                             "max_rows":500,"max_intents":100,
                             "eligible_kinds":[9, 40002, 45001, 45003]})
                     );
@@ -1211,4 +1211,150 @@ async fn accessory_message_intents_round_trip() {
     // mark_read names a message.
     let result = f.write(json!([{"type":"mark_read","target":target}])).await;
     assert_eq!(result["outcomes"], json!([{"status":"invalid"}]));
+}
+
+/// One live connection: what the relay sends on it arrives on `rx`.
+struct Live {
+    conn: Arc<crate::connection::ConnectionState>,
+    rx: tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+}
+
+impl Live {
+    fn open(f: &Accessory, reader: &Keys) -> Self {
+        let tenant = buzz_core::TenantContext::resolved(f.community, &f.host);
+        let (conn, rx) =
+            crate::handlers::group_state_postgres_tests::live_test_conn(&f.state, &tenant, reader);
+        Self { conn, rx }
+    }
+
+    /// The next frame, or `None` once the connection is quiet.
+    async fn next(&mut self) -> Option<Value> {
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(1), self.rx.recv())
+                .await
+                .ok()??;
+            if let axum::extract::ws::Message::Text(text) = frame {
+                return Some(serde_json::from_str(&text).unwrap());
+            }
+        }
+    }
+
+    /// REQ for read-state signals naming `p`: `Ok` at EOSE, the reason when
+    /// the relay closes it.
+    async fn subscribe(&mut self, f: &Accessory, p: &Keys) -> Result<(), String> {
+        let p = p.public_key().to_hex();
+        self.req(f, json!({"kinds":[24260],"#p":[p]})).await
+    }
+
+    async fn req(&mut self, f: &Accessory, filter: Value) -> Result<(), String> {
+        crate::handlers::req::handle_req(
+            "signal".into(),
+            vec![serde_json::from_value(filter).unwrap()],
+            vec![None],
+            self.conn.clone(),
+            f.state.clone(),
+        )
+        .await;
+        let answer = self.next().await.expect("REQ answered");
+        match answer[0].as_str() {
+            Some("EOSE") => Ok(()),
+            _ => Err(answer[2].as_str().unwrap_or_default().to_owned()),
+        }
+    }
+
+    /// The events delivered until the connection goes quiet.
+    async fn events(&mut self) -> Vec<Value> {
+        let mut events = Vec::new();
+        while let Some(frame) = self.next().await {
+            if frame[0] == "EVENT" {
+                events.push(frame[2].clone());
+            }
+        }
+        events
+    }
+}
+
+/// A committed write sends one read-state signal to each of the writer's
+/// connections that asked for it, and to no one else; a write that commits
+/// nothing sends none. Only the person may subscribe to their signal, and a
+/// client cannot publish one. Mutations: send the signal whatever was applied
+/// → RED (the invalid write signals); take the kind out of `P_GATED_KINDS` →
+/// RED (the other person subscribes to it), or out of `RESULT_GATED_KINDS`
+/// → RED (an `ids` REQ skips the `#p` check); drop the WebSocket relay-only
+/// reject → RED (the forged signal is accepted); drop the nonce → RED (two
+/// requests in one second send the same event twice).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_write_signals_the_writers_own_connections() {
+    let f = Accessory::new().await;
+    let [mut phone, mut laptop, mut quiet] = [0; 3].map(|_| Live::open(&f, &f.actor));
+    let mut other = Live::open(&f, &f.other);
+    for live in [&mut phone, &mut laptop] {
+        live.subscribe(&f, &f.actor).await.expect("my own signal");
+    }
+    let refused = other.subscribe(&f, &f.actor).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|r| r.starts_with("restricted:")),
+        "{refused:?}"
+    );
+    let by_id = other.req(&f, json!({"kinds":[24260],"ids":["00".repeat(32)]}));
+    let refused = by_id.await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|r| r.starts_with("restricted:")),
+        "knowing an id is not enough: {refused:?}"
+    );
+    other
+        .subscribe(&f, &f.other)
+        .await
+        .expect("their own signal");
+
+    let target = json!({ "channel_id": f.channel });
+    let message = f.post("hello", 1, false).await;
+    let result = f.write(json!([{"type":"mark_read","target":target}])).await;
+    assert_eq!(result["outcomes"], json!([{"status":"invalid"}]));
+    assert!(phone.events().await.is_empty(), "nothing committed");
+
+    let mark = json!({"type":"mark_through","target":target,"message_id":message});
+    let result = f.write(json!([mark, mark])).await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"applied"},{"status":"applied"}])
+    );
+    // A second request straight after, almost always in the same second.
+    f.write(json!([mark])).await;
+    let relay = f.state.relay_keypair.public_key().to_hex();
+    let me = f.actor.public_key().to_hex();
+    for live in [&mut phone, &mut laptop] {
+        let events = live.events().await;
+        assert_eq!(events.len(), 2, "one signal per request: {events:?}");
+        for signal in &events {
+            assert_eq!(
+                (&signal["kind"], &signal["pubkey"], &signal["tags"]),
+                (&json!(24260), &json!(relay), &json!([["p", me]])),
+            );
+        }
+        assert_ne!(
+            events[0]["id"], events[1]["id"],
+            "a repeat would be dropped"
+        );
+    }
+    assert!(quiet.events().await.is_empty(), "no REQ, no signal");
+    assert!(other.events().await.is_empty(), "not theirs");
+
+    let forged = EventBuilder::new(Kind::Custom(24260), "")
+        .tag(Tag::public_key(f.other.public_key()))
+        .sign_with_keys(&f.actor)
+        .unwrap();
+    crate::handlers::event::handle_event(forged, phone.conn.clone(), f.state.clone()).await;
+    let ack = phone.next().await.expect("OK");
+    assert_eq!((&ack[0], &ack[2]), (&json!("OK"), &json!(false)), "{ack}");
+    assert!(ack[3].as_str().unwrap().contains("relay-only"), "{ack}");
+    assert!(
+        other.events().await.is_empty(),
+        "a forged signal reaches no one"
+    );
 }

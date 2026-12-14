@@ -373,6 +373,11 @@ pub(super) async fn write(
         }
         outcomes.push(outcome);
     }
+    // One signal per request that committed anything, to every connection
+    // of this person that asked for it, the writing device's included.
+    if !applied.is_empty() {
+        super::signal::spawn(&state, &principal.tenant, principal.actor);
+    }
     let mut body = json!({ "outcomes": outcomes });
     // Committed outcomes stand even when their rows cannot be read in the
     // remaining budget: omit them. The person's other devices learn of the

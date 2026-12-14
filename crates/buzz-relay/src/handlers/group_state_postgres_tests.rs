@@ -677,6 +677,36 @@ pub(crate) fn test_conn(
     test_conn_with_buffer(tenant, reader, 256)
 }
 
+/// A [`test_conn`] that local fan-out reaches: registered with the
+/// connection manager under `reader`'s pubkey.
+pub(crate) fn live_test_conn(
+    state: &crate::state::AppState,
+    tenant: &TenantContext,
+    reader: &Keys,
+) -> (
+    Arc<crate::connection::ConnectionState>,
+    tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+) {
+    let (conn, rx) = test_conn(tenant, reader);
+    state.conn_manager.register(
+        conn.conn_id,
+        conn.send_tx.clone(),
+        tokio::sync::mpsc::channel(4).0,
+        tokio::sync::mpsc::channel(1).0,
+        None,
+        conn.cancel.clone(),
+        tenant.community(),
+        Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        Arc::new(tokio::sync::Mutex::new(Default::default())),
+        3,
+        crate::state::CommunityConnectionControl::new(conn.cancel.clone()),
+    );
+    state
+        .conn_manager
+        .set_authenticated_pubkey(conn.conn_id, reader.public_key().to_bytes().to_vec());
+    (conn, rx)
+}
+
 /// [`test_conn`] with an outbound buffer of `buffer` frames.
 pub(crate) fn test_conn_with_buffer(
     tenant: &TenantContext,

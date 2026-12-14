@@ -12,7 +12,7 @@ On a known community host, NIP-11 (`GET /` with `Accept:
 application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 
 ```json
-{"buzz_v1":{"version":2,"features":[],"base_path":"/buzz/v1",
+{"buzz_v1":{"version":2,"features":["read_state_signal"],"base_path":"/buzz/v1",
 "retention_seconds":2592000,"max_rows":500,"max_intents":100,
 "eligible_kinds":[9,40002,45001,45003]}}
 ```
@@ -20,7 +20,8 @@ application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 Version 2 is the contract below, and it stays 2: the relay adds to it and
 never changes or removes what it defines, so a client built for version 2
 keeps working against every later relay. `features` names the additions this
-relay serves (see [Compatibility](#compatibility)); it is empty today. Version
+relay serves (see [Compatibility](#compatibility)), today
+[`read_state_signal`](#read-state-signal). Version
 1 (`/me/sidebar`) was never used by a released client and is gone; a client
 that finds a version other than 2 shows no read state. Use the requesting
 origin plus this relative prefix. Discovery is a configured
@@ -216,11 +217,41 @@ A `since` read costs what the person's own list costs, not what the community
 did meanwhile: it walks the person's memberships and thread rows, looks each
 shared row up by its key, and then reads only the rows that changed.
 
-Read-state changes are not pushed: the device that makes one gets its rows in
-the `POST` response below, and your other devices see the change on their next
-`since` read, which a client makes on start, on reconnect, and on foreground
-or focus (below). A per-connection opt-in push may come later, with the first
-client that reads it.
+The device that changes read state gets its rows in the `POST` response
+below. Your other devices see the change on their next `since` read, which a
+client makes on start, on reconnect, and on foreground or focus (below), or
+sooner when they subscribe to the read-state signal.
+
+### Read-state signal
+
+Feature `read_state_signal`. After a `POST /me/read-state` in which at least
+one intent is `applied`, the relay sends one ephemeral event, signed by the
+relay's own key, to every connection of that person that asked for it, on
+every relay node, the writing device's included:
+
+```json
+{"kind":24260,"pubkey":"<relay>","tags":[["p","<your pubkey>"]],
+ "content":"<opaque nonce>", ...}
+```
+
+A connection asks with a REQ for `{"kinds":[24260],"#p":["<own pubkey>"]}`
+after it authenticates (NIP-42) as that pubkey. A REQ that can match kind
+24260 must name only the reader in `#p`, even with `ids`, or the relay closes
+it, so no one receives another person's signal. A live REQ with no `kinds`
+and `#p` naming only the reader matches it too, as it matches every
+reader-only kind: a client ignores kinds it does not know. Clients cannot publish kind 24260: the relay
+rejects it over WebSocket and HTTP. The event is never stored.
+
+The signal carries no ids or state. It means "read `since` now". A device
+that gets it reads `since` as it does on foreground, with at most one read in
+flight and one trailing read after it, each after a random 0–2 second delay,
+and may skip a signal that arrives within a second of its own write. One
+request sends one signal however many intents it applied, including an
+`applied` intent that changed nothing. A request with no `applied` intent
+sends none: all `invalid` or `blocked`, or `unknown` after a timeout, which
+the device's own retry or next `since` read settles. A missed signal
+costs only the next foreground read. A message from someone else sends no
+signal, since a client already receives it on its channel subscriptions.
 
 ### What a client does
 
@@ -233,6 +264,10 @@ client that reads it.
   that stayed connected: read on your phone, come back to your desktop, and it
   catches up in one small read. A window on screen that has not gained focus
   catches up only at its next focus or reconnect.
+- **When discovery lists `read_state_signal`, subscribe to it** on each
+  connection and read `since` when it arrives (see
+  [Read-state signal](#read-state-signal)), so an open device catches up
+  without waiting for focus.
 - **While connected, apply new messages to the rows yourself**, from the
   events you already receive. A message becomes its conversation's preview and
   makes the row unread when it is top-level or a reply broadcast to the
@@ -596,8 +631,10 @@ Clients must ignore unknown response fields, unknown row kinds and unknown
 rejected, so send a new one only when the relay lists its feature in
 `features`. A relay built before `features` existed sends none, which means
 the same as an empty list. A client that does not know a feature keeps using
-version 2 as it is. The relay sends no new WebSocket frames; one added later
-is a feature too, sent only to a connection that asked for it.
+version 2 as it is. A new WebSocket event is a feature too, sent only to a
+connection that asked for it: the [read-state signal](#read-state-signal)
+reaches only the person's own connections, through a REQ that names their
+pubkey in `#p`.
 
 The relay keeps `version` at 2 and keeps every version-2 request and response
 working. A new request parameter, intent type or WebSocket frame gets a name
@@ -623,6 +660,12 @@ Each was left out because no view draws it yet; add it when one does.
 
 - **Older clients.** How long must a mute set through this API also be written
   to the place older clients read it from?
+- **Which writes signal.** Every request that applies an intent signals
+  (built), including mutes, follows and the carryover, since they share one
+  write path. Should only read and unread changes signal?
+- **Others' messages.** Should a new message from someone else that changes
+  your totals also signal (built: no, your channel subscriptions already carry
+  it)?
 
 ## Privacy and lifecycle
 
