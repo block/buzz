@@ -767,3 +767,101 @@ async fn a_report_kick_is_refused_on_a_sealed_channel() {
     let (result, _) = resolve(reports[1]).await;
     result.expect("the same kick on an ordinary channel is enforced");
 }
+
+/// The discovery repair does not expect a relay-signed member list for a
+/// channel with an authority: with its kind:39000 and kind:39001 in place it
+/// is healthy, so reopening or sweeping it republishes nothing. Without its
+/// kind:39000 it is repaired, and the repair signs no member list. An ordinary
+/// channel missing only its member list is repaired.
+/// Mutation: drop the kind:39002 exemption from the missing-discovery probe →
+/// RED (the channel counts as missing forever).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn discovery_repair_expects_no_member_list_for_a_sealed_channel() {
+    use crate::handlers::discovery_repair::republish_missing_discovery;
+
+    let on = with_flag(&state().await, true);
+    let tenant = community(&on, "authority-discovery").await;
+    let creator = Keys::generate();
+    let relay = on.relay_keypair.public_key().to_bytes();
+    let sealed = sealed_channel(&on, &tenant, &creator).await;
+    let (ordinary, created) = try_create(&on, &tenant, &creator, &[]).await;
+    created.expect("ordinary channel");
+    sqlx::query(
+        "UPDATE channels SET created_at = NOW() - INTERVAL '10 minutes' \
+         WHERE community_id = $1 AND id = ANY($2)",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(vec![sealed, ordinary])
+    .execute(on.db.pool())
+    .await
+    .expect("backdate");
+    let missing = |channel: Uuid| {
+        let on = on.clone();
+        let tenant = tenant.clone();
+        async move {
+            on.db
+                .channel_missing_discovery(
+                    buzz_db::Scope::Channel(tenant.community(), channel),
+                    &relay,
+                )
+                .await
+                .expect("probe")
+        }
+    };
+    let swept = |channel: Uuid| {
+        let on = on.clone();
+        async move {
+            let now = chrono::Utc::now();
+            on.db
+                .list_channels_missing_discovery(
+                    buzz_db::Scope::Fleet,
+                    &relay,
+                    now - chrono::Duration::minutes(30),
+                    now - chrono::Duration::minutes(1),
+                    None,
+                    10_000,
+                )
+                .await
+                .expect("sweep read")
+                .iter()
+                .any(|row| row.channel_id == channel)
+        }
+    };
+
+    assert!(
+        !missing(sealed).await,
+        "a sealed channel is not missing a list"
+    );
+    assert!(!swept(sealed).await);
+    assert!(
+        !republish_missing_discovery(&tenant, &on, sealed, "test")
+            .await
+            .expect("republish"),
+        "nothing to publish"
+    );
+
+    sqlx::query("DELETE FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = 39000")
+        .bind(tenant.community().as_uuid())
+        .bind(sealed)
+        .execute(on.db.pool())
+        .await
+        .expect("drop metadata");
+    assert!(missing(sealed).await);
+    assert!(swept(sealed).await);
+    assert!(republish_missing_discovery(&tenant, &on, sealed, "test")
+        .await
+        .expect("republish"));
+    assert_eq!(count_events(&on, &tenant, sealed, 39000).await, 1);
+    assert_eq!(count_events(&on, &tenant, sealed, 39002).await, 0);
+    assert!(!missing(sealed).await);
+
+    sqlx::query("DELETE FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = 39002")
+        .bind(tenant.community().as_uuid())
+        .bind(ordinary)
+        .execute(on.db.pool())
+        .await
+        .expect("drop roster");
+    assert!(missing(ordinary).await);
+    assert!(swept(ordinary).await);
+}
