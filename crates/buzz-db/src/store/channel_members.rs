@@ -444,6 +444,11 @@ pub struct ChannelIdentity {
     pub created_by: Vec<u8>,
 }
 
+/// Why the relay may not sign the member list of a channel with a membership
+/// authority: only the authority's own list is the roster (NIP-MA).
+const RELAY_SIGNED_LIST_REFUSAL: &str =
+    "a channel with a membership authority has no relay-signed member list";
+
 /// An active member roster captured while holding the channel's membership
 /// serialization lock on one writer connection.
 pub struct LockedMemberSnapshot {
@@ -453,6 +458,10 @@ pub struct LockedMemberSnapshot {
     /// roster carries the same identity tags as the channel's other
     /// group-state events. `None` when no channel row exists.
     pub identity: Option<ChannelIdentity>,
+    /// The channel's membership authority (NIP-MA), read on the same
+    /// connection. When set, the relay never signs the channel's member list:
+    /// [`Self::replace_member_event`] refuses to store one.
+    pub membership_authority: Option<Vec<u8>>,
     channel_id: Uuid,
     relay_pubkey: Vec<u8>,
     tx: CommunityTx,
@@ -487,6 +496,9 @@ impl LockedMemberSnapshot {
     ) -> Result<(buzz_core::StoredEvent, bool)> {
         let community_id = self.tx.community();
         let channel_id = self.channel_id;
+        if self.membership_authority.is_some() {
+            return Err(DbError::AccessDenied(RELAY_SIGNED_LIST_REFUSAL.into()));
+        }
         if event.pubkey.to_bytes().as_slice() != self.relay_pubkey.as_slice()
             || crate::event::extract_d_tag(event) != Some(channel_id.to_string())
         {
@@ -631,21 +643,28 @@ pub async fn lock_member_snapshot(
     .await?;
     acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
     let members = select_active_members(tx.conn(), community_id, channel_id).await?;
-    let identity = sqlx::query_as::<_, (String, Vec<String>, Vec<u8>)>(
-        "SELECT channel_type::text, labels, created_by FROM channels WHERE community_id = $1 AND id = $2",
+    let channel = sqlx::query_as::<_, (String, Vec<String>, Vec<u8>, Option<Vec<u8>>)>(
+        "SELECT channel_type::text, labels, created_by, membership_authority FROM channels WHERE community_id = $1 AND id = $2",
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
     .fetch_optional(tx.conn())
-    .await?
-    .map(|(channel_type, labels, created_by)| ChannelIdentity {
-        channel_type,
-        labels,
-        created_by,
-    });
+    .await?;
+    let (identity, membership_authority) = match channel {
+        Some((channel_type, labels, created_by, membership_authority)) => (
+            Some(ChannelIdentity {
+                channel_type,
+                labels,
+                created_by,
+            }),
+            membership_authority,
+        ),
+        None => (None, None),
+    };
     Ok(LockedMemberSnapshot {
         members,
         identity,
+        membership_authority,
         channel_id,
         relay_pubkey: relay_pubkey.to_vec(),
         tx,

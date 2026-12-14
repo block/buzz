@@ -413,6 +413,12 @@ pub struct Config {
     /// Defaults to false. While it is off the relay refuses to turn a
     /// group's `mentionable` on.
     pub mentionable_groups: bool,
+    /// Whether a kind:9007 may name a membership authority (NIP-MA). Defaults
+    /// to false, in which case the `membership_authority` tag is ignored and
+    /// the channel is an ordinary one. It gates only creating new authority
+    /// channels: every rule on an existing one follows its stored authority,
+    /// so turning this off never unseals a channel.
+    pub membership_authority_enabled: bool,
 
     /// Which workflow runs may direct agents. With `owner` (owner-only agent
     /// mentions), a workflow message carries `buzz:workflow-mention` tags only
@@ -1052,6 +1058,9 @@ impl Config {
         let audit_enabled = env.get(&settings::AUDIT_ENABLED).map_err(get)?;
         let groups_enabled = env.get(&settings::GROUPS_ENABLED).map_err(get)?;
         let mentionable_groups = env.get(&settings::MENTIONABLE_GROUPS).map_err(get)?;
+        let membership_authority_enabled = env
+            .get(&settings::MEMBERSHIP_AUTHORITY_ENABLED)
+            .map_err(get)?;
         let workflow_agent_mentions = env.get(&settings::WORKFLOW_AGENT_MENTIONS).map_err(get)?;
         let join_policy = if terms_markdown.is_none()
             && privacy_markdown.is_none()
@@ -1186,6 +1195,7 @@ impl Config {
             audit_enabled,
             groups_enabled,
             mentionable_groups,
+            membership_authority_enabled,
             workflow_agent_mentions,
             workflow_allow_http_webhooks: env
                 .get(&settings::WORKFLOW_ALLOW_HTTP_WEBHOOKS)
@@ -2803,6 +2813,33 @@ mod tests {
                 None => std::env::remove_var(NAME),
             }
             assert_eq!(Config::from_env().unwrap().groups_enabled, expected);
+        }
+        std::env::set_var(NAME, "sometimes");
+        let invalid = Config::from_env();
+        match previous {
+            Some(value) => std::env::set_var(NAME, value),
+            None => std::env::remove_var(NAME),
+        }
+        assert!(matches!(
+            invalid,
+            Err(ConfigError::InvalidValue(ref message)) if message.contains(NAME)
+        ));
+    }
+
+    #[test]
+    fn membership_authority_defaults_off_and_accepts_explicit_on() {
+        const NAME: &str = "BUZZ_MEMBERSHIP_AUTHORITY_ENABLED";
+        let _guards = env_guards();
+        let previous = std::env::var_os(NAME);
+        for (value, expected) in [(None, false), (Some("false"), false), (Some("true"), true)] {
+            match value {
+                Some(value) => std::env::set_var(NAME, value),
+                None => std::env::remove_var(NAME),
+            }
+            assert_eq!(
+                Config::from_env().unwrap().membership_authority_enabled,
+                expected
+            );
         }
         std::env::set_var(NAME, "sometimes");
         let invalid = Config::from_env();

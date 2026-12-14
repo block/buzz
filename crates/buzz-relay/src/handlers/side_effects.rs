@@ -1772,6 +1772,11 @@ async fn store_group_members_event(
     state: &Arc<AppState>,
     member_snapshot: &mut buzz_db::channel::LockedMemberSnapshot,
 ) -> anyhow::Result<Option<buzz_core::StoredEvent>> {
+    // The relay never publishes the member list of a channel with a
+    // membership authority: only the authority's own list is the roster.
+    if member_snapshot.membership_authority.is_some() {
+        return Ok(None);
+    }
     let group_id = member_snapshot.channel_id().to_string();
     let tags = group_members_tags(
         &group_id,
@@ -3033,8 +3038,18 @@ async fn handle_create_group(
                 // Channel not found — shouldn't happen (ingest_event pre-created it),
                 // but fall back to creation to stay resilient. This path
                 // cannot store `admin_adds`, and a channel created without it
-                // would admit people the creator meant to keep out.
-                if admin_adds {
+                // would admit people the creator meant to keep out. The same
+                // goes for a membership authority: such a channel must never
+                // exist without its authority recorded.
+                if admin_adds
+                    || super::membership_authority::create_authority(
+                        event,
+                        state.config.membership_authority_enabled,
+                        channel_type,
+                    )
+                    .map_err(|e| anyhow::anyhow!(e))?
+                    .is_some()
+                {
                     anyhow::bail!("channel not found");
                 }
                 let ch = state
@@ -3089,17 +3104,22 @@ async fn handle_create_group(
         warn!(channel = %channel.id, error = %e, "NIP-29 group discovery emission failed");
     }
 
-    if let Err(e) = emit_membership_notification(
-        tenant,
-        state,
-        channel.id,
-        &actor_bytes,
-        &actor_bytes, // creator is both actor and target
-        KIND_MEMBER_ADDED_NOTIFICATION,
-    )
-    .await
-    {
-        warn!(channel = %channel.id, error = %e, "membership notification emission failed");
+    // A channel with a membership authority starts with no members, the
+    // creator included, so there is nobody to tell they were added.
+    let sealed = channel.membership_authority.is_some();
+    if !sealed {
+        if let Err(e) = emit_membership_notification(
+            tenant,
+            state,
+            channel.id,
+            &actor_bytes,
+            &actor_bytes, // creator is both actor and target
+            KIND_MEMBER_ADDED_NOTIFICATION,
+        )
+        .await
+        {
+            warn!(channel = %channel.id, error = %e, "membership notification emission failed");
+        }
     }
 
     // Ingest added these in the create's transaction; announce them as a
