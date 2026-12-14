@@ -802,8 +802,9 @@ async fn test_dm_discovery_events_emitted() {
                     let p = t.as_slice();
                     p.len() >= 2 && p[0] == "p" && p[1] == a_pubkey_hex
                 })
-                // Other tests' auto-joins can notify A about other channels
-                // on this shared relay; only the DM's notice counts.
+                // Other tests' auto-joins and the landing channel join can
+                // notify A about other channels on this shared relay; only
+                // the DM's notice counts.
                 && e.tags.iter().any(|t| {
                     let p = t.as_slice();
                     p.len() >= 2 && p[0] == "h" && p[1] == channel_id

@@ -207,6 +207,12 @@ impl AuthorizedOperator {
     pub(crate) fn to_hex(&self) -> String {
         self.0.to_hex()
     }
+
+    /// An operator that skipped request authentication, for handler tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(pubkey: nostr::PublicKey) -> Self {
+        Self(pubkey)
+    }
 }
 
 /// Shared deployment-global operator auth prelude. The canonical management
