@@ -70,8 +70,7 @@ pub(super) async fn handle(
             .start_stage_with_waiting(
                 lease,
                 row.id,
-                Some(json!({"reason":"awaiting_verified_buzz_cleanup",
-                    "coverage_gaps":report_coverage_gaps()})),
+                Some(json!({"reason":"awaiting_verified_buzz_cleanup"})),
             )
             .await?;
         return Ok(HandlerProgress::Waiting);
@@ -101,8 +100,7 @@ pub(super) async fn handle(
             .start_stage_with_waiting(
                 lease,
                 row.id,
-                Some(json!({"reason":"awaiting_verified_buzz_cleanup",
-                    "coverage_gaps":report_coverage_gaps()})),
+                Some(json!({"reason":"awaiting_verified_buzz_cleanup"})),
             )
             .await?;
         gate_result.clone()
@@ -121,23 +119,37 @@ fn matches_receipt(receipt: &Value, id: uuid::Uuid, target: &str) -> bool {
         && receipt["account_deleted"] == true
 }
 
-/// Print the tables automated cleanup does not fully cover, and return them
-/// for the stage's saved result. Shown in preview and before the operator
-/// verifies cleanup; it never blocks deletion.
-pub(super) fn report_coverage_gaps() -> Value {
-    let gaps = buzz_db::user_deletion::table_registry::coverage_gaps();
-    let tables: Vec<&str> = gaps["tables"]
+/// Print a stage's saved operator warning: the tables automated cleanup does
+/// not fully cover. It never blocks deletion.
+pub(super) fn print_warning(warning: &Value) {
+    let tables: Vec<&str> = warning["tables"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|gap| gap["table"].as_str())
         .collect();
     eprintln!(
-        "{} {}",
-        gaps["message"].as_str().unwrap_or_default(),
+        "Warning: {} {}",
+        warning["message"].as_str().unwrap_or_default(),
         tables.join(", ")
     );
-    gaps
+}
+
+/// Account deletion, and only account deletion, carries the coverage warning,
+/// and it outlives the stage's temporary waiting data.
+#[cfg(test)]
+pub(super) fn assert_saved_warning(history: &[buzz_db::entity_deletion::EntityStage]) {
+    for stage in history {
+        let expected = (stage.stage == "delete_account")
+            .then(buzz_db::user_deletion::table_registry::coverage_gaps);
+        assert_eq!(
+            stage.metadata_json.get("warning"),
+            expected.as_ref(),
+            "{}",
+            stage.stage
+        );
+    }
+    assert!(history.iter().any(|stage| stage.stage == "delete_account"));
 }
 
 #[cfg(test)]

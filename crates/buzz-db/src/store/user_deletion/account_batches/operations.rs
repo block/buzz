@@ -25,6 +25,7 @@ impl Operation {
             "pubkey_allowlist" | "relay_operators" => ("pubkey", "pubkey>decode($3->>'pubkey','hex')"),
             "personal_read_frontiers" => ("actor,channel_id,root_id", "(actor,channel_id,root_id)>(decode($3->>'actor','hex'),($3->>'channel_id')::uuid,decode($3->>'root_id','hex'))"),
             "personal_read_accounts" => ("actor", "actor>decode($3->>'actor','hex')"),
+            "rate_limit_violations" => ("id", "id>($3->>'id')::bigint"),
             // The only remaining operations have a text pubkey primary key.
             _ => ("pubkey", "pubkey>$3->>'pubkey'"),
         }
@@ -33,6 +34,7 @@ impl Operation {
 
 const ID_KEY: &str = "jsonb_build_object('id',id)";
 const ID_MATCH: &str = "id=($3->>'id')::uuid";
+const BIGINT_ID_MATCH: &str = "id=($3->>'id')::bigint";
 const BYTE_KEY: &str = "jsonb_build_object('pubkey',encode(pubkey,'hex'))";
 const BYTE_MATCH: &str = "pubkey=decode($3->>'pubkey','hex')";
 const TEXT_KEY: &str = "jsonb_build_object('pubkey',pubkey)";
@@ -96,6 +98,7 @@ macro_rules! personal_event_copy {
 // scope-lint: manual: fragments; OPERATIONS always run with scope_sql() = community_id=$1
 pub(super) const OPERATIONS: &[Operation] = &[
     delete("product_feedback", "submitter_pubkey=decode($2,'hex')", ID_KEY, ID_MATCH),
+    delete("rate_limit_violations", "pubkey=decode($2,'hex')", ID_KEY, BIGINT_ID_MATCH),
     delete("api_tokens", "owner_pubkey=decode($2,'hex')", ID_KEY, ID_MATCH),
     delete("relay_invites", "created_by=$2", ID_KEY, ID_MATCH),
     delete("channel_members", "pubkey=decode($2,'hex')", MEMBER_KEY, MEMBER_MATCH),
@@ -174,6 +177,7 @@ pub(super) const GLOBAL_OPERATIONS: &[Operation] = &[
         "jsonb_build_object('listener_pubkey',encode(listener_pubkey,'hex'),'target_pubkey',encode(target_pubkey,'hex'))",
         "listener_pubkey=decode($3->>'listener_pubkey','hex') AND target_pubkey=decode($3->>'target_pubkey','hex')"),
     delete("product_feedback", "submitter_pubkey=decode($2,'hex')", ID_KEY, ID_MATCH),
+    delete("rate_limit_violations", "pubkey=decode($2,'hex')", ID_KEY, BIGINT_ID_MATCH),
 ];
 
 #[cfg(test)]

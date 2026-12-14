@@ -75,6 +75,7 @@ use Stage::{GlobalCommand, PurgeAccount, PurgeContent, PurgeMedia, PurgeProfile}
 use Status::{Handled, Keep, NotUserData, Partial, Pending};
 
 /// Every relay table and what user deletion does with it, sorted by table name.
+#[rustfmt::skip]
 pub const TABLE_POLICIES: &[TableEntry] = &[
     t("_operator_global_tables", Keep, &[],
         "Migration-lint registry of operator-global table names and scoping reasons."),
@@ -83,9 +84,11 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
     t("archived_identities", Handled, &[PurgeAccount, PurgeProfile],
         "Account clears replaced_by; profile removes the user's archive rows."),
     t("artifact_heads", Pending, &[],
-        "Artifact events (kind 45010) are not deleted, so their heads stay."),
+        "Pending a product decision. Artifact events (kind 45010) are not deleted, so their \
+         heads stay. Either artifacts are shared work and stay, or they are the user's own \
+         and their events and heads are deleted together."),
     t("artifact_revisions", Pending, &[],
-        "Keyed by artifact event ID; follows the artifact kind 45010 gap."),
+        "Pending the artifact_heads decision; rows are keyed by artifact event ID."),
     t("audit_log", Keep, &[],
         "Hash-chained audit history. Media reads it to find the user's uploads."),
     t("backfill_audit", Keep, &[],
@@ -96,8 +99,9 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Content clears latest-message previews that point at deleted messages."),
     t("channel_members", Handled, &[PurgeAccount],
         "Delete the user's memberships; clear invited_by and removed_by on others."),
-    t("channels", Pending, &[],
-        "Channels survive; created_by, topic_set_by and purpose_set_by keep the user's key."),
+    t("channels", Keep, &[],
+        "Channels are shared and survive the user. created_by, topic_set_by and \
+         purpose_set_by keep the user's key as attribution on that surviving channel."),
     t("communities", Keep, &[],
         "Community records. Owned communities go through delete_owned_community."),
     t("community_auth_upgrades", Keep, &[],
@@ -128,16 +132,19 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Each stage deletes the mention rows of the events it deletes."),
     t("events", Partial, &[PurgeContent, PurgeAccount, PurgeProfile],
         "Each stage deletes the kinds event_kinds assigns it; kinds in NOT_DELETED stay."),
-    t("git_grants", Pending, &[],
-        "Grants owned by, given to, or revoked by the user or their agents stay."),
-    t("git_repo_names", Pending, &[],
-        "Repository names owned by the user stay."),
+    t("git_grants", Keep, &[],
+        "Rows copy repository grant events (kind 9062), which are kept with repository \
+         governance (kinds 9060-9062). Deleting rows here alone would leave them out of \
+         step with the events they copy."),
+    t("git_repo_names", Keep, &[],
+        "Repositories survive the user because other people use them; their names stay \
+         registered to the owner's key."),
     t("join_policy_acceptances", Handled, &[PurgeAccount],
         "Delete the user's policy acceptances."),
     t("media_backfill_requests", NotUserData, &[],
         "Media backfill job state."),
-    t("media_publications", Pending, &[],
-        "Per-community published file hashes; not changed by media cleanup."),
+    t("media_publications", NotUserData, &[],
+        "Marks a file hash as published in a community; it has no user column."),
     t("media_uploaders", Handled, &[PurgeMedia],
         "Delete the user's uploader rows once shared or stored files are handled."),
     t("moderation_actions", Keep, &[],
@@ -146,30 +153,34 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Moderation history (kind 1984 reports are stored here)."),
     t("nip_fi_command_replays", Keep, &[],
         "Replay protection for identity commands."),
-    t("nip_fi_disconnects", Pending, &[],
-        "Identity disconnect records naming the user stay."),
+    t("nip_fi_disconnects", Keep, &[],
+        "Identity-provider enforcement state with its own retention sweep; deleting it \
+         early could readmit an identity the provider disconnected."),
     t("nip_fi_profile_heads", Handled, &[PurgeProfile],
         "Delete the user's profile heads."),
     t("operator_listener_outbox", Handled, &[PurgeContent, PurgeAccount, PurgeProfile],
         "Each stage deletes queued listener deliveries for the events it deletes."),
     t("operator_listener_pubkeys", Partial, &[GlobalCommand],
         "Only the standalone global command deletes these; the workflow never runs it."),
-    t("outbox", Pending, &[],
-        "Delivery queue; its payloads may contain user data."),
+    t("outbox", Keep, &[],
+        "Short-lived job queue: rows are deleted when done or swept after they finish. \
+         Until then, moderation deliveries name the moderator and target."),
     t("parameterized_event_watermarks", Keep, &[],
         "Replay protection and deletion evidence."),
     t("personal_read_accounts", Handled, &[PurgeAccount],
         "Delete the user's read-state account row."),
     t("personal_read_frontiers", Handled, &[PurgeAccount],
         "Delete the user's read-state frontiers."),
-    t("product_feedback", Handled, &[PurgeAccount, GlobalCommand],
-        "Account deletes the user's feedback in each community; the global command deletes the rest."),
+    t("product_feedback", Partial, &[PurgeAccount, GlobalCommand],
+        "Account deletes the user's feedback in each community. Rows with no community \
+         need the global command, which the workflow never runs."),
     t("pubkey_allowlist", Handled, &[PurgeAccount],
         "Delete the user's allowlist row; clear added_by on others."),
     t("push_gateway_challenges", NotUserData, &[],
         "Short-lived device attestation challenges."),
     t("push_gateway_delegations", Pending, &[],
-        "Device delegations; device ownership is not attributed to users yet."),
+        "Pending a device-ownership design: delegations are keyed by installation and \
+         relay, not by user."),
     t("push_gateway_delivery_auth_replays", NotUserData, &[],
         "Push delivery replay protection."),
     t("push_gateway_delivery_request_replays", NotUserData, &[],
@@ -177,21 +188,24 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
     t("push_gateway_endpoint_quotas", NotUserData, &[],
         "Push endpoint rate quotas."),
     t("push_gateway_installations", Pending, &[],
-        "Device installations; device ownership is not attributed to users yet."),
+        "Pending a device-ownership design: no column links an installation to a user, \
+         and one device can serve several accounts."),
     t("push_leases", Handled, &[PurgeContent],
         "Delete push leases the user authored."),
     t("push_match_queue", Handled, &[PurgeContent, PurgeAccount, PurgeProfile],
         "Each stage deletes queued push matches for the events it deletes."),
     t("push_wake_outbox", Handled, &[PurgeContent, PurgeAccount, PurgeProfile],
         "Each stage deletes queued push wakes for the events it deletes."),
-    t("rate_limit_violations", Pending, &[],
-        "Rate-limit violation records for the user stay."),
+    t("rate_limit_violations", Partial, &[PurgeAccount, GlobalCommand],
+        "Account deletes the user's violations in each community. Rows with no community \
+         need the global command, which the workflow never runs."),
     t("reactions", Handled, &[PurgeContent, PurgeProfile],
         "Content deletes the user's reactions; profile deletes reactions on profile events."),
     t("relay_admin_actions", Keep, &[],
         "Moderation and enforcement history."),
-    t("relay_admin_outbox", NotUserData, &[],
-        "Admin task queue."),
+    t("relay_admin_outbox", Keep, &[],
+        "Legacy moderation delivery queue, no longer written and dropped with the table. \
+         Payloads name the moderator and target, as the kept relay_admin_actions do."),
     t("relay_invites", Handled, &[PurgeAccount],
         "Delete invites the user created."),
     t("relay_members", Handled, &[PurgeAccount],
@@ -254,35 +268,31 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    /// Table names declared by `CREATE TABLE` in `schema/tables/public/`.
-    fn schema_tables() -> BTreeSet<String> {
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/tables/public");
+    /// Table names in a `schema/tables/public` directory. The migration lint
+    /// requires each `<table>.sql` there to create exactly that table, so the
+    /// file names are the table names however the SQL is spelled.
+    fn schema_tables_in(dir: &std::path::Path) -> BTreeSet<String> {
         let mut tables = BTreeSet::new();
-        for file in std::fs::read_dir(&dir).unwrap() {
+        for file in std::fs::read_dir(dir).unwrap() {
             let path = file.unwrap().path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("sql") {
-                continue;
-            }
-            let sql = std::fs::read_to_string(&path).unwrap();
-            for line in sql.lines() {
-                let Some(rest) = line.trim_start().strip_prefix("CREATE TABLE ") else {
-                    continue;
-                };
-                let rest = rest.trim_start_matches("IF NOT EXISTS ");
-                let name = rest
-                    .split(|c: char| c.is_whitespace() || c == '(')
-                    .next()
-                    .unwrap();
-                let name = name.trim_start_matches("public.").trim_matches('"');
-                assert!(
-                    tables.insert(name.to_owned()),
-                    "table {name} is declared twice in schema/tables/public"
-                );
+            if path.extension().and_then(|ext| ext.to_str()) == Some("sql") {
+                let name = path.file_stem().and_then(|stem| stem.to_str()).unwrap();
+                tables.insert(name.to_owned());
             }
         }
         assert!(!tables.is_empty(), "no tables found in {}", dir.display());
         tables
+    }
+
+    fn schema_tables() -> BTreeSet<String> {
+        schema_tables_in(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/tables/public"),
+        )
+    }
+
+    /// Schema tables with no `TABLE_POLICIES` entry.
+    fn missing_entries(schema: &BTreeSet<String>) -> Vec<String> {
+        schema.difference(&registry_tables()).cloned().collect()
     }
 
     fn registry_tables() -> BTreeSet<String> {
@@ -301,7 +311,7 @@ mod tests {
     fn every_schema_table_has_one_entry() {
         let schema = schema_tables();
         let registry = registry_tables();
-        let missing: Vec<_> = schema.difference(&registry).collect();
+        let missing = missing_entries(&schema);
         assert!(
             missing.is_empty(),
             "tables {missing:?} have no user-deletion entry; add each to TABLE_POLICIES in \
@@ -312,6 +322,28 @@ mod tests {
             stale.is_empty(),
             "TABLE_POLICIES lists {stale:?}, which are not in schema/tables/public; remove them"
         );
+    }
+
+    /// A new table file is caught however its `CREATE TABLE` is laid out.
+    #[test]
+    fn a_table_without_an_entry_is_missing_whatever_its_sql_layout() {
+        for (case, sql) in [
+            ("one_line", "CREATE TABLE saved_prompts (id bigint);\n"),
+            ("line_break", "CREATE\nTABLE saved_prompts (id bigint);\n"),
+        ] {
+            let dir = std::env::temp_dir()
+                .join(format!("buzz-table-registry-{}-{case}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("api_tokens.sql"),
+                "CREATE TABLE api_tokens (id bigint);\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("saved_prompts.sql"), sql).unwrap();
+            let missing = missing_entries(&schema_tables_in(&dir));
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(missing, ["saved_prompts"], "{case}");
+        }
     }
 
     #[test]
@@ -392,7 +424,8 @@ mod tests {
             .map(|gap| gap["table"].as_str().unwrap())
             .collect();
         assert!(tables.contains(&"events"));
-        assert!(tables.contains(&"channels"));
+        assert!(tables.contains(&"artifact_heads"));
+        assert!(!tables.contains(&"channels"));
         assert!(!tables.contains(&"api_tokens"));
         assert!(!tables.contains(&"audit_log"));
         assert_eq!(gaps["message"], COVERAGE_GAPS_MESSAGE);

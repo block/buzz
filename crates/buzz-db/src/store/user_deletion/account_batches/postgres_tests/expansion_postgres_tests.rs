@@ -20,9 +20,14 @@ async fn snapshot(pool: &PgPool, tables: &[&str]) -> Value {
     result.into()
 }
 
-async fn seed_feedback(f: &Fixture) {
+async fn seed_global_rows(f: &Fixture) {
     sqlx::query("INSERT INTO product_feedback(community_id,event_id,submitter_pubkey,body,tags,event_created_at)
         SELECT community,decode(md5(pubkey||COALESCE(community::text,'global'))||md5(pubkey||COALESCE(community::text,'global')),'hex'),decode(pubkey,'hex'),'private feedback','[[\"detail\",\"private\"]]',now()
+        FROM (VALUES ($1::uuid),($2::uuid),(NULL::uuid)) c(community)
+        CROSS JOIN (VALUES ($3::text),($4::text)) p(pubkey)")
+        .bind(f.options.community).bind(f.other).bind(TARGET).bind(OTHER_KEY).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO rate_limit_violations(community_id,pubkey,limit_type,limit_value,actual_value,action_taken)
+        SELECT community,decode(pubkey,'hex'),'events_per_minute',60,61,'rejected'
         FROM (VALUES ($1::uuid),($2::uuid),(NULL::uuid)) c(community)
         CROSS JOIN (VALUES ($3::text),($4::text)) p(pubkey)")
         .bind(f.options.community).bind(f.other).bind(TARGET).bind(OTHER_KEY).execute(&f.pool).await.unwrap();
@@ -32,7 +37,7 @@ async fn seed_feedback(f: &Fixture) {
 #[ignore = "requires Postgres"]
 async fn global_roles_listeners_feedback_preview_audit_cap_and_retry() {
     let f = Fixture::new().await;
-    seed_feedback(&f).await;
+    seed_global_rows(&f).await;
     sqlx::query("INSERT INTO relay_operators(pubkey,role,added_by) VALUES (decode($1,'hex'),'operator',decode($2,'hex')),(decode($2,'hex'),'operator',decode($1,'hex'))")
         .bind(TARGET).bind(ACTOR).execute(&f.pool).await.unwrap();
     sqlx::query("INSERT INTO operator_listener_pubkeys(listener_pubkey,target_pubkey) SELECT decode(l,'hex'),decode(t,'hex') FROM (VALUES ($1::text,$2::text),($2,$1),($2,$2)) v(l,t)")
@@ -42,6 +47,7 @@ async fn global_roles_listeners_feedback_preview_audit_cap_and_retry() {
         "relay_operator_audit",
         "operator_listener_pubkeys",
         "product_feedback",
+        "rate_limit_violations",
     ];
     let before = snapshot(&f.pool, &tables).await;
     let mut options = GlobalAccountBatchOptions {
@@ -55,7 +61,9 @@ async fn global_roles_listeners_feedback_preview_audit_cap_and_retry() {
         .run_global_account_batches(&options, ExecutionMode::ReadOnly, &mut Vec::new())
         .await
         .unwrap();
-    assert_eq!(preview.items, 6); // role, both listener directions, feedback in both communities and NULL
+    // Role, both listener directions, and feedback and violations in both
+    // communities and NULL.
+    assert_eq!(preview.items, 9);
     assert_eq!(snapshot(&f.pool, &tables).await, before);
     options.max_items = 1;
     let first = store
@@ -85,13 +93,14 @@ async fn global_roles_listeners_feedback_preview_audit_cap_and_retry() {
             .await
             .unwrap()
             .items,
-        5
+        8
     );
     let after = snapshot(&f.pool, &tables).await;
     for table in [
         "relay_operators",
         "operator_listener_pubkeys",
         "product_feedback",
+        "rate_limit_violations",
     ] {
         let expected: Vec<_> = before[table]
             .as_array()
@@ -103,6 +112,7 @@ async fn global_roles_listeners_feedback_preview_audit_cap_and_retry() {
                     row["listener_pubkey"] != format!("\\x{TARGET}")
                         && row["target_pubkey"] != format!("\\x{TARGET}")
                 }
+                "rate_limit_violations" => row["pubkey"] != format!("\\x{TARGET}"),
                 _ => row["submitter_pubkey"] != format!("\\x{TARGET}"),
             })
             .cloned()
@@ -128,7 +138,7 @@ async fn global_roles_listeners_feedback_preview_audit_cap_and_retry() {
 #[ignore = "requires Postgres"]
 async fn global_last_operator_rolls_back_before_other_cleanup() {
     let f = Fixture::new().await;
-    seed_feedback(&f).await;
+    seed_global_rows(&f).await;
     sqlx::query("INSERT INTO relay_operators(pubkey,role,added_by) VALUES (decode($1,'hex'),'operator',decode($1,'hex'))").bind(TARGET).execute(&f.pool).await.unwrap();
     let tables = [
         "relay_operators",
@@ -157,7 +167,7 @@ async fn global_last_operator_rolls_back_before_other_cleanup() {
 #[ignore = "requires Postgres"]
 async fn personal_events_revisions_copies_and_community_feedback_are_removed() {
     let f = Fixture::new().await;
-    seed_feedback(&f).await;
+    seed_global_rows(&f).await;
     // Every personal kind, plus content/profile/shared-list exclusions. Both live
     // and soft-deleted versions, identical IDs across communities, another author.
     sqlx::query("INSERT INTO events(community_id,id,pubkey,kind,created_at,content,tags,sig,deleted_at,d_tag)
@@ -180,6 +190,7 @@ async fn personal_events_revisions_copies_and_community_feedback_are_removed() {
         "push_match_queue",
         "operator_listener_outbox",
         "product_feedback",
+        "rate_limit_violations",
         "parameterized_event_watermarks",
     ];
     let before = snapshot(&f.pool, &tables).await;
@@ -212,6 +223,8 @@ async fn personal_events_revisions_copies_and_community_feedback_are_removed() {
                 let in_community = r["community_id"] == f.options.community.to_string();
                 if table == "product_feedback" {
                     !(in_community && r["submitter_pubkey"] == format!("\\x{TARGET}"))
+                } else if table == "rate_limit_violations" {
+                    !(in_community && r["pubkey"] == format!("\\x{TARGET}"))
                 } else if table == "parameterized_event_watermarks" {
                     true
                 } else {
@@ -390,7 +403,7 @@ async fn scope_refreshes_ownership_on_retry_and_covers_former_communities() {
 #[ignore = "requires Postgres"]
 async fn frozen_scope_rejects_owned_community_before_global_mutation() {
     let f = Fixture::new().await;
-    seed_feedback(&f).await;
+    seed_global_rows(&f).await;
     sqlx::query("UPDATE relay_members SET role='owner' WHERE community_id=$1 AND pubkey=$2")
         .bind(f.other)
         .bind(TARGET)
