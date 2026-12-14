@@ -101,7 +101,7 @@ pub(super) async fn dependencies(conn: &mut PgConnection, scope: &Scope) -> Resu
     // Static fragments only. These checks also run immediately before final user removal.
     for (table, selector) in [
         ("api_tokens","owner_pubkey=ANY($2::bytea[])"),
-        ("channel_members","pubkey=ANY($2::bytea[])"),
+        ("channel_members",account_memberships!("pubkey=ANY($2::bytea[])")),
         ("relay_members","pubkey=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k)"),
         ("archived_identities","NOT(pubkey=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k)) AND (actor=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k) OR replaced_by=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k))"),
     ] {

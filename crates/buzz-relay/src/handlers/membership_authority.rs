@@ -19,6 +19,15 @@ pub(crate) const CREATE_WITH_MEMBERS: &str = "a channel with a membership author
 /// Refusal for a kind:9002 that carries `membership_authority`.
 pub(crate) const AUTHORITY_IMMUTABLE: &str = "a channel's membership authority can't be changed";
 
+/// The `restricted:` rejection for kind:9000, 9001, 9021 and 9022 on a channel
+/// with a membership authority.
+pub(crate) fn membership_set_by_authority() -> String {
+    format!(
+        "restricted: {}",
+        buzz_core::membership_authority::MEMBERSHIP_SET_BY_AUTHORITY
+    )
+}
+
 /// The authority a kind:9007 names, if the relay honors it.
 ///
 /// With `enabled` false the tag is ignored, so the create is an ordinary one

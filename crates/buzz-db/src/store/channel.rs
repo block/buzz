@@ -984,6 +984,7 @@ pub async fn list_auto_join_channels(
         FROM channels
         WHERE community_id = $1 AND auto_join AND NOT admin_adds AND channel_type = 'stream'
           AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL
+          AND membership_authority IS NULL
         ORDER BY created_at ASC
         "#,
     )
@@ -1001,7 +1002,10 @@ pub async fn list_auto_join_channels(
 /// membership lock: [`crate::channel_members::put_first_member`] decides
 /// again under it. Runs on every admitted AUTH to a community that does not
 /// require relay membership; `idx_channels_auto_join` (migration 20261209192103) serves
-/// the outer scan, so keep its predicate and this `WHERE` in step.
+/// the outer scan, so keep its predicate and this `WHERE` in step. The
+/// `membership_authority IS NULL` filter is a residual one: the relay never
+/// joins anyone into a channel with a membership authority, and such a
+/// channel cannot have `auto_join` on, so the index needs no new predicate.
 pub async fn list_never_joined_auto_join_channels(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1019,6 +1023,7 @@ pub async fn list_never_joined_auto_join_channels(
         WHERE c.community_id = $1 AND c.auto_join AND NOT c.admin_adds
           AND c.channel_type = 'stream'
           AND c.visibility = 'open' AND c.archived_at IS NULL AND c.deleted_at IS NULL
+          AND c.membership_authority IS NULL
           AND NOT EXISTS (
               SELECT 1 FROM channel_members m
               WHERE m.community_id = c.community_id AND m.channel_id = c.id

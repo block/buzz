@@ -7,8 +7,13 @@
 //! sealed channel to prove a removal is refused, it inserts the row directly.
 
 use crate::channel::{ChannelCreate, ChannelUpdate, NewChannel};
+use crate::channel_members::{MemberPut, MemberPutEventWrite, SoloMemberRoleChange};
+use crate::relay_admin_actions::{
+    acquire_action_lease, begin_enforcing, claim_report, execute_kick_with_marker, ClaimResult,
+    KickWithMarkerResult, LeaseResult,
+};
 use crate::{Db, DbError, Scope};
-use buzz_core::channel::{ChannelType, ChannelVisibility};
+use buzz_core::channel::{ChannelType, ChannelVisibility, MemberRole};
 use buzz_core::CommunityId;
 use nostr::Keys;
 use sqlx::PgPool;
@@ -103,6 +108,46 @@ impl Fixture {
         .fetch_all(&self.pool)
         .await
         .expect("read members")
+    }
+
+    /// Writes an active member row straight into the table, so a test can
+    /// prove a removal is refused on a channel no writer would have filled.
+    async fn plant_member(&self, channel: Uuid, pubkey: &[u8], role: &str) {
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+             VALUES ($1, $2, $3, $4::member_role)",
+        )
+        .bind(self.community.as_uuid())
+        .bind(channel)
+        .bind(pubkey)
+        .bind(role)
+        .execute(&self.pool)
+        .await
+        .expect("plant member");
+    }
+
+    /// A signed event of `kind` tagged for `channel`, by a fresh author.
+    fn command(kind: u16, channel: Uuid, author: &Keys) -> nostr::Event {
+        nostr::EventBuilder::new(nostr::Kind::Custom(kind), "")
+            .tags([nostr::Tag::parse(["h", &channel.to_string()]).expect("h tag")])
+            .sign_with_keys(author)
+            .expect("sign command")
+    }
+
+    /// Makes a sealed channel and marks it open, so only the authority rule
+    /// (not privacy or a role check) can be what refuses a writer.
+    async fn open_sealed(&self) -> Uuid {
+        let channel = self
+            .create(ChannelType::Stream, Some(&Self::key()), &[])
+            .await
+            .expect("create sealed channel");
+        sqlx::query("UPDATE channels SET visibility = 'open' WHERE community_id = $1 AND id = $2")
+            .bind(self.community.as_uuid())
+            .bind(channel)
+            .execute(&self.pool)
+            .await
+            .expect("open channel");
+        channel
     }
 }
 
@@ -260,4 +305,303 @@ async fn the_settings_writer_refuses_auto_join_on_an_authority_channel() {
         .await
         .expect("an ordinary open stream can be a default channel");
     assert!(open.auto_join);
+}
+
+fn assert_refused<T: std::fmt::Debug>(what: &str, result: crate::Result<T>) {
+    assert!(
+        matches!(&result, Err(DbError::AccessDenied(m)) if m == buzz_core::membership_authority::MEMBERSHIP_SET_BY_AUTHORITY),
+        "{what}: {result:?}"
+    );
+}
+
+/// No writer adds a member to a channel with an authority, and each writes
+/// nothing: not the plain add, the role-deciding put, the first-join, the
+/// kind:9000 path, or the transaction-level auto-membership insert.
+/// Mutation: drop the guard from `put_members_on` or from
+/// `insert_auto_membership` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn no_writer_adds_a_member_to_an_authority_channel() {
+    let f = Fixture::new().await;
+    let sealed = f.open_sealed().await;
+    let scope = || Scope::Channel(f.community, sealed);
+    let person = Fixture::key();
+    let actor = Fixture::key();
+
+    assert_refused(
+        "add_member",
+        f.db.add_member(scope(), &person, MemberRole::Member, Some(&actor))
+            .await,
+    );
+    assert_refused(
+        "put_member",
+        f.db.put_member(scope(), &person, None, Some(&actor)).await,
+    );
+    assert_refused(
+        "put_first_member",
+        f.db.put_first_member(scope(), &person).await,
+    );
+
+    let author = Keys::generate();
+    let event = Fixture::command(9000, sealed, &author);
+    let targets = [MemberPut {
+        pubkey: &person,
+        requested: None,
+    }];
+    match f
+        .db
+        .put_members_with_event(scope(), &event, &targets, None)
+        .await
+        .expect("the write returns per-target refusals")
+    {
+        MemberPutEventWrite::Refused(errors) => {
+            assert_eq!(errors.len(), 1);
+            assert_refused::<()>(
+                "put_members_with_event",
+                Err(errors.into_iter().next().unwrap()),
+            );
+        }
+        _ => panic!("a kind:9000 for a sealed channel must be refused and not stored"),
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE id = $1")
+        .bind(event.id.as_bytes().as_slice())
+        .fetch_one(&f.pool)
+        .await
+        .expect("count events");
+    assert_eq!(stored, 0, "the refused command is not stored");
+
+    let mut tx = crate::begin_community_write_transaction(
+        &f.pool,
+        f.community,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .expect("begin");
+    let mut locks =
+        crate::channel_members::lock_channel_memberships_in_transaction(&mut tx, &[sealed])
+            .await
+            .expect("lock");
+    assert_refused(
+        "insert_auto_membership",
+        locks.insert_auto_membership(sealed, &person, &actor).await,
+    );
+    drop(locks);
+    tx.rollback().await.expect("rollback");
+
+    assert!(f.active_members(sealed).await.is_empty());
+}
+
+/// No writer removes a member from a channel with an authority, however the
+/// row got there: a self-leave, an admin removal, the kind:9001 path, the
+/// deployment kick, and the Solo role change all leave it in place.
+/// Mutation: drop the guard from `remove_member_on`, `deploy_kick_member`, or
+/// the Solo check in `change_solo_member_role_with_event` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn no_writer_removes_a_member_from_an_authority_channel() {
+    let f = Fixture::new().await;
+    let sealed = f.open_sealed().await;
+    let scope = || Scope::Channel(f.community, sealed);
+    let owner = Keys::generate();
+    let person = Keys::generate();
+    let (owner_bytes, person_bytes) = (
+        owner.public_key().to_bytes().to_vec(),
+        person.public_key().to_bytes().to_vec(),
+    );
+    f.plant_member(sealed, &owner_bytes, "owner").await;
+    f.plant_member(sealed, &person_bytes, "member").await;
+    let before = f.active_members(sealed).await;
+    assert_eq!(before.len(), 2);
+
+    assert_refused(
+        "self leave",
+        f.db.remove_member(scope(), &person_bytes, &person_bytes)
+            .await,
+    );
+    assert_refused(
+        "owner removes",
+        f.db.remove_member(scope(), &person_bytes, &owner_bytes)
+            .await,
+    );
+    assert_refused(
+        "remove_member_with_event",
+        f.db.remove_member_with_event(
+            scope(),
+            &person_bytes,
+            &Fixture::command(9001, sealed, &owner),
+            None,
+        )
+        .await,
+    );
+    assert_refused(
+        "deploy_kick_member",
+        f.db.deploy_kick_member(scope(), &person_bytes, &owner_bytes)
+            .await,
+    );
+
+    // A Solo label does not make a channel a Solo chat once it has an
+    // authority: the role change would otherwise be a roster write.
+    sqlx::query(
+        "UPDATE channels SET visibility = 'private', labels = ARRAY['buzz.solo'] \
+         WHERE community_id = $1 AND id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(sealed)
+    .execute(&f.pool)
+    .await
+    .expect("label channel");
+    let relay = Keys::generate();
+    let result =
+        f.db.change_solo_member_role_with_event(
+            scope(),
+            SoloMemberRoleChange {
+                target: person.public_key(),
+                expected_role: MemberRole::Member,
+                role: MemberRole::Guest,
+            },
+            &Fixture::command(9002, sealed, &owner),
+            &relay,
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(DbError::AccessDenied(m)) if m == "channel is not a Solo chat"),
+        "{:?}",
+        result.map(|_| ())
+    );
+
+    assert_eq!(f.active_members(sealed).await, before);
+}
+
+/// A moderation kick on a channel with an authority fails and is neither
+/// marked done nor turned into anything else: the member stays, and the
+/// action keeps no step marker.
+/// Mutation: drop the guard from `execute_kick_with_marker` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_moderation_kick_fails_on_an_authority_channel() {
+    let f = Fixture::new().await;
+    let sealed = f.open_sealed().await;
+    let operator = Fixture::key();
+    let target = Fixture::key();
+    f.plant_member(sealed, &target, "member").await;
+
+    let report_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, \
+         target_kind, target_pubkey, channel_id, report_type) \
+         VALUES ($1, $2, $3, 'pubkey', $4, $5, 'harassment') RETURNING id",
+    )
+    .bind(f.community.as_uuid())
+    .bind(Uuid::new_v4().as_bytes().repeat(2))
+    .bind(Fixture::key())
+    .bind(&target)
+    .bind(sealed)
+    .fetch_one(&f.pool)
+    .await
+    .expect("insert report");
+    let action = match claim_report(
+        &f.pool,
+        f.community,
+        report_id,
+        Uuid::new_v4(),
+        &operator,
+        "operator",
+        "kick",
+        None,
+        None,
+        "resolve:kick",
+        "relay_operator",
+        Some(&target),
+        None,
+        Some(sealed),
+    )
+    .await
+    .expect("claim")
+    {
+        ClaimResult::Claimed(action) => action.id,
+        other => panic!("expected Claimed, got {other:?}"),
+    };
+    begin_enforcing(&f.pool, action).await.expect("enforcing");
+    let lease = match acquire_action_lease(
+        &f.pool,
+        action,
+        chrono::Utc::now() + chrono::Duration::seconds(60),
+    )
+    .await
+    .expect("lease")
+    {
+        LeaseResult::Acquired(token) => token,
+        other => panic!("expected Acquired, got {other:?}"),
+    };
+
+    let result: crate::Result<KickWithMarkerResult> = execute_kick_with_marker(
+        &f.pool,
+        action,
+        lease,
+        f.community,
+        sealed,
+        &target,
+        &operator,
+    )
+    .await;
+    assert_refused("execute_kick_with_marker", result.map(|_| ()));
+    assert_eq!(f.active_members(sealed).await, vec![target.clone()]);
+    let marker: Option<String> =
+        sqlx::query_scalar("SELECT step_marker FROM relay_admin_actions WHERE id = $1")
+            .bind(action)
+            .fetch_one(&f.pool)
+            .await
+            .expect("read marker");
+    assert_eq!(marker, None);
+}
+
+/// The relay never joins anyone into a channel with an authority on its own:
+/// neither default-channel list returns one, even if its `auto_join` flag is
+/// set by hand.
+/// Mutation: drop `membership_authority IS NULL` from either list → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn auto_join_lists_leave_out_an_authority_channel() {
+    let f = Fixture::new().await;
+    let sealed = f.open_sealed().await;
+    sqlx::query("UPDATE channels SET auto_join = true WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(sealed)
+        .execute(&f.pool)
+        .await
+        .expect("force auto_join");
+    let ordinary =
+        f.db.create_channel(
+            Scope::Home(f.community),
+            &format!("default-{}", Uuid::new_v4().simple()),
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &Fixture::key(),
+            None,
+        )
+        .await
+        .expect("create ordinary channel")
+        .id;
+    sqlx::query("UPDATE channels SET auto_join = true WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(ordinary)
+        .execute(&f.pool)
+        .await
+        .expect("set auto_join");
+
+    let listed: Vec<Uuid> =
+        f.db.list_auto_join_channels(Scope::Home(f.community))
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|channel| channel.id)
+            .collect();
+    assert_eq!(listed, vec![ordinary]);
+
+    let newcomer = Keys::generate().public_key();
+    let never_joined =
+        f.db.list_never_joined_auto_join_channels(Scope::User(f.community, newcomer))
+            .await
+            .expect("list never joined");
+    assert_eq!(never_joined, vec![ordinary]);
 }
