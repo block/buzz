@@ -1833,6 +1833,9 @@ pub struct AppState {
     /// Per-uploader sliding-window rate limiter for media upload starts.
     /// Key: (community_id, uploader pubkey bytes). Value: (count, window_start).
     pub media_upload_rate_limiter: Arc<ScopedRateLimiter>,
+    /// Background shadow media-read evaluations this relay runs at once.
+    /// A read that finds none free skips its evaluation (`reason="skipped"`).
+    pub media_shadow_permits: Arc<tokio::sync::Semaphore>,
     /// Per-claimer fixed-window rate limiter for invite claim attempts
     /// (`POST /api/invites/claim`). Entries expire after the claim window and
     /// the cache has a hard capacity because pre-membership callers can cheaply
@@ -2184,6 +2187,9 @@ impl AppState {
             admission_rate_limiter,
             observer_rate_limiter: Arc::new(DashMap::new()),
             media_upload_rate_limiter: Arc::new(DashMap::new()),
+            media_shadow_permits: Arc::new(tokio::sync::Semaphore::new(
+                crate::api::media_access::SHADOW_EVALUATIONS,
+            )),
             invite_claim_rate_limiter: Arc::new(
                 moka::sync::Cache::builder()
                     .max_capacity(crate::api::invites::CLAIM_RATE_CACHE_CAPACITY)
