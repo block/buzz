@@ -161,3 +161,54 @@ async fn an_authority_channel_refuses_initial_members_and_short_keys() {
         .await;
     assert!(matches!(result, Err(DbError::InvalidData(_))), "{result:?}");
 }
+
+/// The relay signs no member list for a channel with an authority: a locked
+/// snapshot refuses to store one, though the same replacement on an ordinary
+/// channel is stored.
+/// Mutation: drop the authority check from `replace_member_event` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_relay_cannot_store_its_own_member_list_for_an_authority_channel() {
+    let f = Fixture::new().await;
+    let relay = Keys::generate();
+    let authority = Fixture::key();
+    let sealed = f
+        .create(ChannelType::Stream, Some(&authority), &[])
+        .await
+        .expect("create sealed channel");
+    let ordinary = f
+        .create(ChannelType::Stream, None, &[])
+        .await
+        .expect("create ordinary channel");
+
+    for (channel, stored) in [(sealed, false), (ordinary, true)] {
+        let mut snapshot =
+            f.db.lock_member_snapshot(
+                Scope::Channel(f.community, channel),
+                &relay.public_key().to_bytes(),
+            )
+            .await
+            .expect("lock snapshot");
+        let tags = crate::channel::group_members_tags(
+            &channel.to_string(),
+            snapshot.identity.as_ref(),
+            &snapshot.members,
+        )
+        .expect("roster tags");
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(39002), "")
+            .tags(tags)
+            .sign_with_keys(&relay)
+            .expect("sign roster");
+        let result = snapshot.replace_member_event(&event).await;
+        if stored {
+            assert!(result.expect("ordinary roster stored").1);
+        } else {
+            assert!(
+                matches!(result, Err(DbError::AccessDenied(_))),
+                "{:?}",
+                result.map(|_| ())
+            );
+        }
+        snapshot.release().await.expect("release");
+    }
+}

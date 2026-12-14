@@ -94,6 +94,7 @@ Read once at startup.
 | `BUZZ_MEDIA_READ_MODE` | `off` | Media read authorization mode. |
 | `BUZZ_GROUPS_ENABLED` | `true` | Enable groups. |
 | `BUZZ_MENTIONABLE_GROUPS` | `false` | Let messages mention mentionable groups. Turn on only after a Stable desktop with group mentions has shipped: an older Stable desktop's Retry can resend a group mention under a stale label. |
+| `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED` | `false` | Let new channels name a membership authority (NIP-MA). |
 | `BUZZ_AUDIT_ENABLED` | `true` | Write the audit log. |
 | `BUZZ_WORKFLOW_AGENT_MENTIONS` | `any` | Which agents a workflow may mention. |
 

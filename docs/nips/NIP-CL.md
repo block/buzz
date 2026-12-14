@@ -41,6 +41,10 @@ tags in this order, before any other `t` or `P` tag:
 
 kind:39000 also carries `["created_at", <unix seconds>]`.
 
+A relay that supports NIP-MA also puts `["community", <community UUID>]` on every channel's
+kind:39000, in [NIP-GG](NIP-GG.md)'s `community` tag format. Readers that match
+the tags they know ignore it.
+
 Example kind:39000 (signing fields and unrelated tags omitted):
 
 ```json
