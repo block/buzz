@@ -12,7 +12,7 @@ use crate::{CommunityTx, Db, Result};
 
 #[path = "git_visibility_trace.rs"]
 pub(crate) mod trace;
-pub use trace::TraceSeam;
+pub use trace::{set_enabled as set_trace_enabled, TraceSeam};
 
 /// The persisted NIP-34 kinds that can expose repository metadata.
 const NIP34_KINDS: [i32; 10] = {

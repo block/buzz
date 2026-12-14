@@ -1,6 +1,6 @@
 //! Opt-in projections of repository audience decisions for conformance replay.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use buzz_conformance::{
     discussion::{DeliveryPath, DiscussionAction, DiscussionStep, DISCUSSION_SCHEMA_VERSION},
@@ -16,10 +16,15 @@ use crate::{CommunityId, CommunityTx, Result};
 const TRACE_TARGET: &str = "buzz_discussion_audience";
 const PAGE_DENIAL_LIMIT: usize = 1024;
 
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Configure process-wide audience tracing at startup, before serving reads.
+pub fn set_enabled(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Relaxed);
+}
+
 pub(crate) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var("BUZZ_TRACE_DISCUSSION_AUDIENCE").as_deref() == Ok("true"))
+    ENABLED.load(Ordering::Relaxed)
         && tracing::enabled!(target: TRACE_TARGET, tracing::Level::TRACE)
 }
 

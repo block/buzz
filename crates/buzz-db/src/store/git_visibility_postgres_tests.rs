@@ -258,7 +258,7 @@ async fn deleted_binding_replays(released: bool) {
     use buzz_conformance::discussion::{check_discussion_trace, Coverage, DiscussionStep};
     use tracing_subscriber::prelude::*;
 
-    std::env::set_var("BUZZ_TRACE_DISCUSSION_AUDIENCE", "true");
+    trace::set_enabled(true);
     let records = TraceRecords::default();
     let _trace =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
@@ -437,7 +437,7 @@ async fn deleted_binding_replays(released: bool) {
 async fn deleting_a_stale_tagged_channel_keeps_the_pinned_binding() {
     use tracing_subscriber::prelude::*;
 
-    std::env::set_var("BUZZ_TRACE_DISCUSSION_AUDIENCE", "true");
+    trace::set_enabled(true);
     let records = TraceRecords::default();
     let _trace =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
@@ -533,7 +533,7 @@ async fn a_writer_role_change_traces_read_membership() {
     use buzz_core::channel::MemberRole;
     use tracing_subscriber::prelude::*;
 
-    std::env::set_var("BUZZ_TRACE_DISCUSSION_AUDIENCE", "true");
+    trace::set_enabled(true);
     let records = TraceRecords::default();
     let _trace =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
