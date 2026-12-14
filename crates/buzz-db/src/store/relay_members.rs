@@ -540,8 +540,14 @@ pub enum GrantResult {
     NotFound,
     /// The member's role is not one the actor may change grants for.
     RoleNotAllowed,
-    /// The actor has no grant authority, or is banned in the community.
+    /// The actor has no grant authority.
     ActorNotAllowed,
+    /// The actor is banned in the community.
+    ActorBanned {
+        /// Whether the actor's own row bans it; false when only its agent
+        /// owner's row does.
+        own_banned: bool,
+    },
 }
 
 /// The member roles whose grants a member with `actor_role` may change: an
@@ -604,12 +610,13 @@ pub async fn set_relay_member_grant(
     }
     let actor_pubkey = hex::decode(actor)
         .map_err(|_| DbError::InvalidData("invalid grant actor pubkey".to_string()))?;
-    if crate::moderation::restriction_state_on(tx.conn(), community, &actor_pubkey)
-        .await?
-        .banned
-    {
-        return commit_membership_write(tx, GrantResult::ActorNotAllowed, false, relay_keypair)
-            .await;
+    let restriction =
+        crate::moderation::restriction_state_on(tx.conn(), community, &actor_pubkey).await?;
+    if restriction.banned {
+        let outcome = GrantResult::ActorBanned {
+            own_banned: restriction.own_banned,
+        };
+        return commit_membership_write(tx, outcome, false, relay_keypair).await;
     }
     let Some((role, grants)) = target else {
         return commit_membership_write(tx, GrantResult::NotFound, false, relay_keypair).await;
@@ -2349,7 +2356,7 @@ mod postgres_tests {
         )
         .await
         .expect("decide grant");
-        assert_eq!(write.outcome, GrantResult::ActorNotAllowed);
+        assert_eq!(write.outcome, GrantResult::ActorBanned { own_banned: true });
         assert!(get_relay_member(&pool, community, &target)
             .await
             .expect("read target")

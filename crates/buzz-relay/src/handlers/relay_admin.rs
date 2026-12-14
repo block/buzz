@@ -205,6 +205,30 @@ fn admits_relay_admin_command(
     Ok(())
 }
 
+/// Maps a grant write's outcome to the command result. A ban first seen under
+/// the write's locks is refused as `blocked:`, like the admission check.
+fn grant_outcome_result(outcome: GrantResult) -> Result<(), RelayAdminError> {
+    match outcome {
+        GrantResult::Changed | GrantResult::Unchanged => Ok(()),
+        GrantResult::ActorBanned { own_banned } => Err(RelayAdminError::Banned(if own_banned {
+            crate::handlers::auth::BanSource::Own
+        } else {
+            crate::handlers::auth::BanSource::Owner
+        })),
+        GrantResult::ActorNotAllowed => Err("actor not authorized: must be admin or owner"
+            .to_string()
+            .into()),
+        GrantResult::NotFound => Err("target is not a member of this community"
+            .to_string()
+            .into()),
+        GrantResult::RoleNotAllowed => {
+            Err("actor not authorized: cannot change this member's grants"
+                .to_string()
+                .into())
+        }
+    }
+}
+
 /// A member write that failed after validation.
 #[derive(Debug)]
 pub(crate) enum MemberWriteError {
@@ -660,24 +684,7 @@ async fn execute_relay_admin_command(
                     warn!(%error, "failed to set community grant");
                     RelayAdminError::GrantWriteFailed
                 })?;
-            match write.outcome {
-                GrantResult::Changed | GrantResult::Unchanged => {}
-                GrantResult::ActorNotAllowed => {
-                    return Err("actor not authorized: must be admin or owner"
-                        .to_string()
-                        .into());
-                }
-                GrantResult::NotFound => {
-                    return Err("target is not a member of this community"
-                        .to_string()
-                        .into());
-                }
-                GrantResult::RoleNotAllowed => {
-                    return Err(RelayAdminError::Rejected(
-                        "actor not authorized: cannot change this member's grants".to_string(),
-                    ));
-                }
-            }
+            grant_outcome_result(write.outcome)?;
             info!(
                 sender = %sender_hex,
                 target_pubkey = %target_hex,
@@ -736,6 +743,28 @@ mod postgres_tests {
         assert!(
             admits_relay_admin_command(&timed_out).is_ok(),
             "a timed-out admin must still administer the roster"
+        );
+    }
+
+    /// A ban that lands between admission and the grant write's locked
+    /// recheck must still reach the client as `blocked:`, naming whose row
+    /// decided it, not as a role denial.
+    #[test]
+    fn a_ban_seen_by_the_grant_write_is_refused_as_banned() {
+        use crate::handlers::auth::BanSource;
+        assert_eq!(
+            grant_outcome_result(GrantResult::ActorBanned { own_banned: true }),
+            Err(RelayAdminError::Banned(BanSource::Own))
+        );
+        assert_eq!(
+            grant_outcome_result(GrantResult::ActorBanned { own_banned: false }),
+            Err(RelayAdminError::Banned(BanSource::Owner))
+        );
+        assert_eq!(
+            grant_outcome_result(GrantResult::ActorNotAllowed),
+            Err(RelayAdminError::Rejected(
+                "actor not authorized: must be admin or owner".to_string()
+            ))
         );
     }
 
