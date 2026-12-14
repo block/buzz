@@ -524,7 +524,7 @@ async fn due_reminder_reads_home_as_no_channel() {
     f.insert_home(&reminder_event).await;
     f.set_home(&reminder_event).await;
 
-    let due = reminder::query_due_reminders(f.pool(), Utc::now().timestamp(), 10_000)
+    let due = reminder::query_due_reminders(f.pool(), Utc::now().timestamp(), 10_000, None)
         .await
         .expect("due reminders");
     let row = due
