@@ -28,6 +28,7 @@ impl Operation {
             "pubkey_allowlist" | "relay_operators" => ("pubkey", "pubkey>decode($3->>'pubkey','hex')"),
             "personal_read_frontiers" => ("actor,channel_id,root_id", "(actor,channel_id,root_id)>(decode($3->>'actor','hex'),($3->>'channel_id')::uuid,decode($3->>'root_id','hex'))"),
             "personal_read_accounts" => ("actor", "actor>decode($3->>'actor','hex')"),
+            "agent_grant_admissions" => ("event_id", "event_id>decode($3->>'event_id','hex')"),
             // The only remaining operations have a text pubkey primary key.
             _ => ("pubkey", "pubkey>$3->>'pubkey'"),
         }
@@ -119,6 +120,11 @@ macro_rules! personal_event_copy {
 pub(super) const OPERATIONS: &[Operation] = &[
     delete("product_feedback", "submitter_pubkey=decode($2,'hex')", ID_KEY, ID_MATCH),
     delete("api_tokens", "owner_pubkey=decode($2,'hex')", ID_KEY, ID_MATCH),
+    // Identity-provider receipts for the user's agent role grants (kind 30181).
+    // Content cleanup already deleted those grant events; the receipts are only
+    // read joined to a live grant.
+    delete("agent_grant_admissions", "owner=decode($2,'hex')",
+        "jsonb_build_object('event_id',encode(event_id,'hex'))", "event_id=decode($3->>'event_id','hex')"),
     delete("relay_invites", "created_by=$2", ID_KEY, ID_MATCH),
     delete("channel_members", "pubkey=decode($2,'hex')", MEMBER_KEY, MEMBER_MATCH),
     delete("join_policy_acceptances", "pubkey=$2",

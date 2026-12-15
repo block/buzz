@@ -78,6 +78,9 @@ use Status::{Handled, Keep, NotUserData, Partial, Pending};
 pub const TABLE_POLICIES: &[TableEntry] = &[
     t("_operator_global_tables", NotUserData, &[],
         "Migration-lint registry of operator-global table names and scoping reasons."),
+    t("agent_grant_admissions", Handled, &[PurgeAccount],
+        "Delete identity-provider receipts for the user's agent role grants; content \
+         cleanup has already deleted the grant events (kind 30181) they belong to."),
     t("api_tokens", Handled, &[PurgeAccount],
         "Delete tokens the user owns; clear revoked_by on other people's tokens."),
     t("archived_identities", Handled, &[PurgeAccount, PurgeProfile],
@@ -237,6 +240,11 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Content deletes metadata of deleted messages and repairs reply counts."),
     t("user_deletion_fences", Keep, &[],
         "Deletion evidence: blocks the user while deletion runs."),
+    t("user_mentions", Handled, &[PurgeAccount],
+        "Account deletes the user's own rows of the per-user mentions index; other users' \
+         rows for deleted events are queued for cleanup with their event_mentions rows."),
+    t("user_mentions_activation", NotUserData, &[],
+        "Single row recording when the per-user mentions index was activated."),
     t("users", Handled, &[PurgeProfile],
         "Profile deletes the user and their owned agents' rows last."),
     t("workflow_approvals", Handled, &[PurgeContent],

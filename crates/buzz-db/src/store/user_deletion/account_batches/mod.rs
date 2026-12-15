@@ -23,10 +23,15 @@ pub use scope::{AccountCommunityScope, AccountScope};
 mod postgres_tests;
 
 /// Every table community account cleanup changes, from [`OPERATIONS`], for
-/// the table registry's check.
+/// the table registry's check. `user_mentions` is deleted outside
+/// `OPERATIONS`, by `mentions::delete_user_mentions`; keep it listed by hand.
 #[cfg(test)]
 pub(super) fn cleaned_tables() -> Vec<&'static str> {
-    OPERATIONS.iter().map(|op| op.table).collect()
+    OPERATIONS
+        .iter()
+        .map(|op| op.table)
+        .chain(["user_mentions"])
+        .collect()
 }
 
 /// Every table the global account command changes, from [`GLOBAL_OPERATIONS`].
