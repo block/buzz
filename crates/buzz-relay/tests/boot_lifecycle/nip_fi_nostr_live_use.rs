@@ -396,9 +396,17 @@ async fn a_pod_that_never_hears_the_revocation_refuses_the_next_use() {
     let started = Instant::now();
     let withheld = Relay::start_on(&login.url, VIRTUAL_ONLY);
     let community = seed(A, false).await;
+    let neighbor_community = seed(B, false).await;
     let client = Keys::generate();
     let agent = Keys::generate();
     admin.set_enabled(&community, true).await;
+    admin.set_enabled(&neighbor_community, true).await;
+    admin.edit_key(&neighbor_community, ADD, &client).await;
+    // The same key under another issuer, on the pod that hears every
+    // revocation: no change to A may close it.
+    let mut neighbor = notified
+        .assert_admitted(B, &client, &self_evidence(&client, B))
+        .await;
     let clock = Clock::new();
     let edit = |operation| {
         let event = edit_event_at(
@@ -428,6 +436,15 @@ async fn a_pod_that_never_hears_the_revocation_refuses_the_next_use() {
             let current = generation(&community, &client).await.unwrap();
             println!("removed generation {captured}, regranted generation {current}");
             assert_ne!(current, captured);
+            assert_late_revocation_spares(
+                &notified,
+                &client,
+                &agent,
+                captured,
+                current,
+                &mut neighbor,
+            )
+            .await;
         }
         let what = if regrant {
             "idle across re-add"
@@ -486,4 +503,79 @@ async fn a_pod_that_never_hears_the_revocation_refuses_the_next_use() {
     // Closure follows on the poll, for every retired generation only.
     let mut current = current.expect("re-enabled session");
     assert_poll_closes_idle(idle, &mut current, started).await;
+    assert_read_served(&mut neighbor).await;
+}
+
+/// A peer's revocation of `retired` delivered late, after the regrant, on
+/// the pod that hears it: the fresh client and agent sessions carry the new
+/// generation and stay served, and so does the same key under another issuer.
+/// The same message for the current generation then closes both, so the
+/// late one did reach the pod's disconnect path.
+async fn assert_late_revocation_spares(
+    notified: &Relay,
+    client: &Keys,
+    agent: &Keys,
+    retired: i64,
+    current: i64,
+    neighbor: &mut Socket,
+) {
+    let mut fresh = notified
+        .assert_admitted(A, client, &self_evidence(client, A))
+        .await;
+    let mut fresh_agent = notified
+        .assert_admitted(A, agent, &agent_evidence(agent, client))
+        .await;
+    publish_revocation(client, retired).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A close would surface here as a non-EOSE frame and fail the read.
+    for socket in [&mut fresh, &mut fresh_agent, &mut *neighbor] {
+        assert_read_served(socket).await;
+    }
+    publish_revocation(client, current).await;
+    for (what, socket) in [
+        ("fresh client", &mut fresh),
+        ("fresh agent", &mut fresh_agent),
+    ] {
+        let closed = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Close(frame))) => return frame,
+                    Some(Ok(_)) => {}
+                    other => panic!("{what}: {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}: the current-generation revocation did not close it"));
+        assert!(
+            matches!(closed, Some(frame) if frame.code == CloseCode::Policy),
+            "{what}"
+        );
+    }
+    assert_read_served(neighbor).await;
+}
+
+/// Publish a virtual revocation as a peer pod would, on the existing channel.
+async fn publish_revocation(client: &Keys, generation: i64) {
+    let message = buzz_pubsub::NipFiDisconnect {
+        issuer: buzz_auth::virtual_issuer_id(&format!("https://{A}")),
+        pubkey_bytes: client.public_key().as_bytes().to_vec(),
+        until_unix: 0,
+        until_unix_nanos: 0,
+        revoke_through: None,
+        virtual_generation: Some(generation),
+    };
+    let redis_url = std::env::var("REDIS_URL").unwrap();
+    let mut conn = redis::Client::open(redis_url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let heard: i64 = redis::cmd("PUBLISH")
+        .arg(buzz_pubsub::conn_control::NIP_FI_DISCONNECT_CHANNEL)
+        .arg(buzz_pubsub::conn_control::encode_nip_fi_disconnect(&message).unwrap())
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(heard >= 2, "the revocation reached {heard} pods");
 }
