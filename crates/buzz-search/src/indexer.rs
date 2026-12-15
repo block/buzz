@@ -1145,6 +1145,8 @@ impl Indexer {
         let mut total_removed = 0u64;
         let mut active_written = 0u64;
         let mut active_removed = 0u64;
+        let mut building_written = 0u64;
+        let mut building_removed = 0u64;
         let mut total_failed = 0u64;
         let mut total_parked = 0u64;
         let mut any_throttled = false;
@@ -1171,6 +1173,9 @@ impl Indexer {
                     if item.is_active {
                         active_written += written;
                         active_removed += removed;
+                    } else {
+                        building_written += written;
+                        building_removed += removed;
                     }
                     total_failed += outcome.failed.len() as u64;
                     total_parked += outcome.rejected.len() as u64;
@@ -1305,11 +1310,10 @@ impl Indexer {
             .increment(active_written);
         metrics::counter!("buzz_search_indexed_documents_total", "op" => "remove")
             .increment(active_removed);
-        // Every generation that is not `active` is the `building` one.
         metrics::counter!(BUILDING_INDEXED_DOCUMENTS_COUNTER, "op" => "write")
-            .increment(total_written - active_written);
+            .increment(building_written);
         metrics::counter!(BUILDING_INDEXED_DOCUMENTS_COUNTER, "op" => "remove")
-            .increment(total_removed - active_removed);
+            .increment(building_removed);
         report.batches += 1;
         report.written += total_written;
         report.removed += total_removed;

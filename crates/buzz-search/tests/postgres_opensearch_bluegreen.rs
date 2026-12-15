@@ -348,14 +348,30 @@ async fn bluegreen_lifecycle(active_version: i32) {
     })
     .await
     .expect("live insert/edit/delete drained to both generations");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    task.abort();
-
     // Each dual-written document is counted once for `active` and once for
-    // `building`, never twice on the `active` series.
+    // `building`, never twice on the `active` series. The indexer task counts
+    // a batch after its commit, so wait for the counts to settle; on a timeout
+    // the assertions below report what was counted.
+    let deltas = || {
+        let after = indexed_counts();
+        [0, 1, 2, 3].map(|i| after[i] - before[i])
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let [active_written, active_removed, building_written, building_removed] = deltas();
+            if active_written > 0
+                && active_removed > 0
+                && (building_written, building_removed) == (active_written, active_removed)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    task.abort();
     let after = indexed_counts();
-    let [active_written, active_removed, building_written, building_removed] =
-        [0, 1, 2, 3].map(|i| after[i] - before[i]);
+    let [active_written, active_removed, building_written, building_removed] = deltas();
     assert!(
         active_written > 0 && active_removed > 0,
         "the live writes and delete reach active: {after:?} after {before:?}"
