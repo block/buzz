@@ -625,8 +625,8 @@ active lag and depth gauges, and out of the backfill outbox threshold, so
 they do not delay newer messages or pause backfill. A separate rate-limited
 pass probes up to 50 parked rows every 60 seconds, re-reading each message's
 current state from Postgres; once a retry clears rows, later passes continue
-draining parked rows in full batches (500) immediately without waiting a full
-interval. If `buzz_search_outbox_parked` or `buzz_search_index_rejected_total`
+draining parked rows in full batches (`BUZZ_SEARCH_INDEXER_BATCH_SIZE`,
+default 2,000) immediately without waiting a full interval. If `buzz_search_outbox_parked` or `buzz_search_index_rejected_total`
 rises, investigate the rejection and fix the cause: once fixed (or once the
 message is edited or deleted), the relay indexes the row on its own and
 `buzz_search_outbox_parked` returns to `0`.
