@@ -11,10 +11,10 @@
 mod search_suite;
 
 use buzz_core::CommunityId;
-use buzz_search::{ChannelScope, SearchQuery, SearchService};
+use buzz_search::{SearchMode, SearchQuery, SearchService};
 use search_suite::{
-    insert_event, mk_community, rand_bytes32, search_suite_tests, setup, teardown, Backend,
-    TEST_DB_URL,
+    insert_event, mk_community, rand_bytes32, search_query, search_suite_tests, setup, teardown,
+    Backend, TEST_DB_URL,
 };
 use sqlx::{postgres::PgPoolOptions, PgPool};
 
@@ -644,19 +644,9 @@ async fn abandoned_search_cancels_its_statement() {
     .await;
     let svc = SearchService::new(buzz_db::SearchStore::from_pool(search_pool().await));
     let message_query = SearchQuery {
-        community: c,
-        q: "project".into(),
-        channel_scope: ChannelScope::Any,
         kinds: Some(vec![9]),
-        authors: None,
-        since: None,
-        until: None,
-        page: 1,
-        per_page: 10,
-        mode: buzz_search::SearchMode::Prefix,
-        sort: buzz_search::SearchSort::Relevance,
-        from: None,
-        has: Vec::new(),
+        mode: SearchMode::Prefix,
+        ..search_query(c, "project")
     };
     abandon_under_lock(&pool, "search", || svc.search(&message_query)).await;
     abandon_under_lock(&pool, "search_profile_names", || {

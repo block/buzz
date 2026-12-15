@@ -14,7 +14,7 @@
 mod opensearch_support;
 mod search_suite;
 
-use search_suite::{search_suite_tests, Backend};
+use search_suite::{search_query, search_suite_tests, Backend};
 
 // Not run here, with the reason:
 // - kind0_* and artifact_*: kinds 0 and 45010 are not searchable kinds;
@@ -2878,7 +2878,7 @@ async fn a_probe_of_a_replaced_index_records_nothing() {
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn has_filters_index_query_and_follow_edits_in_opensearch() {
-    use buzz_search::{ChannelScope, SearchError, SearchHas, SearchMode, SearchQuery, SearchSort};
+    use buzz_search::{ChannelScope, SearchError, SearchHas, SearchQuery};
 
     let db = sync_db().await;
     let prefix = new_prefix();
@@ -3025,19 +3025,11 @@ async fn has_filters_index_query_and_follow_edits_in_opensearch() {
         async move {
             let res = svc
                 .search(&SearchQuery {
-                    community,
-                    q,
                     channel_scope: ChannelScope::Channels(vec![channel]),
                     kinds: Some(vec![9]),
-                    authors: None,
-                    since: None,
-                    until: None,
-                    page: 1,
                     per_page: 20,
-                    mode: SearchMode::FullText,
-                    sort: SearchSort::Relevance,
-                    from: None,
                     has,
+                    ..search_query(community, &q)
                 })
                 .await
                 .expect("search");
@@ -3149,19 +3141,11 @@ async fn has_filters_index_query_and_follow_edits_in_opensearch() {
     assert!(!pg_svc.supports_search_has().await);
     let err = pg_svc
         .search(&SearchQuery {
-            community,
-            q: String::new(),
             channel_scope: ChannelScope::Channels(vec![channel]),
             kinds: Some(vec![9]),
-            authors: None,
-            since: None,
-            until: None,
-            page: 1,
             per_page: 20,
-            mode: SearchMode::FullText,
-            sort: SearchSort::Relevance,
-            from: None,
             has: vec![SearchHas::Link],
+            ..search_query(community, "")
         })
         .await
         .expect_err("Postgres must refuse search_has");
