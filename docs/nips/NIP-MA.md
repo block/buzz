@@ -303,9 +303,18 @@ its decision, for as long as it keeps the channel, except as below.
 Deleting an account doesn't edit the list either: the deleted key stays on
 it until the authority publishes one without it, and it can't connect in
 the meantime. Deleting an account does remove that key's requests, pending
-or decided, along with its other events. A decision whose request went
-this way stays: its `p` tags still say who was approved or declined, and a
-reader treats its `request` as deleted.
+or decided, along with its other events. So does the relay operator's
+content moderation, which happens outside the protocol and isn't a
+kind:9005: an operator can take down a request, pending or decided, as it
+can any stored event. A pending request taken down this way is gone
+without a decision. A decision whose request went either way stays,
+unless it's taken down itself: its `p` tags still say who was approved or
+declined, and a reader treats its `request` as deleted. An operator can
+also take down a kind:9023 or a served list, since it can always withhold
+events; a reader that relies on one gets it from somewhere else or treats
+it as missing. Taking down a list doesn't change membership on the relay:
+the channel keeps the membership that list applied, and the next list
+still has to be newer than the one taken down.
 
 The authority can also change the list without any request.
 
