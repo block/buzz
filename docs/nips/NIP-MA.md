@@ -588,7 +588,7 @@ A list the relay never saw, or rejected, can still be `H`.
 | 21 | creator pin `X`, nothing | upgrade list signed by another owner `O` | ignored (malformed: not signed by `X`) |
 | 22 | creator pin `X`, `H` from `K1` naming `none` | newer list from `X` naming `K2` | becomes `H`, grants; pin moves to `K2` |
 | 23 | creator pin `X`, `H` from a live `K1` | newer list from `X` naming `K2` | set aside until `K1`'s chain ends; forever if `K1` never hands off |
-| 24 | creator pin `X`, nothing | two lists from `X`, naming `K1` and, newer, `K2` | the newer becomes `H`; pin moves to `K2` |
+| 24 | creator pin `X`, nothing | two lists from `X`, seen together, naming `K1` and, newer, `K2` | the newer becomes `H`; pin moves to `K2`. Seen one at a time: `K1` first, example 23 applies; `K2` first, `K1` is older and ignored. Readers split only if `X` broke the MUST NOT: had `K1` handed off to `none`, a reader that fetches that list ends on `K2` (example 22) |
 | 25 | creator pin `X`, `H` is `X`'s upgrade naming `X` | newer list from `X` with no `membership_authority` | becomes `H`, grants (`X` is the authority) |
 | 26 | creator pin `X`, `H` from `X` as authority | newer list from `X` naming `K2` | becomes `H`, grants; pin moves to `K2` (a handoff) |
 
