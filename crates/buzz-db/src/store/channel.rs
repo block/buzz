@@ -125,6 +125,16 @@ impl ChannelRecord {
         self
     }
 
+    /// The key that signs this channel's member list (NIP-MA), or `None` for
+    /// a channel whose membership the relay decides. Use this wherever the
+    /// key itself is needed; a channel is sealed when `membership_authority`
+    /// is set, even if the stored bytes did not parse as a key.
+    pub fn membership_authority_key(&self) -> Option<nostr::PublicKey> {
+        self.membership_authority
+            .as_deref()
+            .and_then(|bytes| nostr::PublicKey::from_slice(bytes).ok())
+    }
+
     /// The facts every group-state event publishes about this channel.
     pub fn identity(&self) -> ChannelIdentity {
         ChannelIdentity {
