@@ -413,7 +413,7 @@ Every field is required, and _target_ MUST reject an object with a field this se
 
 **Result.** For this payload, _target_ MUST send `complete` on both outcomes; Step 5's SHOULD does not apply. _source_ MAY publish the agents' listings and configuration only on `complete` with `success: true`. On `success: false`, no agent of the batch is stored on _target_, and _source_ MAY clean up anything it holds for the batch. If no `complete` arrives, the outcome is unknown: _source_ MUST NOT publish anything for the batch and SHOULD tell the user to check _target_. _target_ MUST let its owner list the agents it stores and remove any of them, so the owner can settle an unknown outcome there.
 
-**Key handling.** _source_ MUST NOT persist any `nsec` and MUST erase every key it created on every outcome: success, failure, abort or timeout. _target_ holds the only copy and stores it in secure storage (see §Secure Storage). This is the exception to §Key Material on Two Devices.
+**Key handling.** _source_ MUST NOT persist any `nsec` and MUST erase every key it created on every outcome (success, failure, abort or timeout), after any cleanup it does on `success: false`. _target_ holds the only copy and stores it in secure storage (see §Secure Storage). This is the exception to §Key Material on Two Devices.
 
 ### Step 5: Completion
 
