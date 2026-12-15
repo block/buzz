@@ -17,6 +17,9 @@ use buzz_relay::lifecycle::StartupPhase;
 use buzz_relay::startup_steps;
 use buzz_relay::state::REDIS_BOOTSTRAP_FAILURE;
 
+#[path = "boot_lifecycle/nip_fi_nostr.rs"]
+mod nip_fi_nostr_postgres_tests;
+
 const VALID_RELAY_PRIVATE_KEY: &str =
     "0000000000000000000000000000000000000000000000000000000000000001";
 const CHILD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -695,7 +698,7 @@ mod postgres_tests {
         }
     }
 
-    fn reserve_closed_port() -> u16 {
+    pub(super) fn reserve_closed_port() -> u16 {
         let reserved = TcpListener::bind(("127.0.0.1", 0)).expect("reserve port");
         let port = reserved.local_addr().expect("reserved address").port();
         drop(reserved);
@@ -1222,7 +1225,7 @@ mod postgres_tests {
 
     /// Polls `/_readiness` until it answers 200, the relay exits, or
     /// `CHILD_TIMEOUT` passes, and returns the last response.
-    fn wait_for_readiness(process: &mut RelayProcess, health_port: u16) -> String {
+    pub(super) fn wait_for_readiness(process: &mut RelayProcess, health_port: u16) -> String {
         let deadline = Instant::now() + CHILD_TIMEOUT;
         loop {
             if process.try_wait().is_some() {
