@@ -1,0 +1,2 @@
+{"schema_version":1,"action":{"type":"policy","community":"community-a","keys":["principal"]}}
+{"schema_version":1,"action":{"type":"verified","session":"s1","transport":"ws","community":"community-a"}}

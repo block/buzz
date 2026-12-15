@@ -91,6 +91,14 @@ fn admit(a: Adm, verdict: FiVerdict) -> FiStep {
     })
 }
 
+fn verified(session: &str, community: &str) -> FiStep {
+    FiStep::new(FiAction::Verified {
+        session: id(session),
+        transport: FiTransport::Ws,
+        community: id(community),
+    })
+}
+
 fn live(session: &str, at: u64, access: FiAccess, verdict: FiVerdict) -> FiStep {
     FiStep::new(FiAction::Use {
         session: id(session),
@@ -123,6 +131,22 @@ fn execute(work: &str, at: u64, access: FiAccess, verdict: FiVerdict) -> FiStep 
 }
 
 // ---- Honest traces (reachability witnesses) ----------------------------
+
+/// `fi-verify-then-decide`: verifier success is followed by a terminal
+/// decision either way. In A the grant holds and the session is served; in
+/// B the event verified but the key is unlisted, and the later check still
+/// ends in a terminal refusal.
+fn verify_then_decide() -> Vec<FiStep> {
+    vec![
+        policy(A, &[P]),
+        policy(B, &["someone-else"]),
+        verified("s1", A),
+        admit(client("s1", A), Allow),
+        live("s1", 1_000, FiAccess::Allowed, Allow),
+        verified("s2", B),
+        admit(client("s2", B), Deny),
+    ]
+}
 
 /// `fi-self-ok`: a listed key signs in for itself and is served.
 fn self_ok() -> Vec<FiStep> {
@@ -530,6 +554,57 @@ fn a_missing_required_decision_is_a_coverage_breach() {
     assert!(
         matches!(got, Err(TransitionError::CoverageBreach { .. })),
         "{got:?}"
+    );
+}
+
+/// Verifier success alone is not an admission: the session owes a terminal
+/// decision, and serving it without one is serving an unadmitted session.
+#[test]
+fn verifier_success_without_a_terminal_admission_is_rejected() {
+    passes(
+        "nip_fi_verify_then_decide.jsonl",
+        &verify_then_decide(),
+        &[Expect::at("admit", Allow, A), Expect::at("admit", Deny, B)],
+    );
+    let only = committed(
+        "nip_fi_bad_verify_only.jsonl",
+        &[policy(A, &[P]), verified("s1", A)],
+    );
+    let got = check_fi_trace(&only, &[]);
+    assert!(
+        matches!(&got, Err(TransitionError::CoverageBreach { detail }) if detail.contains("never reached a terminal admission")),
+        "{got:?}"
+    );
+    // The early denial is dropped from the honest trace: s2 dangles.
+    let mut dropped = verify_then_decide();
+    dropped.pop();
+    assert!(
+        matches!(
+            check_fi_trace(&dropped, &[]),
+            Err(TransitionError::CoverageBreach { .. })
+        ),
+        "a dropped early denial must not pass"
+    );
+    fails_at(
+        "nip_fi_bad_verify_served.jsonl",
+        &[
+            policy(A, &[P]),
+            verified("s1", A),
+            live("s1", 1_000, FiAccess::Allowed, Allow),
+        ],
+        2,
+        "never admitted",
+    );
+    fails_at(
+        "nip_fi_bad_verify_moved.jsonl",
+        &[
+            policy(A, &[P]),
+            policy(B, &[P]),
+            verified("s1", A),
+            admit(client("s1", B), Allow),
+        ],
+        3,
+        "another community",
     );
 }
 

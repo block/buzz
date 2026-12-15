@@ -1,0 +1,4 @@
+{"schema_version":1,"action":{"type":"policy","community":"community-a","keys":["principal"]}}
+{"schema_version":1,"action":{"type":"policy","community":"community-b","keys":["principal"]}}
+{"schema_version":1,"action":{"type":"verified","session":"s1","transport":"ws","community":"community-a"}}
+{"schema_version":1,"action":{"type":"admit","session":"s1","transport":"ws","community":"community-b","aud":"community-b","signer":"principal","owner":null,"evidence":"valid","deadline":10000,"verdict":"allow"}}

@@ -25,6 +25,12 @@
 //! | `LiveTrustCurrent` | an allowed live use or enqueue is fresh, currently trusted and unfenced |
 //! | `DeferredTrustCurrent` | an allowed execution is currently trusted and unfenced; freshness is not required |
 //!
+//! [`FiAction::Verified`] is an intermediate observation: the event's own
+//! checks passed. It decides nothing. Every verified session must reach a
+//! terminal [`FiAction::Admit`] in the same community, so a trace holding
+//! only verifier success is a coverage breach, and a use of such a session
+//! is a use of a session never admitted.
+//!
 //! A removal fences every admission of that principal in that community
 //! made before it. A later regrant lets new admissions in but never revives
 //! a fenced one or the work it queued.
@@ -133,7 +139,18 @@ pub enum FiAction {
         /// The removed key.
         principal: ActorLabel,
     },
-    /// An admission decision.
+    /// The event verifier accepted the carrier. An intermediate observation,
+    /// not a decision: the session still owes a terminal [`FiAction::Admit`]
+    /// after proof pairing, the grant read and the stored-owner check.
+    Verified {
+        /// Opaque session id, the one its terminal admission will carry.
+        session: OpaqueId,
+        /// The transport.
+        transport: FiTransport,
+        /// The community the request's Host bound to.
+        community: OpaqueId,
+    },
+    /// The terminal admission decision.
     Admit {
         /// Opaque session id, shared by every use of this admission.
         session: OpaqueId,
@@ -197,6 +214,7 @@ impl FiAction {
         match self {
             FiAction::Policy { .. } => "policy",
             FiAction::Remove { .. } => "remove",
+            FiAction::Verified { .. } => "verified",
             FiAction::Admit { .. } => "admit",
             FiAction::Use {
                 kind: FiUse::Live, ..
@@ -272,6 +290,8 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
     // work -> the session that enqueued it.
     let mut work: BTreeMap<&OpaqueId, &OpaqueId> = BTreeMap::new();
     let mut seen: BTreeSet<(&'static str, Option<FiVerdict>, &OpaqueId)> = BTreeSet::new();
+    // Verified sessions still owing a terminal admission -> their community.
+    let mut pending: BTreeMap<&OpaqueId, &OpaqueId> = BTreeMap::new();
 
     for (i, step) in trace.iter().enumerate() {
         if step.schema_version != FI_SCHEMA_VERSION {
@@ -303,6 +323,17 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                 }
                 seen.insert((kind, None, community));
             }
+            FiAction::Verified {
+                session, community, ..
+            } => {
+                if sessions.contains_key(session) || pending.insert(session, community).is_some() {
+                    return Err(illegal(
+                        i,
+                        "session verified twice or after admission".into(),
+                    ));
+                }
+                seen.insert((kind, None, community));
+            }
             FiAction::Admit {
                 session,
                 community,
@@ -316,6 +347,12 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
             } => {
                 if sessions.contains_key(session) {
                     return Err(illegal(i, "session admitted twice".into()));
+                }
+                if pending.remove(session).is_some_and(|c| c != community) {
+                    return Err(illegal(
+                        i,
+                        "admission decided for another community than it was verified in".into(),
+                    ));
                 }
                 seen.insert((kind, Some(*verdict), community));
                 if *verdict == FiVerdict::Deny {
@@ -446,6 +483,12 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
         }
     }
 
+    if let Some((session, _)) = pending.first_key_value() {
+        return Err(breach(&format!(
+            "verifier success for session {} never reached a terminal admission",
+            session.0
+        )));
+    }
     for e in required {
         let found = seen.iter().any(|(k, v, c)| {
             *k == e.kind
