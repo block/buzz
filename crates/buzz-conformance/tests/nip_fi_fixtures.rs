@@ -1108,6 +1108,15 @@ fn verifier_success_without_a_terminal_admission_is_rejected() {
         "never admitted",
     );
     fails_at(
+        "nip_fi_bad_verify_transport.jsonl",
+        &trace![
+            policy(A, &[P]),
+            verified("s1", A),
+            admit_on(client("s1", A), FiTransport::Http, Allow),
+        ],
+        "another transport",
+    );
+    fails_at(
         "nip_fi_bad_verify_moved.jsonl",
         &trace![
             policy(A, &[P]),

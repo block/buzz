@@ -418,8 +418,8 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
     // work -> the session that enqueued it.
     let mut work: BTreeMap<&OpaqueId, &OpaqueId> = BTreeMap::new();
     let mut seen: Vec<Seen<'_>> = Vec::new();
-    // Verified sessions still owing a terminal admission -> their community.
-    let mut pending: BTreeMap<&OpaqueId, &OpaqueId> = BTreeMap::new();
+    // Verified sessions still owing a terminal admission -> their community and transport.
+    let mut pending: BTreeMap<&OpaqueId, (&OpaqueId, FiTransport)> = BTreeMap::new();
     // (community, agent) -> recorded owner.
     let mut owners: BTreeMap<(&OpaqueId, &ActorLabel), &ActorLabel> = BTreeMap::new();
 
@@ -532,7 +532,9 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                 transport,
                 community,
             } => {
-                if sessions.contains_key(session) || pending.insert(session, community).is_some() {
+                if sessions.contains_key(session)
+                    || pending.insert(session, (community, *transport)).is_some()
+                {
                     return Err(illegal(
                         i,
                         "session verified twice or after admission".into(),
@@ -554,11 +556,13 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                 if sessions.contains_key(session) {
                     return Err(illegal(i, "session admitted twice".into()));
                 }
-                if pending.remove(session).is_some_and(|c| c != community) {
-                    return Err(illegal(
-                        i,
-                        "admission decided for another community than it was verified in".into(),
-                    ));
+                if let Some((bound, via)) = pending.remove(session) {
+                    if bound != community {
+                        return Err(illegal(i, "admission decided in another community".into()));
+                    }
+                    if via != *transport {
+                        return Err(illegal(i, "admission decided on another transport".into()));
+                    }
                 }
                 seen.push(Seen::at(kind, Some(*verdict), community, Some(*transport)));
                 if *verdict == FiVerdict::Deny {
