@@ -20,6 +20,9 @@ use buzz_relay::state::REDIS_BOOTSTRAP_FAILURE;
 #[path = "boot_lifecycle/nip_fi_nostr.rs"]
 mod nip_fi_nostr_postgres_tests;
 
+#[path = "boot_lifecycle/nip_fi_jwt_baseline.rs"]
+mod nip_fi_jwt_baseline_postgres_tests;
+
 const VALID_RELAY_PRIVATE_KEY: &str =
     "0000000000000000000000000000000000000000000000000000000000000001";
 const CHILD_TIMEOUT: Duration = Duration::from_secs(10);
