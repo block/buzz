@@ -197,7 +197,14 @@ pub(crate) async fn write(
         .await
         .map_err(|error| unavailable(&slot, error))?;
     match outcome {
-        buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied => {
+        buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied { retired } => {
+            if let Some(retired) = retired {
+                crate::nip_fi_virtual_trust::revoke_virtual_grants(
+                    &state,
+                    std::slice::from_ref(&retired),
+                )
+                .await;
+            }
             slot.finish(AuthResult::Success);
             Ok(Json(json!({ "accepted": true })))
         }
@@ -209,6 +216,10 @@ pub(crate) async fn write(
         buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Replayed => {
             slot.finish(AuthResult::Failed("allowlist_command_replay"));
             Err(api_error(StatusCode::CONFLICT, "event_replayed"))
+        }
+        buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Expired => {
+            slot.finish(AuthResult::Failed("allowlist_command_expired"));
+            Err(api_error(StatusCode::BAD_REQUEST, "invalid_event"))
         }
     }
 }
