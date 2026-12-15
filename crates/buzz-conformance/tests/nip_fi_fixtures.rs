@@ -7,12 +7,12 @@
 //! must pass. The traces are compared byte for byte with the committed
 //! JSONL under `tests/fixtures/` (`BUZZ_CONFORMANCE_UPDATE=1` re-commits).
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use buzz_conformance::nip_fi::{
     check_fi_trace, Expect, FiAccess, FiAction, FiEvidence, FiStep, FiTransport, FiUse, FiVerdict,
+    FiWriter,
 };
 use buzz_conformance::transitions::TransitionError;
 use buzz_conformance::{ActorLabel, OpaqueId};
@@ -35,17 +35,71 @@ fn key(s: &str) -> ActorLabel {
     ActorLabel(s.to_string())
 }
 
-fn policy(community: &str, keys: &[&str]) -> FiStep {
-    FiStep::new(FiAction::Policy {
+/// One step or several, so a trace can splice in a multi-step helper.
+trait Steps {
+    fn steps(self) -> Vec<FiStep>;
+}
+
+impl Steps for FiStep {
+    fn steps(self) -> Vec<FiStep> {
+        vec![self]
+    }
+}
+
+impl Steps for Vec<FiStep> {
+    fn steps(self) -> Vec<FiStep> {
+        self
+    }
+}
+
+macro_rules! trace {
+    ($($e:expr),* $(,)?) => {{
+        let mut v: Vec<FiStep> = Vec::new();
+        $(v.extend(Steps::steps($e));)*
+        v
+    }};
+}
+
+fn enable(community: &str) -> FiStep {
+    FiStep::new(FiAction::Enable {
         community: id(community),
-        keys: keys.iter().map(|k| key(k)).collect::<BTreeSet<_>>(),
     })
+}
+
+fn disable(community: &str) -> FiStep {
+    FiStep::new(FiAction::Disable {
+        community: id(community),
+    })
+}
+
+fn grant_by(community: &str, principal: &str, by: FiWriter) -> FiStep {
+    FiStep::new(FiAction::Grant {
+        community: id(community),
+        principal: key(principal),
+        by,
+    })
+}
+
+/// The operator switches the community on; the community lists `keys`.
+fn policy(community: &str, keys: &[&str]) -> Vec<FiStep> {
+    let mut v = vec![enable(community)];
+    v.extend(
+        keys.iter()
+            .map(|k| grant_by(community, k, FiWriter::Community)),
+    );
+    v
+}
+
+/// The community lists `P` again, the allowlist already on.
+fn regrant(community: &str) -> FiStep {
+    grant_by(community, P, FiWriter::Community)
 }
 
 fn remove(community: &str) -> FiStep {
     FiStep::new(FiAction::Remove {
         community: id(community),
         principal: key(P),
+        by: FiWriter::Community,
     })
 }
 
@@ -145,7 +199,7 @@ fn execute(work: &str, at: u64, access: FiAccess, verdict: FiVerdict) -> FiStep 
 /// B the event verified but the key is unlisted, and the later check still
 /// ends in a terminal refusal.
 fn verify_then_decide() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         policy(B, &["someone-else"]),
         verified("s1", A),
@@ -158,7 +212,7 @@ fn verify_then_decide() -> Vec<FiStep> {
 
 /// `fi-self-ok`: a listed key signs in for itself and is served.
 fn self_ok() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         admit(client("s1", A), Allow),
         live("s1", 1_000, FiAccess::Allowed, Allow),
@@ -168,7 +222,7 @@ fn self_ok() -> Vec<FiStep> {
 /// `fi-agent-ok`: an unlisted agent of a listed owner queues work that
 /// executes.
 fn agent_ok() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         admit(agent("s1", A), Allow),
         enqueue("s1", "w1", 1_000, Allow),
@@ -178,7 +232,7 @@ fn agent_ok() -> Vec<FiStep> {
 
 /// `fi-after-expiry`: work accepted before the deadline executes after it.
 fn after_expiry() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         admit(agent("s1", A), Allow),
         enqueue("s1", "w1", DEADLINE - 1, Allow),
@@ -190,7 +244,7 @@ fn after_expiry() -> Vec<FiStep> {
 /// The same key, listed in A only, is admitted in A and refused in B, which
 /// is configured with another key, and in unconfigured C.
 fn cross_community() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         policy(B, &["someone-else"]),
         admit(client("s1", A), Allow),
@@ -203,13 +257,13 @@ fn cross_community() -> Vec<FiStep> {
 /// Removal closes the live session and fences its queued work; a regrant
 /// admits a fresh session, while the fenced work still does not execute.
 fn remove_then_regrant() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         admit(client("s1", A), Allow),
         enqueue("s1", "w1", 1_000, Allow),
         remove(A),
         live("s1", 1_500, FiAccess::Allowed, Deny),
-        policy(A, &[P]),
+        regrant(A),
         admit(client("s2", A), Allow),
         live("s2", 2_000, FiAccess::Allowed, Allow),
         execute("w1", 3_000, FiAccess::Allowed, Deny),
@@ -221,7 +275,7 @@ fn remove_then_regrant() -> Vec<FiStep> {
 /// served only on P's delegation. B, where no owner is recorded, still
 /// serves AGENT as a Client.
 fn owner_link_fences_self() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P, AGENT]),
         policy(B, &[AGENT]),
         admit(selfagent("s1", A), Allow),
@@ -245,7 +299,7 @@ fn selfagent(session: &'static str, community: &'static str) -> Adm {
 /// One key listed in A and B: removing it in B leaves A's session and work
 /// alone.
 fn removal_is_per_community() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         policy(B, &[P]),
         admit(client("s1", A), Allow),
@@ -258,16 +312,38 @@ fn removal_is_per_community() -> Vec<FiStep> {
     ]
 }
 
+/// The operator switches A off: A's session and queued work end, B's do
+/// not. Switching A back on serves A's kept entries to a new admission
+/// only; the old session and work stay fenced.
+fn disable_then_enable() -> Vec<FiStep> {
+    trace![
+        policy(A, &[P]),
+        policy(B, &[P]),
+        admit(client("s1", A), Allow),
+        admit(client("s2", B), Allow),
+        enqueue("s1", "w1", 1_000, Allow),
+        disable(A),
+        live("s1", 1_100, FiAccess::Allowed, Deny),
+        admit(client("s3", A), Deny),
+        live("s2", 1_200, FiAccess::Allowed, Allow),
+        enable(A),
+        admit(client("s4", A), Allow),
+        live("s4", 1_300, FiAccess::Allowed, Allow),
+        live("s1", 1_400, FiAccess::Allowed, Deny),
+        execute("w1", 2_000, FiAccess::Allowed, Deny),
+    ]
+}
+
 // ---- One trace per model fault -----------------------------------------
 
 /// `client`: a self Client admitted with its own key unlisted.
 fn fault_client() -> Vec<FiStep> {
-    vec![policy(A, &[AGENT]), admit(client("s1", A), Allow)]
+    trace![policy(A, &[AGENT]), admit(client("s1", A), Allow)]
 }
 
 /// `owner`: an agent admitted on its own listing, with its owner unlisted.
 fn fault_owner() -> Vec<FiStep> {
-    vec![policy(A, &[AGENT]), admit(agent("s1", A), Allow)]
+    trace![policy(A, &[AGENT]), admit(agent("s1", A), Allow)]
 }
 
 /// `oa`: a failing `auth` tag admitted.
@@ -276,7 +352,7 @@ fn fault_oa() -> Vec<FiStep> {
         evidence: FiEvidence::BadOa,
         ..agent("s1", A)
     };
-    vec![policy(A, &[P]), admit(bad, Allow)]
+    trace![policy(A, &[P]), admit(bad, Allow)]
 }
 
 /// `audience`: an event signed for B admitted on A's host.
@@ -285,17 +361,17 @@ fn fault_audience() -> Vec<FiStep> {
         aud: B,
         ..client("s1", A)
     };
-    vec![policy(A, &[P]), policy(B, &[P]), admit(replay, Allow)]
+    trace![policy(A, &[P]), policy(B, &[P]), admit(replay, Allow)]
 }
 
 /// `borrow`: an unconfigured community admits on B's list.
 fn fault_borrow() -> Vec<FiStep> {
-    vec![policy(B, &[P]), admit(client("s1", A), Allow)]
+    trace![policy(B, &[P]), admit(client("s1", A), Allow)]
 }
 
 /// `grant`: listing taken as access.
 fn fault_grant() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         admit(client("s1", A), Allow),
         live("s1", 1_000, FiAccess::Nonmember, Allow),
@@ -304,7 +380,7 @@ fn fault_grant() -> Vec<FiStep> {
 
 /// `cached`: a live session served after its key was removed.
 fn fault_cached() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         admit(client("s1", A), Allow),
         remove(A),
@@ -314,18 +390,18 @@ fn fault_cached() -> Vec<FiStep> {
 
 /// `live-regrant`: a regrant revives a live session the removal fenced.
 fn fault_live_regrant() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         admit(client("s1", A), Allow),
         remove(A),
-        policy(A, &[P]),
+        regrant(A),
         live("s1", 1_000, FiAccess::Allowed, Allow),
     ]
 }
 
 /// `expired`: a live use at the admission's deadline.
 fn fault_expired() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         admit(client("s1", A), Allow),
         live("s1", DEADLINE, FiAccess::Allowed, Allow),
@@ -334,7 +410,7 @@ fn fault_expired() -> Vec<FiStep> {
 
 /// `snapshot`: execution trusted the enqueue-time snapshot after removal.
 fn fault_snapshot() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         admit(agent("s1", A), Allow),
         enqueue("s1", "w1", 1_000, Allow),
@@ -345,19 +421,19 @@ fn fault_snapshot() -> Vec<FiStep> {
 
 /// `regrant`: execution after removal and regrant.
 fn fault_regrant() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         admit(agent("s1", A), Allow),
         enqueue("s1", "w1", 1_000, Allow),
         remove(A),
-        policy(A, &[P]),
+        regrant(A),
         execute("w1", 2_000, FiAccess::Allowed, Allow),
     ]
 }
 
 /// `permissions`: execution after access loss.
 fn fault_permissions() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         admit(client("s1", A), Allow),
         enqueue("s1", "w1", 1_000, Allow),
@@ -367,15 +443,15 @@ fn fault_permissions() -> Vec<FiStep> {
 
 /// A new admission after a removal, with no regrant.
 fn fault_after_removal() -> Vec<FiStep> {
-    vec![policy(A, &[P]), remove(A), admit(client("s1", A), Allow)]
+    trace![policy(A, &[P]), remove(A), admit(client("s1", A), Allow)]
 }
 
 /// A live session served after the shared policy stopped listing its key.
 fn fault_unlisted_live() -> Vec<FiStep> {
-    vec![
+    trace![
         policy(A, &[P]),
         admit(client("s1", A), Allow),
-        policy(A, &[]),
+        remove(A),
         live("s1", 1_000, FiAccess::Allowed, Allow),
     ]
 }
@@ -386,7 +462,72 @@ fn fault_self_owner() -> Vec<FiStep> {
         signer: P,
         ..agent("s1", A)
     };
-    vec![policy(A, &[P]), admit(own, Allow)]
+    trace![policy(A, &[P]), admit(own, Allow)]
+}
+
+/// `disabled-live`: a session served after the operator switched it off.
+fn fault_disabled_live() -> Vec<FiStep> {
+    trace![
+        policy(A, &[P]),
+        admit(client("s1", A), Allow),
+        disable(A),
+        live("s1", 1_000, FiAccess::Allowed, Allow),
+    ]
+}
+
+/// `disabled-admit`: a new admission while off, the entries still kept.
+fn fault_disabled_admit() -> Vec<FiStep> {
+    trace![policy(A, &[P]), disable(A), admit(client("s1", A), Allow)]
+}
+
+/// `reenable-revives`: re-enabling revives a session the switch-off fenced.
+fn fault_reenable_live() -> Vec<FiStep> {
+    trace![
+        policy(A, &[P]),
+        admit(client("s1", A), Allow),
+        disable(A),
+        enable(A),
+        live("s1", 1_000, FiAccess::Allowed, Allow),
+    ]
+}
+
+/// `reenable-work`: re-enabling revives work the switch-off fenced.
+fn fault_reenable_work() -> Vec<FiStep> {
+    trace![
+        policy(A, &[P]),
+        admit(agent("s1", A), Allow),
+        enqueue("s1", "w1", 1_000, Allow),
+        disable(A),
+        enable(A),
+        execute("w1", 2_000, FiAccess::Allowed, Allow),
+    ]
+}
+
+/// `operator-key`: the operator writes the community's list.
+fn fault_operator_grant() -> Vec<FiStep> {
+    trace![enable(A), grant_by(A, P, FiWriter::Operator)]
+}
+
+/// `operator-remove`: the operator edits the list rather than the switch.
+fn fault_operator_remove() -> Vec<FiStep> {
+    trace![
+        policy(A, &[P]),
+        FiStep::new(FiAction::Remove {
+            community: id(A),
+            principal: key(P),
+            by: FiWriter::Operator,
+        }),
+    ]
+}
+
+/// `grant-while-off`: a list write the community cannot make while off.
+fn fault_grant_while_off() -> Vec<FiStep> {
+    trace![grant_by(A, P, FiWriter::Community)]
+}
+
+/// `enable-only`: switching on with an empty list admits nobody.
+fn fault_enable_only() -> Vec<FiStep> {
+    trace![enable(A), admit(client("s1", A), Allow)]
 }
 
 // ---- Fixture round-trip ------------------------------------------------
@@ -434,7 +575,10 @@ fn passes(name: &str, trace: &[FiStep], required: &[Expect]) {
         .unwrap_or_else(|e| panic!("{name} must pass: {e}"));
 }
 
-fn fails_at(name: &str, trace: &[FiStep], at: usize, reason: &str) {
+/// The fault is always a trace's last step, so every step before it must
+/// have been legal: the failure is the fault, not something earlier.
+fn fails_at(name: &str, trace: &[FiStep], reason: &str) {
+    let at = trace.len() - 1;
     let got = check_fi_trace(&committed(name, trace), &[]);
     let (step_index, detail) = match got {
         Err(TransitionError::IllegalTransition { step_index, detail })
@@ -486,6 +630,15 @@ fn honest_traces_pass_with_their_required_decisions() {
         ],
     );
     passes(
+        "nip_fi_disable_then_enable.jsonl",
+        &disable_then_enable(),
+        &[
+            Expect::at("admit", Deny, A),
+            Expect::at("live", Allow, B),
+            Expect::at("execute", Deny, A),
+        ],
+    );
+    passes(
         "nip_fi_remove_then_regrant.jsonl",
         &remove_then_regrant(),
         &[
@@ -498,80 +651,111 @@ fn honest_traces_pass_with_their_required_decisions() {
 
 #[test]
 fn each_model_fault_fails_for_its_invariant() {
-    fails_at("nip_fi_bad_client.jsonl", &fault_client(), 1, "SelfTrusted");
+    fails_at("nip_fi_bad_client.jsonl", &fault_client(), "SelfTrusted");
     fails_at(
         "nip_fi_bad_owner.jsonl",
         &fault_owner(),
-        1,
         "DelegationTrusted",
     );
-    fails_at("nip_fi_bad_oa.jsonl", &fault_oa(), 1, "BadOa");
+    fails_at("nip_fi_bad_oa.jsonl", &fault_oa(), "BadOa");
     fails_at(
         "nip_fi_bad_audience.jsonl",
         &fault_audience(),
-        2,
         "CommunityBound",
     );
-    fails_at(
-        "nip_fi_bad_borrow.jsonl",
-        &fault_borrow(),
-        1,
-        "CommunityBound",
-    );
+    fails_at("nip_fi_bad_borrow.jsonl", &fault_borrow(), "CommunityBound");
     fails_at(
         "nip_fi_bad_grant.jsonl",
         &fault_grant(),
-        2,
         "MembershipIndependent",
     );
     fails_at(
         "nip_fi_bad_cached.jsonl",
         &fault_cached(),
-        3,
         "LiveTrustCurrent",
     );
     fails_at(
         "nip_fi_bad_live_regrant.jsonl",
         &fault_live_regrant(),
-        4,
-        "fenced",
+        "trust ended",
     );
-    fails_at("nip_fi_bad_expired.jsonl", &fault_expired(), 2, "lapsed");
+    fails_at("nip_fi_bad_expired.jsonl", &fault_expired(), "lapsed");
     fails_at(
         "nip_fi_bad_snapshot.jsonl",
         &fault_snapshot(),
-        4,
         "DeferredTrustCurrent",
     );
-    fails_at("nip_fi_bad_regrant.jsonl", &fault_regrant(), 5, "fenced");
+    fails_at("nip_fi_bad_regrant.jsonl", &fault_regrant(), "trust ended");
     fails_at(
         "nip_fi_bad_permissions.jsonl",
         &fault_permissions(),
-        3,
         "MembershipIndependent",
     );
     fails_at(
         "nip_fi_bad_after_removal.jsonl",
         &fault_after_removal(),
-        2,
         "SelfTrusted",
     );
     fails_at(
         "nip_fi_bad_unlisted_live.jsonl",
         &fault_unlisted_live(),
-        3,
-        "no longer listed",
+        "trust ended",
     );
     fails_at(
         "nip_fi_bad_self_owner.jsonl",
         &fault_self_owner(),
-        1,
         "own owner",
     );
 }
 
 /// A scenario that required a refusal fails when the relay never decided:
 /// silence is not a denial.
+/// The operator holds only the switch: off fences everything there, on
+/// revives nothing, and a list write is never the operator's.
+#[test]
+fn the_operator_switch_and_the_community_list_are_separate() {
+    fails_at(
+        "nip_fi_bad_disabled_live.jsonl",
+        &fault_disabled_live(),
+        "trust ended",
+    );
+    fails_at(
+        "nip_fi_bad_disabled_admit.jsonl",
+        &fault_disabled_admit(),
+        "allowlist is off",
+    );
+    fails_at(
+        "nip_fi_bad_reenable_live.jsonl",
+        &fault_reenable_live(),
+        "trust ended",
+    );
+    fails_at(
+        "nip_fi_bad_reenable_work.jsonl",
+        &fault_reenable_work(),
+        "DeferredTrustCurrent",
+    );
+    fails_at(
+        "nip_fi_bad_operator_grant.jsonl",
+        &fault_operator_grant(),
+        "written by the operator",
+    );
+    fails_at(
+        "nip_fi_bad_operator_remove.jsonl",
+        &fault_operator_remove(),
+        "written by the operator",
+    );
+    fails_at(
+        "nip_fi_bad_grant_while_off.jsonl",
+        &fault_grant_while_off(),
+        "while the allowlist is off",
+    );
+    fails_at(
+        "nip_fi_bad_enable_only.jsonl",
+        &fault_enable_only(),
+        "SelfTrusted",
+    );
+}
+
 #[test]
 fn a_missing_required_decision_is_a_coverage_breach() {
     let mut trace = cross_community();
@@ -602,7 +786,7 @@ fn verifier_success_without_a_terminal_admission_is_rejected() {
     );
     let only = committed(
         "nip_fi_bad_verify_only.jsonl",
-        &[policy(A, &[P]), verified("s1", A)],
+        &trace![policy(A, &[P]), verified("s1", A)],
     );
     let got = check_fi_trace(&only, &[]);
     assert!(
@@ -621,23 +805,21 @@ fn verifier_success_without_a_terminal_admission_is_rejected() {
     );
     fails_at(
         "nip_fi_bad_verify_served.jsonl",
-        &[
+        &trace![
             policy(A, &[P]),
             verified("s1", A),
             live("s1", 1_000, FiAccess::Allowed, Allow),
         ],
-        2,
         "never admitted",
     );
     fails_at(
         "nip_fi_bad_verify_moved.jsonl",
-        &[
+        &trace![
             policy(A, &[P]),
             policy(B, &[P]),
             verified("s1", A),
             admit(client("s1", B), Allow),
         ],
-        3,
         "another community",
     );
 }
@@ -649,16 +831,22 @@ fn a_recorded_owner_fences_and_refuses_self_sessions() {
         &owner_link_fences_self(),
         &[Expect::at("admit", Deny, A), Expect::at("live", Allow, B)],
     );
-    let base = || owner_link_fences_self()[..5].to_vec();
+    let base = || {
+        let t = owner_link_fences_self();
+        let link = t
+            .iter()
+            .position(|s| matches!(s.action, FiAction::OwnerLink { .. }))
+            .unwrap();
+        t[..=link].to_vec()
+    };
     let mut served = base();
     served.push(live("s1", 1_000, FiAccess::Allowed, Allow));
-    fails_at("nip_fi_bad_owner_link_served.jsonl", &served, 5, "fenced");
+    fails_at("nip_fi_bad_owner_link_served.jsonl", &served, "trust ended");
     let mut readmit = base();
     readmit.push(admit(selfagent("s3", A), Allow));
     fails_at(
         "nip_fi_bad_owner_link_self.jsonl",
         &readmit,
-        5,
         "recorded owner",
     );
     let mut conflict = base();
@@ -672,7 +860,6 @@ fn a_recorded_owner_fences_and_refuses_self_sessions() {
     fails_at(
         "nip_fi_bad_owner_conflict.jsonl",
         &conflict,
-        5,
         "conflicts with the recorded owner",
     );
 }
@@ -692,7 +879,11 @@ fn a_silent_seam_is_a_coverage_breach() {
 /// An emitter that leaves out the owner must not read as a self Client.
 #[test]
 fn an_admission_without_owner_does_not_parse() {
-    let line = to_jsonl(&agent_ok()[1..2]);
+    let step = agent_ok()
+        .into_iter()
+        .find(|s| matches!(s.action, FiAction::Admit { .. }))
+        .unwrap();
+    let line = to_jsonl(&[step]);
     let mut v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
     assert!(
         serde_json::from_value::<FiStep>(v.clone()).is_ok(),

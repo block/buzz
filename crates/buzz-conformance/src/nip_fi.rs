@@ -31,9 +31,18 @@
 //! only verifier success is a coverage breach, and a use of such a session
 //! is a use of a session never admitted.
 //!
+//! Trust has two independent sources. The relay operator only switches a
+//! community's allowlist on or off ([`FiAction::Enable`],
+//! [`FiAction::Disable`]); the community alone adds and removes keys
+//! ([`FiAction::Grant`], [`FiAction::Remove`]) while it is on. An allowed
+//! decision needs both: enabled, and the principal listed. A list write by
+//! the operator is illegal, so operator-configured keys fail replay.
+//!
 //! A removal fences every admission of that principal in that community
-//! made before it. A later regrant lets new admissions in but never revives
-//! a fenced one or the work it queued.
+//! made before it; disabling fences every admission in the community. A
+//! later regrant or re-enable lets new admissions in but never revives a
+//! fenced one or the work it queued. Disabling keeps the community's
+//! entries, so re-enabling serves them again to new admissions only.
 //!
 //! Denials are always legal here: the relay may refuse for reasons outside
 //! the model. Whether a scenario's refusals actually happened is coverage,
@@ -106,6 +115,17 @@ pub enum FiAccess {
     NoChannel,
 }
 
+/// Who wrote a list entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FiWriter {
+    /// The community's own management path.
+    Community,
+    /// The relay operator: config, admin API or any path outside the
+    /// community's control.
+    Operator,
+}
+
 /// The kind of use of an admitted session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -120,24 +140,39 @@ pub enum FiUse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FiAction {
-    /// The allowlist a community serves, from the shared source of truth.
-    /// A community with no `policy` step is unconfigured. Adding a key back
-    /// after a removal is a regrant.
-    Policy {
+    /// The operator switched the community's allowlist on. Every community
+    /// starts off with an empty list.
+    Enable {
         /// The community's canonical URI, opaque.
         community: OpaqueId,
-        /// Its listed keys. Empty disables the issuer there.
-        keys: BTreeSet<ActorLabel>,
+    },
+    /// The operator switched it off: every admission in the community and
+    /// the work it queued is fenced, on every pod. Entries are kept.
+    Disable {
+        /// The community, opaque.
+        community: OpaqueId,
+    },
+    /// A key added to the community's list, committed to the shared store.
+    /// Adding a key back after a removal is a regrant.
+    Grant {
+        /// The community, opaque.
+        community: OpaqueId,
+        /// The added key.
+        principal: ActorLabel,
+        /// Who wrote it.
+        by: FiWriter,
     },
     /// A removal committed to the shared store for `principal` in
     /// `community`. It unlists the key and fences every earlier admission
-    /// of that principal there, on every pod. A later `policy` step listing
-    /// the key again is a regrant: it admits anew and revives nothing.
+    /// of that principal there, on every pod. A later grant is a regrant:
+    /// it admits anew and revives nothing.
     Remove {
         /// The community, opaque.
         community: OpaqueId,
         /// The removed key.
         principal: ActorLabel,
+        /// Who wrote it.
+        by: FiWriter,
     },
     /// The relay recorded `owner` as the stored owner of `agent` in
     /// `community`. From here on `agent` may only be admitted on delegated
@@ -224,7 +259,9 @@ impl FiAction {
     /// A short stable name for the action kind.
     pub fn kind(&self) -> &'static str {
         match self {
-            FiAction::Policy { .. } => "policy",
+            FiAction::Enable { .. } => "enable",
+            FiAction::Disable { .. } => "disable",
+            FiAction::Grant { .. } => "grant",
             FiAction::Remove { .. } => "remove",
             FiAction::OwnerLink { .. } => "owner_link",
             FiAction::Verified { .. } => "verified",
@@ -298,7 +335,8 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
     if trace.is_empty() {
         return Err(breach("empty nip-fi trace"));
     }
-    let mut policy: BTreeMap<&OpaqueId, BTreeSet<&ActorLabel>> = BTreeMap::new();
+    let mut enabled: BTreeSet<&OpaqueId> = BTreeSet::new();
+    let mut lists: BTreeMap<&OpaqueId, BTreeSet<&ActorLabel>> = BTreeMap::new();
     let mut sessions: BTreeMap<&OpaqueId, Session<'_>> = BTreeMap::new();
     // work -> the session that enqueued it.
     let mut work: BTreeMap<&OpaqueId, &OpaqueId> = BTreeMap::new();
@@ -320,15 +358,45 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
         }
         let kind = step.action.kind();
         match &step.action {
-            FiAction::Policy { community, keys } => {
-                policy.insert(community, keys.iter().collect());
+            FiAction::Enable { community } => {
+                enabled.insert(community);
+                seen.insert((kind, None, community));
+            }
+            FiAction::Disable { community } => {
+                enabled.remove(community);
+                for s in sessions.values_mut() {
+                    if s.community == community {
+                        s.fenced = true;
+                    }
+                }
+                seen.insert((kind, None, community));
+            }
+            FiAction::Grant {
+                community,
+                principal,
+                by,
+            } => {
+                if *by != FiWriter::Community {
+                    return Err(illegal(i, "a list entry written by the operator".into()));
+                }
+                if !enabled.contains(community) {
+                    return Err(illegal(
+                        i,
+                        "a key granted while the allowlist is off".into(),
+                    ));
+                }
+                lists.entry(community).or_default().insert(principal);
                 seen.insert((kind, None, community));
             }
             FiAction::Remove {
                 community,
                 principal,
+                by,
             } => {
-                if let Some(keys) = policy.get_mut(community) {
+                if *by != FiWriter::Community {
+                    return Err(illegal(i, "a list entry written by the operator".into()));
+                }
+                if let Some(keys) = lists.get_mut(community) {
                     keys.remove(principal);
                 }
                 for s in sessions.values_mut() {
@@ -397,12 +465,13 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                         "CommunityBound: admitted an event signed for another community".into(),
                     ));
                 }
-                let Some(keys) = policy.get(community) else {
+                if !enabled.contains(community) {
                     return Err(illegal(
                         i,
-                        "CommunityBound: admitted in an unconfigured community".into(),
+                        "CommunityBound: admitted where the allowlist is off".into(),
                     ));
-                };
+                }
+                let keys = lists.get(community).cloned().unwrap_or_default();
                 if *evidence != FiEvidence::Valid {
                     return Err(illegal(
                         i,
@@ -492,7 +561,7 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                         ),
                     });
                 }
-                trusted(i, kind, "LiveTrustCurrent", s, &policy)?;
+                trusted(i, kind, "LiveTrustCurrent", s)?;
                 if let Some(w) = queued {
                     if work.insert(w, session).is_some() {
                         return Err(illegal(i, "work enqueued twice".into()));
@@ -521,7 +590,7 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                         format!("MembershipIndependent: execute allowed with {access:?}"),
                     ));
                 }
-                trusted(i, kind, "DeferredTrustCurrent", s, &policy)?;
+                trusted(i, kind, "DeferredTrustCurrent", s)?;
             }
             FiAction::ImplBug { seam } => {
                 return Err(breach(&format!("{seam} exited without recording a step")));
@@ -549,26 +618,14 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
 }
 
 /// The session's principal is listed now and its admission is unfenced.
-fn trusted(
-    i: usize,
-    kind: &str,
-    inv: &str,
-    s: &Session<'_>,
-    policy: &BTreeMap<&OpaqueId, BTreeSet<&ActorLabel>>,
-) -> Result<(), TransitionError> {
+/// Every way trust ends (removal, disablement, an owner link) fences the
+/// sessions it covers, and nothing unfences, so a session is currently
+/// trusted exactly when it is unfenced.
+fn trusted(i: usize, kind: &str, inv: &str, s: &Session<'_>) -> Result<(), TransitionError> {
     if s.fenced {
         return Err(TransitionError::StateMismatch {
             step_index: i,
-            detail: format!("{inv}: {kind} allowed on an admission a removal fenced"),
-        });
-    }
-    if !policy
-        .get(s.community)
-        .is_some_and(|k| k.contains(s.principal))
-    {
-        return Err(TransitionError::StateMismatch {
-            step_index: i,
-            detail: format!("{inv}: {kind} allowed for a principal no longer listed"),
+            detail: format!("{inv}: {kind} allowed on an admission whose trust ended"),
         });
     }
     Ok(())
