@@ -1526,9 +1526,12 @@ mod tests {
             .handle_sas_confirm(&sas_confirm)
             .expect("sas-confirm");
         target.confirm_target_sas().expect("target confirm");
-        let payload = source
-            .send_payload(PayloadType::Nsec, Zeroizing::new("nsec1test".into()))
-            .expect("payload");
+        // Oversize plain text: decrypting it would fail, so this proves
+        // `reject_payload` never tries.
+        let payload = EventBuilder::new(Kind::Custom(PAIRING_KIND), "x".repeat(11_013))
+            .tags([Tag::public_key(target.pubkey())])
+            .sign_with_keys(&source.keys)
+            .unwrap();
 
         target.reject_payload(&payload).expect("reject payload");
         assert_eq!(target.state(), SessionState::PayloadExchanged);
