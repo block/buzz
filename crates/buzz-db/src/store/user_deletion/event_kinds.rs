@@ -128,8 +128,9 @@ pub const RETAINED: &[i32] = &[30617, 30618, 40100];
 pub const NOT_DELETED: &[i32] = &[
     // Repository governance and NIP-34 patches, pull requests, issues, statuses.
     9060, 9061, 9062, 1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633,
-    // Channel administration and moderation commands.
-    9000, 9001, 9002, 9005, 9008, 9050, 9040, 9041, 9042, 9043, 9044,
+    // Channel administration and moderation commands, and a membership
+    // authority's decision on a request (9023).
+    9000, 9001, 9002, 9005, 9008, 9023, 9050, 9040, 9041, 9042, 9043, 9044,
     // Huddle lifecycle and guidelines.
     48100, 48101, 48102, 48103, 48106,
     // Community administration commands: membership, roles, workspace profile and grants.
