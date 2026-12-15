@@ -116,8 +116,20 @@ pub(super) async fn publish(
     signer: &Keys,
     event: Event,
 ) -> Result<(), String> {
+    publish_message(state, tenant, signer, event)
+        .await
+        .map(|_| ())
+}
+
+/// [`publish`], with the relay's OK message when the event is accepted.
+pub(super) async fn publish_message(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    signer: &Keys,
+    event: Event,
+) -> Result<String, String> {
     match ingest_event(state, tenant, event, http_auth(signer)).await {
-        Ok(result) if result.accepted => Ok(()),
+        Ok(result) if result.accepted => Ok(result.message),
         Ok(result) => Err(result.message),
         Err(error) => Err(format!("{error:?}")),
     }
@@ -439,14 +451,6 @@ async fn only_the_authoritys_accepted_list_is_stored() {
             &tenant,
             sealed.authority.clone(),
             list(&tenant, &sealed, t - 200, members),
-            "invalid:",
-        ),
-        (
-            "the current list again",
-            &state,
-            &tenant,
-            sealed.authority.clone(),
-            current.clone(),
             "invalid:",
         ),
     ];
@@ -868,14 +872,44 @@ async fn a_list_fires_the_notices_of_the_changes_it_stands_for() {
         4
     );
     assert_eq!(notices(&state, &tenant, channel, &member, 44100).await, 1);
-    // The same list again is refused and fires nothing.
-    assert!(publish(&state, &tenant, &sealed.authority, renewal)
-        .await
-        .is_err());
+    // The same list again (a retry after a lost OK) is confirmed as a
+    // duplicate and fires nothing: no notice, no re-signed discovery event.
+    assert_eq!(
+        publish_message(&state, &tenant, &sealed.authority, renewal.clone())
+            .await
+            .as_deref(),
+        Ok("duplicate:"),
+        "a resend of the current list is a duplicate, not invalid"
+    );
     assert_eq!(
         system_notices(&state, &tenant, channel, "member_joined").await,
         4
     );
+    assert_eq!(notices(&state, &tenant, channel, &member, 44100).await, 1);
+    assert_eq!(live_ids().await, discovery_before, "and re-signs nothing");
+    // A different list at the same second with a higher id is not the head.
+    let same_second = renewal.created_at.as_secs();
+    let rival = (0..)
+        .map(|n| {
+            list(
+                &tenant,
+                &sealed,
+                same_second,
+                &[
+                    (&owner, "owner"),
+                    (&admin, "admin"),
+                    (&member, "member"),
+                    (&dropped, "member"),
+                    (&key(), if n % 2 == 0 { "member" } else { "admin" }),
+                ],
+            )
+        })
+        .find(|candidate| candidate.id.as_bytes() > renewal.id.as_bytes())
+        .expect("a rival with a higher id");
+    assert!(publish_message(&state, &tenant, &sealed.authority, rival)
+        .await
+        .expect_err("a different list at the head's second is not newer")
+        .contains("not newer"),);
 
     // A role change and a removal. A system message is keyed by its content
     // and second, as for a kind:9000, so the second list comes a second later.

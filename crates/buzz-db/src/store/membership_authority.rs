@@ -100,6 +100,10 @@ pub enum AuthorityListWrite {
     Applied(Box<AppliedAuthorityList>),
     /// The accept rule refused the list. Nothing was written.
     Refused(ListRejection),
+    /// The list is the channel's stored current list: a resend of one already
+    /// accepted (a retry after a lost OK). Nothing was written and nothing
+    /// follows from it.
+    Duplicate,
     /// The channel is gone, has no membership authority, or its authority is
     /// not the list's signer, so the list is not one this channel accepts.
     /// Nothing was written.
@@ -179,6 +183,12 @@ async fn apply_authority_list(
     };
 
     let held = held_head(&mut tx, kind, &signer, channel_id).await?;
+    // A resend of the stored head is not a stale list but one already
+    // accepted: the same event id, so the same list.
+    if held.as_ref().is_some_and(|head| head.id == event.id) {
+        tx.rollback().await?;
+        return Ok(AuthorityListWrite::Duplicate);
+    }
     let channel_text = channel_id.to_string();
     let pin = ListPin {
         authority: &event.pubkey,
