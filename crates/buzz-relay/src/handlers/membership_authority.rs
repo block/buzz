@@ -11,9 +11,11 @@
 use std::sync::Arc;
 
 use buzz_core::channel::ChannelType;
+use buzz_core::membership_authority::decision::{parse_decision, Decision};
 use buzz_core::membership_authority::{is_lower_hex_key, MEMBERSHIP_AUTHORITY_TAG};
 use buzz_core::TenantContext;
 use buzz_db::membership_authority::AuthorityListWrite;
+use buzz_db::membership_authority_requests::DecisionWrite;
 use nostr::{Event, PublicKey};
 use uuid::Uuid;
 
@@ -26,21 +28,31 @@ use crate::state::AppState;
 pub(crate) const NOT_A_RELAY_MEMBER: &str = "restricted: not a relay member";
 
 /// The kinds a key that is no community member may publish as the named
-/// authority of a channel (NIP-MA): the channel's member list. The routing of
-/// each limits it to a channel the signer is the authority of.
+/// authority of a channel (NIP-MA): the channel's member list and its decisions
+/// on membership requests. The routing of each limits it to a channel the
+/// signer is the authority of.
 pub(crate) fn authority_only_may_write(kind: u32) -> bool {
-    matches!(kind, buzz_core::kind::KIND_NIP29_GROUP_MEMBERS)
+    matches!(
+        kind,
+        buzz_core::kind::KIND_NIP29_GROUP_MEMBERS | buzz_core::kind::KIND_NIP29_REQUEST_DECISION
+    )
 }
 
 /// The kinds a key that is no community member may read as the named authority
-/// of a channel: the channel's metadata (it needs it to sign a list) and its
-/// member list. What it reads of them is limited to its own channels by the
-/// grants, since it has no channel access of its own.
+/// of a channel: the channel's metadata (it needs it to sign a list), its member
+/// list, its pending requests and its own kind:9023 decisions, which it reads
+/// back to know what it decided. What it reads of them is limited to its own
+/// channels by the grants, since it has no channel access of its own, and a
+/// decision is further limited to the ones it signed: the read's SQL matches
+/// the reader's own pubkey in the channels it is the live authority of, so a
+/// filter need not name any author.
 pub(crate) fn authority_only_may_read(kind: u32) -> bool {
     matches!(
         kind,
-        buzz_core::kind::KIND_NIP29_GROUP_METADATA | buzz_core::kind::KIND_NIP29_GROUP_MEMBERS
-    )
+        buzz_core::kind::KIND_NIP29_GROUP_METADATA
+            | buzz_core::kind::KIND_NIP29_GROUP_MEMBERS
+            | buzz_core::kind::KIND_NIP29_REQUEST_DECISION
+    ) || buzz_core::membership_authority::decision::is_request_kind(kind)
 }
 
 /// What a key admitted only as a channel's named authority is told when a read
@@ -117,10 +129,6 @@ pub(crate) const AUTHORITY_IMMUTABLE: &str = "a channel's membership authority c
 /// another key or `none`: a handoff, which a later change implements.
 const HANDOFF_NOT_SUPPORTED: &str =
     "restricted: changing a membership authority is not supported yet";
-
-/// Refusal for a kind:9023 until the relay decides requests.
-pub(crate) const DECISIONS_NOT_ACCEPTED: &str =
-    "restricted: membership decisions are not accepted yet";
 
 /// Refusal for a kind:5 or kind:9005 that targets the current member list
 /// (kind:39002) of a channel with a membership authority. Such a list is
@@ -417,6 +425,79 @@ pub(crate) async fn accept_list(
     )
     .await;
 
+    Ok(IngestResult {
+        event_id: event.id.to_hex(),
+        accepted: true,
+        message: String::new(),
+    })
+}
+
+/// Refusal for a kind:9023 whose signer is not the channel's membership
+/// authority, or that names no channel this community has.
+const NOT_THE_AUTHORITY: &str =
+    "restricted: only a channel's membership authority can decide its requests";
+
+/// A kind:9023 that is well formed, or the refusal.
+pub(crate) fn parse(event: &Event) -> Result<Decision, IngestError> {
+    parse_decision(event).map_err(|error| IngestError::Rejected(format!("invalid: {error}")))
+}
+
+/// Accept the kind:9023 `event`, the authority's decision on a pending
+/// request: check it against the request and the lists the channel kept,
+/// store it and settle the request in one transaction, and fan the decision
+/// out to the people it concerns. Nothing about the channel's membership
+/// changes: only the authority's list does that, and the decision cites the
+/// one that did. The caller checked the signature, the signer's
+/// authentication and the write gates.
+pub(crate) async fn accept_decision(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    event: &Event,
+    decision: &Decision,
+) -> Result<IngestResult, IngestError> {
+    let channel_id = decision.channel;
+    match super::ingest::load_channel_for_write(tenant, state, channel_id).await? {
+        Some(channel) if channel.membership_authority_key() == Some(event.pubkey) => {}
+        _ => return Err(IngestError::Rejected(NOT_THE_AUTHORITY.into())),
+    }
+    let write = state
+        .db
+        .decide_membership_request(
+            buzz_db::Scope::Channel(tenant.community(), channel_id),
+            event,
+            decision,
+        )
+        .await
+        .map_err(|error| {
+            IngestError::Internal(format!(
+                "error: membership decision failed: {}",
+                error.kind()
+            ))
+        })?;
+    let stored = match write {
+        DecisionWrite::Decided(stored) => stored,
+        DecisionWrite::Duplicate(_) => {
+            return Ok(IngestResult {
+                event_id: event.id.to_hex(),
+                accepted: true,
+                message: "duplicate:".into(),
+            });
+        }
+        DecisionWrite::Refused(reason) => {
+            return Err(IngestError::Rejected(format!("invalid: {reason}")));
+        }
+        DecisionWrite::NotAuthorityChannel => {
+            return Err(IngestError::Rejected(NOT_THE_AUTHORITY.into()));
+        }
+    };
+    deliver_persistent_event(
+        tenant,
+        state,
+        &stored,
+        buzz_core::kind::KIND_NIP29_REQUEST_DECISION,
+        &event.pubkey.to_hex(),
+    )
+    .await;
     Ok(IngestResult {
         event_id: event.id.to_hex(),
         accepted: true,
