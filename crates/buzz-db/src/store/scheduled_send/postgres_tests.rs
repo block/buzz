@@ -1478,3 +1478,217 @@ async fn expiring_a_status_queues_cleanup_of_the_authors_index_row() {
     indexer.apply(&cleanup[0]).await.unwrap();
     assert_eq!(rows().await, 0);
 }
+
+/// A community with its allowlist switched on, its owner, and its issuer.
+async fn allowlisted_community(db: &Db) -> (CommunityId, Keys, String) {
+    let owner = Keys::generate();
+    let host = format!("sched-grant-{}.example.org", Uuid::new_v4().simple());
+    let crate::CreateCommunityWithOwnerResult::Created(community) = db
+        .create_community_with_owner(
+            crate::Scope::Fleet,
+            &host,
+            &owner.public_key().to_hex(),
+            &Keys::generate(),
+        )
+        .await
+        .expect("community")
+        .outcome
+    else {
+        panic!("new community");
+    };
+    db.set_nip_fi_allowlist_enabled(crate::Scope::Home(community.id), &host, true)
+        .await
+        .expect("enable")
+        .expect("switch");
+    (
+        community.id,
+        owner,
+        format!("urn:buzz:nip-fi:allowlist:https://{host}"),
+    )
+}
+
+/// Add or remove `key` on `community`'s list as its `owner`. Returns the
+/// key's generation after the edit (`None` once removed).
+async fn edit_grant(
+    db: &Db,
+    (community, owner, issuer): &(CommunityId, Keys, String),
+    key: &[u8; 32],
+    add: bool,
+) -> Option<i64> {
+    let mut id = [0u8; 32];
+    id[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    let outcome = db
+        .mutate_nip_fi_allowlist(
+            crate::Scope::Home(*community),
+            &owner.public_key().to_bytes(),
+            key,
+            &id,
+            chrono::Utc::now().timestamp() as u64,
+            add,
+        )
+        .await
+        .expect("mutate");
+    assert!(
+        matches!(
+            outcome.1,
+            crate::store::nip_fi_virtual::NipFiAllowlistMutation::Applied { .. }
+        ),
+        "list edit refused"
+    );
+    db.nip_fi_virtual_grant(issuer, key)
+        .await
+        .expect("grant read")
+}
+
+/// Release `schedule` in a transaction that is rolled back, reporting only
+/// whether the virtual grant check would let it send.
+#[allow(clippy::too_many_arguments)]
+async fn release_outcome(
+    db: &Db,
+    community: CommunityId,
+    issuer: &str,
+    author: &Keys,
+    owner: Option<[u8; 32]>,
+    schedule: &str,
+    adm: (i64, i32),
+    grant_generation: i64,
+) -> MarkSentOutcome {
+    let author_bytes = author.public_key().to_bytes();
+    let mut tx = db
+        .begin_event_write_transaction(crate::WriteScope::Home(community))
+        .await
+        .expect("release tx");
+    let status = status_event(&Keys::generate(), author, schedule);
+    let outcome = mark_schedule_sent_in_transaction(
+        &mut tx,
+        &PendingSchedule {
+            author: &author_bytes,
+            schedule_id: schedule,
+            generation: 1,
+        },
+        Some(DueNipFi {
+            modes: ENFORCE_ONLY,
+            issuer,
+            iat_secs: adm.0 - 3600,
+            iat_nanos: 0,
+            admitted_at_secs: adm.0,
+            admitted_at_nanos: adm.1,
+            owner,
+            grant_generation: Some(grant_generation),
+        }),
+        300,
+        || Ok((T, status.clone())),
+    )
+    .await
+    .expect("mark sent");
+    drop(tx);
+    outcome
+}
+
+/// A queued send admitted under a virtual grant keeps the generation it was
+/// accepted under. Removing the principal fences it at release and at accept, a
+/// regrant admits new work but never revives it, and the sweep cancels only
+/// the retired generation. The same owner's grant in another community, and
+/// a self client in the same one, are untouched.
+/// Mutations: `is_grant_withdrawn` returning false → RED (the removed
+/// agent's send releases); dropping the generation from the sweep's
+/// `NOT EXISTS` → RED (a regranted principal's stale send survives the sweep).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn removed_virtual_grant_fences_queued_sends_and_regrant_revives_nothing() {
+    let f = fixture().await;
+    let a = allowlisted_community(&f.db).await;
+    let b = allowlisted_community(&f.db).await;
+    let (block, agent, client) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let block_key = block.public_key().to_bytes();
+    let g1 = edit_grant(&f.db, &a, &block_key, true)
+        .await
+        .expect("granted");
+    let c1 = edit_grant(&f.db, &a, &client.public_key().to_bytes(), true)
+        .await
+        .expect("granted");
+    let gb = edit_grant(&f.db, &b, &block_key, true)
+        .await
+        .expect("granted");
+
+    // Issue time predates admission by an hour. This context carries no expiry.
+    let adm = f.db.storage_clock_now().await.expect("clock");
+    let ctx = |issuer, owner, generation| NipFiAdmissionContext {
+        grant_generation: Some(generation),
+        ..fi_ctx(issuer, (adm.0 - 3600, 0), adm, owner)
+    };
+    let delegated = ActiveSchedule {
+        owner: Some(block_key),
+        owner_provenance: OwnerProvenance::NipFi,
+        ..ACTIVE
+    };
+    let accept = |community, author: &Keys, schedule: &str, active, nip_fi| {
+        let (db, author, schedule) = (f.db.clone(), author.clone(), schedule.to_owned());
+        async move {
+            store_gen1(&db, community, &author, &schedule, active, Some(nip_fi), T)
+                .await
+                .1
+        }
+    };
+    let (s_agent, s_client, s_other) = (schedule_id(), schedule_id(), schedule_id());
+    let owned = Some(block_key);
+    assert_eq!(
+        accept(a.0, &agent, &s_agent, delegated, ctx(&a.2, owned, g1)).await,
+        InstructionOutcome::Stored
+    );
+    assert_eq!(
+        accept(a.0, &client, &s_client, ACTIVE, ctx(&a.2, None, c1)).await,
+        InstructionOutcome::Stored
+    );
+    assert_eq!(
+        accept(b.0, &agent, &s_other, delegated, ctx(&b.2, owned, gb)).await,
+        InstructionOutcome::Stored
+    );
+    // The original grant still permits release.
+    assert!(matches!(
+        release_outcome(&f.db, a.0, &a.2, &agent, owned, &s_agent, adm, g1).await,
+        MarkSentOutcome::Sent(_)
+    ));
+
+    // Remove Block in A, then regrant it.
+    assert_eq!(edit_grant(&f.db, &a, &block_key, false).await, None);
+    let g2 = edit_grant(&f.db, &a, &block_key, true)
+        .await
+        .expect("regranted");
+    assert_ne!(g2, g1);
+
+    assert_eq!(
+        release_outcome(&f.db, a.0, &a.2, &agent, owned, &s_agent, adm, g1).await,
+        MarkSentOutcome::Disconnected,
+        "a regrant must not revive work queued under the removed generation"
+    );
+    assert_eq!(
+        accept(a.0, &agent, &schedule_id(), delegated, ctx(&a.2, owned, g1)).await,
+        InstructionOutcome::Disconnected,
+        "an old session cannot enqueue after removal"
+    );
+    let s_fresh = schedule_id();
+    assert_eq!(
+        accept(a.0, &agent, &s_fresh, delegated, ctx(&a.2, owned, g2)).await,
+        InstructionOutcome::Stored,
+        "a session admitted after the regrant enqueues"
+    );
+
+    let (cancelled, drained) =
+        f.db.cancel_ungranted_schedules(T, 100)
+            .await
+            .expect("sweep");
+    assert_eq!((cancelled, drained), (1, true));
+    assert_eq!(f.state_in(a.0, &agent, &s_agent).await, "cancelled");
+    assert_eq!(f.state_in(a.0, &agent, &s_fresh).await, "pending");
+    assert_eq!(f.state_in(a.0, &client, &s_client).await, "pending");
+    assert_eq!(f.state_in(b.0, &agent, &s_other).await, "pending");
+    assert!(matches!(
+        release_outcome(&f.db, b.0, &b.2, &agent, owned, &s_other, adm, gb).await,
+        MarkSentOutcome::Sent(_)
+    ));
+    assert!(matches!(
+        release_outcome(&f.db, a.0, &a.2, &client, None, &s_client, adm, c1).await,
+        MarkSentOutcome::Sent(_)
+    ));
+}
