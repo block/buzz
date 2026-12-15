@@ -1774,6 +1774,19 @@ pub(crate) mod tests {
                 virtual_admission_denial(&f.state, &second, None).await,
                 Some(Denied)
             );
+            let renewed = f.assertion(&agent, Some(&owner)).await;
+            assert_eq!(
+                virtual_admission_denial(&f.state, &renewed, stored).await,
+                None,
+                "re-enable admits evidence verified under the new generation"
+            );
+            let renewed = f.assertion(&client, None).await;
+            assert_ne!(second.grant_generation(), renewed.grant_generation());
+            assert_eq!(
+                virtual_admission_denial(&f.state, &renewed, None).await,
+                None,
+                "re-enable admits fresh self evidence"
+            );
         }
 
         /// A failed grant read is `authorization unavailable`, never an
