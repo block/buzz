@@ -495,14 +495,17 @@ newest valid list it remembers (`H`, if any), a reader handles each
 kind:39002 it sees like this:
 
 0. **A creator pin finds the authority through the creator's upgrades.**
-   A reader pinned to the creator `X` follows `X`'s upgrades: lists signed
-   by `X` whose `membership_authority` names a key. While it has no `H`, or
-   its `H` names `none`, it takes the newest upgrade from `X` that's newer
-   than `H` and checks it as below; once that list becomes `H`, `A` is the
-   key it names. An upgrade from `X` seen while `H` comes from a live
-   authority is set aside and checked again once that chain ends. A list
-   from `X` with no `membership_authority`, or one naming `none`, grants
-   nothing and doesn't count toward `H`.
+   This step applies only while a reader pinned to the creator `X` has no
+   `H`, or its `H` names `none`. Then it looks for `X`'s upgrades: lists
+   signed by `X` whose `membership_authority` names a key. It takes the
+   newest one that's newer than `H` and checks it as below; once that list
+   becomes `H`, `A` is the key it names. In this state, a list from `X`
+   with no `membership_authority`, or one naming `none`, grants nothing and
+   doesn't count toward `H`. Once an authority is found, steps 1–4 handle
+   every list, including the authority's own handoffs, even when the
+   authority is `X` itself. An upgrade from `X` seen while a live
+   authority other than `X` holds the channel is set aside and checked
+   again once that chain ends at `none`.
 1. **Malformed lists are ignored.** A list is malformed unless it's signed
    by `A`, has exactly one `d` equal to `C`, one `community` equal to `G`,
    exactly one `t` whose value is `stream`, `forum` or `group`, exactly one
@@ -572,8 +575,10 @@ A list the relay never saw, or rejected, can still be `H`.
 | 20 | creator pin `X`, nothing | list from `X` with no `membership_authority` | grants nothing (a relay-era list, not a managed one) |
 | 21 | creator pin `X`, nothing | upgrade list signed by another owner `O` | ignored (malformed: not signed by `X`) |
 | 22 | creator pin `X`, `H` from `K1` naming `none` | newer list from `X` naming `K2` | becomes `H`, grants; pin moves to `K2` |
-| 23 | creator pin `X`, `H` from a live `K1` | newer list from `X` naming `K2` | set aside until `K1`'s chain ends |
+| 23 | creator pin `X`, `H` from a live `K1` | newer list from `X` naming `K2` | set aside until `K1`'s chain ends; forever if `K1` never hands off |
 | 24 | creator pin `X`, nothing | two lists from `X`, naming `K1` and, newer, `K2` | the newer becomes `H`; pin moves to `K2` |
+| 25 | creator pin `X`, `H` is `X`'s upgrade naming `X` | newer list from `X` with no `membership_authority` | becomes `H`, grants (`X` is the authority) |
+| 26 | creator pin `X`, `H` from `X` as authority | newer list from `X` naming `K2` | becomes `H`, grants; pin moves to `K2` (a handoff) |
 
 ## Agent harnesses
 
@@ -620,14 +625,15 @@ close. These are known and accepted.
   but a reader pinned to the creator can't tell and would follow it. A
   creator pin trusts the creator for as long as the channel has no
   authority.
-- **Upgrades only while there's no authority.** The creator MUST NOT sign
-  an upgrade while the channel has an authority. The relay rejects one, but
-  a reader pinned to the creator that hasn't seen the live authority's
-  lists can't tell, and follows it (example 24), parting ways with the
-  relay. Each time the channel has no authority, another owner SHOULD sign
-  at most one upgrade, and an authority SHOULD sign at most one handoff:
-  the relay accepts only the first, readers outside it can't see which, and
-  a key that signs two splits the readers that follow it.
+- **Upgrades only while there's no authority.** The creator MUST NOT sign an
+  upgrade while the channel has an authority. The relay rejects one, but a
+  reader pinned to the creator that hasn't seen the live authority's lists
+  can't tell, and follows it (as in example 24, when `K1` is in fact still
+  live), parting ways with the relay. Each time the channel has no
+  authority, another owner SHOULD sign at most one upgrade, and an authority
+  SHOULD sign at most one handoff: the relay accepts only the first, readers
+  outside it can't see which, and a key that signs two splits the readers
+  that follow it.
 - **A lost key can't hand off.** A channel whose authority's key is gone
   stays with that key; to move on, create a new channel. A stolen key can
   hand the channel to the thief, which is no worse than before, since a
