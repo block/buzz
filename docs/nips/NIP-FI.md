@@ -18,11 +18,12 @@ NIP-FI authorizes a Nostr key when an identity assertion names the same key
 that the client proves through NIP-42 or an accepted HTTP possession proof.
 The relay verifies JWT assertions offline against configured per-issuer JWKS
 snapshots. An optional [relay virtual issuer](#relay-virtual-issuer) verifies
-signed Nostr assertions against the resolved community's operator policy.
+signed Nostr assertions when the operator enables the feature and the
+resolved community trusts the signing principal.
 A relay that executes deferred actions also keeps durable revocation state.
 
 This NIP defines the assertion contract, verification, session lifetime, the
-operator policy for the virtual issuer, and an authenticated issuer→relay
+authority for managing the virtual issuer, and an authenticated issuer→relay
 disconnect API for external issuers. Enrollment, rotation, upstream revocation
 decisions, identity↔key registry, one-identity one-key enforcement, audit, and
 directory integration are outside this spec.
@@ -38,7 +39,8 @@ directory integration are outside this spec.
   Nostr event under the relay virtual issuer profile.
 - **assertion issuer**: the authority whose policy determines whether an
   assertion is valid. An external issuer authenticates subjects and mints
-  JWTs. The virtual issuer verifies signed Nostr events using operator trust.
+  JWTs. The virtual issuer verifies signed Nostr events using the resolved
+  community's allowlist and the operator's enablement policy.
 - **community**: the tenant resolved from a connection's `Host`.  A community
   has one canonical host URI, which is its assertion audience. Its policy
   names the external issuers and virtual issuer keys it trusts.
@@ -190,32 +192,72 @@ and no-fallback semantics.
 
 ## Relay virtual issuer
 
-A relay MAY use locally configured Nostr keys to authorize federation admission.
+A relay MAY support admission using a community-managed list of Nostr keys.
 The virtual issuer authenticates a listed service as a Client and an attested
 agent as an Agent. It requires no external identity service or JWKS.
 
-### Operator policy
+### Community policy
 
-The operator MAY explicitly allowlist Nostr keys for each community. A
-missing or empty allowlist disables the virtual issuer for that community.
-The profile is off by default.
+The relay operator controls whether the virtual issuer is enabled in each
+community. It is off by default. Each community controls one allowlist of
+Nostr keys. Admission requires both operator enablement and a listed
+principal in the resolved community. An empty list authorizes no principals.
 
-Before selecting the policy, the relay MUST resolve the request's Host to the
-serving community, including for dynamically provisioned communities. The
-policy key and the assertion audience are the community's exact canonical
-HTTPS URI, `https://<normalized host>`. Only the resolved community's policy
-can grant trust. A community with only the virtual issuer rejects Bearer
-evidence. An unavailable JWT resolver cannot establish that a JWT binding
-is absent.
+A signed command to add or remove a key MUST be authorized by the signer's
+roster role as owner or admin in the bound community. The relay MUST check
+that role and the enabled state in the same transaction as the mutation.
+Operator status alone grants no entry rights, and community roster roles
+grant no right to change enablement. Disabled communities reject entry
+changes. Reads of the list MUST be scoped to the bound community and
+subject to its management authorization.
+[FI-TRACE-VIRTUAL-AUTHORITY]
+
+The relay MUST bind the request's Host to the serving community before
+loading its enabled state and allowlist, including for dynamically
+provisioned communities. The assertion audience is the community's exact
+canonical HTTPS URI, `https://<normalized host>`. A community with only the
+virtual issuer rejects Bearer evidence. An unavailable JWT resolver cannot
+establish that a JWT binding is absent.
 [FI-TRACE-VIRTUAL-COMMUNITY]
 
-Each configured policy document has a positive, monotonically increasing
-version. Changing any allowlist, deliberately rolling back to an older
-configuration, or disabling all grants requires a higher version. The relay
-MUST refuse different policies with the same version, and an older version
-MUST NOT overwrite shared policy. Unset configuration disables the profile
-on that process and makes no shared update. To disable all grants, apply
-a higher version with an empty community map.
+For a Buzz deployment enforcing only the virtual issuer, set
+`BUZZ_NIP_FI_MODE=enforce`, `BUZZ_NIP_FI_COMMUNITY_SOURCE=database`,
+`BUZZ_NIP_FI_ISSUERS=[]`, and a positive finite
+`BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS`. An empty issuer array is an
+explicit startup choice and authorizes no JWT issuer. Missing, blank, or
+malformed issuer settings remain configuration errors. Access still
+requires the community's enablement and allowlist.
+
+### Allowlist management
+
+The operator submits a NIP-98 signed
+`POST /operator/communities/nip-fi-allowlist` with a JSON body containing
+`community_id`, `expected_host`, and the boolean `enabled`. The signed
+request MUST bind the body. The operator can read the enabled state by
+signing a `GET` to the same path with `community_id` and `expected_host`
+query parameters. The relay MUST check operator authority and require
+the named community to match the expected host for both operations.
+
+Community owners and admins send a NIP-98 signed `POST /api/nip-fi/allowlist`
+with the raw signed NIP-01 event as its JSON body. Kind `9037` adds an entry
+and kind `9038` removes one. The NIP-98 proof MUST bind the exact body bytes
+and use the command signer's key. Each command MUST have empty content and
+exactly these two tags.
+
+| Tag | Meaning |
+|---|---|
+| `["p", "<key hex>"]` | Target Nostr public key as 32 bytes of lowercase hexadecimal. |
+| `["aud", "<community URI>"]` | Exact canonical HTTPS URI of the bound community. |
+
+The relay MUST verify the event ID, signature, and freshness, and check the
+audience against the bound community. It MUST consume the event ID atomically
+with the authorized mutation so delivery of the same command cannot reapply
+a stale change. The relay processes the command directly, outside the event
+store.
+
+A community owner or admin can read the bound community's list with a
+NIP-98 signed `GET /api/nip-fi/allowlist`, which returns an object with a
+boolean `enabled` and a `keys` array of lowercase hex pubkeys.
 
 ### Signed assertion
 
@@ -250,9 +292,10 @@ assertion with a backdated event timestamp from extending the owner's grant.
 
 ### Authorization after verification
 
-An assertion with no `auth` tag admits the signer as Client if the
-community allowlists that key. An assertion with one valid `auth` tag
-admits the signer as Agent if the community allowlists the attesting owner.
+When the feature is enabled, an assertion with no `auth` tag can admit
+the signer as Client if the community allowlists that key. An assertion with
+one valid `auth` tag can admit the signer as Agent if the community
+allowlists the attesting owner.
 The agent remains the actor and the relay records the owner separately.
 Invalid or untrusted delegation evidence denies without trying Client
 admission. [FI-TRACE-VIRTUAL-DELEGATION]
@@ -285,22 +328,24 @@ and owner consistency checks continue to apply.
 
 ### Trust removal
 
-Removing an allowlisted key affects Client admissions by that key and Agent
-admissions delegated by it in that community. Disabling the community's
-virtual issuer removes all its grants. Admissions in unaffected communities
-or under other issuers keep their own authority.
+Removing an allowlisted key revokes Client admissions by that key and Agent
+admissions delegated by it in that community. Disabling a community's
+virtual issuer revokes all its effective grants and preserves its allowlist
+entries. Admissions in unaffected communities or under other issuers keep
+their own authority.
 
-A removal takes effect when the shared durable update for that community
-and key commits. The grant's generation is the policy version that created
-it. Unchanged grants retain their generation. Regrant creates a new
-generation and permits new admissions.
+Removal and disablement take effect when the shared durable update commits.
+A grant carries a generation that remains stable while the grant stays
+effective. Re-adding a removed entry or re-enabling a community creates
+fresh grant generations. New admissions can use these generations.
 
-At admission and live use, the relay MUST enforce authoritative grant state
-and the admitted generation. Once removal commits, every serving process
-MUST refuse new admissions and live use under the removed grant and
-terminate matching sessions. An admission racing removal MUST be refused
-or caught by termination. A missed notification or a process restart
-cannot preserve removed authority.
+Every serving process MUST check authoritative grant state at admission
+and enforce the captured generation at live use. Once removal or
+disablement commits, an old grant cannot authorize a new admission or live
+operation, even if the relay missed a notification or restarted. A racing
+admission MUST be refused or caught by termination. Socket closure MAY
+follow asynchronously and MUST target the revoked generation so freshly
+admitted sessions survive.
 [FI-TRACE-VIRTUAL-LIVE-TRUST]
 
 Relays that support deferred actions MUST bind each accepted action to its
@@ -471,9 +516,11 @@ with `evidence_rejected`.
 
 On WebSocket upgrade, steps 2 and 3 below describe JWT admission. For the
 `Nostr` scheme, extract and verify the [signed assertion](#signed-assertion)
-against the [operator policy](#operator-policy) for the resolved community.
-Then use the verified key, role, owner, and issuer through steps 4–8 and
-enforce [trust removal](#trust-removal).
+against the [community policy](#community-policy) for the resolved community.
+Use steps 4–6 to prove and register the actor and owner, then check the
+authoritative grant and record its generation in place of step 7's JWT
+deny-set check. Admit only while live and uncancelled, as in step 8. The
+[trust removal](#trust-removal) rules govern subsequent use.
 
 1. Resolve the connection's `Host` to `community`, including its canonical
    `expected_aud` and configured issuer allowlist; unknown, ambiguous, or
@@ -553,7 +600,7 @@ out of band rather than an in-band session operation.
 
 An external JWT issuer can terminate live relay sessions for a specific
 public key via an authenticated `disconnect` call. The virtual issuer uses
-[operator trust removal](#trust-removal).
+[community entry removal or operator disablement](#trust-removal).
 
 ### Semantics (deny-until-TTL)
 
@@ -946,6 +993,12 @@ disconnect API.  It carries `Nostr-Federated-Identity` for its command JWS,
 not for an identity assertion, and MUST NOT be subjected to the HTTP ingress
 admission procedure.
 
+Only `GET` and `POST /api/nip-fi/allowlist` use the separate
+[community management authorization](#allowlist-management). This lets the
+community add its first key in enforce mode with an empty list. The
+management authorization carries no authority to publish ordinary events
+or open an authenticated session.
+
 > **Non-normative examples of surfaces that may appear in a protected set:**
 > HTTP API bridge, invite redemption, media storage, git smart-HTTP.
 
@@ -1103,9 +1156,10 @@ format in that field and still sends its separate HTTP possession proof in
 
 On each protected HTTP request, steps 2 and 3 below describe JWT admission.
 For the `Nostr` scheme, extract and verify the [signed assertion](#signed-assertion)
-against the resolved community's [operator policy](#operator-policy), then
-apply steps 4–7 with the verified virtual issuer identity. The
-[trust removal](#trust-removal) rules apply on every request.
+against the resolved community's [community policy](#community-policy).
+Use steps 4 and 5 to prove possession and pair the actor, then check the
+authoritative grant in place of step 6's JWT deny-set check before admission.
+The [trust removal](#trust-removal) rules apply on every request.
 
 1. Resolve the connection's `Host` to `community`, including its canonical
    `expected_aud` and configured issuer allowlist; unknown, ambiguous, or
@@ -1279,20 +1333,24 @@ The virtual issuer oracles map to invariants in the [NipFi model](../spec/NipFi.
 The model covers policy, admission, and revocation. A runtime witness must
 exercise the decision and observe its effect. `Admit` represents the paired
 admission decision, `Use` the live, enqueue, or release decision, and
-`Remove` and `Regrant` committed policy changes. Replay must be independent
-of the relay's policy helpers and fail when a scenario-required decision is
-absent, including refusals represented by blocked transitions. Runtime
-evidence covers the paths exercised. Signature, parsing, and transport
-assertions require implementation tests.
+`Enable`, `Disable`, `Add`, `Remove`, and `Regrant` committed policy changes.
+Replay must be independent of the relay's policy helpers and fail when a
+scenario-required decision is absent, including refusals represented by
+blocked transitions. Each required decision needs a distinct observation
+for its transport. The [replay fixtures](../../crates/buzz-conformance/tests/nip_fi_fixtures.rs)
+exercise the checker. Relay-emitted traces cover the implementation paths
+exercised. Signature, parsing, and transport assertions also require
+implementation tests.
 
 | ID | Model invariant | Required outcome |
 |---|---|---|
 | `FI-TRACE-VIRTUAL-SELF` | `SelfTrusted` | A trusted key proves possession and is classified as Client on HTTP and WebSocket. An unlisted key or an assertion signed by a key other than the proven actor denies. A listed key with a recorded owner cannot self-admit in that community. |
 | `FI-TRACE-VIRTUAL-DELEGATION` | `DelegationTrusted` | An agent with valid scoped NIP-OA evidence from an explicitly trusted owner is classified as Agent with that owner. A listed owner can also sign in as Client. An unlisted agent can sign in under a listed owner with valid evidence. Missing, malformed, out-of-scope or expired owner evidence, an unlisted owner, or a conflicting recorded owner denies delegated admission. A listed Client key presenting invalid delegation evidence cannot fall back to Client admission. |
-| `FI-TRACE-VIRTUAL-COMMUNITY` | `CommunityBound` | Evidence for community A denies on B, including when both policies list the same key. A key listed only in A cannot sign in for B even with a valid assertion naming B. A missing or empty policy disables admission, including for dynamically provisioned communities. Unknown or ambiguous Host resolution cannot bind an assertion. |
+| `FI-TRACE-VIRTUAL-COMMUNITY` | `CommunityBound` | Evidence for community A denies on B, including when both communities list the same key. A key listed only in A cannot sign in for B even with a valid assertion naming B. Enablement and the applicable allowlist are both required, including for dynamically provisioned communities. Unknown or ambiguous Host resolution cannot bind an assertion. |
+| `FI-TRACE-VIRTUAL-AUTHORITY` | `AuthoritySeparated` | Only the operator changes enablement. While enabled, only the bound community’s owner or admins can add or remove keys. Operator status alone, authority in a different community, and an entry edit while disabled all deny without mutating the list. Wrong audience, NIP-98 body or signer mismatch, and replay all leave the list unchanged. A valid first add succeeds with an empty list in enforce mode. Ordinary HTTP and WebSocket access remain gated. Reads stay scoped to the bound community. |
 | `FI-TRACE-VIRTUAL-MEMBERSHIP` | `MembershipIndependent` | Both Client and Agent admission still require any applicable independent membership and permission checks. Adding a key to a policy never mutates a roster. Membership alone never grants virtual issuer admission. A banned actor or owner is denied. |
-| `FI-TRACE-VIRTUAL-LIVE-TRUST` | `LiveTrustCurrent` | A committed removal refuses admission and live use even if a process misses notification, and terminates matching sessions. Restart with an older version cannot restore access. A session under another issuer or an unchanged grant survives. |
-| `FI-TRACE-VIRTUAL-DEFERRED-TRUST` | `DeferredTrustCurrent` | A send accepted before assertion expiry and before its NIP-OA deadline can execute at or after those deadlines while trust and permissions still hold. Enqueue at either deadline denies. A removal that fences the admission prevents execution across processes and restarts, including after regrant. |
+| `FI-TRACE-VIRTUAL-LIVE-TRUST` | `LiveTrustCurrent` | A committed removal or disablement refuses admission and live use even if a process misses notification. It terminates sessions under revoked generations. A session under another issuer, an unchanged grant, or a fresh grant after re-enable or re-add survives. |
+| `FI-TRACE-VIRTUAL-DEFERRED-TRUST` | `DeferredTrustCurrent` | A send accepted before assertion expiry and before its NIP-OA deadline can execute at or after those deadlines while trust and permissions still hold. Enqueue at either deadline denies. Removal and disablement both fence past admissions across processes and restarts, including after re-add or re-enable. |
 
 ## Security considerations
 
