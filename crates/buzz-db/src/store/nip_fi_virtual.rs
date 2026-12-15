@@ -27,6 +27,19 @@ pub struct AllowlistSwitch {
     pub retired: Vec<RetiredGrant>,
 }
 
+/// The actor's roster role observed in the allowlist mutation transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NipFiAllowlistRole {
+    /// The community owner.
+    Owner,
+    /// A community administrator.
+    Admin,
+    /// A community member without administration authority.
+    Member,
+    /// The actor has no roster entry in the serving community.
+    Nonmember,
+}
+
 /// A scoped roster administrator's signed command outcome.
 pub enum NipFiAllowlistMutation {
     /// The command was consumed and any requested change committed.
@@ -283,7 +296,7 @@ impl Db {
         event_id: &[u8; 32],
         event_time_secs: u64,
         add: bool,
-    ) -> Result<NipFiAllowlistMutation> {
+    ) -> Result<(NipFiAllowlistRole, NipFiAllowlistMutation)> {
         let community = scope.home_key()?;
         let community_id = *community.as_uuid();
         let mut tx = begin_community_write_transaction(
@@ -300,21 +313,30 @@ impl Db {
         .bind(community_id)
         .fetch_optional(tx.conn()).await?;
         let Some((host, enabled)) = row else {
-            return Ok(NipFiAllowlistMutation::Denied);
+            return Ok((
+                NipFiAllowlistRole::Nonmember,
+                NipFiAllowlistMutation::Denied,
+            ));
         };
         let role: Option<String> = sqlx::query_scalar(
-            "SELECT role FROM relay_members WHERE community_id = $1 AND pubkey = $2
-             AND role IN ('owner', 'admin') FOR SHARE",
+            "SELECT role FROM relay_members WHERE community_id = $1 AND pubkey = $2 FOR SHARE",
         )
         .bind(community_id)
         .bind(hex::encode(actor))
         .fetch_optional(tx.conn())
         .await?;
-        if role.is_none() {
-            return Ok(NipFiAllowlistMutation::Denied);
+        let role = match role.as_deref() {
+            Some("owner") => NipFiAllowlistRole::Owner,
+            Some("admin") => NipFiAllowlistRole::Admin,
+            Some("member") => NipFiAllowlistRole::Member,
+            None => NipFiAllowlistRole::Nonmember,
+            Some(_) => return Err(DbError::InvalidData("invalid community roster role".into())),
+        };
+        if !matches!(role, NipFiAllowlistRole::Owner | NipFiAllowlistRole::Admin) {
+            return Ok((role, NipFiAllowlistMutation::Denied));
         }
         if !enabled {
-            return Ok(NipFiAllowlistMutation::Disabled);
+            return Ok((role, NipFiAllowlistMutation::Disabled));
         }
 
         // Recheck freshness after locking, so a command delayed past the
@@ -325,10 +347,10 @@ impl Db {
                 .fetch_one(tx.conn())
                 .await?;
         let Ok(event_time) = i64::try_from(event_time_secs) else {
-            return Ok(NipFiAllowlistMutation::Expired);
+            return Ok((role, NipFiAllowlistMutation::Expired));
         };
         if now.abs_diff(event_time) > 120 {
-            return Ok(NipFiAllowlistMutation::Expired);
+            return Ok((role, NipFiAllowlistMutation::Expired));
         }
         sqlx::query(
             "DELETE FROM nip_fi_virtual_replays WHERE community_id = $1 AND expires_at < $2",
@@ -347,7 +369,7 @@ impl Db {
         .execute(tx.conn())
         .await?;
         if receipt.rows_affected() == 0 {
-            return Ok(NipFiAllowlistMutation::Replayed);
+            return Ok((role, NipFiAllowlistMutation::Replayed));
         }
 
         let retired = if add {
@@ -378,7 +400,7 @@ impl Db {
             })
         };
         tx.commit().await?;
-        Ok(NipFiAllowlistMutation::Applied { retired })
+        Ok((role, NipFiAllowlistMutation::Applied { retired }))
     }
 }
 
@@ -414,20 +436,32 @@ mod postgres_tests {
     async fn check_grant_lifecycle(db: &Db) {
         use crate::CreateCommunityWithOwnerResult::Created;
         use NipFiAllowlistMutation::*;
+        use NipFiAllowlistRole::{Admin, Member, Nonmember, Owner};
 
         let owner = Keys::generate().public_key();
         let outsider = Keys::generate().public_key();
         let listed = Keys::generate().public_key();
+        let member = Keys::generate().public_key();
+        let admin = Keys::generate().public_key();
+        let relay_keys = Keys::generate();
         let host = format!("fi-{}.example.org", Uuid::new_v4());
         let issuer = format!("{ISSUER_PREFIX}{host}");
         let result = db
-            .create_community_with_owner(Scope::Fleet, &host, &owner.to_hex(), &Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner.to_hex(), &relay_keys)
             .await
             .unwrap();
         let Created(community) = result.outcome else {
             panic!("new community should be created");
         };
         let scope = Scope::Home(community.id);
+        for (key, role) in [(member, "member"), (admin, "admin")] {
+            assert!(
+                db.add_relay_member(scope.clone(), &key.to_hex(), role, None, &relay_keys)
+                    .await
+                    .unwrap()
+                    .outcome
+            );
+        }
         let now = Utc::now().timestamp() as u64;
         let apply = |actor, id, add| {
             db.mutate_nip_fi_allowlist(scope.clone(), actor, listed.as_bytes(), id, now, add)
@@ -441,7 +475,15 @@ mod postgres_tests {
         );
         assert!(matches!(
             apply(owner.as_bytes(), &[1; 32], true).await.unwrap(),
-            Disabled
+            (Owner, Disabled)
+        ));
+        assert!(matches!(
+            apply(member.as_bytes(), &[1; 32], false).await.unwrap(),
+            (Member, Denied)
+        ));
+        assert!(matches!(
+            apply(outsider.as_bytes(), &[1; 32], true).await.unwrap(),
+            (Nonmember, Denied)
         ));
         assert!(db
             .set_nip_fi_allowlist_enabled(scope.clone(), "other.example.org", true)
@@ -457,11 +499,11 @@ mod postgres_tests {
         );
         assert!(matches!(
             apply(outsider.as_bytes(), &[2; 32], true).await.unwrap(),
-            Denied
+            (Nonmember, Denied)
         ));
         assert!(matches!(
             apply(owner.as_bytes(), &[1; 32], true).await.unwrap(),
-            Applied { retired: None }
+            (Owner, Applied { retired: None })
         ));
         let first = db
             .nip_fi_virtual_grant(&issuer, listed.as_bytes())
@@ -515,16 +557,19 @@ mod postgres_tests {
             .await
             .unwrap());
 
-        let Applied {
-            retired: Some(removed),
-        } = apply(owner.as_bytes(), &[3; 32], false).await.unwrap()
+        let (
+            Owner,
+            Applied {
+                retired: Some(removed),
+            },
+        ) = apply(owner.as_bytes(), &[3; 32], false).await.unwrap()
         else {
             panic!("removal must retire the active grant");
         };
         assert_eq!(removed.generation, second);
         assert!(matches!(
             apply(owner.as_bytes(), &[1; 32], true).await.unwrap(),
-            Replayed
+            (Owner, Replayed)
         ));
         assert_eq!(
             db.nip_fi_virtual_grant(&issuer, listed.as_bytes())
@@ -533,8 +578,8 @@ mod postgres_tests {
             None
         );
         assert!(matches!(
-            apply(owner.as_bytes(), &[4; 32], true).await.unwrap(),
-            Applied { retired: None }
+            apply(admin.as_bytes(), &[4; 32], true).await.unwrap(),
+            (Admin, Applied { retired: None })
         ));
         let third = db
             .nip_fi_virtual_grant(&issuer, listed.as_bytes())

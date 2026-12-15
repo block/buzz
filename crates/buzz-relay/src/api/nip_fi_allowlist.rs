@@ -184,7 +184,7 @@ pub(crate) async fn write(
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "invalid_community_audience"))?;
     let command = parse_command(&event, &audience, Timestamp::now().as_secs())
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "invalid_event"))?;
-    let outcome = state
+    let (_role, outcome) = state
         .db
         .mutate_nip_fi_allowlist(
             Scope::Home(tenant.community()),
