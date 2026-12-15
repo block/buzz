@@ -118,9 +118,14 @@ pub const NOT_DELETED: &[i32] = &[
     45010, 1059,
 ];
 
-/// Reports and product feedback use dedicated tables. Allowlist commands
-/// store the roster change and replay receipt outside `events`.
-pub const STORED_ELSEWHERE: &[i32] = &[1984, 9037, 9038, 42000];
+/// Kinds users can publish that are kept outside `events`: reports go to
+/// `moderation_reports`, and product feedback to `product_feedback`, which
+/// account cleanup deletes.
+pub const STORED_ELSEWHERE: &[i32] = &[1984, 42000];
+
+/// Signed management commands accepted only by their dedicated endpoint.
+/// Community trust and expiring replay receipts live outside `events`.
+pub const MANAGEMENT_ONLY: &[i32] = &[9037, 9038];
 
 /// Ephemeral kinds (NIP-01: 20000–29999). The relay never stores them.
 pub const NOT_STORED: &[i32] = &[
@@ -178,6 +183,7 @@ mod tests {
             ("RETAINED", RETAINED),
             ("NOT_DELETED", NOT_DELETED),
             ("STORED_ELSEWHERE", STORED_ELSEWHERE),
+            ("MANAGEMENT_ONLY", MANAGEMENT_ONLY),
             ("NOT_STORED", NOT_STORED),
             ("RELAY_SIGNED", RELAY_SIGNED),
         ];

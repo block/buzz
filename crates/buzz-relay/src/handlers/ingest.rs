@@ -5881,6 +5881,12 @@ mod postgres_tests {
                 "kind {kind} is listed as user-published but is rejected"
             );
         }
+        for &kind in event_kinds::MANAGEMENT_ONLY {
+            assert!(
+                !admitted(kind),
+                "management command {kind} must not be publishable through ingest"
+            );
+        }
         for &kind in event_kinds::RELAY_SIGNED {
             assert!(
                 !admitted(kind),
