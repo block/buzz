@@ -168,7 +168,7 @@ Before processing any `kind:24134` event, implementations MUST:
    - _source_ expects events from `target_ephemeral_pubkey` (learned from the first valid `offer`).
    - _target_ expects events from `source_ephemeral_pubkey` (learned from the QR code).
    - Before the first valid `offer`, _source_ accepts events from any `pubkey` (since `target_ephemeral_pubkey` is not yet known), but MUST lock to that pubkey after accepting.
-5. Decrypt `content` per [NIP-44](44.md). The `content` field MUST be a valid NIP-44 v2 payload (base64, 132–87472 characters per NIP-44). Events with `content` outside this range MUST be silently discarded.
+5. Decrypt `content` per [NIP-44](44.md). The `content` field MUST be a valid NIP-44 v2 payload (base64, 132–87472 characters per NIP-44). Events with `content` outside this range MUST be silently discarded. A remote-agent `payload` event has a tighter bound of 11,012 characters (see §Remote-Agent Payload).
 6. Parse the decrypted JSON and validate the `type` field against the expected message for the current state.
 7. **Out-of-order messages**: A message whose `type` does not match the expected message for the current protocol state is considered out-of-order. Out-of-order messages MUST be silently discarded; the session state MUST NOT advance. Implementations MUST NOT send an `abort` in response to an out-of-order message, as doing so would allow a relay to probe session state.
 
@@ -274,7 +274,7 @@ Where `be_u32(bytes)` interprets the first 4 bytes of `sas_input` as a big-endia
 
 Both devices display the `sas_code` as a zero-padded 6-digit decimal string (e.g., `"047291"`). The user MUST visually confirm the codes match on both screens before proceeding.
 
-**UX requirement**: The confirmation prompt MUST clearly state what is being authorized. Example: *"You are about to transfer your Nostr identity to another device. Does your other device show: **047291**?"* with prominent Confirm and Deny buttons. If the user denies the SAS on either device, that device MUST immediately send `abort` with reason `"user_denied"`, discard all session state, and terminate the session. SAS denial is the primary MITM defense — implementations MUST NOT allow the protocol to continue after a denial.
+**UX requirement**: The confirmation prompt MUST clearly state what is being authorized. Example: *"You are about to transfer your Nostr identity to another device. Does your other device show: **047291**?"* with prominent Confirm and Deny buttons. For a remote-agent payload, the prompt names the agents being handed to the other device instead of "your Nostr identity". If the user denies the SAS on either device, that device MUST immediately send `abort` with reason `"user_denied"`, discard all session state, and terminate the session. SAS denial is the primary MITM defense — implementations MUST NOT allow the protocol to continue after a denial.
 
 After the user confirms on the _source_ device, _source_ publishes a `sas-confirm` event:
 
@@ -362,7 +362,7 @@ To prevent cross-application misinterpretation, applications using `custom` payl
 
 The `app` field SHOULD use reverse-DNS notation to namespace the payload. Implementations that receive a `custom` payload with an unrecognized `app` value SHOULD surface this to the user rather than silently discarding it.
 
-`custom` payloads are subject to the general 65,535-byte plaintext limit (65,400 bytes is a safe practical bound for the `payload` field). Applications SHOULD document their expected payload size. Applications with payloads larger than 4,096 bytes SHOULD consider whether NIP-AB is the appropriate transport — NIP-AB is designed for short secrets, not bulk data transfer.
+`custom` payloads are subject to the general 65,535-byte plaintext limit (65,400 bytes is a safe practical bound for the `payload` field). Applications SHOULD document their expected payload size. Applications with payloads larger than 4,096 bytes SHOULD consider whether NIP-AB is the appropriate transport — NIP-AB is designed for short secrets, not bulk data transfer. §Remote-Agent Payload is the exception: it carries up to 8,192 bytes under its own bound.
 
 NIP-AB does not provide a mechanism for _target_ to reject a `custom` payload based on its content. If _target_ does not understand the payload, it SHOULD send `complete` with `success: false` and inform the user.
 
@@ -397,23 +397,27 @@ The `payload` string is this JSON object:
 | `agents` | MUST be an array of 1 to 10 entries. |
 | `pubkey` | The agent's public key, 64-char lowercase hex. Entries MUST NOT repeat one. |
 | `nsec` | The agent's private key, `nsec1...` bech32. It MUST derive `pubkey`. |
-| `auth` | A NIP-OA `auth` tag for `pubkey`, as a JSON array. Every entry's tag MUST be signed by the same owner. |
-| `name` | MUST be 1 to 64 bytes of UTF-8 with no control characters. |
+| `auth` | A NIP-OA `auth` tag for `pubkey`, as a JSON array that passes every check in **Owner attestation** below. Every entry's tag MUST be signed by the same owner. |
+| `name` | MUST be 1 to 64 bytes of UTF-8, MUST contain a character that is not whitespace, and MUST NOT contain a control (`Cc`) or format (`Cf`) character. |
 | `tool` | MUST be one of `buzz.goose/goose`, `buzz.codex/codex` or `buzz.claude-code/claude-code`. |
 
-Every field is required, and _target_ MUST reject an object with a field this section does not define, at either level. _target_ MUST reject a payload that breaks any rule in this table. The whole decrypted plaintext of the `payload` message, including its outer `{"type":"payload",...}` envelope (see §Step 4), MUST NOT exceed 8,192 bytes; _target_ checks this before it extracts or parses the inner `payload` string. Ten entries with empty `conditions` take about 5,200 bytes; _source_ MUST NOT send a batch over the cap, and _target_ MUST reject one. An 8,192-byte plaintext encrypts to an event of about 11.5 KiB, so a pairing relay carrying this payload MUST accept messages of at least 16 KiB.
+Every field is required, and _target_ MUST reject an object with a field this section does not define, at either level, or with a key repeated within one object. _target_ MUST reject a payload that breaks any rule in this table. New fields or harnesses are an edit to this NIP in version 1.
+
+**Size.** The `payload` event's `content` MUST NOT exceed 11,012 base64 characters. Under NIP-44 v2 padding that is exactly a plaintext of at most 8,192 bytes, including the outer `{"type":"payload",...}` envelope (see §Step 4). _target_ checks the length before it decrypts and silently discards a longer event, as §Event Validation requires for any event that fails validation; _source_ then sees an unknown outcome (see **Result**). _source_ MUST NOT send a longer one. Ten entries with empty `conditions` take about 5,200 bytes of plaintext. An 11,012-character `content` makes an event of about 11.5 KiB, so a pairing relay carrying this payload MUST accept messages of at least 16 KiB.
+
+**Owner attestation.** For each entry, _target_ MUST validate `auth` as [NIP-OA](NIP-OA.md) requires: exactly four strings with `"auth"` first, the owner pubkey and signature in canonical lowercase hex, an owner pubkey different from the entry's `pubkey`, `conditions` that follow the NIP-OA grammar, and a valid owner signature over `pubkey` and `conditions`. The conditions MUST also be usable now: _target_ MUST reject a `created_at<` clause whose time has passed, and any `kind=` clause, which would stop the agent publishing the events it needs to work. The owner signature covers only `pubkey` and `conditions`; `name`, `tool` and batch membership are authenticated by the SAS-verified channel, not by the owner key.
 
 **Ordering.** _source_ MUST create the keys and sign the tags only after its user confirms the SAS (Step 3), then sends `sas-confirm` and one `payload` message. _target_ buffers the payload until its own user confirms, as Step 3 requires.
 
-**All or nothing.** NIP-AB carries one payload and ends with one `complete`, so a batch succeeds or fails as a whole. _target_ checks every entry before it stores anything: the rules above, that the NIP-OA signature is valid, and any local policy (for example, that the owner matches the owner of the agents it already runs, or that no `pubkey` is already present). If any check fails, or storing any entry fails, _target_ removes every entry of the batch it stored and sends `complete` with `success: false`. Otherwise it sends `complete` with `success: true`.
+**All or nothing.** NIP-AB carries one payload and ends with one `complete`, so a batch succeeds or fails as a whole. _target_ MUST check every entry before it stores anything: the rules above, that no entry's `pubkey` is already stored, and, on a _target_ that runs agents for a single owner, that the owner matches the owner of the agents it already stores. It MAY apply further local policy. _target_ MUST commit the batch atomically: in one transaction, or as a staged write followed by a commit marker, with every staged entry that lacks a commit marker removed at startup. _target_ MUST serialize validate-and-commit across concurrent sessions (see §Concurrent Sessions), so two batches cannot both pass the checks before either commits. A rollback MUST remove only the entries this batch staged. If any check fails, or the commit fails and its rollback succeeds, _target_ sends `complete` with `success: false`. If the commit succeeds, it sends `complete` with `success: true`. If the rollback fails, _target_ MUST NOT send `success: false`.
 
-**Result.** _source_ MAY publish the agents' listings and configuration only on `complete` with `success: true`. On `success: false`, no agent of the batch exists on _target_. _source_ MUST revoke or clean up the batch's keys only on an explicit `complete` with `success: false`, or on a failure before it sent `payload`. If no `complete` arrives, the outcome is unknown: _source_ MUST NOT publish or revoke anything for the batch, and SHOULD tell the user to check _target_.
+**Result.** For this payload, _target_ MUST send `complete` on both outcomes; Step 5's SHOULD does not apply. _source_ MAY publish the agents' listings and configuration only on `complete` with `success: true`. On `success: false`, no agent of the batch is stored on _target_, and _source_ MAY clean up anything it holds for the batch. If no `complete` arrives, the outcome is unknown: _source_ MUST NOT publish anything for the batch and SHOULD tell the user to check _target_. _target_ MUST let its owner see the agents it stores and remove any of them, so the owner can settle an unknown outcome there.
 
-**Key handling.** _source_ MUST NOT persist any `nsec` and MUST erase every key it created on every outcome: success, failure, abort or timeout. _target_ holds the only copy and stores it in secure storage (see §Secure Storage).
+**Key handling.** _source_ MUST NOT persist any `nsec` and MUST erase every key it created on every outcome: success, failure, abort or timeout. _target_ holds the only copy and stores it in secure storage (see §Secure Storage). This is the exception to §Key Material on Two Devices.
 
 ### Step 5: Completion
 
-_target_ decrypts the payload, imports the secret into secure storage, and SHOULD publish a `complete` event:
+_target_ decrypts the payload, imports the secret into secure storage, and SHOULD publish a `complete` event (a remote-agent payload imports a batch of secrets and MUST send `complete`; see §Remote-Agent Payload):
 
 ```jsonc
 { "type": "complete", "success": true }
@@ -601,7 +605,7 @@ Implementations MUST enforce a session timeout (recommended: 120 seconds from QR
 
 ### Key Material on Two Devices
 
-After an `nsec` transfer, the private key exists on both devices. This is an inherent tradeoff of key transfer versus remote signing ([NIP-46](46.md)). Clients MUST store imported keys in platform-secure storage (iOS Keychain, Android Keystore, OS-level credential managers).
+After an `nsec` transfer, the private key exists on both devices. A remote-agent payload is the exception: _source_ erases every key it sent, so only _target_ holds them. This is an inherent tradeoff of key transfer versus remote signing ([NIP-46](46.md)). Clients MUST store imported keys in platform-secure storage (iOS Keychain, Android Keystore, OS-level credential managers).
 
 ### Replay Protection
 
@@ -707,7 +711,7 @@ The Tamarin model intentionally abstracts away details that are orthogonal to th
 - duplicate-event bookkeeping
 - `p`-tag validation and within-session replay protection — these are state-machine / implementation requirements, not Tamarin results
 - version negotiation (`version` field in `offer`)
-- `complete` success/failure semantics
+- `complete` success/failure semantics, including the batch atomicity and outcome agreement that §Remote-Agent Payload requires
 - payload typing (`nsec` / `bunker` / `connect` / `custom`)
 
 Those behaviors remain normative in this document and in the Rust implementation; they are simply not the focus of the symbolic proof.
@@ -825,6 +829,7 @@ After importing a key, clients MUST store it in platform-secure storage:
 - **iOS**: Keychain Services with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`
 - **Android**: Android Keystore or EncryptedSharedPreferences
 - **Desktop**: OS credential manager or encrypted keyring
+- **Headless server**: an OS keyring where one runs, otherwise a file readable only by the service's user, encrypted at rest where the platform allows
 
 ### Error Handling
 

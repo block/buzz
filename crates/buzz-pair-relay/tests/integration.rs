@@ -514,6 +514,8 @@ async fn test_batch_sized_event_delivered() {
 
     let ev_msg = recv(&mut sub_ws).await;
     assert_eq!(ev_msg[0], "EVENT");
+    assert_eq!(ev_msg[1], "s1");
+    assert_eq!(ev_msg[2], event);
 }
 
 /// 12. EVENT with missing `id` field is rejected.
@@ -682,6 +684,39 @@ async fn test_event_rate_limit() {
     let resp = recv(&mut pub_ws).await;
     assert_eq!(resp[0], "OK");
     assert_eq!(resp[2], false);
+    assert!(
+        resp[3]
+            .as_str()
+            .unwrap_or("")
+            .contains("session event limit reached"),
+        "unexpected message: {}",
+        resp[3]
+    );
+}
+
+/// Failed signature checks count toward the session event cap.
+#[tokio::test]
+async fn test_bad_signatures_count_toward_event_cap() {
+    let url = start_relay().await;
+    let (sk, pk) = gen_keypair();
+    let mut ws = connect(&url).await;
+
+    for i in 0..8u64 {
+        let mut event = make_signed_event(&sk, &pk, P_A, i);
+        let sig = event["sig"].as_str().unwrap();
+        let flipped = if sig.ends_with('0') { '1' } else { '0' };
+        event["sig"] = json!(format!("{}{flipped}", &sig[..sig.len() - 1]));
+        send(&mut ws, &json!(["EVENT", event])).await;
+        let resp = recv(&mut ws).await;
+        assert_eq!(resp[2], false, "event {i}: {resp}");
+    }
+
+    send(
+        &mut ws,
+        &json!(["EVENT", make_signed_event(&sk, &pk, P_A, 8)]),
+    )
+    .await;
+    let resp = recv(&mut ws).await;
     assert!(
         resp[3]
             .as_str()

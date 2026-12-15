@@ -164,6 +164,10 @@ impl Relay {
     /// Returns `Ok(true)` if delivered, `Ok(false)` if `try_send` failed,
     /// `Err(reason)` if wrong subscriber count or budget exceeded.
     fn deliver_single(&self, p_value: &[u8; 32], event: &Value) -> Result<bool, &'static str> {
+        // Serialize the event before taking any lock; only the frame wrapper is built under it.
+        let Ok(event_json) = serde_json::to_string(event) else {
+            return Ok(false);
+        };
         // Acquire subs lock once for the entire operation.
         let subs = self.subs.lock();
 
@@ -192,16 +196,10 @@ impl Relay {
             return Err("relay at capacity");
         }
 
-        // Build the EVENT message.
-        let msg = Value::Array(vec![
-            Value::String("EVENT".into()),
-            Value::String(sub.sub_id.clone()),
-            event.clone(),
-        ]);
-        let text = match serde_json::to_string(&msg) {
-            Ok(s) => s,
-            Err(_) => return Ok(false),
+        let Ok(sub_id) = serde_json::to_string(&sub.sub_id) else {
+            return Ok(false);
         };
+        let text = format!("[\"EVENT\",{sub_id},{event_json}]");
 
         // Attempt delivery.
         if sub.writer_tx.try_send(OutMsg::Text(text)).is_ok() {
@@ -806,14 +804,15 @@ async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<To
                         }
                         match validate_event(&arr[1]) {
                             Ok((event_id, id_bytes, p_value)) => {
+                                // Count every structurally valid attempt toward the session
+                                // cap, so failed signature checks are bounded too.
+                                events_attempted += 1;
                                 // Tightening #8: Schnorr signature verification BEFORE dedup.
                                 if let Err(reason) = verify_event_sig(&arr[1]) {
                                     let _ = tx
                                         .try_send(OutMsg::Text(make_ok(&event_id, false, reason)));
                                     continue;
                                 }
-                                // Count all valid+sig-verified attempts toward the session cap.
-                                events_attempted += 1;
                                 // Tightening #7: atomic dedup reservation AFTER sig check.
                                 match relay.reserve_id(&id_bytes) {
                                     Ok(true) => {
