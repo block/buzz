@@ -253,6 +253,166 @@ pub fn classify_remove_other(
     }
 }
 
+/// The channel facts a kind:9000 or kind:9021 decision reads, from one read
+/// of the channel row.
+#[derive(Debug, Clone, Copy)]
+pub struct PutChannel<'a> {
+    /// `"open"` or `"private"`.
+    pub visibility: &'a str,
+    /// The channel's `join_role`.
+    pub join_role: ChannelJoinRole,
+    /// Whether only owners and admins may add people.
+    pub admin_adds: bool,
+    /// Whether the channel is a group, whose members are people.
+    pub group: bool,
+}
+
+/// Decide whether `actor` may put `target` in the channel at `requested` (a
+/// kind:9000 for one person, or a kind:9021 where `target` is `actor`), and
+/// the role they would hold. `members` is the active roster. `group_owner` is
+/// the target's recorded owner (from `get_agent_channel_policies`), read only
+/// in a group, where nobody may be an agent. `invite_refusal` is the target's
+/// entry in `channel_invite_refusals`, the agent add policy and delegation
+/// check, `None` when there is none (a self-add never has one). Every caller
+/// that decides a person is added goes through here: the order is the group's
+/// rules, then the admission rules, then the invite refusal.
+///
+/// The error is the client-visible reason. Applying a result to the roster
+/// is the caller's: the ordinary kind:9000 folds each allowed person in as
+/// `put_members` writes them, a request does not.
+pub fn decide_put_target(
+    channel: &PutChannel<'_>,
+    members: &[MemberRecord],
+    actor: &[u8],
+    target: &[u8],
+    requested: Option<MemberRole>,
+    group_owner: Option<&[u8]>,
+    invite_refusal: Option<&str>,
+) -> Result<MemberRole, String> {
+    if channel.group {
+        if let Some(error) = super::groups::put_error(requested, group_owner) {
+            return Err(error.to_owned());
+        }
+    }
+    let actor_role: Option<MemberRole> = members
+        .iter()
+        .find(|m| m.pubkey == actor)
+        .and_then(|m| m.role.parse().ok());
+    let (_, role) = decide_put_user(
+        channel.visibility,
+        channel.join_role,
+        channel.admin_adds,
+        actor_role,
+        requested,
+        members,
+        target,
+        actor,
+    )
+    .map_err(|denied| denied.to_string())?;
+    match invite_refusal {
+        Some(reason) => Err(reason.to_owned()),
+        None => Ok(role),
+    }
+}
+
+/// What a kind:9001 or kind:9022 asks of the caller once the roster has
+/// decided it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveTarget {
+    /// The roster alone allows it.
+    Allow,
+    /// Allowed only if `actor` owns the target agent, which the caller
+    /// confirms with a database read.
+    CheckAgentOwner,
+}
+
+/// Decide whether `actor` may remove `target` from the channel: a person
+/// removing themselves is a departure ([`decide_self_departure`]), anyone
+/// else is [`classify_remove_other`]. Shared by the ordinary kind:9001 and by
+/// a removal stored as a request.
+pub fn decide_remove_target(
+    members: &[MemberRecord],
+    actor: &[u8],
+    target: &[u8],
+) -> Result<RemoveTarget, ChannelAuthzError> {
+    if target == actor {
+        decide_self_departure(members, actor)?;
+        return Ok(RemoveTarget::Allow);
+    }
+    match classify_remove_other(members, actor, target) {
+        RemoveOtherDecision::Allow => Ok(RemoveTarget::Allow),
+        RemoveOtherDecision::CheckAgentOwner => Ok(RemoveTarget::CheckAgentOwner),
+        // Non-members fall here. We intentionally do NOT check
+        // is_agent_owner for non-members: you must be in the channel to
+        // remove anyone, even your own bot.
+        RemoveOtherDecision::Deny => Err(ChannelAuthzError::ActorNotAuthorized),
+    }
+}
+
+/// Why a person can't join a channel by themselves. `Display` is the
+/// client-visible reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SelfJoinRefusal {
+    /// Only open channels allow a self-join.
+    #[error("channel is private — request an invitation")]
+    Private,
+    /// An archived channel takes no new members.
+    #[error("channel is archived")]
+    Archived,
+    /// The channel has `admin_adds` on.
+    #[error("only owners and admins can add people to this channel")]
+    AdminAdds,
+}
+
+/// First gate of a self-join: the channel is open and not archived.
+pub fn self_join_open(visibility: &str, archived: bool) -> Result<(), SelfJoinRefusal> {
+    if visibility != "open" {
+        return Err(SelfJoinRefusal::Private);
+    }
+    if archived {
+        return Err(SelfJoinRefusal::Archived);
+    }
+    Ok(())
+}
+
+/// Second gate of a self-join, after an already-active member has been let
+/// through (an active member's join changes nothing, so `admin_adds` doesn't
+/// refuse it): `admin_adds` refuses everyone else.
+pub fn self_join_admission(admin_adds: bool) -> Result<(), SelfJoinRefusal> {
+    if admin_adds {
+        return Err(SelfJoinRefusal::AdminAdds);
+    }
+    Ok(())
+}
+
+/// What [`decide_self_join`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfJoin {
+    /// The person already has an active row (a writer included): a join
+    /// changes nothing.
+    AlreadyMember,
+    /// The person may be put in the channel, which still decides the role and
+    /// its other admission rules ([`decide_put_target`]).
+    May,
+}
+
+/// [`self_join_open`], the already-active shortcut, then
+/// [`self_join_admission`], for a caller that already holds the roster. The
+/// ordinary join runs the same three steps with its own reads between them.
+pub fn decide_self_join(
+    visibility: &str,
+    archived: bool,
+    admin_adds: bool,
+    already_active: bool,
+) -> Result<SelfJoin, SelfJoinRefusal> {
+    self_join_open(visibility, archived)?;
+    if already_active {
+        return Ok(SelfJoin::AlreadyMember);
+    }
+    self_join_admission(admin_adds)?;
+    Ok(SelfJoin::May)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1090,5 +1250,188 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(error.to_string(), expected);
         }
+    }
+    fn open_channel(admin_adds: bool, group: bool) -> PutChannel<'static> {
+        PutChannel {
+            visibility: "open",
+            join_role: ChannelJoinRole::Member,
+            admin_adds,
+            group,
+        }
+    }
+
+    const REFUSAL: &str = "policy:nobody — this agent has disabled external channel additions";
+
+    /// One decision for adding a person: a group's people-only rule first,
+    /// then the admission rules, then the target's invite refusal. A missing
+    /// refusal (a self-add has none) allows.
+    /// Mutations: drop the group rule, or ignore the invite refusal, or run it
+    /// before the admission rules → a row goes RED.
+    #[test]
+    fn put_target_decides_in_one_order() {
+        let members = roster(&[(1, "owner"), (2, "member")]);
+        let (owner, member, new) = (pk(1), pk(2), pk(9));
+        let channel = open_channel(false, false);
+        // A member adds a new person at the join role.
+        assert_eq!(
+            decide_put_target(&channel, &members, &member, &new, None, None, None),
+            Ok(MemberRole::Member)
+        );
+        // An invite refusal is the reason, verbatim.
+        assert_eq!(
+            decide_put_target(&channel, &members, &member, &new, None, None, Some(REFUSAL)),
+            Err(REFUSAL.to_owned())
+        );
+        // A group adds people only: an agent (a recorded owner) or the bot or
+        // writer role is refused before the admission rules run, and before
+        // the invite refusal.
+        let group = open_channel(false, true);
+        let agent_owner = pk(5);
+        assert_eq!(
+            decide_put_target(
+                &group,
+                &members,
+                &owner,
+                &new,
+                None,
+                Some(&agent_owner),
+                Some(REFUSAL)
+            ),
+            Err(crate::handlers::groups::GROUP_PEOPLE_ONLY.to_owned())
+        );
+        assert_eq!(
+            decide_put_target(
+                &group,
+                &members,
+                &owner,
+                &new,
+                Some(MemberRole::Bot),
+                None,
+                None
+            ),
+            Err(crate::handlers::groups::GROUP_PEOPLE_ONLY.to_owned())
+        );
+        assert_eq!(
+            decide_put_target(
+                &group,
+                &members,
+                &owner,
+                &new,
+                Some(MemberRole::Writer),
+                None,
+                None
+            ),
+            Err(crate::handlers::groups::GROUP_NO_WRITERS.to_owned())
+        );
+        assert_eq!(
+            decide_put_target(&group, &members, &owner, &new, None, None, None),
+            Ok(MemberRole::Member)
+        );
+        // admin_adds: only an owner or admin admits anyone, and that outranks
+        // the invite refusal.
+        let admin_adds = open_channel(true, false);
+        assert_eq!(
+            decide_put_target(
+                &admin_adds,
+                &members,
+                &member,
+                &new,
+                None,
+                None,
+                Some(REFUSAL)
+            ),
+            Err(ChannelAuthzError::AdminOnlyAdds.to_string())
+        );
+        assert_eq!(
+            decide_put_target(&admin_adds, &members, &owner, &new, None, None, None),
+            Ok(MemberRole::Member)
+        );
+        // The last owner can't be demoted.
+        assert_eq!(
+            decide_put_target(
+                &channel,
+                &members,
+                &owner,
+                &owner,
+                Some(MemberRole::Member),
+                None,
+                None
+            ),
+            Err(ChannelAuthzError::LastOwnerDemotion.to_string())
+        );
+    }
+
+    /// A person removes themselves as a departure; anyone else is classified
+    /// by the actor's authority. Non-members and writers can't remove others.
+    /// Mutation: return `Allow` for `Deny`, or skip the self-departure rule
+    /// → a row goes RED.
+    #[test]
+    fn remove_target_decides_self_and_others() {
+        let members = roster(&[
+            (1, "owner"),
+            (2, "admin"),
+            (3, "member"),
+            (4, "writer"),
+            (5, "owner"),
+        ]);
+        let cases: &[(u8, u8, Result<RemoveTarget, ChannelAuthzError>)] = &[
+            (3, 3, Ok(RemoveTarget::Allow)),
+            (9, 9, Err(ChannelAuthzError::NotActiveMember)),
+            (1, 2, Ok(RemoveTarget::Allow)),
+            (2, 3, Ok(RemoveTarget::Allow)),
+            (3, 9, Ok(RemoveTarget::CheckAgentOwner)),
+            (3, 1, Err(ChannelAuthzError::ActorNotAuthorized)),
+            (4, 3, Err(ChannelAuthzError::ActorNotAuthorized)),
+            (9, 3, Err(ChannelAuthzError::ActorNotAuthorized)),
+        ];
+        for (actor, target, expected) in cases {
+            assert_eq!(
+                decide_remove_target(&members, &pk(*actor), &pk(*target)),
+                *expected,
+                "actor {actor} removes {target}"
+            );
+        }
+        let sole = roster(&[(1, "owner"), (3, "member")]);
+        assert_eq!(
+            decide_remove_target(&sole, &pk(1), &pk(1)),
+            Err(ChannelAuthzError::LastOwnerRemoval)
+        );
+    }
+
+    /// The self-join gates run in one order: open, not archived, an active
+    /// person is let through, then `admin_adds` refuses the rest.
+    /// Mutation: test `admin_adds` before the already-active shortcut, or
+    /// archived before private → a row goes RED.
+    #[test]
+    fn a_self_join_is_gated_in_order() {
+        use SelfJoinRefusal::{AdminAdds, Archived, Private};
+        let cases = [
+            // visibility, archived, admin_adds, already active, expected
+            ("open", false, false, false, Ok(SelfJoin::May)),
+            ("open", false, false, true, Ok(SelfJoin::AlreadyMember)),
+            ("private", false, false, false, Err(Private)),
+            ("private", true, true, true, Err(Private)),
+            ("open", true, true, true, Err(Archived)),
+            ("open", true, false, false, Err(Archived)),
+            ("open", false, true, false, Err(AdminAdds)),
+            // An active member's join changes nothing, whatever admin_adds says.
+            ("open", false, true, true, Ok(SelfJoin::AlreadyMember)),
+        ];
+        for (visibility, archived, admin_adds, active, expected) in cases {
+            assert_eq!(
+                decide_self_join(visibility, archived, admin_adds, active),
+                expected,
+                "{visibility} archived={archived} admin_adds={admin_adds} active={active}"
+            );
+        }
+        assert_eq!(
+            Private.to_string(),
+            "channel is private — request an invitation"
+        );
+        assert_eq!(Archived.to_string(), "channel is archived");
+        assert_eq!(
+            AdminAdds.to_string(),
+            "only owners and admins can add people to this channel"
+        );
     }
 }

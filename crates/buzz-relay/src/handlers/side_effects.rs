@@ -17,7 +17,7 @@ use buzz_core::kind::{
 use buzz_core::StoredEvent;
 use buzz_db::channel::{group_members_tags, MemberRecord, MemberRole};
 
-use super::channel_authz::{self, ChannelAuthzError, RemoveOtherDecision};
+use super::channel_authz::{self, ChannelAuthzError, RemoveTarget};
 use super::event::dispatch_persistent_event;
 use crate::protocol::RelayMessage;
 use crate::state::AppState;
@@ -822,32 +822,23 @@ pub async fn validate_admin_event(
                 .db
                 .get_members(Scope::Channel(tenant.community(), channel_id))
                 .await?;
-            if target_pubkey == actor_bytes {
-                // Self-removal: must be an active member, and cannot be the last owner.
-                channel_authz::decide_self_departure(&members, &actor_bytes)?;
-                Ok(())
-            } else {
-                match channel_authz::classify_remove_other(&members, &actor_bytes, &target_pubkey) {
-                    RemoveOtherDecision::Allow => Ok(()),
-                    RemoveOtherDecision::CheckAgentOwner => {
-                        // A DM removal was authorized above.
-                        if channel.channel_type == "dm"
-                            || has_agent_removal_authority(
-                                state,
-                                tenant.community(),
-                                &target_pubkey,
-                                &actor_bytes,
-                            )
-                            .await?
-                        {
-                            Ok(())
-                        } else {
-                            Err(ChannelAuthzError::ActorNotAuthorized.into())
-                        }
+            match channel_authz::decide_remove_target(&members, &actor_bytes, &target_pubkey)? {
+                RemoveTarget::Allow => Ok(()),
+                RemoveTarget::CheckAgentOwner => {
+                    // A DM removal was authorized above.
+                    if channel.channel_type == "dm"
+                        || has_agent_removal_authority(
+                            state,
+                            tenant.community(),
+                            &target_pubkey,
+                            &actor_bytes,
+                        )
+                        .await?
+                    {
+                        Ok(())
+                    } else {
+                        Err(ChannelAuthzError::ActorNotAuthorized.into())
                     }
-                    // Agent ownership and delegation both require active
-                    // membership in the destination.
-                    RemoveOtherDecision::Deny => Err(ChannelAuthzError::ActorNotAuthorized.into()),
                 }
             }
         }
@@ -2295,35 +2286,27 @@ pub(crate) async fn validate_put_user(
     // order `put_members` writes them in: an heir named first lets the sole
     // owner step down after, and an owner who steps down can't then grant an
     // elevated role.
+    let put_channel = channel_authz::PutChannel {
+        visibility: &channel.visibility,
+        join_role,
+        admin_adds,
+        group,
+    };
     let mut checked = Vec::with_capacity(targets.len());
     for target in targets {
-        if group {
-            let owner = policies
-                .get(&target.pubkey)
-                .and_then(|(_, owner)| owner.as_deref());
-            if let Some(error) = super::groups::put_error(target.role, owner) {
-                checked.push((target, Some(error.to_owned())));
-                continue;
-            }
-        }
-        let actor_role: Option<MemberRole> = members
-            .iter()
-            .find(|m| m.pubkey == actor_bytes)
-            .and_then(|m| m.role.parse().ok());
-        let decision = channel_authz::decide_put_user(
-            &channel.visibility,
-            join_role,
-            admin_adds,
-            actor_role,
-            target.role,
+        let group_owner = policies
+            .get(&target.pubkey)
+            .and_then(|(_, owner)| owner.as_deref());
+        let refusal = match channel_authz::decide_put_target(
+            &put_channel,
             &members,
-            &target.pubkey,
             &actor_bytes,
-        );
-        let refusal = match (decision, invite_refusals.get(&target.pubkey)) {
-            (Err(denied), _) => Some(denied.to_string()),
-            (Ok(_), Some(reason)) => Some((*reason).to_owned()),
-            (Ok((_, role)), None) => {
+            &target.pubkey,
+            target.role,
+            group_owner,
+            invite_refusals.get(&target.pubkey).copied(),
+        ) {
+            Ok(role) => {
                 match members.iter_mut().find(|m| m.pubkey == target.pubkey) {
                     Some(member) => member.role = role.as_str().to_owned(),
                     None => members.push(MemberRecord {
@@ -2337,6 +2320,7 @@ pub(crate) async fn validate_put_user(
                 }
                 None
             }
+            Err(reason) => Some(reason),
         };
         checked.push((target, refusal));
     }
@@ -3675,14 +3659,7 @@ pub(crate) async fn join_channel_as_self(
         .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|_| anyhow::anyhow!("channel not found"))?;
-    if channel.visibility != "open" {
-        return Err(anyhow::anyhow!(
-            "channel is private — request an invitation"
-        ));
-    }
-    if channel.archived_at.is_some() {
-        return Err(anyhow::anyhow!("channel is archived"));
-    }
+    channel_authz::self_join_open(&channel.visibility, channel.archived_at.is_some())?;
 
     // Skip if already an active member — prevents duplicate join notifications.
     // Fail closed on DB errors rather than falling through to add_member.
@@ -3706,11 +3683,7 @@ pub(crate) async fn join_channel_as_self(
     {
         return Ok(SelfJoinOutcome::AlreadyMember);
     }
-    if channel.admin_adds {
-        return Err(anyhow::anyhow!(
-            "only owners and admins can add people to this channel"
-        ));
-    }
+    channel_authz::self_join_admission(channel.admin_adds)?;
 
     // A self-join gets the channel's `join_role`, read by `put_member` under
     // the membership lock: member in a normal channel, guest in an announce
