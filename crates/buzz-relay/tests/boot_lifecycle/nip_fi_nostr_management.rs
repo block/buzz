@@ -375,6 +375,35 @@ async fn schedule(
     (schedule_id, message)
 }
 
+async fn assert_scheduled_owner_grant(
+    pool: &sqlx::PgPool,
+    community: &Community,
+    signer: &Keys,
+    schedule_id: &str,
+) -> i64 {
+    let (stored, active): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT s.virtual_grant_generation, g.generation
+         FROM scheduled_sends s
+         LEFT JOIN nip_fi_virtual_grants g ON g.community_id = s.community_id AND g.pubkey = $4
+         WHERE s.community_id = $1 AND s.author = $2 AND s.schedule_id = $3",
+    )
+    .bind(community.id.as_uuid())
+    .bind(signer.public_key().as_bytes().as_slice())
+    .bind(schedule_id)
+    .bind(community.owner.public_key().as_bytes().as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| panic!("read accepted schedule {schedule_id}: {error}"));
+    let active =
+        active.unwrap_or_else(|| panic!("schedule {schedule_id}: owner has no active grant"));
+    assert_eq!(
+        stored,
+        Some(active),
+        "schedule {schedule_id}: accepted schedule must capture the owner's active grant generation"
+    );
+    active
+}
+
 // FI-TRACE-VIRTUAL-DEFERRED-TRUST
 #[tokio::test]
 #[ignore = "requires PostgreSQL and Redis"]
@@ -411,8 +440,12 @@ async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
         .unwrap();
     publish(&relay, author, &evidence, &add_agent).await;
 
+    let database_url = std::env::var("DATABASE_URL").unwrap();
+    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
     let due = Timestamp::now().as_secs() + 20;
     let before_disable = schedule(&relay, author, &evidence, &channel, due, "before disable").await;
+    let initial_generation =
+        assert_scheduled_owner_grant(&pool, &community, author, &before_disable.0).await;
     relay.set_enabled(&community, false).await;
     relay.set_enabled(&community, true).await;
     let before_remove = schedule(
@@ -424,6 +457,9 @@ async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
         "before owner removal",
     )
     .await;
+    let reenabled_generation =
+        assert_scheduled_owner_grant(&pool, &community, &agent, &before_remove.0).await;
+    assert_ne!(initial_generation, reenabled_generation, "re-enabled grant");
     relay.edit_key(&community, REMOVE, author).await;
     relay.edit_key(&community, ADD, author).await;
     // Only the owner delegation expires before release. Keep the new grant
@@ -445,13 +481,17 @@ async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
     )
     .await;
     let accepted_by = Timestamp::now().as_secs();
+    let regranted_generation =
+        assert_scheduled_owner_grant(&pool, &community, &agent, &current.0).await;
+    assert!(
+        ![initial_generation, reenabled_generation].contains(&regranted_generation),
+        "regrant must allocate a fresh generation: {initial_generation}, {reenabled_generation}, {regranted_generation}"
+    );
     assert!(
         accepted_by < delegation_deadline,
         "relay must accept the send before the NIP-OA deadline"
     );
 
-    let database_url = std::env::var("DATABASE_URL").unwrap();
-    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
     tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let mut terminal = true;
