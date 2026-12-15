@@ -243,6 +243,38 @@ pub(crate) fn mentioned_group_ids(event: &Event) -> Result<Vec<uuid::Uuid>, Stri
     Ok(ids.into_iter().collect())
 }
 
+/// The groups a channel event mentions, as push reads them: the first
+/// [`MAX_GROUP_MENTIONS`] distinct canonical ids among its `g` tags, and
+/// none unless it has a channel and a kind that [`mentions_groups`]. Unlike
+/// [`mentioned_group_ids`] it skips what ingest would refuse instead of
+/// failing, since an event stored by an older relay or with mentions off
+/// was never checked.
+pub(crate) fn mentioned_groups_lenient(event: &buzz_core::StoredEvent) -> Vec<uuid::Uuid> {
+    if event.channel_id.is_none() || !mentions_groups(u32::from(event.event.kind.as_u16())) {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    for tag in event.event.tags.iter() {
+        if tag.kind().to_string() != "g" {
+            continue;
+        }
+        let Some(id) = tag.content().and_then(|value| {
+            uuid::Uuid::parse_str(value)
+                .ok()
+                .filter(|id| id.to_string() == value)
+        }) else {
+            continue;
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+            if ids.len() == MAX_GROUP_MENTIONS {
+                break;
+            }
+        }
+    }
+    ids
+}
+
 /// Checks the `g` tags of a channel event of a kind that
 /// [`mentions_groups`]: each must name a mentionable group of `community`
 /// (unarchived, undeleted, `mentionable` on). Like a `p` mention, it does not

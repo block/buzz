@@ -556,6 +556,17 @@ group mentions are off, and on every other kind, the relay leaves `g` tags
 alone: they mention nobody. Global kinds keep `g` for other uses, such as
 a NIP-52 geohash.
 
+Push (NIP-PL) treats each current member of a mentionable group that an
+event tags with `g`, except the event's author, as `p`-tagged (see
+docs/buzz-push.md, Channel access): `#p` lease filters match them, a group
+member who is not in a listed channel is woken there as a mentioned
+non-member is, and each member the group adds counts once toward
+`p_tags_max`, beside the event's own `p` tags. Members are read when the
+event is matched, usually within seconds of it being stored, so someone
+who joins the group later is not woken for earlier messages unless they
+join in that gap. A mentioned non-member's wake is delivered only while
+they are still in the group.
+
 ### Community maintainers
 
 A community member has one role (`owner`, `admin` or `member`) and any number
