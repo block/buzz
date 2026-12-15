@@ -1561,4 +1561,236 @@ pub(crate) mod tests {
         assert!(!asserted_key_matches(&at(Some(other)), proven));
         assert!(!asserted_key_matches(&at(None), proven));
     }
+
+    /// Postgres-backed admission checks for the virtual issuer: the grant
+    /// generation an assertion captured and the stored owner decide
+    /// [`virtual_admission_denial`]. Shared with `nip_fi_http`'s tests.
+    pub(crate) mod postgres_tests {
+        use super::*;
+        use buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied;
+        use buzz_db::Scope;
+        use nostr::Keys;
+
+        /// A community with the allowlist enabled, for virtual admission.
+        pub(crate) struct Fixture {
+            pub(crate) state: std::sync::Arc<crate::state::AppState>,
+            pub(crate) community: buzz_core::CommunityId,
+            pub(crate) owner: Keys,
+            audience: String,
+            edits: std::sync::atomic::AtomicU8,
+        }
+
+        impl Fixture {
+            pub(crate) async fn new(pool: sqlx::PgPool) -> Self {
+                use buzz_db::CreateCommunityWithOwnerResult::Created;
+                let state = crate::state::tests::test_state_with_database_pool(pool).await;
+                let owner = Keys::generate();
+                let host = format!("fi-admit-{}.example.org", uuid::Uuid::new_v4().simple());
+                let Created(community) = state
+                    .db
+                    .create_community_with_owner(
+                        Scope::Fleet,
+                        &host,
+                        &owner.public_key().to_hex(),
+                        &Keys::generate(),
+                    )
+                    .await
+                    .expect("create community")
+                    .outcome
+                else {
+                    panic!("new community should be created");
+                };
+                let fixture = Self {
+                    state,
+                    community: community.id,
+                    owner,
+                    audience: format!("https://{host}"),
+                    edits: Default::default(),
+                };
+                fixture.set_enabled(&host, true).await;
+                fixture
+            }
+
+            fn scope(&self) -> Scope {
+                Scope::Home(self.community)
+            }
+
+            fn host(&self) -> &str {
+                self.audience.trim_start_matches("https://")
+            }
+
+            pub(crate) async fn set_enabled(&self, host: &str, enabled: bool) {
+                self.state
+                    .db
+                    .set_nip_fi_allowlist_enabled(self.scope(), host, enabled)
+                    .await
+                    .expect("switch allowlist")
+                    .expect("community host");
+            }
+
+            /// Apply a signed owner edit adding or removing `key`.
+            pub(crate) async fn edit(&self, key: &Keys, add: bool) {
+                let id = self
+                    .edits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (_, outcome) = self
+                    .state
+                    .db
+                    .mutate_nip_fi_allowlist(
+                        self.scope(),
+                        &self.owner.public_key().to_bytes(),
+                        &key.public_key().to_bytes(),
+                        &[id; 32],
+                        chrono::Utc::now().timestamp() as u64,
+                        add,
+                    )
+                    .await
+                    .expect("allowlist edit");
+                assert!(matches!(outcome, Applied { .. }), "edit must apply");
+            }
+
+            /// The assertion `signer` presents, verified against the grants
+            /// stored now: self evidence, or delegated from `owner`.
+            pub(crate) async fn assertion(
+                &self,
+                signer: &Keys,
+                owner: Option<&Keys>,
+            ) -> VerifiedAssertion {
+                let now = chrono::Utc::now().timestamp() as u64;
+                let event = match owner {
+                    None => buzz_auth::build_self_virtual_assertion_event(
+                        signer,
+                        &self.audience,
+                        now,
+                        now + 60,
+                    ),
+                    Some(owner) => buzz_auth::build_delegated_virtual_assertion_event(
+                        signer,
+                        owner,
+                        &self.audience,
+                        now,
+                        now + 60,
+                        &buzz_auth::default_delegation_conditions(now + 3600),
+                    ),
+                }
+                .expect("build assertion");
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    CLIENT_ATTACHED_HEADER,
+                    buzz_auth::encode_virtual_assertion_header(&event)
+                        .unwrap()
+                        .parse()
+                        .unwrap(),
+                );
+                evaluate_attached_assertion(&headers, &self.resolved().await, None)
+                    .expect("listed signer verifies")
+            }
+
+            /// The community as resolution sees it now.
+            pub(crate) async fn resolved(&self) -> ResolvedCommunity {
+                ResolvedCommunity::virtual_only(VirtualCommunity {
+                    community: self.community,
+                    audience: self.audience.clone(),
+                    grants: self
+                        .state
+                        .db
+                        .nip_fi_virtual_community_grants(self.scope())
+                        .await
+                        .expect("grant read")
+                        .into_iter()
+                        .collect(),
+                })
+            }
+        }
+
+        async fn pool() -> sqlx::PgPool {
+            sqlx::PgPool::connect(&crate::test_support::database_url())
+                .await
+                .expect("connect test database")
+        }
+
+        /// The captured generation must still be current, and self evidence
+        /// from a key with a stored owner is refused. Mutations: dropping the
+        /// owner check admits the owned self signer; comparing grant presence
+        /// instead of the generation admits the pre-regrant assertion;
+        /// ignoring the grant read admits after removal and disable.
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn virtual_admission_follows_the_current_generation_and_stored_owner() {
+            use DenialClass::AuthorizationDenied as Denied;
+            let f = Fixture::new(pool().await).await;
+            let (client, agent, owner) = (Keys::generate(), Keys::generate(), Keys::generate());
+            let other = Keys::generate().public_key().to_bytes();
+            f.edit(&client, true).await;
+            f.edit(&owner, true).await;
+
+            let first = f.assertion(&client, None).await;
+            assert_eq!(
+                virtual_admission_denial(&f.state, &first, None).await,
+                None,
+                "current self grant admits"
+            );
+            assert_eq!(
+                virtual_admission_denial(&f.state, &first, Some(other)).await,
+                Some(Denied),
+                "self evidence from an owned key is refused"
+            );
+
+            f.edit(&client, false).await;
+            assert_eq!(
+                virtual_admission_denial(&f.state, &first, None).await,
+                Some(Denied),
+                "removal denies"
+            );
+            f.edit(&client, true).await;
+            let second = f.assertion(&client, None).await;
+            assert_ne!(first.grant_generation(), second.grant_generation());
+            assert_eq!(
+                virtual_admission_denial(&f.state, &first, None).await,
+                Some(Denied),
+                "regrant keeps the old denied"
+            );
+            assert_eq!(
+                virtual_admission_denial(&f.state, &second, None).await,
+                None,
+                "regrant admits the new"
+            );
+
+            let delegated = f.assertion(&agent, Some(&owner)).await;
+            let stored = Some(owner.public_key().to_bytes());
+            assert_eq!(
+                virtual_admission_denial(&f.state, &delegated, stored).await,
+                None,
+                "delegated under its owner"
+            );
+            f.set_enabled(f.host(), false).await;
+            f.set_enabled(f.host(), true).await;
+            assert_eq!(
+                virtual_admission_denial(&f.state, &delegated, stored).await,
+                Some(Denied),
+                "re-enable issues fresh generations"
+            );
+            assert_eq!(
+                virtual_admission_denial(&f.state, &second, None).await,
+                Some(Denied)
+            );
+        }
+
+        /// A failed grant read is `authorization unavailable`, never an
+        /// admission or a denial. Mutation: mapping `Err` to admit or deny.
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn virtual_admission_grant_read_failure_is_unavailable() {
+            let pool = pool().await;
+            let f = Fixture::new(pool.clone()).await;
+            let client = Keys::generate();
+            f.edit(&client, true).await;
+            let assertion = f.assertion(&client, None).await;
+            pool.close().await;
+            assert_eq!(
+                virtual_admission_denial(&f.state, &assertion, None).await,
+                Some(DenialClass::AuthorizationUnavailable)
+            );
+        }
+    }
 }

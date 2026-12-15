@@ -2205,6 +2205,122 @@ mod tests {
                 assert_eq!(records, [expected], "{case:?}");
             }
         }
+        /// A database handle on which only `users` reads fail: its
+        /// `search_path` puts a schema first whose `users` is a view that
+        /// errors when read, so grant and community reads resolve to
+        /// `public`. Returns the pool, an admin pool and the schema.
+        async fn owner_read_failing_pool() -> (sqlx::PgPool, sqlx::PgPool, String) {
+            let url = crate::test_support::database_url();
+            let admin = sqlx::PgPool::connect(&url).await.expect("admin pool");
+            let schema = format!("owner_read_fails_{}", uuid::Uuid::new_v4().simple());
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE SCHEMA {schema}; \
+                 CREATE VIEW {schema}.users AS \
+                 SELECT * FROM public.users WHERE 1 / (SELECT count(*) * 0 FROM public.communities) = 1;"
+            )))
+            .execute(&admin)
+            .await
+            .expect("create failing users schema");
+            let options = url
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .expect("database url")
+                .options([("search_path", format!("{schema}, public"))]);
+            let pool = sqlx::PgPool::connect_with(options)
+                .await
+                .expect("failing users pool");
+            (pool, admin, schema)
+        }
+
+        // HTTP admission reads the proven key's stored owner only for self
+        // evidence: a stored owner refuses it, and a failed owner read is
+        // `authorization unavailable` while grant reads still succeed. A
+        // delegated assertion carries its owner and skips the read.
+        // Mutations: passing `None` instead of the stored owner admits the
+        // owned self signer; mapping the owner read's `Err` to `Ok(None)`
+        // admits on the failing database; reading the owner for delegated
+        // assertions too makes the delegated agent unavailable.
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn http_virtual_admission_reads_the_stored_owner_for_self_evidence() {
+            use crate::nip_fi_core::tests::postgres_tests::Fixture;
+            use DenialClass::{AuthorizationDenied, AuthorizationUnavailable};
+            let f = Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .expect("connect test database"),
+            )
+            .await;
+            let (client, owned, agent, owner) = (
+                nostr::Keys::generate(),
+                nostr::Keys::generate(),
+                nostr::Keys::generate(),
+                nostr::Keys::generate(),
+            );
+            for key in [&client, &owned, &owner] {
+                f.edit(key, true).await;
+            }
+            let scope = || Scope::Home(f.community);
+            for key in [&owned, &owner] {
+                f.state
+                    .db
+                    .ensure_user(scope(), key.public_key().as_bytes())
+                    .await
+                    .expect("ensure user");
+            }
+            assert!(f
+                .state
+                .db
+                .set_agent_owner(
+                    scope(),
+                    owned.public_key().as_bytes(),
+                    owner.public_key().as_bytes()
+                )
+                .await
+                .expect("seed stored owner"));
+            let community = Ok(f.resolved().await);
+            let (self_signed, owned_self, delegated) = (
+                f.assertion(&client, None).await,
+                f.assertion(&owned, None).await,
+                f.assertion(&agent, Some(&owner)).await,
+            );
+            async fn deny(
+                state: &crate::state::AppState,
+                community: &Result<ResolvedCommunity, DenialClass>,
+                assertion: &VerifiedAssertion,
+                key: &nostr::Keys,
+            ) -> Option<DenialClass> {
+                let proof = Nip98Proof::new(key.public_key(), ());
+                virtual_http_denial(Some(state), community, assertion, &proof).await
+            }
+
+            assert_eq!(
+                deny(&f.state, &community, &self_signed, &client).await,
+                None,
+                "unowned self admits"
+            );
+            assert_eq!(
+                deny(&f.state, &community, &owned_self, &owned).await,
+                Some(AuthorizationDenied),
+                "self evidence from a key with a stored owner is refused"
+            );
+
+            let (pool, admin, schema) = owner_read_failing_pool().await;
+            let failing = crate::state::tests::test_state_with_database_pool(pool).await;
+            assert_eq!(
+                deny(&failing, &community, &self_signed, &client).await,
+                Some(AuthorizationUnavailable),
+                "a failed owner read is unavailable"
+            );
+            assert_eq!(
+                deny(&failing, &community, &delegated, &agent).await,
+                None,
+                "a delegated assertion skips the owner read"
+            );
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+                .execute(&admin)
+                .await
+                .expect("drop failing users schema");
+        }
     }
 
     /// A restoring deny map refuses protected HTTP 503
