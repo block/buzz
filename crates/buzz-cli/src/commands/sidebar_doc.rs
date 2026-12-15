@@ -20,10 +20,6 @@ use serde_json::{json, Map, Value};
 /// Register tree: `{"s": {section_id: {name, icon, order, live}}, "a": {channel_id: section_id|null}}`.
 pub(crate) type Tree = Map<String, Value>;
 
-/// Live-section cap shared with desktop; larger documents are never published.
-pub(crate) const MAX_SECTIONS: usize = 100;
-/// Live-assignment cap shared with desktop.
-pub(crate) const MAX_ASSIGNMENTS: usize = 1_000;
 /// Cap on non-null sort registers shared with desktop.
 pub(crate) const MAX_SORT_GROUPS: usize = 104;
 
@@ -46,12 +42,6 @@ pub(crate) struct Section {
 pub(crate) struct Projection {
     pub sections: Vec<Section>,
     pub assignments: BTreeMap<String, String>,
-}
-
-impl Projection {
-    pub(crate) fn within_limits(&self) -> bool {
-        self.sections.len() <= MAX_SECTIONS && self.assignments.len() <= MAX_ASSIGNMENTS
-    }
 }
 
 /// `Number.isSafeInteger`, accepting integral floats such as `1.0`.
@@ -287,6 +277,7 @@ fn ranked(tree: &Tree) -> Vec<(String, String, Option<String>, i64)> {
 }
 
 /// Highest stored `order` among live sections, or -1 when there are none.
+#[cfg(test)]
 fn max_live_order(tree: &Tree) -> i64 {
     ranked(tree).iter().map(|s| s.3).max().unwrap_or(-1)
 }
@@ -419,38 +410,13 @@ impl<'a> Edit<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn create_section(&mut self, id: &str, name: &str, icon: Option<&str>) {
         let order = max_live_order(self.tree) + 1;
         self.set(&["s", id, "name"], json!(name));
         self.set(&["s", id, "icon"], json!(icon));
         self.set(&["s", id, "order"], json!(order));
         self.set(&["s", id, "live"], json!(true));
-    }
-
-    /// Orders live sections `requested` first, then the rest in their current
-    /// relative order. Any change rewrites every live `order` register.
-    pub(crate) fn reorder(&mut self, requested: &[String]) {
-        let live: Vec<String> = project(self.tree)
-            .sections
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
-        let mut ids: Vec<String> = Vec::with_capacity(live.len());
-        for id in requested.iter().chain(&live) {
-            if live.contains(id) && !ids.contains(id) {
-                ids.push(id.clone());
-            }
-        }
-        let unchanged = ids
-            .iter()
-            .enumerate()
-            .all(|(index, id)| self.current(&["s", id, "order"]) == Some(&json!(index)));
-        if unchanged {
-            return;
-        }
-        for (index, id) in ids.iter().enumerate() {
-            self.write(&["s", id], "order", json!(index));
-        }
     }
 
     /// Tombstones the register at `path` when one exists (as a value or tombstone).
@@ -594,27 +560,6 @@ mod tests {
             tree["s"]["n"]["name"],
             reg(10, json!("New")),
             "unchanged leaf"
-        );
-    }
-
-    #[test]
-    fn reorder_puts_requested_first_and_keeps_the_rest() {
-        let mut tree = Tree::new();
-        let mut edit = Edit::new(&mut tree, &stamp(1));
-        for id in ["a", "b", "c"] {
-            edit.create_section(id, id, None);
-        }
-        let mut edit = Edit::new(&mut tree, &stamp(2));
-        edit.reorder(&["c".into(), "dead".into(), "c".into()]);
-        let ids: Vec<_> = project(&tree).sections.into_iter().map(|s| s.id).collect();
-        assert_eq!(ids, ["c", "a", "b"]);
-        assert_eq!(tree["s"]["a"]["order"], json!([2, DEV, 1]));
-
-        let before = tree.clone();
-        Edit::new(&mut tree, &stamp(3)).reorder(&["c".into(), "a".into()]);
-        assert_eq!(
-            tree, before,
-            "a reorder to the current order writes nothing"
         );
     }
 
