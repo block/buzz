@@ -541,6 +541,71 @@ async fn default_off_rejects_a_valid_virtual_carrier() {
         .await;
 }
 
+/// The huddle audio upgrade under the default Off mode follows the root
+/// door: Nostr-scheme evidence is judged even though JWT NIP-FI is off. A
+/// valid carrier for a community without the allowlist, and a malformed
+/// carrier, are refused at the upgrade; a listed key's carrier and no
+/// evidence at all both upgrade. Mutations: selecting the audio mode from
+/// the global setting instead of the request's evidence upgrades the
+/// refused carriers; refusing every virtual assertion at the audio upgrade
+/// refuses the listed key.
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn default_off_audio_upgrade_judges_virtual_evidence() {
+    let relay = Relay::start(&[]);
+    let listed = seed(A, false).await;
+    relay.set_enabled(&listed, true).await;
+    let client = Keys::generate();
+    relay.edit_key(&listed, ADD, &client).await;
+    seed(DISABLED, false).await;
+
+    let now = Timestamp::now().as_secs();
+    let for_host = |host| carrier(&assertion(&client, host, now, now + 120, None));
+    for (label, host, evidence, expected) in [
+        ("no evidence", A, None, StatusCode::SWITCHING_PROTOCOLS),
+        (
+            "listed key",
+            A,
+            Some(for_host(A)),
+            StatusCode::SWITCHING_PROTOCOLS,
+        ),
+        (
+            "allowlist disabled",
+            DISABLED,
+            Some(for_host(DISABLED)),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "malformed carrier",
+            A,
+            Some("Nostr %%%".to_owned()),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let mut request = format!("ws://{}/huddle/{}/audio", relay.addr, uuid::Uuid::new_v4())
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert("host", host.parse().unwrap());
+        if let Some(value) = evidence {
+            request
+                .headers_mut()
+                .insert(EVIDENCE_HEADER, value.parse().unwrap());
+        }
+        let status = match tokio::time::timeout(TIMEOUT, connect_async(request))
+            .await
+            .expect("audio upgrade deadline")
+        {
+            Ok((mut socket, response)) => {
+                let _ = socket.close(None).await;
+                response.status()
+            }
+            Err(Error::Http(response)) => response.status(),
+            Err(error) => panic!("{label}: audio upgrade failed: {error}"),
+        };
+        assert_eq!(status, expected, "{label}");
+    }
+}
+
 // FI-TRACE-VIRTUAL-SELF, FI-TRACE-VIRTUAL-COMMUNITY, FI-TRACE-VIRTUAL-MEMBERSHIP
 #[tokio::test]
 #[ignore = "requires PostgreSQL and Redis"]
