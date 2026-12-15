@@ -16,7 +16,9 @@ mod postgres_tests;
 mod rows;
 
 /// Every table profile cleanup changes, from its row tables, for the table
-/// registry's check.
+/// registry's check. `CHILDREN` is the list the cleanup runs; the four
+/// top-level tables are listed by hand, so a new top-level `Table` must be
+/// added here too.
 #[cfg(test)]
 pub(super) fn cleaned_tables() -> Vec<&'static str> {
     [&rows::EVENTS, &rows::HEADS, &rows::ARCHIVES, &rows::USERS]

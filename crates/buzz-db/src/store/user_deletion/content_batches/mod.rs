@@ -356,7 +356,9 @@ async fn plan(
 }
 
 /// Tables content cleanup repairs or queues work in when it deletes or erases
-/// messages, beyond the rows it selects in [`execute::SELECTIONS`].
+/// messages, beyond the rows it selects in [`execute::SELECTIONS`]. Written by
+/// hand: keep it in sync with the repair SQL, since a new repair of another
+/// table would not fail the registry check.
 #[cfg(test)]
 const REPAIRED_TABLES: &[&str] = &[
     "thread_metadata",

@@ -29,8 +29,7 @@ pub enum Status {
 }
 
 /// A user-deletion stage that cleans tables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     /// `purge_media`: the user's uploader records and unshared stored files.
     PurgeMedia,
@@ -45,7 +44,7 @@ pub enum Stage {
 }
 
 /// One table's user-deletion policy.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct TableEntry {
     /// Table name, exactly as in `schema/tables/public/<table>.sql`.
     pub table: &'static str,
@@ -77,7 +76,7 @@ use Status::{Handled, Keep, NotUserData, Partial, Pending};
 /// Every relay table and what user deletion does with it, sorted by table name.
 #[rustfmt::skip]
 pub const TABLE_POLICIES: &[TableEntry] = &[
-    t("_operator_global_tables", Keep, &[],
+    t("_operator_global_tables", NotUserData, &[],
         "Migration-lint registry of operator-global table names and scoping reasons."),
     t("api_tokens", Handled, &[PurgeAccount],
         "Delete tokens the user owns; clear revoked_by on other people's tokens."),
@@ -129,7 +128,9 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
     t("entity_deletion_stage_history", Keep, &[],
         "Deletion evidence: each stage's saved result."),
     t("event_mentions", Handled, &[PurgeContent, PurgeAccount, PurgeProfile],
-        "Each stage deletes the mention rows of the events it deletes."),
+        "Each stage deletes the mention rows of the events it deletes. Account also deletes \
+         the user's mention inbox: mentions of them in anyone's events, with their read \
+         state. Mentions of other people on kept events stay with those events."),
     t("events", Partial, &[PurgeContent, PurgeAccount, PurgeProfile],
         "Each stage deletes the kinds event_kinds assigns it; kinds in NOT_DELETED stay."),
     t("git_grants", Keep, &[],
@@ -196,9 +197,9 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Each stage deletes queued push matches for the events it deletes."),
     t("push_wake_outbox", Handled, &[PurgeContent, PurgeAccount, PurgeProfile],
         "Each stage deletes queued push wakes for the events it deletes."),
-    t("rate_limit_violations", Partial, &[PurgeAccount, GlobalCommand],
-        "Account deletes the user's violations in each community. Rows with no community \
-         need the global command, which the workflow never runs."),
+    t("rate_limit_violations", Keep, &[],
+        "Enforcement history, kept with bans, reports and moderation actions under the \
+         account retention policy (docs/operator-user-account-retention.md)."),
     t("reactions", Handled, &[PurgeContent, PurgeProfile],
         "Content deletes the user's reactions; profile deletes reactions on profile events."),
     t("relay_admin_actions", Keep, &[],
@@ -239,7 +240,8 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
     t("users", Handled, &[PurgeProfile],
         "Profile deletes the user and their owned agents' rows last."),
     t("workflow_approvals", Handled, &[PurgeContent],
-        "Content erases recorded approval notes in the user's workflow runs."),
+        "Content erases notes the user wrote as an approver, in anyone's runs; \
+         approver_pubkey stays."),
     t("workflow_runs", Handled, &[PurgeContent],
         "Content erases recorded personal trigger inputs."),
     t("workflows", Handled, &[PurgeContent],
