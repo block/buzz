@@ -391,8 +391,8 @@ authority, isn't a default channel and isn't archived, the list names a
 key (not `none`), matches the channel's `d`, `t`, `P` and `community`, is
 newer than every list the relay has accepted for the channel (including
 handoff lists from before the channel went back to the relay), and is no
-more than 10 minutes ahead of the relay's clock. It MUST reject an upgrade list that fails any
-of these. When it accepts one, as one atomic step, the relay:
+more than 10 minutes ahead of the relay's clock. It MUST reject an
+upgrade list that fails any of these. When it accepts one, as one atomic step, the relay:
 
 - makes the channel's membership exactly the list, as for any accepted list;
 - records the named key as the channel's authority, and re-signs kind:39000
@@ -424,9 +424,10 @@ current authority changes nothing.
 
 When it accepts a handoff, as one atomic step, the relay applies the list,
 records the next authority (or none) and re-signs kind:39000, and from then
-on rejects every list from the outgoing key while it isn't the authority. It keeps serving the handoff
-list until the next authority's first list replaces it, or, after a handoff
-to `none`, for as long as it keeps the channel.
+on rejects every list from the outgoing key while it isn't the authority.
+It keeps serving the handoff list until the next authority's first list
+replaces it, or, after a handoff to `none`, for as long as it keeps the
+channel.
 
 - **To another key:** the handoff list stays the membership until the new
   authority publishes a newer list. Pending requests stay pending, for the
@@ -611,9 +612,11 @@ close. These are known and accepted.
   but a reader pinned to the creator can't tell and would follow it. A
   creator pin trusts the creator for as long as the channel has no
   authority.
-- **One upgrade, one handoff.** Each time a channel has no authority, an
-  owner SHOULD sign at most one upgrade list for it, and an authority SHOULD
-  sign at most one handoff. The relay
+- **One upgrade, one handoff.** The creator SHOULD sign at most one
+  upgrade list for a channel, ever, because a reader pinned to the creator
+  follows the first one it sees. Each time the channel has no authority,
+  another owner SHOULD sign at most one, and an authority SHOULD sign at
+  most one handoff. The relay
   accepts only the first, but readers outside the relay can't see what the
   relay accepted, and a reader that sees a different one first follows that
   one for good. A key that signs two splits the readers that follow it.
