@@ -1466,6 +1466,7 @@ dependencies = [
  "keyring 3.6.3",
  "libc",
  "nostr 0.44.7",
+ "nostr 0.45.10",
  "rand 0.10.1",
  "reqwest 0.13.4",
  "rustls",
@@ -6933,9 +6934,9 @@ dependencies = [
 
 [[package]]
 name = "nostr"
-version = "0.45.1"
+version = "0.45.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5dde8c76076d334409d86c2e1db3e97abe5deb8cb92744f939cbc1fa45bd69e7"
+checksum = "61e233a6b2d9fefae074aaf44b9affa77945047a58f0c56c003030015d2f5bf5"
 dependencies = [
  "base64 0.22.1",
  "bech32 0.12.0",
@@ -6962,7 +6963,7 @@ version = "0.45.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4b1fdb9fcba732e32719662afad1b267e50322dbe89e506017ec13f24361bddf"
 dependencies = [
- "nostr 0.45.1",
+ "nostr 0.45.10",
  "opaquerr",
 ]
 
@@ -6972,7 +6973,7 @@ version = "0.45.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fa07539e52a71cb91fe0d693facaa298f03fcf9edcd66a521094e18e286e2336"
 dependencies = [
- "nostr 0.45.1",
+ "nostr 0.45.10",
  "opaquerr",
 ]
 
@@ -6988,7 +6989,7 @@ dependencies = [
  "futures",
  "lru 0.18.0",
  "negentropy",
- "nostr 0.45.1",
+ "nostr 0.45.10",
  "nostr-database",
  "nostr-gossip",
  "opaquerr",

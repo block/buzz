@@ -311,6 +311,25 @@ impl NostrSigner for CapturingSigner {
     }
 }
 
+/// `keys` and `peer` as the `nostr` crate whose NIP-44 accepts extended-length
+/// plaintexts.
+pub(crate) fn extended_nip44(
+    keys: &Keys,
+    peer: &PublicKey,
+) -> Result<
+    (
+        nostr_extended::key::SecretKey,
+        nostr_extended::key::PublicKey,
+    ),
+    String,
+> {
+    let secret = nostr_extended::key::SecretKey::from_slice(keys.secret_key().as_secret_bytes())
+        .map_err(|e| e.to_string())?;
+    let public =
+        nostr_extended::key::PublicKey::from_slice(&peer.to_bytes()).map_err(|e| e.to_string())?;
+    Ok((secret, public))
+}
+
 impl Credentials {
     /// Credentials for an in-memory key with no auth tag and no evidence source.
     pub fn from_keys(keys: Keys) -> Self {
@@ -486,12 +505,27 @@ impl Credentials {
         Ok(event)
     }
 
-    /// NIP-44 encrypt `plaintext` to `peer` as this identity.
+    /// NIP-44 encrypt `plaintext` to `peer` as this identity. A local key
+    /// encrypts plaintexts over 65,535 bytes with the extended length prefix,
+    /// as the Buzz desktop does.
     pub async fn nip44_encrypt(
         &self,
         peer: &PublicKey,
         plaintext: &str,
     ) -> Result<String, CliError> {
+        if let Some(keys) = &self.local_keys {
+            return extended_nip44(keys, peer)
+                .and_then(|(secret, public)| {
+                    nostr_extended::nips::nip44::encrypt(
+                        &secret,
+                        &public,
+                        plaintext,
+                        nostr_extended::nips::nip44::Version::V2,
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .map_err(|e| CliError::Other(format!("NIP-44 encryption failed: {e}")));
+        }
         #[cfg(unix)]
         if let Some(provider) = &self.desktop {
             return provider.nip44_encrypt(peer, plaintext).await;
@@ -514,7 +548,11 @@ impl Credentials {
         payload: &str,
     ) -> Result<Option<String>, CliError> {
         if let Some(keys) = &self.local_keys {
-            return Ok(nostr::nips::nip44::decrypt(keys.secret_key(), peer, payload).ok());
+            return Ok(extended_nip44(keys, peer)
+                .ok()
+                .and_then(|(secret, public)| {
+                    nostr_extended::nips::nip44::decrypt(&secret, &public, payload).ok()
+                }));
         }
         #[cfg(unix)]
         if let Some(provider) = &self.desktop {
