@@ -1835,8 +1835,7 @@ fn request_reads(
     let reader = q.reader.as_deref()?;
     let (requests, decisions) = request_kinds_read(q);
     let reads = &q.request_reads;
-    ((requests && !reads.is_empty()) || (decisions && !reads.involved_in.is_empty()))
-        .then_some((reads, reader))
+    ((requests && !reads.is_empty()) || (decisions && !reads.is_empty())).then_some((reads, reader))
 }
 
 /// Whether `q` reads a request kind, and whether it reads kind:9023.
@@ -1862,7 +1861,8 @@ pub(crate) fn request_kinds_read(q: &EventQuery) -> (bool, bool) {
 /// - a request still pending (it has a row with no decision) in a channel the
 ///   reader is the authority of;
 /// - a decision that names the reader, or that settled a request it wrote,
-///   in a channel it is `involved_in`.
+///   in a channel it is `involved_in`;
+/// - a decision the reader signed, in a channel it is the authority of.
 ///
 /// `kinds_read` is whether the query reads a request kind, and whether it reads
 /// kind:9023 ([`request_kinds_read`]). The live fan-out judges one event by
@@ -1924,6 +1924,18 @@ pub(crate) fn push_request_arms(
             .push(format!(
                 ") AND pending.request_id = {outer}id AND pending.decision_id IS NULL))"
             ));
+    }
+    // The decisions the reader signed, in the channels it is the authority of:
+    // what a non-member authority reads back of what it decided.
+    if reads_decisions && !reads.authority_of.is_empty() {
+        arm(qb);
+        qb.push(format!(
+            "({col_prefix}kind = {decision_kind} AND {col_prefix}pubkey = "
+        ))
+        .push_bind(reader.to_vec())
+        .push(format!(" AND {col_prefix}channel_id = ANY("))
+        .push_bind(reads.authority_of.clone())
+        .push("))");
     }
     if reads_decisions && !reads.involved_in.is_empty() {
         arm(qb);
@@ -4163,6 +4175,11 @@ mod e_tag_filter_shape_tests {
         assert!(!q.outside_scope().admits(39002));
         assert!(per_channel_scope(&q).is_none());
         q.kinds = Some(vec![9023]);
+        // The authority of a channel reads the decisions it signed there (its
+        // arm names its own key), and a person a decision names or whose
+        // request it settled reads it through the channels it is involved in.
+        assert!(q.outside_scope().admits(9023));
+        q.request_reads.authority_of = Vec::new();
         assert!(
             !q.outside_scope().admits(9023),
             "a decision is read through the channels the reader is involved in"

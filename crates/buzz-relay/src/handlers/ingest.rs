@@ -3264,6 +3264,35 @@ fn store_membership_request<'a>(
     })
 }
 
+/// Boxed here, not built in `ingest_event_in_mode`: its opt-level-0 frame, nested in a scheduled send.
+fn ingest_authority_decision<'a>(
+    tenant: &'a TenantContext,
+    state: &'a Arc<AppState>,
+    tracer: &'a Arc<dyn buzz_conformance::Tracer>,
+    auth: &'a IngestAuth,
+    event: &'a Event,
+) -> IngestFuture<'a, IngestResult> {
+    Box::pin(async move {
+        let decision = super::membership_authority::parse(event)?;
+        let channel = decision.channel;
+        check_token_channel_access(auth, channel).map_err(IngestError::AuthFailed)?;
+        let accepted =
+            super::membership_authority::accept_decision(tenant, state, event, &decision).await?;
+        if accepted.message.is_empty() {
+            emit(
+                tracer,
+                TraceAction::WriteInsert {
+                    msg_id: msg_id_label(event.id.as_bytes()),
+                    channel: channel_label(channel),
+                    claimed_community: claimed_community_from_event(event),
+                },
+                state_for_request(tenant, auth.pubkey()),
+            );
+        }
+        Ok(accepted)
+    })
+}
+
 async fn ingest_event_in_mode(
     state: &Arc<AppState>,
     tracer: &Arc<dyn buzz_conformance::Tracer>,
@@ -3506,6 +3535,19 @@ async fn ingest_event_in_mode(
         return ingest_authority_list(tenant, state, tracer, &auth, &event, channel).await;
     }
 
+    // The authority's decision on a request takes its own route too: the
+    // authority need not be a member, and the decision is stored and settles
+    // its request in one transaction rather than going through the member
+    // gates below.
+    if kind_u32 == buzz_core::kind::KIND_NIP29_REQUEST_DECISION {
+        if !matches!(mode, IngestMode::Live) {
+            return Err(IngestError::Rejected(
+                "invalid: a membership decision can't be scheduled".into(),
+            ));
+        }
+        return ingest_authority_decision(tenant, state, tracer, &auth, &event).await;
+    }
+
     let migration_write = matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
         && crate::admission::migration::is_labeled(&event);
     // Outer `kind:30360` instructions defer media checks to NIP-SL check 11
@@ -3676,15 +3718,6 @@ async fn ingest_event_in_mode(
 
     if is_global_only_kind(kind_u32) {
         channel_id = None;
-    }
-
-    // The relay admits the authority's decision (kind:9023) like the other
-    // channel commands but has no handler for it yet: refuse it, so none is
-    // stored as a plain event.
-    if kind_u32 == buzz_core::kind::KIND_NIP29_REQUEST_DECISION {
-        return Err(IngestError::Rejected(
-            super::membership_authority::DECISIONS_NOT_ACCEPTED.into(),
-        ));
     }
 
     if requires_h_channel_scope(kind_u32) && channel_id.is_none() {

@@ -132,8 +132,9 @@ pub async fn handle_admitted_req(
     let pubkey_bytes = pubkey.to_vec();
 
     // A key admitted only as a channel's named membership authority (NIP-MA)
-    // reads that channel's metadata and member list, through the grants below,
-    // and nothing else: any other kind is refused as to any non-member.
+    // reads that channel's metadata, member list, pending requests and its own
+    // decisions, through the grants below, and nothing else: any other kind is
+    // refused as to any non-member.
     if authority_only
         && !filters
             .iter()
