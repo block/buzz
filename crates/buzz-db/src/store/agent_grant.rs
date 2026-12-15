@@ -98,6 +98,8 @@ impl RoleGrant<'_> {
 pub enum GrantRefusal {
     /// The active grant's signer is not the agent's recorded owner, or the agent has none.
     NotAgentOwner,
+    /// The active grant's signer is itself an agent.
+    SignerIsAgent,
     /// An active grant's group is missing, deleted, archived or not a group.
     GroupUnavailable,
     /// Another group that is not deleted holds the agent's active `admin` grant.
@@ -117,6 +119,7 @@ impl GrantRefusal {
     pub fn reason(self) -> &'static str {
         match self {
             Self::NotAgentOwner => "the signer is not the agent's recorded owner",
+            Self::SignerIsAgent => "an agent cannot sign a grant for another agent",
             Self::GroupUnavailable => "the group is missing, archived, deleted or not a group",
             Self::AdminHeldElsewhere => {
                 "another group holds this agent's active admin grant; retire it first"
@@ -150,9 +153,10 @@ const LIVE_ACTIVE_GRANT: &str = "role_grant.kind = $2 AND role_grant.deleted_at 
                  WHERE tag->>0 = 'state' AND tag->>1 = 'active')";
 
 /// The agents whose current active `admin` grant authorizes `actor` through
-/// a live group roster. The grant must pass the ban, membership, allowlist and
-/// NIP-FI checks. The grant, group and roster rows remain share-locked for the
-/// membership write, along with the NIP-FI targets for admitted grants.
+/// a live group roster. The grant's signer must not be an agent, and the grant
+/// must pass the ban, membership, allowlist and NIP-FI checks. The grant,
+/// group and roster rows remain share-locked for the membership write, along
+/// with the NIP-FI targets for admitted grants.
 pub(super) async fn lock_agent_admin_grants(
     tx: &mut CommunityTx,
     actor: &[u8],
@@ -183,6 +187,9 @@ pub(super) async fn lock_agent_admin_grants(
            AND NOT EXISTS (SELECT 1 FROM community_bans ban \
              WHERE ban.community_id = agent.community_id AND ban.pubkey = agent.agent_owner_pubkey \
                AND ban.banned AND (ban.ban_expires_at IS NULL OR ban.ban_expires_at > now())) \
+           AND NOT EXISTS (SELECT 1 FROM users signer \
+             WHERE signer.community_id = agent.community_id AND signer.pubkey = agent.agent_owner_pubkey \
+               AND signer.agent_owner_pubkey IS NOT NULL) \
            AND (NOT (co.require_relay_membership \
                      OR current_setting('buzz.require_relay_membership', true) IS NOT DISTINCT FROM 'on') \
              OR EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = agent.community_id \
@@ -247,6 +254,9 @@ async fn store_role_grant(
         return Ok(GrantWrite::Refused(refusal));
     }
     let admission = match grant.nip_fi.filter(|_| grant.retires.is_none()) {
+        Some(fi) if fi.admission_owner.is_some_and(|claimed| claimed != owner) => {
+            return Ok(GrantWrite::Refused(GrantRefusal::SignerIsAgent));
+        }
         Some(fi) => {
             let admission = GrantAdmission::resolve(&mut tx, fi).await?;
             if admission.is_fenced(&mut tx, &owner).await? {
@@ -315,15 +325,17 @@ async fn resent(tx: &mut CommunityTx, event: &nostr::Event) -> Result<Option<Gra
     }))
 }
 
-/// The owner, group and single-admin checks, taking their locks in order.
+/// The signer, group and single-admin checks, taking their locks in order.
 async fn refusal_before_write(
     tx: &mut CommunityTx,
     owner: &[u8],
     grant: &RoleGrant<'_>,
 ) -> Result<Option<GrantRefusal>> {
     let active = grant.retires.is_none();
-    if active && !is_recorded_owner(tx, grant.agent_pubkey, owner).await? {
-        return Ok(Some(GrantRefusal::NotAgentOwner));
+    if active {
+        if let Some(refusal) = signer_refusal(tx, grant.agent_pubkey, owner).await? {
+            return Ok(Some(refusal));
+        }
     }
     if active && !group_is_live(tx, grant.group_channel_id).await? {
         return Ok(Some(GrantRefusal::GroupUnavailable));
@@ -338,21 +350,32 @@ async fn refusal_before_write(
     Ok(None)
 }
 
-/// Whether `signer` is the agent's recorded NIP-OA owner in this community.
-async fn is_recorded_owner(
+/// Why `signer` may not grant the agent's roles, if it may not. The signer
+/// must be the agent's recorded NIP-OA owner in this community and must not
+/// itself be an agent.
+async fn signer_refusal(
     tx: &mut CommunityTx,
     agent_pubkey: &[u8],
     signer: &[u8],
-) -> Result<bool> {
+) -> Result<Option<GrantRefusal>> {
     let community = tx.community();
-    let owner: Option<Option<Vec<u8>>> = sqlx::query_scalar(
-        "SELECT agent_owner_pubkey FROM users WHERE community_id = $1 AND pubkey = $2",
+    let recorded: Option<(Option<Vec<u8>>, bool)> = sqlx::query_as(
+        "SELECT agent.agent_owner_pubkey, EXISTS (SELECT 1 FROM users signer \
+           WHERE signer.community_id = agent.community_id AND signer.pubkey = $3 \
+             AND signer.agent_owner_pubkey IS NOT NULL) \
+         FROM users agent WHERE agent.community_id = $1 AND agent.pubkey = $2",
     )
     .bind(community.as_uuid())
     .bind(agent_pubkey)
+    .bind(signer)
     .fetch_optional(tx.conn())
     .await?;
-    Ok(owner.flatten().is_some_and(|owner| owner == signer))
+    Ok(match recorded {
+        Some((Some(owner), signer_is_agent)) if owner == signer => {
+            signer_is_agent.then_some(GrantRefusal::SignerIsAgent)
+        }
+        _ => Some(GrantRefusal::NotAgentOwner),
+    })
 }
 
 /// Whether the group is a live group in this community, read `FOR SHARE` so

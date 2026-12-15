@@ -199,6 +199,23 @@ impl Fixture {
             .expect("store a NIP-FI grant")
     }
 
+    /// Record another key as the grant signer's own owner, making the signer an agent.
+    async fn enroll_owner_as_agent(&self) {
+        let person = key();
+        crate::user::ensure_user(&self.db.pool, self.community, &person)
+            .await
+            .expect("user");
+        let enrolled = crate::user::set_agent_owner(
+            &self.db.pool,
+            self.community,
+            &self.owner.public_key().to_bytes(),
+            &person,
+        )
+        .await
+        .expect("enroll the signer as an agent");
+        assert!(enrolled);
+    }
+
     async fn admitted_event_ids(&self) -> Vec<Vec<u8>> {
         sqlx::query_scalar("SELECT event_id FROM agent_grant_admissions WHERE community_id = $1")
             .bind(self.community.as_uuid())
@@ -770,4 +787,56 @@ async fn a_guest_or_writer_on_the_admin_group_s_roster_cannot_place() {
         .expect("change the actor's role");
         assert!(!fixture.authorized().await, "a {role} placed the agent");
     }
+}
+
+/// An agent cannot sign an active grant, whether its NIP-FI admission names
+/// another owner or the relay records the signer as an agent. Its retirement
+/// still stores, so revocation always works.
+/// Mutation: drop either write check → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_agent_signer_cannot_grant_but_can_retire() {
+    let fixture = fixture().await;
+    let group = fixture.group().await;
+    let head = fixture.grant_admin(group).await;
+    let issuer = issuer(&fixture.owner.public_key().to_bytes());
+    let now = chrono::Utc::now().timestamp();
+    let owned_admission = NipFiAdmissionContext {
+        admission_owner: Some(key()),
+        ..fi(&issuer, (now, 0), now)
+    };
+    let written = fixture.store_fi(group, 1_001, owned_admission).await;
+    assert!(
+        matches!(written, GrantWrite::Refused(GrantRefusal::SignerIsAgent)),
+        "{written:?}"
+    );
+
+    fixture.enroll_owner_as_agent().await;
+    let grant = fixture.grant(group, None);
+    let event = fixture.sign(&grant, 1_002);
+    let written = Fixture::store(&fixture.db, fixture.community, &event, grant).await;
+    assert!(
+        matches!(written, GrantWrite::Refused(GrantRefusal::SignerIsAgent)),
+        "{written:?}"
+    );
+
+    let retirement = fixture.grant(group, Some(&head));
+    let event = fixture.sign(&retirement, 1_003);
+    let written = Fixture::store(&fixture.db, fixture.community, &event, retirement).await;
+    assert!(matches!(written, GrantWrite::Stored(_)), "{written:?}");
+}
+
+/// A grant stored while its signer was a person stops placing once the
+/// signer is enrolled as an agent.
+/// Mutation: drop the signer clause from the placement lookup → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_grant_stops_placing_once_its_signer_becomes_an_agent() {
+    let fixture = fixture().await;
+    let group = fixture.group().await;
+    fixture.grant_admin(group).await;
+    assert!(fixture.authorized().await);
+
+    fixture.enroll_owner_as_agent().await;
+    assert!(!fixture.authorized().await);
 }

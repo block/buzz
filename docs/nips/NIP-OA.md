@@ -163,12 +163,14 @@ The relay validates grant tags before applying the storage checks:
    A resend of the current grant is acknowledged as a duplicate; a resend of one that was replaced or deleted is refused.
 3. For an active grant, the signer is the agent's recorded owner.
    A retirement skips this check because it can only replace a grant at the signer's own address.
-4. For an active grant, the group exists in this community, is a group, and is neither archived nor deleted.
+4. For an active grant, the signer is not itself an agent: it has no recorded owner on the relay, and the NIP-FI admission, if any, names no other owner.
+   A retirement skips this check, so the owner can still revoke.
+5. For an active grant, the group exists in this community, is a group, and is neither archived nor deleted.
    A retirement skips this check, so the owner can still revoke a grant whose group is gone.
-5. For an active `admin` grant, no other non-deleted group holds an active `admin` grant for the agent from this owner.
+6. For an active `admin` grant, no other non-deleted group holds an active `admin` grant for the agent from this owner.
    An archived group's grant still holds the slot. A deleted group's grant does not block a new one.
-6. For a retirement, `e` names the current grant at its address.
-7. The relay refuses a new active grant if a NIP-FI disconnect fences the admission used to publish it.
+7. For a retirement, `e` names the current grant at its address.
+8. The relay refuses a new active grant if a NIP-FI disconnect fences the admission used to publish it.
 
 The grant validation and storage checks return `OK false` with `invalid: kind 30181: <reason>` on refusal.
 So does a grant that loses a same-second tie with the current grant at its address.
@@ -183,6 +185,7 @@ A grant gives placement only while its owner passes the relay's ban, relay membe
 Membership is required when the relay or the community requires it. An allowlist entry is required when the relay enables the allowlist.
 A grant suspended for any of these checks can give placement again once its owner passes them, subject to the other placement checks.
 A timed-out owner can still publish a retirement. A timeout blocks new active grants and leaves existing grants in effect.
+A grant gives placement only while its signer is not an agent.
 
 The relay fences admin delegation using the admission that carried the active grant, following [NIP-FI Deferred actions](NIP-FI.md#deferred-actions) and [NIP-SL](NIP-SL.md#release).
 A matching disconnect of the signer by the admitting issuer permanently disables that grant revision for channel placement and removal, even after the relay prunes the disconnect record.
