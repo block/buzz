@@ -73,6 +73,30 @@ mode the relay serves the read at once and runs the check in the background;
 reads beyond a per-process cap are not checked. See
 [operator-private-media.md](operator-private-media.md).
 
+Two metrics show what clients read and what building costs:
+
+- `buzz_media_reads_total` counts every authenticated GET and HEAD of a
+  media path once its response status is known, including each range
+  request, by `variant` (`original`, `thumb_webp`, `thumb_jpg`, `emoji`,
+  `medium`, `large`) and `outcome`:
+  - `stored`: served from storage.
+  - `built`: built for this request.
+  - `original`: a variant path served the original, which fits the variant
+    or is an animation it keeps whole.
+  - `busy`: every build slot was taken.
+  - `missing`: 404, including a read the access gate refuses.
+  - `error`: any other failure, such as an unsatisfiable range or a failed
+    storage fetch.
+- `buzz_media_build_seconds` times each successful build, by `build`:
+  - `upload`: everything after the original is stored, from its one decode
+    to the last thumbnail stored. Receiving and validating the body is left
+    out.
+  - `thumb`, `emoji`, `medium`, `large`: a build on request, from taking a
+    slot (fetching the original, decoding, resizing, encoding) until the
+    variant is stored. A `thumb` build stores both thumbnail formats.
+
+  Waiting for a slot is not a build; a request turned away counts as `busy`.
+
 ### Rules for every variant
 
 - **Never upscale.** When the original fits within a variant's long edge, the

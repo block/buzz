@@ -975,28 +975,35 @@ pub(crate) async fn get_blob(
     slot.in_community(tenant.community());
     let token_owner = admission.token_owner();
     let auth_event = admission.into_extra();
-    // Post-admission: membership gate.
-    enforce_blossom_read_membership(
-        &state,
-        &tenant,
-        &auth_event,
-        token_owner,
-        &req_headers,
-        strictness,
-        &slot,
-    )
-    .await?;
-    super::media_access::enforce_read(
-        &state,
-        &tenant,
-        &sha256_ext,
-        auth_event.pubkey.as_bytes(),
-        strictness,
-    )
-    .await?;
-    serve_blob_for_tenant(&state, &tenant, &sha256_ext, &req_headers)
-        .await
-        .map_err(MediaDenial::from)
+    let mut read = ReadSample::new(&sha256_ext);
+    let response: Result<Response, MediaDenial> = async {
+        // Post-admission: membership gate.
+        enforce_blossom_read_membership(
+            &state,
+            &tenant,
+            &auth_event,
+            token_owner,
+            &req_headers,
+            strictness,
+            &slot,
+        )
+        .await?;
+        super::media_access::enforce_read(
+            &state,
+            &tenant,
+            &sha256_ext,
+            auth_event.pubkey.as_bytes(),
+            strictness,
+        )
+        .await?;
+        serve_blob_for_tenant(&state, &tenant, &sha256_ext, &req_headers, &mut read)
+            .await
+            .map_err(MediaDenial::from)
+    }
+    .await;
+    let response = response.into_response();
+    read.count(response.status());
+    Ok(response)
 }
 
 /// Serve a validated blob from an already-authorized tenant context.
@@ -1004,22 +1011,31 @@ pub(crate) async fn get_blob(
 /// This is the common byte-serving mechanism for Blossom reads and narrowly
 /// scoped internal readers. Callers must establish their own authorization
 /// before entering this function; the tenant is never derived from client input.
-pub(crate) async fn serve_blob_for_tenant(
+async fn serve_blob_for_tenant(
     state: &AppState,
     tenant: &TenantContext,
     sha256_ext: &str,
     req_headers: &HeaderMap,
+    read: &mut ReadSample,
 ) -> Result<Response, MediaError> {
     validate_media_path(sha256_ext)?;
-    let cache_control = blob_cache_control();
+    let resolved = resolve_media(state, tenant, sha256_ext, read)
+        .await?
+        .ok_or(MediaError::NotFound)?;
+    serve_resolved(state, resolved, req_headers).await
+}
 
+async fn serve_resolved(
+    state: &AppState,
+    resolved: Resolved,
+    req_headers: &HeaderMap,
+) -> Result<Response, MediaError> {
+    let cache_control = blob_cache_control();
     let Resolved {
         key,
         content_type,
         size: total,
-    } = resolve_media(state, tenant, sha256_ext)
-        .await?
-        .ok_or(MediaError::NotFound)?;
+    } = resolved;
 
     // Images and video render inline; generic files force download. This is the
     // primary defence for non-previewable types — combined with `nosniff` and
@@ -1151,18 +1167,20 @@ pub(crate) async fn serve_feedback_attachment(
 ) -> Result<Response, MediaError> {
     // infer needs only the leading magic bytes (webp reads through byte 11).
     const SNIFF_PREFIX_LEN: u64 = 32;
-    let key = resolve_media(state, tenant, sha256)
+    validate_media_path(sha256)?;
+    // An admin viewing a feedback attachment isn't a client loading media, so
+    // this read isn't counted.
+    let resolved = resolve_media(state, tenant, sha256, &mut ReadSample::new(sha256))
         .await?
-        .ok_or(MediaError::NotFound)?
-        .key;
+        .ok_or(MediaError::NotFound)?;
     let prefix = state
         .media_storage
-        .get_range(&key, 0, SNIFF_PREFIX_LEN - 1)
+        .get_range(&resolved.key, 0, SNIFF_PREFIX_LEN - 1)
         .await
         .unwrap_or_default();
     let (content_type, disposition) = feedback_attachment_response_policy(&prefix);
 
-    let mut response = serve_blob_for_tenant(state, tenant, sha256, req_headers).await?;
+    let mut response = serve_resolved(state, resolved, req_headers).await?;
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
@@ -1272,42 +1290,49 @@ pub(crate) async fn head_blob(
     slot.in_community(tenant.community());
     let token_owner = admission.token_owner();
     let auth_event = admission.into_extra();
-    enforce_blossom_read_membership(
-        &state,
-        &tenant,
-        &auth_event,
-        token_owner,
-        &headers,
-        strictness,
-        &slot,
-    )
-    .await?;
-    super::media_access::enforce_read(
-        &state,
-        &tenant,
-        &sha256_ext,
-        auth_event.pubkey.as_bytes(),
-        strictness,
-    )
-    .await?;
-    let cache_control = blob_cache_control();
+    let mut read = ReadSample::new(&sha256_ext);
+    let response: Result<Response, MediaDenial> = async {
+        enforce_blossom_read_membership(
+            &state,
+            &tenant,
+            &auth_event,
+            token_owner,
+            &headers,
+            strictness,
+            &slot,
+        )
+        .await?;
+        super::media_access::enforce_read(
+            &state,
+            &tenant,
+            &sha256_ext,
+            auth_event.pubkey.as_bytes(),
+            strictness,
+        )
+        .await?;
+        let cache_control = blob_cache_control();
 
-    match resolve_media(&state, &tenant, &sha256_ext).await? {
-        Some(resolved) => {
-            let size_str = resolved.size.to_string();
-            Ok((
-                StatusCode::OK,
-                [
-                    ("content-type", resolved.content_type.as_str()),
-                    ("content-length", size_str.as_str()),
-                    ("accept-ranges", "bytes"),
-                    ("cache-control", cache_control),
-                ],
-            )
-                .into_response())
+        match resolve_media(&state, &tenant, &sha256_ext, &mut read).await? {
+            Some(resolved) => {
+                let size_str = resolved.size.to_string();
+                Ok((
+                    StatusCode::OK,
+                    [
+                        ("content-type", resolved.content_type.as_str()),
+                        ("content-length", size_str.as_str()),
+                        ("accept-ranges", "bytes"),
+                        ("cache-control", cache_control),
+                    ],
+                )
+                    .into_response())
+            }
+            None => Ok(StatusCode::NOT_FOUND.into_response()),
         }
-        None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
+    .await;
+    let response = response.into_response();
+    read.count(response.status());
+    Ok(response)
 }
 
 /// Concurrent variant builds per relay process. Each holds a full-size decode
@@ -1336,30 +1361,138 @@ async fn resolve_media(
     state: &AppState,
     tenant: &TenantContext,
     sha256_ext: &str,
+    sample: &mut ReadSample,
 ) -> Result<Option<Resolved>, MediaError> {
+    let variant = sample.variant;
+    let read = read_media(state, tenant, sha256_ext, variant).await?;
+    sample.resolved = Some(match &read {
+        Read::Stored(_) => Resolution::Stored,
+        Read::Built(_) => Resolution::Built,
+        Read::Original(_) => Resolution::Original,
+        Read::Busy => Resolution::Busy,
+        Read::Missing => Resolution::Missing,
+    });
+    match read {
+        Read::Stored(resolved) | Read::Built(resolved) | Read::Original(resolved) => {
+            Ok(Some(resolved))
+        }
+        Read::Missing => Ok(None),
+        // Shipped clients move on to `.thumb.jpg`, then initials, only after
+        // a 404. Newer variants ask clients to retry rather than fetch the
+        // original.
+        Read::Busy if variant.is_some_and(Variant::is_thumb) => Ok(None),
+        Read::Busy => Err(MediaError::VariantBusy),
+    }
+}
+
+/// One `buzz_media_reads_total` sample for an authenticated `/media` GET or
+/// HEAD, counted once its response status is known, so a range the original
+/// can't satisfy or a storage fetch that fails counts as an error.
+struct ReadSample {
+    variant: Option<Variant>,
+    resolved: Option<Resolution>,
+}
+
+#[derive(Clone, Copy)]
+enum Resolution {
+    Stored,
+    Built,
+    Original,
+    Busy,
+    Missing,
+}
+
+impl ReadSample {
+    fn new(sha256_ext: &str) -> Self {
+        Self {
+            variant: Variant::parse(sha256_ext).map(|(_, variant)| variant),
+            resolved: None,
+        }
+    }
+
+    fn count(self, status: StatusCode) {
+        let outcome = match self.resolved {
+            // A busy thumbnail answers 404, any other busy variant 503.
+            Some(Resolution::Busy) => "busy",
+            Some(Resolution::Stored) if status.is_success() => "stored",
+            Some(Resolution::Built) if status.is_success() => "built",
+            Some(Resolution::Original) if status.is_success() => "original",
+            _ if status == StatusCode::NOT_FOUND => "missing",
+            _ => "error",
+        };
+        metrics::counter!(
+            "buzz_media_reads_total",
+            "variant" => read_label(self.variant),
+            "outcome" => outcome
+        )
+        .increment(1);
+    }
+}
+
+/// How a media path resolved.
+enum Read {
+    /// The original, or a variant already in storage.
+    Stored(Resolved),
+    /// A variant built for this request.
+    Built(Resolved),
+    /// A variant path answered with the original, which fits the variant or
+    /// is an animation the variant keeps whole.
+    Original(Resolved),
+    /// Every build slot was taken.
+    Busy,
+    Missing,
+}
+
+/// A fixed `variant` label: thumbnail formats apart, since only older
+/// desktops read the JPEG.
+fn read_label(variant: Option<Variant>) -> &'static str {
+    match variant {
+        None => "original",
+        Some(JPEG) => "thumb_jpg",
+        Some(variant) if variant.is_thumb() => "thumb_webp",
+        Some(variant) => variant.name,
+    }
+}
+
+async fn read_media(
+    state: &AppState,
+    tenant: &TenantContext,
+    sha256_ext: &str,
+    variant: Option<Variant>,
+) -> Result<Read, MediaError> {
     let storage = &state.media_storage;
     let sha256 = sha256_ext.split('.').next().unwrap_or(sha256_ext);
     let original = Original::load(storage, tenant, sha256).await?;
-    let Some((_, variant)) = Variant::parse(sha256_ext) else {
+    let Some(variant) = variant else {
         if sha256_ext.contains('.') && sha256_ext != original.key {
             return Err(MediaError::NotFound);
         }
-        return original.resolve(storage).await;
+        return Ok(original
+            .resolve(storage)
+            .await?
+            .map_or(Read::Missing, Read::Stored));
     };
     let key = variant.key(sha256);
     if let Some(resolved) = stored(storage, key.clone(), variant.mime).await? {
-        return Ok(Some(resolved));
+        return Ok(Read::Stored(resolved));
     }
     if !original.meta.mime_type.starts_with("image/") {
-        return Ok(None);
+        return Ok(Read::Missing);
     }
     if !original.needs_build(storage, variant).await? {
-        return original.resolve(storage).await;
+        return Ok(original
+            .resolve(storage)
+            .await?
+            .map_or(Read::Missing, Read::Original));
     }
-    if !build_variant(state, &original, variant).await? {
-        return Ok(None);
+    match build_variant(state, &original, variant).await {
+        Ok(true) => Ok(stored(storage, key, variant.mime)
+            .await?
+            .map_or(Read::Missing, Read::Built)),
+        Ok(false) => Ok(Read::Missing),
+        Err(MediaError::VariantBusy) => Ok(Read::Busy),
+        Err(e) => Err(e),
     }
-    stored(storage, key, variant.mime).await
 }
 
 async fn stored(
@@ -1431,8 +1564,8 @@ impl<'a> Original<'a> {
 }
 
 /// Build and store `variant` from `original`. `Ok(false)` means the original
-/// is missing, over `max_image_bytes`, or failed to build, or every build slot
-/// is taken for a thumbnail; `VariantBusy` means they are for another variant.
+/// is missing, over `max_image_bytes`, or failed to build; `VariantBusy` means
+/// every build slot is taken.
 async fn build_variant(
     state: &AppState,
     original: &Original<'_>,
@@ -1448,15 +1581,9 @@ async fn build_variant(
         return Ok(false);
     }
     let Ok(permit) = VARIANT_BUILDS.try_acquire() else {
-        // Shipped clients move on to `.thumb.jpg`, then initials, only after
-        // a 404. Newer variants ask clients to retry rather than fetch the
-        // original.
-        return if variant.is_thumb() {
-            Ok(false)
-        } else {
-            Err(MediaError::VariantBusy)
-        };
+        return Err(MediaError::VariantBusy);
     };
+    let started = std::time::Instant::now();
     let body = bytes::Bytes::from(storage.get(&original.key).await?);
     let (storage, config) = (Arc::clone(storage), Arc::clone(&state.config));
     let (sha256, meta) = (original.sha256.to_owned(), original.meta.clone());
@@ -1479,8 +1606,11 @@ async fn build_variant(
             buzz_media::upload::store_variant(&storage, &sha256, variant, body, &meta.mime_type)
                 .await
         };
-        if let Err(e) = &built {
-            tracing::warn!(sha256, variant = variant.name, error = %e, "variant build failed");
+        match &built {
+            Ok(()) => buzz_media::upload::record_build(variant.name, started),
+            Err(e) => {
+                tracing::warn!(sha256, variant = variant.name, error = %e, "variant build failed")
+            }
         }
         built.is_ok()
     });
@@ -4997,17 +5127,34 @@ mod tests {
                     method: &str,
                     variant: &str,
                 ) -> (StatusCode, axum::http::HeaderMap, bytes::Bytes) {
+                    self.read_with(method, &self.sha, variant, None)
+                }
+
+                /// Read `{sha}.{variant}` with a read proof for `sha`, and `range`.
+                fn read_with(
+                    &self,
+                    method: &str,
+                    sha: &str,
+                    variant: &str,
+                    range: Option<&str>,
+                ) -> (StatusCode, axum::http::HeaderMap, bytes::Bytes) {
                     let mut headers = axum::http::HeaderMap::new();
                     headers.insert(
                         axum::http::header::AUTHORIZATION,
-                        blossom_get_auth_value(&Keys::generate(), &self.host, &self.sha)
+                        blossom_get_auth_value(&Keys::generate(), &self.host, sha)
                             .parse()
                             .expect("valid header"),
                     );
+                    if let Some(range) = range {
+                        headers.insert(
+                            axum::http::header::RANGE,
+                            range.parse().expect("valid header"),
+                        );
+                    }
                     self.rt.block_on(media_oneshot(
                         Arc::clone(&self.state),
                         method,
-                        &format!("/media/{}.{variant}", self.sha),
+                        &format!("/media/{sha}.{variant}"),
                         &self.host,
                         headers,
                         b"",
@@ -5039,6 +5186,150 @@ mod tests {
                         assert!(f.stored(&f.thumb_key(ext)), "{method} {ext}: {ext} stored");
                     }
                 }
+            }
+
+            /// Each `name` series in `recorder`, as its labels' values in `labels`
+            /// order, with its counter value or histogram sample count.
+            fn series(
+                snapshotter: &metrics_util::debugging::Snapshotter,
+                name: &str,
+                labels: &[&str],
+            ) -> Vec<(Vec<String>, u64)> {
+                use metrics_util::debugging::DebugValue;
+                let mut series: Vec<_> = snapshotter
+                    .snapshot()
+                    .into_vec()
+                    .into_iter()
+                    .filter(|(key, ..)| key.key().name() == name)
+                    .map(|(key, _, _, value)| {
+                        let key = key.key();
+                        let values = labels
+                            .iter()
+                            .map(|&label| {
+                                let value = key.labels().find(|l| l.key() == label);
+                                value.unwrap().value().to_owned()
+                            })
+                            .collect();
+                        let n = match value {
+                            DebugValue::Counter(n) => n,
+                            DebugValue::Histogram(samples) => samples.len() as u64,
+                            DebugValue::Gauge(_) => unreachable!(),
+                        };
+                        (values, n)
+                    })
+                    .collect();
+                series.sort();
+                series
+            }
+
+            /// Every read counts once under its variant and how it was answered,
+            /// including a range the original can't satisfy and a sidecar the
+            /// media access gate finds missing.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn reads_are_counted_by_variant_and_outcome() {
+                use metrics_util::debugging::DebuggingRecorder;
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {});
+                let enforced = Fixture::new(|config| {
+                    config.media_read_mode = crate::api::media_access::MediaReadMode::Enforce;
+                });
+                let recorder = DebuggingRecorder::new();
+                let snapshotter = recorder.snapshotter();
+                metrics::with_local_recorder(&recorder, || {
+                    for (variant, want) in [
+                        ("png", StatusCode::OK),
+                        ("jpg", StatusCode::NOT_FOUND),
+                        ("thumb.jpg", StatusCode::OK),
+                        ("thumb.jpg", StatusCode::OK),
+                        ("medium.webp", StatusCode::OK),
+                    ] {
+                        assert_eq!(f.read("GET", variant).0, want, "{variant}");
+                    }
+                    // Sniffing a feedback attachment before serving it is one read.
+                    let tenant =
+                        f.rt.block_on(crate::tenant::bind_community(&f.state.db, &f.host))
+                            .expect("bind community");
+                    let feedback = f.rt.block_on(serve_feedback_attachment(
+                        &f.state,
+                        &tenant,
+                        &f.sha,
+                        &axum::http::HeaderMap::new(),
+                    ));
+                    assert_eq!(feedback.expect("feedback").status(), StatusCode::OK);
+                    let past_end = format!("bytes={}-", PNG.len());
+                    assert_eq!(
+                        f.read_with("GET", &f.sha, "png", Some(&past_end)).0,
+                        StatusCode::RANGE_NOT_SATISFIABLE
+                    );
+                    let unknown = sha256_hex(b"never uploaded");
+                    assert_eq!(
+                        enforced.read_with("GET", &unknown, "png", None).0,
+                        StatusCode::NOT_FOUND
+                    );
+                    f.delete_thumbs();
+                    let _slots = VARIANT_BUILDS
+                        .try_acquire_many(2)
+                        .expect("both build slots");
+                    assert_eq!(f.read("GET", "thumb.webp").0, StatusCode::NOT_FOUND);
+                });
+                let want = [
+                    ("medium", "original", 1),
+                    ("original", "error", 1),
+                    ("original", "missing", 2),
+                    ("original", "stored", 1),
+                    ("thumb_jpg", "built", 1),
+                    ("thumb_jpg", "stored", 1),
+                    ("thumb_webp", "busy", 1),
+                ]
+                .map(|(variant, outcome, n)| (vec![variant.to_owned(), outcome.to_owned()], n));
+                assert_eq!(
+                    series(
+                        &snapshotter,
+                        "buzz_media_reads_total",
+                        &["variant", "outcome"]
+                    ),
+                    want
+                );
+            }
+
+            /// The upload pass and a variant built on request each record one
+            /// sample, under `upload` and the variant's name.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn builds_are_timed_by_build() {
+                use metrics_util::debugging::DebuggingRecorder;
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let photo = blank_png(1_300, 2);
+                let f = Fixture::new(|_| {}).with_blob(&blank_png(1_300, 1), "png", "image/png");
+                let storage = &f.state.media_storage;
+                let photo_sha = sha256_hex(&photo);
+                // Neither may be answered from storage by an earlier run.
+                for key in [format!("{photo_sha}.png"), format!("{}.medium.webp", f.sha)] {
+                    f.rt.block_on(storage.delete(&key)).expect("delete");
+                }
+                let recorder = DebuggingRecorder::new();
+                let snapshotter = recorder.snapshotter();
+                metrics::with_local_recorder(&recorder, || {
+                    let proof = blossom_upload_auth_value(&Keys::generate(), &f.host, &photo_sha);
+                    let (status, _, body) = upload_request_with(
+                        &f.rt,
+                        &f.state,
+                        "/media/upload",
+                        &f.host,
+                        (Some(&photo_sha), &photo),
+                        &[&proof],
+                        None,
+                    );
+                    assert_eq!(status, StatusCode::OK, "upload: {body:?}");
+                    assert_eq!(f.read("GET", "medium.webp").0, StatusCode::OK);
+                });
+                let want =
+                    [("medium", 1), ("upload", 1)].map(|(build, n)| (vec![build.to_owned()], n));
+                assert_eq!(
+                    series(&snapshotter, "buzz_media_build_seconds", &["build"]),
+                    want
+                );
             }
 
             /// A missing variant writes nothing when it can't or needn't be built:
