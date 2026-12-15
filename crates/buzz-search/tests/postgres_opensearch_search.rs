@@ -1207,7 +1207,9 @@ async fn the_indexer_backfills_on_its_own() {
         .starts_with(&format!("{prefix}messages-v{MAPPING_VERSION}-g4-")));
     for old in 1..=3 {
         assert_eq!(
-            generations::retire(&db, &index, old).await.expect("retire"),
+            generations::retire(&db, &index, old, false)
+                .await
+                .expect("retire"),
             Retired::Now
         );
     }
@@ -1326,7 +1328,7 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
         !scrape.render().contains("community="),
         "no series per community"
     );
-    generations::retire(&db, &index, replaced)
+    generations::retire(&db, &index, replaced, false)
         .await
         .expect("retire");
     indexer.abort();

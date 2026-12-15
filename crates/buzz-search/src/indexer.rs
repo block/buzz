@@ -463,8 +463,9 @@ impl Indexer {
         self
     }
 
-    /// Read the [`IndexerFlags`] from `flags` at the start of every pass of [`Indexer::run`]. Without it every flag keeps
-    /// its default. The tool entry points ([`Indexer::backfill`],
+    /// Read the [`IndexerFlags`] from `flags` at the start of every pass of
+    /// [`Indexer::run`]. Without it every flag keeps its default. The
+    /// one-shot passes tests drive directly ([`Indexer::backfill`],
     /// [`Indexer::drain`] and [`Indexer::retry_parked`]) never read them.
     pub fn with_flags(mut self, flags: IndexerFlagsGetter) -> Self {
         self.flags = Some(FlagsReader(flags));
@@ -579,8 +580,9 @@ impl Indexer {
     /// event keys queued: zero when every community's backfill is complete
     /// or the outbox is full.
     ///
-    /// Call it only on the lease holder, as [`Indexer::run`] does, so a
-    /// fleet queues each stored event once. Fills the recorded `building`
+    /// A one-shot pass for tests; [`Indexer::run`] does the same work on
+    /// the lease holder, so a fleet queues each stored event once. Fills the
+    /// recorded `building`
     /// generation if one exists, otherwise the `active` generation (adopting
     /// the index from before generations if none is recorded).
     pub async fn backfill(&self) -> Result<u64, IndexerError> {
@@ -654,6 +656,9 @@ impl Indexer {
     ///
     /// Writes the recorded active generation, adopting the index from before
     /// generations if none is recorded; it never creates an index.
+    ///
+    /// A one-shot pass for tests; [`Indexer::run`] drains under the indexer
+    /// lease instead.
     pub async fn drain(&self) -> Result<DrainReport, IndexerError> {
         let targets = self.tool_targets().await?;
         let building_backoff = BuildingBackoff::default();
@@ -783,6 +788,9 @@ impl Indexer {
     /// older than the configured retry interval. Re-reads each message's
     /// current state from Postgres, so a cluster-side fix or a later edit or
     /// delete clears the row without operator action.
+    ///
+    /// A one-shot pass for tests; [`Indexer::run`] retries parked rows under
+    /// the indexer lease instead.
     pub async fn retry_parked(&self) -> Result<DrainReport, IndexerError> {
         let targets = self.tool_targets().await?;
         let building_backoff = BuildingBackoff::default();
