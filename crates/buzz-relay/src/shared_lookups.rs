@@ -71,6 +71,8 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         member_list_grants: _,
         // Read only for kind:39000, a channel row these lookups never read.
         group_metadata_channels: _,
+        // Read only for the request kinds, channel rows these lookups never read.
+        request_reads: _,
         since,
         until,
         limit,

@@ -18,26 +18,17 @@ use super::membership_authority_list_postgres_tests::{publish, sealed, Sealed};
 use super::membership_authority_postgres_tests::{refused_with, with_flag};
 use crate::state::AppState;
 
-/// Store `event` in `channel` as the relay would have, without its handlers.
-async fn store(state: &AppState, tenant: &TenantContext, channel: Uuid, event: &Event) {
-    sqlx::query(
-        "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, \
-         channel_id) VALUES ($1, $2, $3, to_timestamp($8), $4, $5, '', $6, $7)",
-    )
-    .bind(tenant.community().as_uuid())
-    .bind(event.id.as_bytes().as_slice())
-    .bind(event.pubkey.to_bytes().as_slice())
-    .bind(i32::from(event.kind.as_u16()))
-    .bind(serde_json::to_value(&event.tags).expect("tags"))
-    .bind(event.sig.serialize().as_slice())
-    .bind(channel)
-    .bind(event.created_at.as_secs() as f64)
-    .execute(state.db.pool())
-    .await
-    .expect("store event");
+/// Store `event` in `channel` as the relay would have, without its handlers:
+/// the event row and the mention rows its `p` tags make.
+pub(super) async fn store(state: &AppState, tenant: &TenantContext, channel: Uuid, event: &Event) {
+    state
+        .db
+        .insert_event(buzz_db::Scope::Channel(tenant.community(), channel), event)
+        .await
+        .expect("store event");
 }
 
-fn signed(keys: &Keys, kind: u16, channel: Uuid, extra: &[&[&str]]) -> Event {
+pub(super) fn signed(keys: &Keys, kind: u16, channel: Uuid, extra: &[&[&str]]) -> Event {
     let mut tags = vec![Tag::parse(["h", &channel.to_string()]).expect("h tag")];
     tags.extend(
         extra
@@ -51,7 +42,7 @@ fn signed(keys: &Keys, kind: u16, channel: Uuid, extra: &[&[&str]]) -> Event {
 }
 
 /// A pending request of `kind` by `requester` in `channel`: the event and its row.
-async fn plant_request(
+pub(super) async fn plant_request(
     state: &AppState,
     tenant: &TenantContext,
     channel: Uuid,
@@ -74,19 +65,31 @@ async fn plant_request(
     request
 }
 
-/// Settle `request` with a stored kind:9023 by the authority; returns it.
-async fn decide(
+/// Settle `request` with a stored kind:9023 by the authority, which names
+/// the request's author and `also`; returns it.
+pub(super) async fn decide(
     state: &AppState,
     tenant: &TenantContext,
     sealed: &Sealed,
     request: &Event,
+    also: &[&Keys],
 ) -> Event {
-    let decision = signed(
-        &sealed.authority,
-        9023,
-        sealed.channel,
-        &[&["e", &request.id.to_hex(), "", "request"]],
+    let request_id = request.id.to_hex();
+    // A join or leave names its author; a put or remove names the people it
+    // asked about, which are `also`.
+    let mut people = Vec::new();
+    if matches!(request.kind.as_u16(), 9021 | 9022) {
+        people.push(request.pubkey.to_hex());
+    }
+    people.extend(also.iter().map(|keys| keys.public_key().to_hex()));
+    let mut tags: Vec<Vec<&str>> = vec![vec!["e", &request_id, "", "request"]];
+    tags.extend(
+        people
+            .iter()
+            .map(|key| vec!["p", key.as_str(), "", "declined"]),
     );
+    let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+    let decision = signed(&sealed.authority, 9023, sealed.channel, &tags);
     store(state, tenant, sealed.channel, &decision).await;
     sqlx::query(
         "UPDATE membership_authority_requests SET decision_id = $3 \
@@ -101,7 +104,12 @@ async fn decide(
     decision
 }
 
-async fn plant_owner(state: &AppState, tenant: &TenantContext, channel: Uuid, owner: &Keys) {
+pub(super) async fn plant_owner(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: Uuid,
+    owner: &Keys,
+) {
     sqlx::query(
         "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
          VALUES ($1, $2, $3, 'owner')",
@@ -114,7 +122,7 @@ async fn plant_owner(state: &AppState, tenant: &TenantContext, channel: Uuid, ow
     .expect("plant owner");
 }
 
-async fn live(state: &AppState, tenant: &TenantContext, event: &Event) -> bool {
+pub(super) async fn live(state: &AppState, tenant: &TenantContext, event: &Event) -> bool {
     sqlx::query_scalar("SELECT deleted_at IS NULL FROM events WHERE community_id = $1 AND id = $2")
         .bind(tenant.community().as_uuid())
         .bind(event.id.as_bytes().as_slice())
@@ -123,7 +131,7 @@ async fn live(state: &AppState, tenant: &TenantContext, event: &Event) -> bool {
         .expect("liveness")
 }
 
-async fn rows(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i64 {
+pub(super) async fn rows(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM membership_authority_requests \
          WHERE community_id = $1 AND channel_id = $2",
@@ -288,7 +296,7 @@ async fn a_decided_request_and_its_decision_are_kept() {
     let requester = Keys::generate();
     plant_owner(&state, &tenant, sealed.channel, &requester).await;
     let request = plant_request(&state, &tenant, sealed.channel, &requester, 9021).await;
-    let decision = decide(&state, &tenant, &sealed, &request).await;
+    let decision = decide(&state, &tenant, &sealed, &request, &[]).await;
     let kept = format!("invalid: {REQUEST_RECORD_UNDELETABLE}");
 
     refused_with(delete(&state, &tenant, &requester, &request).await, &kept);

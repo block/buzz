@@ -392,6 +392,7 @@ pub async fn handle_admitted_req(
     let grants = Grants {
         metadata: &group_metadata_channels,
         lists: member_list_grants.channels(),
+        ..Default::default()
     };
     let granted_read_channels: HashSet<uuid::Uuid> = if grants.is_empty() {
         HashSet::new()
@@ -405,6 +406,54 @@ pub async fn handle_admitted_req(
             })
             .collect()
     };
+    // The requests and decisions this reader may read without the channel
+    // (NIP-MA), looked up once when any filter reads them. A channel a
+    // request-reading filter names counts as authorized below, so the
+    // subscription is not refused; the filter's own query then reads only the
+    // rows [`grant_request_reads`] describes.
+    let request_reads = match resolve_request_reads(
+        &state,
+        conn.tenant.community(),
+        &pubkey_bytes,
+        filters.iter(),
+        authority_only,
+    )
+    .await
+    {
+        Ok(reads) => reads.within_token_scope(token_channel_ids.as_deref()),
+        Err(e) => {
+            warn!(conn_id = %conn_id, error_kind = %e.kind(), "Request read lookup failed");
+            super::close::close_if_owner(
+                &sub_id,
+                owner,
+                Some(DATABASE_ERROR_CLOSED),
+                &conn,
+                &state,
+            )
+            .await;
+            access.error("database_error");
+            return;
+        }
+    };
+    // The channels the request reads are granted, as one set built once: a
+    // name is one lookup, and with no grant no name is looked at.
+    let request_grant_channels = buzz_db::GrantSet::from_ids(
+        request_reads
+            .authority_of
+            .iter()
+            .chain(&request_reads.involved_in)
+            .copied(),
+    );
+    let request_read_channels: HashSet<uuid::Uuid> = if request_grant_channels.is_empty() {
+        HashSet::new()
+    } else {
+        filters
+            .iter()
+            .filter(|filter| filter_reads_requests(filter))
+            .flat_map(super::system_channels::named_channels)
+            .filter(|channel| request_grant_channels.contains(channel))
+            .collect()
+    };
     let authorized_requested_channels = requested_channel_ids.as_ref().map(|requested| {
         // The requested names are the short side: they are indexed, and the
         // reader's channel lists are scanned once, not hashed whole.
@@ -416,7 +465,9 @@ pub async fn handle_admitted_req(
             .iter()
             .copied()
             .filter(|channel_id| {
-                covered.contains(channel_id) || granted_read_channels.contains(channel_id)
+                covered.contains(channel_id)
+                    || granted_read_channels.contains(channel_id)
+                    || request_read_channels.contains(channel_id)
             })
             .collect::<Vec<_>>()
     });
@@ -673,6 +724,13 @@ pub async fn handle_admitted_req(
                         .on_link_epoch(link_at_claim.epoch),
                 )
             } else {
+                // A filter that reads requests also hears the channels it
+                // names and may read them in part; the fan-out gate decides
+                // each event.
+                let granted = filter_reads_requests(filter).then(|| {
+                    super::system_channels::named_channels(filter)
+                        .filter(|channel| reads_channel(&request_reads, *channel))
+                });
                 super::system_channels::filter_live_scope(
                     filter,
                     &accessible_channels,
@@ -681,6 +739,7 @@ pub async fn handle_admitted_req(
                     &group_metadata_channels,
                     member_list_grants.channels(),
                 )
+                .with_channels(granted.into_iter().flatten())
             };
             (filter.clone(), scope)
         })
@@ -763,6 +822,7 @@ pub async fn handle_admitted_req(
                 let grants = Grants {
                     metadata: &group_metadata_channels,
                     lists: member_list_grants.channels(),
+                    requests: &request_grant_channels,
                 };
                 if names_only_unreadable_channels(filter, &filter_scope, &grants) {
                     return None;
@@ -790,18 +850,25 @@ pub async fn handle_admitted_req(
                 params.reader = Some(pubkey_bytes.clone());
                 grant_group_metadata(&mut params, filter, &group_metadata_channels, &filter_scope);
                 grant_member_lists(&mut params, filter, &member_list_grants, &filter_scope);
+                grant_request_reads(
+                    &mut params,
+                    filter,
+                    &request_reads,
+                    &super::system_channels::filter_channel_scope(
+                        filter,
+                        &accessible_channels,
+                        &named_only,
+                    ),
+                );
                 Some((idx, per_filter_channel, params))
             })
             .collect();
 
-        // By filter index: a filter that was skipped has no query.
-        let mut admits_group_metadata = vec![false; filters.len()];
+        // By filter index: a filter that was skipped has no query, and reads
+        // nothing outside its scope.
+        let mut outside_scope = vec![buzz_db::OutsideScope::default(); filters.len()];
         for (idx, _, params) in &filter_queries {
-            admits_group_metadata[*idx] = params.admits_group_metadata();
-        }
-        let mut admits_member_lists = vec![false; filters.len()];
-        for (idx, _, params) in &filter_queries {
-            admits_member_lists[*idx] = params.admits_member_lists();
+            outside_scope[*idx] = params.outside_scope();
         }
 
         // Phase 2 — DB reads, bounded-concurrent. `buffered` (not `buffer_unordered`)
@@ -921,14 +988,10 @@ pub async fn handle_admitted_req(
                 }
 
                 if let Some(ch_id) = stored.channel_id {
-                    // A kind:39000 or a member list the reader may read without
-                    // reading the channel (NIP-MA) was admitted by the query
-                    // itself.
-                    let kind = stored.event.kind.as_u16() as u32;
-                    let admitted = (admits_group_metadata[idx]
-                        && kind == buzz_core::kind::KIND_NIP29_GROUP_METADATA)
-                        || (admits_member_lists[idx]
-                            && kind == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS);
+                    // A member list, request or decision the reader may read
+                    // without reading the channel (NIP-MA) was admitted by the
+                    // query itself.
+                    let admitted = outside_scope[idx].admits(u32::from(stored.event.kind.as_u16()));
                     if !filter_scope.contains(&ch_id) && !admitted {
                         continue;
                     }
@@ -1738,6 +1801,8 @@ pub(crate) struct Grants<'a> {
     pub(crate) metadata: &'a buzz_db::GrantSet,
     /// Channels whose kind:39002 it may read ([`resolve_member_list_grants`]).
     pub(crate) lists: &'a buzz_db::GrantSet,
+    /// Channels whose requests and decisions it may read ([`resolve_request_reads`]).
+    pub(crate) requests: &'a buzz_db::GrantSet,
 }
 
 /// No grant at all, for `Grants::default()`.
@@ -1748,6 +1813,7 @@ impl Default for Grants<'_> {
         Self {
             metadata: &NO_GRANTS,
             lists: &NO_GRANTS,
+            requests: &NO_GRANTS,
         }
     }
 }
@@ -1762,6 +1828,7 @@ impl Grants<'_> {
     pub(crate) fn covers(&self, filter: &Filter, channel: &uuid::Uuid) -> bool {
         (filter_reads_group_metadata(filter) && self.metadata.contains(channel))
             || (filter_reads_member_lists(filter) && self.lists.contains(channel))
+            || (filter_reads_requests(filter) && self.requests.contains(channel))
     }
 
     /// Whether a grant covers any of `names` for what `filter` asks: one
@@ -1769,6 +1836,7 @@ impl Grants<'_> {
     pub(crate) fn any_covers(&self, filter: &Filter, names: &[uuid::Uuid]) -> bool {
         (filter_reads_group_metadata(filter) && self.metadata.any_of(names))
             || (filter_reads_member_lists(filter) && self.lists.any_of(names))
+            || (filter_reads_requests(filter) && self.requests.any_of(names))
     }
 }
 
@@ -1973,6 +2041,103 @@ pub(crate) fn grant_member_lists(
         }
     }
     query.member_list_grants = granted.as_slice().to_vec();
+}
+
+/// Whether `filter` asks for a membership request (kind:9000, 9001, 9021 or
+/// 9022) or a decision on one (kind:9023). Only a filter that names its kinds
+/// can: a kindless one reads no more than its scope gives it.
+pub(crate) fn filter_reads_requests(filter: &Filter) -> bool {
+    filter.kinds.as_ref().is_some_and(|kinds| {
+        kinds
+            .iter()
+            .any(|kind| buzz_db::is_request_read_kind(u32::from(kind.as_u16())))
+    })
+}
+
+/// The channels in which `reader` may read some membership requests and
+/// decisions without reading the channel (NIP-MA, see
+/// `Db::request_read_channels`), looked up once for a request when any of its
+/// `filters` reads those kinds; empty otherwise, with no lookup. Pass the
+/// result to [`grant_request_reads`] for each query built from those filters.
+pub(crate) async fn resolve_request_reads<'a>(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    reader: &[u8],
+    mut filters: impl Iterator<Item = &'a Filter>,
+    authority_only: bool,
+) -> Result<buzz_db::membership_authority_requests::RequestReads, buzz_db::DbError> {
+    if !filters.any(filter_reads_requests) {
+        return Ok(Default::default());
+    }
+    let Ok(reader) = nostr::PublicKey::from_slice(reader) else {
+        return Ok(Default::default());
+    };
+    let mut reads = state
+        .db
+        .request_read_channels(buzz_db::Scope::User(community, reader))
+        .await?;
+    // A key admitted only as a channel's named authority (NIP-MA) reads the
+    // pending requests of the channels it is the authority of, not those it
+    // sent or was named in.
+    if authority_only {
+        reads.involved_in.clear();
+    }
+    Ok(reads)
+}
+
+/// Let `query`, which reads requests or decisions, read the rows
+/// [`buzz_db::membership_authority_requests::RequestReads`] describes past
+/// its channel scope `scope`. A query that names one channel of those reads
+/// only those rows from it: its `channel_id` would otherwise take every row
+/// of the kinds it asks for, so it moves to an empty channel scope and the
+/// arms alone read the channel. A query that doesn't read these kinds, or
+/// names a channel the reader may read anyway, is left as it was.
+///
+/// A filter that names channels with `#h` reads the grants of those only, as
+/// [`grant_group_metadata`] does: otherwise the grants of the reader's other
+/// channels would count in the filter's COUNT and take its page slots (a newer
+/// request of another channel would use up `limit: 1` before the post-filter
+/// dropped it).
+pub(crate) fn grant_request_reads(
+    query: &mut EventQuery,
+    filter: &Filter,
+    reads: &buzz_db::membership_authority_requests::RequestReads,
+    scope: &[uuid::Uuid],
+) {
+    let reads_requests = query.kinds.as_ref().is_some_and(|kinds| {
+        kinds
+            .iter()
+            .any(|kind| u32::try_from(*kind).is_ok_and(buzz_db::is_request_read_kind))
+    });
+    if reads.is_empty() || !reads_requests {
+        return;
+    }
+    let mut reads = reads.clone();
+    let named: HashSet<uuid::Uuid> = super::system_channels::h_named_channels(filter).collect();
+    if !named.is_empty() {
+        reads.authority_of.retain(|channel| named.contains(channel));
+        reads.involved_in.retain(|channel| named.contains(channel));
+    }
+    let reads = &reads;
+    if reads.is_empty() {
+        return;
+    }
+    query.request_reads = reads.clone();
+    if let Some(channel) = query.channel_id {
+        if !scope.contains(&channel) && reads_channel(reads, channel) {
+            query.channel_id = None;
+            query.channel_ids = Some(Vec::new());
+            query.channel_ids_include_global = false;
+        }
+    }
+}
+
+/// Whether `reads` names `channel`.
+pub(crate) fn reads_channel(
+    reads: &buzz_db::membership_authority_requests::RequestReads,
+    channel: uuid::Uuid,
+) -> bool {
+    reads.authority_of.contains(&channel) || reads.involved_in.contains(&channel)
 }
 
 /// Convert a single NIP-01 filter into an [`EventQuery`] for the database.
@@ -3131,6 +3296,7 @@ mod tests {
         let grants = Grants {
             metadata: &buzz_db::GrantSet::from_ids(ids.clone()),
             lists: &buzz_db::GrantSet::new(),
+            requests: &buzz_db::GrantSet::new(),
         };
         assert!(names_only_unreadable_channels(&by_d, &ids, &grants));
         assert!(
