@@ -62,7 +62,11 @@ pub(super) fn with_group_handles(
     } else {
         format!("{content} {added}")
     };
-    let all_shown = |text: &str| shown(text).len() == handles.len();
+    // Every handle, not every occurrence: one may be written twice.
+    let all_shown = |text: &str| {
+        let now = shown(text);
+        (0..handles.len()).all(|which| now.contains(&which))
+    };
     if all_shown(&inline) {
         return Ok(inline);
     }
@@ -119,6 +123,11 @@ mod tests {
         let g = groups(&["design", "ops"]);
         let add = |text: &str| with_group_handles(text, &g).unwrap();
         assert_eq!(add("hi @Design!"), "hi @Design! @ops");
+        // A handle written twice still leaves room to add another.
+        assert_eq!(
+            add("@design thanks; @design again"),
+            "@design thanks; @design again @ops"
+        );
         assert_eq!(add(""), "@design @ops");
         assert_eq!(add("ping\n"), "ping\n@design @ops");
         // Code, a longer handle and an email are not mentions.
