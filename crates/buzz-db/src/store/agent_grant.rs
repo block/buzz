@@ -198,6 +198,8 @@ pub(super) async fn lock_agent_admin_grants(
     .bind(actor)
     .fetch_all(tx.conn())
     .await?;
+    // Every candidate is in the transaction's community, so any row's
+    // `requires_nip_fi` is the community's.
     let Some(first) = candidates.first() else {
         return Ok(HashSet::new());
     };
