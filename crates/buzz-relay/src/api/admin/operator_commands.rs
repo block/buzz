@@ -52,6 +52,7 @@ pub(super) async fn inspect(
     Ok(Json(load(&state, &tenant, id).await?))
 }
 
+#[allow(clippy::too_many_arguments)] // One Axum extractor per argument.
 pub(super) async fn mutate(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
