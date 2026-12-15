@@ -25,6 +25,8 @@ pub(super) struct Sealed {
     pub(super) authority: Keys,
     pub(super) channel: Uuid,
     pub(super) creator: String,
+    /// The creator's keys: the channel's first owner.
+    pub(super) creator_keys: Keys,
 }
 
 pub(super) fn now() -> u64 {
@@ -136,6 +138,7 @@ impl Fixture {
             authority,
             channel,
             creator: creator.public_key().to_hex(),
+            creator_keys: creator,
         }
     }
 
@@ -149,6 +152,18 @@ impl Fixture {
     pub(super) fn list_naming(
         &self,
         sealed: &Sealed,
+        at: u64,
+        members: &[(&str, &str)],
+        next_authority: Option<&str>,
+    ) -> Event {
+        self.list_as(sealed, &sealed.authority, at, members, next_authority)
+    }
+
+    /// [`Self::list_naming`], signed by `signer`.
+    pub(super) fn list_as(
+        &self,
+        sealed: &Sealed,
+        signer: &Keys,
         at: u64,
         members: &[(&str, &str)],
         next_authority: Option<&str>,
@@ -170,11 +185,17 @@ impl Fixture {
         if let Some(next) = next_authority {
             tags.push(vec!["membership_authority".into(), next.into()]);
         }
-        EventBuilder::new(Kind::Custom(39002), "")
-            .tags(tags.into_iter().map(|tag| Tag::parse(tag).expect("tag")))
-            .custom_created_at(Timestamp::from(at))
-            .sign_with_keys(&sealed.authority)
-            .expect("sign list")
+        // Not `EventBuilder`, which drops a `p` tag naming the signer: a list
+        // may name its own signer.
+        nostr::UnsignedEvent::new(
+            signer.public_key(),
+            Timestamp::from(at),
+            Kind::Custom(39002),
+            tags.into_iter().map(|tag| Tag::parse(tag).expect("tag")),
+            "",
+        )
+        .sign_with_keys(signer)
+        .expect("sign list")
     }
 
     pub(super) async fn apply(
@@ -182,12 +203,23 @@ impl Fixture {
         sealed: &Sealed,
         event: &Event,
     ) -> crate::Result<AuthorityListWrite> {
+        self.apply_with(sealed, event, crate::membership_authority::test_policy())
+            .await
+    }
+
+    /// [`Self::apply`] under `policy`.
+    pub(super) async fn apply_with(
+        &self,
+        sealed: &Sealed,
+        event: &Event,
+        policy: crate::membership_authority::AuthorityListPolicy<'_>,
+    ) -> crate::Result<AuthorityListWrite> {
         self.db
             .apply_authority_list(
                 Scope::Channel(self.community, sealed.channel),
                 event,
                 now(),
-                crate::membership_authority::test_policy(),
+                policy,
             )
             .await
     }
@@ -312,7 +344,14 @@ async fn a_refused_handoff_is_not_recorded_and_leaves_requests_pending() {
             &[(&a, "owner"), (&b, "member")],
             Some(value),
         );
-        let write = f.apply(&sealed, &handoff).await.expect("apply");
+        let policy = crate::membership_authority::AuthorityListPolicy {
+            allow_handoff: false,
+            ..crate::membership_authority::test_policy()
+        };
+        let write = f
+            .apply_with(&sealed, &handoff, policy)
+            .await
+            .expect("apply");
         assert!(matches!(write, AuthorityListWrite::Handoff), "{write:?}");
         assert_eq!(f.kept(sealed.channel).await, before, "{value}");
         let decided: (Option<Vec<u8>>,) = sqlx::query_as(

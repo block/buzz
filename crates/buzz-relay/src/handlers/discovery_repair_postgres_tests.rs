@@ -267,7 +267,7 @@ async fn a_wide_sweep_republishes_discovery_another_key_signed() {
     let snapshots: [(u16, Vec<Tag>); 3] = [
         (
             39000,
-            buzz_db::channel::group_metadata_tags(&record, &members)
+            buzz_db::channel::group_metadata_tags(&record, &members, true)
                 .into_iter()
                 .map(Tag::parse)
                 .collect::<Result<_, _>>()
