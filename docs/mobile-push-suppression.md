@@ -14,7 +14,7 @@ The work ships in two milestones. The rules below are the requirements for the f
 
 ### Scope and responsibilities
 
-1. Any device [in use](../CONTEXT.md#in-use) suppresses alerts on the user's other devices: desktop, phone, and tablet, in every direction. More than one device can be in use at once, and each suppresses the others. A device never suppresses itself. For phones and tablets, the relay withholds their mobile push notifications. Desktop banners and sounds are produced on the desktop, where the relay cannot withhold them, so a desktop skips its own while another of the user's devices is in use. One exception: a desktop with input in the last minute still shows its own banners, so that two computers used in turn do not silence each other. What the relay tells a desktop about the user's other devices remains to be specified.
+1. Any device [in use](../CONTEXT.md#in-use) suppresses alerts on the user's other devices: desktop, phone, and tablet, in every direction. More than one device can be in use at once, and each suppresses the others. A device never suppresses itself. For phones and tablets, the relay withholds their mobile push notifications. Desktop banners and sounds are produced on the desktop, where the relay cannot withhold them, so a desktop skips its own while another of the user's devices is in use. One exception: a desktop with input in the last minute still shows its own banners and plays their sounds, so that two computers used in turn do not silence each other. What the relay tells a desktop about the user's other devices remains to be specified.
 
 2. The native desktop app and the mobile app, on phones and tablets, originate [suppression activity signals](../CONTEXT.md#suppression-activity-signal). Browser clients do not send signals, so they suppress nothing.
 
@@ -111,7 +111,7 @@ The work ships in two milestones. The rules below are the requirements for the f
 | One desktop locks while another remains active and connected to the community | Continue suppression based on the other desktop |
 | User is using Buzz on a phone, unlocked and in the foreground | Suppress alerts on the user's other devices in that community: withhold otherwise eligible mobile push notifications to other phones and tablets, and desktops skip their own banners and sounds (rule 1); the phone's own session never suppresses its own push |
 | Buzz on that phone goes to the background, or the phone locks | End that phone's suppression the same way, regardless of recent touches |
-| Two of the user's devices are in use at once | Each suppresses the user's other devices and neither suppresses itself; a desktop with input in the last minute still shows its own banners |
+| Two of the user's devices are in use at once | Each suppresses the user's other devices and neither suppresses itself; a desktop with input in the last minute still shows its own banners and plays their sounds |
 | User leaves a computer unlocked; a message arrives within five minutes of the last input | Suppress its mobile push notification and do not replay it. The second milestone will hold that push and send it once the desktop is no longer in use |
 | User views one community on a desktop while other communities remain connected | Suppress mobile push notifications across all those connected communities |
 | User uses Buzz on a phone, which connects only to its selected community | Suppress the user's other devices in that community only |
