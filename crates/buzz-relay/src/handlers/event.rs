@@ -653,11 +653,88 @@ async fn check_channel_fanout_access(
                 unverified.extend(outsiders.into_iter().map(|(found, _)| found));
             }
         }
+    } else if !outsiders.is_empty() && is_authority_list(state, stored_event) {
+        // A channel's authority list is also read by the authority and by a key
+        // that list removed (NIP-MA).
+        let (readers, unchecked) =
+            member_list_readers(state, community_id, channel_id, stored_event, &outsiders).await;
+        for (found, pubkey) in outsiders {
+            if readers.contains(&pubkey) {
+                allowed.push(found);
+            } else if unchecked {
+                unverified.push(found);
+            }
+        }
     }
     FanoutAccess {
         allowed,
         unverified,
     }
+}
+
+/// Whether `stored` is a member list its channel's authority signed, as
+/// opposed to the relay's own roster of an ordinary channel.
+fn is_authority_list(state: &AppState, stored: &StoredEvent) -> bool {
+    event_kind_u32(&stored.event) == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS
+        && stored.event.pubkey != state.relay_keypair.public_key()
+}
+
+/// Which of `outsiders` (recipients who are not members of the list's channel)
+/// may still read the authority list `stored`: its signer, unless the list
+/// names the signer a writer, and a key that this very list removed unless it
+/// was then a writer. The flag is set when a lookup failed, so none of them
+/// could be told apart.
+async fn member_list_readers(
+    state: &AppState,
+    community_id: CommunityId,
+    channel_id: uuid::Uuid,
+    stored: &StoredEvent,
+    outsiders: &[(FanoutMatch, Vec<u8>)],
+) -> (std::collections::HashSet<Vec<u8>>, bool) {
+    let scope = buzz_db::Scope::Channel(community_id, channel_id);
+    let authority = stored.event.pubkey.to_bytes().to_vec();
+    let mut readers = std::collections::HashSet::new();
+    let mut failed = false;
+    let mut candidates: Vec<Vec<u8>> = Vec::new();
+    let mut authority_listed = false;
+    for (_, pubkey) in outsiders {
+        if *pubkey == authority {
+            authority_listed = true;
+        } else {
+            candidates.push(pubkey.clone());
+        }
+    }
+    if authority_listed {
+        match state
+            .db
+            .authority_may_read_member_list(scope.clone(), stored.event.id.as_bytes(), &authority)
+            .await
+        {
+            Ok(true) => {
+                readers.insert(authority);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                warn!(%channel_id, error_kind = %e.kind(), "member list fan-out: authority lookup failed");
+                failed = true;
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return (readers, failed);
+    }
+    match state
+        .db
+        .keys_removed_by_member_list(scope, stored.event.id.as_bytes(), &candidates)
+        .await
+    {
+        Ok(removed) => readers.extend(removed),
+        Err(e) => {
+            warn!(%channel_id, error_kind = %e.kind(), "member list fan-out: removal lookup failed");
+            failed = true;
+        }
+    }
+    (readers, failed)
 }
 
 /// Pass fan-out matches through the access gate, and return the ones that
@@ -943,6 +1020,39 @@ pub(crate) mod test_dispatch {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
+}
+
+/// [`dispatch_persistent_event`], awaited: it returns once the event has been
+/// published and queued to every local subscriber it reaches, so a caller that
+/// closes subscriptions next sends its CLOSED frame after the event on each
+/// connection.
+pub(crate) async fn deliver_persistent_event(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    stored_event: &StoredEvent,
+    kind_u32: u32,
+    actor_pubkey_hex: &str,
+) -> usize {
+    let event_id_hex = stored_event.event.id.to_hex();
+    enqueue_event_created_audit(
+        tenant,
+        state,
+        stored_event,
+        kind_u32,
+        actor_pubkey_hex,
+        &event_id_hex,
+    )
+    .await;
+    dispatch_persistent_event_inner(
+        tenant,
+        state,
+        stored_event,
+        kind_u32,
+        actor_pubkey_hex,
+        false,
+        None,
+    )
+    .await
 }
 
 /// Run post-commit delivery/side effects for a stored event.

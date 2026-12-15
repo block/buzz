@@ -8,6 +8,7 @@
 
 use crate::channel::{ChannelCreate, ChannelUpdate, NewChannel};
 use crate::channel_members::{MemberPut, MemberPutEventWrite, SoloMemberRoleChange};
+use crate::membership_authority::ListGrant;
 use crate::relay_admin_actions::{
     acquire_action_lease, begin_enforcing, claim_report, execute_kick_with_marker, ClaimResult,
     KickWithMarkerResult, LeaseResult,
@@ -721,7 +722,7 @@ mod authority_list {
     use super::*;
     use crate::membership_authority::{AuthorityListWrite, RoleChange};
     use buzz_core::membership_authority::{ListRejection, MalformedList};
-    use nostr::{Event, EventBuilder, Kind, Tag, Timestamp};
+    use nostr::{Event, Kind, Tag, Timestamp};
     use std::time::Duration;
 
     fn now() -> u64 {
@@ -737,7 +738,11 @@ mod authority_list {
 
     impl Fixture {
         async fn sealed(&self, channel_type: ChannelType) -> Sealed {
-            let authority = Keys::generate();
+            self.sealed_by(channel_type, Keys::generate()).await
+        }
+
+        /// A sealed channel whose authority is `authority`.
+        async fn sealed_by(&self, channel_type: ChannelType, authority: Keys) -> Sealed {
             let channel = self
                 .create(channel_type, Some(&authority.public_key().to_bytes()), &[])
                 .await
@@ -786,11 +791,17 @@ mod authority_list {
                 ]);
             }
             edit(&mut tags);
-            EventBuilder::new(Kind::Custom(39002), "")
-                .tags(tags.into_iter().map(|tag| Tag::parse(tag).expect("tag")))
-                .custom_created_at(Timestamp::from(at))
-                .sign_with_keys(signer)
-                .expect("sign list")
+            // Not `EventBuilder`, which drops a `p` tag naming the signer: the
+            // authority may name itself.
+            nostr::UnsignedEvent::new(
+                signer.public_key(),
+                Timestamp::from(at),
+                Kind::Custom(39002),
+                tags.into_iter().map(|tag| Tag::parse(tag).expect("tag")),
+                "",
+            )
+            .sign_with_keys(signer)
+            .expect("sign list")
         }
 
         async fn apply(&self, channel: Uuid, event: &Event) -> AuthorityListWrite {
@@ -958,6 +969,204 @@ mod authority_list {
         .await
         .expect("row");
         assert_eq!(recorded, None, "a return clears the record");
+    }
+
+    /// `Db::member_list_grants` is the up-front set of channels whose list a
+    /// user reads without the channel, in one query: the channels the user
+    /// authors (unless the current list names it a writer or removed it while
+    /// one) and the channels whose current list removed the user (unless it
+    /// was a writer). A removal by an earlier list, another channel's
+    /// authority, an ordinary reader and a deleted channel give nothing.
+    /// Mutation: drop the authority arm, the removed arm, the live-list match
+    /// of `removed_by_event`, or either writer exclusion → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn the_up_front_set_holds_exactly_the_lists_a_user_reads_without_the_channel() {
+        let f = Fixture::new().await;
+        let t = now();
+        let owner = key();
+        let hex = |k: &Keys| k.public_key().to_hex();
+        async fn put(f: &Fixture, sealed: &Sealed, at: u64, members: &[(&str, &str)]) {
+            applied(f.apply(sealed.channel, &f.list(sealed, at, members)).await);
+        }
+        let set = |user: &Keys| {
+            let (f, user) = (&f, user.public_key());
+            async move {
+                let mut channels: Vec<Uuid> =
+                    f.db.member_list_grants(Scope::User(f.community, user))
+                        .await
+                        .expect("up-front set")
+                        .into_iter()
+                        .map(|grant| grant.channel)
+                        .collect();
+                channels.sort();
+                channels
+            }
+        };
+        let sorted = |mut ids: Vec<Uuid>| {
+            ids.sort();
+            ids
+        };
+
+        // One key is the authority of three channels: absent from the lists
+        // of two, and on the third's list as a writer.
+        let shared = Keys::generate();
+        let me = hex(&shared);
+        let own_a = f.sealed_by(ChannelType::Stream, shared.clone()).await;
+        let own_b = f.sealed_by(ChannelType::Stream, shared.clone()).await;
+        let named = f.sealed_by(ChannelType::Stream, shared.clone()).await;
+        put(&f, &own_a, t - 100, &[(&owner, "owner")]).await;
+        put(&f, &own_b, t - 100, &[(&owner, "owner")]).await;
+        put(&f, &named, t - 100, &[(&owner, "owner"), (&me, "writer")]).await;
+        assert_eq!(
+            set(&shared).await,
+            sorted(vec![own_a.channel, own_b.channel]),
+            "the authority of two channels, not the one that names it a writer"
+        );
+        // Named at any other role, the authority reads the list.
+        put(&f, &named, t - 50, &[(&owner, "owner"), (&me, "guest")]).await;
+        assert_eq!(
+            set(&shared).await,
+            sorted(vec![own_a.channel, own_b.channel, named.channel]),
+            "named at any role but writer"
+        );
+        // Named a writer, then removed while one: still no.
+        put(&f, &named, t - 40, &[(&owner, "owner"), (&me, "writer")]).await;
+        put(&f, &named, t - 30, &[(&owner, "owner")]).await;
+        assert_eq!(
+            set(&shared).await,
+            sorted(vec![own_a.channel, own_b.channel]),
+            "removed while a writer by the current list"
+        );
+        // A renewal that does not name it: that removal is an earlier list's.
+        put(&f, &named, t - 20, &[(&owner, "owner")]).await;
+        assert_eq!(
+            set(&shared).await,
+            sorted(vec![own_a.channel, own_b.channel, named.channel]),
+            "a removal by an earlier list no longer excludes the authority"
+        );
+
+        // Removed keys: by the current list (a member, and a writer), and by
+        // an earlier one.
+        let plain = f.sealed(ChannelType::Stream).await;
+        let (member, writer, early, nobody) = (
+            Keys::generate(),
+            Keys::generate(),
+            Keys::generate(),
+            Keys::generate(),
+        );
+        put(
+            &f,
+            &plain,
+            t - 100,
+            &[
+                (&owner, "owner"),
+                (&hex(&member), "member"),
+                (&hex(&writer), "writer"),
+                (&hex(&early), "member"),
+            ],
+        )
+        .await;
+        put(
+            &f,
+            &plain,
+            t - 90,
+            &[
+                (&owner, "owner"),
+                (&hex(&member), "member"),
+                (&hex(&writer), "writer"),
+            ],
+        )
+        .await;
+        put(&f, &plain, t - 80, &[(&owner, "owner")]).await;
+        assert_eq!(
+            set(&member).await,
+            vec![plain.channel],
+            "removed by the current list"
+        );
+        // The grant covers the one list that removed the key, by its event
+        // id; the authority's covers whichever list is current.
+        let grants = |user: &Keys| {
+            let (f, user) = (&f, user.public_key());
+            async move {
+                f.db.member_list_grants(Scope::User(f.community, user))
+                    .await
+                    .expect("grants")
+            }
+        };
+        let removing: Vec<u8> = sqlx::query_scalar(
+            "SELECT removed_by_event FROM channel_members WHERE community_id = $1 \
+             AND channel_id = $2 AND pubkey = $3",
+        )
+        .bind(f.community.as_uuid())
+        .bind(plain.channel)
+        .bind(member.public_key().to_bytes().as_slice())
+        .fetch_one(&f.pool)
+        .await
+        .expect("the removal's list");
+        assert_eq!(
+            grants(&member).await,
+            vec![ListGrant {
+                channel: plain.channel,
+                list_id: Some(removing),
+            }],
+            "a removed reader's grant is bound to the list that removed it"
+        );
+        // The named access lookup answers the same rule for the channels it is
+        // asked about, in the same statement as the readable channels.
+        let lookup =
+            f.db.get_named_access(
+                Scope::User(f.community, member.public_key()),
+                &[plain.channel, own_a.channel],
+            )
+            .await
+            .expect("named access");
+        assert_eq!(
+            lookup.list_grants,
+            grants(&member).await,
+            "the lookup finds the removed reader's grant among the named channels"
+        );
+        assert!(
+            lookup.channels.iter().all(|c| c.id != plain.channel),
+            "a grant is no readable channel"
+        );
+        assert_eq!(
+            grants(&plain.authority).await,
+            vec![ListGrant {
+                channel: plain.channel,
+                list_id: None,
+            }],
+            "the authority's grant is the current list"
+        );
+        assert!(set(&writer).await.is_empty(), "a writer");
+        assert!(set(&early).await.is_empty(), "removed by an earlier list");
+        assert!(set(&nobody).await.is_empty(), "an unrelated key");
+        assert_eq!(
+            set(&plain.authority).await,
+            vec![plain.channel],
+            "a channel's own authority"
+        );
+        // Named again, a key is a member and nobody's removal.
+        put(
+            &f,
+            &plain,
+            t - 70,
+            &[(&owner, "owner"), (&hex(&member), "member")],
+        )
+        .await;
+        assert!(set(&member).await.is_empty(), "named again");
+
+        // A deleted channel gives nothing.
+        sqlx::query("UPDATE channels SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+            .bind(f.community.as_uuid())
+            .bind(own_a.channel)
+            .execute(&f.pool)
+            .await
+            .expect("delete");
+        assert_eq!(
+            set(&shared).await,
+            sorted(vec![own_b.channel, named.channel])
+        );
     }
 
     /// The first list adds people at their roles, a newer one changes a role,

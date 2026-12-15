@@ -17,9 +17,94 @@ use buzz_db::membership_authority::AuthorityListWrite;
 use nostr::{Event, PublicKey};
 use uuid::Uuid;
 
-use super::event::dispatch_persistent_event;
+use super::event::deliver_persistent_event;
 use super::ingest::{IngestError, IngestResult};
 use crate::state::AppState;
+
+/// What a key admitted only as a channel's named membership authority is told
+/// when it tries anything else: what any non-member is told.
+pub(crate) const NOT_A_RELAY_MEMBER: &str = "restricted: not a relay member";
+
+/// The kinds a key that is no community member may publish as the named
+/// authority of a channel (NIP-MA): the channel's member list. The routing of
+/// each limits it to a channel the signer is the authority of.
+pub(crate) fn authority_only_may_write(kind: u32) -> bool {
+    matches!(kind, buzz_core::kind::KIND_NIP29_GROUP_MEMBERS)
+}
+
+/// The kinds a key that is no community member may read as the named authority
+/// of a channel: the channel's metadata (it needs it to sign a list) and its
+/// member list. What it reads of them is limited to its own channels by the
+/// grants, since it has no channel access of its own.
+pub(crate) fn authority_only_may_read(kind: u32) -> bool {
+    matches!(
+        kind,
+        buzz_core::kind::KIND_NIP29_GROUP_METADATA | buzz_core::kind::KIND_NIP29_GROUP_MEMBERS
+    )
+}
+
+/// What a key admitted only as a channel's named authority is told when a read
+/// is more than a plain filter of the kinds its grant covers.
+pub(crate) const AUTHORITY_READS_PLAIN_ONLY: &str = "restricted: membership authority access allows plain reads of its channel's authority kinds only";
+
+/// The members of a plain filter as raw JSON: NIP-01's own (`ids`, `authors`,
+/// `kinds`, `since`, `until`, `limit`, `#<letter>`) and the two that only shape
+/// a plain read (`consistency`, `before_id`). Anything else (a feed, a thread,
+/// a search, an artifact, effective-edit, a git read, and whatever mode is
+/// added later) dispatches before the grants are resolved and reads past them,
+/// so it is refused by default.
+fn is_plain_raw_filter(raw: &serde_json::Value) -> bool {
+    raw.as_object().is_some_and(|filter| {
+        filter.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "ids"
+                    | "authors"
+                    | "kinds"
+                    | "since"
+                    | "until"
+                    | "limit"
+                    | "consistency"
+                    | "before_id"
+            ) || key
+                .strip_prefix('#')
+                .is_some_and(|tag| tag.len() == 1 && tag.chars().all(|c| c.is_ascii_alphabetic()))
+        })
+    })
+}
+
+/// Whether every filter is a plain read of kinds [`authority_only_may_read`]
+/// allows, and names some. The one gate of an authority-only read: the REQ and
+/// COUNT paths ask it of the typed filter (a `search` is the only mode a typed
+/// filter can carry), the HTTP routes of the raw one
+/// ([`authority_only_may_read_raw`]).
+pub(crate) fn authority_only_may_read_filter(filter: &nostr::Filter) -> bool {
+    filter.search.is_none()
+        && filter.kinds.as_ref().is_some_and(|kinds| {
+            !kinds.is_empty()
+                && kinds
+                    .iter()
+                    .all(|kind| authority_only_may_read(u32::from(kind.as_u16())))
+        })
+}
+
+/// [`authority_only_may_read_filter`] for a filter as raw JSON, as the HTTP
+/// routes see it before they route on what it names: a plain filter, of kinds
+/// the grant covers.
+pub(crate) fn authority_only_may_read_raw(raw: &serde_json::Value) -> bool {
+    is_plain_raw_filter(raw)
+        && raw
+            .get("kinds")
+            .and_then(|kinds| kinds.as_array())
+            .is_some_and(|kinds| {
+                !kinds.is_empty()
+                    && kinds.iter().all(|kind| {
+                        kind.as_u64()
+                            .and_then(|kind| u32::try_from(kind).ok())
+                            .is_some_and(authority_only_may_read)
+                    })
+            })
+}
 
 /// Refusal for a kind:9007 that names an authority and also names members.
 pub(crate) const CREATE_WITH_MEMBERS: &str = "a channel with a membership authority starts with \
@@ -169,13 +254,19 @@ pub(crate) async fn accept_list(
     // The first list ends the creator's read of the channel's kind:39000: drop
     // what its cached metadata grants say.
     state.invalidate_metadata_grants(tenant, channel_id, &applied.creator);
-    dispatch_persistent_event(
+    // What the authority may read of the channel's lists turns on the current
+    // list (a list that names it a writer, or removed it as one, takes its
+    // list grant away; a renewal gives it back), and the grants ride its
+    // cached access: drop it with each accepted list.
+    state.invalidate_metadata_grants(tenant, channel_id, &event.pubkey.to_bytes());
+    // Awaited, so the list reaches the subscribers it removed before they are
+    // closed below, and each of them reads the list that removed it.
+    deliver_persistent_event(
         tenant,
         state,
         &applied.stored,
         buzz_core::kind::KIND_NIP29_GROUP_MEMBERS,
         &event.pubkey.to_hex(),
-        None,
     )
     .await;
     super::side_effects::announce_authority_list(
