@@ -67,6 +67,7 @@ async fn grant_generation(
     let Some(host) = issuer.strip_prefix(ISSUER_PREFIX) else {
         return Ok(None);
     };
+    // scope-lint: fleet: resolve the issuer's unique active host to g.community_id in this statement.
     sqlx::query_scalar(
         "SELECT g.generation FROM nip_fi_virtual_grants g
          WHERE g.community_id = (SELECT id FROM communities WHERE host = $1
@@ -388,17 +389,32 @@ mod postgres_tests {
     use nostr::Keys;
     use uuid::Uuid;
 
-    #[tokio::test]
-    #[ignore = "requires Postgres"]
-    async fn switch_and_roster_authority_fence_each_retired_generation() {
-        use crate::CreateCommunityWithOwnerResult::Created;
-        use NipFiAllowlistMutation::*;
-
-        let db = Db::from_pool(
+    async fn connect() -> Db {
+        Db::from_pool(
             sqlx::PgPool::connect(&crate::test_support::database_url())
                 .await
                 .unwrap(),
-        );
+        )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn switch_and_roster_authority_fence_each_retired_generation() {
+        check_grant_lifecycle(&connect().await).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn migration_schema_switch_and_roster_authority_fence_each_retired_generation() {
+        let db = connect().await;
+        db.migrate().await.unwrap();
+        check_grant_lifecycle(&db).await;
+    }
+
+    async fn check_grant_lifecycle(db: &Db) {
+        use crate::CreateCommunityWithOwnerResult::Created;
+        use NipFiAllowlistMutation::*;
+
         let owner = Keys::generate().public_key();
         let outsider = Keys::generate().public_key();
         let listed = Keys::generate().public_key();

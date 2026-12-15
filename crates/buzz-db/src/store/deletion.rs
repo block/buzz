@@ -10774,9 +10774,12 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let scope = Scope::Home(community);
         let owner = nostr::Keys::generate().public_key();
         let relay_keys = nostr::Keys::generate();
-        db.add_relay_member(scope.clone(), &owner.to_hex(), "owner", None, &relay_keys)
-            .await
-            .expect("add roster owner");
+        assert!(
+            db.add_relay_member(scope.clone(), &owner.to_hex(), "owner", None, &relay_keys)
+                .await
+                .expect("add roster owner")
+                .outcome
+        );
         db.set_nip_fi_allowlist_enabled(scope.clone(), &request.community_host, true)
             .await
             .expect("enable grants")
@@ -10804,16 +10807,19 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("won claim");
         store.begin_quiescing(&claim.lease).await.expect("quiesce");
         let generation = store.fence(&claim.lease).await.expect("fence");
-        db.mutate_nip_fi_allowlist(
-            scope,
-            owner.as_bytes(),
-            owner.as_bytes(),
-            &[2; 32],
-            now,
-            false,
-        )
-        .await
-        .expect_err("a fenced community accepts no new command");
+        assert!(
+            db.mutate_nip_fi_allowlist(
+                scope,
+                owner.as_bytes(),
+                owner.as_bytes(),
+                &[2; 32],
+                now,
+                false,
+            )
+            .await
+            .is_err(),
+            "a fenced community accepts no new command"
+        );
 
         let token = LeaseToken {
             fence_generation: Some(generation),
