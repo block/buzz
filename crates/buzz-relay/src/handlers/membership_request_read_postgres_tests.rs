@@ -47,7 +47,7 @@ async fn req(
     panic!("no EOSE; events so far: {ids:?}");
 }
 
-fn ids(events: &[&Event]) -> Vec<String> {
+pub(super) fn ids(events: &[&Event]) -> Vec<String> {
     let mut ids: Vec<String> = events.iter().map(|event| event.id.to_hex()).collect();
     ids.sort();
     ids
@@ -56,7 +56,7 @@ fn ids(events: &[&Event]) -> Vec<String> {
 /// Every way to read: REQ, COUNT and the bridge's `/query` and `/count`, for
 /// `filter`. All four must agree on `expected`, so COUNT counts exactly what
 /// the read returns, and the bridge is no wider or narrower.
-async fn assert_reads(
+pub(super) async fn assert_reads(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     who: &Keys,
@@ -95,7 +95,7 @@ async fn world(name: &str) -> World {
 
 const REQUEST_KINDS: [u16; 4] = [9000, 9001, 9021, 9022];
 
-fn filter(channel: Option<Uuid>, kinds: &[u16]) -> serde_json::Value {
+pub(super) fn filter(channel: Option<Uuid>, kinds: &[u16]) -> serde_json::Value {
     match channel {
         Some(channel) => serde_json::json!({"kinds": kinds, "#h": [channel.to_string()]}),
         None => serde_json::json!({"kinds": kinds}),

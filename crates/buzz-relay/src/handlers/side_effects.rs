@@ -15,7 +15,7 @@ use buzz_core::kind::{
     KIND_NIP43_MEMBERSHIP_LIST, KIND_REACTION, KIND_THREAD_SUMMARY, KIND_VERIFIED_PROFILE,
 };
 use buzz_core::StoredEvent;
-use buzz_db::channel::{group_members_tags, MemberRecord, MemberRole};
+use buzz_db::channel::{group_members_tags, MemberRecord};
 
 use super::channel_authz::{self, ChannelAuthzError, RemoveTarget};
 use super::event::dispatch_persistent_event;
@@ -2198,58 +2198,7 @@ async fn handle_kind0_profile(
     Ok(())
 }
 
-/// Most people one kind:9000 may name.
-pub(crate) const MAX_PUT_USER_TARGETS: usize = 100;
-
-/// One person a kind:9000 names.
-struct PutUserTarget {
-    pubkey: Vec<u8>,
-    /// `None` asks for no role change: an active member keeps their role, and
-    /// a new member gets the channel's `join_role`. Defaulting to Member made a
-    /// bare self-targeted PUT_USER silently demote an owner.
-    role: Option<MemberRole>,
-}
-
-/// The people a kind:9000 names, in tag order without repeats. As in NIP-29,
-/// each `["p", pubkey, role]` may carry its own role; the event's `role` tag
-/// is the fallback.
-fn put_user_targets(event: &Event) -> anyhow::Result<Vec<PutUserTarget>> {
-    let parse_role = |value: &str| {
-        value
-            .parse::<MemberRole>()
-            .map_err(|_| anyhow::anyhow!("invalid role: {value}"))
-    };
-    let event_role = extract_tag_value(event, "role")
-        .map(|value| parse_role(&value))
-        .transpose()?;
-    let mut targets: Vec<PutUserTarget> = Vec::new();
-    for tag in event
-        .tags
-        .iter()
-        .filter(|tag| tag.kind().to_string() == "p")
-    {
-        let values = tag.as_slice();
-        let pubkey = values
-            .get(1)
-            .and_then(|value| hex::decode(value).ok())
-            .filter(|bytes| bytes.len() == 32)
-            .ok_or_else(|| anyhow::anyhow!("p tag must be a 32-byte hex pubkey"))?;
-        let role = match values.get(2).filter(|value| !value.is_empty()) {
-            Some(value) => Some(parse_role(value)?),
-            None => event_role,
-        };
-        if !targets.iter().any(|target| target.pubkey == pubkey) {
-            targets.push(PutUserTarget { pubkey, role });
-        }
-    }
-    if targets.is_empty() {
-        anyhow::bail!("missing p tag");
-    }
-    if targets.len() > MAX_PUT_USER_TARGETS {
-        anyhow::bail!("a put-user may name at most {MAX_PUT_USER_TARGETS} people");
-    }
-    Ok(targets)
-}
+pub(crate) use buzz_core::membership_authority::decision::{put_user_targets, PutUserTarget};
 
 /// A validated kind:9000: each person it names, with the reason they were
 /// refused, if they were. At least one was not.
@@ -2369,7 +2318,7 @@ pub(crate) async fn validate_put_user(
 
 /// What a kind:9000 did for each person it named, as hex pubkeys.
 #[derive(Default)]
-struct PutUserReport {
+pub(crate) struct PutUserReport {
     added: Vec<String>,
     /// Already active members whose role changed.
     updated: Vec<String>,
@@ -2380,7 +2329,7 @@ struct PutUserReport {
 }
 
 impl PutUserReport {
-    fn reject(&mut self, pubkey: &[u8], reason: String) {
+    pub(crate) fn reject(&mut self, pubkey: &[u8], reason: String) {
         let pubkey = hex::encode(pubkey);
         match self.rejected.iter_mut().find(|(seen, _)| *seen == reason) {
             Some((_, pubkeys)) => pubkeys.push(pubkey),
@@ -2391,7 +2340,7 @@ impl PutUserReport {
     /// The OK message: `members: ` and a JSON object of the non-empty lists.
     /// Grouping refusals by reason keeps 100 people well under a client's
     /// receipt size limit.
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         let mut report = serde_json::Map::new();
         for (key, pubkeys) in [
             ("added", &self.added),
@@ -2626,7 +2575,9 @@ fn put_refusal_reason(error: buzz_db::DbError) -> String {
     }
 }
 
-async fn has_agent_removal_authority(
+/// Whether `actor` owns the agent `agent` or is its active admin delegate: the
+/// authority a member without a role needs to remove it.
+pub(crate) async fn has_agent_removal_authority(
     state: &AppState,
     community: buzz_core::CommunityId,
     agent: &[u8],
