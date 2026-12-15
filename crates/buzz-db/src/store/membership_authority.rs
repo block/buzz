@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use buzz_core::channel::{ChannelType, MemberRole};
-use buzz_core::membership_authority::{accept, ListHead, ListPin, ListRejection};
+use buzz_core::membership_authority::{accept, ListHead, ListPin, ListRejection, NextAuthority};
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
@@ -55,6 +55,19 @@ pub struct AuthorityListChanges {
 }
 
 impl AuthorityListChanges {
+    /// The key of everyone the list added, dropped or changed the role of.
+    pub fn pubkeys(&self) -> impl Iterator<Item = &[u8]> {
+        self.added
+            .iter()
+            .map(|(pubkey, _)| pubkey.as_slice())
+            .chain(
+                self.role_changed
+                    .iter()
+                    .map(|change| change.pubkey.as_slice()),
+            )
+            .chain(self.removed.iter().map(|(pubkey, _)| pubkey.as_slice()))
+    }
+
     /// Whether the list leaves the active membership as it was.
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.role_changed.is_empty() && self.removed.is_empty()
@@ -88,6 +101,10 @@ pub enum AuthorityListWrite {
     /// not the list's signer, so the list is not one this channel accepts.
     /// Nothing was written.
     NotAuthorityChannel,
+    /// The list's `membership_authority` tag names a key other than the
+    /// signer, or `none`: a handoff, which this relay does not apply yet.
+    /// Nothing was written.
+    Handoff,
 }
 
 /// The channel row an authority list is judged against, read under the
@@ -174,6 +191,20 @@ async fn apply_authority_list(
             return Ok(AuthorityListWrite::Refused(rejection));
         }
     };
+
+    // A tag naming the signer, the channel's current authority, changes
+    // nothing and the list is an ordinary one. Any other value hands the
+    // channel on, which is not applied yet: refuse the whole list, so no
+    // membership and no list is written for a channel that stays as it is.
+    let hands_off = match &list.next_authority {
+        None => false,
+        Some(NextAuthority::Key(next)) => *next != event.pubkey.to_hex(),
+        Some(NextAuthority::Relay) => true,
+    };
+    if hands_off {
+        tx.rollback().await?;
+        return Ok(AuthorityListWrite::Handoff);
+    }
 
     let changes = write_membership(
         &mut tx,
