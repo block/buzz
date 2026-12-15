@@ -341,11 +341,18 @@ fresh grant generations. New admissions can use these generations.
 
 Every serving process MUST check authoritative grant state at admission
 and enforce the captured generation at live use. Once removal or
-disablement commits, an old grant cannot authorize a new admission or live
-operation, even if the relay missed a notification or restarted. A racing
-admission MUST be refused or caught by termination. Socket closure MAY
-follow asynchronously and MUST target the revoked generation so freshly
-admitted sessions survive.
+disablement commits, the next HTTP request, WebSocket admission, or live
+operation using the revoked grant MUST deny, even if the relay missed a
+notification or restarted. A racing admission MUST be refused or caught
+by termination.
+
+On commit, the relay MUST reuse the local NIP-FI disconnect path for both
+root and audio sockets. It uses the [issuer and key-or-owner match](#deny-scope)
+with the community's virtual issuer and the removed key, and additionally
+matches the revoked grant generation. The relay MUST notify peers of the
+commit. Peers MUST poll shared state to cover missed notifications. Peer
+socket closure may follow asynchronously. Generation matching preserves
+sessions established under a fresh grant when a close arrives late.
 [FI-TRACE-VIRTUAL-LIVE-TRUST]
 
 Relays that support deferred actions MUST bind each accepted action to its
@@ -356,9 +363,8 @@ execution, the relay MUST check applicable permissions and require a matching
 grant generation inside the execution transaction, serialized against removal.
 A missing grant or a different generation fences the stored admission.
 Fenced work MUST be cancelled and remains fenced across process restarts
-and regrant. If
-required policy or revocation state is unavailable, the relay MUST refuse
-admission or refrain from execution until it can verify that state.
+and regrant. Unavailable policy or revocation state MUST prevent admission,
+live use, and execution until the relay can verify that state.
 
 A send accepted while the assertion and any NIP-OA delegation are fresh
 may execute after their deadlines, including at equality, if it still
@@ -1349,7 +1355,7 @@ implementation tests.
 | `FI-TRACE-VIRTUAL-COMMUNITY` | `CommunityBound` | Evidence for community A denies on B, including when both communities list the same key. A key listed only in A cannot sign in for B even with a valid assertion naming B. Enablement and the applicable allowlist are both required, including for dynamically provisioned communities. Unknown or ambiguous Host resolution cannot bind an assertion. |
 | `FI-TRACE-VIRTUAL-AUTHORITY` | `AuthoritySeparated` | Only the operator changes enablement. While enabled, only the bound community’s owner or admins can add or remove keys. Operator status alone, authority in a different community, and an entry edit while disabled all deny without mutating the list. Wrong audience, NIP-98 body or signer mismatch, and replay all leave the list unchanged. A valid first add succeeds with an empty list in enforce mode. Ordinary HTTP and WebSocket access remain gated. Reads stay scoped to the bound community. |
 | `FI-TRACE-VIRTUAL-MEMBERSHIP` | `MembershipIndependent` | Both Client and Agent admission still require any applicable independent membership and permission checks. Adding a key to a policy never mutates a roster. Membership alone never grants virtual issuer admission. A banned actor or owner is denied. |
-| `FI-TRACE-VIRTUAL-LIVE-TRUST` | `LiveTrustCurrent` | A committed removal or disablement refuses admission and live use even if a process misses notification. It terminates sessions under revoked generations. A session under another issuer, an unchanged grant, or a fresh grant after re-enable or re-add survives. |
+| `FI-TRACE-VIRTUAL-LIVE-TRUST` | `LiveTrustCurrent` | With peer notification withheld, removal and disablement refuse the next HTTP request, WebSocket admission, and live REQ or EVENT under a revoked grant. Root and audio sockets match by issuer, actor or verified owner, and revoked generation. A session under another issuer or a fresh grant survives delayed closure. |
 | `FI-TRACE-VIRTUAL-DEFERRED-TRUST` | `DeferredTrustCurrent` | A send accepted before assertion expiry and before its NIP-OA deadline can execute at or after those deadlines while trust and permissions still hold. Enqueue at either deadline denies. Removal and disablement both fence past admissions across processes and restarts, including after re-add or re-enable. |
 
 ## Security considerations
