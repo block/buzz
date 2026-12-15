@@ -40,7 +40,7 @@ The state of a device that counts for [push suppression](#push-suppression). A d
 
 ### Suppression session
 
-The relay's short-lived record that one of a user's devices is [in use](#in-use) in one community. The device keeps it alive with [suppression renewals](#suppression-renewal). It ends when the device signals that it has stopped being in use or when its last renewal runs out, so it can outlive a lost connection until then. [Push suppression](#push-suppression) applies while another of the user's devices holds a live one.
+The relay's short-lived record that one of a user's devices is [in use](#in-use) in one community. The device keeps it alive with [suppression renewals](#suppression-renewal). It ends when the device signals that it has stopped being in use or that it is closing its connection to that community on purpose, or when its last renewal runs out, so it can outlive a lost connection until then. [Push suppression](#push-suppression) applies while another of the user's devices holds a live one.
 
 _Avoid_: Connection, desktop session, login session
 
