@@ -20,6 +20,8 @@ use super::{
     RelayProcess, VALID_RELAY_PRIVATE_KEY,
 };
 
+#[path = "nip_fi_nostr_live_use.rs"]
+mod live_use;
 #[path = "nip_fi_nostr_management.rs"]
 mod management;
 
@@ -62,8 +64,11 @@ struct Relay {
 
 impl Relay {
     fn start(extra: &[(&str, &str)]) -> Self {
+        Self::start_on(&std::env::var("REDIS_URL").expect("test Redis URL"), extra)
+    }
+
+    fn start_on(redis_url: &str, extra: &[(&str, &str)]) -> Self {
         let database_url = std::env::var("DATABASE_URL").expect("isolated test database");
-        let redis_url = std::env::var("REDIS_URL").expect("test Redis URL");
         let health_port = reserve_closed_port();
         let health = health_port.to_string();
         let metrics = reserve_closed_port().to_string();
@@ -77,7 +82,7 @@ impl Relay {
             ("BUZZ_HEALTH_PORT", &health),
             ("BUZZ_METRICS_PORT", &metrics),
             ("DATABASE_URL", &database_url),
-            ("REDIS_URL", &redis_url),
+            ("REDIS_URL", redis_url),
             ("RELAY_URL", "ws://relay.example.org"),
             ("RELAY_OPERATOR_API_ORIGIN", &operator_origin),
             ("RELAY_OPERATOR_PUBKEYS", &operator_key),
@@ -254,6 +259,17 @@ impl Relay {
         keys: &Keys,
         evidence: &[String],
     ) -> Result<(Socket, Value), StatusCode> {
+        let (mut socket, challenge) = self.ws_upgrade(host, evidence).await?;
+        let outcome = ws_answer(&mut socket, &challenge, host, keys).await;
+        Ok((socket, outcome))
+    }
+
+    /// Upgrade with `evidence` and return the NIP-42 challenge, unanswered.
+    async fn ws_upgrade(
+        &self,
+        host: &str,
+        evidence: &[String],
+    ) -> Result<(Socket, String), StatusCode> {
         let mut request = format!("ws://{}/", self.addr)
             .into_client_request()
             .unwrap();
@@ -272,20 +288,8 @@ impl Relay {
             Err(error) => panic!("WebSocket upgrade failed: {error}"),
         };
         let challenge = ws_frame(&mut socket, |frame| frame[0] == "AUTH").await;
-        let auth = EventBuilder::auth(
-            challenge[1].as_str().expect("NIP-42 challenge"),
-            format!("ws://{host}").parse().unwrap(),
-        )
-        .sign_with_keys(keys)
-        .unwrap();
-        let id = auth.id.to_hex();
-        send(&mut socket, json!(["AUTH", auth])).await;
-        let outcome = ws_frame(&mut socket, |frame| {
-            (frame[0] == "OK" && frame[1] == id)
-                || (frame[0] == "NOTICE" && frame[1] == DENIED_NOTICE)
-        })
-        .await;
-        Ok((socket, outcome))
+        let challenge = challenge[1].as_str().expect("NIP-42 challenge").to_owned();
+        Ok((socket, challenge))
     }
 
     async fn query(&self, host: &str, keys: &Keys, evidence: &[String]) -> (StatusCode, String) {
@@ -369,6 +373,19 @@ impl Relay {
             Ok((_, reply)) => panic!("WS {label} unexpectedly upgraded: {reply}"),
         }
     }
+}
+
+/// Answer `challenge` as `keys`: the AUTH's OK, or the admission denial.
+async fn ws_answer(socket: &mut Socket, challenge: &str, host: &str, keys: &Keys) -> Value {
+    let auth = EventBuilder::auth(challenge, format!("ws://{host}").parse().unwrap())
+        .sign_with_keys(keys)
+        .unwrap();
+    let id = auth.id.to_hex();
+    send(socket, json!(["AUTH", auth])).await;
+    ws_frame(socket, |frame| {
+        (frame[0] == "OK" && frame[1] == id) || (frame[0] == "NOTICE" && frame[1] == DENIED_NOTICE)
+    })
+    .await
 }
 
 fn tag<const N: usize>(parts: [&str; N]) -> Tag {

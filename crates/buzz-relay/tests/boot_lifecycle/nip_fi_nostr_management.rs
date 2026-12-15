@@ -207,7 +207,7 @@ async fn operator_switch_and_community_entries_require_separate_authority() {
         .await;
 }
 
-async fn assert_read_served(socket: &mut Socket) {
+pub(super) async fn assert_read_served(socket: &mut Socket) {
     let id = uuid::Uuid::new_v4().simple().to_string();
     send(socket, json!(["REQ", &id, {"kinds": [0], "limit": 1}])).await;
     let frame = ws_frame(socket, |frame| frame[1] == id && frame[0] != "EVENT").await;
