@@ -20,6 +20,8 @@ use super::{
     RelayProcess, VALID_RELAY_PRIVATE_KEY,
 };
 
+#[path = "nip_fi_nostr_live_audio.rs"]
+mod live_audio_postgres_tests;
 #[path = "nip_fi_nostr_live_use.rs"]
 mod live_use_postgres_tests;
 #[path = "nip_fi_nostr_management.rs"]

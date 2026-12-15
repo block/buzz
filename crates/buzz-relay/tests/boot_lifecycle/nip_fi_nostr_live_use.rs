@@ -26,20 +26,20 @@ const ALL_BUT_NIP_FI: &[&str] = &[
 
 /// The pod's backstop rescan interval. Every probe on the withheld pod runs
 /// before its first rescan, so nothing but the per-use read can refuse.
-const POLL_INTERVAL: Duration = Duration::from_secs(30);
+pub(super) const POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Allowance for the withheld pod's boot and the rescan itself.
 const RESCAN_SLACK: Duration = Duration::from_secs(10);
 
 /// A Redis login denied the NIP-FI disconnect channels, removed on drop.
-struct WithheldLogin {
+pub(super) struct WithheldLogin {
     client: redis::Client,
     user: String,
-    url: String,
+    pub(super) url: String,
 }
 
 impl WithheldLogin {
-    async fn create(redis_url: &str) -> Self {
+    pub(super) async fn create(redis_url: &str) -> Self {
         let client = redis::Client::open(redis_url).unwrap();
         let user = format!("nip-fi-withheld-{}", uuid::Uuid::new_v4().simple());
         let password = uuid::Uuid::new_v4().simple().to_string();
@@ -355,14 +355,14 @@ async fn assert_use_refused(socket: &mut Socket, frame: Value, what: &str) {
 /// Command times that never advance: each add is signed a second before
 /// the previous command, and each removal repeats its add's time. The store
 /// orders grants by generation, so neither can matter.
-struct Clock(std::cell::Cell<u64>);
+pub(super) struct Clock(std::cell::Cell<u64>);
 
 impl Clock {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(std::cell::Cell::new(Timestamp::now().as_secs()))
     }
 
-    fn next(&self, operation: u16) -> Timestamp {
+    pub(super) fn next(&self, operation: u16) -> Timestamp {
         if operation == ADD {
             self.0.set(self.0.get() - 1);
         }
@@ -370,7 +370,7 @@ impl Clock {
     }
 }
 
-async fn generation(community: &Community, key: &Keys) -> Option<i64> {
+pub(super) async fn generation(community: &Community, key: &Keys) -> Option<i64> {
     let database_url = std::env::var("DATABASE_URL").unwrap();
     let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
     sqlx::query_scalar(
