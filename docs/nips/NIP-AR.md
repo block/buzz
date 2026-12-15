@@ -285,8 +285,8 @@ Known-ID reads do not bypass this rule.
 The initial read pages through current identities. A later read supplies the
 last completed `checkpoint`. A continuation supplies only `cursor`, with
 the same `query`. The server signs these opaque strings. They bind the
-community, reader, exact query, access-policy boundary, and database start
-time. Tokens contain a fixed-size digest of the query. The cursor also binds
+community, reader, exact query, community access-policy stamp, and database
+start time. Tokens contain a fixed-size digest of the query. The cursor also binds
 the last page position. Relay instances use the
 same configured signing identity, so another instance can serve a continuation.
 No server-side manifest or Redis allocation is required.
@@ -309,20 +309,22 @@ No server-side manifest or Redis allocation is required.
 `event` is the complete signed current revision. `remove` has one meaning:
 the requested artifact is unavailable for this query. It does not distinguish
 a missing identity, deletion, redaction, query exit, or denied access.
-`removeChannel` names a removed membership retained for this exact reader.
+`removeChannel` names a channel that left the reader's query scope after
+membership loss, deletion, or a channel settings change.
 It applies only to local rows whose current saved home is that channel.
 An earlier move upsert to another home therefore survives a later source
 channel removal.
 
 Each pass fixes `startedAt` from the database clock. A later pass reads from
 the previous completed start time minus 120 seconds through its own start
-time, inclusive. New head writes, move-source records, and membership changes
-use database `clock_timestamp()`. The protocol assumes the delay from this
+time, inclusive. New head writes, move-source records, membership changes,
+channel deletions, and channel access changes use database `clock_timestamp()`. The protocol assumes the delay from this
 stamp to commit visibility stays within the accepted 120-second overlap.
 That overlap is an operating assumption. It is not a measured upper bound.
 
 Pages order by `(change timestamp, source, stable identity)`. The source
-separates membership removals, head changes, grants, and move-source records.
+separates membership removals, head changes, grants, move-source records,
+channel deletions, channel access gains, and channel access losses.
 The identity breaks equal timestamp ties. It does not encode creation time.
 The time window and page position are stable. The current contents can change
 between requests. Replays must be idempotent. A later pass repairs changes
@@ -331,8 +333,13 @@ that move beyond the current window.
 Only the final page returns a checkpoint. The client saves it after every
 page and local commit succeeds. A failed read keeps the prior checkpoint.
 Neither an initial read nor delta completion establishes absence. The client
-must not remove unseen rows. A fresh access grant replays older current
-heads from that channel. A move retains its source channel in the existing
+must not remove unseen rows. A fresh membership grant replays older current
+heads from that channel. So does a channel change that can give readers
+access: opening the channel, listing it, or clearing its TTL. The change
+timestamp stays inside later windows for the 120-second overlap, so every
+pass that completes in that time replays the channel's current heads, with
+deleted heads as `remove`, to every current reader of the channel. Other
+channel edits, such as a rename, replay nothing. A move retains its source channel in the existing
 revision ledger, so a reader who cannot read the destination receives a
 current revalidation result without destination metadata.
 
@@ -357,12 +364,40 @@ or remove. An empty delta does not confirm an accepted edit.
 
 ### Access recovery and bounds
 
-Relevant channel access changes atomically advance one community policy
-stamp, including transitions on empty channels. Ordinary artifact writes do
-not update this stamp. A different stamp
-returns HTTP 409 `incremental_reset` with `reason: "policy_changed"`, without naming
-private channels. A checkpoint older than 30 days returns the same code with
-`reason: "checkpoint_expired"`.
+Channel access changes do not reset incremental sync. A deleted channel
+arrives as `removeChannel` for each reader that its last settings and roster
+let read it, and for nobody else. A channel that gains readers replays its
+current heads, as above. A settings change sends `removeChannel` only if it
+ended an eligible route into the query and the reader still lacks access.
+Making a listed open channel unlisted ends its availability in broad reads
+for non-members. A query that explicitly names it can still read it while it
+is open. Making an open channel private ends the public route, including for
+queries that name the channel. Adding a TTL excludes the channel immediately,
+including from member reads. The TTL deadline does not create another loss.
+
+The relay keeps a timestamp for each of these prior access routes. The same
+tenant and named-channel bounds apply to a removal as to an upsert. For a
+channel that was already private when it became temporary, the relay sends a
+settings loss to current readers whose membership row predates the TTL change.
+Membership removals still use their own retained records. The
+120-second overlap replays settings losses like other changes.
+
+A checkpoint older than 30 days returns HTTP 409 `incremental_reset` with
+`reason: "checkpoint_expired"`. A checkpoint whose community access-policy
+stamp differs from the current one returns the same code with
+`reason: "policy_changed"`, without naming channels. Current relays never
+move that stamp. Older relays move it on each channel access change and
+record nothing else, so the check stays until no such relay writes channel
+settings. Clients treat every reason alike.
+
+Relay versions share the checkpoint and change formats, but they can record
+and read different sets of changes. During a mixed-version rollout an older
+relay can advance a checkpoint past a settings change it does not understand.
+Route all affected writes and incremental reads to the new version at cutover.
+If versions served mixed traffic, or if the preceding version accepted losses
+without recording them, advance the access-policy stamp once per affected
+community after cutover. This starts a recovery for saved rows that missed
+their removal. Pick affected communities in batches to limit recovery load.
 
 Recovery runs a new initial read to discover current readable records and
 bounded current-ID reads for the IDs already saved locally. These reads
@@ -370,9 +405,9 @@ revalidate known IDs without a channel roster or an absence scan. Save new
 progress only after discovery, revalidation, and local commits succeed.
 Preserve preferences when a record becomes unavailable.
 
-The server retains task heads, membership removal rows, and move-source
-ledger records. Removing this recovery history requires an explicit policy
-reset before a client can resume. Whole-community deletion closes admission
+The server retains task heads, membership removal rows, channel access and
+deletion records, and move-source ledger records. Removing this history within
+the checkpoint lifetime loses changes for clients that resume. Whole-community deletion closes admission
 and purges these rows through the existing deletion path.
 
 NIP-11 advertises:
