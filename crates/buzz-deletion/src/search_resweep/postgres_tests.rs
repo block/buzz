@@ -7,12 +7,14 @@ use buzz_db::deletion::{
 };
 use buzz_db::search_outbox::SearchDocument;
 use buzz_db::Db;
-use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
+use buzz_search::opensearch::SearchIndex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{resweep_search_index, SEARCH_INDEX_RESWEEP_DELAY};
-use crate::postgres_tests::{claimed_test_deletion, empty_storage_manifest};
+use crate::postgres_tests::{
+    claimed_test_deletion, empty_storage_manifest, opensearch_client, test_opensearch_url,
+};
 use crate::{purge_search_index, run_loop, LoopMode, Services, RETRY_DELAY};
 
 /// A deletion at `postgres_purged` whose community and a bystander each
@@ -49,15 +51,10 @@ fn document(text: &str) -> SearchDocument {
 
 impl Fixture {
     async fn postgres_purged(prefix: &str, target_documents: u8) -> Self {
-        let index = SearchIndex::new(&OpenSearchConfig {
-            url: std::env::var("BUZZ_TEST_OPENSEARCH_URL")
-                .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string()),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: format!("buzz-test-{}-", Uuid::new_v4().simple()),
-            index_settings: Default::default(),
-        })
-        .expect("create OpenSearch test client");
+        let index = opensearch_client(
+            &test_opensearch_url(),
+            &format!("buzz-test-{}-", Uuid::new_v4().simple()),
+        );
         index.ensure().await.expect("ensure test index");
         Self::postgres_purged_in(prefix, target_documents, index).await
     }

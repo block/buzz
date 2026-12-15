@@ -31,6 +31,27 @@ fn opensearch_url() -> String {
     std::env::var("BUZZ_TEST_OPENSEARCH_URL").unwrap_or_else(|_| "http://localhost:9200".into())
 }
 
+/// A client for the unauthenticated cluster at `url` that names its
+/// indexes with `prefix`.
+fn opensearch_client(url: &str, prefix: &str) -> SearchIndex {
+    SearchIndex::new(&OpenSearchConfig {
+        url: url.into(),
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: prefix.into(),
+        index_settings: Default::default(),
+    })
+    .expect("OpenSearch client")
+}
+
+/// A client for the test cluster with a prefix of its own.
+fn test_opensearch_client() -> SearchIndex {
+    opensearch_client(
+        &opensearch_url(),
+        &format!("relay-test-{}-", Uuid::new_v4().simple()),
+    )
+}
+
 /// The relay's `buzz.relay.search.backend` (0 Postgres, 1 shadow,
 /// 2 OpenSearch) and `buzz.relay.search.shadow-sample-percent` values,
 /// changeable while the relay runs, like a LaunchDarkly flag.
@@ -110,14 +131,7 @@ impl Fixture {
 
     /// A fixture on a fresh index of its own on the local cluster.
     async fn on_opensearch() -> Self {
-        let index = SearchIndex::new(&OpenSearchConfig {
-            url: opensearch_url(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: format!("relay-test-{}-", Uuid::new_v4().simple()),
-            index_settings: Default::default(),
-        })
-        .expect("OpenSearch client");
+        let index = test_opensearch_client();
         index.ensure().await.expect("create index");
         Self::new(index, buzz_search::backend::SHADOW_DEADLINE).await
     }
@@ -125,14 +139,7 @@ impl Fixture {
     /// A fixture on a fresh index at the current [`buzz_search::opensearch::MAPPING_VERSION`].
     async fn on_opensearch_current() -> Self {
         let prefix = format!("relay-test-{}-", Uuid::new_v4().simple());
-        let base = SearchIndex::new(&OpenSearchConfig {
-            url: opensearch_url(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: prefix.clone(),
-            index_settings: Default::default(),
-        })
-        .expect("OpenSearch client");
+        let base = opensearch_client(&opensearch_url(), &prefix);
         let version = buzz_search::opensearch::MAPPING_VERSION as i32;
         let index_name = format!("{prefix}messages-v{version}-g1");
         let index = base.at(&buzz_db::search_index::IndexGeneration {
@@ -448,14 +455,7 @@ impl FakeCluster {
                 });
             }
         });
-        let index = SearchIndex::new(&OpenSearchConfig {
-            url: format!("http://{address}"),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: "fake-".into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let index = opensearch_client(&format!("http://{address}"), "fake-");
         Self { index, connections }
     }
 
@@ -1048,14 +1048,7 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
 
     // Resumed: the indexer drains the queue (the events are gone, so it
     // removes their documents).
-    let index = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: format!("relay-test-{}-", Uuid::new_v4().simple()),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let index = test_opensearch_client();
     index.ensure().await.expect("create index");
     buzz_search::indexer::Indexer::new(db, index.clone())
         .drain()

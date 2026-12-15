@@ -1763,14 +1763,7 @@ mod tests {
                 .connect_lazy(url)
                 .expect("lazy pool"),
         );
-        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
-            url: "http://127.0.0.1:1".into(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: "test-".into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let index = crate::opensearch::test_client("http://127.0.0.1:1", "test-");
         let pool = SearchIndexerPool::connect(
             &buzz_db::DbConfig {
                 database_url: url.into(),
@@ -1791,14 +1784,7 @@ mod tests {
                 .connect_lazy(url)
                 .expect("lazy pool"),
         );
-        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
-            url: "http://127.0.0.1:1".into(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: "test-".into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let index = crate::opensearch::test_client("http://127.0.0.1:1", "test-");
         let default_indexer = Indexer::new(db.clone(), index.clone());
         assert_eq!(default_indexer.batch_size, DEFAULT_BATCH_SIZE);
         assert_eq!(default_indexer.effective_backfill_bound(1), 8_000);
@@ -1872,14 +1858,7 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/unused")
             .expect("lazy pool");
-        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
-            url: "http://localhost:9200".into(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: "unused-".into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let index = crate::opensearch::test_client("http://localhost:9200", "unused-");
         let indexer = Indexer::new(Db::from_pool(pool), index).with_workers(4);
         let defaults = PassSettings::defaults(4);
         assert_eq!(indexer.pass_settings(defaults), defaults, "no flags");
