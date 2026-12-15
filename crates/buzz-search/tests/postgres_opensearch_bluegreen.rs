@@ -117,13 +117,13 @@ async fn bluegreen_mapping_change_writes_each_generation_in_its_own_shape() {
     bluegreen_lifecycle(TEST_MAPPING_VERSION).await;
 }
 
-/// The move a deployment at mapping version 4 makes to version 5: the
-/// version 4 generation keeps message text out of `_source`, the version 5
+/// The move a deployment at mapping version 4 makes to the newest version:
+/// the version 4 generation keeps message text out of `_source`, the newest
 /// one stores it, and searches return the same hits before and after
 /// `promote`.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
-async fn bluegreen_moves_a_version_4_deployment_to_version_5() {
+async fn bluegreen_moves_a_version_4_deployment_to_the_newest_version() {
     assert!(supports_mapping_version(4));
     bluegreen_lifecycle(4).await;
 }
