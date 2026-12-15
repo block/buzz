@@ -580,7 +580,6 @@ async fn an_upgrade_list_does_not_look_like_a_changed_relay_key() {
     let relay = nostr::Keys::parse(&format!("{:064x}", 1)).unwrap();
     let policy = crate::membership_authority::AuthorityListPolicy {
         allow_upgrade: true,
-        allow_handoff: true,
         mentionable_groups: true,
         relay_keys: &relay,
     };
