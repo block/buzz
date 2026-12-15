@@ -131,6 +131,7 @@ Read once at startup.
 | `AWS_REGION` | `not set` | AWS region, the fallback for SigV4 and S3. |
 | `AWS_DEFAULT_REGION` | `not set` | AWS region used when AWS_REGION is blank. |
 | `BUZZ_SEARCH_INDEXER_WORKERS` | `1` | OpenSearch indexer workers, 1 to 32, at most half the primary pool. |
+| `BUZZ_SEARCH_INDEXER_BATCH_SIZE` | `2000` | Outbox rows claimed per OpenSearch indexer batch, 1 to 10000 (default 2000). |
 
 ### Media
 
