@@ -135,6 +135,15 @@ impl VirtualIssuer {
             Ok(None) => return Self::Off,
             Err(_) => return Self::Unavailable,
         };
+        // Missing or non-event evidence needs the bound audience for denial,
+        // but cannot use a virtual grant.
+        if !matches!(extract_evidence(headers), Ok(AttachedEvidence::Event(_))) {
+            return Self::On(VirtualCommunity {
+                community: policy.community,
+                audience: policy.audience,
+                grants: Default::default(),
+            });
+        }
         match state
             .db
             .nip_fi_virtual_community_grants(buzz_db::Scope::Home(policy.community))
@@ -254,11 +263,6 @@ impl Communities<'_> {
             Self::Unavailable => Err(DenialClass::AuthorizationUnavailable),
             Self::Relay(state) => {
                 let jwt = state.nip_fi_jwt_communities();
-                // Only an attached event consults the virtual issuer, so every
-                // other request resolves exactly as the JWT source alone does.
-                if !matches!(extract_evidence(headers), Ok(AttachedEvidence::Event(_))) {
-                    return Box::pin(jwt.resolve(headers)).await;
-                }
                 Box::pin(resolve_with_virtual_issuer(jwt, headers, || {
                     VirtualIssuer::lookup(state, headers)
                 }))
@@ -282,7 +286,7 @@ impl Communities<'_> {
     }
 }
 
-/// Resolve an event's community: the JWT source's community with its virtual
+/// Resolve the request's community: the JWT source's community with its virtual
 /// issuer state, or, only at a Host the JWT source confirms unmapped, a
 /// virtual-only community. An unavailable JWT source never falls back.
 async fn resolve_with_virtual_issuer<F, Fut>(
@@ -296,6 +300,10 @@ where
 {
     match jwt.resolve(headers).await {
         Ok(mut community) => {
+            // A mapped JWT host needs the virtual policy only for Nostr events.
+            if !matches!(extract_evidence(headers), Ok(AttachedEvidence::Event(_))) {
+                return Ok(community);
+            }
             if let Issuers::Jwt(_, slot) = &mut community.issuers {
                 *slot = virtual_issuer().await;
             }
@@ -1352,52 +1360,28 @@ pub(crate) mod tests {
             assert_eq!(community.virtual_issuer(), Ok(None));
         }
 
-        // Bearer and no-evidence requests never consult the virtual issuer:
-        // the Relay source resolves them exactly as the JWT source alone.
-        // Mutation: dropping the event gate looks the tenant up for Bearer.
         #[tokio::test]
-        async fn only_an_event_consults_the_virtual_issuer() {
-            let base = crate::state::tests::test_state_with_unreachable_database_url(
-                "postgres://127.0.0.1:1/none",
-            )
-            .await;
-            let mut state = (*base).clone();
-            let config = std::sync::Arc::make_mut(&mut state.config);
-            config.nip_fi.source = crate::nip_fi_config::CommunitySource::Env;
-            config.nip_fi.communities = NipFiCommunities::default();
-            // A tenant lookup that would fail: only a consulted lookup turns
-            // the JWT miss into `authorization_unavailable`.
-            struct LookupUnavailable;
-            impl crate::nip_fi_policy::PolicySource for LookupUnavailable {
-                fn lookup<'a>(
-                    &'a self,
-                    _: &'a str,
-                ) -> futures_util::future::BoxFuture<
-                    'a,
-                    Result<Option<buzz_db::community_auth::CommunityAuthPolicy>, ()>,
-                > {
-                    Box::pin(async { Err(()) })
-                }
-            }
-            state.nip_fi_policy = std::sync::Arc::new(LookupUnavailable);
-            let jwt_alone = |h: &HeaderMap| {
-                resolve_community(h, &NipFiCommunities::default())
-                    .err()
-                    .expect("unmapped")
-            };
-            for evidence in ["Bearer a.b.c", "junk"] {
-                let h = at("virtual.example.org", evidence);
-                assert_eq!(
-                    state.nip_fi_communities().resolve(&h).await.err(),
-                    Some(jwt_alone(&h)),
-                    "{evidence}"
-                );
-            }
-            let h = at("virtual.example.org", "Nostr eyJ9");
-            assert_eq!(
-                state.nip_fi_communities().resolve(&h).await.err(),
-                Some(DenialClass::AuthorizationUnavailable)
+        async fn missing_and_bearer_evidence_resolve_virtual_only_on_a_confirmed_miss() {
+            let mapped = NipFiCommunities::for_test_any_host(AUD, &["https://issuer.test"]);
+            let unmapped = NipFiCommunities::default();
+            let mut missing = HeaderMap::new();
+            missing.insert(
+                axum::http::header::HOST,
+                "virtual.example.org".parse().unwrap(),
             );
+            for h in [missing, at("virtual.example.org", "Bearer a.b.c")] {
+                let bound = resolve_with_virtual_issuer((&mapped).into(), &h, || async {
+                    panic!("mapped JWT request must skip virtual lookup")
+                })
+                .await
+                .unwrap();
+                assert!(bound.jwt_binding().is_some());
+                let community = resolve(&unmapped, &h, VirtualIssuer::On(virtual_community(AUD)))
+                    .await
+                    .unwrap();
+                assert!(community.jwt_binding().is_none());
+                assert_eq!(community.virtual_issuer().unwrap().unwrap().audience, AUD);
+            }
         }
     }
 
