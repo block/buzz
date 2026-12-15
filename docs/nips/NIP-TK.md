@@ -8,7 +8,7 @@ Tasks
 
 **Depends on**: [NIP-AR](NIP-AR.md) (channel artifacts), [NIP-CL](NIP-CL.md) (system channels), NIP-29 (relay-based groups)
 
-This NIP defines `kind:45012`, a **task revision**. A task is a small, shared record for one unit of work. It has a title, a status, people, an optional parent, references to things outside the task, and one extension block for each plugin that adds data to it. The core has no workflow state. Plugins keep their workflow in their extension blocks or in their own records. So different plugins, and clients with no plugin, can read and edit the same task.
+This NIP defines `kind:45012`, a **task revision**. A task is a small, shared record for one unit of work. It has a title, a status, people, an optional parent, an optional place for its discussion, references to things outside the task, and one extension block for each plugin that adds data to it. The core has no workflow state. Plugins keep their workflow in their extension blocks or in their own records. So different plugins, and clients with no plugin, can read and edit the same task.
 
 A task is a NIP-AR artifact with its own kind. It uses the NIP-AR envelope, identity, revisions, access, moves, deletion, moderation, queries and sync. This NIP states only where tasks differ:
 
@@ -32,7 +32,8 @@ Each revision carries a complete snapshot (standard signing fields omitted):
     ["title", "Fix the payment timeout"],
     ["op", "update"],
     ["prev", "<previous revision id>"],
-    ["root", "<conversation root event id>"],
+    ["root", "<source thread root event id>"],
+    ["channel", "c1f0a6d2-7e34-4b19-8a55-3d9e2b6f0a71"],
     ["status", "active"],
     ["parent", "8d2f6c1a-3b0e-4c55-9a7d-2f1e6b4c9d10"],
     ["p", "<pubkey of the owner>"],
@@ -52,7 +53,8 @@ Decoded `content`:
   "version": 1,
   "title": "Fix the payment timeout",
   "status": "active",
-  "conversation": "<conversation root event id>",
+  "source": "<source thread root event id>",
+  "channel": "c1f0a6d2-7e34-4b19-8a55-3d9e2b6f0a71",
   "parent": "8d2f6c1a-3b0e-4c55-9a7d-2f1e6b4c9d10",
   "people": [
     {"pubkey": "<pubkey of the owner>", "role": "owner"},
@@ -93,7 +95,8 @@ The NIP-AR envelope tags (`ar`, `d`, `h`, `type`, `title`, `op`, `root`, `prev`)
 | `version` | yes | Content format version. This NIP defines `1`. |
 | `title` | yes | One-line title. The only text field in the core. |
 | `status` | yes | `open`, `active`, `done` or `canceled` (see Status). |
-| `conversation` | no | Event ID of the thread root in the home channel where the work is discussed. Absent when the work is discussed in the channel itself. |
+| `source` | no | Event ID of the thread root in the home channel where the task started. |
+| `channel` | no | ID of the channel where the task is discussed (see Discussion). It MUST NOT be the home channel. |
 | `parent` | no | `d` of the parent task. The parent MAY be in another channel. A task MUST NOT name itself. |
 | `people` | no | People and agents on the task. Each entry is `{"pubkey": <hex>, "role": <string>}`; `role` is optional. Absent means empty. |
 | `refs` | no | References (see References). Absent means empty. |
@@ -113,7 +116,8 @@ This NIP adds filter tags to the envelope. Each filter tag has exactly two strin
 | Tag | Occurs | Value |
 | --- | --- | --- |
 | `title` | once | Equal to `content.title`. |
-| `root` | at most once | Equal to `content.conversation`; absent when it is absent. |
+| `root` | at most once | Equal to `content.source`; absent when it is absent. |
+| `channel` | at most once | Equal to `content.channel`; absent when it is absent. |
 | `status` | once | Equal to `content.status`. |
 | `parent` | at most once | Equal to `content.parent`; absent when it is absent. |
 | `p` | once for each entry of `people` | The entry's `pubkey`. The role is only in `content`. |
@@ -122,7 +126,7 @@ This NIP adds filter tags to the envelope. Each filter tag has exactly two strin
 
 `content` is the source of each value. A writer writes the filter tags from `content`. For `p`, `ref` and `ext`, the set of tag values MUST equal the set of values in `content`; order does not matter.
 
-The tag names `status`, `parent`, `p`, `ref` and `ext` are reserved for the meanings above. Other tags are annotations. Editors keep them, as NIP-AR requires, except the NIP-AR `preview` annotation, which follows its own update rule. Tags that a signer sets for itself, such as NIP-OA `auth`, are not annotations: an editor never copies them from another revision.
+The tag names `channel`, `status`, `parent`, `p`, `ref` and `ext` are reserved for the meanings above. Other tags are annotations. Editors keep them, as NIP-AR requires, except the NIP-AR `preview` annotation, which follows its own update rule. Tags that a signer sets for itself, such as NIP-OA `auth`, are not annotations: an editor never copies them from another revision.
 
 ### Status
 
@@ -134,6 +138,22 @@ The tag names `status`, `parent`, `p`, `ref` and `ext` are reserved for the mean
 | `canceled` | Will not be done. |
 
 Any writer MAY set any status. This NIP defines no transitions. A plugin that needs finer states keeps them in its extension block. A new status value needs a new `version`. Completing or canceling a task is a status change, not a NIP-AR deletion. Use deletion only for a task that was created in error.
+
+### Discussion
+
+A task names where people discuss it with two optional fields. They do not depend on each other.
+
+| `channel` | `source` | Where the task is discussed |
+| --- | --- | --- |
+| set | set or absent | The discussion channel. `source` is only the link to the thread where the task started. |
+| absent | set | The source thread. |
+| absent | absent | The home channel as a whole. |
+
+- **`source`** is a thread root in the home channel. A task has one source thread at most.
+- **`channel`** is a channel of its own for the task: a normal channel, or a NIP-CL system channel that no chat list shows. It has its own members. It can hold many threads, and it stays with the task when the task moves to another home channel.
+- **`channel` is a pointer and gives no access.** The home channel alone decides who reads and writes the task (see [Access](#access)). The discussion channel decides who reads and writes the discussion. So a person can see a task and not be in its discussion. Such a person joins the discussion channel under that channel's own rules, and is not a member before that. A reader that cannot read `channel` treats it as an unavailable reference, as for `parent`.
+- **Visibility.** The discussion channel MUST NOT be more open than the home channel: when the home channel is private, the discussion channel is private. A writer that sets `channel`, or moves a task that has one, MUST keep this rule.
+- A writer MAY set, change or remove `channel` in any revision. The relay does not create, archive or delete a channel for a task. Two tasks MAY name the same discussion channel.
 
 ### Limits
 
@@ -156,10 +176,14 @@ The relay MUST validate each kind-45012 revision before it accepts it, after the
 5. A limit is exceeded, a `pubkey` repeats in `people`, or a `key` repeats in `refs`.
 6. A plugin ID breaks the ID rule, or an extension block is not a JSON object or exceeds its budget.
 7. `parent` equals `d`.
+8. `channel` equals the home channel, does not name a channel of the community, or names an open channel while the home channel is private.
+9. `channel` differs from the `channel` of the current head, or the revision is a `create`, and the author cannot post a kind-9 message in the named channel.
+
+Rules 8 and 9 use the state of the channels when the relay accepts the revision. The relay does not check a task again when a channel changes later. The reason for a channel that does not exist and for a channel that the author cannot post in is the same, so the check discloses no channel. An author who is not a member of the discussion channel can edit the other fields: rule 9 applies only when `channel` changes.
 
 The relay rejects with a NIP-01 `OK` false message whose reason starts with `invalid: task:` and names the first rule that failed, for example `invalid: task: status tag does not match content`. It accepts or rejects the whole revision. It never stores part of a revision or repairs it.
 
-The relay checks only the revision itself and the NIP-AR head state. It does not compare `content` with earlier revisions, and it does not check that a `parent`, a `p` pubkey or a referenced thing exists or can be read: such a check would disclose records that the writer cannot read. `createdBy` and `createdAt` are what the writer states.
+The relay checks only the revision itself, the NIP-AR head state and, for `channel`, the two channels. Except for rule 9, it does not compare `content` with earlier revisions. It does not check that a `parent`, a `p` pubkey or a referenced thing exists or can be read: such a check would disclose records that the writer cannot read. `createdBy` and `createdAt` are what the writer states.
 
 A reader that gets a task from a relay that does not advertise task validation (see [Relay information document](#relay-information-document)) applies the same rules. When a revision breaks them, or has a `version` that the reader does not support, the reader shows the NIP-AR safe fallback (title, type and home link) and does not edit the task. A reader MUST handle a `parent` that it cannot read, that does not exist or that makes a cycle, as NIP-AR requires for references.
 
@@ -209,7 +233,7 @@ A plugin that needs more than the core adds one block under `ext.<pluginId>`:
 Access follows NIP-AR: a task has the access of its home channel, and it has no access rules of its own.
 
 - A person who cannot read the home channel does not get the task in any read, list, count or search.
-- A person who can post a kind-9 message in the home channel can create, edit, delete and restore its tasks. A move needs write access in both channels, and it changes the task's audience. NIP-AR rejects a move whose `root` is not an anchor in the destination, so a move removes `conversation` and `root` or sets them to an anchor in the destination.
+- A person who can post a kind-9 message in the home channel can create, edit, delete and restore its tasks. A move needs write access in both channels, and it changes the task's audience. NIP-AR rejects a move whose `root` is not an anchor in the destination, so a move removes `source` and `root` or sets them to an anchor in the destination. A move leaves `channel` as it is, so the discussion follows the task; the visibility rule of [Discussion](#discussion) applies to the destination.
 
 Each plugin owns the checks for its own actions. For example, a plugin decides whether any member can steer its agent in a task, or only the agent's owner can. The task record grants no permission for those actions.
 
@@ -284,7 +308,7 @@ An open system channel that the reader is not a member of stays named-only, as a
 
 **Writes.** A member with a writing role (`owner`, `admin`, `member` or `bot`) creates and edits tasks, as for any channel. A `guest` reads only.
 
-**Conversation.** `conversation` MUST be a thread root in the system channel. Clients that do not support system channels do not show that channel, so they do not show the conversation either.
+**Discussion.** `source` MUST be a thread root in the system channel. Clients that do not support system channels do not show that channel, so they do not show the source thread either. A task in any channel MAY name a system channel as `channel`; the rules of [Discussion](#discussion) apply.
 
 **Links across channels.** A task in another channel MAY name a task in a system channel as `parent`. A reader that cannot read the parent treats it as an unavailable reference.
 
@@ -307,7 +331,7 @@ This section is informative. It lists what a relay that already runs NIP-AR buil
 - Register kind 45012 as a stored, channel-scoped kind that needs the `messages:write` scope, as kind 45010 does. Send it to the NIP-AR accept path, including the duplicate-revision shortcut.
 - Let the envelope check accept both revision kinds, and require `type` `buzz.task` on kind 45012.
 - In the head compare-and-set, after the NIP-AR home and `prev` checks, reject a revision whose kind differs from the kind of the current head event. The tables need no kind column: the head row names the head event, and the event has its kind.
-- After the envelope check, run the task validator of [Validation](#validation) on kind 45012. It reads only the event. It needs a JSON parser that reports duplicate keys and an RFC 8785 serializer for the extension budget, and it returns the `invalid: task:` reason.
+- After the envelope check, run the task validator of [Validation](#validation) on kind 45012. Rules 1 to 7 read only the event. Rules 8 and 9 read the visibility of the home channel and of the named channel, the author's membership in the named channel and the `channel` tag of the current head, in the transaction that advances the head. A task without `channel` needs none of these reads. The validator needs a JSON parser that reports duplicate keys and an RFC 8785 serializer for the extension budget, and it returns the `invalid: task:` reason.
 
 **Reads**
 
@@ -351,6 +375,7 @@ A host that gives tasks to plugins exposes:
 
 - Reads and writes of kind-45012 revisions through its NIP-AR reader and writer, with the `prev` conflict result and the `invalid: task:` reason passed through unchanged.
 - With each task, the viewer's access in the home channel: whether the viewer can write, and the viewer's channel role (for example `owner`, `admin`, `member`, `guest` or `bot`), or none for a nonmember of an open channel. The host uses the roles that it already has. This value is not stored in the task.
+- With each task that has `channel`, whether the viewer can read that channel and whether the viewer is a member of it. This value is not stored in the task.
 - Title search and the task queries of this NIP, with the relay's errors passed through.
 
 ## Not in this NIP
@@ -362,7 +387,11 @@ A host that gives tasks to plugins exposes:
 | Live state of linked things: CI, review, ticket state | The plugin's own record or cache. |
 | Agent runtime state: sessions, models, folders, machines | The device or the plugin. |
 | Per-person view state: pins, snooze, read marks | Private to the person. |
-| A description or summary | The conversation, or a plugin's extension block. |
+| A description or summary | The discussion, or a plugin's extension block. |
+| A rule that lets a member of a private home channel join the private discussion channel alone | A later NIP. Until then, a member of the discussion channel adds the person. |
+| A discussion room with no members of its own, whose readers are the readers of the home channel | A later NIP. It needs channel access that one channel takes from another. `channel` can name such a room with no change to the task. |
+| A read-only copy of the discussion in the home channel, or of home channel messages in the discussion | A later NIP, or a plugin. |
+| Client behaviour for the discussion: when to join, notices, how to show a task whose discussion the viewer is not in | Each client. |
 | Per-task permissions | The home channel's access, then each plugin's checks. |
 | Client UX, such as notices when a person is added or how to show many child tasks | Each client. |
 
@@ -371,6 +400,6 @@ A host that gives tasks to plugins exposes:
 A plugin that already stores tasks as kind-45010 artifacts of its own type moves to kind 45012 as follows. NIP-AR does not let a kind or a type change, so each existing record gets a new task with a new `d`.
 
 1. **Read both.** Ship a plugin version that reads both records. When both exist for one task, it reads and edits only the kind-45012 task. Start step 2 only when every supported plugin version does this, or an older version keeps editing the old record after the copy.
-2. **Create one task for each old record.** The plugin creates a kind-45012 task in the same home channel. It derives `d` with the NIP-AR standard derivation, with `type` `buzz.task` and `key` set to the old record's `d`. So two devices that migrate the same record make one task. The derivation uses the old record's home channel when the plugin reads it, so a record that moves during the copy can get one task in each home; the plugin then keeps the task in the old record's current home and deletes the other. Migration only creates: when that `d` already exists, live or deleted, the plugin does nothing, so it never overwrites a later edit or restores a task that a person deleted. The plugin keeps the old record's creator in `createdBy`. It maps the core fields, puts the rest of its data in `ext.<pluginId>` (including the old `d`) or in its own artifacts, and points those artifacts to the new `d`. When the relay rejects a mapped revision, the plugin keeps the old record, reports the reason and retries after a fix; it does not drop fields to pass validation.
+2. **Create one task for each old record.** The plugin creates a kind-45012 task in the same home channel. It derives `d` with the NIP-AR standard derivation, with `type` `buzz.task` and `key` set to the old record's `d`. So two devices that migrate the same record make one task. The derivation uses the old record's home channel when the plugin reads it, so a record that moves during the copy can get one task in each home; the plugin then keeps the task in the old record's current home and deletes the other. Migration only creates: when that `d` already exists, live or deleted, the plugin does nothing, so it never overwrites a later edit or restores a task that a person deleted. The plugin keeps the old record's creator in `createdBy`. It maps the core fields (a link to the thread where the task started becomes `source`), puts the rest of its data in `ext.<pluginId>` (including the old `d`) or in its own artifacts, and points those artifacts to the new `d`. When the relay rejects a mapped revision, the plugin keeps the old record, reports the reason and retries after a fix; it does not drop fields to pass validation.
 3. **Write the new record only.** After the copy, the plugin writes changes only to the task.
 4. **Retire the old records.** When no supported plugin version reads only the old records, the plugin deletes them with NIP-AR deletion.
