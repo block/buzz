@@ -24,6 +24,7 @@ use buzz_auth::DenialClass;
 use buzz_core::tenant::TenantContext;
 use buzz_media::auth::BlossomStrictness;
 use buzz_media::thumbnail::{is_animated, Variant, JPEG};
+use buzz_media::variant_build::{self, Build, Start, Waited};
 use buzz_media::{
     BlobDescriptor, BlossomDenialKind, MediaError, UploadAttribution, UploadNetworkInfo,
 };
@@ -535,7 +536,7 @@ async fn upload_blob_result(
         .map_err(serving_lease_lost)
         .map_err(MediaDenial::from)?;
 
-    let mut descriptor = serving_write
+    let (mut descriptor, after) = serving_write
         .protect(async {
             Ok(if should_stream_as_video(&sniff) {
                 // Video path: stream body directly to disk — never fully buffered in RAM.
@@ -543,7 +544,7 @@ async fn upload_blob_result(
                     .get("content-length")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok());
-                buzz_media::process_video_upload(
+                let descriptor = buzz_media::process_video_upload(
                     &state.media_storage,
                     &state.config.media,
                     &auth.tenant,
@@ -552,7 +553,8 @@ async fn upload_blob_result(
                     content_length,
                     attribution,
                 )
-                .await?
+                .await?;
+                (descriptor, None)
             } else {
                 // Non-video path: buffer the body (bounded by the larger of the image
                 // and generic-file caps), then decide image-vs-generic by sniffed MIME.
@@ -590,7 +592,7 @@ async fn upload_blob_result(
                         .unwrap_or_else(|| "application/octet-stream".to_string());
                     return Err(MediaError::DisallowedContentType(mime));
                 } else {
-                    buzz_media::process_file_upload(
+                    let descriptor = buzz_media::process_file_upload(
                         &state.media_storage,
                         &state.config.media,
                         &auth.tenant,
@@ -598,7 +600,8 @@ async fn upload_blob_result(
                         bytes,
                         attribution,
                     )
-                    .await?
+                    .await?;
+                    (descriptor, None)
                 }
             })
         })
@@ -727,7 +730,17 @@ async fn upload_blob_result(
         }
     }
 
-    serving_write.finish().await.map_err(serving_lease_lost)?;
+    match after {
+        None => serving_write.finish().await.map_err(serving_lease_lost)?,
+        Some(after) => {
+            serving_write.verify().await.map_err(serving_lease_lost)?;
+            tokio::spawn(build_after_upload(
+                serving_write,
+                after,
+                descriptor.sha256.clone(),
+            ));
+        }
+    }
     // Counted only once the upload is accepted, so a retry after a failure
     // isn't counted twice.
     if matches!(
@@ -736,11 +749,32 @@ async fn upload_blob_result(
     ) {
         metrics::counter!(
             "buzz_media_upload_usage_total",
-            "usage" => buzz_media::thumbnail::Usage::label(&auth.auth_event)
+            "usage" => buzz_media::usage::Usage::label(&auth.auth_event)
         )
         .increment(1);
     }
     Ok(Json(descriptor))
+}
+
+/// Build the variant an upload's usage reads after its response, under the
+/// upload's lease: a user deletion that drains uploads waits for this write
+/// too, and losing the lease stops it.
+async fn build_after_upload(
+    serving_write: buzz_deletion::ServingWriteGuard,
+    after: buzz_media::upload::AfterUpload,
+    sha256: String,
+) {
+    let built = serving_write
+        .protect(async {
+            #[cfg(test)]
+            tests::hold_after_upload(&sha256).await;
+            after.run().await;
+        })
+        .await;
+    let finished = serving_write.finish().await;
+    if let Err(error) = built.and(finished) {
+        tracing::warn!(sha256, %error, "media serving-write lease lost after upload");
+    }
 }
 
 pub(crate) fn media_base_url_for_tenant(config_relay_url: &str, tenant_host: &str) -> String {
@@ -1347,10 +1381,6 @@ pub(crate) async fn head_blob(
     Ok(response)
 }
 
-/// Concurrent variant builds per relay process. Each holds a full-size decode
-/// in memory, so excess requests are turned away instead of waiting.
-static VARIANT_BUILDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-
 /// A stored object to serve for a media path.
 struct Resolved {
     key: String,
@@ -1445,7 +1475,7 @@ impl ReadSample {
 enum Read {
     /// The original, or a variant already in storage.
     Stored(Resolved),
-    /// A variant built for this request.
+    /// A variant built for this request, or by a build it waited for.
     Built(Resolved),
     /// A variant path answered with the original, which fits the variant or
     /// is an animation the variant keeps whole.
@@ -1575,34 +1605,65 @@ impl<'a> Original<'a> {
     }
 }
 
-/// Build and store `variant` from `original`. `Ok(false)` means the original
-/// is missing, over `max_image_bytes`, or failed to build; `VariantBusy` means
-/// every build slot is taken.
+/// Build and store `variant` from `original`, or wait for the build already in
+/// progress (an upload's, or another request's). `Ok(false)` means the
+/// original is missing, over `max_image_bytes`, or failed to build;
+/// `VariantBusy` means no build slot is free, or another build of the variant
+/// is still running after the wait.
 async fn build_variant(
     state: &AppState,
     original: &Original<'_>,
     variant: Variant,
 ) -> Result<bool, MediaError> {
-    let storage = &state.media_storage;
     let max = state.config.media.max_image_bytes;
-    if !storage
+    if !state
+        .media_storage
         .head_with_metadata(&original.key)
         .await?
         .is_some_and(|head| head.size <= max)
     {
         return Ok(false);
     }
-    let Ok(permit) = VARIANT_BUILDS.try_acquire() else {
-        return Err(MediaError::VariantBusy);
-    };
+    // A build that ends without a result, such as an upload's that failed or
+    // a request's whose storage call failed, leaves the variant to be built
+    // again: once more, here.
+    for _ in 0..2 {
+        match variant_build::start(variant.key(original.sha256)) {
+            Start::Started(build) => return build_claimed(state, original, variant, build).await,
+            // Another request's build, or the upload's: its result is the file
+            // this request would build.
+            Start::InProgress(build) => match build.wait().await {
+                Waited::Stored => return Ok(true),
+                Waited::Failed => return Ok(false),
+                Waited::Abandoned => continue,
+                Waited::TimedOut => break,
+            },
+            Start::Busy => break,
+        }
+    }
+    Err(MediaError::VariantBusy)
+}
+
+/// Build `variant` under its claim, unless it was stored after this request
+/// found it missing.
+async fn build_claimed(
+    state: &AppState,
+    original: &Original<'_>,
+    variant: Variant,
+    build: Build,
+) -> Result<bool, MediaError> {
     let started = std::time::Instant::now();
-    let body = bytes::Bytes::from(storage.get(&original.key).await?);
-    let (storage, config) = (Arc::clone(storage), Arc::clone(&state.config));
+    let (storage, config) = (Arc::clone(&state.media_storage), Arc::clone(&state.config));
     let (sha256, meta) = (original.sha256.to_owned(), original.meta.clone());
-    // The build runs on even if the request goes away, so it keeps its slot
-    // until the work is done.
-    let build = tokio::spawn(async move {
-        let _permit = permit;
+    let original_key = original.key.clone();
+    // Spawned at once, so the build runs on even if the request goes away, and
+    // keeps its claim and slot until the work is done.
+    let task = tokio::spawn(async move {
+        if storage.head(&variant.key(&sha256)).await? {
+            build.stored();
+            return Ok(true);
+        }
+        let body = bytes::Bytes::from(storage.get(&original_key).await?);
         let built = if variant.is_thumb() {
             buzz_media::upload::store_image_thumbnails(
                 &storage,
@@ -1618,15 +1679,26 @@ async fn build_variant(
             buzz_media::upload::store_variant(&storage, &sha256, variant, body, &meta.mime_type)
                 .await
         };
-        match &built {
-            Ok(()) => buzz_media::upload::record_build(variant.name, started),
-            Err(e) => {
-                tracing::warn!(sha256, variant = variant.name, error = %e, "variant build failed")
+        Ok(match built {
+            Ok(()) => {
+                buzz_media::upload::record_build(variant.name, started);
+                build.stored();
+                true
             }
-        }
-        built.is_ok()
+            Err(e) => {
+                tracing::warn!(sha256, variant = variant.name, error = %e, "variant build failed");
+                // Waiters build again after a storage failure, which may pass.
+                if !matches!(
+                    e,
+                    MediaError::StorageError(_) | MediaError::Io(_) | MediaError::Internal
+                ) {
+                    build.failed();
+                }
+                false
+            }
+        })
     });
-    Ok(build.await.unwrap_or(false))
+    task.await.unwrap_or(Ok(false))
 }
 
 /// A fixed access-log code for a rejected Blossom proof.
@@ -1698,6 +1770,33 @@ mod tests {
     use uuid::Uuid;
 
     const VALID_HASH: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    type Held = std::collections::HashMap<String, Arc<tokio::sync::Notify>>;
+
+    /// Uploads whose variant build, after the response, waits until released.
+    static HELD_AFTER_UPLOAD: std::sync::LazyLock<std::sync::Mutex<Held>> =
+        std::sync::LazyLock::new(Default::default);
+
+    /// Hold the variant build after `sha256`'s upload responds, until the
+    /// returned signal fires.
+    fn hold_upload_build(sha256: &str) -> Arc<tokio::sync::Notify> {
+        let release = Arc::new(tokio::sync::Notify::new());
+        HELD_AFTER_UPLOAD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(sha256.to_owned(), Arc::clone(&release));
+        release
+    }
+
+    pub(super) async fn hold_after_upload(sha256: &str) {
+        let held = HELD_AFTER_UPLOAD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(sha256);
+        if let Some(release) = held {
+            release.notified().await;
+        }
+    }
 
     // ── MediaDenial response-shape tests (NIP-FI §755-773) ──────────────────
     // These tests pin the byte-exact response contract for Strict mode and
@@ -2535,6 +2634,31 @@ mod tests {
             if let Some(server) = server {
                 tags.push(Tag::parse(["server", server]).unwrap());
             }
+            let event = EventBuilder::new(Kind::from(24242), "Upload blob")
+                .tags(tags)
+                .sign_with_keys(keys)
+                .expect("sign blossom upload auth");
+            format!("Nostr {}", B64.encode(event.as_json().as_bytes()))
+        }
+
+        /// Upload proof whose image will be used as `usage`.
+        fn blossom_upload_auth_value_for(
+            keys: &Keys,
+            host: &str,
+            sha256_hex: &str,
+            usage: &str,
+        ) -> String {
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+            use nostr::JsonUtil as _;
+            let exp = nostr::Timestamp::now().as_secs() + 55;
+            let tags = [
+                ["t", "upload"],
+                ["expiration", &exp.to_string()],
+                ["x", sha256_hex],
+                ["server", host],
+                ["usage", usage],
+            ]
+            .map(|tag| Tag::parse(tag).unwrap());
             let event = EventBuilder::new(Kind::from(24242), "Upload blob")
                 .tags(tags)
                 .sign_with_keys(keys)
@@ -5280,7 +5404,7 @@ mod tests {
                         StatusCode::NOT_FOUND
                     );
                     f.delete_thumbs();
-                    let _slots = VARIANT_BUILDS
+                    let _slots = buzz_media::variant_build::VARIANT_BUILDS
                         .try_acquire_many(2)
                         .expect("both build slots");
                     assert_eq!(f.read("GET", "thumb.webp").0, StatusCode::NOT_FOUND);
@@ -5305,14 +5429,46 @@ mod tests {
                 );
             }
 
+            /// A HEAD and a satisfiable range of the stored original each count
+            /// one stored read and build nothing.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn head_and_range_reads_of_the_original_count_once() {
+                use metrics_util::debugging::DebuggingRecorder;
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {});
+                let recorder = DebuggingRecorder::new();
+                let snapshotter = recorder.snapshotter();
+                metrics::with_local_recorder(&recorder, || {
+                    assert_eq!(f.read("HEAD", "png").0, StatusCode::OK);
+                    assert_eq!(
+                        f.read_with("GET", &f.sha, "png", Some("bytes=0-7")).0,
+                        StatusCode::PARTIAL_CONTENT
+                    );
+                });
+                assert_eq!(
+                    series(
+                        &snapshotter,
+                        "buzz_media_reads_total",
+                        &["variant", "outcome"]
+                    ),
+                    [(vec!["original".to_owned(), "stored".to_owned()], 2)]
+                );
+                assert_eq!(
+                    series(&snapshotter, "buzz_media_build_seconds", &["build"]),
+                    []
+                );
+            }
+
             /// An accepted image upload counts once under its usage; other
-            /// files aren't counted.
+            /// files aren't counted. Strict NIP-FI admits the `usage` tag.
             #[test]
             #[ignore = "requires Postgres and MinIO"]
             fn accepted_image_uploads_are_counted_by_usage() {
                 use metrics_util::debugging::DebuggingRecorder;
                 let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
                 let f = Fixture::new(|_| {});
+                let (strict_rt, strict, strict_host) = media_fixture(media_enforce_test_state());
                 let recorder = DebuggingRecorder::new();
                 let snapshotter = recorder.snapshotter();
                 metrics::with_local_recorder(&recorder, || {
@@ -5330,10 +5486,25 @@ mod tests {
                         );
                         assert_eq!(status, StatusCode::OK, "upload: {response:?}");
                     }
+                    let keys = Keys::generate();
+                    let body = blank_png(64, 5);
+                    let sha = sha256_hex(&body);
+                    let proof = blossom_upload_auth_value_for(&keys, &strict_host, &sha, "emoji");
+                    let assertion = signed_assertion(&keys.public_key().to_hex());
+                    let (status, _, response) = upload_request_with(
+                        &strict_rt,
+                        &strict,
+                        "/upload",
+                        &strict_host,
+                        (Some(&sha), &body),
+                        &[&proof],
+                        Some(&assertion),
+                    );
+                    assert_eq!(status, StatusCode::OK, "strict upload: {response:?}");
                 });
                 assert_eq!(
                     series(&snapshotter, "buzz_media_upload_usage_total", &["usage"]),
-                    [(vec!["none".to_owned()], 1)]
+                    [(vec!["emoji".to_owned()], 1), (vec!["none".to_owned()], 1)]
                 );
             }
 
@@ -5373,6 +5544,181 @@ mod tests {
                 assert_eq!(
                     series(&snapshotter, "buzz_media_build_seconds", &["build"]),
                     want
+                );
+            }
+
+            /// A request for a variant that is already being built, by an upload
+            /// or another request, waits for that build instead of starting its
+            /// own: it serves what the build stored, 404 if the original can't
+            /// make the variant, and builds it itself if the build ended without a
+            /// result.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn a_variant_being_built_is_waited_for_not_built_again() {
+                use buzz_media::variant_build::{start, Start};
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {}).with_blob(&blank_png(310, 300), "png", "image/png");
+                let key = format!("{}.emoji.webp", f.sha);
+                for end in ["failed", "stored", "abandoned"] {
+                    f.rt.block_on(f.state.media_storage.delete(&key))
+                        .expect("delete variant");
+                    let Start::Started(build) = start(key.clone()) else {
+                        panic!("nothing else builds {key}");
+                    };
+                    let (config, built) = (f.state.config.media.clone(), key.clone());
+                    // Long enough for the request to find the variant missing.
+                    let elsewhere = std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(3));
+                        match end {
+                            "failed" => build.failed(),
+                            "stored" => {
+                                let storage =
+                                    buzz_media::MediaStorage::new(&config).expect("storage");
+                                tokio::runtime::Runtime::new()
+                                    .expect("runtime")
+                                    .block_on(storage.put(&built, b"built elsewhere", "image/webp"))
+                                    .expect("put variant");
+                                build.stored();
+                            }
+                            _ => drop(build),
+                        }
+                    });
+                    let (status, _, body) = f.read("GET", "emoji.webp");
+                    elsewhere.join().expect("build thread");
+                    match end {
+                        "failed" => {
+                            assert_eq!(status, StatusCode::NOT_FOUND, "{end}: {body:?}");
+                            assert!(!f.stored(&key), "{end}: the waiting request built it");
+                        }
+                        "stored" => {
+                            assert_eq!(status, StatusCode::OK, "{end}: {body:?}");
+                            assert_eq!(&body[..], b"built elsewhere");
+                        }
+                        _ => {
+                            assert_eq!(status, StatusCode::OK, "{end}: {body:?}");
+                            assert_ne!(&body[..], b"built elsewhere");
+                            assert!(f.stored(&key), "{end}: the waiting request built it");
+                        }
+                    }
+                }
+            }
+
+            /// A variant stored between a request's miss and its claim, as when an
+            /// upload's build finishes in that window, is served without being
+            /// built again.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn a_variant_stored_after_the_miss_is_not_built_again() {
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {}).with_blob(&blank_png(1_300, 2), "png", "image/png");
+                let storage = &f.state.media_storage;
+                let key = format!("{}.medium.webp", f.sha);
+                let built = f.rt.block_on(async {
+                    storage
+                        .put(&key, b"built by the upload", "image/webp")
+                        .await
+                        .expect("put variant");
+                    let tenant = crate::tenant::bind_community(&f.state.db, &f.host)
+                        .await
+                        .expect("bind community");
+                    let original = Original::load(storage, &tenant, &f.sha)
+                        .await
+                        .expect("original");
+                    build_variant(&f.state, &original, buzz_media::thumbnail::MEDIUM).await
+                });
+                assert!(matches!(built, Ok(true)), "{built:?}");
+                assert_eq!(
+                    f.rt.block_on(storage.get(&key)).expect("get variant"),
+                    b"built by the upload"
+                );
+            }
+
+            /// A request that goes away once it has claimed a variant's build
+            /// still stores the variant, for the requests waiting on it.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn a_build_outlives_the_request_that_started_it() {
+                use buzz_media::variant_build::{start, Start, Waited};
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {}).with_blob(&blank_png(1_400, 3), "png", "image/png");
+                let key = format!("{}.medium.webp", f.sha);
+                f.rt.block_on(f.state.media_storage.delete(&key))
+                    .expect("delete variant");
+                let waited = f.rt.block_on(async {
+                    let (state, sha) = (Arc::clone(&f.state), f.sha.clone());
+                    let tenant = crate::tenant::bind_community(&state.db, &f.host)
+                        .await
+                        .expect("bind community");
+                    let reader = tokio::spawn(async move {
+                        let original = Original::load(&state.media_storage, &tenant, &sha).await?;
+                        build_variant(&state, &original, buzz_media::thumbnail::MEDIUM).await
+                    });
+                    loop {
+                        match start(key.clone()) {
+                            Start::InProgress(waiting) => {
+                                reader.abort();
+                                return waiting.wait().await;
+                            }
+                            // The reader hasn't claimed it yet.
+                            Start::Started(ours) => drop(ours),
+                            Start::Busy => panic!("every build slot is taken"),
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                });
+                assert_eq!(waited, Waited::Stored);
+                assert!(f.stored(&key));
+            }
+
+            /// An upload keeps its lease until the variant its usage reads is
+            /// stored after the response, so a user deletion draining uploads
+            /// waits for that write too.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn an_upload_keeps_its_lease_until_its_variant_is_stored() {
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {});
+                let photo = blank_png(1_500, 4);
+                let sha = sha256_hex(&photo);
+                let key = format!("{sha}.medium.webp");
+                f.rt.block_on(f.state.media_storage.delete(&key))
+                    .expect("delete variant");
+                let keys = Keys::generate();
+                let active = |f: &Fixture| -> i64 {
+                    let store = buzz_deletion::store(&f.state.db);
+                    let (uploads, _) = f
+                        .rt
+                        .block_on(store.user_media_upload_activity(&keys.public_key().to_hex()))
+                        .expect("upload activity");
+                    uploads.iter().map(|community| community.active).sum()
+                };
+                let release = hold_upload_build(&sha);
+                let proof = blossom_upload_auth_value_for(&keys, &f.host, &sha, "attachment");
+                let (status, _, body) = upload_request_with(
+                    &f.rt,
+                    &f.state,
+                    "/upload",
+                    &f.host,
+                    (Some(&sha), &photo),
+                    &[&proof],
+                    None,
+                );
+                assert_eq!(status, StatusCode::OK, "upload: {body:?}");
+                // Lets the build run up to its hold.
+                f.rt.block_on(async { tokio::time::sleep(Duration::from_millis(200)).await });
+                assert_eq!(active(&f), 1, "a drain still sees the upload");
+                assert!(!f.stored(&key), "the variant waits for its release");
+                release.notify_one();
+                for _ in 0..200 {
+                    if active(&f) == 0 {
+                        break;
+                    }
+                    f.rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+                }
+                assert_eq!(active(&f), 0, "the lease ends with the build");
+                assert!(
+                    f.stored(&key),
+                    "the variant is stored before the lease ends"
                 );
             }
 
@@ -5435,8 +5781,10 @@ mod tests {
 
                 // No free build slot, then a free one.
                 let f = Fixture::new(|_| {}).with_blob(&blank_png(300, 300), "png", "image/png");
-                let held: Vec<_> =
-                    std::iter::from_fn(|| VARIANT_BUILDS.try_acquire().ok()).collect();
+                let held: Vec<_> = std::iter::from_fn(|| {
+                    buzz_media::variant_build::VARIANT_BUILDS.try_acquire().ok()
+                })
+                .collect();
                 assert!(!held.is_empty(), "fixture must hold a build slot");
                 all_thumbs(&f, "busy", StatusCode::NOT_FOUND);
                 assert_read(&f, "busy", "emoji.webp", StatusCode::SERVICE_UNAVAILABLE);
