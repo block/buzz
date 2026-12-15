@@ -490,7 +490,7 @@ pub(crate) fn narrow_system_discovery(
 /// `metadata_channels` and `list_channels` are the channels whose kind:39000
 /// and member list (kind:39002) the reader may read without reading the
 /// channel (NIP-MA, `Db::group_metadata_channels` and
-/// `Db::member_list_channels`). A filter that reads that kind and names one
+/// `Db::member_list_grants`). A filter that reads that kind and names one
 /// routes that channel's live events too; the fan-out gate then lets through
 /// only that kind.
 pub(crate) fn filter_live_scope(
@@ -761,20 +761,20 @@ mod tests {
 
         // The list grants follow the same rule, each bound to its list.
         let list_id = vec![7u8; 32];
-        let grant =
-            |channel: Uuid, id: Option<&Vec<u8>>| buzz_db::membership_authority::ListGrant {
-                channel,
-                list_id: id.cloned(),
-            };
-        let cached_lists = [grant(cached_only, None), grant(revoked, Some(&list_id))];
+        let grant = |channel: Uuid, id: &Vec<u8>| buzz_db::membership_authority::ListGrant {
+            channel,
+            list_id: id.clone(),
+            as_authority: false,
+        };
+        let cached_lists = [grant(cached_only, &list_id), grant(revoked, &list_id)];
         let access = buzz_db::channel_members::NamedAccess {
-            list_grants: vec![grant(created, Some(&list_id))],
+            list_grants: vec![grant(created, &list_id)],
             ..Default::default()
         };
         let found = NamedOnlyChannels::from_access(&access, &named);
         assert_eq!(
             found.grants().lists_with(&cached_lists),
-            vec![grant(cached_only, None), grant(created, Some(&list_id))]
+            vec![grant(cached_only, &list_id), grant(created, &list_id)]
         );
     }
 

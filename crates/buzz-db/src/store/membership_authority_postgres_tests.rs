@@ -864,7 +864,7 @@ mod authority_list {
     /// is not among them, a writer is never among them, and a key the list
     /// names again has no removal left.
     /// Mutation: stop recording the list in `write_membership`, or match any
-    /// recorded list in `keys_removed_by_member_list`, or let a writer through
+    /// recorded list in `member_list_readers`, or let a writer through
     /// → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
@@ -908,17 +908,23 @@ mod authority_list {
                 .map(|k| hex::decode(k).expect("hex key"))
                 .collect();
             let (f, id, channel) = (&f, list.id, sealed.channel);
+            let tags = list.tags.clone();
             async move {
-                let mut found: Vec<String> =
-                    f.db.keys_removed_by_member_list(
-                        Scope::Channel(f.community, channel),
-                        id.as_bytes(),
-                        &keys,
-                    )
+                // The readers that are not named by the list are the keys it
+                // removed.
+                let named: Vec<String> = tags
+                    .iter()
+                    .filter(|tag| tag.kind().to_string() == "p")
+                    .filter_map(|tag| tag.content().map(str::to_owned))
+                    .collect();
+                let mut found: Vec<String> = f
+                    .db
+                    .member_list_readers(Scope::Channel(f.community, channel), id.as_bytes(), &keys)
                     .await
                     .expect("lookup")
                     .into_iter()
                     .map(hex::encode)
+                    .filter(|key| !named.contains(key))
                     .collect();
                 found.sort();
                 found
@@ -952,8 +958,8 @@ mod authority_list {
         );
         assert_eq!(
             removed_by(&second, &all).await,
-            sorted(&[&early]),
-            "the record stays with its list; readers ask only about the current one"
+            Vec::<String>::new(),
+            "a replaced list is no longer kept, and has no readers"
         );
 
         // Named again, a key is a member and nobody's removal.
@@ -1005,6 +1011,7 @@ mod authority_list {
                         .map(|grant| grant.channel)
                         .collect();
                 channels.sort();
+                channels.dedup();
                 channels
             }
         };
@@ -1113,7 +1120,8 @@ mod authority_list {
             grants(&member).await,
             vec![ListGrant {
                 channel: plain.channel,
-                list_id: Some(removing),
+                list_id: removing.clone(),
+                as_authority: false,
             }],
             "a removed reader's grant is bound to the list that removed it"
         );
@@ -1135,13 +1143,19 @@ mod authority_list {
             lookup.channels.iter().all(|c| c.id != plain.channel),
             "a grant is no readable channel"
         );
-        assert_eq!(
-            grants(&plain.authority).await,
-            vec![ListGrant {
-                channel: plain.channel,
-                list_id: None,
-            }],
-            "the authority's grant is the current list"
+        // The authority's grants are each of the channel's kept lists, by id,
+        // held as its authority; the list that removed the member is one.
+        let authority_grants = grants(&plain.authority).await;
+        assert!(
+            !authority_grants.is_empty()
+                && authority_grants
+                    .iter()
+                    .all(|g| g.channel == plain.channel && g.as_authority),
+            "{authority_grants:?}"
+        );
+        assert!(
+            authority_grants.iter().any(|g| g.list_id == removing),
+            "the authority reads the list that removed the member"
         );
         assert!(set(&writer).await.is_empty(), "a writer");
         assert!(set(&early).await.is_empty(), "removed by an earlier list");

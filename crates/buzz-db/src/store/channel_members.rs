@@ -2106,10 +2106,11 @@ pub async fn get_member_channel_ids(
         .implicit)
 }
 
-/// A row of the member read's one statement: `(channel, type, kind, list id)`,
-/// kind 0 a membership (with its type), 1 a metadata grant, 2 a member-list
-/// grant (with the list it covers).
-type MemberReadRow = (Uuid, Option<String>, i16, Option<Vec<u8>>);
+/// A row of the member read's one statement: `(channel, type, kind, list id,
+/// as authority)`, kind 0 a membership (with its type), 1 a metadata grant, 2 a
+/// member-list grant (with the list it covers and whether it is held as the
+/// channel's authority).
+type MemberReadRow = (Uuid, Option<String>, i16, Option<Vec<u8>>, Option<bool>);
 
 /// Every channel where the pubkey is an active member with read authority (not
 /// a writer), split by type, and the channels whose kind:39000 it may read
@@ -2139,16 +2140,16 @@ pub async fn get_member_channels_read_at(
     // covers, if it covers one).
     // scope-lint: manual: every arm pins community_id = $1 (the grant SQL does)
     let sql = format!(
-        "SELECT c.id, c.channel_type::text, 0::int2, NULL::bytea FROM channels c \
+        "SELECT c.id, c.channel_type::text, 0::int2, NULL::bytea, NULL::bool FROM channels c \
          WHERE c.community_id = $1 AND c.deleted_at IS NULL \
            AND c.id = ANY(ARRAY( \
              SELECT cm.channel_id FROM channel_members cm \
              WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL \
                AND cm.role::text <> 'writer')) \
          UNION ALL \
-         SELECT g.id, NULL, 1::int2, NULL FROM ({GROUP_METADATA_CHANNELS_SQL}) g \
+         SELECT g.id, NULL, 1::int2, NULL, NULL FROM ({GROUP_METADATA_CHANNELS_SQL}) g \
          UNION ALL \
-         SELECT g.id, NULL, 2::int2, g.list_id FROM ({MEMBER_LIST_GRANTS_SQL}) g"
+         SELECT g.id, NULL, 2::int2, g.list_id, g.as_authority FROM ({MEMBER_LIST_GRANTS_SQL}) g"
     );
     let rows: Vec<MemberReadRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(community_id.as_uuid())
@@ -2158,12 +2159,13 @@ pub async fn get_member_channels_read_at(
     let mut members = Vec::new();
     let mut metadata_grants = Vec::new();
     let mut list_grants = Vec::new();
-    for (id, channel_type, kind, list_id) in rows {
+    for (id, channel_type, kind, list_id, as_authority) in rows {
         match (kind, channel_type) {
             (0, Some(channel_type)) => members.push((id, channel_type)),
             (2, _) => list_grants.push(crate::membership_authority::ListGrant {
                 channel: id,
-                list_id,
+                list_id: list_id.unwrap_or_default(),
+                as_authority: as_authority.unwrap_or_default(),
             }),
             _ => metadata_grants.push(id),
         }
@@ -2347,6 +2349,7 @@ async fn named_access(
                 .push(crate::membership_authority::ListGrant {
                     channel: id,
                     list_id: row.try_get("list_id")?,
+                    as_authority: row.try_get("as_authority")?,
                 }),
             _ => access.channels.push(ReadableNamedOnlyChannel {
                 id,
@@ -2386,7 +2389,7 @@ fn named_only_channels_sql(with_named: bool, with_grants: bool) -> String {
     let channels = format!(
         r#"
         SELECT arms.id AS channel_id, arms.channel_type, bool_or(arms.opt_in) AS opt_in,
-               0::int2 AS kind, NULL::bytea AS list_id
+               0::int2 AS kind, NULL::bytea AS list_id, NULL::bool AS as_authority
         FROM (
           SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
           FROM channels c
@@ -2413,10 +2416,10 @@ fn named_only_channels_sql(with_named: bool, with_grants: bool) -> String {
     // (`get_member_channels_read_at`), limited to `$3`.
     format!(
         "{channels} UNION ALL \
-         SELECT g.id, NULL::text, NULL::bool, 1::int2, NULL::bytea \
+         SELECT g.id, NULL::text, NULL::bool, 1::int2, NULL::bytea, NULL::bool \
            FROM ({GROUP_METADATA_CHANNELS_SQL}) g WHERE g.id = ANY($3) \
          UNION ALL \
-         SELECT g.id, NULL::text, NULL::bool, 2::int2, g.list_id \
+         SELECT g.id, NULL::text, NULL::bool, 2::int2, g.list_id, g.as_authority \
            FROM ({MEMBER_LIST_GRANTS_SQL}) g WHERE g.id = ANY($3)"
     )
 }

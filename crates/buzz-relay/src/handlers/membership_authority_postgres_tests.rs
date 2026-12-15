@@ -782,8 +782,8 @@ async fn store_member_list(
     list.id
 }
 
-/// No deletion removes the current member list of a channel with an
-/// authority, though the sender may delete the event in any other channel:
+/// No deletion removes a member list the channel keeps for its authority,
+/// though the sender may delete the event in any other channel:
 /// not a kind:5 naming its id, not a kind:5 naming its coordinate, not a
 /// kind:9005. The sender here owns the channel and signed the list, so only
 /// the rule can refuse it. The same three deletions of the same list in an
@@ -835,9 +835,23 @@ async fn a_sealed_channels_member_list_cannot_be_deleted() {
         );
         for attempt in 0..3 {
             // A fresh live list each time: an accepted deletion removes it.
-            let list = store_member_list(&on, &tenant, channel, &owner)
+            let stored = store_member_list(&on, &tenant, channel, &owner).await;
+            if sealed_channel {
+                // What accepting the list leaves behind: the channel keeps it.
+                sqlx::query(
+                    "INSERT INTO membership_authority_lists (community_id, channel_id, list_id, seq, created_at, members) \
+                     SELECT $1, $2, $3, COALESCE(MAX(seq), 0) + 1, now(), '{}' \
+                     FROM membership_authority_lists WHERE community_id = $1 AND channel_id = $2 \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(tenant.community().as_uuid())
+                .bind(channel)
+                .bind(stored.as_bytes().as_slice())
+                .execute(on.db.pool())
                 .await
-                .to_hex();
+                .expect("keep the list");
+            }
+            let list = stored.to_hex();
             let (kind, tags): (u16, Vec<Vec<&str>>) = match attempt {
                 0 => (5, vec![vec!["e", &list]]),
                 1 => (5, vec![vec!["a", &coordinate]]),
