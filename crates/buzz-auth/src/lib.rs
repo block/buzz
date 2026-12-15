@@ -76,7 +76,11 @@ pub use rate_limit::{ip_rate_limit_key, rate_limit_key, LimitType, RateLimitResu
 pub use scope::{parse_scopes, Scope};
 
 pub use nip_fi::{
-    command_replay_key, validate_nip_fi_config, ActorClass, AssertionKeySet, AssertionPolicyId,
+    build_delegated_virtual_assertion_event, build_delegated_virtual_assertion_event_with_auth_tag,
+    build_self_virtual_assertion_event, command_replay_key, default_delegation_conditions,
+    encode_virtual_assertion_header, encode_virtual_assertion_payload, is_virtual_issuer,
+    validate_nip_fi_config, verify_virtual_issuer_event, verify_virtual_issuer_event_at,
+    virtual_issuer_audience, virtual_issuer_id, ActorClass, AssertionKeySet, AssertionPolicyId,
     BindRefusal, CanonicalCapabilities, ClaimOutcome, ClientSubjectPosture, CommandClaim,
     CommandError, CommandIssuerPolicy, CommandPolicyError, CommandReplayGuard, CommandResult,
     CommandVerifier, CommunityBinding, CommunityBindingError, ConfidentialAssertion,
@@ -87,8 +91,11 @@ pub use nip_fi::{
     LoadDeniesError, NipFiDenyMap, NipFiMode, NipFiStartupError, ProductionJwksSource,
     ProvisionBindingError, ProvisionBindingPolicy, RevalidationDependencies, SubjectClass,
     SubjectClassContract, TokenClass, TransportContractId, VerifiedAssertion, VerifierError,
-    VerifyAssertion, CLIENT_ATTACHED_HEADER, COMMAND_JWT_TYP, MAX_COMMAND_AGE_SECONDS,
-    NOSTR_OWNER_PUBKEY_CLAIM, NOSTR_PUBKEY_CLAIM, OAUTH_CLIENT_ID_CLAIM,
+    VerifyAssertion, VirtualAssertionBuildError, VirtualIssuerPolicy, VirtualIssuerPolicyError,
+    CLIENT_ATTACHED_HEADER, COMMAND_JWT_TYP, DEFAULT_VIRTUAL_MAX_ASSERTION_AGE_SECONDS,
+    DEFAULT_VIRTUAL_SKEW_SECONDS, MAX_COMMAND_AGE_SECONDS, MAX_VIRTUAL_EVENT_BYTES,
+    NOSTR_OWNER_PUBKEY_CLAIM, NOSTR_PUBKEY_CLAIM, OAUTH_CLIENT_ID_CLAIM, VIRTUAL_ISSUER_EVENT_KIND,
+    VIRTUAL_ISSUER_PREFIX, VIRTUAL_ISSUER_SCHEME,
 };
 
 #[cfg(any(test, feature = "test-utils"))]
