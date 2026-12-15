@@ -436,6 +436,10 @@ fcheck fi-deferred   DeferredTrustCurrent  snapshot
 fcheck fi-self-ok    NoSelf
 fcheck fi-agent-ok   NoAgent
 fcheck fi-removal    NoRemoval
+fcheck fi-after-expiry NoExecutionAfterExpiry
+fcheck fi-regrant-ok   NoRegrant
+fcheck fi-regrant      DeferredTrustCurrent  regrant
+fcheck fi-permissions  MembershipIndependent permissions
 
 echo
 if [ "$failures" -ne 0 ]; then
