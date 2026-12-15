@@ -615,113 +615,6 @@ async fn plant_owner(state: &AppState, tenant: &TenantContext, channel: Uuid, ow
     .expect("plant owner");
 }
 
-/// Put user, remove user, join and leave on a channel with an authority are
-/// refused, whatever the flag says, for an author who passes the membership
-/// gate (a planted owner) and for one who does not, and write nothing. The
-/// same commands on an ordinary channel still work. A private channel keeps
-/// its own refusal for a join request.
-/// Mutation: drop the authority check from `ingest_event_in_mode` → RED.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn membership_commands_are_refused_on_a_sealed_channel() {
-    let on = with_flag(&state().await, true);
-    let off = with_flag(&on, false);
-    let tenant = community(&on, "authority-membership").await;
-    let creator = Keys::generate();
-    let owner = Keys::generate();
-    let person = Keys::generate().public_key().to_hex();
-    let sealed_text = "restricted: membership in this channel is set by its membership authority";
-
-    for channel_type in ["stream", "forum", "group"] {
-        let authority = Keys::generate().public_key().to_hex();
-        let (channel, created) = try_create(
-            &on,
-            &tenant,
-            &creator,
-            &[
-                &["channel_type", channel_type],
-                &["visibility", "open"],
-                &["membership_authority", &authority],
-            ],
-        )
-        .await;
-        created.unwrap_or_else(|error| panic!("{channel_type}: {error}"));
-        plant_owner(&on, &tenant, channel, &owner).await;
-        let h = channel.to_string();
-
-        for state in [&on, &off] {
-            for author in [&owner, &creator] {
-                for (kind, tags) in [
-                    (9000, vec![vec!["h", &h], vec!["p", &person]]),
-                    (9001, vec![vec!["h", &h], vec!["p", &person]]),
-                    (9021, vec![vec!["h", &h]]),
-                    (9022, vec![vec!["h", &h]]),
-                ] {
-                    let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
-                    let result = try_publish(state, &tenant, author, kind, &tags).await;
-                    // The creator is not a member: for kinds that need one
-                    // the gate answers first, and either way nothing is
-                    // written. The planted owner reaches the authority rule.
-                    if std::ptr::eq(author, &owner) || kind == 9021 {
-                        refused_with(result, sealed_text);
-                    } else {
-                        assert!(result.is_err(), "{channel_type} {kind}: {result:?}");
-                    }
-                }
-            }
-        }
-        assert_eq!(
-            member_rows(&on, &tenant, channel).await,
-            1,
-            "{channel_type}"
-        );
-    }
-
-    // A private channel with an authority still takes no join request, and
-    // keeps refusing everything else to its planted owner.
-    let authority = Keys::generate().public_key().to_hex();
-    let (private, created) = try_create(
-        &on,
-        &tenant,
-        &creator,
-        &[
-            &["visibility", "private"],
-            &["membership_authority", &authority],
-        ],
-    )
-    .await;
-    created.expect("private sealed channel");
-    // A fresh key: the relay caches who belongs where, per person.
-    let private_owner = Keys::generate();
-    plant_owner(&on, &tenant, private, &private_owner).await;
-    let h = private.to_string();
-    refused_with(
-        try_publish(
-            &on,
-            &tenant,
-            &private_owner,
-            9000,
-            &[&["h", &h], &["p", &person]],
-        )
-        .await,
-        sealed_text,
-    );
-    refused_with(
-        try_publish(&on, &tenant, &private_owner, 9021, &[&["h", &h]]).await,
-        "restricted: channel is private",
-    );
-    assert_eq!(member_rows(&on, &tenant, private).await, 1);
-
-    // The control: an ordinary channel adds its member.
-    let (ordinary, created) = try_create(&on, &tenant, &creator, &[&["visibility", "open"]]).await;
-    created.expect("ordinary channel");
-    let h = ordinary.to_string();
-    try_publish(&on, &tenant, &creator, 9000, &[&["h", &h], &["p", &person]])
-        .await
-        .expect("an ordinary channel adds a member");
-    assert_eq!(member_rows(&on, &tenant, ordinary).await, 2);
-}
-
 /// Every member row of `channel`: who, in what role, and whether removed.
 async fn roster_rows(
     state: &AppState,
@@ -740,9 +633,10 @@ async fn roster_rows(
 }
 
 /// An agent's NIP-OA owner who is only a member can't remove the agent that
-/// holds the owner role of a channel with an authority: not by a kind:9001,
-/// nor by either removal write, and it is not promoted in the agent's place.
-/// No row changes and no kind:39002 is written.
+/// holds the owner role of a channel with an authority by either removal
+/// write, and it is not promoted in the agent's place. No row changes and no
+/// kind:39002 is written. (Its kind:9001 is a request, which the membership
+/// request tests cover.)
 /// Mutation: drop the authority check from `remove_member_on` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -780,10 +674,6 @@ async fn an_agents_owner_cannot_remove_it_from_a_sealed_channel() {
     let h = channel.to_string();
     let target = agent.public_key().to_hex();
     let tags: &[&[&str]] = &[&["h", &h], &["p", &target]];
-    refused_with(
-        try_publish(&on, &tenant, &human, 9001, tags).await,
-        buzz_core::membership_authority::MEMBERSHIP_SET_BY_AUTHORITY,
-    );
 
     let channel_scope = buzz_db::Scope::Channel(tenant.community(), channel);
     let removal = EventBuilder::new(Kind::Custom(9001), "")

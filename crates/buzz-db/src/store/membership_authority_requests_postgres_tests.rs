@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use super::membership_authority_lists_postgres_tests::{key, now, Fixture, Sealed};
 use crate::event::DeletionTarget;
+use crate::membership_authority_requests::{RequestVerdict, RequestWrite};
 use crate::Scope;
 use chrono::DateTime;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
+use uuid::Uuid;
 
 impl Fixture {
     /// A kind:`kind` request by `requester` in the channel, stored with its
@@ -206,4 +208,117 @@ async fn a_withdrawal_waits_for_the_membership_lock() {
         .expect("the withdrawal then goes through");
     assert!(!f.live(&request).await);
     assert_eq!(f.rows(&sealed).await, 0);
+}
+
+/// A request is stored with its row in one transaction, or not at all: a
+/// refusal, a request that changes nothing, a capped key, an archived
+/// channel and a channel with no authority each leave no event and no row,
+/// and a resend of a pending request is answered pending, not stored again.
+/// The row's bound is the current list's seq.
+/// Mutation: commit instead of rolling back on the refused arm, drop the
+/// `after_seq` read, or the archived check → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_request_is_stored_with_its_row_or_not_at_all() {
+    let f = Fixture::new().await;
+    let sealed = f.sealed().await;
+    let a = key();
+    f.accept(&sealed, now() - 100, &[(&a, "owner")]).await;
+    f.accept(&sealed, now() - 99, &[(&a, "owner")]).await;
+    let scope = || Scope::Channel(f.community, sealed.channel);
+    let requester = Keys::generate();
+    let request = |kind: u16, by: &Keys| {
+        EventBuilder::new(Kind::Custom(kind), "")
+            .tags([
+                Tag::parse(["h", &sealed.channel.to_string()]).expect("h tag"),
+                // Makes each request its own event within one second.
+                Tag::parse(["x", &Uuid::new_v4().to_string()]).expect("x tag"),
+            ])
+            .sign_with_keys(by)
+            .expect("sign request")
+    };
+    let stored = |event: &Event| {
+        let pool = f.pool.clone();
+        let (community, id) = (f.community.as_uuid(), event.id.as_bytes().to_vec());
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM events WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community)
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+                == 1
+        }
+    };
+    let ok = |_: &crate::membership_authority_requests::LockedChannel| Ok(RequestVerdict::Store);
+
+    let first = request(9021, &requester);
+    let write = f.db.store_membership_request(scope(), &first, 2, ok).await;
+    assert!(matches!(write, Ok(RequestWrite::Stored(_))), "{write:?}");
+    let bound: i64 = sqlx::query_scalar(
+        "SELECT after_seq FROM membership_authority_requests WHERE request_id = $1",
+    )
+    .bind(first.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("row");
+    assert_eq!(bound, 2, "bounded by the list current when it was stored");
+    let again = f.db.store_membership_request(scope(), &first, 2, ok).await;
+    // A resend of a request that is still pending is told so.
+    assert!(matches!(again, Ok(RequestWrite::Pending(_))), "{again:?}");
+    assert_eq!(f.rows(&sealed).await, 1);
+
+    let refused = request(9000, &requester);
+    let write =
+        f.db.store_membership_request(scope(), &refused, 2, |_| Err("no".into()))
+            .await;
+    assert!(
+        matches!(&write, Ok(RequestWrite::Refused(r)) if r == "no"),
+        "{write:?}"
+    );
+    let nothing = request(9022, &requester);
+    let write =
+        f.db.store_membership_request(scope(), &nothing, 2, |_| Ok(RequestVerdict::NoOp))
+            .await;
+    assert!(matches!(write, Ok(RequestWrite::NoOp)), "{write:?}");
+    let second = request(9000, &requester);
+    let write = f.db.store_membership_request(scope(), &second, 2, ok).await;
+    assert!(matches!(write, Ok(RequestWrite::Stored(_))), "{write:?}");
+    let capped = request(9001, &requester);
+    let write = f.db.store_membership_request(scope(), &capped, 2, ok).await;
+    assert!(matches!(write, Ok(RequestWrite::Capped)), "{write:?}");
+    for (event, kept) in [
+        (&first, true),
+        (&second, true),
+        (&refused, false),
+        (&nothing, false),
+        (&capped, false),
+    ] {
+        assert_eq!(stored(event).await, kept, "kind {}", event.kind.as_u16());
+    }
+    assert_eq!(f.rows(&sealed).await, 2);
+
+    sqlx::query("UPDATE channels SET archived_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(sealed.channel)
+        .execute(&f.pool)
+        .await
+        .expect("archive");
+    let late = request(9021, &Keys::generate());
+    let write = f.db.store_membership_request(scope(), &late, 2, ok).await;
+    assert!(matches!(write, Ok(RequestWrite::Archived)), "{write:?}");
+    assert!(!stored(&late).await);
+
+    let elsewhere = Uuid::new_v4();
+    let event = request(9021, &Keys::generate());
+    let write =
+        f.db.store_membership_request(Scope::Channel(f.community, elsewhere), &event, 2, ok)
+            .await;
+    assert!(
+        matches!(write, Ok(RequestWrite::NotAuthorityChannel)),
+        "{write:?}"
+    );
+    assert!(!stored(&event).await);
 }

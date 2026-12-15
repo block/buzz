@@ -48,6 +48,32 @@ macro_rules! account_memberships {
     };
 }
 
+/// The predicate, over an `authored` row aliased `$alias`, that selects the
+/// events `purge_content` deletes: its kinds (`$4` is [`CONTENT`]), and a
+/// kind:9000 or 9001 that is a NIP-MA membership request, meaning its id is in
+/// `membership_authority_request_events`, which a withdrawal, a takedown and the
+/// erasure of the request's own row leave in place. Those two kinds are not content kinds
+/// (they stay in [`NOT_DELETED`], since they can be stored outside NIP-MA, as
+/// channel commands), so only the request rows select them. The content
+/// stage, its excluded-kind report and profile cleanup's rerun all use exactly
+/// this text, so the three cannot disagree about a request.
+macro_rules! content_selected {
+    ($alias:literal) => {
+        concat!(
+            "(",
+            $alias,
+            ".kind=ANY($4) OR (",
+            $alias,
+            ".kind IN (9000,9001) AND EXISTS (SELECT 1 FROM membership_authority_request_events request \
+             WHERE request.community_id=",
+            $alias,
+            ".community_id AND request.request_id=",
+            $alias,
+            ".id)))"
+        )
+    };
+}
+
 /// SQL list of the personal-state kinds `purge_account` deletes.
 macro_rules! account_personal_kinds {
     () => {
@@ -124,7 +150,10 @@ pub const RETAINED: &[i32] = &[30617, 30618, 40100];
 
 /// Kinds users can publish and the relay stores, but no stage deletes yet.
 /// They survive deletion and do not block it. Moving one into a stage is a
-/// product decision; listing it here keeps that gap visible.
+/// product decision; listing it here keeps that gap visible. The one
+/// exception is a kind:9000 or 9001 that is a NIP-MA membership request:
+/// `purge_content` removes it through its `membership_authority_request_events`
+/// row ([`content_selected!`]), and any other 9000 or 9001 stays.
 pub const NOT_DELETED: &[i32] = &[
     // Repository governance and NIP-34 patches, pull requests, issues, statuses.
     9060, 9061, 9062, 1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633,
