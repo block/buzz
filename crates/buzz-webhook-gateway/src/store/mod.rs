@@ -497,14 +497,14 @@ pub trait Store: OutboxStore + Send + Sync {
         after: Option<Uuid>,
         limit: usize,
     ) -> Result<Vec<OwnedIntegration>, StoreError>;
-    /// Remove an individually owned configuration and its secrets. A matching
-    /// previous deletion also succeeds so the caller can retry safely.
+    /// Permanently purge a community. Returns false on a conflicting host/operation pair.
+    async fn delete_community(&self, host: &str, operation: Uuid) -> Result<bool, StoreError>;
+    /// Remove an individually owned configuration, its secrets and delivery history.
     async fn delete_owned_integration(
         &self,
         id: Uuid,
         community: &str,
         owner: nostr::PublicKey,
-        now: DateTime<Utc>,
     ) -> Result<bool, StoreError>;
     /// An integration and its verifying secrets read from one snapshot, so a
     /// concurrent write cannot pair one revision with another's secrets.

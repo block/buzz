@@ -22,7 +22,6 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use chrono::{DateTime, Utc};
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 use nostr::{
     nips::nip98::{verify_auth_header, HttpMethod},
@@ -127,7 +126,7 @@ struct CreateIntegration {
     group_key_action: Option<GroupKeyAction>,
 }
 
-fn request_origin(uri: &Uri, headers: &HeaderMap) -> Option<String> {
+pub(super) fn request_origin(uri: &Uri, headers: &HeaderMap) -> Option<String> {
     let authority = uri.authority().map(|a| a.as_str());
     let mut hosts = headers.get_all(header::HOST).iter();
     let host = hosts.next().map(|h| h.to_str()).transpose().ok()?;
@@ -142,7 +141,7 @@ fn request_origin(uri: &Uri, headers: &HeaderMap) -> Option<String> {
     ))
 }
 
-fn user_proof(
+pub(super) fn user_proof(
     headers: &HeaderMap,
     url: &Url,
     method: HttpMethod,
@@ -200,7 +199,6 @@ struct UserRequest<'a> {
     management: &'a UserManagement,
     community: &'a str,
     owner: PublicKey,
-    now: DateTime<Utc>,
     timestamp: Timestamp,
 }
 
@@ -234,7 +232,6 @@ async fn authorize<'a>(
             management,
             community,
             owner: proof.pubkey,
-            now,
             timestamp,
         }),
         Ok(false) => Err(Reject::ProofReused),
@@ -384,7 +381,7 @@ async fn delete(
     };
     match state
         .store
-        .delete_owned_integration(id, request.community, recorded, request.now)
+        .delete_owned_integration(id, request.community, recorded)
         .await
     {
         Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),

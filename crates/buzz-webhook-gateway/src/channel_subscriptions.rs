@@ -183,6 +183,37 @@ impl ChannelSubscriptions {
         }
     }
 
+    /// Dropping a session aborts its relay watch and frees its cached rules.
+    pub(crate) async fn evict(&self, host: &str) {
+        self.sessions
+            .lock()
+            .await
+            .retain(|key, _| key.community != host);
+    }
+
+    /// Retire watches opened on other replicas or by an already claimed delivery.
+    /// Only check hosts with live sessions and release the mutex before doing I/O.
+    pub async fn evict_deleted(
+        &self,
+        store: &crate::postgres::PostgresStore,
+    ) -> Result<(), crate::store::StoreError> {
+        let hosts: Vec<_> = self
+            .sessions
+            .lock()
+            .await
+            .keys()
+            .map(|k| k.community.clone())
+            .collect();
+        if !hosts.is_empty() {
+            let deleted = store.deleted_hosts(&hosts).await?;
+            self.sessions
+                .lock()
+                .await
+                .retain(|key, _| !deleted.contains(&key.community));
+        }
+        Ok(())
+    }
+
     /// Override the scheme used in signed relay addresses.
     pub fn with_auth_scheme(mut self, scheme: Option<RelayScheme>) -> Self {
         self.auth_scheme = scheme;
@@ -803,6 +834,40 @@ mod tests {
             .filter
             .matches(&input, &BUDGET)
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn eviction_drops_only_the_deleted_communitys_watches() {
+        let keys = Keys::generate();
+        let agent = keys.public_key();
+        let subscriptions = ChannelSubscriptions::new(
+            RelayScheme::Https,
+            Arc::new(crate::signer::GatewayKeySigner::new(keys)),
+        );
+        for host in ["gone.example.org", "stay.example.org"] {
+            let (_, rules) = watch::channel(None);
+            let (activity, _) = watch::channel(Instant::now());
+            subscriptions.sessions.lock().await.insert(
+                SessionKey {
+                    community: host.into(),
+                    agent,
+                    remote: false,
+                },
+                Session {
+                    rules,
+                    task: tokio::spawn(std::future::pending()),
+                    activity,
+                    identity: Arc::new(()),
+                },
+            );
+        }
+        subscriptions.evict("gone.example.org").await;
+        let sessions = subscriptions.sessions.lock().await;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions.keys().next().unwrap().community,
+            "stay.example.org"
+        );
     }
 
     #[tokio::test]

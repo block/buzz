@@ -27,6 +27,46 @@ Omitting an expression or sending `null` clears it. Caller-selected delivery
 requires `channel_expr`. Other settings, including `provider`, `community_host`,
 `delivery_mode`, and `group_key_action`, are rejected in this request.
 
+## Delete a community from the gateway
+
+After the relay stops serving the community, the deletion job can call
+`POST /v1/communities/delete` on the **private listener**. Wait for a successful
+response before purging the relay. An already dispatched request cannot be recalled.
+Use the exact lower-case relay host stored on the integrations, including when
+providers deliver to a shared public host. Call once per host if the relay uses aliases.
+
+Apply the gateway migrations and upgrade **all** replicas before enabling this
+route. Older versions do not check the deletion record. Set
+`BUZZ_WEBHOOK_DELETION_AUTHORITY` to a JSON object such as
+`{"origin":"https://jobs.example.org","pubkey":"<job public key in hex>"}`.
+Use a dedicated Nostr key pair for the job. Its private key can authorize deletion
+of any community on this gateway. Keep it with the job. Without this setting the
+route is absent. Restrict access to the private port and preserve the configured
+Host through TLS termination. The default Helm Service exposes only port 8080.
+
+Sign the full HTTPS URL, POST method and exact body bytes with NIP-98. Send the
+proof in `Authorization` and a JSON body of at most 1 KiB.
+
+```json
+{
+  "community_host": "gone.example.org",
+  "operation_id": "ac524d65-5186-45de-b0bd-d631886e54a3"
+}
+```
+
+The first call and retries return HTTP 200 with `{"deleted":true}`, even for an
+empty community. Retry a timeout or 503 with the **same non-nil operation UUID**
+and a fresh proof. Reused proofs return 401. Reusing either the host or the
+operation ID with a different counterpart returns 409.
+
+One transaction removes integrations, encrypted secrets, agent bindings, operation
+history, deliveries, messages and their groups. The permanent host and operation
+ID prevent new registrations and make retries safe. The handling replica drops
+its subscription watches immediately. Other replicas check for deleted hosts
+during the five-minute retention sweep. Subscription artifacts live on the relay
+and are removed by its own deletion process. Gateway-wide proof IDs expire on
+their usual five-minute schedule.
+
 ## Configure an individually owned integration
 
 Enable direct user management by setting `BUZZ_WEBHOOK_MANAGEMENT_ORIGINS` to a JSON
@@ -68,7 +108,7 @@ configuration exceeds that limit. Pass the `next` UUID as `?after=…` on the ne
 request and include it in the signed URL. Both listing and deletion verify current ownership with the relay.
 To delete one, sign an empty-body
 `POST /v1/integrations/{id}/delete`. The gateway removes the configuration and
-its verification secrets and returns `{"deleted":true}`. A repeat delete returns
+its verification secrets and gateway delivery history, then returns `{"deleted":true}`. A repeat delete returns
 `404`. Previously published messages and relay agent profiles are retained.
 
 ```json

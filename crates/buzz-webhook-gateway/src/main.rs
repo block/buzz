@@ -61,23 +61,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     store
         .reap_expired(chrono::Utc::now(), c.retention_days)
         .await?;
-    let reaper_store = Arc::clone(&store);
-    let retention_days = c.retention_days;
-    let reaper = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            if reaper_store
-                .reap_expired(chrono::Utc::now(), retention_days)
-                .await
-                .is_err()
-            {
-                buzz_webhook_gateway::metrics::record_reaper_failure();
-                tracing::warn!("webhook gateway retention reaper failed");
-            }
-        }
-    });
     let retry_max_age = chrono::Duration::seconds(c.retry_max_age_seconds);
     let remote =
         c.signer_url
@@ -98,9 +81,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ChannelSubscriptions::new(c.relay_scheme, Arc::clone(&signer))
             .with_auth_scheme(c.relay_auth_scheme),
     );
+    let reaper_subscriptions = Arc::clone(&subscriptions);
+    let reaper_store = Arc::clone(&store);
+    let retention_days = c.retention_days;
+    let reaper = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if reaper_subscriptions
+                .evict_deleted(&reaper_store)
+                .await
+                .is_err()
+            {
+                buzz_webhook_gateway::metrics::record_reaper_failure();
+                tracing::warn!("webhook gateway subscription cleanup failed");
+            }
+            if reaper_store
+                .reap_expired(chrono::Utc::now(), retention_days)
+                .await
+                .is_err()
+            {
+                buzz_webhook_gateway::metrics::record_reaper_failure();
+                tracing::warn!("webhook gateway retention reaper failed");
+            }
+        }
+    });
     let fanout = Fanout::new(
         Arc::clone(&store) as Arc<dyn Store>,
-        subscriptions,
+        Arc::clone(&subscriptions),
         c.forward_concurrency,
         retry_max_age,
     );
@@ -144,7 +153,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         provider_hosts: Arc::new(c.provider_hosts),
     };
     let public = router(state.clone());
-    let private = private_router(state, metrics_handle);
+    let private = private_router(
+        state,
+        metrics_handle,
+        c.deletion_authority.map(|auth| (auth, subscriptions)),
+    );
     let public_listener = tokio::net::TcpListener::bind(c.listen_addr).await?;
     let private_listener = tokio::net::TcpListener::bind(c.private_addr).await?;
     let (public_done, wait_for_public) = tokio::sync::oneshot::channel();
