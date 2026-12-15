@@ -28,6 +28,7 @@ CREATE TABLE scheduled_sends (
     admitted_at_nanos INTEGER CHECK (admitted_at_nanos IS NULL OR (admitted_at_nanos >= 0 AND admitted_at_nanos < 1000000000)),
     owner BYTEA CHECK (owner IS NULL OR length(owner) = 32),
     owner_provenance TEXT NOT NULL DEFAULT 'none' CHECK (owner_provenance IN ('none', 'nip_fi', 'nip_oa')),
+    virtual_grant_generation BIGINT,
     ended_at BIGINT,
     status_id BYTEA CHECK (status_id IS NULL OR length(status_id) = 32),
     status_created_at BIGINT,

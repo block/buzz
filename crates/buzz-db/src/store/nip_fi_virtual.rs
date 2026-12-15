@@ -1,0 +1,541 @@
+//! Community-managed NIP-FI grants and the operator-controlled switch.
+
+use buzz_datastore_tracing::datastore_span;
+use sqlx::{PgConnection, Row};
+
+use crate::observability::{acquire_writer, WriterOperation};
+use crate::{begin_community_write_transaction, Db, DbError, Result, Scope};
+
+const ISSUER_PREFIX: &str = "urn:buzz:nip-fi:allowlist:https://";
+
+/// A grant retired by a committed list change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetiredGrant {
+    /// The virtual issuer of the affected community.
+    pub issuer: String,
+    /// The removed signer or delegating owner.
+    pub pubkey: [u8; 32],
+    /// Only sockets admitted under this generation may be closed.
+    pub generation: i64,
+}
+
+/// The committed operator switch and any grants it retired.
+pub struct AllowlistSwitch {
+    /// The new value of the switch.
+    pub enabled: bool,
+    /// Grants retired by this operation.
+    pub retired: Vec<RetiredGrant>,
+}
+
+/// A scoped roster administrator's signed command outcome.
+pub enum NipFiAllowlistMutation {
+    /// The command was consumed and any requested change committed.
+    Applied {
+        /// A removed grant, if the key was active.
+        retired: Option<RetiredGrant>,
+    },
+    /// The actor does not have community roster authority.
+    Denied,
+    /// The operator switch is off.
+    Disabled,
+    /// This command event was previously consumed.
+    Replayed,
+    /// The signed command fell outside its freshness window.
+    Expired,
+}
+
+fn key_bytes(key: Vec<u8>) -> Result<[u8; 32]> {
+    key.try_into()
+        .map_err(|_| DbError::InvalidData("virtual grant key must be 32 bytes".into()))
+}
+
+async fn next_generation(conn: &mut PgConnection) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT nextval('nip_fi_virtual_grant_generation')")
+            .fetch_one(conn)
+            .await?,
+    )
+}
+
+// An inactive entry has a null generation. Lock the grant row itself, so a
+// scheduler transaction serializes with removal and disablement on that row.
+async fn grant_generation(
+    conn: &mut PgConnection,
+    issuer: &str,
+    pubkey: &[u8; 32],
+) -> Result<Option<i64>> {
+    let Some(host) = issuer.strip_prefix(ISSUER_PREFIX) else {
+        return Ok(None);
+    };
+    sqlx::query_scalar(
+        "SELECT g.generation FROM nip_fi_virtual_grants g
+         WHERE g.community_id = (SELECT id FROM communities WHERE host = $1
+             AND archived_at IS NULL AND deleted_at IS NULL AND deletion_state = 'active')
+           AND g.pubkey = $2 AND g.generation IS NOT NULL FOR SHARE",
+    )
+    .bind(host)
+    .bind(pubkey.as_slice())
+    .fetch_optional(conn)
+    .await
+    .map_err(Into::into)
+}
+
+/// Compare the captured generation and hold the row lock until the caller's
+/// transaction commits. Used by both deferred acceptance and release.
+pub async fn virtual_grant_is_current(
+    conn: &mut PgConnection,
+    issuer: &str,
+    pubkey: &[u8; 32],
+    generation: i64,
+) -> Result<bool> {
+    Ok(grant_generation(conn, issuer, pubkey).await? == Some(generation))
+}
+
+impl Db {
+    /// Check the current generation of a virtual signer or delegating owner.
+    #[datastore_span(name = "nip_fi_virtual_grant", system = "postgresql")]
+    pub async fn nip_fi_virtual_grant(
+        &self,
+        issuer: &str,
+        pubkey: &[u8; 32],
+    ) -> Result<Option<i64>> {
+        let mut conn = acquire_writer(&self.pool, WriterOperation::Authorization).await?;
+        grant_generation(&mut conn, issuer, pubkey).await
+    }
+
+    /// Check a live session's captured grant.
+    pub async fn nip_fi_virtual_grant_current(
+        &self,
+        issuer: &str,
+        pubkey: &[u8; 32],
+        generation: i64,
+    ) -> Result<bool> {
+        Ok(self.nip_fi_virtual_grant(issuer, pubkey).await? == Some(generation))
+    }
+
+    /// List active keys in the serving community for assertion verification.
+    pub async fn nip_fi_virtual_keys(&self, scope: Scope) -> Result<Vec<[u8; 32]>> {
+        let community_id = *scope.home_key()?.as_uuid();
+        let mut conn = acquire_writer(&self.pool, WriterOperation::Authorization).await?;
+        let keys: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT g.pubkey FROM nip_fi_virtual_grants g
+             JOIN communities c ON c.id = g.community_id
+             WHERE g.community_id = $1 AND g.generation IS NOT NULL
+               AND c.archived_at IS NULL AND c.deleted_at IS NULL AND c.deletion_state = 'active'
+             ORDER BY g.pubkey",
+        )
+        .bind(community_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        keys.into_iter().map(key_bytes).collect()
+    }
+
+    /// Snapshot of the active grants for the local socket close scan.
+    pub async fn nip_fi_virtual_grants(&self) -> Result<Vec<(String, [u8; 32], i64)>> {
+        let mut conn = acquire_writer(&self.pool, WriterOperation::Authorization).await?;
+        // scope-lint: fleet: the pod reconciles virtual sockets across every serving community.
+        let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT c.host, g.pubkey, g.generation FROM nip_fi_virtual_grants g
+             JOIN communities c ON c.id = g.community_id
+             WHERE g.generation IS NOT NULL AND c.archived_at IS NULL
+               AND c.deleted_at IS NULL AND c.deletion_state = 'active'",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        rows.into_iter()
+            .map(|(host, pubkey, generation)| {
+                Ok((
+                    format!("{ISSUER_PREFIX}{host}"),
+                    key_bytes(pubkey)?,
+                    generation,
+                ))
+            })
+            .collect()
+    }
+
+    /// Read the switch only for the caller's exact community/host pair.
+    pub async fn nip_fi_allowlist_enabled(
+        &self,
+        scope: Scope,
+        expected_host: &str,
+    ) -> Result<Option<bool>> {
+        let community_id = *scope.home_key()?.as_uuid();
+        let mut conn = acquire_writer(&self.pool, WriterOperation::Authorization).await?;
+        Ok(sqlx::query_scalar(concat!(
+            "SELECT nip_fi_allowlist_enabled FROM communities WHERE id = $1 AND host = $2 AND ",
+            "archived_at IS NULL AND deleted_at IS NULL AND deletion_state = 'active'",
+        ))
+        .bind(community_id)
+        .bind(expected_host)
+        .fetch_optional(&mut *conn)
+        .await?)
+    }
+
+    /// Update the operator switch, preserving entries and retiring their
+    /// active generations on disable. Re-enable allocates a fresh generation.
+    pub async fn set_nip_fi_allowlist_enabled(
+        &self,
+        scope: Scope,
+        expected_host: &str,
+        enabled: bool,
+    ) -> Result<Option<AllowlistSwitch>> {
+        let community = scope.home_key()?;
+        let community_id = *community.as_uuid();
+        let mut tx = begin_community_write_transaction(
+            &self.pool,
+            community,
+            WriterOperation::Authorization,
+        )
+        .await?;
+        let Some(row) = sqlx::query(
+            "SELECT nip_fi_allowlist_enabled FROM communities
+             WHERE id = $1 AND host = $2
+               AND archived_at IS NULL AND deleted_at IS NULL AND deletion_state = 'active'
+             FOR NO KEY UPDATE",
+        )
+        .bind(community_id)
+        .bind(expected_host)
+        .fetch_optional(tx.conn())
+        .await?
+        else {
+            return Ok(None);
+        };
+        let previous: bool = row.try_get("nip_fi_allowlist_enabled")?;
+        if previous == enabled {
+            return Ok(Some(AllowlistSwitch {
+                enabled,
+                retired: Vec::new(),
+            }));
+        }
+        let mut retired = Vec::new();
+        let generation = if enabled {
+            Some(next_generation(tx.conn()).await?)
+        } else {
+            let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+                "SELECT pubkey, generation FROM nip_fi_virtual_grants
+                 WHERE community_id = $1 AND generation IS NOT NULL FOR UPDATE",
+            )
+            .bind(community_id)
+            .fetch_all(tx.conn())
+            .await?;
+            let issuer = format!("{ISSUER_PREFIX}{expected_host}");
+            for (key, generation) in rows {
+                retired.push(RetiredGrant {
+                    issuer: issuer.clone(),
+                    pubkey: key_bytes(key)?,
+                    generation,
+                });
+            }
+            None
+        };
+
+        sqlx::query("UPDATE nip_fi_virtual_grants SET generation = $2 WHERE community_id = $1")
+            .bind(community_id)
+            .bind(generation)
+            .execute(tx.conn())
+            .await?;
+        sqlx::query("UPDATE communities SET nip_fi_allowlist_enabled = $2 WHERE id = $1")
+            .bind(community_id)
+            .bind(enabled)
+            .execute(tx.conn())
+            .await?;
+        tx.commit().await?;
+        Ok(Some(AllowlistSwitch { enabled, retired }))
+    }
+
+    /// Read the list and switch from one snapshot, only for an owner or admin.
+    pub async fn read_nip_fi_allowlist(
+        &self,
+        scope: Scope,
+        actor: &[u8; 32],
+    ) -> Result<Option<(bool, Vec<[u8; 32]>)>> {
+        let community_id = *scope.home_key()?.as_uuid();
+        let mut conn = acquire_writer(&self.pool, WriterOperation::Authorization).await?;
+        let row: Option<(bool, Vec<Vec<u8>>)> = sqlx::query_as(
+            "SELECT nip_fi_allowlist_enabled,
+                ARRAY(SELECT pubkey FROM nip_fi_virtual_grants WHERE community_id = $1 ORDER BY pubkey)
+             FROM communities WHERE id = $1
+               AND archived_at IS NULL AND deleted_at IS NULL AND deletion_state = 'active'
+               AND EXISTS (SELECT 1 FROM relay_members WHERE community_id = $1
+                           AND pubkey = $2 AND role IN ('owner', 'admin'))",
+        )
+        .bind(community_id)
+        .bind(hex::encode(actor))
+        .fetch_optional(&mut *conn).await?;
+        row.map(|(enabled, keys)| {
+            Ok((
+                enabled,
+                keys.into_iter().map(key_bytes).collect::<Result<_>>()?,
+            ))
+        })
+        .transpose()
+    }
+
+    /// Consume a signed command and edit one community's list atomically.
+    /// The community row serializes switches and edits. A row lock on the
+    /// actor's membership keeps the roster decision current through commit.
+    pub async fn mutate_nip_fi_allowlist(
+        &self,
+        scope: Scope,
+        actor: &[u8; 32],
+        target: &[u8; 32],
+        event_id: &[u8; 32],
+        event_time_secs: u64,
+        add: bool,
+    ) -> Result<NipFiAllowlistMutation> {
+        let community = scope.home_key()?;
+        let community_id = *community.as_uuid();
+        let mut tx = begin_community_write_transaction(
+            &self.pool,
+            community,
+            WriterOperation::Authorization,
+        )
+        .await?;
+        let row: Option<(String, bool)> = sqlx::query_as(
+            "SELECT host, nip_fi_allowlist_enabled FROM communities
+             WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL AND deletion_state = 'active'
+             FOR NO KEY UPDATE",
+        )
+        .bind(community_id)
+        .fetch_optional(tx.conn()).await?;
+        let Some((host, enabled)) = row else {
+            return Ok(NipFiAllowlistMutation::Denied);
+        };
+        let role: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM relay_members WHERE community_id = $1 AND pubkey = $2
+             AND role IN ('owner', 'admin') FOR SHARE",
+        )
+        .bind(community_id)
+        .bind(hex::encode(actor))
+        .fetch_optional(tx.conn())
+        .await?;
+        if role.is_none() {
+            return Ok(NipFiAllowlistMutation::Denied);
+        }
+        if !enabled {
+            return Ok(NipFiAllowlistMutation::Disabled);
+        }
+
+        // Recheck freshness after locking, so a command delayed past the
+        // replay horizon cannot mutate the list. Keep its receipt through the
+        // end of the signed command's validity window.
+        let now: i64 =
+            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+                .fetch_one(tx.conn())
+                .await?;
+        let Ok(event_time) = i64::try_from(event_time_secs) else {
+            return Ok(NipFiAllowlistMutation::Expired);
+        };
+        if now.abs_diff(event_time) > 120 {
+            return Ok(NipFiAllowlistMutation::Expired);
+        }
+        sqlx::query(
+            "DELETE FROM nip_fi_virtual_replays WHERE community_id = $1 AND expires_at < $2",
+        )
+        .bind(community_id)
+        .bind(now)
+        .execute(tx.conn())
+        .await?;
+        let receipt = sqlx::query(
+            "INSERT INTO nip_fi_virtual_replays (community_id, event_id, expires_at)
+             VALUES ($1, $2, $3) ON CONFLICT (community_id, event_id) DO NOTHING",
+        )
+        .bind(community_id)
+        .bind(event_id.as_slice())
+        .bind(event_time + 120)
+        .execute(tx.conn())
+        .await?;
+        if receipt.rows_affected() == 0 {
+            return Ok(NipFiAllowlistMutation::Replayed);
+        }
+
+        let retired = if add {
+            let generation = next_generation(tx.conn()).await?;
+            sqlx::query(
+                "INSERT INTO nip_fi_virtual_grants (community_id, pubkey, generation)
+                 VALUES ($1, $2, $3) ON CONFLICT (community_id, pubkey) DO NOTHING",
+            )
+            .bind(community_id)
+            .bind(target.as_slice())
+            .bind(generation)
+            .execute(tx.conn())
+            .await?;
+            None
+        } else {
+            let generation: Option<i64> = sqlx::query_scalar(
+                "DELETE FROM nip_fi_virtual_grants WHERE community_id = $1 AND pubkey = $2
+                 RETURNING generation",
+            )
+            .bind(community_id)
+            .bind(target.as_slice())
+            .fetch_optional(tx.conn())
+            .await?;
+            generation.map(|generation| RetiredGrant {
+                issuer: format!("{ISSUER_PREFIX}{host}"),
+                pubkey: *target,
+                generation,
+            })
+        };
+        tx.commit().await?;
+        Ok(NipFiAllowlistMutation::Applied { retired })
+    }
+}
+
+#[cfg(test)]
+mod postgres_tests {
+    use super::*;
+    use chrono::Utc;
+    use nostr::Keys;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn switch_and_roster_authority_fence_each_retired_generation() {
+        use crate::CreateCommunityWithOwnerResult::Created;
+        use NipFiAllowlistMutation::*;
+
+        let db = Db::from_pool(
+            sqlx::PgPool::connect(&crate::test_support::database_url())
+                .await
+                .unwrap(),
+        );
+        let owner = Keys::generate().public_key();
+        let outsider = Keys::generate().public_key();
+        let listed = Keys::generate().public_key();
+        let host = format!("fi-{}.example.org", Uuid::new_v4());
+        let issuer = format!("{ISSUER_PREFIX}{host}");
+        let result = db
+            .create_community_with_owner(Scope::Fleet, &host, &owner.to_hex(), &Keys::generate())
+            .await
+            .unwrap();
+        let Created(community) = result.outcome else {
+            panic!("new community should be created");
+        };
+        let scope = Scope::Home(community.id);
+        let now = Utc::now().timestamp() as u64;
+        let apply = |actor, id, add| {
+            db.mutate_nip_fi_allowlist(scope.clone(), actor, listed.as_bytes(), id, now, add)
+        };
+
+        assert_eq!(
+            db.nip_fi_allowlist_enabled(scope.clone(), &host)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert!(matches!(
+            apply(owner.as_bytes(), &[1; 32], true).await.unwrap(),
+            Disabled
+        ));
+        assert!(db
+            .set_nip_fi_allowlist_enabled(scope.clone(), "other.example.org", true)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            db.set_nip_fi_allowlist_enabled(scope.clone(), &host, true)
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        assert!(matches!(
+            apply(outsider.as_bytes(), &[2; 32], true).await.unwrap(),
+            Denied
+        ));
+        assert!(matches!(
+            apply(owner.as_bytes(), &[1; 32], true).await.unwrap(),
+            Applied { retired: None }
+        ));
+        let first = db
+            .nip_fi_virtual_grant(&issuer, listed.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let disabled = db
+            .set_nip_fi_allowlist_enabled(scope.clone(), &host, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            disabled.retired,
+            vec![RetiredGrant {
+                issuer: issuer.clone(),
+                pubkey: listed.to_bytes(),
+                generation: first,
+            }]
+        );
+        assert_eq!(
+            db.nip_fi_virtual_grant(&issuer, listed.as_bytes())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.read_nip_fi_allowlist(scope.clone(), owner.as_bytes())
+                .await
+                .unwrap(),
+            Some((false, vec![listed.to_bytes()]))
+        );
+        assert!(db
+            .read_nip_fi_allowlist(scope.clone(), outsider.as_bytes())
+            .await
+            .unwrap()
+            .is_none());
+
+        db.set_nip_fi_allowlist_enabled(scope.clone(), &host, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = db
+            .nip_fi_virtual_grant(&issuer, listed.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(second > first);
+        assert!(!db
+            .nip_fi_virtual_grant_current(&issuer, listed.as_bytes(), first)
+            .await
+            .unwrap());
+
+        let Applied {
+            retired: Some(removed),
+        } = apply(owner.as_bytes(), &[3; 32], false).await.unwrap()
+        else {
+            panic!("removal must retire the active grant");
+        };
+        assert_eq!(removed.generation, second);
+        assert!(matches!(
+            apply(owner.as_bytes(), &[1; 32], true).await.unwrap(),
+            Replayed
+        ));
+        assert_eq!(
+            db.nip_fi_virtual_grant(&issuer, listed.as_bytes())
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            apply(owner.as_bytes(), &[4; 32], true).await.unwrap(),
+            Applied { retired: None }
+        ));
+        let third = db
+            .nip_fi_virtual_grant(&issuer, listed.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(third > second);
+        let mut conn = db.pool.acquire().await.unwrap();
+        assert!(
+            !virtual_grant_is_current(&mut conn, &issuer, listed.as_bytes(), second)
+                .await
+                .unwrap()
+        );
+        assert!(
+            virtual_grant_is_current(&mut conn, &issuer, listed.as_bytes(), third)
+                .await
+                .unwrap()
+        );
+    }
+}

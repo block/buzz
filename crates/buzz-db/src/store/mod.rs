@@ -41,6 +41,7 @@ pub mod git_visibility;
 pub mod nip_fi_binding;
 /// Operator-global NIP-FI command replay seen-set and durable disconnect store.
 pub mod nip_fi_disconnect;
+pub mod nip_fi_virtual;
 /// Recent-first passes for newest-first `events` page reads.
 pub(crate) mod recent_pass;
 /// In-transaction parent checks for channel, user and relay-member references.

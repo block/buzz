@@ -1596,6 +1596,8 @@ mod postgres_tests {
             "search_index_generations",
             "nip_fi_command_replays",
             "nip_fi_disconnects",
+            "nip_fi_virtual_grants",
+            "nip_fi_virtual_replays",
             "outbox",
             "scheduled_sends",
             "reactions",
