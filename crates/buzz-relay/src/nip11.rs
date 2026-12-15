@@ -576,6 +576,11 @@ pub(crate) async fn nip11_document(
                 max_intents: MAX_INTENTS,
                 eligible_kinds: ELIGIBLE_KINDS,
             });
+            // An addition to version 2 is named here, only where `buzz_v1`
+            // is served (`docs/buzz-v1-activity.md`).
+            info.supported_extensions
+                .get_or_insert_with(Vec::new)
+                .push("buzz-v1-thread-follow".to_owned());
         }
         if state.config.membership_snapshot_enabled {
             info.membership_snapshot = Some(serde_json::json!({
