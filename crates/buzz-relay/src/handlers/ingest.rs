@@ -701,7 +701,10 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         | KIND_FORUM_POST
         | KIND_FORUM_VOTE
         | KIND_FORUM_COMMENT => Ok(Scope::MessagesWrite),
-        KIND_NIP29_PUT_USER | KIND_NIP29_REMOVE_USER | KIND_NIP29_DELETE_GROUP
+        KIND_NIP29_PUT_USER
+        | KIND_NIP29_REMOVE_USER
+        | KIND_NIP29_DELETE_GROUP
+        | buzz_core::kind::KIND_NIP29_REQUEST_DECISION
         | KIND_SOLO_MEMBER_ROLE => {
             Ok(Scope::AdminChannels)
         }
@@ -986,6 +989,7 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
             | KIND_NIP29_DELETE_EVENT
             | KIND_NIP29_DELETE_GROUP
             | KIND_NIP29_LEAVE_REQUEST
+            | buzz_core::kind::KIND_NIP29_REQUEST_DECISION
             | KIND_SOLO_MEMBER_ROLE
             // Huddle lifecycle events + guidelines
             | KIND_HUDDLE_STARTED
@@ -3576,6 +3580,15 @@ async fn ingest_event_in_mode(
 
     if is_global_only_kind(kind_u32) {
         channel_id = None;
+    }
+
+    // The relay admits the authority's decision (kind:9023) like the other
+    // channel commands but has no handler for it yet: refuse it, so none is
+    // stored as a plain event.
+    if kind_u32 == buzz_core::kind::KIND_NIP29_REQUEST_DECISION {
+        return Err(IngestError::Rejected(
+            super::membership_authority::DECISIONS_NOT_ACCEPTED.into(),
+        ));
     }
 
     if requires_h_channel_scope(kind_u32) && channel_id.is_none() {
