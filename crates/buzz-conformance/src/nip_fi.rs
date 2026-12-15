@@ -329,8 +329,10 @@ impl FiStep {
 }
 
 /// A decision a scenario requires, declared by the scenario and never by
-/// the emitter. `community` narrows it to one community; for `execute`,
-/// the community of the session that enqueued the work.
+/// the emitter. `community` narrows it to one community and `transport` to
+/// one transport; for `live`, `enqueue` and `execute`, both are those of the
+/// admission the use rides on. Each requirement needs its own observation:
+/// one decision never satisfies two of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expect {
     /// Action kind, as [`FiAction::kind`] names it.
@@ -339,6 +341,8 @@ pub struct Expect {
     pub verdict: Option<FiVerdict>,
     /// Required community, if any.
     pub community: Option<OpaqueId>,
+    /// Required transport, if any.
+    pub transport: Option<FiTransport>,
 }
 
 impl Expect {
@@ -348,6 +352,46 @@ impl Expect {
             kind,
             verdict: Some(verdict),
             community: Some(OpaqueId(community.to_string())),
+            transport: None,
+        }
+    }
+
+    /// Narrow the requirement to decisions on `transport`.
+    pub fn on(self, transport: FiTransport) -> Self {
+        Self {
+            transport: Some(transport),
+            ..self
+        }
+    }
+
+    fn matches(&self, o: &Seen<'_>) -> bool {
+        self.kind == o.kind
+            && (self.verdict.is_none() || self.verdict == o.verdict)
+            && self.community.as_ref().is_none_or(|c| c == o.community)
+            && (self.transport.is_none() || self.transport == o.transport)
+    }
+}
+
+/// One recorded decision, as [`Expect`] matches it.
+struct Seen<'a> {
+    kind: &'static str,
+    verdict: Option<FiVerdict>,
+    community: &'a OpaqueId,
+    transport: Option<FiTransport>,
+}
+
+impl<'a> Seen<'a> {
+    fn at(
+        kind: &'static str,
+        verdict: Option<FiVerdict>,
+        community: &'a OpaqueId,
+        transport: Option<FiTransport>,
+    ) -> Self {
+        Self {
+            kind,
+            verdict,
+            community,
+            transport,
         }
     }
 }
@@ -355,6 +399,7 @@ impl Expect {
 struct Session<'a> {
     community: &'a OpaqueId,
     principal: &'a ActorLabel,
+    transport: FiTransport,
     deadline: u64,
     fenced: bool,
 }
@@ -372,7 +417,7 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
     let mut sessions: BTreeMap<&OpaqueId, Session<'_>> = BTreeMap::new();
     // work -> the session that enqueued it.
     let mut work: BTreeMap<&OpaqueId, &OpaqueId> = BTreeMap::new();
-    let mut seen: BTreeSet<(&'static str, Option<FiVerdict>, &OpaqueId)> = BTreeSet::new();
+    let mut seen: Vec<Seen<'_>> = Vec::new();
     // Verified sessions still owing a terminal admission -> their community.
     let mut pending: BTreeMap<&OpaqueId, &OpaqueId> = BTreeMap::new();
     // (community, agent) -> recorded owner.
@@ -395,7 +440,7 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                 operator,
                 verdict,
             } => {
-                seen.insert((kind, Some(*verdict), community));
+                seen.push(Seen::at(kind, Some(*verdict), community, None));
                 if *verdict == FiVerdict::Deny {
                     continue;
                 }
@@ -407,7 +452,7 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                 operator,
                 verdict,
             } => {
-                seen.insert((kind, Some(*verdict), community));
+                seen.push(Seen::at(kind, Some(*verdict), community, None));
                 if *verdict == FiVerdict::Deny {
                     continue;
                 }
@@ -426,7 +471,7 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                 command,
                 verdict,
             } => {
-                seen.insert((kind, Some(*verdict), community));
+                seen.push(Seen::at(kind, Some(*verdict), community, None));
                 if *verdict == FiVerdict::Deny {
                     continue;
                 }
@@ -446,7 +491,7 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                 command,
                 verdict,
             } => {
-                seen.insert((kind, Some(*verdict), community));
+                seen.push(Seen::at(kind, Some(*verdict), community, None));
                 if *verdict == FiVerdict::Deny {
                     continue;
                 }
@@ -480,10 +525,12 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                         s.fenced = true;
                     }
                 }
-                seen.insert((kind, None, community));
+                seen.push(Seen::at(kind, None, community, None));
             }
             FiAction::Verified {
-                session, community, ..
+                session,
+                transport,
+                community,
             } => {
                 if sessions.contains_key(session) || pending.insert(session, community).is_some() {
                     return Err(illegal(
@@ -491,10 +538,11 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                         "session verified twice or after admission".into(),
                     ));
                 }
-                seen.insert((kind, None, community));
+                seen.push(Seen::at(kind, None, community, Some(*transport)));
             }
             FiAction::Admit {
                 session,
+                transport,
                 community,
                 aud,
                 signer,
@@ -502,7 +550,6 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                 evidence,
                 deadline,
                 verdict,
-                ..
             } => {
                 if sessions.contains_key(session) {
                     return Err(illegal(i, "session admitted twice".into()));
@@ -513,7 +560,7 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                         "admission decided for another community than it was verified in".into(),
                     ));
                 }
-                seen.insert((kind, Some(*verdict), community));
+                seen.push(Seen::at(kind, Some(*verdict), community, Some(*transport)));
                 if *verdict == FiVerdict::Deny {
                     continue;
                 }
@@ -572,6 +619,7 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                     Session {
                         community,
                         principal,
+                        transport: *transport,
                         deadline: *deadline,
                         fenced: false,
                     },
@@ -595,7 +643,12 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                     }
                     continue;
                 };
-                seen.insert((kind, Some(*verdict), s.community));
+                seen.push(Seen::at(
+                    kind,
+                    Some(*verdict),
+                    s.community,
+                    Some(s.transport),
+                ));
                 match (use_kind, queued) {
                     (FiUse::Enqueue, None) => {
                         return Err(illegal(i, "enqueue names no work".into()))
@@ -640,7 +693,12 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                     }
                     continue;
                 };
-                seen.insert((kind, Some(*verdict), s.community));
+                seen.push(Seen::at(
+                    kind,
+                    Some(*verdict),
+                    s.community,
+                    Some(s.transport),
+                ));
                 if *verdict == FiVerdict::Deny {
                     continue;
                 }
@@ -664,17 +722,41 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
             session.0
         )));
     }
-    for e in required {
-        let found = seen.iter().any(|(k, v, c)| {
-            *k == e.kind
-                && (e.verdict.is_none() || *v == e.verdict)
-                && e.community.as_ref().is_none_or(|ec| ec == *c)
-        });
-        if !found {
-            return Err(breach(&format!("required decision {e:?} never appeared")));
+    // Match requirements to distinct observations (Kuhn's augmenting paths),
+    // so one decision never covers two requirements, even with wildcards.
+    let mut owner_of: Vec<Option<usize>> = vec![None; seen.len()];
+    for (ei, e) in required.iter().enumerate() {
+        let mut visited = vec![false; seen.len()];
+        if !augment(ei, required, &seen, &mut owner_of, &mut visited) {
+            let n = required.iter().filter(|r| *r == e).count();
+            return Err(breach(&format!(
+                "required decision {e:?} never appeared ({n} required, too few distinct observations)"
+            )));
         }
     }
     Ok(())
+}
+
+/// Find requirement `ei` an observation, re-seating earlier requirements
+/// along an augmenting path when every match is taken.
+fn augment(
+    ei: usize,
+    required: &[Expect],
+    seen: &[Seen<'_>],
+    owner_of: &mut [Option<usize>],
+    visited: &mut [bool],
+) -> bool {
+    for (oi, o) in seen.iter().enumerate() {
+        if visited[oi] || !required[ei].matches(o) {
+            continue;
+        }
+        visited[oi] = true;
+        if owner_of[oi].is_none_or(|prev| augment(prev, required, seen, owner_of, visited)) {
+            owner_of[oi] = Some(ei);
+            return true;
+        }
+    }
+    false
 }
 
 /// The session's principal is listed now and its admission is unfenced.

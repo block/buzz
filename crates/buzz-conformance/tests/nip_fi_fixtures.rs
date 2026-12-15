@@ -174,9 +174,13 @@ fn agent(session: &'static str, community: &'static str) -> Adm {
 }
 
 fn admit(a: Adm, verdict: FiVerdict) -> FiStep {
+    admit_on(a, FiTransport::Ws, verdict)
+}
+
+fn admit_on(a: Adm, transport: FiTransport, verdict: FiVerdict) -> FiStep {
     FiStep::new(FiAction::Admit {
         session: id(a.session),
-        transport: FiTransport::Ws,
+        transport,
         community: id(a.community),
         aud: id(a.aud),
         signer: key(a.signer),
@@ -196,9 +200,13 @@ fn owner_link(community: &str, agent: &str, owner: &str) -> FiStep {
 }
 
 fn verified(session: &str, community: &str) -> FiStep {
+    verified_on(session, FiTransport::Ws, community)
+}
+
+fn verified_on(session: &str, transport: FiTransport, community: &str) -> FiStep {
     FiStep::new(FiAction::Verified {
         session: id(session),
-        transport: FiTransport::Ws,
+        transport,
         community: id(community),
     })
 }
@@ -678,6 +686,29 @@ fn fault_enable_only() -> Vec<FiStep> {
 
 // ---- Fixture round-trip ------------------------------------------------
 
+/// One denial in B, decided before A's admission.
+fn single_denial() -> Vec<FiStep> {
+    trace![
+        policy(A, &[P]),
+        admit(client("s2", B), Deny),
+        admit(client("s1", A), Allow),
+    ]
+}
+
+/// Every decision is over HTTP: A is verified, admitted, used live and
+/// releases queued work; B is refused.
+fn http_only() -> Vec<FiStep> {
+    trace![
+        policy(A, &[P]),
+        verified_on("s1", FiTransport::Http, A),
+        admit_on(client("s1", A), FiTransport::Http, Allow),
+        admit_on(client("s2", B), FiTransport::Http, Deny),
+        live("s1", 1, FiAccess::Allowed, Allow),
+        enqueue("s1", "w1", 2, Allow),
+        execute("w1", 3, FiAccess::Allowed, Allow),
+    ]
+}
+
 fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -978,6 +1009,65 @@ fn a_missing_required_decision_is_a_coverage_breach() {
         matches!(got, Err(TransitionError::CoverageBreach { .. })),
         "{got:?}"
     );
+}
+
+fn coverage_breach(got: Result<(), TransitionError>) {
+    assert!(
+        matches!(&got, Err(TransitionError::CoverageBreach { detail }) if detail.contains("never appeared")),
+        "{got:?}"
+    );
+}
+
+/// Two requirements need two decisions: one denial never covers both.
+#[test]
+fn one_decision_never_satisfies_two_requirements() {
+    let trace = committed("nip_fi_single_denial.jsonl", &single_denial());
+    let deny_b = Expect::at("admit", Deny, B);
+    coverage_breach(check_fi_trace(&trace, &[deny_b.clone(), deny_b.clone()]));
+    // Control: cross_community denies in B twice (s2, s3) and passes.
+    check_fi_trace(&cross_community(), &[deny_b.clone(), deny_b.clone()]).unwrap();
+    // A wildcard listed first must not take the only denial in B when
+    // A's admission can cover it instead.
+    let any_admit = Expect {
+        verdict: None,
+        community: None,
+        ..deny_b.clone()
+    };
+    check_fi_trace(&trace, &[any_admit.clone(), deny_b.clone()]).unwrap();
+    coverage_breach(check_fi_trace(
+        &trace,
+        &[any_admit.clone(), any_admit, deny_b],
+    ));
+}
+
+/// A requirement on WS is not met by the same decision over HTTP, for an
+/// admission or for a use riding on one.
+#[test]
+fn an_http_decision_never_masks_a_missing_ws_one() {
+    let trace = committed("nip_fi_http_only.jsonl", &http_only());
+    let verified = Expect {
+        verdict: None,
+        ..Expect::at("verified", Allow, A)
+    };
+    let all = [
+        verified,
+        Expect::at("admit", Deny, B),
+        Expect::at("live", Allow, A),
+        Expect::at("enqueue", Allow, A),
+        Expect::at("execute", Allow, A),
+    ];
+    for e in all {
+        coverage_breach(check_fi_trace(&trace, &[e.clone().on(FiTransport::Ws)]));
+        // Control: the HTTP requirement, and an unscoped one, pass.
+        check_fi_trace(&trace, &[e.clone().on(FiTransport::Http)]).unwrap();
+        check_fi_trace(&trace, &[e]).unwrap();
+    }
+    // Control: the same denial over WS meets the WS requirement.
+    check_fi_trace(
+        &cross_community(),
+        &[Expect::at("admit", Deny, B).on(FiTransport::Ws)],
+    )
+    .unwrap();
 }
 
 /// Verifier success alone is not an admission: the session owes a terminal
