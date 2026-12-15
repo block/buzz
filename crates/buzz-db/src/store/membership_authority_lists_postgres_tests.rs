@@ -76,12 +76,29 @@ impl Fixture {
     }
 
     pub(super) async fn sealed(&self) -> Sealed {
-        self.sealed_as(Uuid::new_v4(), Keys::generate()).await
+        let authority = Keys::generate();
+        self.channel_of(Some(authority.clone()), authority).await
     }
 
     /// A channel with the given id that names `authority`: the same id and
     /// authority can exist in two communities.
     pub(super) async fn sealed_as(&self, channel: Uuid, authority: Keys) -> Sealed {
+        self.channel_in(channel, Some(authority.clone()), authority)
+            .await
+    }
+
+    /// A channel with no membership authority, as one the relay decides
+    /// membership of. Its `authority` is a key that has no part in it.
+    pub(super) async fn ordinary(&self) -> Sealed {
+        self.channel_of(None, Keys::generate()).await
+    }
+
+    async fn channel_of(&self, named: Option<Keys>, authority: Keys) -> Sealed {
+        self.channel_in(Uuid::new_v4(), named, authority).await
+    }
+
+    async fn channel_in(&self, channel: Uuid, named: Option<Keys>, authority: Keys) -> Sealed {
+        let named_key = named.map(|keys| keys.public_key().to_bytes());
         let creator = Keys::generate();
         let creator_bytes = creator.public_key().to_bytes().to_vec();
         let event = EventBuilder::new(Kind::Custom(9007), "")
@@ -107,7 +124,7 @@ impl Fixture {
                     admin_adds: false,
                     handle: None,
                     mentionable: false,
-                    membership_authority: Some(&authority.public_key().to_bytes()),
+                    membership_authority: named_key.as_ref().map(<[u8; 32]>::as_slice),
                     members: &[],
                 },
                 &event,
@@ -166,7 +183,12 @@ impl Fixture {
         event: &Event,
     ) -> crate::Result<AuthorityListWrite> {
         self.db
-            .apply_authority_list(Scope::Channel(self.community, sealed.channel), event, now())
+            .apply_authority_list(
+                Scope::Channel(self.community, sealed.channel),
+                event,
+                now(),
+                crate::membership_authority::test_policy(),
+            )
             .await
     }
 
@@ -318,8 +340,8 @@ async fn a_refused_handoff_is_not_recorded_and_leaves_requests_pending() {
 /// taken down: an older one is refused, a resend is a duplicate, a newer one
 /// applies. The kept lists hold that position, so it survives even if the
 /// taken-down event's row is later purged outright.
-/// Mutation: read the head from the kind:39002 events alone in `held_head`
-/// (skip `newest_list`) → RED once the row is purged.
+/// Mutation: read the head from the kind:39002 events alone in `newest_member_list`
+/// (skip the kept-lists arm) → RED once the row is purged.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn taking_the_current_list_down_keeps_membership_and_ordering() {

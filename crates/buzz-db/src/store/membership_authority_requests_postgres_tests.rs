@@ -575,6 +575,10 @@ async fn a_decision_waits_for_a_list_in_flight_and_sees_it() {
         Keys::generate().public_key().to_bytes().as_slice(),
         chrono::Utc::now(),
         &dropping,
+        &crate::store::membership_authority_lists::ListRecord {
+            removed: &[],
+            handoff: false,
+        },
     )
     .await
     .expect("record the list");
