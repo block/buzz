@@ -73,7 +73,7 @@ const RATE_MSG_MAX: u32 = 20;
 const RATE_EVENT_MAX: u32 = 10;
 const SUB_ID_MAX: usize = 64;
 
-/// Hard session cap: at most this many attempted EVENTs (post-sig-check) per connection.
+/// Hard session cap: at most this many attempted EVENTs (structurally valid, counted before the sig check) per connection.
 // Desktop-code pairing needs seven events per peer at the fifth successful
 // guess (including offer/challenge, proof, payload and completion), plus abort.
 const MAX_EVENTS_PER_CONN: u32 = 8;
@@ -635,7 +635,7 @@ async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<To
     let mut msg_rate = RateWindow::new();
     let mut event_rate = RateWindow::new();
     let mut sub_id: Option<String> = None;
-    // Tightening #1: hard session cap — counts all valid+sig-verified EVENT attempts.
+    // Tightening #1: hard session cap — counts all structurally valid EVENT attempts, before the sig check.
     let mut events_attempted: u32 = 0;
     let deadline = tokio::time::sleep(CONN_TIMEOUT);
     tokio::pin!(deadline);

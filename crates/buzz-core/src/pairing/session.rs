@@ -521,6 +521,20 @@ impl PairingSession {
         }
     }
 
+    /// (Target) Reject the payload event from the source without decrypting it,
+    /// e.g. when its `content` exceeds an application's bound. The session
+    /// advances to [`SessionState::PayloadExchanged`] so the caller can send
+    /// `complete` with `success: false`.
+    pub fn reject_payload(&mut self, event: &Event) -> Result<(), PairingError> {
+        self.check_expired()?;
+        self.expect_state(SessionState::Transferring)?;
+        self.expect_role(Role::Target)?;
+        self.validate_event_from_peer(event)?;
+        self.state = SessionState::PayloadExchanged;
+        self.record_event(event);
+        Ok(())
+    }
+
     /// (Target) Build the `complete` event to publish.
     pub fn send_complete(&mut self) -> Result<Event, PairingError> {
         self.send_complete_with_result(true)
@@ -1499,6 +1513,30 @@ mod tests {
             .expect("real payload must succeed after wrong-type rejection");
         assert_eq!(pt, PayloadType::Nsec);
         assert_eq!(*data, "nsec1test");
+    }
+
+    /// A rejected payload is never decrypted and leads to `complete(false)`.
+    #[test]
+    fn reject_payload_allows_complete_failure() {
+        let (mut source, qr) = PairingSession::new_source("wss://relay.test".into());
+        let (mut target, offer_event) = PairingSession::new_target(&qr).expect("target");
+        let _ = source.handle_offer(&offer_event).expect("offer");
+        let sas_confirm = source.confirm_sas().expect("confirm");
+        let _ = target
+            .handle_sas_confirm(&sas_confirm)
+            .expect("sas-confirm");
+        target.confirm_target_sas().expect("target confirm");
+        let payload = source
+            .send_payload(PayloadType::Nsec, Zeroizing::new("nsec1test".into()))
+            .expect("payload");
+
+        target.reject_payload(&payload).expect("reject payload");
+        assert_eq!(target.state(), SessionState::PayloadExchanged);
+        assert!(target.handle_payload(&payload).is_err());
+
+        let complete = target.send_complete_with_result(false).expect("complete");
+        assert_eq!(target.state(), SessionState::Aborted);
+        assert!(source.handle_complete(&complete).is_err());
     }
 
     /// `complete(success: false)` transitions to Aborted and does NOT
