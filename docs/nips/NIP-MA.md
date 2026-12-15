@@ -264,9 +264,11 @@ refuse any one of them. Each person is checked against the current list;
 earlier people in the same request don't count as added. So a stored
 request's targets are exactly the people it names: every `p` in a
 kind:9000 or kind:9001 is a target, including a kind:9001, which elsewhere
-acts only on its first `p`. A request that would change nothing, such as a
-kind:9021 from someone already on the list, gets the same `OK` it gets in
-any channel and isn't stored. In particular, a
+acts only on its first `p`. A request that would change nothing gets the
+same `OK` it gets in any channel and isn't stored: a kind:9021 from someone
+already on the list, a kind:9000 whose targets are all already listed at
+the role it asks for, or a kind:9001 or kind:9022 whose targets are all
+already off it. In particular, a
 private channel still takes no kind:9021, so the way into a private
 authority channel is a kind:9000 from a member, or the authority adding
 someone on its own. A request that passes is stored, and the relay
@@ -294,7 +296,10 @@ the relay refuses a kind:9005 that targets a pending request. The relay
 keeps a request, and its decision, for as long as it keeps the channel.
 Deleting an account doesn't edit the list either: the deleted key stays on
 it until the authority publishes one without it, and it can't connect in
-the meantime.
+the meantime. Deleting an account does remove that key's requests, pending
+or decided, along with its other events. A decision whose request went this
+way stays: its `p` tags still say who was approved or declined, and a
+reader treats its `request` as deleted.
 
 The authority can also change the list without any request.
 
