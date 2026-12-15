@@ -255,11 +255,19 @@ impl Db {
             .bind(generation)
             .execute(tx.conn())
             .await?;
-        sqlx::query("UPDATE communities SET nip_fi_allowlist_enabled = $2 WHERE id = $1")
-            .bind(community_id)
-            .bind(enabled)
-            .execute(tx.conn())
-            .await?;
+        let updated = sqlx::query(
+            "UPDATE communities SET nip_fi_allowlist_enabled = $2
+             WHERE id = $1 AND host = $3
+               AND archived_at IS NULL AND deleted_at IS NULL AND deletion_state = 'active'",
+        )
+        .bind(community_id)
+        .bind(enabled)
+        .bind(expected_host)
+        .execute(tx.conn())
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Ok(None);
+        }
         tx.commit().await?;
         Ok(Some(AllowlistSwitch { enabled, retired }))
     }
