@@ -828,31 +828,25 @@ impl Config {
         let operator_listener_delivery_urls =
             env.get(&settings::OPERATOR_LISTENERS).map_err(get)?;
         let storage_usage_delivery_url = env.get(&settings::STORAGE_USAGE_URL).map_err(get)?;
-        let opensearch = buzz_search::opensearch::OpenSearchConfig::parse_parts(
-            env.get(&settings::OPENSEARCH_URL).map_err(get)?,
-            env.get(&settings::OPENSEARCH_USERNAME).map_err(get)?,
-            env.get(&settings::OPENSEARCH_PASSWORD).map_err(get)?,
-        )
-        .map_err(ConfigError::InvalidValue)?;
-        let aws_region = match env.get(&settings::AWS_REGION).map_err(get)? {
-            Some(region) if !region.trim().is_empty() => Some(region),
-            _ => env.get(&settings::AWS_DEFAULT_REGION).map_err(get)?,
-        };
-        let opensearch = buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
-            opensearch,
-            env.get(&settings::OPENSEARCH_AWS_SIGV4_SERVICE)
-                .map_err(get)?,
-            env.get(&settings::OPENSEARCH_AWS_REGION).map_err(get)?,
-            aws_region,
-        )
-        .map_err(ConfigError::InvalidValue)?;
-        let opensearch = buzz_search::opensearch::OpenSearchConfig::with_index_settings(
-            opensearch,
-            env.get(&settings::OPENSEARCH_INDEX_SHARDS).map_err(get)?,
-            env.get(&settings::OPENSEARCH_INDEX_REPLICAS).map_err(get)?,
-            env.get(&settings::OPENSEARCH_INDEX_REFRESH_INTERVAL)
-                .map_err(get)?,
-        )
+        let opensearch_settings = [
+            &settings::OPENSEARCH_URL,
+            &settings::OPENSEARCH_USERNAME,
+            &settings::OPENSEARCH_PASSWORD,
+            &settings::AWS_REGION,
+            &settings::AWS_DEFAULT_REGION,
+            &settings::OPENSEARCH_AWS_SIGV4_SERVICE,
+            &settings::OPENSEARCH_AWS_REGION,
+            &settings::OPENSEARCH_INDEX_SHARDS,
+            &settings::OPENSEARCH_INDEX_REPLICAS,
+            &settings::OPENSEARCH_INDEX_REFRESH_INTERVAL,
+        ];
+        let opensearch = buzz_search::opensearch::OpenSearchConfig::from_lookup(|name| {
+            let setting = opensearch_settings
+                .iter()
+                .find(|setting| setting.name == name)
+                .ok_or_else(|| format!("{name} is not declared as a startup setting"))?;
+            env.get(setting)
+        })
         .map_err(ConfigError::InvalidValue)?;
         let search_indexer_workers = env.get(&settings::SEARCH_INDEXER_WORKERS).map_err(get)?;
         let search_indexer_batch_size =
