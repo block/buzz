@@ -442,14 +442,15 @@ channel.
 - **To `none`:** the channel becomes an ordinary channel, starting from the
   handoff list. The relay signs its kind:39002 again, each one newer than
   the handoff list (which can be up to 10 minutes ahead of the relay's
-  clock), and applies requests as it does elsewhere. Pending requests are
-  dropped as if withdrawn: the relay deletes them in the same step. Decided
-  requests and their decisions stay, and everything stored while the channel
-  had an authority keeps that era's read rules, so removed people can still
-  read the handoff list and the decisions that name them. An owner can
-  upgrade the channel again later. A reader pinned to the creator follows a
-  later upgrade the creator signs; any other reader that followed the
-  channel to `none` needs a fresh pin.
+  clock, so an upgrade can be refused until the relay's newest list is no
+  longer in the future), and applies requests as it does elsewhere. Pending
+  requests are dropped as if withdrawn: the relay deletes them in the same
+  step. Decided requests and their decisions stay, readable as before. The
+  handoff list stays readable by anyone it names and anyone the list before
+  it removed, except a `writer`, under the same rules as a current list. An
+  owner can upgrade the channel again later. A reader pinned to the creator
+  follows a later upgrade the creator signs; any other reader that followed
+  the channel to `none` needs a fresh pin.
 
 No owner or admin takes part in a handoff, and none can block or force one.
 
