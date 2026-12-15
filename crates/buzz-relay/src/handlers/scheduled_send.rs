@@ -647,12 +647,20 @@ pub(crate) async fn accept(
                     "error: missing NIP-FI admission instant".into(),
                 ));
             };
+            // Fail closed: a virtual-issuer admission must carry the grant
+            // generation it read, or nothing would fence its work.
+            if fi.virtual_issuer && fi.grant_generation.is_none() {
+                return Err(IngestError::Internal(
+                    "error: missing NIP-FI virtual grant generation".into(),
+                ));
+            }
             Some(NipFiAdmissionContext {
                 issuer: fi.issuer.as_str(),
                 iat_secs: fi.iat_secs,
                 iat_nanos: fi.iat_nanos,
                 admission,
                 admission_owner: fi.owner.or(stored_owner),
+                grant_generation: fi.grant_generation,
             })
         }
         None => None,

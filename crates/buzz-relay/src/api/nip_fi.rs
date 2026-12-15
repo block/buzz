@@ -357,6 +357,7 @@ async fn merge_stored_denies(
                     until_unix: entry.until.timestamp(),
                     until_unix_nanos: entry.until.timestamp_subsec_nanos(),
                     revoke_through: entry.scope.revoke_through(),
+                    virtual_generation: None,
                 };
                 // Judge expiry at the merge, not at the read before it.
                 match merge_nip_fi_disconnect(state, &message, chrono::Utc::now) {
@@ -368,6 +369,8 @@ async fn merge_stored_denies(
                         close_after_merge(state, &message, merge);
                         result = result.and(Err("capacity"));
                     }
+                    // A restored deny record is never a virtual revocation.
+                    NipFiDisconnectApplyResult::VirtualRevoked(_) => {}
                     NipFiDisconnectApplyResult::Disabled | NipFiDisconnectApplyResult::Rejected => {
                         // Unreachable with consistent config; close defensively.
                         close_nip_fi_sessions(state, &message, "rejected");
@@ -571,6 +574,9 @@ pub enum NipFiDisconnectApplyResult {
     Rejected,
     /// Message was applied; carries the map's merge result.
     Applied(buzz_auth::CrossPodMergeResult),
+    /// A virtual-issuer revocation closed this many local sessions; the deny
+    /// map is not involved.
+    VirtualRevoked(usize),
 }
 
 /// Build the [`buzz_pubsub::NipFiDisconnect`] bus message from a successfully
@@ -586,6 +592,7 @@ pub fn nip_fi_disconnect_message(cmd: &buzz_auth::CommandResult) -> buzz_pubsub:
         until_unix: cmd.until.timestamp(),
         until_unix_nanos: cmd.until.timestamp_subsec_nanos(),
         revoke_through: cmd.scope.revoke_through(),
+        virtual_generation: None,
     }
 }
 
@@ -607,6 +614,9 @@ pub fn apply_nip_fi_disconnect(
     message: &buzz_pubsub::NipFiDisconnect,
     now: impl Fn() -> chrono::DateTime<chrono::Utc>,
 ) -> NipFiDisconnectApplyResult {
+    if let Some(closed) = crate::nip_fi_virtual_trust::apply_virtual_revocation(state, message) {
+        return NipFiDisconnectApplyResult::VirtualRevoked(closed);
+    }
     let result = merge_nip_fi_disconnect(state, message, now);
     if let NipFiDisconnectApplyResult::Applied(merge) = result {
         close_after_merge(state, message, merge);
@@ -1609,6 +1619,7 @@ pub(crate) mod route_integration_tests {
             until_unix,
             until_unix_nanos: 0,
             revoke_through: None,
+            virtual_generation: None,
         };
         let result_a = apply_nip_fi_disconnect(&state, &msg_a, || now);
         assert_eq!(
@@ -1644,6 +1655,7 @@ pub(crate) mod route_integration_tests {
             until_unix,
             until_unix_nanos: 0,
             revoke_through: None,
+            virtual_generation: None,
         };
         let result_b = apply_nip_fi_disconnect(&state, &msg_b, || now);
         assert_eq!(
@@ -1843,6 +1855,7 @@ pub(crate) mod route_integration_tests {
             until_unix,
             until_unix_nanos: 0,
             revoke_through: None,
+            virtual_generation: None,
         };
         let result = apply_nip_fi_disconnect(&state, &msg, || now);
         assert_eq!(
@@ -1899,6 +1912,7 @@ pub(crate) mod route_integration_tests {
             until_unix,
             until_unix_nanos: 0,
             revoke_through: None,
+            virtual_generation: None,
         };
         let fill_result = apply_nip_fi_disconnect(&state, &msg_fill, || now);
         assert_eq!(
@@ -1914,6 +1928,7 @@ pub(crate) mod route_integration_tests {
             until_unix,
             until_unix_nanos: 0,
             revoke_through: None,
+            virtual_generation: None,
         };
         let result2 = apply_nip_fi_disconnect(&state, &msg2, || now);
         assert_eq!(
@@ -2532,6 +2547,7 @@ pub(crate) mod route_integration_tests {
     fn cutoff_message(key: &nostr::PublicKey, c: i64) -> buzz_pubsub::NipFiDisconnect {
         buzz_pubsub::NipFiDisconnect {
             revoke_through: Some(c),
+            virtual_generation: None,
             ..cross_pod_message(key)
         }
     }
@@ -2746,6 +2762,7 @@ pub(crate) mod route_integration_tests {
             until_unix: (chrono::Utc::now() + chrono::Duration::seconds(300)).timestamp(),
             until_unix_nanos: 0,
             revoke_through: None,
+            virtual_generation: None,
         }
     }
 
@@ -2927,6 +2944,7 @@ pub(crate) mod route_integration_tests {
             let key = nostr::Keys::generate().public_key();
             let message = buzz_pubsub::NipFiDisconnect {
                 revoke_through: Some(c),
+                virtual_generation: None,
                 ..cross_pod_message(&key)
             };
             assert_cross_pod_rejected(&state, &key, &message);
@@ -4405,6 +4423,7 @@ pub(crate) mod route_integration_tests {
             until_unix: until.timestamp(),
             until_unix_nanos: until.timestamp_subsec_nanos(),
             revoke_through: None,
+            virtual_generation: None,
         }
     }
 
@@ -4940,8 +4959,8 @@ pub(crate) mod route_integration_tests {
             NIP_FI_DISCONNECT_CHANNEL as E, NIP_FI_SHADOW_DISCONNECT_CHANNEL as S,
         };
         let db = || {
-            let pool = sqlx::PgPool::connect_lazy("postgres://buzz:buzz_dev@127.0.0.1:5432/buzz")
-                .expect("lazy pool");
+            let pool =
+                sqlx::PgPool::connect_lazy("postgres://127.0.0.1:5432/buzz").expect("lazy pool");
             buzz_db::Db::from_pool(pool)
         };
         for (mode, bridge, channels) in [

@@ -74,6 +74,8 @@ pub(crate) async fn enforce_ws_admission(
         }
     };
 
+    enforce_live_grant(msg, conn, state).await?;
+
     let flags = &state.feature_flags;
     let community = conn.tenant.community();
     let (ws_window_secs, ws_limit) = crate::admission::ws_admission_budget(
@@ -117,6 +119,32 @@ pub(crate) async fn enforce_ws_admission(
     }
 
     Ok(())
+}
+
+/// Refuses `msg` unless the virtual grant this socket was admitted under is
+/// still current in shared storage, so a revocation committed on any pod
+/// stops the next REQ/EVENT without waiting for its notification. A revoked
+/// socket then closes through the NIP-FI denial transition; a failed read
+/// refuses the frame and keeps the socket. JWT sessions are not read.
+async fn enforce_live_grant(
+    msg: &ClientMessage,
+    conn: &ConnectionState,
+    state: &AppState,
+) -> Result<(), &'static str> {
+    let reason = match crate::nip_fi_virtual_trust::live_grant_current(state, conn.conn_id).await {
+        Ok(true) => return Ok(()),
+        Ok(false) => "restricted: authorization denied",
+        Err(error) => {
+            tracing::warn!(%error, "nip-fi virtual grant read failed");
+            "restricted: authorization unavailable"
+        }
+    };
+    conn.send(request_rejection_message(rejection_target_for(msg), reason));
+    if reason.ends_with("denied") {
+        conn.community_control
+            .manager_disconnect_nip_fi(&conn.terminal_ctrl_tx);
+    }
+    Err("nip_fi_grant")
 }
 
 /// Forwards an admission verdict to the client, returning the access-log

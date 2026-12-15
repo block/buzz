@@ -131,6 +131,7 @@ pub enum ActorClass {
 pub struct VerifiedAssertion {
     identity: FederatedIdentity,
     virtual_issuer: bool,
+    grant_generation: Option<i64>,
     profile_assertion: Option<super::public_profile::ProfileAssertion>,
     asserted_key: Option<PublicKey>,
     owner: Option<PublicKey>,
@@ -167,6 +168,7 @@ impl VerifiedAssertion {
         Self {
             identity: FederatedIdentity { issuer, subject },
             virtual_issuer: false,
+            grant_generation: None,
             profile_assertion: None,
             asserted_key,
             owner,
@@ -202,6 +204,7 @@ impl VerifiedAssertion {
         Self {
             identity: FederatedIdentity { issuer, subject },
             virtual_issuer: true,
+            grant_generation: None,
             profile_assertion: None,
             asserted_key: Some(asserted_key),
             owner,
@@ -237,6 +240,23 @@ impl VerifiedAssertion {
     /// virtual issuer rather than an external JWT issuer.
     pub const fn is_virtual_issuer(&self) -> bool {
         self.virtual_issuer
+    }
+
+    /// The generation of the durable grant that admitted a virtual-issuer
+    /// assertion, recorded by the relay after its authoritative grant read.
+    /// Always `None` for a JWT issuer.
+    pub const fn grant_generation(&self) -> Option<i64> {
+        self.grant_generation
+    }
+
+    /// Record the grant generation the relay read for this virtual-issuer
+    /// assertion. A JWT assertion is returned unchanged, so it can never carry
+    /// one.
+    pub fn with_grant_generation(mut self, generation: i64) -> Self {
+        if self.virtual_issuer {
+            self.grant_generation = Some(generation);
+        }
+        self
     }
 
     /// The key the assertion attests, when present. In attested-key enrollment
@@ -358,6 +378,7 @@ impl VerifiedAssertion {
                 subject: "test-subject".to_string(),
             },
             virtual_issuer: false,
+            grant_generation: None,
             asserted_key,
             profile_assertion: None,
             owner: None,

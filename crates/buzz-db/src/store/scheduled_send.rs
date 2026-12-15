@@ -20,6 +20,7 @@ use crate::observability::WriterOperation;
 use crate::store::nip_fi_disconnect::{
     lock_nip_fi_targets_shared, nip_fi_fence_sql, storage_clock_now_on, NipFiDisconnectMode,
 };
+use crate::store::nip_fi_virtual::virtual_grant_is_current;
 use crate::user_mentions::MentionRow;
 use crate::{CommunityTx, Db, WriteScope};
 
@@ -74,6 +75,9 @@ pub struct NipFiAdmissionContext<'a> {
     /// Recorded owner of the admitting session/request, if any (checked on
     /// both active instructions and cancels).
     pub admission_owner: Option<[u8; 32]>,
+    /// Grant generation a virtual-issuer admission captured; `None` for a
+    /// JWT issuer. Acceptance requires the principal's grant to still carry it.
+    pub grant_generation: Option<i64>,
 }
 
 /// Outcome of [`mark_schedule_sent_in_transaction`].
@@ -112,6 +116,8 @@ pub struct DueNipFi<'a> {
     pub admitted_at_nanos: i32,
     /// Verified owner recorded at acceptance, if any.
     pub owner: Option<[u8; 32]>,
+    /// Grant generation stored at acceptance for a virtual issuer.
+    pub grant_generation: Option<i64>,
 }
 
 /// Small fixed floor (10 ms) added to the back-projection drift margin.
@@ -398,6 +404,8 @@ pub struct DueSchedule {
     pub admitted_at_secs: Option<i64>,
     /// Reconstructed storage-clock admission time (nanoseconds), if any.
     pub admitted_at_nanos: Option<i32>,
+    /// Virtual-issuer grant generation captured at acceptance, if any.
+    pub virtual_grant_generation: Option<i64>,
 }
 
 /// A schedule the relay cancelled whose status is not stored yet.
@@ -678,6 +686,24 @@ async fn is_admission_fenced(
     Ok(fenced)
 }
 
+/// Whether a virtual-issuer admission lost its grant: the principal (the
+/// recorded owner of an agent, else the author) no longer holds a grant under
+/// `issuer` carrying `generation`. Locks the grant row `FOR SHARE`, so a
+/// removal serializes with this transaction. Expiry plays no part.
+async fn is_grant_withdrawn(
+    conn: &mut sqlx::PgConnection,
+    issuer: &str,
+    generation: Option<i64>,
+    author: &[u8; 32],
+    owner: Option<[u8; 32]>,
+) -> Result<bool> {
+    let Some(generation) = generation else {
+        return Ok(false);
+    };
+    let principal = owner.as_ref().unwrap_or(author);
+    Ok(!virtual_grant_is_current(conn, issuer, principal, generation).await?)
+}
+
 /// Write `instruction` over the locked head of its address.
 ///
 /// Returns `(outcome, should_commit)`: `should_commit` is true when the
@@ -697,7 +723,8 @@ async fn write_instruction(
 
     let head_row = sqlx::query(
         "SELECT generation, state, instruction_id, instruction_created_at, instruction_stored, \
-                issuer, owner, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos \
+                issuer, owner, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos, \
+                virtual_grant_generation \
          FROM scheduled_sends \
          WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
          FOR UPDATE",
@@ -725,47 +752,50 @@ async fn write_instruction(
     // Even if a disconnect commits concurrently without blocking this write,
     // `admitted_at <= recorded_at` holds on the shared storage clock so the
     // disconnect sweep and release-time check cancel it before execution.
-    let (issuer, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos) =
-        if let Some(fi) = instruction.nip_fi {
-            let (admitted_secs, admitted_nanos) = match fi.admission {
-                NipFiAdmissionTime::Monotonic(admitted_at_mono) => {
-                    let (_, secs, nanos) = storage_clock_now_on(tx.conn()).await?;
-                    // Sample `.elapsed()` right AFTER `clock_timestamp()` returns
-                    // (after pool and lock waits) so any wait biases `T0` slightly
-                    // early (fail-closed) and never late.
-                    let elapsed = admitted_at_mono.elapsed();
-                    reconstruct_admission_time((secs, nanos), elapsed)
-                }
-                NipFiAdmissionTime::Exact(secs, nanos) => (secs, nanos),
-            };
-            let owner = fi
-                .admission_owner
-                .or_else(|| instruction.active.and_then(|a| a.owner));
-            if is_admission_fenced(
-                tx.conn(),
-                instruction.disconnect_modes,
-                fi.issuer,
-                fi.iat_secs,
-                fi.iat_nanos,
-                admitted_secs,
-                admitted_nanos,
-                &author,
-                owner,
-            )
-            .await?
-            {
-                return Ok((InstructionOutcome::Disconnected, false));
+    let grant_generation = instruction.nip_fi.and_then(|fi| fi.grant_generation);
+    let (issuer, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos) = if let Some(fi) =
+        instruction.nip_fi
+    {
+        let (admitted_secs, admitted_nanos) = match fi.admission {
+            NipFiAdmissionTime::Monotonic(admitted_at_mono) => {
+                let (_, secs, nanos) = storage_clock_now_on(tx.conn()).await?;
+                // Sample `.elapsed()` right AFTER `clock_timestamp()` returns
+                // (after pool and lock waits) so any wait biases `T0` slightly
+                // early (fail-closed) and never late.
+                let elapsed = admitted_at_mono.elapsed();
+                reconstruct_admission_time((secs, nanos), elapsed)
             }
-            (
-                Some(fi.issuer),
-                Some(fi.iat_secs),
-                Some(fi.iat_nanos),
-                Some(admitted_secs),
-                Some(admitted_nanos),
-            )
-        } else {
-            (None, None, None, None, None)
+            NipFiAdmissionTime::Exact(secs, nanos) => (secs, nanos),
         };
+        let owner = fi
+            .admission_owner
+            .or_else(|| instruction.active.and_then(|a| a.owner));
+        if is_admission_fenced(
+            tx.conn(),
+            instruction.disconnect_modes,
+            fi.issuer,
+            fi.iat_secs,
+            fi.iat_nanos,
+            admitted_secs,
+            admitted_nanos,
+            &author,
+            owner,
+        )
+        .await?
+            || is_grant_withdrawn(tx.conn(), fi.issuer, fi.grant_generation, &author, owner).await?
+        {
+            return Ok((InstructionOutcome::Disconnected, false));
+        }
+        (
+            Some(fi.issuer),
+            Some(fi.iat_secs),
+            Some(fi.iat_nanos),
+            Some(admitted_secs),
+            Some(admitted_nanos),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
 
     // If an existing pending send is already fenced by a disconnect record that
     // the background sweep has not yet cancelled, a fresh valid login MUST NOT
@@ -781,6 +811,7 @@ async fn write_instruction(
             let stored_owner: Option<[u8; 32]> = row
                 .try_get::<Option<Vec<u8>>, _>("owner")?
                 .and_then(|bytes| bytes.try_into().ok());
+            let stored_grant: Option<i64> = row.try_get("virtual_grant_generation")?;
             if let (Some(s_iss), Some(s_iat_s), Some(s_iat_n), Some(s_adm_s), Some(s_adm_n)) = (
                 stored_issuer.as_deref(),
                 stored_iat_secs,
@@ -800,6 +831,8 @@ async fn write_instruction(
                     stored_owner,
                 )
                 .await?
+                    || is_grant_withdrawn(tx.conn(), s_iss, stored_grant, &author, stored_owner)
+                        .await?
                 {
                     cancel_schedules_in_transaction(
                         tx,
@@ -840,8 +873,8 @@ async fn write_instruction(
             "INSERT INTO scheduled_sends (community_id, author, schedule_id, generation, state, \
                  not_before, instruction_id, instruction_created_at, instruction_stored, \
                  channel_id, issuer, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos, \
-                 owner, owner_provenance) \
-             VALUES ($1, $2, $3, 1, 'pending', $4, $5, $6, true, $7, $8, $9, $10, $11, $12, $13, $14)",
+                 owner, owner_provenance, virtual_grant_generation) \
+             VALUES ($1, $2, $3, 1, 'pending', $4, $5, $6, true, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(community.as_uuid())
         .bind(author.as_slice())
@@ -857,6 +890,7 @@ async fn write_instruction(
         .bind(admitted_at_nanos)
         .bind(active.owner.as_ref().map(<[u8; 32]>::as_slice))
         .bind(owner_provenance.as_str())
+        .bind(grant_generation)
         .execute(tx.conn())
         .await?;
         insert_schedule_event(tx, event).await?;
@@ -873,7 +907,8 @@ async fn write_instruction(
                 "UPDATE scheduled_sends SET generation = $5, not_before = $6, instruction_id = $7, \
                      instruction_created_at = $8, channel_id = $9, issuer = $10, iat_secs = $11, \
                      iat_nanos = $12, admitted_at_secs = $13, admitted_at_nanos = $14, \
-                     owner = $15, owner_provenance = $16, claimed_until = NULL \
+                     owner = $15, owner_provenance = $16, virtual_grant_generation = $17, \
+                     claimed_until = NULL \
                  WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
                    AND state = 'pending' AND generation = $4",
             )
@@ -893,6 +928,7 @@ async fn write_instruction(
             .bind(admitted_at_nanos)
             .bind(active.owner.as_ref().map(<[u8; 32]>::as_slice))
             .bind(owner_provenance.as_str())
+            .bind(grant_generation)
         }
         None => sqlx::query(
             "UPDATE scheduled_sends SET generation = $5, state = 'author_cancelled', \
@@ -1146,6 +1182,9 @@ where
         {
             return Ok(MarkSentOutcome::Disconnected);
         }
+        if is_grant_withdrawn(tx.conn(), fi.issuer, fi.grant_generation, &author, fi.owner).await? {
+            return Ok(MarkSentOutcome::Disconnected);
+        }
     }
     let not_before: Option<i64> = sqlx::query_scalar(
         "SELECT not_before FROM scheduled_sends \
@@ -1367,7 +1406,7 @@ impl Db {
             "SELECT s.community_id, c.host, c.requires_nip_fi, s.author, s.schedule_id, \
                     s.generation, s.not_before, s.instruction_id, s.instruction_created_at, \
                     s.owner, s.owner_provenance, s.issuer, s.iat_secs, s.iat_nanos, \
-                    s.admitted_at_secs, s.admitted_at_nanos \
+                    s.admitted_at_secs, s.admitted_at_nanos, s.virtual_grant_generation \
              FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
              WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
                AND s.state = 'pending' AND s.not_before <= $1 \
@@ -1403,6 +1442,7 @@ impl Db {
                     iat_nanos: row.try_get("iat_nanos")?,
                     admitted_at_secs: row.try_get("admitted_at_secs")?,
                     admitted_at_nanos: row.try_get("admitted_at_nanos")?,
+                    virtual_grant_generation: row.try_get("virtual_grant_generation")?,
                 })
             })
             .collect()
@@ -1748,6 +1788,62 @@ impl Db {
             });
         }
 
+        let (total, committed) = self.cancel_as_disconnected(rows, now).await?;
+        drained &= committed;
+        Ok(DisconnectSweepOutcome {
+            cancelled: total,
+            max_recorded: Some(max_rec),
+            drained,
+        })
+    }
+
+    /// Cancel up to `limit` pending schedules a virtual issuer admitted whose
+    /// principal (the recorded owner, else the author) no longer holds a grant
+    /// with the generation captured at acceptance. Returns how many were
+    /// cancelled and whether none remain.
+    ///
+    /// Grants change only when a reconcile commits, and acceptance checks the
+    /// grant inside its own transaction, so a caller that has drained once at
+    /// a policy version need not sweep again until the version changes.
+    #[datastore_span(name = "cancel_ungranted_schedules", system = "postgresql")]
+    pub async fn cancel_ungranted_schedules(&self, now: i64, limit: i64) -> Result<(u64, bool)> {
+        let mut conn =
+            crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
+        // scope-lint: fleet: grant sweep spans every active community; cancellations run per community
+        let rows = sqlx::query(
+            "SELECT s.community_id, s.author, s.schedule_id, s.generation \
+             FROM scheduled_sends s \
+             JOIN communities c \
+               ON c.id = s.community_id AND c.deleted_at IS NULL \
+              AND c.deletion_state = 'active' \
+             WHERE s.state = 'pending' AND s.virtual_grant_generation IS NOT NULL \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM nip_fi_virtual_grants g \
+                   WHERE g.community_id = s.community_id \
+                     AND g.pubkey = COALESCE(s.owner, s.author) \
+                     AND g.generation = s.virtual_grant_generation) \
+             ORDER BY s.community_id, s.author, s.schedule_id \
+             LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&mut *conn)
+        .await?;
+        drop(conn);
+        let drained = (rows.len() as i64) < limit;
+        let (cancelled, committed) = self.cancel_as_disconnected(rows, now).await?;
+        Ok((cancelled, drained && committed))
+    }
+
+    /// Cancel the given pending schedules (`community_id, author,
+    /// schedule_id, generation` rows) as `disconnected`, one admitted
+    /// community per transaction. Returns how many were cancelled and whether
+    /// every community's batch committed.
+    async fn cancel_as_disconnected(
+        &self,
+        rows: Vec<sqlx::postgres::PgRow>,
+        now: i64,
+    ) -> Result<(u64, bool)> {
+        let mut committed = true;
         #[derive(Default)]
         struct CancelBatch {
             authors: Vec<Vec<u8>>,
@@ -1822,15 +1918,11 @@ impl Db {
             )
             .await;
             if batch.is_empty() {
-                drained = false;
+                committed = false;
             }
             total += batch.into_iter().sum::<u64>();
         }
-        Ok(DisconnectSweepOutcome {
-            cancelled: total,
-            max_recorded: Some(max_rec),
-            drained,
-        })
+        Ok((total, committed))
     }
 
     /// Apply the retention periods in every community that has something past

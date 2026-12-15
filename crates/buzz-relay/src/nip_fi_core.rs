@@ -383,6 +383,8 @@ pub(crate) struct NipFiSession {
     issuer: String,
     owner: Option<[u8; 32]>,
     issued_at: chrono::DateTime<chrono::Utc>,
+    /// Grant generation a virtual-issuer admission captured; `None` for JWT.
+    grant_generation: Option<i64>,
 }
 
 impl NipFiSession {
@@ -406,6 +408,20 @@ impl NipFiSession {
             issuer: issuer.into(),
             owner,
             issued_at,
+            grant_generation: None,
+        }
+    }
+
+    /// A virtual-issuer session holding grant `generation`.
+    #[cfg(test)]
+    pub(crate) fn virtual_for_test(
+        issuer: impl Into<String>,
+        owner: Option<[u8; 32]>,
+        generation: i64,
+    ) -> Self {
+        Self {
+            grant_generation: Some(generation),
+            ..Self::new(issuer, owner)
         }
     }
 
@@ -414,7 +430,20 @@ impl NipFiSession {
             issuer: assertion.identity().issuer().to_owned(),
             owner: assertion.owner().map(|owner| owner.to_bytes()),
             issued_at: assertion.issued_at(),
+            grant_generation: assertion.grant_generation(),
         }
+    }
+
+    /// The virtual-issuer grant this session holds, as `(issuer, principal,
+    /// generation)`: the principal is the recorded owner of an agent, else the
+    /// session's own `proven` key. `None` for a JWT session.
+    pub(crate) fn virtual_grant(&self, proven: &[u8]) -> Option<(&str, [u8; 32], i64)> {
+        let generation = self.grant_generation?;
+        let principal = match self.owner {
+            Some(owner) => owner,
+            None => proven.try_into().ok()?,
+        };
+        Some((self.issuer.as_str(), principal, generation))
     }
 
     /// An admin disconnect of `(issuer, target)` with close `scope` reaches

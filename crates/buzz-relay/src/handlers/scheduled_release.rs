@@ -784,6 +784,11 @@ pub(crate) async fn run_pass_with_watermark(
         {
             warn!("scheduled send disconnect sweep failed (isolated from release cadence): {e}");
         }
+        // Same accelerator for sends whose virtual grant was retired; release
+        // still checks the grant row itself.
+        if let Err(e) = cancel_ungranted_pass(state, clock(), cancel).await {
+            warn!("scheduled send grant sweep failed (isolated from release cadence): {e}");
+        }
     }
     // Publish pre-existing cancellation statuses ahead of due releases so
     // cancellations do not wait behind a large burst of releases. If any
@@ -942,6 +947,26 @@ async fn cancel_disconnected_pass(
     }
     if drained {
         watermark.record_drained(observed_max);
+    }
+    Ok(())
+}
+
+/// Bounded sweep cancelling pending sends whose captured virtual grant
+/// generation is no longer current.
+async fn cancel_ungranted_pass(
+    state: &Arc<AppState>,
+    now: i64,
+    cancel: &CancellationToken,
+) -> Result<(), DbError> {
+    const MAX_GRANT_SWEEP_BATCHES: usize = 20;
+    for _ in 0..MAX_GRANT_SWEEP_BATCHES {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let (_, drained) = state.db.cancel_ungranted_schedules(now, PAGE).await?;
+        if drained {
+            break;
+        }
     }
     Ok(())
 }
@@ -1514,6 +1539,7 @@ async fn release_with_clock(
             admitted_at_secs,
             admitted_at_nanos,
             owner: due_owner,
+            grant_generation: due.virtual_grant_generation,
         }),
         _ => None,
     };

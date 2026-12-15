@@ -1515,6 +1515,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         ));
     }
 
+    // Backstop for a missed virtual revocation: rescan sockets against the
+    // shared grant table. Trust itself is read per request, never from here.
+    tokio::spawn(buzz_relay::nip_fi_virtual_trust::run_virtual_trust_poller(
+        Arc::clone(&state),
+        jwks_refresh_cancel.child_token(),
+    ));
+
     if state.config.nip_fi.mode.evaluates() {
         tokio::spawn(buzz_relay::nip_fi_store::run_nip_fi_store_pruner(
             state.db.clone(),

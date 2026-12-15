@@ -163,6 +163,7 @@ fn fi_ctx<'a>(
         iat_nanos: iat.1,
         admission: NipFiAdmissionTime::Exact(adm.0, adm.1),
         admission_owner: owner,
+        grant_generation: None,
     }
 }
 
@@ -963,6 +964,7 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
         admitted_at_secs: due_row.admitted_at_secs.expect("admitted_at_secs"),
         admitted_at_nanos: due_row.admitted_at_nanos.expect("admitted_at_nanos"),
         owner: None,
+        grant_generation: None,
     };
     let mut tx =
         f.db.begin_event_write_transaction(crate::WriteScope::Home(fenced))
@@ -1002,6 +1004,7 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
                 .unwrap_or_else(std::time::Instant::now),
         ),
         admission_owner: None,
+        grant_generation: None,
     });
     let (_, fresh_outcome) =
         store_gen1(&f.db, fenced, &author, &s_fresh, ACTIVE, fresh_fi, T).await;
@@ -1032,6 +1035,7 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
         iat_nanos: 0,
         admission: NipFiAdmissionTime::Exact(frozen_reconnect.0, frozen_reconnect.1),
         admission_owner: None,
+        grant_generation: None,
     });
     let (_, aged_outcome) = store_gen1(&f.db, fenced, &author, &s_aged, ACTIVE, aged_fi, T).await;
     assert_eq!(
@@ -1189,6 +1193,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
                     admitted_at_secs: t0.0,
                     admitted_at_nanos: t0.1,
                     owner: None,
+                    grant_generation: None,
                 };
                 let st = status_event(&Keys::generate(), &racer, &sched);
                 assert_eq!(
@@ -1257,6 +1262,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             iat_nanos: 0,
             admission: NipFiAdmissionTime::Monotonic(admitted_mono),
             admission_owner: None,
+            grant_generation: None,
         });
         let (_, delayed_outcome) =
             store_gen1(&f.db, f.community, &delayed_author, &sched, ACTIVE, fi, T).await;
@@ -1283,6 +1289,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             iat_nanos: 0,
             admission: NipFiAdmissionTime::Exact(t_adm.0, t_adm.1),
             admission_owner: None,
+            grant_generation: None,
         });
         let (instr_event, outcome) =
             store_gen1(&f.db, f.community, &ser_author, &sched, ACTIVE, fi, T).await;
@@ -1302,6 +1309,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             admitted_at_secs: t_adm.0,
             admitted_at_nanos: t_adm.1,
             owner: None,
+            grant_generation: None,
         };
         let st_late = status_event(&Keys::generate(), &ser_author, &sched);
         let mut late_tx =

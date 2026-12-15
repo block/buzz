@@ -103,14 +103,6 @@ struct ProvenIdentity {
     nip_fi: Option<NipFiSession>,
 }
 
-impl ProvenIdentity {
-    fn matches(&self, issuer: &str, pubkey: &[u8], scope: buzz_auth::DenyScope) -> bool {
-        self.nip_fi
-            .as_ref()
-            .is_some_and(|session| session.matches(issuer, &self.pubkey, pubkey, scope))
-    }
-}
-
 /// Per-socket lifecycle controls shared by the registry and the writer.
 #[derive(Clone)]
 pub(crate) struct CommunityConnectionControl {
@@ -574,6 +566,17 @@ impl CommunityConnectionRegistry {
         pubkey: &[u8],
         scope: buzz_auth::DenyScope,
     ) -> usize {
+        self.disconnect_nip_fi_where(|session, proven| {
+            session.matches(issuer, proven, pubkey, scope)
+        })
+    }
+
+    /// The `disconnect_nip_fi` scan for any predicate over a socket's NIP-FI
+    /// session and proven key; the same denial transition closes each match.
+    pub(crate) fn disconnect_nip_fi_where(
+        &self,
+        matches: impl Fn(&NipFiSession, &[u8]) -> bool,
+    ) -> usize {
         let mut closed = 0;
         for entry in self.connections.iter() {
             let matches = entry
@@ -582,7 +585,13 @@ impl CommunityConnectionRegistry {
                 .proven_identity
                 .read()
                 .ok()
-                .and_then(|v| v.as_ref().map(|id| id.matches(issuer, pubkey, scope)))
+                .and_then(|v| {
+                    v.as_ref().map(|id| {
+                        id.nip_fi
+                            .as_ref()
+                            .is_some_and(|session| matches(session, &id.pubkey))
+                    })
+                })
                 .unwrap_or(false);
             if matches {
                 let control = &entry.value().1;
@@ -1065,6 +1074,17 @@ impl ConnectionManager {
             .then(|| entry.admitted_owner.get().is_some())
     }
 
+    /// The virtual grant `conn_id` was admitted under, as `(issuer, principal,
+    /// generation)`; `None` for a JWT session or before AUTH.
+    pub(crate) fn virtual_grant(&self, conn_id: Uuid) -> Option<(String, [u8; 32], i64)> {
+        let entry = self.connections.get(&conn_id)?;
+        let proven = entry.authenticated_pubkey.read().ok()?;
+        let session = entry.nip_fi.read().ok()?;
+        let (issuer, principal, generation) =
+            session.as_ref()?.virtual_grant(proven.as_deref()?)?;
+        Some((issuer.to_owned(), principal, generation))
+    }
+
     /// Mark `conn_id` admitted, once AUTH has succeeded.
     pub fn mark_admitted(&self, conn_id: Uuid) {
         if let Some(entry) = self.connections.get(&conn_id) {
@@ -1285,6 +1305,18 @@ impl ConnectionManager {
         pubkey: &[u8],
         scope: buzz_auth::DenyScope,
     ) -> usize {
+        self.disconnect_nip_fi_where(|session, proven| {
+            session.matches(issuer, proven, pubkey, scope)
+        })
+    }
+
+    /// The `disconnect_nip_fi` scan for any predicate over a connection's
+    /// NIP-FI session and proven key; the same denial transition closes each
+    /// match.
+    pub(crate) fn disconnect_nip_fi_where(
+        &self,
+        matches: impl Fn(&NipFiSession, &[u8]) -> bool,
+    ) -> usize {
         let mut closed = 0usize;
         for entry in self.connections.iter() {
             let matches = entry
@@ -1294,9 +1326,7 @@ impl ConnectionManager {
                 .map(|stored| {
                     stored.as_deref().is_some_and(|proven| {
                         entry.nip_fi.read().is_ok_and(|session| {
-                            session
-                                .as_ref()
-                                .is_some_and(|s| s.matches(issuer, proven, pubkey, scope))
+                            session.as_ref().is_some_and(|s| matches(s, proven))
                         })
                     })
                 })

@@ -79,6 +79,7 @@ pub(crate) mod nip_fi_policy;
 pub mod nip_fi_resolver;
 /// PostgreSQL-backed NIP-FI command replay guard, disconnect store, and pruner.
 pub mod nip_fi_store;
+pub mod nip_fi_virtual_trust;
 /// Deployment-global operator-listener mention delivery worker.
 pub mod operator_listener;
 /// Parsers for env vars read outside `Config`.

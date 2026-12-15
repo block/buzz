@@ -2747,6 +2747,10 @@ pub(crate) struct DeferredNipFi {
     /// (`<= 70 ms`) across the entire session lifetime.
     pub admitted_at_storage: Option<(i64, i32)>,
     pub owner: Option<[u8; 32]>,
+    /// Whether a virtual issuer admitted the session or request.
+    pub virtual_issuer: bool,
+    /// Grant generation that virtual-issuer admission captured.
+    pub grant_generation: Option<i64>,
 }
 
 impl DeferredNipFi {
@@ -2763,6 +2767,8 @@ impl DeferredNipFi {
             admitted_at_mono,
             admitted_at_storage,
             owner: assertion.owner().map(|pk| pk.to_bytes()),
+            virtual_issuer: assertion.is_virtual_issuer(),
+            grant_generation: assertion.grant_generation(),
         }
     }
 }
