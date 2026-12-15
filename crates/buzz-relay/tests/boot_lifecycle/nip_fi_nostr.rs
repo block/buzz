@@ -430,14 +430,24 @@ fn edit_event_at(
     target: &Keys,
     created_at: Timestamp,
 ) -> Event {
-    EventBuilder::new(Kind::Custom(kind), "")
+    let target = target.public_key().to_hex();
+    let audience = format!("https://{host}");
+    let event = EventBuilder::new(Kind::Custom(kind), "")
+        .allow_self_tagging()
         .custom_created_at(created_at)
-        .tags([
-            Tag::public_key(target.public_key()),
-            tag(["aud", &format!("https://{host}")]),
-        ])
+        .tags([tag(["p", &target]), tag(["aud", &audience])])
         .sign_with_keys(actor)
-        .unwrap()
+        .unwrap();
+    assert_eq!(event.tags.len(), 2);
+    assert!(event
+        .tags
+        .iter()
+        .any(|tag| tag.as_slice() == ["p", &target]));
+    assert!(event
+        .tags
+        .iter()
+        .any(|tag| tag.as_slice() == ["aud", &audience]));
+    event
 }
 
 fn self_evidence(keys: &Keys, host: &str) -> [String; 1] {
