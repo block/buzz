@@ -361,18 +361,14 @@ For a local smoke comparison using `perf/scenarios/local-search.toml`:
 
 ```sh
 # 1. Start the relay with OpenSearch enabled (`just search=1 relay`) at backend=0
-BUZZ_FEATURE_FLAGS_PROVIDER=environment \
-  BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=0 \
-  just search=1 relay
+BUZZ_SEARCH_BACKEND=0 just search=1 relay
 
 # 2. Seed once and benchmark Postgres FTS
 cargo run -p buzz-test-client --bin buzz-loadgen -- seed perf/scenarios/local-search.toml
 cargo run -p buzz-test-client --bin buzz-loadgen -- run perf/scenarios/local-search.toml --report /tmp/search-pg.json
 
 # 3. Restart the relay at backend=2 and benchmark OpenSearch on the same fixture
-BUZZ_FEATURE_FLAGS_PROVIDER=environment \
-  BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=2 \
-  just search=1 relay
+BUZZ_SEARCH_BACKEND=2 just search=1 relay
 cargo run -p buzz-test-client --bin buzz-loadgen -- run perf/scenarios/local-search.toml --report /tmp/search-os.json
 ```
 
@@ -384,7 +380,8 @@ Find-a-message queries fell back to Postgres) and compare per-op `p50_ms`,
 For large-scale A/B testing on a dedicated Linux load-test host, use
 `perf/scenarios/search-ab.toml` (~650k seeded messages across 1,200 private
 channels with 500- and 1,000-channel power-user tiers and a 3,000 ms p99 abort
-ceiling). Install OpenSearch 3.7.0 natively alongside Postgres 16 with
+ceiling). Install natively the OpenSearch and Postgres versions that `docker-compose.yml`
+pins, with
 dedicated CPU pinning and a raised JVM heap (well above the local dev
 512 MiB / 1 GiB cap) so container or memory limits do not skew the comparison.
 
