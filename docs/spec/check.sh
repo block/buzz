@@ -406,18 +406,19 @@ mcheck refines-blind-swap-refdb     RefDBRefined 's/Faults = {}/Faults = {"blind
 mcheck refines-publish-after-expiry GovNeverPublishesAfterExpiry
 mcheck refines-aborts               GovNeverAborts
 
-# fcheck NAME EXPECT [FAULT]
+# fcheck NAME EXPECT [FAULT] [MODULE]
 fcheck() {
   local name=$1 expect=$2 cfg="$out/$1.cfg" result start
+  local module=${4:-NipFi}
   wanted "$name" || return 0
   if [ "$expect" = pass ]; then
-    cp NipFi.cfg "$cfg"
+    cp "$module.cfg" "$cfg"
   else
-    sed -e '/^INVARIANT /d' -e "s/\"none\"/\"${3:-none}\"/" NipFi.cfg >"$cfg"
+    sed -e '/^INVARIANT /d' -e "s/\"none\"/\"${3:-none}\"/" "$module.cfg" >"$cfg"
     echo "INVARIANT $expect" >>"$cfg"
   fi
   start=$(date +%s)
-  result=$(tlc "$name" NipFi.tla "$cfg")
+  result=$(tlc "$name" "$module.tla" "$cfg")
   report "$name" "$expect" "${result% *}" "${result#* }" $(( $(date +%s) - start ))
 }
 
@@ -452,6 +453,16 @@ fcheck fi-after-expiry NoExecutionAfterExpiry
 fcheck fi-regrant-ok   NoRegrant
 fcheck fi-regrant      DeferredTrustCurrent  regrant
 fcheck fi-permissions  MembershipIndependent permissions
+
+fcheck fi-disconnect pass none NipFiDisconnect
+fcheck fi-close-owner ScopedDisconnect owner NipFiDisconnect
+fcheck fi-close-audio ScopedDisconnect audio NipFiDisconnect
+fcheck fi-close-issuer ScopedDisconnect issuer NipFiDisconnect
+fcheck fi-close-generation ScopedDisconnect generation NipFiDisconnect
+fcheck fi-open-socket ImmediateRevocation open NipFiDisconnect
+fcheck fi-peer-cache ImmediateRevocation cache NipFiDisconnect
+fcheck fi-old-schedule ImmediateRevocation schedule NipFiDisconnect
+fcheck fi-delayed-scan NoDelayedScan none NipFiDisconnect
 
 echo
 if [ "$failures" -ne 0 ]; then
