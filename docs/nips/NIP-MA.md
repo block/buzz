@@ -229,10 +229,13 @@ signature is what matters, not where it came from.
 
 - The current list can't be deleted. The relay rejects a kind:5 or
   kind:9005 that targets it.
-- While a channel is archived, the relay stores no new requests and accepts
-  no decisions. It still accepts any list from the authority, so the
-  authority can always remove someone, or name a new owner who can
-  unarchive the channel.
+- A decided request and its kind:9023 can't be deleted either. The relay
+  rejects a kind:5 or kind:9005 that targets one, so the record of who asked
+  and what the authority answered stays whole.
+- While a channel is archived, the relay stores no new requests, accepts no
+  withdrawals and accepts no decisions. It still accepts any list from the
+  authority, so the authority can always remove someone, or name a new
+  owner who can unarchive the channel.
 - When a channel is deleted, its pending requests go with it, and the relay
   stops serving its list.
 
@@ -259,14 +262,18 @@ rejects a request that fails them. Unlike other channels, a kind:9000
 or kind:9001 that names several people is rejected whole if the checks
 refuse any one of them. Each person is checked against the current list;
 earlier people in the same request don't count as added. So a stored
-request's targets are exactly the people it names. In particular, a
+request's targets are exactly the people it names: every `p` in a
+kind:9000 or kind:9001 is a target, including a kind:9001, which elsewhere
+acts only on its first `p`. A request that would change nothing, such as a
+kind:9021 from someone already on the list, gets the same `OK` it gets in
+any channel and isn't stored. In particular, a
 private channel still takes no kind:9021, so the way into a private
 authority channel is a kind:9000 from a member, or the authority adding
 someone on its own. A request that passes is stored, and the relay
 answers `OK` true with a message that starts with `pending:`. A client
 MUST read that as "stored", not "applied". A relay MAY cap how many
-pending requests one key has in a channel, and reject more with
-`rate-limited:`.
+pending requests one key has in a channel, counting all four request kinds
+together, and reject more with `rate-limited:`.
 
 A role in a kind:9000 is what the requester asked for. The role the person
 gets is whatever the authority's list says. So approving a kind:9000 that
@@ -281,7 +288,8 @@ Requests are readable like any other event in the channel. The requester
 can always read their own.
 
 A request stays pending until the authority decides it (kind:9023) or the
-requester withdraws it with a NIP-09 kind:5. Nobody else can remove one:
+requester withdraws it with a NIP-09 kind:5, even after they've been
+removed from the channel. Nobody else can remove one:
 the relay refuses a kind:9005 that targets a pending request. The relay
 keeps a request, and its decision, for as long as it keeps the channel.
 Deleting an account doesn't edit the list either: the deleted key stays on
@@ -313,14 +321,17 @@ The authority can also change the list without any request.
   request's author. For a kind:9000 or kind:9001, the targets are the
   people it names. A decision settles the whole request.
 - The `list` `e` names the list that carries the approved changes. It's
-  required when anything is approved, and omitted when everything is
-  declined.
+  required when anything is approved, and MUST be omitted when everything
+  is declined.
 - The reason is allowed in a group too. A group otherwise takes no event
   with content, but a decision is the authority's answer, not a post.
 
 A relay MUST reject a kind:9023 that isn't signed by the channel's
 authority, whose `request` doesn't name a pending request in the channel,
-or whose `p` tags don't match the request's targets. When anything is
+or whose `p` tags don't match the request's targets exactly: one `p` per
+target, each `approved` or `declined`, with no missing, repeated or extra
+targets. It MUST reject one that carries more than one `request` or `list`
+`e`, or a `list` when everything is declined. When anything is
 approved, it MUST also reject one whose `list` isn't a list it accepted for
 the channel **after it stored the request**, or where that list or the
 current one doesn't carry every approved change: an added or joining person
