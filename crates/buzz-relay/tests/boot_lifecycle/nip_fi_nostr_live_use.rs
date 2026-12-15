@@ -28,6 +28,9 @@ const ALL_BUT_NIP_FI: &[&str] = &[
 /// before its first rescan, so nothing but the per-use read can refuse.
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Allowance for the withheld pod's boot and the rescan itself.
+const RESCAN_SLACK: Duration = Duration::from_secs(10);
+
 /// A Redis login denied the NIP-FI disconnect channels, removed on drop.
 struct WithheldLogin {
     client: redis::Client,
@@ -113,13 +116,16 @@ impl Drop for WithheldLogin {
 }
 
 /// Sockets on the withheld pod admitted under the grant about to be retired:
-/// one per refusal, since each refusal also closes its socket.
+/// one per refusal, since a refused use may close its socket, and one idle
+/// socket left for the poll to close.
 struct Held {
     read: Socket,
     write: Socket,
     /// Upgraded with the evidence, so its generation is captured, but its
     /// AUTH is answered only after the commit.
     pending: (Socket, String),
+    /// Never used after the commit, so only the poller's rescan can close it.
+    idle: Socket,
     /// The same grant on the notified pod: proof the revocation was sent.
     notified: Socket,
 }
@@ -137,11 +143,13 @@ async fn hold(withheld: &Relay, notified: &Relay, client: &Keys) -> Held {
     );
     assert_read_served(&mut read).await;
     let pending = withheld.ws_upgrade(A, &evidence).await.unwrap();
+    let idle = withheld.assert_admitted(A, client, &evidence).await;
     let notified = notified.assert_admitted(A, client, &evidence).await;
     Held {
         read,
         write,
         pending,
+        idle,
         notified,
     }
 }
@@ -187,11 +195,18 @@ async fn assert_only_notified_pod_closed(held: &mut Held) {
 /// The next REQ and EVENT on the held sockets and the pending AUTH are each
 /// refused, before the poller's first rescan. The pod heard no revocation,
 /// so the refusal can only come from reading the grant on that use.
-async fn assert_next_use_refused(held: Held, host: &str, client: &Keys, started: Instant) {
+/// Returns the idle socket, which the poller must close later.
+async fn assert_next_use_refused(
+    held: Held,
+    host: &str,
+    client: &Keys,
+    started: Instant,
+) -> Socket {
     let Held {
         mut read,
         mut write,
         pending: (mut pending, challenge),
+        idle,
         ..
     } = held;
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -205,6 +220,64 @@ async fn assert_next_use_refused(held: Held, host: &str, client: &Keys, started:
         started.elapsed() < POLL_INTERVAL,
         "the rescan may have run; the probe proves nothing"
     );
+    idle
+}
+
+/// Each idle socket hears nothing until the poller's first rescan can have
+/// run, then closes with the NIP-FI denial; `current` holds the live grant
+/// and survives the rescan. `started` precedes the withheld pod's boot, so
+/// `started + POLL_INTERVAL` is no later than its first rescan, and the
+/// rescan has run by `RESCAN_SLACK` after that. The deadline is absolute,
+/// so the relay's 30 s Pings cannot extend it.
+async fn assert_poll_closes_idle(
+    idle: Vec<(&'static str, Socket)>,
+    current: &mut Socket,
+    started: Instant,
+) {
+    let first_rescan = tokio::time::Instant::from_std(started + POLL_INTERVAL);
+    let deadline = first_rescan + RESCAN_SLACK;
+    let closes = idle.into_iter().map(|(what, mut socket)| async move {
+        let early = tokio::time::timeout_at(first_rescan, async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    other => return other,
+                }
+            }
+        })
+        .await;
+        assert!(early.is_err(), "{what}: closed before the poll: {early:?}");
+        let mut denied = false;
+        let closed = tokio::time::timeout_at(deadline, async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        assert_eq!(
+                            text.as_str(),
+                            json!(["NOTICE", DENIED_NOTICE]).to_string(),
+                            "{what}"
+                        );
+                        denied = true;
+                    }
+                    Some(Ok(Message::Close(Some(close)))) => {
+                        assert_eq!(
+                            (close.code, close.reason.as_str()),
+                            (CloseCode::Policy, "authorization denied"),
+                            "{what}"
+                        );
+                        assert!(denied, "{what}: closed without a denial frame");
+                        return;
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    other => panic!("{what}: {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "{what}: the poll did not close it");
+    });
+    futures_util::future::join_all(closes).await;
+    assert_read_served(current).await;
 }
 
 /// Sends one use on a socket the pod has been silent on since the commit and
@@ -307,6 +380,8 @@ async fn a_pod_that_never_hears_the_revocation_refuses_the_next_use() {
     };
     let evidence = || self_evidence(&client, A);
 
+    let mut idle = Vec::new();
+
     // Removal, and removal followed by a re-add under a new generation.
     for regrant in [false, true] {
         edit(ADD).await;
@@ -321,7 +396,15 @@ async fn a_pod_that_never_hears_the_revocation_refuses_the_next_use() {
             println!("removed generation {captured}, regranted generation {current}");
             assert_ne!(current, captured);
         }
-        assert_next_use_refused(held, A, &client, started).await;
+        let what = if regrant {
+            "idle across re-add"
+        } else {
+            "idle across removal"
+        };
+        idle.push((
+            what,
+            assert_next_use_refused(held, A, &client, started).await,
+        ));
         if regrant {
             let mut fresh = withheld.assert_admitted(A, &client, &evidence()).await;
             assert_read_served(&mut fresh).await;
@@ -333,6 +416,7 @@ async fn a_pod_that_never_hears_the_revocation_refuses_the_next_use() {
     }
 
     // Disablement, and disablement followed by re-enablement.
+    let mut current = None;
     for reenable in [false, true] {
         let captured = generation(&community, &client).await.unwrap();
         let mut held = hold(&withheld, &notified, &client).await;
@@ -345,10 +429,19 @@ async fn a_pod_that_never_hears_the_revocation_refuses_the_next_use() {
             println!("disabled generation {captured}, re-enabled generation {current}");
             assert_ne!(current, captured);
         }
-        assert_next_use_refused(held, A, &client, started).await;
+        let what = if reenable {
+            "idle across re-enable"
+        } else {
+            "idle across disable"
+        };
+        idle.push((
+            what,
+            assert_next_use_refused(held, A, &client, started).await,
+        ));
         if reenable {
             let mut fresh = withheld.assert_admitted(A, &client, &evidence()).await;
             assert_read_served(&mut fresh).await;
+            current = Some(fresh);
         } else {
             withheld
                 .assert_denied("disabled", A, &client, &evidence(), Refusal::Evidence)
@@ -356,4 +449,8 @@ async fn a_pod_that_never_hears_the_revocation_refuses_the_next_use() {
             admin.set_enabled(&community, true).await;
         }
     }
+
+    // Closure follows on the poll, for every retired generation only.
+    let mut current = current.expect("re-enabled session");
+    assert_poll_closes_idle(idle, &mut current, started).await;
 }
