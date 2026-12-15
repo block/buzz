@@ -17,6 +17,22 @@ use crate::opensearch::{
 };
 use crate::SearchError;
 
+/// Back off `building` generation `$generation` in `$backoff`, warn why with
+/// the given extra fields and message, and evaluate to the result that skips
+/// the generation for this pass so active indexing continues.
+macro_rules! defer_building {
+    ($backoff:expr, $generation:ident, $($fields:tt)+) => {{
+        let wait = $backoff.record_failure($generation.generation);
+        warn!(
+            index = %$generation.index_name,
+            generation = $generation.generation,
+            backoff_ms = wait.as_millis() as u64,
+            $($fields)+
+        );
+        Ok(Ok(None))
+    }};
+}
+
 impl Indexer {
     /// Every recorded writable generation (`active` and `building`), adopting
     /// the index from before generations if none is recorded, for the
@@ -192,15 +208,12 @@ impl Indexer {
         let index = match self.checked(generation.clone()) {
             Ok(target) => target.index,
             Err(error) if is_building => {
-                let wait = building_backoff.record_failure(generation.generation);
-                warn!(
-                    index = %generation.index_name,
-                    generation = generation.generation,
-                    backoff_ms = wait.as_millis() as u64,
+                return defer_building!(
+                    building_backoff,
+                    generation,
                     error = %error,
                     "building search index is not ready; deferring it so active indexing continues"
                 );
-                return Ok(Ok(None));
             }
             // An active index of another mapping version (or bad prefix) is
             // never written.
@@ -210,15 +223,12 @@ impl Indexer {
         let alias_state = match index.write_alias_state().await {
             Ok(state) => state,
             Err(error) if is_building => {
-                let wait = building_backoff.record_failure(generation.generation);
-                warn!(
-                    index = %generation.index_name,
-                    generation = generation.generation,
-                    backoff_ms = wait.as_millis() as u64,
+                return defer_building!(
+                    building_backoff,
+                    generation,
                     error = %error,
                     "failed to check building search index; deferring it so active indexing continues"
                 );
-                return Ok(Ok(None));
             }
             Err(error) => return Err(error.into()),
         };
@@ -226,15 +236,12 @@ impl Indexer {
         let alias = match alias_state {
             Ok(alias) => alias,
             Err(targets) if is_building => {
-                let wait = building_backoff.record_failure(generation.generation);
-                warn!(
-                    index = %generation.index_name,
-                    generation = generation.generation,
-                    backoff_ms = wait.as_millis() as u64,
+                return defer_building!(
+                    building_backoff,
+                    generation,
                     targets = ?targets,
                     "building search index write alias points elsewhere; deferring it so active indexing continues"
                 );
-                return Ok(Ok(None));
             }
             Err(targets) => {
                 return Err(unavailable(SearchError::Engine(format!(
@@ -266,28 +273,22 @@ impl Indexer {
                     }
                     Ok(false) => {}
                     Err(error) if is_building => {
-                        let wait = building_backoff.record_failure(generation.generation);
-                        warn!(
-                            index = %generation.index_name,
-                            generation = generation.generation,
-                            backoff_ms = wait.as_millis() as u64,
+                        return defer_building!(
+                            building_backoff,
+                            generation,
                             error = %error,
                             "failed to create building search index; deferring it so active indexing continues"
                         );
-                        return Ok(Ok(None));
                     }
                     Err(error) => return Err(error.into()),
                 }
             }
             WriteAlias::Missing if is_building => {
-                let wait = building_backoff.record_failure(generation.generation);
-                warn!(
-                    index = %generation.index_name,
-                    generation = generation.generation,
-                    backoff_ms = wait.as_millis() as u64,
+                return defer_building!(
+                    building_backoff,
+                    generation,
                     "building search index is gone; deferring it so active indexing continues"
                 );
-                return Ok(Ok(None));
             }
             WriteAlias::Missing => {
                 return Err(unavailable(SearchError::Engine(format!(
@@ -297,14 +298,11 @@ impl Indexer {
                 ))));
             }
             WriteAlias::Detached if is_building => {
-                let wait = building_backoff.record_failure(generation.generation);
-                warn!(
-                    index = %generation.index_name,
-                    generation = generation.generation,
-                    backoff_ms = wait.as_millis() as u64,
+                return defer_building!(
+                    building_backoff,
+                    generation,
                     "building search index exists without its write alias; deferring it so active indexing continues"
                 );
-                return Ok(Ok(None));
             }
             WriteAlias::Detached if generation.created_age.is_none() => {
                 // Recorded, not yet created, and something else holds the
