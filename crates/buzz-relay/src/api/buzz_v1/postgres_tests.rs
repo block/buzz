@@ -611,11 +611,12 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                     "enabled={enabled} known_host={known_host} path={path}"
                 );
                 // A `buzz-v1-` extension names an addition to version 2, so it
-                // is listed only where `buzz_v1` is served.
+                // is listed only where `buzz_v1` is served. None exists yet, so
+                // this is a tripwire for the first addition.
                 let names_an_addition = doc["supported_extensions"]
                     .as_array()
-                    .unwrap()
-                    .iter()
+                    .into_iter()
+                    .flatten()
                     .any(|name| name.as_str().is_some_and(|n| n.starts_with("buzz-v1-")));
                 assert!(
                     !names_an_addition || enabled,

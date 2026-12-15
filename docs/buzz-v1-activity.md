@@ -19,10 +19,10 @@ application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 Version 2 is the contract below, and it stays 2: the relay adds to it and
 never changes or removes what it defines, so a client built for version 2
 keeps working against every later relay. The relay names each addition in
-NIP-11 `supported_extensions` (see [Compatibility](#compatibility)); none is
-named today. Version 1 (`/me/sidebar`) was never used by a released client and
-is gone; a client that finds a version other than 2 shows no read state. Use
-the requesting origin plus this relative prefix. Discovery is a configured
+NIP-11 `supported_extensions` (see [Compatibility](#compatibility)). Version 1
+(`/me/sidebar`) was never used by a released client and is gone; a client that
+finds a version other than 2 shows no read state. Use the requesting origin
+plus this relative prefix. Discovery is a configured
 capability, not a promise that the next request cannot fail. Unknown hosts and
 disabled deployments omit it, and a disabled deployment does not mount
 `/buzz/v1` at all. Absence means read state is unavailable, not that everything
