@@ -12,29 +12,31 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-struct Fixture {
-    pool: PgPool,
-    db: Db,
-    community: CommunityId,
+#[derive(Clone)]
+pub(super) struct Fixture {
+    pub(super) pool: PgPool,
+    pub(super) db: Db,
+    pub(super) community: CommunityId,
 }
 
 /// A channel that names `authority`.
-struct Sealed {
-    authority: Keys,
-    channel: Uuid,
-    creator: String,
+#[derive(Clone)]
+pub(super) struct Sealed {
+    pub(super) authority: Keys,
+    pub(super) channel: Uuid,
+    pub(super) creator: String,
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     Timestamp::now().as_secs()
 }
 
-fn key() -> String {
+pub(super) fn key() -> String {
     Keys::generate().public_key().to_hex()
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let pool = PgPool::connect(&crate::test_support::database_url())
             .await
             .expect("connect to test DB");
@@ -57,7 +59,7 @@ impl Fixture {
         }
     }
 
-    async fn sealed(&self) -> Sealed {
+    pub(super) async fn sealed(&self) -> Sealed {
         let authority = Keys::generate();
         let channel = Uuid::new_v4();
         let creator = Keys::generate();
@@ -101,13 +103,13 @@ impl Fixture {
     }
 
     /// A list dated `at` naming `members` (hex key, role).
-    fn list(&self, sealed: &Sealed, at: u64, members: &[(&str, &str)]) -> Event {
+    pub(super) fn list(&self, sealed: &Sealed, at: u64, members: &[(&str, &str)]) -> Event {
         self.list_naming(sealed, at, members, None)
     }
 
     /// [`Self::list`], carrying a `membership_authority` tag naming
     /// `next_authority`: another key or `none`, which makes it a handoff.
-    fn list_naming(
+    pub(super) fn list_naming(
         &self,
         sealed: &Sealed,
         at: u64,
@@ -138,14 +140,23 @@ impl Fixture {
             .expect("sign list")
     }
 
-    async fn apply(&self, sealed: &Sealed, event: &Event) -> crate::Result<AuthorityListWrite> {
+    pub(super) async fn apply(
+        &self,
+        sealed: &Sealed,
+        event: &Event,
+    ) -> crate::Result<AuthorityListWrite> {
         self.db
             .apply_authority_list(Scope::Channel(self.community, sealed.channel), event, now())
             .await
     }
 
     /// Apply a list that must be accepted; returns its id.
-    async fn accept(&self, sealed: &Sealed, at: u64, members: &[(&str, &str)]) -> Vec<u8> {
+    pub(super) async fn accept(
+        &self,
+        sealed: &Sealed,
+        at: u64,
+        members: &[(&str, &str)],
+    ) -> Vec<u8> {
         let event = self.list(sealed, at, members);
         let write = self.apply(sealed, &event).await.expect("apply");
         assert!(matches!(write, AuthorityListWrite::Applied(_)), "{write:?}");
@@ -153,7 +164,7 @@ impl Fixture {
     }
 
     /// The kept lists as (seq, list id, member keys in hex), in `seq` order.
-    async fn kept(&self, channel: Uuid) -> Vec<(i64, Vec<u8>, Vec<String>)> {
+    pub(super) async fn kept(&self, channel: Uuid) -> Vec<(i64, Vec<u8>, Vec<String>)> {
         sqlx::query_as::<_, (i64, Vec<u8>, Vec<Vec<u8>>)>(
             "SELECT seq, list_id, members FROM membership_authority_lists \
              WHERE community_id = $1 AND channel_id = $2 ORDER BY seq",
@@ -169,7 +180,7 @@ impl Fixture {
     }
 
     /// A pending request stored `after_seq` lists in.
-    async fn plant_request(&self, channel: Uuid, after_seq: i64) -> Vec<u8> {
+    pub(super) async fn plant_request(&self, channel: Uuid, after_seq: i64) -> Vec<u8> {
         let id = Keys::generate().public_key().to_bytes().to_vec();
         sqlx::query(
             "INSERT INTO membership_authority_requests \
