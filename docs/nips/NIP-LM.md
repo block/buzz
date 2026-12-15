@@ -42,6 +42,21 @@ The opt-in is a `#t` value, as for the `#t: ["system"]` opt-in of
 - has `#p` with 1 to `max_p_values` pubkeys; and
 - has no `#h`, `ids` or `search`.
 
+A relay that also advertises `buzz-mentionable-groups` (Buzz's NOSTR.md,
+"Mentionable groups") adds `max_g_values` to the descriptor and takes `#g`
+in place of `#p`; a client uses it only where both extensions are listed.
+The descriptor's `kinds` are the `#p` kinds; a `#g` filter takes these
+instead: 1 to `max_g_values` group ids, never beside `#p`, with
+`kinds` from 9, 40002, 40003, 45001 and 45003 (the kinds whose `g` tags
+mention groups). It delivers the events that tag one of those groups with
+`g`. The reader must be a member of every group the filter names, or the
+REQ ends with `"restricted: buzz:mentions #g names a group you are not in"`,
+and each delivery checks that the reader is still in a group the event
+names, with the same cache bound as channel revocation below. History can
+include events that tag a group with `g` from before it became mentionable
+or while group mentions were off; those tags were never checked, but every
+event still comes from a channel the reader can read.
+
 ```json
 ["REQ", "mentions", {"kinds": [9, 40003, 40007, 46010], "#p": ["<pubkey>"], "#t": ["buzz:mentions"], "since": 1760000000}]
 ```

@@ -157,3 +157,58 @@ pub(crate) async fn reconcile_missing_channel_discovery_paged(
     }
     Ok(summary)
 }
+
+/// Republish kind:39000 for every group whose live snapshot disagrees with
+/// what the relay publishes now: the `mentionable` flag while the group is
+/// stored as mentionable, is not archived and the relay has group mentions
+/// on, none otherwise. The flag is set when kind:39000 is written, so turning
+/// the switch on or off, an emitter that does not read it (account deletion,
+/// `buzz-admin`), and a failed emission after an opt-out leave stale
+/// snapshots until this runs at startup. Reads every group, a page at a
+/// time; only disagreeing ones are written.
+pub async fn reconcile_mentionable_group_flags(
+    state: &Arc<AppState>,
+) -> anyhow::Result<ReconcileSummary> {
+    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
+    let mut after = None;
+    let mut summary = ReconcileSummary::default();
+    loop {
+        let page = state
+            .db
+            .list_mentionable_group_publication(Scope::Fleet, &relay_pubkey, after, SWEEP_PAGE)
+            .await?;
+        for group in &page {
+            let expected = group.mentionable && state.config.mentionable_groups && !group.archived;
+            if group.published == expected {
+                continue;
+            }
+            let tenant = TenantContext::resolved(group.community_id, group.host.clone());
+            match emit_group_discovery_events(&tenant, state, group.channel_id).await {
+                Ok(()) => summary.repaired += 1,
+                Err(error) => {
+                    summary.failed += 1;
+                    warn!(
+                        community_id = %group.community_id,
+                        channel_id = %group.channel_id,
+                        %error,
+                        "mentionable group discovery refresh failed"
+                    );
+                }
+            }
+        }
+        match page.last() {
+            Some(last) if page.len() as i64 == SWEEP_PAGE => {
+                after = Some((last.community_id, last.channel_id));
+            }
+            _ => break,
+        }
+    }
+    if summary.repaired > 0 || summary.failed > 0 {
+        info!(
+            repaired = summary.repaired,
+            failed = summary.failed,
+            "mentionable group discovery refreshed"
+        );
+    }
+    Ok(summary)
+}

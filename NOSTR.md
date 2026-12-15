@@ -531,6 +531,19 @@ names a mentionable group with a `["g", "<group id>"]` tag.
   mentionable group always has a handle, and a published handle never
   changes unless an owner or admin changes it.
 
+Reads take `#g` as they take `#p`: a filter such as
+`{"kinds": [9], "#g": ["<group id>"], "#h": ["<channel>"]}` returns the
+events that tag the group, from channels the reader can read, whether or
+not the reader is in the group, as a `#p` filter may name anyone. A live
+mention subscription (NIP-LM) may select by `#g` instead of `#p`, for
+groups the reader is in, and receives group mentions from every channel it
+can read. History can include events stored before a group became
+mentionable, or while group mentions were off, that carry a `g` for it:
+such a tag was never checked, but the reader still sees only channels it
+can read.
+
+A relay with group mentions on advertises `buzz-mentionable-groups` in
+NIP-11 `supported_extensions`; a client offers group mentions only there.
 An operator turns group mentions on with `BUZZ_MENTIONABLE_GROUPS=true`;
 they are off by default. Turn them on only after a Stable desktop with group
 mentions has shipped: an older Stable desktop's Retry can resend a group

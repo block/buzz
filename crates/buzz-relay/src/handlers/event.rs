@@ -177,6 +177,7 @@ pub async fn filter_fanout_by_access(
             key,
             generation: 0,
             addressed: false,
+            groups: Vec::new(),
             holder_addressed: false,
         })
         .collect();
@@ -246,7 +247,7 @@ async fn gate_addressed_recipients(
             // answer for the ID: the lookups below await, and a same-ID REQ
             // may have replaced the holder (delivery is fenced on its
             // generation).
-            if !found.addressed {
+            if !found.addressed && found.groups.is_empty() {
                 return None;
             }
             let conn_id = found.conn_id();
@@ -259,7 +260,12 @@ async fn gate_addressed_recipients(
     // One access read per reader, however many of its subscriptions match,
     // and several readers at once, so a cold cache after a rollout does not
     // hold the worker for one read per reader in turn.
-    let distinct: std::collections::HashSet<Vec<u8>> = readers.iter().flatten().cloned().collect();
+    let distinct: std::collections::HashSet<Vec<u8>> = readers
+        .iter()
+        .zip(&matches)
+        .filter(|(_, found)| found.addressed)
+        .filter_map(|(reader, _)| reader.clone())
+        .collect();
     let lookups = distinct.into_iter().map(|pubkey| async move {
         let verdict = match state
             .can_read_channel_cached(community_id, &pubkey, channel_id)
@@ -285,20 +291,59 @@ async fn gate_addressed_recipients(
     let mut passed = Vec::with_capacity(matches.len());
     let mut unverified = Vec::new();
     for (found, reader) in matches.into_iter().zip(&readers) {
-        if !found.addressed {
+        if !found.addressed && found.groups.is_empty() {
             passed.push(found);
             continue;
         }
         let Some(pubkey) = reader else {
             continue;
         };
-        match readable.get(pubkey).copied().flatten() {
+        // A channel scope's match was gated by channel access already; only
+        // an addressed match must prove it here.
+        if found.addressed {
+            match readable.get(pubkey).copied().flatten() {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
+                    unverified.push(found);
+                    continue;
+                }
+            }
+        }
+        // A `#g` match is a mention only while the reader is still in one of
+        // the groups it matched by.
+        if found.groups.is_empty() {
+            passed.push(found);
+            continue;
+        }
+        match still_in_a_group(state, community_id, pubkey, &found.groups).await {
             Some(true) => passed.push(found),
             Some(false) => {}
             None => unverified.push(found),
         }
     }
     (passed, unverified)
+}
+
+/// Whether `pubkey` is still a member of one of `groups`; `None` when a
+/// lookup failed (fail closed).
+async fn still_in_a_group(
+    state: &AppState,
+    community_id: CommunityId,
+    pubkey: &[u8],
+    groups: &[uuid::Uuid],
+) -> Option<bool> {
+    for &group in groups {
+        match state.is_member_cached(community_id, group, pubkey).await {
+            Ok(true) => return Some(true),
+            Ok(false) => {}
+            Err(e) => {
+                warn!(%group, error_kind = %e.kind(), "addressed fan-out: group membership lookup failed");
+                return None;
+            }
+        }
+    }
+    Some(false)
 }
 
 /// The access gate behind [`check_fanout_access`] for channel and global
