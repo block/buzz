@@ -544,7 +544,7 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
         .unwrap();
     // Exercise the same per-item function the batch handler uses after admission.
     let result = super::handlers::write_intent(&state, &headers, &principal, &intent).await;
-    assert_eq!(result, json!({"status":"blocked"}));
+    assert_eq!(result, (json!({"status":"blocked"}), false));
     // The message's author gets a row of their own from the background
     // writer; only the denied actor's matters here.
     let persisted: i64 = sqlx::query_scalar(
@@ -1263,14 +1263,16 @@ impl Live {
         Self { conn, rx }
     }
 
-    /// The next frame, or `None` once the connection is quiet.
-    async fn next(&mut self) -> Option<Value> {
+    /// The next frame, as soon as it arrives. The bound only fails a test
+    /// whose frame never comes; it is not a wait that a passing test spends.
+    async fn next(&mut self) -> Value {
         loop {
-            let frame = tokio::time::timeout(std::time::Duration::from_secs(1), self.rx.recv())
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(10), self.rx.recv())
                 .await
-                .ok()??;
+                .expect("a frame within 10s")
+                .expect("connection open");
             if let axum::extract::ws::Message::Text(text) = frame {
-                return Some(serde_json::from_str(&text).unwrap());
+                return serde_json::from_str(&text).unwrap();
             }
         }
     }
@@ -1279,7 +1281,8 @@ impl Live {
     /// the relay closes it.
     async fn subscribe(&mut self, f: &Accessory, p: &Keys) -> Result<(), String> {
         let p = p.public_key().to_hex();
-        self.req(f, json!({"kinds":[24260],"#p":[p]})).await
+        self.req(f, json!({"kinds":[24260],"#p":[p],"limit":0}))
+            .await
     }
 
     async fn req(&mut self, f: &Accessory, filter: Value) -> Result<(), String> {
@@ -1291,22 +1294,45 @@ impl Live {
             f.state.clone(),
         )
         .await;
-        let answer = self.next().await.expect("REQ answered");
+        let answer = self.next().await;
         match answer[0].as_str() {
             Some("EOSE") => Ok(()),
             _ => Err(answer[2].as_str().unwrap_or_default().to_owned()),
         }
     }
 
-    /// The events delivered until the connection goes quiet.
-    async fn events(&mut self) -> Vec<Value> {
+    /// The events delivered so far. Call it once the sends that could reach
+    /// this connection have finished ([`Accessory::signals_sent`]), so the
+    /// count is exact and nothing waits for quiet.
+    fn delivered(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
-        while let Some(frame) = self.next().await {
-            if frame[0] == "EVENT" {
-                events.push(frame[2].clone());
+        while let Ok(frame) = self.rx.try_recv() {
+            if let axum::extract::ws::Message::Text(text) = frame {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame[0] == "EVENT" {
+                    events.push(frame[2].clone());
+                }
             }
         }
         events
+    }
+}
+
+impl Accessory {
+    /// Wait until every signal the relay has spawned so far has been sent.
+    async fn signals_sent(&self) {
+        let tasks = &self.state.read_state_signal_tasks;
+        tasks.close();
+        tokio::time::timeout(std::time::Duration::from_secs(10), tasks.wait())
+            .await
+            .expect("spawned signals did not finish within 10s");
+        tasks.reopen();
+    }
+
+    /// The signals `live` got, once the sends so far have finished.
+    async fn signals(&self, live: &mut Live) -> Vec<Value> {
+        self.signals_sent().await;
+        live.delivered()
     }
 }
 
@@ -1324,15 +1350,26 @@ async fn accessory_write_signals_no_one_until_the_operator_turns_it_on() {
     let mark = json!({"type":"mark_through","target":target,"message_id":message});
     let result = f.write(json!([mark])).await;
     assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
-    assert!(phone.events().await.is_empty(), "the flag is off");
+    assert!(f.signals(&mut phone).await.is_empty(), "the flag is off");
 }
 
-/// A committed write sends one read-state signal to each of the writer's
-/// connections that asked for it, and to no one else; a write that commits
-/// nothing sends none. Only the person may subscribe to their signal, and a
-/// client cannot publish one. Mutations: send the signal whatever was applied
-/// → RED (the invalid write signals); take the kind out of `P_GATED_KINDS` →
-/// RED (the other person subscribes to it), or out of `RESULT_GATED_KINDS`
+fn assert_restricted(refused: Result<(), String>, why: &str) {
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|reason| reason.starts_with("restricted:")),
+        "{why}: {refused:?}"
+    );
+}
+
+/// A write that changes read state sends one read-state signal to each of the
+/// writer's connections that asked for it, and to no one else; a write that
+/// commits nothing sends none (and one that commits no change sends none:
+/// [`accessory_a_write_that_changes_nothing_signals_no_one`]). Only the person
+/// may subscribe to their signal, and a client cannot publish one. Mutations:
+/// send the signal whatever was submitted → RED (the invalid write signals);
+/// take the kind out of `P_GATED_KINDS` → RED (the other person subscribes to
+/// it), or out of `RESULT_GATED_KINDS`
 /// → RED (an `ids` REQ skips the `#p` check); drop the WebSocket relay-only
 /// reject → RED (the forged signal is accepted); drop the nonce → RED (two
 /// requests in one second send the same event twice).
@@ -1345,21 +1382,9 @@ async fn accessory_write_signals_the_writers_own_connections() {
     for live in [&mut phone, &mut laptop] {
         live.subscribe(&f, &f.actor).await.expect("my own signal");
     }
-    let refused = other.subscribe(&f, &f.actor).await;
-    assert!(
-        refused
-            .as_ref()
-            .is_err_and(|r| r.starts_with("restricted:")),
-        "{refused:?}"
-    );
+    assert_restricted(other.subscribe(&f, &f.actor).await, "their signal");
     let by_id = other.req(&f, json!({"kinds":[24260],"ids":["00".repeat(32)]}));
-    let refused = by_id.await;
-    assert!(
-        refused
-            .as_ref()
-            .is_err_and(|r| r.starts_with("restricted:")),
-        "knowing an id is not enough: {refused:?}"
-    );
+    assert_restricted(by_id.await, "knowing an id is not enough");
     other
         .subscribe(&f, &f.other)
         .await
@@ -1369,7 +1394,7 @@ async fn accessory_write_signals_the_writers_own_connections() {
     let message = f.post("hello", 1, false).await;
     let result = f.write(json!([{"type":"mark_read","target":target}])).await;
     assert_eq!(result["outcomes"], json!([{"status":"invalid"}]));
-    assert!(phone.events().await.is_empty(), "nothing committed");
+    assert!(f.signals(&mut phone).await.is_empty(), "nothing committed");
 
     let mark = json!({"type":"mark_through","target":target,"message_id":message});
     let result = f.write(json!([mark, mark])).await;
@@ -1377,12 +1402,15 @@ async fn accessory_write_signals_the_writers_own_connections() {
         result["outcomes"],
         json!([{"status":"applied"},{"status":"applied"}])
     );
-    // A second request straight after, almost always in the same second.
-    f.write(json!([mark])).await;
+    // A second request straight after, almost always in the same second,
+    // that changes something too.
+    f.write(json!([{"type":"mark_unread","target":target}]))
+        .await;
     let relay = f.state.relay_keypair.public_key().to_hex();
     let me = f.actor.public_key().to_hex();
+    f.signals_sent().await;
     for live in [&mut phone, &mut laptop] {
-        let events = live.events().await;
+        let events = live.delivered();
         assert_eq!(events.len(), 2, "one signal per request: {events:?}");
         for signal in &events {
             assert_eq!(
@@ -1395,19 +1423,72 @@ async fn accessory_write_signals_the_writers_own_connections() {
             "a repeat would be dropped"
         );
     }
-    assert!(quiet.events().await.is_empty(), "no REQ, no signal");
-    assert!(other.events().await.is_empty(), "not theirs");
+    assert!(quiet.delivered().is_empty(), "no REQ, no signal");
+    assert!(other.delivered().is_empty(), "not theirs");
 
     let forged = EventBuilder::new(Kind::Custom(24260), "")
         .tag(Tag::public_key(f.other.public_key()))
         .sign_with_keys(&f.actor)
         .unwrap();
     crate::handlers::event::handle_event(forged, phone.conn.clone(), f.state.clone()).await;
-    let ack = phone.next().await.expect("OK");
+    let ack = phone.next().await;
     assert_eq!((&ack[0], &ack[2]), (&json!("OK"), &json!(false)), "{ack}");
     assert!(ack[3].as_str().unwrap().contains("relay-only"), "{ack}");
     assert!(
-        other.events().await.is_empty(),
+        f.signals(&mut other).await.is_empty(),
         "a forged signal reaches no one"
     );
+}
+
+/// A request signals only when something changed: a repeated `mark_through`,
+/// a `mark_read` of a mention already read, and a `carry_unread` after the
+/// carryover closed are `applied` on the wire and signal no one, alone or
+/// together in a batch; a real change signals once, after a request that
+/// changed nothing too. Every count is exact: the test waits for the sends
+/// to finish, not for quiet.
+/// Mutations: signal when any intent is `applied` (the old gate) → RED on the
+/// repeats; report every write as changed in buzz-db → RED likewise.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_a_write_that_changes_nothing_signals_no_one() {
+    let f = Accessory::with_signal(true).await;
+    let mut phone = Live::open(&f, &f.actor);
+    phone.subscribe(&f, &f.actor).await.expect("my own signal");
+    // The account starts before the messages, so they are unread.
+    f.get("/buzz/v1/me/activity?kinds=channel").await;
+    let ping = f.post("for you", 1, true).await;
+    let later = f.post("later", 2, false).await;
+    let target = json!({ "channel_id": f.channel });
+    let through = json!({"type":"mark_through","target":target,"message_id":later});
+    let read = json!({"type":"mark_read","target":target,"message_id":ping});
+    let carry = json!({"type":"carry_unread","target":target});
+    let flag = json!({"type":"mark_unread","target":target});
+    let applied = |n: usize| json!(vec![json!({"status":"applied"}); n]);
+
+    // Each write below is `applied` on the wire; the count of signals after
+    // it is what the person's other devices see.
+    let mut signals_after = async |intents: Value| {
+        let n = intents.as_array().unwrap().len();
+        let result = f.write(intents).await;
+        assert_eq!(result["outcomes"], applied(n), "{result}");
+        f.signals(&mut phone).await.len()
+    };
+    assert_eq!(signals_after(json!([through])).await, 1, "first mark");
+    assert_eq!(signals_after(json!([through])).await, 0, "repeated mark");
+    assert_eq!(signals_after(json!([read])).await, 1, "first mention read");
+    assert_eq!(
+        signals_after(json!([read])).await,
+        0,
+        "mention already read"
+    );
+    assert_eq!(signals_after(json!([carry])).await, 0, "carry after close");
+    assert_eq!(
+        signals_after(json!([through, read, carry])).await,
+        0,
+        "a batch of no-ops"
+    );
+    // A change among no-ops, and a change after a request of none: one each.
+    assert_eq!(signals_after(json!([through, flag, carry])).await, 1);
+    assert_eq!(signals_after(json!([read])).await, 0);
+    assert_eq!(signals_after(json!([through])).await, 1, "clears the flag");
 }

@@ -23,7 +23,8 @@ pub(super) fn spawn(state: &Arc<AppState>, tenant: &TenantContext, actor: Public
         return;
     }
     let (state, tenant) = (Arc::clone(state), tenant.clone());
-    tokio::spawn(async move { send(&state, &tenant, &actor).await });
+    let tracker = state.read_state_signal_tasks.clone();
+    tracker.spawn(async move { send(&state, &tenant, &actor).await });
 }
 
 async fn send(state: &AppState, tenant: &TenantContext, actor: &PublicKey) {

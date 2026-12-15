@@ -227,17 +227,21 @@ sooner when they subscribe to the read-state signal.
 Extension `buzz-v1-read-state-signal`, listed in NIP-11 `supported_extensions`
 only where `buzz_v1` is served and only when the operator has turned it on
 ([Rollout](#read-state-signal-rollout)). After a `POST /me/read-state` in
-which at least one intent is `applied`, the relay sends one ephemeral event, signed by the
-relay's own key, to every connection of that person that asked for it, on
-every relay node, the writing device's included:
+which at least one intent changed read state (below), the relay sends one
+ephemeral event, signed by the relay's own key, to every connection of that
+person that asked for it, on every relay node, the writing device's included:
 
 ```json
 {"kind":24260,"pubkey":"<relay>","tags":[["p","<your pubkey>"]],
  "content":"<opaque nonce>", ...}
 ```
 
-A connection asks with a REQ for `{"kinds":[24260],"#p":["<own pubkey>"]}`
-after it authenticates (NIP-42) as that pubkey. A REQ that can match kind
+A connection asks with a REQ for
+`{"kinds":[24260],"#p":["<own pubkey>"],"limit":0}` after it authenticates
+(NIP-42) as that pubkey. Keep `"limit":0`: the event is never stored, so there
+is no history to return, and without it every connect and reconnect runs a
+history query over the event store for nothing, whose failure closes the live
+subscription. A REQ that can match kind
 24260 must name only the reader in `#p`, even with `ids`, or the relay closes
 it, so no one receives another person's signal. A live REQ with no `kinds`
 and `#p` naming only the reader matches it too, as it matches every
@@ -248,18 +252,32 @@ The signal carries no ids or state. It means "read `since` now". A device
 that gets it reads `since` as it does on foreground, with at most one read in
 flight and one trailing read after it, each after a random 0–2 second delay.
 A signal that arrives while a read is in flight, one the device started for
-its own write included, is covered by that trailing read. A device does not
-skip a signal because it just wrote: its own `POST` returns only its own
-write, and another device's write a moment later is known only from the
-signal. A device with the [mention feed](#mentions) open also reads that
+its own write included, is covered by that trailing read. A signal that
+arrives before a `since` read starts is covered by that read, so a device
+that reads `since` after its own `POST` needs no second read for a signal of
+its own that has already arrived; one that arrives during the read costs the
+one trailing read. A device cannot tell its own signal from another device's,
+so it does not skip one because it just wrote: its own `POST` returns only
+its own write, and another device's write a moment later is known only from a
+signal that arrives after its read started. A device with the
+[mention feed](#mentions) open also reads that
 feed's first page again, with the same `unread` filter, in the same
 coalesced read: `since` returns `totals.mention` but not which mention
 changed, and a count that stops at 99 can stay the same while the feed
 changes, so compare rows, not totals. One
-request sends one signal however many intents it applied, including an
-`applied` intent that changed nothing. A request with no `applied` intent
-sends none: all `invalid` or `blocked`, or `unknown` after a timeout, which
-the device's own retry or next `since` read settles. A missed signal
+request sends one signal however many intents changed something. An intent
+changed read state when it moved a read position, set a state or the unread
+flag, read a mention that was unread, or made mentions unread again. An intent
+that is `applied` on the wire but left everything as it was changed nothing:
+a repeated `mark_through` or an older one that clears no unread flag, a
+`mark_read` of a mention already read,
+or a `carry_unread` after the carryover closed. A request in which no intent
+changed anything sends no signal: all of them no-ops, `invalid` or `blocked`,
+or `unknown` after a timeout, which the device's own retry or next `since`
+read settles. A retry of a write that had committed before its `unknown`
+finds nothing left to change, so it signals no one, and the person's other
+devices catch up at their next foreground read. The wire status of an intent does not change, and a client
+cannot tell which intents changed something. A missed signal
 costs only the next foreground read. A message from someone else sends no
 signal, since a client already receives it on its channel subscriptions.
 
@@ -604,6 +622,11 @@ These are accepted. Each is rare, and the counters above watch the first two.
   512 replies. A conversation whose newest 512 events hold no top-level message
   (a channel where everything since is reactions, edits or thread replies)
   shows no preview until a new one arrives.
+- Each signal makes a device with the mention feed open read the feed's first
+  page again, even for a write in an unrelated channel, because `since` does
+  not name the mention rows whose read state changed. It is at most one read
+  of the first page per coalesced read; later pages stay as they were until
+  the feed is reopened.
 - A `since` read walks all of the person's thread rows, live or not. They
   grow with every thread a person has ever been part of.
 - At most 64 people tagged by one message, and 1,024 people per channel per
