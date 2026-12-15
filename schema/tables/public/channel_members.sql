@@ -10,6 +10,7 @@ CREATE TABLE channel_members (
     invited_by  BYTEA,
     removed_at  TIMESTAMPTZ,
     removed_by  BYTEA,
+    removed_by_event BYTEA,
     hidden_at   TIMESTAMPTZ,
     -- When `hidden_at` was last cleared (the DM came back), for `/buzz/v1`
     -- `since` reads. NULL when never cleared.
