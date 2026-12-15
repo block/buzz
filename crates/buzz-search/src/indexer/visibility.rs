@@ -271,14 +271,7 @@ mod tests {
     #[tokio::test]
     async fn a_slot_closed_with_the_lease_stops_its_probe_and_starts_no_other() {
         // Nothing listens on the discard port, so a probe keeps retrying.
-        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
-            url: "http://127.0.0.1:9".into(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: "unused-".into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let index = crate::opensearch::test_client("http://127.0.0.1:9", "unused-");
         let community = CommunityId::from_uuid(uuid::Uuid::nil());
         let message = NewMessage {
             event_id: [7; 32],
