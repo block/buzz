@@ -192,7 +192,9 @@ async fn nip_fi_assertion_guard(
     request: Request<Body>,
     next: middleware::Next,
 ) -> axum::response::Response {
-    if state.config.nip_fi.mode.is_off() || nip_fi_guard_exempts(&state, &request) {
+    let global =
+        crate::nip_fi_policy::with_virtual_evidence(state.config.nip_fi.mode, request.headers());
+    if global.is_off() || nip_fi_guard_exempts(&state, &request) {
         return next.run(request).await;
     }
     if state.config.nip_fi.mode.denies_unconditionally() {
@@ -205,7 +207,7 @@ async fn nip_fi_assertion_guard(
             // retain its legacy rejection (e.g. Git's credential challenge).
             // The shared admission gate refuses this scope unconditionally;
             // this is never an optional-policy fallback or a data admission.
-            let mode = state.config.nip_fi.mode;
+            let mode = global;
             let policy = crate::nip_fi_policy::Policy {
                 community_id: uuid::Uuid::nil(),
                 mode,

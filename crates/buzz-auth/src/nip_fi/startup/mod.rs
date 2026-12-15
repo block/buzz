@@ -41,6 +41,17 @@ impl NipFiMode {
         }
     }
 
+    /// Relay modes govern only the configured JWT issuers. Virtual evidence
+    /// names a community's own allowlist, which its operator switch governs,
+    /// so a request presenting it is enforced in every mode but repair.
+    pub const fn with_virtual_evidence(self, presented: bool) -> Self {
+        if presented && !self.denies_unconditionally() {
+            Self::Enforce
+        } else {
+            self
+        }
+    }
+
     /// Fail closed when a dependency needed to decide policy is unavailable.
     pub const fn unavailable() -> Self {
         Self::DenyProtected

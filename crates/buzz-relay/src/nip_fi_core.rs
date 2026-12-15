@@ -286,9 +286,11 @@ impl Communities<'_> {
     }
 }
 
-/// Resolve the request's community: the JWT source's community with its virtual
-/// issuer state, or, only at a Host the JWT source confirms unmapped, a
-/// virtual-only community. An unavailable JWT source never falls back.
+/// Resolve the request's community: the JWT source's community, carrying its
+/// virtual issuer state only for virtual evidence, or, only at a Host the JWT
+/// source confirms unmapped, a virtual-only community. There, virtual
+/// evidence with the switch off is `evidence_rejected`, while other requests
+/// keep the JWT source's class. An unavailable JWT source never falls back.
 async fn resolve_with_virtual_issuer<F, Fut>(
     jwt: Communities<'_>,
     headers: &HeaderMap,
@@ -298,24 +300,34 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = VirtualIssuer>,
 {
+    let presented = presents_virtual_evidence(headers);
     match jwt.resolve(headers).await {
         Ok(mut community) => {
-            // A mapped JWT host needs the virtual policy only for Nostr events.
-            if !matches!(extract_evidence(headers), Ok(AttachedEvidence::Event(_))) {
-                return Ok(community);
-            }
-            if let Issuers::Jwt(_, slot) = &mut community.issuers {
+            if let (true, Issuers::Jwt(_, slot)) = (presented, &mut community.issuers) {
                 *slot = virtual_issuer().await;
             }
             Ok(community)
         }
         Err(class) if jwt.confirms_unmapped(headers) => match virtual_issuer().await {
             VirtualIssuer::On(community) => Ok(ResolvedCommunity::virtual_only(community)),
+            VirtualIssuer::Off if presented => Err(DenialClass::EvidenceRejected),
             VirtualIssuer::Off => Err(class),
             VirtualIssuer::Unavailable => Err(DenialClass::AuthorizationUnavailable),
         },
         Err(class) => Err(class),
     }
+}
+
+/// Whether any evidence field names the `Nostr` scheme, however malformed,
+/// repeated or combined. Such a request asked for virtual-issuer admission
+/// and must be refused, never served as if it carried no evidence.
+pub(crate) fn presents_virtual_evidence(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(CLIENT_ATTACHED_HEADER)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|field| field.trim_start().split(' ').next() == Some("Nostr"))
 }
 
 impl<'a> From<&'a NipFiCommunities> for Communities<'a> {
@@ -1308,11 +1320,6 @@ pub(crate) mod tests {
                 .expect("virtual-only");
             assert!(community.jwt_binding().is_none());
             assert_eq!(community.virtual_issuer().unwrap().unwrap().audience, AUD);
-            // Off keeps the JWT source's own unmapped-Host class.
-            assert_eq!(
-                resolve(&jwt, &h, VirtualIssuer::Off).await.err(),
-                resolve_community(&h, &jwt).err()
-            );
             assert_eq!(
                 resolve(&jwt, &h, VirtualIssuer::Unavailable).await.err(),
                 Some(DenialClass::AuthorizationUnavailable)
@@ -1382,6 +1389,52 @@ pub(crate) mod tests {
                 assert!(community.jwt_binding().is_none());
                 assert_eq!(community.virtual_issuer().unwrap().unwrap().audience, AUD);
             }
+        }
+
+        // At a confirmed-unmapped Host with the switch off, virtual evidence
+        // is refused as evidence; anything else keeps the JWT source's class.
+        // Mutation: returning the JWT class serves an Off-mode carrier.
+        #[tokio::test]
+        async fn disabled_virtual_issuer_refuses_only_virtual_evidence() {
+            let jwt = NipFiCommunities::default();
+            for (evidence, expected) in [
+                ("Nostr eyJ9", Some(DenialClass::EvidenceRejected)),
+                ("Nostr %%%", Some(DenialClass::EvidenceRejected)),
+                (
+                    "Bearer a.b.c",
+                    resolve_community(&at("v.example.org", "x"), &jwt).err(),
+                ),
+            ] {
+                let h = at("v.example.org", evidence);
+                assert_eq!(
+                    resolve(&jwt, &h, VirtualIssuer::Off).await.err(),
+                    expected,
+                    "{evidence}"
+                );
+            }
+        }
+
+        // Any field naming the Nostr scheme counts, however malformed, so
+        // a damaged carrier is refused instead of treated as absent.
+        #[test]
+        fn virtual_evidence_is_any_nostr_scheme_field() {
+            for (fields, expected) in [
+                (&["Nostr eyJ9"][..], true),
+                (&["Nostr %%%"], true),
+                (&["Bearer a.b.c, Nostr x"], true),
+                (&["Nostr eyJ9, Bearer x"], true),
+                (&["Bearer a.b.c", "Nostr x"], true),
+                (&["Bearer a.b.c"], false),
+                (&["nostr x"], false),
+                (&["NostrX"], false),
+            ] {
+                let mut h = HeaderMap::new();
+                for field in fields {
+                    h.append(CLIENT_ATTACHED_HEADER, field.parse().unwrap());
+                }
+                assert_eq!(presents_virtual_evidence(&h), expected, "{fields:?}");
+            }
+            assert!(!presents_virtual_evidence(&HeaderMap::new()));
         }
     }
 
