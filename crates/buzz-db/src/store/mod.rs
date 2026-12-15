@@ -43,6 +43,8 @@ mod event_hydration;
 pub mod git_visibility;
 /// Applying a membership authority's member list (NIP-MA).
 pub mod membership_authority;
+/// What changing a channel's membership authority writes.
+pub(crate) mod membership_authority_change;
 /// The lists a membership authority's channel accepted, kept for decisions.
 pub(crate) mod membership_authority_lists;
 /// The requests a membership authority's channel holds for it to decide.

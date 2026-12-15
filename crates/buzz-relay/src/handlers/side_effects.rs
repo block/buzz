@@ -2027,13 +2027,14 @@ async fn emit_group_discovery_events_inner(
         |channel, members| {
             // A group is published as mentionable only while the relay routes
             // its mentions (the builder also leaves out archived groups).
-            let channel = channel
-                .clone()
-                .publishing_mentionable(state.config.mentionable_groups);
-            Ok(buzz_db::channel::group_metadata_tags(&channel, members)
-                .into_iter()
-                .map(Tag::parse)
-                .collect::<Result<Vec<_>, _>>()?)
+            Ok(buzz_db::channel::group_metadata_tags(
+                channel,
+                members,
+                state.config.mentionable_groups,
+            )
+            .into_iter()
+            .map(Tag::parse)
+            .collect::<Result<Vec<_>, _>>()?)
         },
     )
     .await?;

@@ -37,7 +37,7 @@ impl UserDeletionStore {
         )
         })?;
         let mismatch: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM events e WHERE e.community_id=$1 AND e.kind IN (39000,39001,39002) AND e.deleted_at IS NULL AND e.pubkey<>$3 AND EXISTS(SELECT 1 FROM channel_members m WHERE m.community_id=e.community_id AND m.channel_id=e.channel_id AND m.pubkey=ANY($2)) AND NOT EXISTS(SELECT 1 FROM channels c WHERE c.community_id=e.community_id AND c.id=e.channel_id AND c.membership_authority IS NOT NULL))",
+            "SELECT EXISTS(SELECT 1 FROM events e WHERE e.community_id=$1 AND e.kind IN (39000,39001,39002) AND e.deleted_at IS NULL AND e.pubkey<>$3 AND EXISTS(SELECT 1 FROM channel_members m WHERE m.community_id=e.community_id AND m.channel_id=e.channel_id AND m.pubkey=ANY($2)) AND NOT EXISTS(SELECT 1 FROM channels c WHERE c.community_id=e.community_id AND c.id=e.channel_id AND c.membership_authority IS NOT NULL) AND NOT (e.kind=39002 AND EXISTS(SELECT 1 FROM membership_authority_lists l WHERE l.community_id=e.community_id AND l.channel_id=e.channel_id AND l.list_id=e.id)))",
         ).bind(community).bind(&targets).bind(signer.public_key().to_bytes().as_slice()).fetch_one(&mut *tx).await?;
         if mismatch {
             return Err(invalid(
@@ -102,7 +102,10 @@ impl UserDeletionStore {
             }
             crate::channel_members::acquire_channel_membership_lock(tx.conn(), community, channel)
                 .await?;
-            let mismatch: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND channel_id=$2 AND kind IN (39000,39001,39002) AND deleted_at IS NULL AND pubkey<>$3)")
+            // A list the channel's authority signed (its handoff list, once the
+            // channel is back with the relay) is the authority's, not a sign
+            // that the relay's key changed.
+            let mismatch: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events e WHERE e.community_id=$1 AND e.channel_id=$2 AND e.kind IN (39000,39001,39002) AND e.deleted_at IS NULL AND e.pubkey<>$3 AND NOT (e.kind=39002 AND EXISTS(SELECT 1 FROM membership_authority_lists l WHERE l.community_id=e.community_id AND l.channel_id=e.channel_id AND l.list_id=e.id)))")
                 .bind(community.as_uuid()).bind(channel).bind(relay.as_slice()).fetch_one(tx.conn()).await?;
             if mismatch {
                 return Err(invalid(
@@ -171,10 +174,9 @@ pub(super) async fn rebuild(
     .bind(signer.public_key().to_bytes().as_slice())
     .fetch_one(tx.conn())
     .await?;
-    let channel = channel.publishing_mentionable(advertised);
     for kind in [39000, 39001, 39002] {
         let tags = if kind == 39000 {
-            crate::channel::group_metadata_tags(&channel, &members)
+            crate::channel::group_metadata_tags(&channel, &members, advertised)
                 .into_iter()
                 .map(Tag::parse)
                 .collect::<std::result::Result<Vec<_>, _>>()

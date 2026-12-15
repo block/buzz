@@ -353,6 +353,9 @@ pub(crate) async fn accept_list(
             now,
             buzz_db::membership_authority::AuthorityListPolicy {
                 relay_keys: &state.relay_keypair,
+                allow_upgrade: false,
+                allow_handoff: false,
+                mentionable_groups: state.config.mentionable_groups,
             },
         )
         .await
@@ -385,6 +388,9 @@ pub(crate) async fn accept_list(
         }
         AuthorityListWrite::Handoff => {
             return Err(IngestError::Rejected(HANDOFF_NOT_SUPPORTED.into()));
+        }
+        AuthorityListWrite::Declined(refusal) => {
+            return Err(IngestError::Rejected(format!("restricted: {refusal}")));
         }
     };
 

@@ -1820,6 +1820,9 @@ async fn a_late_eviction_leaves_a_key_a_later_list_put_back() {
             now(),
             buzz_db::membership_authority::AuthorityListPolicy {
                 relay_keys: &state.relay_keypair,
+                allow_upgrade: false,
+                allow_handoff: false,
+                mentionable_groups: false,
             },
         )
         .await

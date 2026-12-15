@@ -976,8 +976,7 @@ async fn reconcile_channels(
                 // switch, so it never advertises a group as mentionable; the
                 // relay adds the flag back on the group's next edit or
                 // re-emission.
-                let channel = channel.clone().publishing_mentionable(false);
-                let tags = buzz_db::channel::group_metadata_tags(&channel, &members)
+                let tags = buzz_db::channel::group_metadata_tags(channel, &members, false)
                     .into_iter()
                     .map(Tag::parse)
                     .collect::<Result<Vec<_>, _>>()?;
