@@ -516,6 +516,7 @@ async fn prepare_image_metadata(
     config: &MediaConfig,
     input: MetadataInput,
 ) -> Result<BlobMeta, MediaError> {
+    let started = std::time::Instant::now();
     let mut meta = store_image_thumbnails(
         storage,
         config,
@@ -525,8 +526,17 @@ async fn prepare_image_metadata(
         &input.ext,
     )
     .await?;
+    record_build("upload", started);
     meta.uploaded_at = input.uploaded_at;
     Ok(meta)
+}
+
+/// Record a build in `buzz_media_build_seconds`, from its start until its last
+/// output is stored. `build` is `upload` for the upload pass, else the name of
+/// the variant built on request.
+pub fn record_build(build: &'static str, started: std::time::Instant) {
+    metrics::histogram!("buzz_media_build_seconds", "build" => build)
+        .record(started.elapsed().as_secs_f64());
 }
 
 /// Generate an image's metadata and store its thumbnails.

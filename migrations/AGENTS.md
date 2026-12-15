@@ -24,8 +24,7 @@ Before changing anything in this directory, read
   versions.
 - Never edit a merged migration. Fix forward.
 - Adding a `community_id` table has its own checklist in that document. A
-  tenant-owned one is blocked until desired-state bootstraps stop attaching
-  fence triggers to every `community_id` table.
+  tenant-owned one is fenced by application admission, never a trigger.
 - Keep every migration safe for the relay that is currently deployed, whether
   migrations run at startup or out of band. Ship in this order: new schema,
   then new code, then backfill, then constraints and cleanup. A contract

@@ -73,6 +73,31 @@ mode the relay serves the read at once and runs the check in the background;
 reads beyond a per-process cap are not checked. See
 [operator-private-media.md](operator-private-media.md).
 
+Two metrics show what clients read and what building costs (uploads are
+counted [by usage](#upload-usage)):
+
+- `buzz_media_reads_total` counts every authenticated GET and HEAD of a
+  media path once its response status is known, including each range
+  request, by `variant` (`original`, `thumb_webp`, `thumb_jpg`, `emoji`,
+  `medium`, `large`) and `outcome`:
+  - `stored`: served from storage.
+  - `built`: built for this request.
+  - `original`: a variant path served the original, which fits the variant
+    or is an animation it keeps whole.
+  - `busy`: every build slot was taken.
+  - `missing`: 404, including a read the access gate refuses.
+  - `error`: any other failure, such as an unsatisfiable range or a failed
+    storage fetch.
+- `buzz_media_build_seconds` times each successful build, by `build`:
+  - `upload`: everything after the original is stored, from its one decode
+    to the last thumbnail stored. Receiving and validating the body is left
+    out.
+  - `thumb`, `emoji`, `medium`, `large`: a build on request, from taking a
+    slot (fetching the original, decoding, resizing, encoding) until the
+    variant is stored. A `thumb` build stores both thumbnail formats.
+
+  Waiting for a slot is not a build; a request turned away counts as `busy`.
+
 ### Rules for every variant
 
 - **Never upscale.** When the original fits within a variant's long edge, the
@@ -113,6 +138,18 @@ The pixel cap bounds decoding at about 1.5 s per emoji. The frame cap bounds
 encoding near 1 s (about 2 ms a frame at 128 px) and the frames held in
 memory at 32 MB; a 2 MB GIF of small frames can hold 12,000 of them. File
 size is not a useful cap: a 334 KB GIF can decode to 200 million pixels.
+
+## Upload usage
+
+An upload may say how its image will be displayed with one `usage` tag in its
+kind 24242 Blossom auth event: `emoji`, `attachment` or `avatar`
+([NIP-B7-labels](nips/NIP-B7-labels.md)). A missing, repeated or unknown tag
+counts as no hint. The hint is meant to choose which variant, if any, to build
+before the first request. Every variant URL works for every upload, so a wrong
+or missing hint can cost a build on request, never a missing image. For now
+the relay only counts it: `buzz_media_upload_usage_total` counts accepted
+image uploads by `usage`, one of the values, `none` without a tag, or
+`unknown` for any other tag.
 
 ## Loading media in clients
 

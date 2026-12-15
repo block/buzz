@@ -36,6 +36,8 @@ pub mod kind;
 pub mod network;
 /// NIP-10 thread-marker parsing — shared `root`/`reply` marker resolver.
 pub mod nip10;
+/// NIP-FI mode and community rollout policy, shared by the relay and DB writes.
+pub mod nip_fi;
 /// Agent observer frame helpers.
 pub mod observer;
 /// NIP-AB device pairing — crypto primitives, message types, and errors.
