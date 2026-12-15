@@ -63,7 +63,12 @@ async fn try_create(
     (id, try_publish(state, tenant, keys, 9007, &tags).await)
 }
 
-async fn count_events(state: &AppState, tenant: &TenantContext, channel: Uuid, kind: i32) -> i64 {
+pub(super) async fn count_events(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: Uuid,
+    kind: i32,
+) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = $3",
     )
@@ -77,7 +82,7 @@ async fn count_events(state: &AppState, tenant: &TenantContext, channel: Uuid, k
 
 /// The global membership notices (kind:44100, stored without a channel)
 /// that name `channel` in their `h` tag.
-async fn added_notices(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i64 {
+pub(super) async fn added_notices(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM events WHERE community_id = $1 AND kind = 44100 \
          AND tags @> $2::jsonb",
@@ -89,7 +94,7 @@ async fn added_notices(state: &AppState, tenant: &TenantContext, channel: Uuid) 
     .expect("count notices")
 }
 
-async fn member_rows(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i64 {
+pub(super) async fn member_rows(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM channel_members WHERE community_id = $1 AND channel_id = $2",
     )

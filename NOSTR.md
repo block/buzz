@@ -58,7 +58,7 @@ PGPASSWORD=buzz_dev psql -h localhost -U buzz -d buzz -c \
 | **Group deletion (kind:9008)** | ✅ | Owner only. A channel created with a membership authority (NIP-MA) has no owner until the authority's first list, so until then its creator may delete it. |
 | **Leave group (kind:9022)** | ✅ | Any member. Last-owner guard prevents orphaned groups. |
 | **Group metadata (kind:39000)** | ✅ | Relay-signed; always `d`, `name`, `t`, `P`, `created_at`, `join_role`. Every new publication includes `community` (the channel's community UUID, as in NIP-GG). Older events may lack it; `public` or `private`; `restricted` and `closed` per the access flags below; `unlisted` when the channel is unlisted; `admin_adds` when only owners and admins can add people; `about` only if description non-empty; `hidden` for DM channels and private system channels; `auto_join` while the channel is a default channel |
-| **Groups** | ✅ | kind:9007 `["channel_type", "group"]`: a named list of people, always open, never agents, and `admin_adds` on unless turned off. Read only by id (`#h`, or `#d` on 39000–39003) or with `#t:["group"]`. See [Groups](#groups). |
+| **Groups** | ✅ | kind:9007 `["channel_type", "group"]`: a named list of people, always open, never agents, and `admin_adds` on unless turned off. A group with a membership authority (NIP-MA) follows the authority's list as published and has no creator owner. Read only by id (`#h`, or `#d` on 39000–39003) or with `#t:["group"]`. See [Groups](#groups). |
 | **Unlisted channels** | ✅ | kind:9002 `["unlisted", "true"\|"false"]`, owner/admin, or at creation on kind:9007. An unlisted open channel is left out of every read that does not name it, for non-members: channel lists, kind:39000 without `#d`, messages, COUNT, NIP-50 search and artifact queries. Naming it by `#h` (or `#d` on 39000–39003) reads it, and kind:9021 joins it, as for any open channel. See [Unlisted channels](#unlisted-channels). |
 | **Admin-only adds** | ✅ | kind:9002 `["admin_adds", "true"\|"false"]`, owner/admin, or at creation on kind:9007. While it is on, only owners and admins can add people (kind:9000) or change roles, and nobody joins on their own (kind:9021). See [Admin-only adds](#admin-only-adds). |
 | **Group admins (kind:39001)** | ✅ | Relay-signed; `d`, channel type `t` and creator `P` tags + `p` tags with roles (`owner`, `admin`) |
@@ -418,9 +418,15 @@ relay always keeps three rules for it:
   added, so a key added before its owner is first recorded counts as a
   person and stays in the group. A group takes no posts, so a kind:9000 that
   asks for the [`writer`](#writer-role) role is refused too, with
-  `a group has no writer role`.
+  `a group has no writer role`. A group with a membership authority
+  (NIP-MA) is the exception: the relay applies the authority's list as
+  published, agents and the `bot` role included. The authority should keep
+  the group people-only, but its list is the one that counts, so nothing
+  enforces that.
 
-Anyone can create a group and becomes its owner. A group takes only the
+Anyone can create a group and becomes its owner, except a group created
+with a membership authority (NIP-MA), which has no members, and so no owner,
+until the authority's first list. A group takes only the
 kinds that manage it: kind:5, 9000, 9001, 9002, 9005, 9007, 9008, 9021
 and 9022, each with empty content. A kind:9021 join follows the channel
 rules. With `admin_adds` on, the relay refuses every join, a member's
