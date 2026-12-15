@@ -8,7 +8,7 @@ use crate::settings::{flags::EvaluationContext, registry::Live};
 use buzz_core::kind::KIND_SCHEDULE_STATUS;
 use buzz_core::{CommunityId, StoredEvent, TenantContext};
 use buzz_db::scheduled_send::{
-    ActiveSchedule, InstructionOutcome, NipFiAdmissionContext, OwnerProvenance, ScheduleInstruction,
+    ActiveSchedule, InstructionOutcome, OwnerProvenance, ScheduleInstruction,
 };
 use buzz_pubsub::EventTopic;
 use nostr::{Event, EventBuilder, Keys, Kind, PublicKey, Tag, Timestamp};
@@ -72,14 +72,9 @@ pub(crate) const EXTENSION: &str = "nip-sl";
 pub(crate) fn deferred_disconnect_modes(
     state: &AppState,
 ) -> &'static [buzz_db::NipFiDisconnectMode] {
-    if state.config.nip_fi.mode.enforces() && state.config.nip_fi.accept_shadow_disconnects {
-        &[
-            buzz_db::NipFiDisconnectMode::Enforce,
-            buzz_db::NipFiDisconnectMode::Shadow,
-        ]
-    } else {
-        &[buzz_db::NipFiDisconnectMode::Enforce]
-    }
+    buzz_db::scheduled_send::deferred_disconnect_modes(
+        state.config.nip_fi.mode.enforces() && state.config.nip_fi.accept_shadow_disconnects,
+    )
 }
 
 /// Whether this relay process meets the process-level prerequisites to run
@@ -634,37 +629,10 @@ pub(crate) async fn accept(
             })
         }
     };
-    let nip_fi = match deferred.and_then(|d| d.nip_fi.as_ref()) {
-        Some(fi) => {
-            let admission = if let Some((secs, nanos)) = fi.admitted_at_storage {
-                buzz_db::scheduled_send::NipFiAdmissionTime::Exact(secs, nanos)
-            } else if let Some(admitted_at_mono) = fi.admitted_at_mono {
-                buzz_db::scheduled_send::NipFiAdmissionTime::Monotonic(admitted_at_mono)
-            } else {
-                // Fail closed: never accept a NIP-FI deferred action without a
-                // recorded admission instant.
-                return Err(IngestError::Internal(
-                    "error: missing NIP-FI admission instant".into(),
-                ));
-            };
-            // Fail closed: a virtual-issuer admission must carry the grant
-            // generation it read, or nothing would fence its work.
-            if fi.virtual_issuer && fi.grant_generation.is_none() {
-                return Err(IngestError::Internal(
-                    "error: missing NIP-FI virtual grant generation".into(),
-                ));
-            }
-            Some(NipFiAdmissionContext {
-                issuer: fi.issuer.as_str(),
-                iat_secs: fi.iat_secs,
-                iat_nanos: fi.iat_nanos,
-                admission,
-                admission_owner: fi.owner.or(stored_owner),
-                grant_generation: fi.grant_generation,
-            })
-        }
-        None => None,
-    };
+    let nip_fi = deferred
+        .and_then(|d| d.nip_fi.as_ref())
+        .map(|fi| fi.admission_context(stored_owner))
+        .transpose()?;
     let outcome = state
         .db
         .store_schedule_instruction(

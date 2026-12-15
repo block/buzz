@@ -360,6 +360,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let db_defaults = DbConfig::default();
     let db_config = DbConfig {
         push_enabled: config.push_enabled,
+        require_relay_membership: config.require_relay_membership,
+        pubkey_allowlist_enabled: config.pubkey_allowlist_enabled,
+        nip_fi_accept_shadow_disconnects: config.nip_fi.mode.enforces()
+            && config.nip_fi.accept_shadow_disconnects,
+        nip_fi_community_policy: config.nip_fi.community_policy(),
         max_communities_per_owner: process_setting(&env, &settings::MAX_COMMUNITIES_PER_OWNER),
         database_url: config.database_url.clone(),
         read_database_url: config.read_database_url.clone(),
@@ -733,6 +738,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     .map_err(|e| anyhow::anyhow!("Search indexer DB URL is invalid: {e}"))?;
             let indexer = buzz_search::indexer::Indexer::new(db.clone(), index)
                 .with_pool(&pool)
+                .with_batch_size(config.search_indexer_batch_size)
                 .with_flags(search_indexer_flags_getter(&feature_flags));
             Some((indexer, pool))
         }
@@ -1525,6 +1531,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     if state.config.nip_fi.mode.evaluates() {
         tokio::spawn(buzz_relay::nip_fi_store::run_nip_fi_store_pruner(
             state.db.clone(),
+            buzz_db::scheduled_send::deferred_disconnect_modes(
+                state.config.nip_fi.mode.enforces()
+                    && state.config.nip_fi.accept_shadow_disconnects,
+            ),
             jwks_refresh_cancel.child_token(),
         ));
     }

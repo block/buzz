@@ -12,14 +12,14 @@ use uuid::Uuid;
 use buzz_auth::Scope;
 use buzz_core::kind::{
     event_kind_u32, is_identity_archive_request_kind, is_parameterized_replaceable,
-    is_relay_admin_kind, KIND_AGENT_ENGRAM, KIND_AGENT_PROFILE, KIND_AGENT_TURN_METRIC,
-    KIND_APPROVAL_DENY, KIND_APPROVAL_GRANT, KIND_AUTH, KIND_BOOKMARK_LIST, KIND_BOOKMARK_SET,
-    KIND_CANVAS, KIND_CONTACT_LIST, KIND_DELETION, KIND_DM_ADD_MEMBER, KIND_DM_HIDE, KIND_DM_OPEN,
-    KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET, KIND_EVENT_REMINDER, KIND_FOLLOW_SET,
-    KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_GIFT_WRAP, KIND_GIT_ISSUE,
-    KIND_GIT_PATCH, KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST, KIND_GIT_REPO_ANNOUNCEMENT,
-    KIND_GIT_REPO_STATE, KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT, KIND_GIT_STATUS_MERGED,
-    KIND_GIT_STATUS_OPEN, KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES,
+    is_relay_admin_kind, KIND_AGENT_ENGRAM, KIND_AGENT_PROFILE, KIND_AGENT_ROLE_GRANT,
+    KIND_AGENT_TURN_METRIC, KIND_APPROVAL_DENY, KIND_APPROVAL_GRANT, KIND_AUTH, KIND_BOOKMARK_LIST,
+    KIND_BOOKMARK_SET, KIND_CANVAS, KIND_CONTACT_LIST, KIND_DELETION, KIND_DM_ADD_MEMBER,
+    KIND_DM_HIDE, KIND_DM_OPEN, KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET,
+    KIND_EVENT_REMINDER, KIND_FOLLOW_SET, KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE,
+    KIND_GIFT_WRAP, KIND_GIT_ISSUE, KIND_GIT_PATCH, KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST,
+    KIND_GIT_REPO_ANNOUNCEMENT, KIND_GIT_REPO_STATE, KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT,
+    KIND_GIT_STATUS_MERGED, KIND_GIT_STATUS_OPEN, KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES,
     KIND_HUDDLE_PARTICIPANT_JOINED, KIND_HUDDLE_PARTICIPANT_LEFT, KIND_HUDDLE_STARTED,
     KIND_IA_ARCHIVE_REQUEST, KIND_IA_UNARCHIVE_REQUEST, KIND_LONG_FORM, KIND_MANAGED_AGENT,
     KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_MODERATION_BAN,
@@ -653,6 +653,7 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         KIND_CONTACT_LIST | KIND_READ_STATE | KIND_USER_STATUS | KIND_AGENT_ENGRAM
         | KIND_EVENT_REMINDER | KIND_PERSONA | KIND_TEAM | KIND_MANAGED_AGENT
         | KIND_PRIVATE_MANAGED_AGENT | KIND_TEAM_CATALOG | super::push_lease::KIND_PUSH_LEASE
+        | KIND_AGENT_ROLE_GRANT
         | buzz_core::kind::KIND_SCHEDULE_INSTRUCTION => Ok(Scope::UsersWrite),
         // NIP-AM: agent turn metrics are agent-authored global events (encrypted to owner).
         KIND_AGENT_TURN_METRIC => Ok(Scope::MessagesWrite),
@@ -910,6 +911,8 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
             | KIND_MANAGED_AGENT
             | KIND_PRIVATE_MANAGED_AGENT
             | KIND_TEAM_CATALOG
+            // NIP-OA role grants (30181): owner-signed, keyed by (owner, kind, d_tag).
+            | KIND_AGENT_ROLE_GRANT
             // NIP-34: git events use `a` tags (repo reference), not `h` tags (channel scope).
             // Parameterized replaceable kinds are keyed by (pubkey, kind, d_tag).
             | KIND_GIT_REPO_ANNOUNCEMENT
@@ -2646,6 +2649,7 @@ async fn author_type_label(
 /// signalled during a write-block), the moderation commands that lift a
 /// restriction, and schedule instructions (a timeout must not stop a cancel;
 /// the message inside an active instruction meets this gate as a message).
+/// Kind 30181 retirements are exempted by the event-specific ingest check.
 /// Bans exempt nothing.
 fn allowed_while_timed_out(kind: u32) -> bool {
     matches!(
@@ -2659,7 +2663,7 @@ fn allowed_while_timed_out(kind: u32) -> bool {
 
 /// The write-path verdict for a restriction snapshot, or `None` to admit.
 fn write_restriction_denial(
-    kind: u32,
+    allowed_during_timeout: bool,
     restriction: &buzz_db::moderation::RestrictionState,
     now: chrono::DateTime<Utc>,
 ) -> Option<IngestError> {
@@ -2670,12 +2674,9 @@ fn write_restriction_denial(
         ));
     }
     match restriction.muted_until {
-        Some(until) if until > now && !allowed_while_timed_out(kind) => {
-            Some(IngestError::AuthFailed(format!(
-                "restricted: you are timed out until {}",
-                until.timestamp()
-            )))
-        }
+        Some(until) if until > now && !allowed_during_timeout => Some(IngestError::AuthFailed(
+            format!("restricted: you are timed out until {}", until.timestamp()),
+        )),
         _ => None,
     }
 }
@@ -2701,6 +2702,15 @@ pub(crate) async fn enforce_write_restriction(
     kind: u32,
     pubkey: &nostr::PublicKey,
 ) -> Result<(), IngestError> {
+    enforce_write_restriction_for_action(state, tenant, pubkey, allowed_while_timed_out(kind)).await
+}
+
+async fn enforce_write_restriction_for_action(
+    state: &AppState,
+    tenant: &TenantContext,
+    pubkey: &nostr::PublicKey,
+    allowed_during_timeout: bool,
+) -> Result<(), IngestError> {
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_write_ban_check(tenant.community()).await;
     let restriction = state
@@ -2714,11 +2724,11 @@ pub(crate) async fn enforce_write_restriction(
                 )),
             )
         })?;
-    write_restriction_denial(kind, &restriction, Utc::now()).map_or(Ok(()), Err)
+    write_restriction_denial(allowed_during_timeout, &restriction, Utc::now()).map_or(Ok(()), Err)
 }
 
-/// Admission metadata carried from the WS session or HTTP request into NIP-SL
-/// deferred-action acceptance (NIP-SL §Acceptance checks, NIP-FI §Deferred actions).
+/// Admission metadata carried from the WS session or HTTP request into
+/// deferred-action acceptance (NIP-FI §Deferred actions).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DeferredActionAdmission {
     /// Verified NIP-FI assertion and durable-storage admission instant, if
@@ -2770,6 +2780,36 @@ impl DeferredNipFi {
             virtual_issuer: assertion.is_virtual_issuer(),
             grant_generation: assertion.grant_generation(),
         }
+    }
+
+    pub(super) fn admission_context(
+        &self,
+        fallback_owner: Option<[u8; 32]>,
+    ) -> Result<buzz_db::scheduled_send::NipFiAdmissionContext<'_>, IngestError> {
+        use buzz_db::scheduled_send::{NipFiAdmissionContext, NipFiAdmissionTime};
+
+        let admission = if let Some((secs, nanos)) = self.admitted_at_storage {
+            NipFiAdmissionTime::Exact(secs, nanos)
+        } else if let Some(admitted_at_mono) = self.admitted_at_mono {
+            NipFiAdmissionTime::Monotonic(admitted_at_mono)
+        } else {
+            return Err(IngestError::Internal(
+                "error: missing NIP-FI admission instant".into(),
+            ));
+        };
+        if self.virtual_issuer && self.grant_generation.is_none() {
+            return Err(IngestError::Internal(
+                "error: missing NIP-FI virtual grant generation".into(),
+            ));
+        }
+        Ok(NipFiAdmissionContext {
+            grant_generation: self.grant_generation,
+            issuer: &self.issuer,
+            iat_secs: self.iat_secs,
+            iat_nanos: self.iat_nanos,
+            admission,
+            admission_owner: self.owner.or(fallback_owner),
+        })
     }
 }
 
@@ -3231,7 +3271,10 @@ async fn ingest_event_in_mode(
 
     // Ban / timeout write-block. Runs before every kind-specific branch below
     // (commands, feedback, reports, moderation) so no write returns ahead of it.
-    enforce_write_restriction(state, tenant, kind_u32, auth.pubkey()).await?;
+    let allowed_during_timeout = allowed_while_timed_out(kind_u32)
+        || (kind_u32 == KIND_AGENT_ROLE_GRANT && super::agent_grant::is_retirement(&event));
+    enforce_write_restriction_for_action(state, tenant, auth.pubkey(), allowed_during_timeout)
+        .await?;
 
     let migration_write = matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
         && crate::admission::migration::is_labeled(&event);
@@ -4397,6 +4440,9 @@ async fn ingest_event_in_mode(
         })?;
         message = ok_message;
         (stored, inserted)
+    } else if kind_u32 == KIND_AGENT_ROLE_GRANT {
+        let nip_fi = deferred.and_then(|admission| admission.nip_fi.as_ref());
+        super::agent_grant::persist(tenant, state, &event, nip_fi).await?
     } else if kind_u32 == KIND_SOLO_MEMBER_ROLE {
         super::solo_member_role::persist(tenant, state, &event).await?
     } else if pin_command {

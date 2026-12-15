@@ -24,6 +24,35 @@ use crate::store::nip_fi_virtual::virtual_grant_is_current;
 use crate::user_mentions::MentionRow;
 use crate::{CommunityTx, Db, WriteScope};
 
+/// Namespaces used to fence deferred actions under the relay's shadow bridge policy.
+pub const fn deferred_disconnect_modes(accept_shadow: bool) -> &'static [NipFiDisconnectMode] {
+    use NipFiDisconnectMode::{Enforce, Shadow};
+    if accept_shadow {
+        &[Enforce, Shadow]
+    } else {
+        &[Enforce]
+    }
+}
+
+/// Latest record in the selected namespaces, including in-place scope merges.
+pub(super) async fn latest_disconnect_recorded(
+    conn: &mut sqlx::PgConnection,
+    modes: &[NipFiDisconnectMode],
+) -> Result<Option<(i64, i32)>> {
+    let mut latest = None;
+    for mode in modes {
+        let recorded: Option<(i64, i32)> = sqlx::query_as(
+            "SELECT recorded_at_secs, recorded_at_nanos FROM nip_fi_disconnects \
+             WHERE mode = $1 ORDER BY recorded_at_secs DESC, recorded_at_nanos DESC, id DESC LIMIT 1",
+        )
+        .bind(mode.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+        latest = latest.max(recorded);
+    }
+    Ok(latest)
+}
+
 /// The stored head of one schedule address.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScheduleHead {
@@ -53,6 +82,24 @@ pub enum NipFiAdmissionTime {
     /// Explicit `(secs, nanos)` storage-clock timestamp (for deterministic
     /// boundary tests).
     Exact(i64, i32),
+}
+
+impl NipFiAdmissionTime {
+    pub(super) async fn on_storage_clock(
+        self,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<(i64, i32)> {
+        match self {
+            Self::Monotonic(admitted_at_mono) => {
+                let (_, secs, nanos) = storage_clock_now_on(conn).await?;
+                Ok(reconstruct_admission_time(
+                    (secs, nanos),
+                    admitted_at_mono.elapsed(),
+                ))
+            }
+            Self::Exact(secs, nanos) => Ok((secs, nanos)),
+        }
+    }
 }
 
 /// NIP-FI admission metadata carried by a deferred-action instruction.
@@ -641,7 +688,7 @@ async fn lock_author_schedules(tx: &mut CommunityTx, author: &[u8]) -> Result<()
 /// Whether any durable NIP-FI disconnect record in `modes` fences an admission
 /// with `(issuer, iat, admitted_at)` for `author` or `owner`.
 #[allow(clippy::too_many_arguments)]
-async fn is_admission_fenced(
+pub(super) async fn is_admission_fenced(
     conn: &mut sqlx::PgConnection,
     modes: &[NipFiDisconnectMode],
     issuer: &str,
@@ -756,17 +803,7 @@ async fn write_instruction(
     let (issuer, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos) = if let Some(fi) =
         instruction.nip_fi
     {
-        let (admitted_secs, admitted_nanos) = match fi.admission {
-            NipFiAdmissionTime::Monotonic(admitted_at_mono) => {
-                let (_, secs, nanos) = storage_clock_now_on(tx.conn()).await?;
-                // Sample `.elapsed()` right AFTER `clock_timestamp()` returns
-                // (after pool and lock waits) so any wait biases `T0` slightly
-                // early (fail-closed) and never late.
-                let elapsed = admitted_at_mono.elapsed();
-                reconstruct_admission_time((secs, nanos), elapsed)
-            }
-            NipFiAdmissionTime::Exact(secs, nanos) => (secs, nanos),
-        };
+        let (admitted_secs, admitted_nanos) = fi.admission.on_storage_clock(tx.conn()).await?;
         let owner = fi
             .admission_owner
             .or_else(|| instruction.active.and_then(|a| a.owner));
@@ -1683,26 +1720,7 @@ impl Db {
         let mode_strs: Vec<&str> = modes.iter().map(|m| m.as_str()).collect();
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
-        let mut max_recorded: Option<(i64, i32)> = None;
-        for &mode in modes {
-            let row = sqlx::query(
-                "SELECT recorded_at_secs, recorded_at_nanos \
-                 FROM nip_fi_disconnects \
-                 WHERE mode = $1 \
-                 ORDER BY recorded_at_secs DESC, recorded_at_nanos DESC, id DESC \
-                 LIMIT 1",
-            )
-            .bind(mode.as_str())
-            .fetch_optional(&mut *conn)
-            .await?;
-            if let Some(row) = row {
-                let rec = (
-                    row.try_get::<i64, _>("recorded_at_secs")?,
-                    row.try_get::<i32, _>("recorded_at_nanos")?,
-                );
-                max_recorded = Some(max_recorded.map_or(rec, |prev| prev.max(rec)));
-            }
-        }
+        let max_recorded = latest_disconnect_recorded(&mut conn, modes).await?;
 
         let Some(max_rec) = max_recorded else {
             return Ok(DisconnectSweepOutcome {

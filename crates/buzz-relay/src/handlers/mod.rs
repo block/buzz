@@ -5,6 +5,9 @@ pub mod admin_action_worker;
 #[cfg(test)]
 mod admin_adds_postgres_tests;
 pub mod admin_outbox_worker;
+mod agent_grant;
+#[cfg(test)]
+mod agent_grant_postgres_tests;
 /// NIP-AR Sync subscriptions.
 pub mod artifact_sync;
 #[cfg(test)]

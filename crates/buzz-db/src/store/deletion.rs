@@ -106,6 +106,7 @@ pub const PURGE_BATCH_ROWS: i64 = 5_000;
 /// here.
 pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "nip_fi_profile_heads",
+    "agent_grant_admissions",
     "api_tokens",
     "archived_identities",
     "artifact_heads",
@@ -216,6 +217,7 @@ const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
 /// ([`EXPECTED_SCOPED_TABLES`] gates it).
 pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "nip_fi_profile_heads",
+    "agent_grant_admissions",
     "personal_read_frontiers",
     "personal_read_accounts",
     "workflow_approvals",
@@ -10837,6 +10839,119 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let deleted = store.purge_postgres(&token).await.expect("purge postgres");
         assert_eq!(deleted.get("nip_fi_virtual_grants"), Some(&1));
         assert_eq!(deleted.get("nip_fi_virtual_replays"), Some(&1));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn agent_grant_admissions_refuse_writes_after_the_fence_and_are_purged() {
+        use crate::agent_grant::{GrantRole, GrantWrite, RoleGrant};
+        use crate::scheduled_send::{NipFiAdmissionContext, NipFiAdmissionTime};
+
+        let (_, scratch) = scratch_desired_state_database("deletion_grant_admissions").await;
+        let db = Db::new(&DbConfig {
+            database_url: scratch.url().to_owned(),
+            ..DbConfig::default()
+        })
+        .await
+        .expect("connect scratch database");
+        let store = db.deletion_store();
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let (owner, agent, group) = grant_deletion_subjects(&db, community).await;
+        let grant = RoleGrant {
+            agent_pubkey: &agent,
+            role: GrantRole::Admin,
+            group_channel_id: group,
+            retires: None,
+            nip_fi: Some(NipFiAdmissionContext {
+                issuer: "https://issuer.example.org",
+                iat_secs: 1,
+                iat_nanos: 0,
+                admission: NipFiAdmissionTime::Exact(1, 0),
+                admission_owner: None,
+                grant_generation: None,
+            }),
+        };
+        let event = |created_at| {
+            nostr::EventBuilder::new(nostr::Kind::Custom(30181), "")
+                .tags([nostr::Tag::parse(["d", &grant.address()]).expect("d")])
+                .custom_created_at(nostr::Timestamp::from(created_at))
+                .sign_with_keys(&owner)
+                .expect("sign grant")
+        };
+        let scope = crate::Scope::Home(community);
+        let written = db
+            .store_agent_role_grant(scope.clone(), &event(1_000), grant)
+            .await
+            .expect("store grant");
+        assert!(matches!(written, GrantWrite::Stored(_)), "{written:?}");
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        db.store_agent_role_grant(scope, &event(1_001), grant)
+            .await
+            .expect_err("a fenced community admits no grant");
+
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("agent_grant_admissions"), Some(&1));
+    }
+
+    async fn grant_deletion_subjects(
+        db: &Db,
+        community: CommunityId,
+    ) -> (nostr::Keys, [u8; 32], Uuid) {
+        use buzz_core::channel::{ChannelType, ChannelVisibility};
+
+        let owner = nostr::Keys::generate();
+        let owner_key = owner.public_key().to_bytes();
+        let agent = nostr::Keys::generate().public_key().to_bytes();
+        crate::user::ensure_user(db.pool(), community, &owner_key)
+            .await
+            .expect("owner");
+        crate::user::ensure_user(db.pool(), community, &agent)
+            .await
+            .expect("agent");
+        crate::user::set_agent_owner(db.pool(), community, &agent, &owner_key)
+            .await
+            .expect("record owner");
+        let group = Uuid::new_v4();
+        crate::channel::create_channel_with_id(
+            db.pool(),
+            community,
+            group,
+            "grants",
+            ChannelType::Group,
+            ChannelVisibility::Private,
+            None,
+            &owner_key,
+            None,
+            &[],
+        )
+        .await
+        .expect("create group");
+        (owner, agent, group)
     }
 
     /// Once a community is fenced for deletion, admission refuses its writes

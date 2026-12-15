@@ -13,7 +13,7 @@
 //! | `BUZZ_NIP_FI_ISSUERS` | If enforce | JSON array of issuer configs (see [`IssuerEnvConfig`]). |
 //! | `BUZZ_NIP_FI_COMMUNITIES` | If enforce | JSON array mapping each community's canonical URI to its authorized issuers (see [`CommunityEnvConfig`]). |
 //! | `BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS` | If enforce | Per-partition limit on session lifetime. |
-//! | `BUZZ_NIP_FI_ENFORCE_PERCENT` | No | Integer 0-100 (default 0), validated in every mode. In `shadow`, communities whose stable [`rollout_bucket`] is below it are required as if stored Required. |
+//! | `BUZZ_NIP_FI_ENFORCE_PERCENT` | No | Integer 0-100 (default 0), validated in every mode. In `shadow`, communities whose stable [`rollout_bucket`](buzz_core::nip_fi::rollout_bucket) is below it are required as if stored Required. |
 //! | `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS` | No | `true` lets an enforce pod honor disconnects accepted by shadow pods, for the deploy that switches shadow → enforce. Default `false`; rejected unless the mode is `enforce`. |
 //! | `BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER` | No | Positive integer ceiling on unexpired retained historical (`is_active = false` and `retain_until_secs > now`) disconnect rows per `(mode, issuer)`. Default `50000`. |
 //! | `BUZZ_NIP_FI_PROVISION_BINDING` | No | JSON `{"host_suffix", "authorized_issuers"}` binding communities created one label under the suffix; read in every mode (see [`buzz_auth::ProvisionBindingPolicy`]). |
@@ -696,30 +696,28 @@ fn parse_enforce_percent(env: &EnvSnapshot) -> Result<u8, ConfigError> {
     }
 }
 
-/// Stable rollout bucket in `0..100`: SHA-256 of the UUID's RFC 4122 bytes,
-/// first 8 bytes as a big-endian `u64`, mod 100. Raising the percentage only
-/// adds communities.
-pub(crate) fn rollout_bucket(community_id: uuid::Uuid) -> u8 {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(community_id.as_bytes());
-    let mut prefix = [0u8; 8];
-    prefix.copy_from_slice(&digest[..8]);
-    let head = u64::from_be_bytes(prefix);
-    (head % 100) as u8
-}
+#[cfg(test)]
+pub(crate) use buzz_core::nip_fi::rollout_bucket;
 
 impl NipFiRelayConfig {
+    /// Process-wide inputs for deciding NIP-FI policy from a community row.
+    pub fn community_policy(&self) -> buzz_core::nip_fi::CommunityPolicy {
+        buzz_core::nip_fi::CommunityPolicy {
+            mode: self.mode,
+            enforce_percent: self.enforce_percent,
+        }
+    }
+
     /// A community's requirement: stored Required, or, in shadow only, inside
     /// the `BUZZ_NIP_FI_ENFORCE_PERCENT` cohort. Stored policy stays raw.
     pub(crate) fn policy_required(&self, community_id: uuid::Uuid, stored: bool) -> bool {
-        stored || (self.mode.observes_only() && rollout_bucket(community_id) < self.enforce_percent)
+        self.community_policy().required(community_id, stored)
     }
 
     /// The mode a community runs under: the relay mode narrowed by
     /// [`Self::policy_required`].
     pub(crate) fn effective_mode(&self, community_id: uuid::Uuid, stored: bool) -> NipFiMode {
-        self.mode
-            .with_requirement(self.policy_required(community_id, stored))
+        self.community_policy().effective_mode(community_id, stored)
     }
 }
 
@@ -1060,19 +1058,6 @@ mod tests {
             accept_shadow_disconnects: false,
             max_retained_disconnect_records_per_issuer:
                 buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
-        }
-    }
-
-    // Frozen: changing the hash reshuffles every rollout cohort.
-    #[test]
-    fn rollout_bucket_golden_vectors() {
-        for (id, bucket) in [
-            ("00000000-0000-0000-0000-000000000000", 69),
-            ("ffffffff-ffff-ffff-ffff-ffffffffffff", 77),
-            ("6ba7b810-9dad-11d1-80b4-00c04fd430c8", 11),
-            ("123e4567-e89b-12d3-a456-426614174000", 22),
-        ] {
-            assert_eq!(rollout_bucket(id.parse().unwrap()), bucket, "{id}");
         }
     }
 
