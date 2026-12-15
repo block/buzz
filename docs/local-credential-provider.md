@@ -284,6 +284,11 @@ posting kinds in [Ordinary content](#ordinary-content). A provider MAY treat a
 pairing made before it supported the grant as granted, so existing callers such
 as slack2buzz keep working; Buzz Desktop does.
 
+Where an older provider shares the saved pairings, it would sign posting kinds
+for a pairing it does not know is restricted. A provider MAY keep restricted
+pairings where an older provider cannot read their tokens; Buzz Desktop saves
+them in a separate keychain item.
+
 The grant makes a stray tool's default behavior safer: a CLI paired for
 reading, or run by mistake, does not speak as the human. It is a safer default,
 not a security boundary; see
