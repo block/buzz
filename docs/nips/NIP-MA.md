@@ -47,7 +47,7 @@ is the list.
 |------|------|--------|--------|
 | `9007` | Create group | creator | Gains a `membership_authority` tag |
 | `39000` | Group metadata | relay | Gains `membership_authority` and `community` tags |
-| `39002` | Group members | **authority** | Signed by the authority instead of the relay |
+| `39002` | Group members | **authority** | Signed by the authority instead of the relay. May carry `membership_authority` to [change authorities](#changing-authorities) |
 | `9000`, `9001`, `9021`, `9022` | Put user, remove user, join, leave | requester | Stored as requests, not applied |
 | `9023` | Request decision | authority | New: approves or declines a pending request |
 
@@ -64,8 +64,8 @@ promises](#what-the-authority-promises)).
 
 ## Naming the authority
 
-A channel gets a membership authority when it's created, and only then. The
-kind:9007 carries one tag:
+A channel gets a membership authority when it's created, or later, when an
+owner [upgrades](#upgrade) it. At creation, the kind:9007 carries one tag:
 
 ```jsonc
 ["membership_authority", "<authority pubkey, hex>"]
@@ -73,9 +73,9 @@ kind:9007 carries one tag:
 
 - The value is a 64-character lowercase hex key. A creator who wants to be
   the authority puts its own key there.
-- The authority can't change for the life of the channel. To change
-  authorities, create a new channel.
-- A kind:9002 that carries `membership_authority` MUST be rejected.
+- Settings never change the authority: a kind:9002 that carries
+  `membership_authority` MUST be rejected. The authority changes only
+  through a signed list (see [Changing authorities](#changing-authorities)).
 
 The relay repeats the tag on the channel's kind:39000, along with the
 community the channel belongs to:
@@ -98,6 +98,7 @@ the kind:9007, which never establishes an authority by itself: a relay can
 sign a fake one with a key it controls. A reader that doesn't trust the
 relay learns the authority, and the fact that a channel
 has one, from somewhere the relay doesn't control (see [Readers](#readers)).
+An update to kind:39000 never moves a reader's pin.
 
 ## The member list
 
@@ -185,6 +186,9 @@ is newer than every list it has accepted for the channel (by NIP-01's
 ordering), and is no more than 10 minutes ahead of its clock. It MUST
 reject every other kind:39002 for the channel.
 
+A list may also hand the channel to another authority, or back to the
+relay; see [Changing authorities](#changing-authorities).
+
 When it accepts one, the relay makes the channel's membership exactly the
 list, as if it had applied the adds, role changes and removals one at a
 time. People the list drops are removed the way kind:9001 removes them, so
@@ -207,7 +211,8 @@ and MUST NOT turn it into a community ban on its own. Removing someone from
 the channel goes through the authority. A community ban is its own action,
 taken by whoever is allowed to ban.
 
-Until the authority publishes its first list, the channel has no members.
+Until the authority publishes its first list, a channel created with one
+has no members. An upgraded channel starts from the list that upgraded it.
 
 The authority doesn't need to be a channel member. It still has to be
 allowed on the relay (NIP-42 and the community's admission rules). It may
@@ -356,6 +361,81 @@ an approved change, and the current list is always the answer to who's in.
 The requester and every target can always read a decision that names them,
 even after it removes them from a private channel.
 
+## Changing authorities
+
+A channel's authority changes only through a signed kind:39002 carrying one
+more tag:
+
+```jsonc
+["membership_authority", "<next authority pubkey, hex, or none>"]
+```
+
+From that list on, the named key signs the channel's lists. `none` hands
+the channel back to the relay. The relay can't do either on its own: an
+upgrade needs an owner's signature, and a handoff needs the outgoing
+authority's. In both, the switch and the first signed list are the same
+event, so there's never a moment when the channel has an authority but no
+signed list.
+
+### Upgrade
+
+An owner of a channel without an authority can give it one. The owner
+signs a full, [well-formed](#reader-algorithm) list for the channel whose
+`membership_authority` names the new authority. That can be the owner's own
+key or any other key, such as a service's, which doesn't have to be a
+member first.
+
+A relay MUST accept the list as an upgrade when its signer holds the
+`owner` role on the channel's current membership, the channel has no
+authority, isn't a default channel and isn't archived, the list matches the
+channel's `d`, `t`, `P` and `community`, and it's no more than 10 minutes
+ahead of the relay's clock. It MUST reject an upgrade list that fails any
+of these. When it accepts one, as one atomic step, the relay:
+
+- makes the channel's membership exactly the list, as for any accepted list;
+- records the named key as the channel's authority, and re-signs kind:39000
+  with `membership_authority`;
+- stops serving its own kind:39002 for the channel.
+
+From then on the channel works like one created with that authority. Its
+first list from the authority has to be newer than the upgrade list. If the
+owner named another key, the owner's later lists are rejected like anyone
+else's.
+
+Upgrading changes what people see. Joining an open channel becomes a
+request, and `join_role` stops applying, because roles come only from the
+list.
+
+The upgrade is signed by an owner the relay vouches for. A reader outside
+the relay can check that signature, but it can't check that the signer was
+an owner, except when the signer is the channel's creator (see
+[Security considerations](#security-considerations)).
+
+### Handoff
+
+The authority can hand the channel to another key, or back to the relay, by
+publishing a list whose `membership_authority` names the next key, or
+`none`. It's accepted under the usual rules for the authority's lists, and
+it replaces the authority's earlier lists, so a reader pinned to the
+outgoing authority finds it where it already looks. A tag naming the
+current authority changes nothing.
+
+When it accepts a handoff, as one atomic step, the relay applies the list,
+records the next authority (or none) and re-signs kind:39000, and from then
+on rejects every list from the outgoing key. It keeps serving the handoff
+list until the next authority's first list replaces it, or, after a handoff
+to `none`, for as long as it keeps the channel.
+
+- **To another key:** the handoff list stays the membership until the new
+  authority publishes a newer list. Pending requests stay pending, for the
+  new authority to decide.
+- **To `none`:** the channel becomes an ordinary channel, starting from the
+  handoff list. The relay signs its kind:39002 again and applies requests as
+  it does elsewhere. Pending requests are dropped, as if withdrawn, and
+  decided ones stay. An owner can upgrade the channel again later.
+
+No owner or admin takes part in a handoff, and none can block or force one.
+
 ## When changes take effect
 
 - **On the relay:** when it accepts the list. A kick or approved leave
@@ -367,9 +447,11 @@ even after it removes them from a private channel.
 
 A reader that grants something outside the relay follows these rules:
 
-1. **Pin the list.** Know the authority's key, the channel id and the
-   community from somewhere the relay doesn't control, such as the
-   configuration of the thing being protected.
+1. **Pin the list.** Know the channel id, the community, and either the
+   authority's key or the channel creator's key, from somewhere the relay
+   doesn't control, such as the configuration of the thing being protected.
+   A creator pin lets the reader follow the creator's choice of authority,
+   at creation or by a later upgrade.
 2. Follow the [reader algorithm](#reader-algorithm).
 3. Remember the newest valid list it has seen, durably, and never go back
    to an older one. This only protects a reader after first contact.
@@ -399,12 +481,21 @@ arrives.
 
 ### Reader algorithm
 
-Given the pinned authority `A`, channel `C`, community `G` (and, if it
+Given the pinned key `A`, channel `C`, community `G` (and, if it
 knows them, the channel type and creator, which `t` and `P` must then
 equal), and the
 newest valid list it remembers (`H`, if any), a reader handles each
 kind:39002 it sees like this:
 
+0. **A creator pin first finds the authority.** A reader pinned to the
+   creator hasn't found the authority yet. Until it does, it looks for the
+   creator's choice: a kind:9007 signed by `A` with `h` equal to `C` and a
+   `membership_authority` tag, or a list signed by `A` whose
+   `membership_authority` names a key. A 9007 sets `A` to the key it names,
+   and the authority is found. A list is checked as below, and once it
+   becomes `H`, the authority is found and step 4 applies. Until then, a
+   list from the creator with no `membership_authority` grants nothing and
+   doesn't count toward `H`: it's from before the channel had an authority.
 1. **Malformed lists are ignored.** A list is malformed unless it's signed
    by `A`, has exactly one `d` equal to `C`, one `community` equal to `G`,
    exactly one `t` whose value is `stream`, `forum` or `group`, exactly one
@@ -415,14 +506,20 @@ kind:39002 it sees like this:
    roles), no key twice, and at least one `owner`. `d`, `community`, `t`,
    `P` and `valid_until` each have exactly two elements, the name and the
    value. `community` is a lowercase, hyphenated UUID and must equal `G`
-   exactly. Tags this NIP doesn't name, such as `alt`, are ignored. A
-   malformed list doesn't count toward `H`.
+   exactly. At most one `membership_authority`, with exactly two elements,
+   whose value is a 64-character lowercase hex key or `none`. Tags this NIP
+   doesn't name, such as `alt`, are ignored. A malformed list doesn't count
+   toward `H`.
 2. **Lists from the future wait.** A list more than 10 minutes ahead of the
    reader's clock is set aside and checked again later.
 3. **Older lists are ignored.** A list that isn't newer than `H` by NIP-01's
    ordering (later `created_at`, or the same `created_at` and a lower `id`)
    changes nothing.
-4. Otherwise the list becomes `H`.
+4. Otherwise the list becomes `H`. If it carries `membership_authority`
+   naming a key other than `A`, that key becomes `A`, for good: the reader
+   ignores every later list from the outgoing key. If it names `none`, the
+   chain ends: the list still grants until its `valid_until`, and the reader
+   accepts no list for `C` after it.
 
 Then, to decide whether `H` grants anything:
 
@@ -458,6 +555,13 @@ A list the relay never saw, or rejected, can still be `H`.
 | 12 | `H` with `valid_until` T−1 | nothing newer | grants nothing |
 | 13 | `H` with `valid_until` T−1 | older list with `valid_until` T+3600 | ignored, still grants nothing |
 | 14 | `H` granting key `K` | newer list from `A` without `K` | becomes `H`, `K` no longer a member |
+| 15 | `H` from `A` | newer list from `A` naming `B` as authority | becomes `H`, grants; pin moves to `B` |
+| 16 | pin moved from `A` to `B` | newer list from `A` | ignored (malformed: not signed by `B`) |
+| 17 | pin moved from `A` to `B` | list from `B` older than the handoff | ignored (older) |
+| 18 | `H` from `A` | newer list from `A` naming `none` | becomes `H`, grants until its `valid_until`; no later list counts |
+| 19 | creator pin `X`, nothing | list from `X` naming `K` as authority | becomes `H`, grants; pin moves to `K` |
+| 20 | creator pin `X`, nothing | list from `X` with no `membership_authority` | grants nothing (a relay-era list, not a managed one) |
+| 21 | creator pin `X`, nothing | upgrade list signed by another owner `O` | ignored (malformed: not signed by `X`) |
 
 ## Agent harnesses
 
@@ -487,6 +591,35 @@ signature instead. A relay-signed membership answer (such as NIP-CL's
 compact membership modes) can still find a channel, but a reader that
 grants anything outside the relay uses the list from [Readers](#readers).
 
+## Security considerations
+
+Changing authorities leaves gaps that a reader outside the relay can't
+close. These are known and accepted.
+
+- **Upgrades by an owner who isn't the creator rest on the relay.** Owner
+  roles granted after creation come only from relay-signed lists. A reader
+  can check an upgrade list's signature, but not that its signer was an
+  owner, so a hostile relay could accept an upgrade from any key and present
+  the result as genuine. A reader pinned to the creator ignores such an
+  upgrade (example 21). To follow it, the reader has to be given the new
+  authority's key out of band, or accept the relay's word for that one step.
+- **Only the relay knows whether the creator is still an owner.** A creator
+  demoted after creation can still sign an upgrade. The relay rejects it,
+  but a reader pinned to the creator can't tell and would follow it. A
+  creator pin trusts the creator for as long as the channel has no
+  authority.
+- **One upgrade, one handoff.** The creator SHOULD sign at most one upgrade
+  list for a channel, and an authority at most one handoff. The relay
+  accepts only the first, but readers outside the relay can't see what the
+  relay accepted, and a reader that sees a different one first follows that
+  one for good. A key that signs two splits the readers that follow it.
+- **A lost key can't hand off.** A channel whose authority's key is gone
+  stays with that key; to move on, create a new channel. A stolen key can
+  hand the channel to the thief, which is no worse than before, since a
+  stolen key can already sign any list.
+- **Kind:39000 is discovery only,** before and after any change. An update
+  to it never moves a reader's pin.
+
 ## Support
 
 A relay that supports this NIP lists `buzz-membership-authority` in its
@@ -503,5 +636,3 @@ client treats that as a failure.
 - **Large channels.** The whole list lives in one event, and a few thousand
   members makes an event of hundreds of kilobytes. Big channels would need
   the list split across events, or a cap.
-- **Changing authorities.** Not allowed here. Key rotation will eventually
-  want something better than a new channel.
