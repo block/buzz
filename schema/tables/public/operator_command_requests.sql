@@ -1,4 +1,4 @@
-CREATE TABLE public.operator_command_requests (
+CREATE TABLE operator_command_requests (
     community_id uuid NOT NULL,
     id uuid NOT NULL,
     kind text NOT NULL CHECK (kind IN ('rename_channel')),
