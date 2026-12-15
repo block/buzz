@@ -73,16 +73,14 @@ impl Fixture {
                 opensearch: None,
             },
             Backend::OpenSearch => {
-                let index = test_index().await;
+                let db = buzz_db::Db::from_pool(pool.clone());
+                let (base, index) = test_index(&db).await;
                 Fixture {
                     service: SearchService::with_opensearch(
                         buzz_db::SearchStore::from_pool(pool.clone()),
                         index.clone(),
                     ),
-                    opensearch: Some((
-                        Indexer::new(buzz_db::Db::from_pool(pool.clone()), index.clone()),
-                        index,
-                    )),
+                    opensearch: Some((Indexer::new(db, base), index)),
                 }
             }
         };
@@ -199,18 +197,35 @@ pub fn search_query(community: CommunityId, q: &str) -> SearchQuery {
     }
 }
 
-/// A new, empty message index of the calling test's own on the test cluster.
-pub async fn test_index() -> SearchIndex {
-    let url = opensearch_url();
-    let index = opensearch_client(&new_prefix());
+/// A new, empty message index of the calling test's own on the test
+/// cluster: generation 1 at the newest mapping version, recorded in `db` as
+/// active. Returns a client under the test's prefix, for an indexer, and
+/// one aimed at the generation.
+pub async fn test_index(db: &buzz_db::Db) -> (SearchIndex, SearchIndex) {
+    let base = opensearch_client(&new_prefix());
+    let store = db.search_index_store();
+    let generation = store
+        .register_first(
+            base.generation_names(1),
+            buzz_search::opensearch::MAPPING_VERSION as i32,
+            false,
+        )
+        .await
+        .expect("record generation 1");
+    let index = base.at(&generation);
     index.ensure().await.unwrap_or_else(|err| {
         panic!(
-            "create test index on OpenSearch at {url}: {err}. \
+            "create test index on OpenSearch at {}: {err}. \
              Is OpenSearch running? Run `just test-search` or \
-             `docker compose --profile search up -d opensearch`."
+             `docker compose --profile search up -d opensearch`.",
+            opensearch_url()
         )
     });
-    index
+    store
+        .mark_created(generation.generation)
+        .await
+        .expect("mark generation 1 created");
+    (base, index)
 }
 
 pub const TEST_DB_URL: &str = "postgres://buzz:buzz_dev@localhost:5432/buzz"; // sadscan:disable np.postgres.1 -- local test-only credentials
