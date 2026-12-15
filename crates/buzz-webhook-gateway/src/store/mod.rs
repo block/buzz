@@ -17,7 +17,7 @@ pub use memory::MemoryStore;
 pub(crate) use outbox::initial_state as initial_message_state;
 pub use outbox::{
     storable, ClaimedMessage, FanoutCommit, FanoutOutcome, FollowUp, MessageGroup, MessageKey,
-    NewMessage, OutboxStore,
+    NewMessage, OutboxStore, NO_THREAD_GROUP,
 };
 
 use async_trait::async_trait;

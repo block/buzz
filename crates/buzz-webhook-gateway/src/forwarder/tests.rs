@@ -20,6 +20,7 @@ fn claimed(attempts: i32, subscription_id: Uuid) -> ClaimedMessage {
         signed_event: None,
         required_author: None,
         follow_up: None,
+        mentions: vec![],
         key: MessageKey {
             integration_id: Uuid::nil(),
             delivery_id: "d-1".to_owned(),
@@ -108,6 +109,59 @@ async fn message_event_is_deterministic_per_row_and_targets_the_channel() {
     }
     let data_event = build_message_event(&author, &with_data).await.unwrap();
     assert_ne!(a.id, data_event.id, "the data is signed");
+}
+
+#[tokio::test]
+async fn mentions_become_p_tags_on_roots_replies_and_edits() {
+    let author: Arc<dyn NostrSigner> = Arc::new(Keys::generate());
+    let pubkey = author.get_public_key().await.unwrap();
+    let people = [Keys::generate().public_key(), Keys::generate().public_key()];
+    let plain = claimed(1, Uuid::nil());
+    let mentioning = ClaimedMessage {
+        mentions: people.to_vec(),
+        ..plain.clone()
+    };
+    for (action, kind) in [
+        (None, CHANNEL_MESSAGE_KIND),
+        (Some(GroupKeyAction::ReplyInThread), CHANNEL_MESSAGE_KIND),
+        (Some(GroupKeyAction::UpdateMessage), Kind::Custom(40003)),
+    ] {
+        let follow_up = action.map(|action| FollowUp {
+            action,
+            root_event_id: "ab".repeat(32),
+        });
+        let message = ClaimedMessage {
+            follow_up: follow_up.clone(),
+            ..mentioning.clone()
+        };
+        let event = build_message_event(&author, &message).await.unwrap();
+        assert_eq!(event.kind, kind);
+        assert_eq!(event.content, "github: push", "the text is unchanged");
+        let p: Vec<String> = event
+            .tags
+            .iter()
+            .filter(|t| t.as_slice()[0] == "p")
+            .map(|t| t.as_slice()[1].clone())
+            .collect();
+        assert_eq!(p, people.map(|k| k.to_hex()));
+        assert_eq!(event.id, message_event_id(pubkey, &message));
+        let resent = ClaimedMessage {
+            attempts: 9,
+            ..message.clone()
+        };
+        assert_eq!(
+            event.id,
+            build_message_event(&author, &resent).await.unwrap().id,
+            "resends sign the same event"
+        );
+        let bare = ClaimedMessage {
+            follow_up,
+            ..plain.clone()
+        };
+        let bare = build_message_event(&author, &bare).await.unwrap();
+        assert!(bare.tags.iter().all(|t| t.as_slice()[0] != "p"));
+        assert_ne!(bare.id, event.id);
+    }
 }
 
 #[test]
@@ -292,6 +346,8 @@ async fn seed_message(
     let subscription_id = Uuid::new_v4();
     let message = NewMessage {
         group: None,
+        thread_group: None,
+        mentions: vec![],
         subscription_id,
         channel_id: Uuid::from_u128(7),
         content: Ok("github: push".into()),

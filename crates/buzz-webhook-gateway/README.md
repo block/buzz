@@ -22,9 +22,9 @@ one second.
 
 On the owner API, `PUT /v1/integrations/{id}` replaces the complete set of CEL
 expressions. Send a new `operation_id`, a higher `revision`, and the desired
-`channel_expr`, `message_expr`, `message_data_expr`, and `group_key_expr`.
-Omitting an expression or sending `null` clears it. Caller-selected delivery
-requires `channel_expr`. Other settings, including `provider`, `community_host`,
+`channel_expr`, `message_expr`, `message_data_expr`, `group_key_expr`,
+`mentions_expr`, and `thread_key_expr`. Omitting an expression or sending
+`null` clears it. Caller-selected delivery requires `channel_expr`. Other settings, including `provider`, `community_host`,
 `delivery_mode`, and `group_key_action`, are rejected in this request.
 
 ## Configure an individually owned integration
@@ -293,6 +293,33 @@ The first successful delivery starts the thread. Subsequent deliveries with
 that key target its original message. Each integration and channel has its
 own groups. Idle groups expire after the gateway retention period (14 days by
 default). Omitting `group_key_expr` posts each match as a new message.
+
+Two more optional expressions shape a delivery's event:
+
+- `mentions_expr` evaluates to a list of strings, or null. Each entry is a
+  64-character hex pubkey or an `npub1...`. Each person becomes a
+  `["p", <hex>]` tag on every event the delivery produces (a root, a thread
+  reply or an edit), so clients notify them. The message text does not change.
+  The gateway does not resolve usernames: the caller looks up pubkeys itself.
+  It does not check pubkeys against channel membership. Any other entry,
+  including a username, is skipped and never fails the delivery. The gateway
+  counts entries in `webhook_gateway_mentions_total{outcome}` (`tagged`,
+  `invalid`). The list is deduplicated and capped at 50. The gateway computes
+  it once, at fan-out, and stores the pubkeys on the message, so every resend
+  signs the same event. With remote custody, the custodian receives
+  `mention_pubkeys` in the `sign-message` request and must sign exactly those
+  `p` tags.
+- `thread_key_expr` evaluates to a string, or null. A non-empty key posts the
+  delivery as a reply (kind 9 with an `e` tag marked `reply`) under the root
+  message of the group that has this key in the same integration and channel,
+  whatever `group_key_action` is. A card that updates in place can therefore
+  collect replies. The reply waits until that root is delivered, as follow-ups
+  do. It joins no group of its own, and `group_key_expr` is ignored for it. To
+  keep the root ahead of the reply, the gateway fans out the deliveries of an
+  integration with `thread_key_expr` one at a time, in the order received. If
+  no live group has the key (it never existed, or it expired), the gateway
+  does not post. The message ends as `failed` with an error that starts with
+  `skipped:`. A null or empty key leaves the delivery unchanged.
 
 For caller-selected routing, set `delivery_mode` to `caller_selects_channel`,
 `channel_expr` to `payload.destination_channel_id`, and `message_expr` to

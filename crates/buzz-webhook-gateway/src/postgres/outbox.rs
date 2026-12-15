@@ -2,7 +2,8 @@
 use super::PostgresStore;
 use crate::store::{
     initial_message_state, storable, ClaimedMessage, DeliveryState, FanoutCommit, FanoutOutcome,
-    FollowUp, ForwardOutcome, MessageGroup, MessageKey, OutboxStore, StoreError,
+    FollowUp, ForwardOutcome, GroupKeyAction, MessageGroup, MessageKey, OutboxStore, StoreError,
+    NO_THREAD_GROUP,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -56,7 +57,23 @@ impl OutboxStore for PostgresStore {
             return Ok(FanoutCommit::Lost);
         };
         for message in &messages {
-            let (state, content, error) = initial_message_state(message);
+            let (mut state, mut content, mut error) = initial_message_state(message);
+            if let Some(thread) = message
+                .thread_group
+                .as_ref()
+                .filter(|_| state == DeliveryState::Queued)
+            {
+                let live: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM webhook_gateway_message_groups WHERE id = $1)",
+                )
+                .bind(thread)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !live {
+                    (state, content, error) =
+                        (DeliveryState::Failed, "", Some(NO_THREAD_GROUP.to_owned()));
+                }
+            }
             let queued = state == DeliveryState::Queued;
             // The upsert serializes enqueue order within this destination only.
             let group = message.group.as_ref().filter(|_| queued);
@@ -80,8 +97,8 @@ impl OutboxStore for PostgresStore {
                 "INSERT INTO webhook_gateway_messages
                      (integration_id, delivery_id, subscription_id, channel_id, content, state,
                       next_attempt_at, last_error, received_at, completed_at, group_id, group_position, group_key_action, source_agent,
-                      message_data)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                      message_data, mentions, thread_group_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
                  ON CONFLICT (integration_id, delivery_id, subscription_id) DO NOTHING",
             )
             .bind(integration_id)
@@ -99,6 +116,11 @@ impl OutboxStore for PostgresStore {
             .bind(group.map(|group| group.action))
             .bind(&author)
             .bind(message.data.as_deref().filter(|_| queued))
+            .bind(
+                (queued && !message.mentions.is_empty())
+                    .then(|| message.mentions.iter().map(|key| key.to_hex()).collect::<Vec<_>>()),
+            )
+            .bind(message.thread_group.as_ref().filter(|_| queued))
             .execute(&mut *tx)
             .await?;
         }
@@ -113,13 +135,32 @@ impl OutboxStore for PostgresStore {
         limit: usize,
     ) -> Result<Vec<ClaimedMessage>, StoreError> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        // A thread reply waits for its group's first message. When the group is
+        // gone, or nothing in it can still produce that message, the wait is over.
+        sqlx::query(
+            "UPDATE webhook_gateway_messages m
+             SET state = 'failed', next_attempt_at = NULL, completed_at = $1, last_error = $2
+             WHERE m.state = 'queued' AND m.thread_group_id IS NOT NULL AND m.next_attempt_at <= $1
+               AND NOT EXISTS (
+                   SELECT 1 FROM webhook_gateway_message_groups g
+                   WHERE g.id = m.thread_group_id
+                     AND (g.root_event_id IS NOT NULL OR EXISTS (
+                         SELECT 1 FROM webhook_gateway_messages pending
+                         WHERE pending.group_id = g.id AND pending.state = 'queued')))",
+        )
+        .bind(now)
+        .bind(NO_THREAD_GROUP)
+        .execute(&self.pool)
+        .await?;
         sqlx::query(
             "WITH due AS (
                  SELECT m.integration_id, m.delivery_id, m.subscription_id, g.root_event_id
                  FROM webhook_gateway_messages m
-                 LEFT JOIN webhook_gateway_message_groups g ON g.id = m.group_id
+                 LEFT JOIN webhook_gateway_message_groups g
+                   ON g.id = COALESCE(m.group_id, m.thread_group_id)
                  WHERE m.state = 'queued' AND m.next_attempt_at <= $1
-                   AND (m.group_id IS NULL OR (g.id IS NOT NULL AND NOT EXISTS (
+                   AND ((m.group_id IS NULL AND (m.thread_group_id IS NULL OR g.root_event_id IS NOT NULL))
+                    OR (m.group_id IS NOT NULL AND g.id IS NOT NULL AND NOT EXISTS (
                        SELECT 1 FROM webhook_gateway_messages older
                        WHERE older.group_id = m.group_id AND older.state = 'queued'
                          AND older.group_position < m.group_position)
@@ -140,7 +181,7 @@ impl OutboxStore for PostgresStore {
                  RETURNING m.integration_id, m.delivery_id, m.subscription_id, m.channel_id,
                            m.content, m.message_data, m.received_at, m.attempts, m.signed_at,
                            m.event_id, m.group_key_action, m.source_agent, m.signed_event,
-                           m.join_signed_at, due.root_event_id
+                           m.join_signed_at, m.mentions, m.thread_group_id, due.root_event_id
              )
              SELECT c.*, i.community_host, COALESCE(c.source_agent, b.agent_pubkey) AS required_author
              FROM claimed c
@@ -155,18 +196,33 @@ impl OutboxStore for PostgresStore {
         .into_iter()
         .map(|row| {
             let root: Option<String> = row.try_get("root_event_id")?;
+            let thread: Option<String> = row.try_get("thread_group_id")?;
             let follow_up = match root {
                 Some(root_event_id) => Some(FollowUp {
-                    action: row.try_get("group_key_action")?,
+                    action: if thread.is_some() {
+                        GroupKeyAction::ReplyInThread
+                    } else {
+                        row.try_get("group_key_action")?
+                    },
                     root_event_id,
                 }),
                 None => None,
             };
+            let mentions = row
+                .try_get::<Option<Vec<String>>, _>("mentions")?
+                .unwrap_or_default()
+                .iter()
+                .map(|key| {
+                    nostr::PublicKey::from_hex(key)
+                        .map_err(|_| StoreError::Invalid("invalid mention public key"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(ClaimedMessage {
                 // Only directed messages snapshot source_agent on the outbox row.
                 caller_selected: row.try_get::<Option<String>, _>("source_agent")?.is_some(),
                 required_author: super::public_key_column(&row, "required_author")?,
                 follow_up,
+                mentions,
                 signed_event: row.try_get::<Option<sqlx::types::Json<nostr::Event>>, _>("signed_event")?.map(|j| j.0),
                 key: MessageKey {
                     integration_id: row.try_get("integration_id")?,
@@ -356,6 +412,8 @@ mod postgres_tests {
                 message_expr: Some("payload.title".to_owned()),
                 message_data_expr: Some("{\"status\": payload.action}".to_owned()),
                 group_key_expr: Some("string(payload.number)".to_owned()),
+                mentions_expr: Some("[payload.reviewer]".to_owned()),
+                thread_key_expr: Some("string(payload.parent)".to_owned()),
             },
             group_key_action: GroupKeyAction::UpdateMessage,
         };
@@ -527,6 +585,8 @@ mod postgres_tests {
         let fanned = || FanoutOutcome::Fanned {
             messages: vec![crate::store::NewMessage {
                 group: None,
+                thread_group: None,
+                mentions: vec![],
                 subscription_id: all,
                 channel_id: channel,
                 content: Ok("late".into()),
@@ -569,6 +629,27 @@ mod postgres_tests {
         .await
         .unwrap();
         assert_eq!(left, 0, "terminal messages reaped");
-        crate::store::grouping_tests::exercise_grouped_delivery(store).await;
+        crate::store::grouping_tests::exercise_grouped_delivery(store.clone()).await;
+        let skipped =
+            crate::store::grouping_tests::exercise_thread_replies(store.clone(), async || {
+                store
+                    .reap_expired(Utc::now() + Duration::days(30), 14)
+                    .await
+                    .unwrap();
+            })
+            .await;
+        for key in skipped.iter().filter(|k| k.delivery_id == "late") {
+            let (state, error): (String, Option<String>) = sqlx::query_as(
+                "SELECT state, last_error FROM webhook_gateway_messages \
+                 WHERE integration_id = $1 AND delivery_id = $2",
+            )
+            .bind(key.integration_id)
+            .bind(&key.delivery_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(state, "failed");
+            assert_eq!(error.as_deref(), Some(crate::store::NO_THREAD_GROUP));
+        }
     }
 }

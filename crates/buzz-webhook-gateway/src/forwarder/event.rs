@@ -59,6 +59,10 @@ fn builder(message: &ClaimedMessage) -> EventBuilder {
         )),
         None => event,
     };
+    let event = message
+        .mentions
+        .iter()
+        .fold(event, |event, pubkey| event.tag(Tag::public_key(*pubkey)));
     event.custom_created_at(Timestamp::from_secs(created_at))
 }
 

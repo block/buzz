@@ -182,6 +182,9 @@ impl RemoteSigner {
         if let Some((key, tags)) = &reference {
             payload[key] = json!(tags[1]);
         }
+        if !message.mentions.is_empty() {
+            payload["mention_pubkeys"] = json!(message.mentions);
+        }
         let request = json!({
             "agent_pubkey": author,
             "channel_id": message.channel_id,
@@ -209,6 +212,27 @@ impl RemoteSigner {
             Some((_, expected)) => refs.next().is_some_and(|tag| tag == expected.as_slice()),
             None => true,
         };
+        let expected_mentions: Vec<String> = message.mentions.iter().map(|k| k.to_hex()).collect();
+        let signed_mentions: Vec<&str> = event
+            .tags
+            .iter()
+            .map(|t| t.as_slice())
+            .filter(|t| t[0] == "p")
+            .map(|t| t.get(1).map_or("", String::as_str))
+            .collect();
+        // A custodian that predates `mention_pubkeys` signs no `p` tag; any
+        // tag it does sign must be exactly what was asked for.
+        let mentions_match = signed_mentions.is_empty()
+            || (signed_mentions.len() == expected_mentions.len()
+                && signed_mentions
+                    .iter()
+                    .zip(&expected_mentions)
+                    .all(|(a, b)| a == b)
+                && event
+                    .tags
+                    .iter()
+                    .filter(|t| t.as_slice()[0] == "p")
+                    .all(|t| t.as_slice().len() == 2));
         let data_matches = match &message.data {
             Some(data) => one_tag(&event, MESSAGE_DATA_TAG, data),
             None => !event
@@ -223,11 +247,12 @@ impl RemoteSigner {
             || !nonce_matches
             || !reference_matches
             || !data_matches
+            || !mentions_match
             || refs.next().is_some()
             || event.tags.iter().any(|t| {
                 !matches!(
                     t.as_slice()[0].as_str(),
-                    "h" | "nonce" | "e" | "auth" | MESSAGE_DATA_TAG
+                    "h" | "nonce" | "e" | "p" | "auth" | MESSAGE_DATA_TAG
                 )
             })
         {

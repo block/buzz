@@ -21,10 +21,13 @@
 //! scoped thread with a large stack, and that must not stall the runtime.
 use crate::channel_subscriptions::{ChannelSubscriptions, RuleSet, SubscriptionSource};
 use crate::filter::{
-    compile_message_data_expr, compile_message_expr, Budget, CompileError, Delivery, EvalError,
+    compile_mentions_expr, compile_message_data_expr, compile_message_expr,
+    compile_thread_key_expr, Budget, CompileError, Delivery, EvalError,
 };
+use crate::mentions::{classify, Entries};
 use crate::metrics::{
-    record_fanout, record_fanout_failure, record_queue_age, FanoutResult, QueueStage,
+    record_fanout, record_fanout_failure, record_mentions, record_queue_age, FanoutResult,
+    MentionOutcome, QueueStage,
 };
 use crate::signer::SignerError;
 use crate::store::{
@@ -62,14 +65,27 @@ pub fn default_message(delivery: &ClaimedDelivery) -> String {
 struct Rendered {
     content: Arc<str>,
     group_key: Option<String>,
+    /// The key of the message group this message replies under.
+    thread_key: Option<String>,
     data: Option<Arc<str>>,
+    mentions: Entries,
+}
+
+/// A delivery's evaluation and the mention entries it rendered.
+struct Evaluated {
+    evaluation: Evaluation,
+    entries: Option<Entries>,
 }
 
 /// Evaluate one delivery against the channels' `rules`, or resolve the
 /// destination its integration selects when there are none.
-fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>) -> Evaluation {
+fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>) -> Evaluated {
+    let settled = |outcome| Evaluated {
+        evaluation: Evaluation::Settled(outcome),
+        entries: None,
+    };
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&delivery.body) else {
-        return Evaluation::Settled(FanoutOutcome::Failed(
+        return settled(FanoutOutcome::Failed(
             "stored payload is not JSON".to_owned(),
         ));
     };
@@ -79,9 +95,15 @@ fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>) -> Evaluation {
         None => directed(delivery, &input),
     };
     match outcome {
-        Ok(outcome) => Evaluation::Settled(outcome),
-        Err(EvalError::Unavailable(error)) => Evaluation::Retry(error),
-        Err(error) => Evaluation::Settled(FanoutOutcome::Failed(storable(&error.to_string()))),
+        Ok((outcome, entries)) => Evaluated {
+            evaluation: Evaluation::Settled(outcome),
+            entries,
+        },
+        Err(EvalError::Unavailable(error)) => Evaluated {
+            evaluation: Evaluation::Retry(error),
+            entries: None,
+        },
+        Err(error) => settled(FanoutOutcome::Failed(storable(&error.to_string()))),
     }
 }
 
@@ -92,7 +114,7 @@ fn fanned(
     delivery: &ClaimedDelivery,
     input: &Delivery,
     rules: &RuleSet,
-) -> Result<FanoutOutcome, EvalError> {
+) -> Result<(FanoutOutcome, Option<Entries>), EvalError> {
     let mut rendered = None;
     let mut messages = Vec::new();
     for rule in rules.rules() {
@@ -104,31 +126,39 @@ fn fanned(
                 .map_err(Clone::clone),
             Err(error) => Err(error),
         };
-        let (content, group, data) = match result {
+        let (content, group, thread_group, data, mentions) = match result {
             Ok(message) => {
-                let group = message_group(delivery, rule.channel, message.group_key.as_deref());
+                let (group, thread_group) = placement(delivery, rule.channel, message);
                 (
                     Ok(Arc::clone(&message.content)),
                     group,
+                    thread_group,
                     message.data.clone(),
+                    message.mentions.keys.clone(),
                 )
             }
             Err(error @ EvalError::Unavailable(_)) => return Err(error),
-            Err(error) => (Err(storable(&error.to_string())), None, None),
+            Err(error) => (Err(storable(&error.to_string())), None, None, None, vec![]),
         };
         messages.push(NewMessage {
             group,
+            thread_group,
             subscription_id: rule.id,
             channel_id: rule.channel,
             content,
             data,
+            mentions,
         });
     }
-    Ok(FanoutOutcome::Fanned { messages })
+    let entries = rendered.and_then(|r: Result<Rendered, EvalError>| r.ok().map(|m| m.mentions));
+    Ok((FanoutOutcome::Fanned { messages }, entries))
 }
 
 /// The one message for the channel that `channel_expr` selects.
-fn directed(delivery: &ClaimedDelivery, input: &Delivery) -> Result<FanoutOutcome, EvalError> {
+fn directed(
+    delivery: &ClaimedDelivery,
+    input: &Delivery,
+) -> Result<(FanoutOutcome, Option<Entries>), EvalError> {
     let failed = |error: &str| EvalError::Failed(error.to_owned());
     let author = delivery
         .source_agent
@@ -144,17 +174,39 @@ fn directed(delivery: &ClaimedDelivery, input: &Delivery) -> Result<FanoutOutcom
         .filter(|id| !id.is_nil())
         .ok_or_else(|| failed("channel_expr must return a non-nil channel UUID"))?;
     let message = message_for(delivery, input)?;
-    Ok(FanoutOutcome::Directed {
+    let (group, thread_group) = placement(delivery, channel, &message);
+    let outcome = FanoutOutcome::Directed {
         author,
         message: NewMessage {
             // One direct outbox row per delivery. The store records its routing origin separately.
             subscription_id: channel,
             channel_id: channel,
-            group: message_group(delivery, channel, message.group_key.as_deref()),
+            group,
+            thread_group,
             content: Ok(message.content),
             data: message.data,
+            mentions: message.mentions.keys.clone(),
         },
-    })
+    };
+    Ok((outcome, Some(message.mentions)))
+}
+
+/// The group a message joins, or the group it replies under.
+fn placement(
+    delivery: &ClaimedDelivery,
+    channel: uuid::Uuid,
+    message: &Rendered,
+) -> (Option<MessageGroup>, Option<String>) {
+    match message.thread_key.as_deref() {
+        Some(key) => (
+            None,
+            message_group(delivery, channel, Some(key)).map(|g| g.id),
+        ),
+        None => (
+            message_group(delivery, channel, message.group_key.as_deref()),
+            None,
+        ),
+    }
 }
 
 fn message_group(
@@ -198,12 +250,27 @@ fn message_for(delivery: &ClaimedDelivery, input: &Delivery) -> Result<Rendered,
     if content.contains('\0') {
         return Err(EvalError::Failed("message contains a NUL character".into()));
     }
-    let group_key = config
+    let thread_key = config
         .expressions
-        .group_key_expr
+        .thread_key_expr
         .as_deref()
-        .map(|source| render(source, input))
-        .transpose()?;
+        .map(|source| {
+            compile_thread_key_expr(source)
+                .map_err(compile_failure)?
+                .render(input, &BUDGET)
+        })
+        .transpose()?
+        .flatten()
+        .filter(|key| !key.is_empty());
+    let group_key = match thread_key {
+        Some(_) => None,
+        None => config
+            .expressions
+            .group_key_expr
+            .as_deref()
+            .map(|source| render(source, input))
+            .transpose()?,
+    };
     if group_key.as_deref() == Some("") {
         return Err(EvalError::Failed(
             "group_key_expr returned an empty key".into(),
@@ -219,10 +286,24 @@ fn message_for(delivery: &ClaimedDelivery, input: &Delivery) -> Result<Rendered,
                 .render(input, &BUDGET)
         })
         .transpose()?;
+    let mut mentions = match config.expressions.mentions_expr.as_deref() {
+        Some(source) => {
+            let (values, skipped) = compile_mentions_expr(source)
+                .map_err(compile_failure)?
+                .render(input, &BUDGET)?;
+            let mut entries = classify(&values);
+            entries.invalid += skipped;
+            entries
+        }
+        None => Entries::default(),
+    };
+    mentions.keys.truncate(buzz_sdk::mentions::MENTION_CAP);
     Ok(Rendered {
         content: content.into(),
         group_key,
+        thread_key,
         data: data.map(Arc::from),
+        mentions,
     })
 }
 
@@ -372,12 +453,38 @@ async fn evaluate_delivery(
     let rules = snapshot
         .as_ref()
         .map(|snapshot| Arc::clone(&snapshot.rules));
-    let evaluation =
+    let evaluated =
         tokio::task::spawn_blocking(move || evaluate(&delivery, rules.as_deref())).await;
     if snapshot.is_some_and(|snapshot| !snapshot.is_current()) {
         return Evaluation::Retry("channel subscriptions changed during fan-out".into());
     }
-    evaluation.unwrap_or_else(|e| Evaluation::Retry(format!("evaluator task failed: {e}")))
+    let Ok(Evaluated {
+        evaluation,
+        entries,
+    }) = evaluated
+    else {
+        return Evaluation::Retry("evaluator task failed".into());
+    };
+    if let (Evaluation::Settled(outcome), Some(entries)) = (&evaluation, &entries) {
+        record_mention_entries(outcome, entries);
+    }
+    evaluation
+}
+
+fn record_mention_entries(outcome: &FanoutOutcome, entries: &Entries) {
+    let queued = match outcome {
+        FanoutOutcome::Fanned { messages } => messages
+            .iter()
+            .filter(|message| message.content.is_ok())
+            .count(),
+        FanoutOutcome::Directed { .. } => 1,
+        FanoutOutcome::Failed(_) => 0,
+    };
+    if queued == 0 {
+        return;
+    }
+    record_mentions(MentionOutcome::Invalid, entries.invalid);
+    record_mentions(MentionOutcome::Tagged, entries.keys.len() * queued);
 }
 
 #[cfg(test)]
@@ -440,6 +547,56 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mentions_become_stored_pubkeys_and_invalid_entries_never_fail_the_delivery() {
+        let direct = nostr::Keys::generate().public_key();
+        let body = format!(r#"{{"who":"{}"}}"#, direct.to_hex());
+        let store = Arc::new(MemoryStore::default());
+        let integration_id = Uuid::new_v4();
+        let operation = Operation {
+            operation_id: Uuid::new_v4(),
+            integration_id,
+            revision: 1,
+            mutation: Mutation::CreateIntegration {
+                registration: None,
+                community_host: "acme.communities.example.org".to_owned(),
+                provider: Provider::Github,
+                config: IntegrationConfig {
+                    expressions: IntegrationExpressions {
+                        mentions_expr: Some(r#"["@alice", payload.who, "??"]"#.into()),
+                        ..Default::default()
+                    },
+                    ..IntegrationConfig::default()
+                },
+            },
+        };
+        store.apply(operation, t0()).await.unwrap();
+        deliver(&store, integration_id, "d-1", body.as_bytes()).await;
+        let agent = nostr::Keys::generate().public_key();
+        let mut subscriptions = TestSubscriptions::default();
+        let rule = subscriptions
+            .add(integration_id, agent, Uuid::new_v4(), "true")
+            .await;
+        let fanout = Fanout {
+            store: store.clone(),
+            subscriptions: Arc::new(subscriptions),
+            concurrency: 1,
+            retry_max_age: Duration::hours(24),
+            now: one_second_later,
+        };
+        assert_eq!(fanout.run_once().await.unwrap(), 1);
+        let key = MessageKey {
+            integration_id,
+            delivery_id: "d-1".into(),
+            subscription_id: rule,
+        };
+        assert_eq!(store.message(&key).map(|m| m.mentions), Some(vec![direct]));
+        assert_eq!(
+            store.delivery(integration_id, "d-1").unwrap().state,
+            DeliveryState::Accepted
+        );
     }
 
     #[test]

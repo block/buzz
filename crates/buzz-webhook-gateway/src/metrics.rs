@@ -202,6 +202,28 @@ pub fn record_intake(outcome: IntakeOutcome) {
     metrics::counter!("webhook_gateway_intake_total", "outcome" => label).increment(1);
 }
 
+/// What became of the entries a delivery's `mentions_expr` produced.
+#[derive(Debug, Clone, Copy)]
+pub enum MentionOutcome {
+    /// Became a `p` tag.
+    Tagged,
+    /// Was neither a pubkey nor an `npub`.
+    Invalid,
+}
+
+/// Record `count` mention entries with one outcome.
+pub fn record_mentions(outcome: MentionOutcome, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let label = match outcome {
+        MentionOutcome::Tagged => "tagged",
+        MentionOutcome::Invalid => "invalid",
+    };
+    metrics::counter!("webhook_gateway_mentions_total", "outcome" => label)
+        .increment(u64::try_from(count).unwrap_or(u64::MAX));
+}
+
 /// Record a retention-reaper sweep failure.
 pub fn record_reaper_failure() {
     metrics::counter!("webhook_gateway_reaper_failures_total").increment(1);
@@ -228,6 +250,7 @@ mod tests {
         record_fanout_failure();
         record_fanout(FanoutResult::Fanned(2));
         record_fanout(FanoutResult::Retry);
+        record_mentions(MentionOutcome::Invalid, 1);
         let t0 = DateTime::<Utc>::UNIX_EPOCH;
         record_queue_age(
             QueueStage::Forward,
@@ -247,6 +270,7 @@ mod tests {
             "webhook_gateway_fanout_failures_total",
             "webhook_gateway_fanout_total",
             "webhook_gateway_fanout_messages_total",
+            "webhook_gateway_mentions_total",
             "outcome=\"fanned\"",
             "outcome=\"accepted\"",
             "outcome=\"retry\"",
