@@ -446,7 +446,89 @@ async fn gate_addressed_recipients(
 
 /// The access gate behind [`check_fanout_access`] for channel and global
 /// subscriptions.
+///
+/// A membership request (kind:9000, 9001, 9021, 9022) of a channel with an
+/// authority goes to the channel's current authority only while it is pending,
+/// or when the authority wrote it, whether the authority is a member or reads an
+/// open channel (NIP-MA): the history read's rule, asked of the same predicate
+/// (`Db::request_event_readers`). Every other recipient is as before, and so is
+/// every other kind.
 async fn check_channel_fanout_access(
+    state: &AppState,
+    community_id: CommunityId,
+    stored_event: &StoredEvent,
+    matches: Vec<FanoutMatch>,
+    threaded: Option<&crate::state::ThreadedChannelVisibility>,
+) -> FanoutAccess {
+    let kind = event_kind_u32(&stored_event.event);
+    let (matches, unverified_authority) = match stored_event.channel_id {
+        Some(channel_id) if buzz_core::membership_authority::decision::is_request_kind(kind) => {
+            gate_authority_request_recipients(
+                state,
+                community_id,
+                channel_id,
+                stored_event,
+                matches,
+            )
+            .await
+        }
+        _ => (matches, Vec::new()),
+    };
+    let mut access =
+        check_channel_fanout_access_ungated(state, community_id, stored_event, matches, threaded)
+            .await;
+    access.unverified.extend(unverified_authority);
+    access
+}
+
+/// Take the channel's current authority out of `matches` unless it may read
+/// the request `stored_event`: the matches that may continue, and those dropped
+/// because a lookup failed (fail closed). A channel with no authority leaves
+/// every match as it was.
+async fn gate_authority_request_recipients(
+    state: &AppState,
+    community_id: CommunityId,
+    channel_id: uuid::Uuid,
+    stored_event: &StoredEvent,
+    matches: Vec<FanoutMatch>,
+) -> (Vec<FanoutMatch>, Vec<FanoutMatch>) {
+    if matches.is_empty() {
+        return (matches, Vec::new());
+    }
+    let scope = buzz_db::Scope::Channel(community_id, channel_id);
+    let authority = match state.db.channel_membership_authority(scope.clone()).await {
+        Ok(Some(authority)) => authority,
+        Ok(None) => return (matches, Vec::new()),
+        Err(e) => {
+            warn!(%channel_id, error_kind = %e.kind(), "request fan-out: authority lookup failed");
+            return (Vec::new(), matches);
+        }
+    };
+    let (mut passed, held): (Vec<_>, Vec<_>) = matches.into_iter().partition(|found| {
+        state
+            .conn_manager
+            .pubkey_for_conn(found.conn_id())
+            .is_none_or(|key| key != authority)
+    });
+    if held.is_empty() {
+        return (passed, Vec::new());
+    }
+    match state
+        .db
+        .request_event_readers(scope, &stored_event.event, std::slice::from_ref(&authority))
+        .await
+    {
+        Ok(readers) if readers.contains(&authority) => passed.extend(held),
+        Ok(_) => {}
+        Err(e) => {
+            warn!(%channel_id, error_kind = %e.kind(), "request fan-out: reader lookup failed");
+            return (passed, held);
+        }
+    }
+    (passed, Vec::new())
+}
+
+async fn check_channel_fanout_access_ungated(
     state: &AppState,
     community_id: CommunityId,
     stored_event: &StoredEvent,
@@ -663,6 +745,34 @@ async fn check_channel_fanout_access(
                 allowed.push(found);
             } else if unchecked {
                 unverified.push(found);
+            }
+        }
+    } else if !outsiders.is_empty()
+        && buzz_db::is_request_read_kind(event_kind_u32(&stored_event.event))
+    {
+        // A request or decision of a channel with a membership authority is
+        // also read by the people it concerns, whom the membership check
+        // leaves out.
+        let candidates: Vec<Vec<u8>> = outsiders.iter().map(|(_, key)| key.clone()).collect();
+        match state
+            .db
+            .request_event_readers(
+                buzz_db::Scope::Channel(community_id, channel_id),
+                &stored_event.event,
+                &candidates,
+            )
+            .await
+        {
+            Ok(readers) => {
+                for (found, pubkey) in outsiders {
+                    if readers.contains(&pubkey) {
+                        allowed.push(found);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(%channel_id, error_kind = %e.kind(), "request fan-out: reader lookup failed");
+                unverified.extend(outsiders.into_iter().map(|(found, _)| found));
             }
         }
     }

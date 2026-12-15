@@ -135,6 +135,14 @@ impl SubscriptionScope {
         scope
     }
 
+    /// This scope plus events of these channels.
+    pub fn with_channels(mut self, channel_ids: impl IntoIterator<Item = Uuid>) -> Self {
+        for channel_id in channel_ids {
+            self.add_channel(channel_id);
+        }
+        self
+    }
+
     /// This scope plus community-global events.
     pub fn with_global(mut self) -> Self {
         self.global = true;

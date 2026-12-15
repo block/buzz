@@ -148,14 +148,15 @@ pub(super) async fn live_reader_scoped(
     let filter: nostr::Filter = serde_json::from_value(filter).expect("filter");
     crate::handlers::req::handle_req("live".into(), vec![filter], vec![None], conn, state.clone())
         .await;
-    // Drain the history: everything up to and including EOSE.
+    // Drain the history: everything up to and including EOSE, or the relay's
+    // refusal of the REQ (a token's scope may not allow what it names).
     loop {
         let frame = tokio::time::timeout(std::time::Duration::from_secs(10), frames.recv())
             .await
             .expect("history in time")
             .expect("open connection");
         if let axum::extract::ws::Message::Text(text) = frame {
-            if text.contains("\"EOSE\"") {
+            if text.contains("\"EOSE\"") || text.contains("\"CLOSED\"") {
                 return frames;
             }
         }
@@ -193,7 +194,7 @@ pub(super) async fn metadata_id(state: &AppState, tenant: &TenantContext, channe
 /// channel's kind:39001, and not another authority channel's kind:39000.
 /// Mutation: drop `grant_group_metadata` in the REQ path, the COUNT path or
 /// the bridge → the matching path goes RED; drop the bridge's
-/// `group_metadata_admitted` pass-through → `/query` goes RED; admit every
+/// `outside_scope_admits` pass-through → `/query` goes RED; admit every
 /// kind in the `push_channel_scope` arm → the 39001 row goes RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]

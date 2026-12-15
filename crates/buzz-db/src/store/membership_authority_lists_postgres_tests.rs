@@ -59,9 +59,29 @@ impl Fixture {
         }
     }
 
+    /// Another community of the same database, with its own fixture.
+    pub(super) async fn another_community(&self) -> Self {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        sqlx::query("INSERT INTO communities(id,host) VALUES($1,$2)")
+            .bind(community.as_uuid())
+            .bind(format!("authority-lists-{}.test", community.as_uuid()))
+            .execute(&self.pool)
+            .await
+            .expect("insert community");
+        Self {
+            db: self.db.clone(),
+            pool: self.pool.clone(),
+            community,
+        }
+    }
+
     pub(super) async fn sealed(&self) -> Sealed {
-        let authority = Keys::generate();
-        let channel = Uuid::new_v4();
+        self.sealed_as(Uuid::new_v4(), Keys::generate()).await
+    }
+
+    /// A channel with the given id that names `authority`: the same id and
+    /// authority can exist in two communities.
+    pub(super) async fn sealed_as(&self, channel: Uuid, authority: Keys) -> Sealed {
         let creator = Keys::generate();
         let creator_bytes = creator.public_key().to_bytes().to_vec();
         let event = EventBuilder::new(Kind::Custom(9007), "")
