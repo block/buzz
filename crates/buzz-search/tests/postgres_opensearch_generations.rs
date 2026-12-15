@@ -27,9 +27,9 @@ use opensearch::indices::{IndicesCreateParts, IndicesGetSettingsParts};
 use uuid::Uuid;
 
 use opensearch_support::{
-    active_index, find, generation_states, message, message_at, opensearch_url, raw_client,
-    raw_exists, search, sync_db, sync_index, unsupported_version, wait_until_backfilled,
-    wait_until_found, Bulk, Proxy,
+    active_index, find, generation_states, message, message_at, new_prefix, opensearch_client,
+    opensearch_url, raw_client, raw_exists, search, sync_db, sync_index, unsupported_version,
+    wait_until_backfilled, wait_until_found, Bulk, Proxy,
 };
 
 /// A relay neither adopts, writes into nor searches the index behind the
@@ -41,7 +41,7 @@ use opensearch_support::{
 #[ignore = "requires Postgres and OpenSearch"]
 async fn an_unsupported_mapping_version_behind_the_alias_is_refused() {
     let db = sync_db().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let unsupported_index = format!("{prefix}messages-v{}", unsupported_version());
     let response = raw_client()
         .indices()
@@ -61,14 +61,7 @@ async fn an_unsupported_mapping_version_behind_the_alias_is_refused() {
         .await
         .expect("create unsupported index");
     assert!(response.status_code().is_success());
-    let index = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix.clone(),
-        index_settings: Default::default(),
-    })
-    .expect("client");
+    let index = opensearch_client(&prefix);
 
     let refused = index
         .ensure()
@@ -144,7 +137,7 @@ async fn wait_for_generation(
 #[ignore = "requires Postgres and OpenSearch"]
 async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
     let db = sync_db().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let unsupported_index = format!("{prefix}messages-v{}", unsupported_version());
     let response = raw_client()
         .indices()

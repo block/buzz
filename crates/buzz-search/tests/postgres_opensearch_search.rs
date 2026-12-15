@@ -62,9 +62,7 @@ use buzz_search::generations::{self, Retired};
 use buzz_search::indexer::{
     Indexer, IndexerError, IndexerFlags, IndexerFlagsGetter, INDEXER_ENABLED_GAUGE, WORKERS_GAUGE,
 };
-use buzz_search::opensearch::{
-    OpenSearchConfig, SearchIndex, MAPPING_VERSION, PRE_GENERATIONS_MAPPING_VERSION,
-};
+use buzz_search::opensearch::{SearchIndex, MAPPING_VERSION, PRE_GENERATIONS_MAPPING_VERSION};
 use buzz_search::SearchService;
 use nostr::{Event, Keys};
 use opensearch::indices::{IndicesCreateParts, IndicesExistsParts};
@@ -74,9 +72,9 @@ use uuid::Uuid;
 use buzz_search::BackendSetting;
 use opensearch_support::{
     active_index, channel, channel_message, delete, document_of, find, fixed_backend,
-    generation_states, message, message_at, next_version, opensearch_url, raw_client, search,
-    signed_at, sync_db, sync_index, unsynced_db, wait_until_backfilled, wait_until_found, Bulk,
-    Create, Proxy,
+    generation_states, message, message_at, new_prefix, next_version, opensearch_client,
+    opensearch_client_at, raw_client, search, signed_at, sync_db, sync_index, unsynced_db,
+    wait_until_backfilled, wait_until_found, Bulk, Create, Proxy,
 };
 
 fn test_database_url() -> String {
@@ -117,7 +115,7 @@ async fn wait_until_indexed(db: &Db, index: &SearchIndex) {
 async fn admitted_messages_become_searchable() {
     let db = sync_db().await;
     let proxy = Proxy::start().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let index = proxy.index(&prefix);
     let community = search_suite::mk_community(db.pool(), "sync.example").await;
     let keys = Keys::generate();
@@ -589,14 +587,7 @@ async fn the_workers_flag_lowers_the_drain_workers() {
 async fn admission_queues_while_opensearch_is_unreachable() {
     let db = sync_db().await;
     let community = search_suite::mk_community(db.pool(), "down.example").await;
-    let unreachable = SearchIndex::new(&OpenSearchConfig {
-        url: "http://127.0.0.1:9".into(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: "unreachable-".into(),
-        index_settings: Default::default(),
-    })
-    .expect("client");
+    let unreachable = opensearch_client_at("http://127.0.0.1:9", "unreachable-");
     db.insert_event(
         Scope::Home(community),
         &message(&Keys::generate(), "downword"),
@@ -634,7 +625,7 @@ async fn a_rejected_bulk_item_is_parked_without_blocking_its_community() {
     let db = sync_db().await;
     // An index whose `content` is a keyword: a term longer than 32766 bytes
     // is rejected per document with HTTP 400.
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let response = raw_client()
         .indices()
         .create(IndicesCreateParts::Index(&format!(
@@ -648,14 +639,7 @@ async fn a_rejected_bulk_item_is_parked_without_blocking_its_community() {
         .await
         .expect("create index");
     assert!(response.status_code().is_success());
-    let index = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix.clone(),
-        index_settings: Default::default(),
-    })
-    .expect("client");
+    let index = opensearch_client(&prefix);
 
     let poisoned = search_suite::mk_community(db.pool(), "poisoned.example").await;
     let healthy = search_suite::mk_community(db.pool(), "healthy.example").await;
@@ -2019,7 +2003,7 @@ async fn instances_started_together_elect_one_leader() {
 async fn parked_rows_recover_after_cluster_fix_or_message_change() {
     let db = sync_db().await;
     // A `keyword` mapping rejects content over 32,766 bytes with HTTP 400.
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let response = raw_client()
         .indices()
         .create(IndicesCreateParts::Index(&format!(
@@ -2033,14 +2017,7 @@ async fn parked_rows_recover_after_cluster_fix_or_message_change() {
         .await
         .expect("create index");
     assert!(response.status_code().is_success());
-    let index = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix.clone(),
-        index_settings: Default::default(),
-    })
-    .expect("client");
+    let index = opensearch_client(&prefix);
 
     let community = search_suite::mk_community(db.pool(), "recover.example").await;
     let keys = Keys::generate();
@@ -2148,7 +2125,7 @@ async fn parked_rows_recover_after_cluster_fix_or_message_change() {
 async fn whole_request_400_stays_queued_while_oversized_only_batch_parks() {
     let db = sync_db().await;
     let proxy = Proxy::start().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let index = proxy.index(&prefix);
     index.ensure().await.expect("create index");
 
@@ -2218,7 +2195,7 @@ async fn whole_request_400_stays_queued_while_oversized_only_batch_parks() {
 async fn oversized_bulk_request_is_split_and_only_an_oversized_document_is_parked() {
     let db = sync_db().await;
     let proxy = Proxy::start().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let index = proxy.index(&prefix);
     index.ensure().await.expect("create index");
 
@@ -2292,7 +2269,7 @@ async fn oversized_bulk_request_is_split_and_only_an_oversized_document_is_parke
 async fn transient_parked_retry_failure_rotates_behind_other_communities() {
     let db = sync_db().await;
     let proxy = Proxy::start().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let index = proxy.index(&prefix);
     index.ensure().await.expect("create index");
 
@@ -2378,7 +2355,7 @@ async fn transient_parked_retry_failure_rotates_behind_other_communities() {
 async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another() {
     let db = sync_db().await;
     let proxy = Proxy::start().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let index = proxy.index(&prefix);
     index.ensure().await.expect("create index");
 
@@ -2996,15 +2973,8 @@ async fn has_filters_index_query_and_follow_edits_in_opensearch() {
     use buzz_search::{ChannelScope, SearchError, SearchHas, SearchMode, SearchQuery, SearchSort};
 
     let db = sync_db().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let index = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix,
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let index = opensearch_client(&prefix);
     let community = search_suite::mk_community(db.pool(), "has-filters.example").await;
     let channel = Uuid::new_v4();
     let keys = Keys::generate();

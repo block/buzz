@@ -12,9 +12,7 @@ use buzz_core::CommunityId;
 use buzz_db::channel::{ChannelType, ChannelVisibility};
 use buzz_db::search_outbox::SearchDocument;
 use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget, Scope};
-use buzz_search::opensearch::{
-    supports_mapping_version, OpenSearchConfig, SearchIndex, MAPPING_VERSION,
-};
+use buzz_search::opensearch::{supports_mapping_version, SearchIndex, MAPPING_VERSION};
 use buzz_search::{ChannelScope, SearchMode, SearchQuery, SearchService, SearchSort};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use opensearch::http::transport::Transport;
@@ -23,12 +21,9 @@ use opensearch::OpenSearch;
 use uuid::Uuid;
 
 use crate::search_suite;
-
-pub const TEST_OPENSEARCH_URL: &str = "http://localhost:9200";
-
-pub fn opensearch_url() -> String {
-    std::env::var("BUZZ_TEST_OPENSEARCH_URL").unwrap_or_else(|_| TEST_OPENSEARCH_URL.into())
-}
+pub use crate::search_suite::{
+    new_prefix, opensearch_client, opensearch_client_at, opensearch_url,
+};
 
 /// A database layer with the search outbox on, as the relay runs it when
 /// OpenSearch is configured.
@@ -55,15 +50,8 @@ pub async fn unsynced_db() -> Db {
 /// A new index of the test's own, and its index-name prefix.
 pub async fn sync_index() -> (SearchIndex, String) {
     let url = opensearch_url();
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let index = SearchIndex::new(&OpenSearchConfig {
-        url: url.clone(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix.clone(),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let index = opensearch_client(&prefix);
     index.ensure().await.unwrap_or_else(|err| {
         panic!(
             "create index on OpenSearch at {url}: {err}. \
@@ -349,14 +337,7 @@ impl Proxy {
 
     /// The index behind this proxy, using `prefix`.
     pub fn index(&self, prefix: &str) -> SearchIndex {
-        SearchIndex::new(&OpenSearchConfig {
-            url: self.url.clone(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: prefix.into(),
-            index_settings: Default::default(),
-        })
-        .expect("proxied client")
+        opensearch_client_at(&self.url, prefix)
     }
 
     pub async fn set(&self, bulk: Bulk) {

@@ -146,18 +146,40 @@ impl Searcher<'_> {
     }
 }
 
-/// A new, empty message index of the calling test's own on the test cluster.
-pub async fn test_index() -> SearchIndex {
-    let url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
-        .unwrap_or_else(|_| "http://localhost:9200".to_string());
-    let index = SearchIndex::new(&OpenSearchConfig {
-        url: url.clone(),
+/// The test cluster's address: `BUZZ_TEST_OPENSEARCH_URL`, or a local one.
+pub fn opensearch_url() -> String {
+    std::env::var("BUZZ_TEST_OPENSEARCH_URL").unwrap_or_else(|_| "http://localhost:9200".into())
+}
+
+/// A new index-name prefix of the calling test's own, so tests share a
+/// cluster without seeing each other's indexes.
+pub fn new_prefix() -> String {
+    format!("test-{}-", Uuid::new_v4().simple())
+}
+
+/// A client for the test cluster with index names under `prefix`. Makes no
+/// request.
+pub fn opensearch_client(prefix: &str) -> SearchIndex {
+    opensearch_client_at(&opensearch_url(), prefix)
+}
+
+/// A client for the cluster at `url`, such as a proxy in front of the test
+/// cluster, with index names under `prefix`. Makes no request.
+pub fn opensearch_client_at(url: &str, prefix: &str) -> SearchIndex {
+    SearchIndex::new(&OpenSearchConfig {
+        url: url.into(),
         basic_auth: None,
         aws_sigv4: None,
-        index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
+        index_prefix: prefix.into(),
         index_settings: Default::default(),
     })
-    .expect("OpenSearch client");
+    .expect("OpenSearch client")
+}
+
+/// A new, empty message index of the calling test's own on the test cluster.
+pub async fn test_index() -> SearchIndex {
+    let url = opensearch_url();
+    let index = opensearch_client(&new_prefix());
     index.ensure().await.unwrap_or_else(|err| {
         panic!(
             "create test index on OpenSearch at {url}: {err}. \
