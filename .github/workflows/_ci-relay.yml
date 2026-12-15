@@ -8,6 +8,11 @@ on:
       lane:
         required: true
         type: string
+      large_runners:
+        description: Run the heavy jobs on the buzz-relay-runners pool.
+        required: false
+        default: false
+        type: boolean
     outputs:
       relay_test_artifacts_result:
         value: ${{ jobs.results.outputs.relay_test_artifacts_result }}
@@ -32,7 +37,10 @@ jobs:
   # every consumer downloads what it needs into target/ci.
   relay-test-artifacts:
     name: Relay Test Artifacts (${{ matrix.artifact }})
-    runs-on: ubuntu-26.04
+    runs-on: >-
+      ${{ fromJSON(inputs.large_runners && format(
+        '{{"group":"buzz-relay-runners","labels":"buzz-relay-ubuntu-x64-{0}"}}', matrix.size)
+        || '"ubuntu-26.04"') }}
     timeout-minutes: 45
     if: inputs.lane == 'artifacts' && (github.event_name == 'push' || inputs.rust)
     strategy:
@@ -40,10 +48,12 @@ jobs:
       matrix:
         include:
           - artifact: relay-binaries
+            size: 8core
             paths: |
               target/ci/buzz-relay
               target/ci/git-credential-nostr
           - artifact: test-archive
+            size: 16core
             paths: target/ci/test-archive.tar.zst
     permissions:
       contents: read
@@ -150,7 +160,7 @@ jobs:
   # Runs a quarter of the shared test archive on each of four runners.
   postgres-tests:
     name: PostgreSQL Tests (${{ matrix.partition }}/4)
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(inputs.large_runners && '{"group":"buzz-relay-runners","labels":"buzz-relay-ubuntu-x64-8core"}' || '"ubuntu-26.04"') }}
     timeout-minutes: 45
     if: inputs.lane == 'postgres' && (github.event_name == 'push' || inputs.rust)
     strategy:
@@ -254,7 +264,7 @@ jobs:
 
   backend-integration:
     name: Backend Integration (relay e2e)
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(inputs.large_runners && '{"group":"buzz-relay-runners","labels":"buzz-relay-ubuntu-x64-8core"}' || '"ubuntu-26.04"') }}
     timeout-minutes: 20
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
     permissions:
@@ -489,7 +499,7 @@ jobs:
 
   relay-e2e:
     name: Relay E2E
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(inputs.large_runners && '{"group":"buzz-relay-runners","labels":"buzz-relay-ubuntu-x64-8core"}' || '"ubuntu-26.04"') }}
     timeout-minutes: 20
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
     permissions:

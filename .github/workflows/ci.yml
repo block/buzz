@@ -27,6 +27,13 @@ jobs:
       rust: ${{ steps.selection.outputs.rust }}
       git-gate: ${{ steps.selection.outputs.git-gate }}
       web: ${{ steps.selection.outputs.web }}
+      # The larger runner pool serves only block/buzz: people's PRs, the merge
+      # queue and main pushes. Bot PRs and forks keep standard runners.
+      large-runners: >-
+        ${{ github.repository == 'block/buzz' && (
+            github.event_name == 'merge_group' ||
+            (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+            (github.event_name == 'pull_request' && github.event.pull_request.user.type == 'User')) }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -194,6 +201,7 @@ jobs:
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       git_gate: ${{ needs.changes.outputs.git-gate == 'true' }}
+      large_runners: ${{ needs.changes.outputs.large-runners == 'true' }}
       lane: required
 
   # Not a required check, so the merge queue skips its release-link builds.
@@ -205,6 +213,7 @@ jobs:
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       git_gate: ${{ needs.changes.outputs.git-gate == 'true' }}
+      large_runners: ${{ needs.changes.outputs.large-runners == 'true' }}
       lane: cross-compile
 
   relay-artifacts-domain:
@@ -214,6 +223,7 @@ jobs:
     uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
+      large_runners: ${{ needs.changes.outputs.large-runners == 'true' }}
       lane: artifacts
 
   postgres-domain:
@@ -223,6 +233,7 @@ jobs:
     uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
+      large_runners: ${{ needs.changes.outputs.large-runners == 'true' }}
       lane: postgres
 
   relay-domain:
@@ -232,6 +243,7 @@ jobs:
     uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
+      large_runners: ${{ needs.changes.outputs.large-runners == 'true' }}
       lane: required
 
   clients:

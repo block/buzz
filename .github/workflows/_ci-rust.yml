@@ -11,6 +11,11 @@ on:
       lane:
         required: true
         type: string
+      large_runners:
+        description: Run the heavy jobs on the buzz-relay-runners pool.
+        required: false
+        default: false
+        type: boolean
     outputs:
       rust_lint_result:
         value: ${{ jobs.results.outputs.rust_lint_result }}
@@ -50,7 +55,7 @@ jobs:
 
   unit-tests:
     name: Unit Tests
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(inputs.large_runners && '{"group":"buzz-relay-runners","labels":"buzz-relay-ubuntu-x64-16core"}' || '"ubuntu-26.04"') }}
     timeout-minutes: 30
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
     permissions:
@@ -108,7 +113,7 @@ jobs:
 
   server-cross-compile:
     name: Server Cross-Compile
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(inputs.large_runners && '{"group":"buzz-relay-runners","labels":"buzz-relay-ubuntu-x64-8core"}' || '"ubuntu-26.04"') }}
     timeout-minutes: 30
     if: inputs.lane == 'cross-compile' && (github.event_name == 'push' || inputs.rust)
     permissions:
