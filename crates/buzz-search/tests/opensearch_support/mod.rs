@@ -62,6 +62,16 @@ pub async fn sync_index() -> (SearchIndex, String) {
     (index, prefix)
 }
 
+/// A search service over `db` that searches `index` as it is aimed, whatever
+/// generation is recorded. Chain `with_index_registry` to follow the recorded
+/// active generation instead.
+pub fn service(db: &Db, index: &SearchIndex) -> SearchService {
+    SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        index.clone(),
+    )
+}
+
 /// A message signed `offset` seconds from now.
 pub fn message_at(keys: &Keys, content: &str, offset: i64) -> Event {
     EventBuilder::new(Kind::Custom(9), content)

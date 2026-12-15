@@ -20,12 +20,11 @@ use buzz_core::CommunityId;
 use buzz_db::{search_outbox, Db, Scope};
 use buzz_search::indexer::Indexer;
 use buzz_search::opensearch::SearchIndex;
-use buzz_search::SearchService;
 use nostr::Keys;
 
 use opensearch_support::{
     find, message, new_prefix, opensearch_client, opensearch_client_at, opensearch_url, raw_exists,
-    sync_db, unsupported_version,
+    service, sync_db, unsupported_version,
 };
 
 /// Per-alias fault injection for fan-out tests.
@@ -311,14 +310,8 @@ async fn dual_write_fans_out_null_rows_to_active_and_building_and_drops_retired(
     idx2.refresh().await.expect("refresh gen 2");
     idx3.refresh().await.expect("refresh gen 3");
 
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
-    let svc3 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx3.clone(),
-    );
+    let svc2 = service(&db, &idx2);
+    let svc3 = service(&db, &idx3);
     assert_eq!(
         find(&svc2, community, "dualwritealpha").await,
         vec![*live_msg.id.as_bytes()]
@@ -416,14 +409,8 @@ async fn fan_out_divergence_cases_split_and_recover_through_indexer() {
     idx2.ensure().await.expect("create gen 2");
 
     let indexer = Indexer::new(db.clone(), base.clone());
-    let svc1 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx1.clone(),
-    );
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
+    let svc1 = service(&db, &idx1);
+    let svc2 = service(&db, &idx2);
 
     // Case 1: active ok + building transient failure.
     let m1 = message(&keys, "caseoneword");
@@ -643,14 +630,8 @@ async fn generation_becoming_writable_mid_batch_receives_the_row_through_indexer
     );
     idx1.refresh().await.expect("refresh 1");
     idx2.refresh().await.expect("refresh 2");
-    let svc1 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx1.clone(),
-    );
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
+    let svc1 = service(&db, &idx1);
+    let svc2 = service(&db, &idx2);
     assert_eq!(
         find(&svc1, community, "midflighttoken").await,
         vec![*msg.id.as_bytes()]
@@ -738,10 +719,7 @@ async fn gone_building_index_does_not_stop_active_indexing() {
     .expect("active generation drained and narrowed outbox row to building gen 3");
     task.abort();
     idx2.refresh().await.expect("refresh");
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
+    let svc2 = service(&db, &idx2);
     assert_eq!(
         find(&svc2, community, "activeisolatedword").await,
         vec![*msg.id.as_bytes()],
@@ -780,10 +758,7 @@ async fn building_settle_does_not_pause_active_indexing() {
     .expect("active generation must drain well before building's 20s settle finishes");
     task.abort();
     idx2.refresh().await.expect("refresh");
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
+    let svc2 = service(&db, &idx2);
     assert_eq!(
         find(&svc2, community, "activeisolatedword").await,
         vec![*msg.id.as_bytes()],
@@ -854,14 +829,8 @@ async fn building_transient_failures_do_not_starve_active_indexing() {
     // Batch size of 2 so 5 queued rows span multiple batches and leave more
     // than a full batch of gen-2 retry rows at the queue head.
     let indexer = Indexer::new(db.clone(), base.clone()).with_batch_size(2);
-    let svc1 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx1.clone(),
-    );
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
+    let svc1 = service(&db, &idx1);
+    let svc2 = service(&db, &idx2);
 
     faults.lock().await.insert(
         g2.write_alias.clone(),
@@ -1092,10 +1061,7 @@ async fn an_unsupported_building_generation_does_not_stop_active_indexing() {
     .expect("active generation drained and narrowed the outbox row to building gen 3");
     task.abort();
     idx2.refresh().await.expect("refresh");
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
+    let svc2 = service(&db, &idx2);
     assert_eq!(
         find(&svc2, community, "activeisolatedword").await,
         vec![*msg.id.as_bytes()],
