@@ -81,6 +81,9 @@ pub struct AppliedAuthorityList {
     pub stored: StoredEvent,
     /// The channel's type, for the notices that follow the change.
     pub channel_type: String,
+    /// The channel's creator, who reads the channel's kind:39000 without being
+    /// a member until the first list lands (NIP-MA).
+    pub creator: Vec<u8>,
     /// What the list changed.
     pub changes: AuthorityListChanges,
     /// How many enabled workflows the list disabled, in the same transaction:
@@ -266,17 +269,50 @@ async fn apply_authority_list(
     .bind(event.id.as_bytes().as_slice())
     .execute(tx.conn())
     .await?;
+    // The relay re-signs the channel's discovery events after the commit, best
+    // effort. A change queues the durable follow-up in this transaction, so a
+    // refresh that fails (or a relay that stops) is still done, by the worker
+    // of [`AUTHORITY_DISCOVERY_KIND`]; the worker skips one the inline refresh
+    // already did.
+    if !changes.is_empty() {
+        crate::outbox::enqueue_in_transaction(
+            &mut tx,
+            &crate::outbox::NewOutboxItem {
+                channel_id: Some(channel_id),
+                kind: AUTHORITY_DISCOVERY_KIND,
+                dedup_key: None,
+                payload: &serde_json::json!({}),
+                max_attempts: AUTHORITY_DISCOVERY_ATTEMPTS,
+                run_after: AUTHORITY_DISCOVERY_GRACE,
+                expires_after: None,
+            },
+        )
+        .await?;
+    }
     tx.commit().await?;
 
     Ok(AuthorityListWrite::Applied(Box::new(
         AppliedAuthorityList {
             stored,
             channel_type: sealed.channel_type.as_str().to_owned(),
+            creator: sealed.creator.to_bytes().to_vec(),
             changes,
             workflows_disabled,
         },
     )))
 }
+
+/// The generic outbox kind of the follow-up that re-signs a channel's
+/// discovery events after an authority list changed its membership.
+pub const AUTHORITY_DISCOVERY_KIND: &str = "authority_discovery";
+
+/// Claims allowed before the follow-up fails as exhausted: with the worker's
+/// backoff (one second up to five minutes) about an hour of retries.
+pub const AUTHORITY_DISCOVERY_ATTEMPTS: i32 = 16;
+
+/// How long the follow-up waits before its first claim, so the inline refresh
+/// that follows the commit normally runs first and the worker finds it done.
+pub const AUTHORITY_DISCOVERY_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The position of the newest list the authority has for the channel, which
 /// the next list must beat. It counts a soft-deleted list too: an operator can
