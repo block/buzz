@@ -2454,6 +2454,9 @@ pub async fn soft_delete_channel_capturing_members(
     .await?;
     soft_delete_on(&mut writer).await?;
     drop(writer);
+    // A deleted channel decides no request: its pending requests and the
+    // lists kept for them go with it (NIP-MA, "Archive and deletion").
+    crate::store::membership_authority_lists::clear_channel(&mut tx, channel_id).await?;
     crate::scheduled_send::cancel_schedules_in_transaction(
         &mut tx,
         crate::scheduled_send::CancelTarget::Channel(channel_id),
