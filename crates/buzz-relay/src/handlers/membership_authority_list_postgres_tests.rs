@@ -1547,6 +1547,70 @@ async fn an_open_authority_channels_list_is_public_and_multi_d_reads_mix_signers
     assert!(ordinary_ids.contains(&open_list.id.to_hex()));
 }
 
+/// Deleting the channel (kind:9008) by the owner the list named stops the
+/// relay serving the authority's list: it is soft-deleted with the
+/// channel's other discovery events, to members' reads and to the database
+/// alike, and the authority can no longer publish one for the channel.
+/// Mutation: drop the authority-signed arm of `soft_delete_discovery_events`
+/// → RED (the list stays live and is still served).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn deleting_the_channel_stops_serving_the_authority_list() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-delete").await;
+    let sealed = sealed(&state, &tenant).await;
+    let (owner, member) = (Keys::generate(), Keys::generate());
+    let t = now();
+    let current = list(
+        &tenant,
+        &sealed,
+        t - 100,
+        &[
+            (&owner.public_key().to_hex(), "owner"),
+            (&member.public_key().to_hex(), "member"),
+        ],
+    );
+    publish(&state, &tenant, &sealed.authority, current.clone())
+        .await
+        .expect("list");
+    let channel = sealed.channel.to_string();
+    assert_eq!(
+        list_ids(&state, &tenant, &member, "#d", &channel).await,
+        vec![current.id.to_hex()]
+    );
+
+    let delete = EventBuilder::new(Kind::Custom(9008), "")
+        .tags([Tag::parse(["h", &channel]).expect("h tag")])
+        .sign_with_keys(&owner)
+        .expect("sign delete");
+    publish(&state, &tenant, &owner, delete)
+        .await
+        .expect("the owner deletes the channel");
+
+    assert!(
+        lists_of(&state, &tenant, sealed.channel).await.is_empty(),
+        "the list is soft-deleted with the channel"
+    );
+    assert!(list_ids(&state, &tenant, &member, "#d", &channel)
+        .await
+        .is_empty());
+    refused_with(
+        publish(
+            &state,
+            &tenant,
+            &sealed.authority,
+            list(
+                &tenant,
+                &sealed,
+                t - 50,
+                &[(&owner.public_key().to_hex(), "owner")],
+            ),
+        )
+        .await,
+        "restricted",
+    );
+}
+
 /// What a live connection was sent since the last read: each frame's verb and,
 /// for an EVENT, its id.
 async fn live_frames(
