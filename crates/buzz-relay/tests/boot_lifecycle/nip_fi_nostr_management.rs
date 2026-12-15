@@ -66,6 +66,27 @@ async fn virtual_only_enforcement_bootstraps_through_community_management() {
     relay
         .assert_admitted(A, &client, &self_evidence(&client, A))
         .await;
+
+    // Keep the request host canonical. Only the signed audience differs.
+    let unlisted = Keys::generate();
+    for audience_host in [format!("{A}/"), A.to_ascii_uppercase()] {
+        let edit = edit_event(&audience_host, &community.owner, ADD, &unlisted);
+        assert_error(
+            relay.edit(A, &community.owner, &edit).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_event",
+        );
+        relay
+            .assert_denied(
+                &format!("noncanonical audience https://{audience_host}"),
+                A,
+                &client,
+                &self_evidence(&client, &audience_host),
+                Refusal::Evidence,
+            )
+            .await;
+    }
+    relay.assert_entries(&community, &[&client]).await;
 }
 
 #[tokio::test]
