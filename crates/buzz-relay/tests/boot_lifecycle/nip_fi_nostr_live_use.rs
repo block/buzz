@@ -55,12 +55,18 @@ impl WithheldLogin {
         for pattern in ALL_BUT_NIP_FI {
             acl.arg(pattern);
         }
-        let () = acl.query_async(&mut conn).await.unwrap();
         let mut url = url::Url::parse(redis_url).unwrap();
         url.set_username(&user).unwrap();
         url.set_password(Some(&password)).unwrap();
+        let () = acl.query_async(&mut conn).await.unwrap();
+        // Owns the user from here, so a failed probe below still deletes it.
+        let withheld = Self {
+            client,
+            user,
+            url: url.into(),
+        };
         // The login runs, and cannot hear the revocation channel.
-        let login = redis::Client::open(url.as_str()).unwrap();
+        let login = redis::Client::open(withheld.url.as_str()).unwrap();
         // The client library does not surface the NOPERM reply, so check by
         // behaviour: an allowed control channel delivers, the revocation
         // channel does not.
@@ -96,11 +102,7 @@ impl WithheldLogin {
             "withheld login heard a second message"
         );
         drop(messages);
-        Self {
-            client,
-            user,
-            url: url.into(),
-        }
+        withheld
     }
 }
 
@@ -190,24 +192,30 @@ async fn assert_only_notified_pod_closed(held: &mut Held) {
         ("notified client", &mut held.notified),
         ("notified agent", &mut held.notified_agent),
     ] {
+        let mut denied = false;
         let close = tokio::time::timeout(TIMEOUT, async {
             loop {
                 match socket.next().await {
                     Some(Ok(Message::Close(frame))) => break frame,
-                    Some(Ok(Message::Text(text))) => assert_eq!(
-                        text.as_str(),
-                        json!(["NOTICE", DENIED_NOTICE]).to_string(),
-                        "{what}"
-                    ),
-                    Some(Ok(_)) => {}
+                    Some(Ok(Message::Text(text))) => {
+                        assert_eq!(
+                            text.as_str(),
+                            json!(["NOTICE", DENIED_NOTICE]).to_string(),
+                            "{what}"
+                        );
+                        denied = true;
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     other => panic!("{what}: {other:?}"),
                 }
             }
         })
         .await
         .unwrap_or_else(|_| panic!("{what}: the notified pod must close it"));
-        assert!(
-            matches!(close, Some(frame) if frame.code == CloseCode::Policy),
+        assert!(denied, "{what}: closed without a denial frame");
+        assert_eq!(
+            close.map(|c| (c.code, c.reason.to_string())),
+            Some((CloseCode::Policy, "authorization denied".into())),
             "{what}"
         );
     }
@@ -319,9 +327,17 @@ async fn assert_poll_closes_idle(
 ///
 /// The relay queues the frame's own `CLOSED`/`OK` reply on the data channel
 /// and then cancels, and the biased writer prefers cancellation, so today
-/// the client sees only the terminal `NOTICE`. Either form is accepted; a
-/// served `EOSE`/`OK true` or a frame-less close is not.
+/// the client sees only the terminal `NOTICE`. Only that `NOTICE` or this
+/// frame's own denial (`CLOSED` for its subscription, `OK false` for its
+/// event, each with the denial reason) is accepted; any other frame, or a
+/// close without the `NOTICE`, fails.
 async fn assert_use_refused(socket: &mut Socket, frame: Value, what: &str) {
+    let reply = match frame[0].as_str() {
+        Some("REQ") => json!(["CLOSED", frame[1], DENIED_NOTICE]),
+        Some("EVENT") => json!(["OK", frame[1]["id"], false, DENIED_NOTICE]),
+        _ => panic!("{what}: not a REQ or EVENT: {frame}"),
+    };
+    let notice = json!(["NOTICE", DENIED_NOTICE]);
     send(socket, frame).await;
     let mut denied = false;
     loop {
@@ -330,12 +346,10 @@ async fn assert_use_refused(socket: &mut Socket, frame: Value, what: &str) {
             Some(Ok(Message::Text(text))) => {
                 let frame: Value = serde_json::from_str(&text).unwrap();
                 assert!(
-                    frame
-                        .as_array()
-                        .is_some_and(|f| f.last() == Some(&json!(DENIED_NOTICE))),
-                    "{what}: served instead of refused: {frame}"
+                    frame == notice || frame == reply,
+                    "{what}: not the denial: {frame}"
                 );
-                denied = true;
+                denied |= frame == notice;
             }
             Some(Ok(Message::Close(Some(close)))) => {
                 assert_eq!(
