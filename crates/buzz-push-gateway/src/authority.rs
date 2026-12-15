@@ -279,6 +279,14 @@ struct MemoryState {
 #[derive(Default)]
 pub struct MemoryAuthorityStore(Mutex<MemoryState>);
 
+#[cfg(test)]
+impl MemoryAuthorityStore {
+    /// Installations committed so far, live or not.
+    pub(crate) fn installation_count(&self) -> usize {
+        self.0.lock().unwrap().installations.len()
+    }
+}
+
 #[async_trait]
 impl AuthorityStore for MemoryAuthorityStore {
     async fn ready(&self) -> Result<(), AuthorityError> {
