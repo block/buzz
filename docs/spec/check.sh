@@ -428,7 +428,7 @@ fcheck fi-client     SelfTrusted           client
 fcheck fi-owner      DelegationTrusted     owner
 fcheck fi-oa         DelegationTrusted     oa
 fcheck fi-audience   CommunityBound        audience
-fcheck fi-override   CommunityBound        merge
+fcheck fi-cross      CommunityBound        borrow
 fcheck fi-membership MembershipIndependent grant
 fcheck fi-live       LiveTrustCurrent      cached
 fcheck fi-expired    LiveTrustCurrent      expired

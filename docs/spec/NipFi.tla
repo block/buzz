@@ -1,25 +1,27 @@
 --------------------------- MODULE NipFi ---------------------------
-\* One host-selected community. Role bits represent the relevant key
-\* (client signer or OA owner). Empty scopes include default-off.
+\* The host selects local. A second community has an independent list.
+\* By symmetry, principal is the self signer or the owner of delegate.
+\* Roles classify evidence only. Both admissions consult the same list.
 \* HTTP and WS share admission. JWT is outside this model.
 CONSTANT Fault
 Roles == {"Client", "Agent"}
-VARIABLES relay, local, override, role, evidence, access, stage, current, fresh, fenced, enqueueOK
-context == <<relay, local, override, role, evidence, access>>
+VARIABLES other, local, configured, role, evidence, access, stage, current, fresh, fenced, enqueueOK
+context == <<other, local, configured, role, evidence, access>>
 vars == <<context, stage, current, fresh, fenced, enqueueOK>>
-Effective == IF override THEN local ELSE relay
+Keys == {"principal", "delegate"}
 
 Init ==
-    /\ relay \in SUBSET Roles
-    /\ local \in SUBSET Roles
-    /\ override \in BOOLEAN
+    /\ other \in SUBSET Keys
+    /\ local \in SUBSET Keys
+    /\ configured \in BOOLEAN
+    /\ (configured \/ local = {})
     /\ role \in Roles
     \* Abstract signature, signer, lifetime and OA checks at admission.
     /\ evidence \in {"valid", "invalid", "foreign", "badOA"}
     /\ (evidence = "badOA" => role = "Agent")
     /\ access \in {"allowed", "nonmember", "banned", "noChannel"}
     /\ stage = "request"
-    /\ current = Effective
+    /\ current = local
     /\ fresh = TRUE
     /\ fenced = FALSE
     /\ enqueueOK = FALSE
@@ -29,26 +31,27 @@ Admit ==
     /\ evidence # "invalid"
     /\ evidence # "foreign" \/ Fault = "audience"
     /\ evidence # "badOA" \/ Fault = "oa"
-    /\ role \in current
-       \/ (Fault = "merge" /\ role \in relay)
+    /\ "principal" \in current
+       \/ (Fault = "borrow" /\ "principal" \in other)
        \/ (Fault = "client" /\ role = "Client")
-       \/ (Fault = "owner" /\ role = "Agent" /\ "Client" \in current)
+       \/ (Fault = "owner" /\ role = "Agent" /\ "delegate" \in current)
     /\ stage' = "live"
     /\ UNCHANGED <<context, current, fresh, fenced, enqueueOK>>
 
 \* Policy may change before another pod uses the admission snapshot.
 Pending == stage \in {"live", "queued"}
 Remove ==
-    /\ Pending /\ role \in current
-    /\ current' = current \ {role}
+    /\ Pending /\ "principal" \in current
+    /\ current' = current \ {"principal"}
     /\ fenced' = TRUE
     /\ UNCHANGED <<context, stage, fresh, enqueueOK>>
 
 Regrant ==
-    /\ Pending /\ fenced /\ role \notin current
-    /\ current' = current \cup {role}
+    /\ Pending /\ fenced /\ "principal" \notin current
+    /\ current' = current \cup {"principal"}
     /\ UNCHANGED <<context, stage, fresh, fenced, enqueueOK>>
 
+\* Earliest live deadline, including the owner's OA bound for Agent.
 Expire ==
     /\ Pending /\ fresh
     /\ fresh' = FALSE
@@ -57,19 +60,19 @@ Expire ==
 LoseAccess ==
     /\ stage = "queued" /\ access = "allowed"
     /\ access' \in {"nonmember", "banned", "noChannel"}
-    /\ UNCHANGED <<relay, local, override, role, evidence, stage, current,
+    /\ UNCHANGED <<other, local, configured, role, evidence, stage, current,
                    fresh, fenced, enqueueOK>>
 
-\* Snapshot the enqueue decision for the invariant. Ordinary assertion
+\* Snapshot the enqueue decision for the invariant. Live admission
 \* expiry cannot undo it. Execution checks all durable gates atomically.
-Trusted == role \in current /\ ~fenced
+Trusted == "principal" \in current /\ ~fenced
 Use ==
     /\ Pending
     /\ stage = "queued" \/ fresh \/ Fault = "expired"
     /\ Trusted
        \/ (stage = "live" /\ Fault = "cached")
        \/ (stage = "queued" /\ Fault = "snapshot")
-       \/ (stage = "queued" /\ Fault = "regrant" /\ role \in current)
+       \/ (stage = "queued" /\ Fault = "regrant" /\ "principal" \in current)
     /\ access = "allowed" \/ Fault = "grant"
        \/ (stage = "queued" /\ Fault = "permissions")
     /\ stage' \in (IF stage = "live" THEN {"served", "queued"} ELSE {"executed"})
@@ -82,11 +85,11 @@ Spec == Init /\ [][Admit \/ Remove \/ Regrant \/ Expire \/ LoseAccess \/ Use]_va
 
 Accepted == stage # "request"
 SelfTrusted == (Accepted /\ role = "Client") =>
-    "Client" \in Effective /\ evidence # "invalid"
+    "principal" \in local /\ evidence # "invalid"
 DelegationTrusted == (Accepted /\ role = "Agent") =>
-    "Agent" \in Effective /\ evidence \notin {"badOA", "invalid"}
+    "principal" \in local /\ evidence \notin {"badOA", "invalid"}
 CommunityBound == Accepted =>
-    evidence # "foreign" /\ (override => role \in local)
+    evidence # "foreign" /\ configured /\ "principal" \in local
 MembershipIndependent == stage \in {"served", "executed"} => access = "allowed"
 LiveTrustCurrent ==
     /\ (stage = "served" => Trusted /\ fresh)
@@ -94,9 +97,9 @@ LiveTrustCurrent ==
 DeferredTrustCurrent == stage = "executed" => Trusted
 
 \* Expected counterexamples demonstrate reachability.
-NoSelf == ~(stage = "served" /\ role = "Client" /\ ~override)
-NoAgent == ~(stage = "executed" /\ role = "Agent" /\ override)
+NoSelf == ~(stage = "served" /\ role = "Client")
+NoAgent == ~(stage = "executed" /\ role = "Agent" /\ "delegate" \notin local)
 NoExecutionAfterExpiry == ~(stage = "executed" /\ ~fresh)
-NoRegrant == ~(stage = "queued" /\ fenced /\ role \in current)
-NoRemoval == ~(stage = "queued" /\ role \notin current /\ fresh)
+NoRegrant == ~(stage = "queued" /\ fenced /\ "principal" \in current)
+NoRemoval == ~(stage = "queued" /\ "principal" \notin current /\ fresh)
 =====================================================================
