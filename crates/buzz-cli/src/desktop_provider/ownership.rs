@@ -108,7 +108,12 @@ pub(super) fn proc_net_tcp_uid(table: &str, server: u16, client: u16) -> Option<
 /// process.
 #[cfg(target_os = "macos")]
 async fn platform_server_side_uid(server: u16, client: u16) -> Result<Option<u32>, ()> {
-    tokio::task::spawn_blocking(move || darwin::server_side_uid(server, client))
+    // A blocking task cannot be aborted. When the proof times out or its
+    // caller is cancelled, this future is dropped, and the guard stops the
+    // scan at the next process.
+    let stop = darwin::StopOnDrop::default();
+    let flag = stop.flag();
+    tokio::task::spawn_blocking(move || darwin::server_side_uid(server, client, &flag))
         .await
         .map_err(|_| ())?
 }
@@ -123,7 +128,8 @@ async fn platform_server_side_uid(_: u16, _: u16) -> Result<Option<u32>, ()> {
 mod darwin {
     use libc::{c_int, proc_fdinfo};
     use std::mem::size_of;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::Arc;
 
     // `struct socket_fdinfo` (sys/proc_info.h): its size, and the offsets of
     // the fields that identify a TCP connection. The libc crate does not
@@ -145,9 +151,38 @@ mod darwin {
     /// socket table of the process that holds it.
     pub(super) static LAST_HOLDER: AtomicI32 = AtomicI32::new(0);
 
+    /// Sets its flag when it is dropped.
+    #[derive(Default)]
+    pub(super) struct StopOnDrop(Arc<AtomicBool>);
+
+    impl StopOnDrop {
+        pub(super) fn flag(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.0)
+        }
+    }
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// The UID of a process that holds the socket
-    /// `127.0.0.1:server -> 127.0.0.1:client`.
-    pub(super) fn server_side_uid(server: u16, client: u16) -> Result<Option<u32>, ()> {
+    /// `127.0.0.1:server -> 127.0.0.1:client`. When `stop` is set, the scan
+    /// ends with an error before the next process.
+    pub(super) fn server_side_uid(
+        server: u16,
+        client: u16,
+        stop: &AtomicBool,
+    ) -> Result<Option<u32>, ()> {
+        let stopped = || {
+            if stop.load(Ordering::Relaxed) {
+                Err(())
+            } else {
+                Ok(())
+            }
+        };
+        stopped()?;
         let hint = LAST_HOLDER.load(Ordering::Relaxed);
         if hint > 0 {
             if let Some(uid) = holder_uid(hint, server, client) {
@@ -155,6 +190,7 @@ mod darwin {
             }
         }
         for pid in all_pids()? {
+            stopped()?;
             if pid == hint {
                 continue;
             }
@@ -535,7 +571,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn libproc_finds_the_process_on_the_server_side() {
-        use std::sync::atomic::Ordering;
+        use std::sync::atomic::{AtomicBool, Ordering};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = listener.local_addr().unwrap().port();
         let stream = TcpStream::connect(("127.0.0.1", server)).await.unwrap();
@@ -543,7 +579,9 @@ mod tests {
         let (accepted, _) = listener.accept().await.unwrap();
         let me = std::process::id() as i32;
         let lookup = move |server, client| {
-            tokio::task::spawn_blocking(move || darwin::server_side_uid(server, client))
+            tokio::task::spawn_blocking(move || {
+                darwin::server_side_uid(server, client, &AtomicBool::new(false))
+            })
         };
 
         // pid 1 holds no such socket, so the search goes on to this process.
@@ -565,6 +603,19 @@ mod tests {
         // The holder found last is searched again, not trusted.
         drop((stream, accepted));
         assert_eq!(lookup(server, client).await.unwrap(), Ok(None));
+    }
+
+    /// A dropped lookup stops its scan, so a proof that times out or is
+    /// cancelled leaves no scan behind.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_dropped_lookup_stops_the_scan() {
+        let stop = darwin::StopOnDrop::default();
+        let flag = stop.flag();
+        assert!(!flag.load(Ordering::Relaxed));
+        drop(stop);
+        assert!(flag.load(Ordering::Relaxed));
+        assert_eq!(darwin::server_side_uid(1, 2, &flag), Err(()));
     }
 
     #[cfg(target_os = "macos")]
