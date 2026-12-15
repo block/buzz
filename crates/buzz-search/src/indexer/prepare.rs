@@ -19,8 +19,9 @@ use crate::SearchError;
 
 impl Indexer {
     /// Every recorded writable generation (`active` and `building`), adopting
-    /// the index from before generations if none is recorded, for the public
-    /// tool entry points ([`Indexer::drain`] and [`Indexer::retry_parked`]).
+    /// the index from before generations if none is recorded, for the
+    /// one-shot passes tests drive directly ([`Indexer::backfill`],
+    /// [`Indexer::drain`] and [`Indexer::retry_parked`]).
     /// Never creates an index or waits.
     pub(super) async fn tool_targets(&self) -> Result<Vec<Target>, IndexerError> {
         let mut writable = self.generations.writable().await?;

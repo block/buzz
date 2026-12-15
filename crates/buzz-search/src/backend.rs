@@ -303,11 +303,6 @@ fn uses_search_syntax(text: &str) -> bool {
             .any(|word| word.starts_with('-') || word.eq_ignore_ascii_case("or"))
 }
 
-#[cfg(test)]
-fn index_holds_kinds(query: &SearchQuery) -> bool {
-    index_holds_kinds_slice(query.kinds.as_deref())
-}
-
 /// Whether the index holds every kind `kinds` can return: it names kinds,
 /// and all of them are indexed. No kinds means every kind.
 fn index_holds_kinds_slice(kinds: Option<&[i32]>) -> bool {
@@ -674,21 +669,6 @@ mod tests {
 
     #[test]
     fn only_searches_of_indexed_kinds_reach_the_index() {
-        let query = |kinds: Option<Vec<i32>>| SearchQuery {
-            community: buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
-            q: "word".into(),
-            channel_scope: crate::ChannelScope::Any,
-            kinds,
-            authors: None,
-            since: None,
-            until: None,
-            page: 1,
-            per_page: 10,
-            mode: crate::SearchMode::FullText,
-            sort: crate::SearchSort::Relevance,
-            from: None,
-            has: Vec::new(),
-        };
         for (kinds, indexed) in [
             (Some(vec![9]), true),
             (Some(vec![9, 40002, 40008, 45001, 45003]), true),
@@ -700,7 +680,7 @@ mod tests {
             (None, false),
         ] {
             assert_eq!(
-                index_holds_kinds(&query(kinds.clone())),
+                index_holds_kinds_slice(kinds.as_deref()),
                 indexed,
                 "{kinds:?}"
             );
