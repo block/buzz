@@ -37,8 +37,12 @@ pub struct Build {
 /// A build of the same variant that someone else holds.
 pub struct InProgress(watch::Receiver<State>);
 
+/// The outcome of [`start`]: at most one build of a variant runs at a time,
+/// and nobody waits for a build slot.
 pub enum Start {
+    /// The caller owns the build and must report its result on the [`Build`].
     Started(Build),
+    /// Another caller is building this variant; [`InProgress::wait`] for it.
     InProgress(InProgress),
     /// Every build slot is taken.
     Busy,
