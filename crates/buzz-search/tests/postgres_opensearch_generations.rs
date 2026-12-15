@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use opensearch_support::{
     active_index, find, generation_states, message, message_at, new_prefix, opensearch_client,
-    opensearch_url, raw_client, raw_exists, search, service, sync_db, sync_index,
+    opensearch_url, raw_client, raw_exists, search, series_text, service, sync_db, sync_index,
     unsupported_version, wait_until_backfilled, wait_until_found, Bulk, Proxy,
 };
 
@@ -368,12 +368,7 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
     let scrape = recorder.handle();
     // The test runtime has one thread, so the spawned indexer records here.
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    let unavailable = || {
-        scrape.render().lines().find_map(|line| {
-            line.strip_prefix(&format!("{UNAVAILABLE_GAUGE} "))
-                .map(str::to_owned)
-        })
-    };
+    let unavailable = || series_text(&scrape, UNAVAILABLE_GAUGE);
     let gauge_reads = |expected: &'static str| {
         let unavailable = &unavailable;
         async move {

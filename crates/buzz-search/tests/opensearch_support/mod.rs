@@ -15,6 +15,7 @@ use buzz_db::search_outbox::SearchDocument;
 use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget, Scope};
 use buzz_search::opensearch::{supports_mapping_version, SearchIndex, MAPPING_VERSION};
 use buzz_search::{ChannelScope, SearchMode, SearchQuery, SearchService, SearchSort};
+use metrics_exporter_prometheus::PrometheusHandle;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use opensearch::http::transport::Transport;
 use opensearch::indices::IndicesExistsParts;
@@ -574,6 +575,26 @@ pub async fn raw_exists(name: &str) -> bool {
         404 => false,
         status => panic!("exists answered HTTP {status}"),
     }
+}
+
+/// The text of series `series` in `scrape` (a name, with its labels if it
+/// has any), if it is recorded.
+pub fn series_text(scrape: &PrometheusHandle, series: &str) -> Option<String> {
+    scrape.render().lines().find_map(|line| {
+        line.strip_prefix(series)?
+            .strip_prefix(' ')
+            .map(str::to_owned)
+    })
+}
+
+/// A series' value in `scrape`, unrounded, zero while it is unrecorded.
+pub fn series_value(scrape: &PrometheusHandle, series: &str) -> f64 {
+    series_text(scrape, series).map_or(0.0, |value| value.parse().expect("metric value"))
+}
+
+/// A series' value in `scrape`, zero while it is unrecorded.
+pub fn series(scrape: &PrometheusHandle, series: &str) -> u64 {
+    series_value(scrape, series) as u64
 }
 
 /// The search backend fixed at one setting, shadowing every search.

@@ -73,8 +73,9 @@ use buzz_search::BackendSetting;
 use opensearch_support::{
     active_index, channel, channel_message, delete, document_of, find, fixed_backend,
     generation_states, message, message_at, new_prefix, next_version, opensearch_client,
-    opensearch_client_at, raw_client, search, service, signed_at, sync_db, sync_index, unsynced_db,
-    wait_until_backfilled, wait_until_found, Bulk, Create, Proxy,
+    opensearch_client_at, raw_client, search, series, series_text, series_value, service,
+    signed_at, sync_db, sync_index, unsynced_db, wait_until_backfilled, wait_until_found, Bulk,
+    Create, Proxy,
 };
 
 fn test_database_url() -> String {
@@ -614,12 +615,7 @@ async fn the_workers_flag_lowers_the_drain_workers() {
     let scrape = recorder.handle();
     // The test runtime has one thread, so the spawned indexer records here.
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    let workers_gauge = || {
-        scrape.render().lines().find_map(|line| {
-            line.strip_prefix(&format!("{WORKERS_GAUGE} "))
-                .map(str::to_owned)
-        })
-    };
+    let workers_gauge = || series_text(&scrape, WORKERS_GAUGE);
 
     let db = sync_db().await;
     let (index, prefix) = sync_index().await;
@@ -1297,17 +1293,9 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     let scrape = recorder.handle();
     // The test runtime has one thread, so the spawned indexer records here.
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    // A gauge's value in a scrape, if it reports one.
-    let gauge = |name: &str| {
-        let prefix = format!("{name} ");
-        scrape
-            .render()
-            .lines()
-            .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
-    };
     // How many communities a scrape reports with a backfill left, if any.
-    let remaining = || gauge("buzz_search_backfill_remaining_communities");
-    let cursor = || gauge("buzz_search_backfill_cursor_timestamp");
+    let remaining = || series_text(&scrape, "buzz_search_backfill_remaining_communities");
+    let cursor = || series_text(&scrape, "buzz_search_backfill_cursor_timestamp");
 
     let db = unsynced_db().await;
     let (index, prefix) = sync_index().await;
@@ -1505,10 +1493,7 @@ async fn backfill_out_of_candidates_still_counts_the_rest() {
     }
     held.rollback().await.expect("release the ninth");
     assert_eq!(backfill.await.expect("join").expect("backfill"), 0);
-    let remaining = scrape.render().lines().find_map(|line| {
-        line.strip_prefix("buzz_search_backfill_remaining_communities ")
-            .map(str::to_owned)
-    });
+    let remaining = series_text(&scrape, "buzz_search_backfill_remaining_communities");
     assert_eq!(
         remaining.as_deref(),
         Some("1"),
@@ -2590,17 +2575,6 @@ async fn an_unreachable_index_registry_fails_only_opensearch_served_searches() {
     index.delete().await.expect("delete index");
 }
 
-/// A series' value in `scrape`, zero while it is unrecorded.
-fn series(scrape: &metrics_exporter_prometheus::PrometheusHandle, series: &str) -> u64 {
-    scrape
-        .render()
-        .lines()
-        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
-        .map_or(0, |value| {
-            value.parse::<f64>().expect("metric value") as u64
-        })
-}
-
 /// Wait until the gauge `name` reads exactly `value`.
 async fn wait_for_gauge(
     scrape: &metrics_exporter_prometheus::PrometheusHandle,
@@ -2671,15 +2645,6 @@ const TIMED_OUT: &str = "buzz_search_visibility_probes_total{outcome=\"timed_out
 /// Samples recorded; the test recorder renders the histogram as a summary.
 const VISIBILITY_SAMPLES: &str = "buzz_search_visibility_seconds_count";
 const VISIBILITY_SUM: &str = "buzz_search_visibility_seconds_sum";
-
-/// A series' value in `scrape`, unrounded.
-fn series_value(scrape: &metrics_exporter_prometheus::PrometheusHandle, series: &str) -> f64 {
-    scrape
-        .render()
-        .lines()
-        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
-        .map_or(0.0, |value| value.parse().expect("metric value"))
-}
 
 /// Stop `index` refreshing on its own, so only an explicit refresh makes a
 /// write visible to search.
