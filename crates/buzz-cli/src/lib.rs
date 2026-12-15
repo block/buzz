@@ -3288,6 +3288,7 @@ mod tests {
     #[test]
     fn command_inventory_is_stable() {
         let expected_groups: Vec<&str> = vec![
+            "admin-commands",
             "agents",
             "auth",
             "canvas",
@@ -3358,6 +3359,10 @@ mod tests {
         }
 
         let cmd = Cli::command();
+        assert_eq!(
+            names(&cmd, "admin-commands"),
+            vec!["approve-rename", "propose-rename", "run-rename", "show"]
+        );
         assert_eq!(
             names(&cmd, "agents"),
             vec![
