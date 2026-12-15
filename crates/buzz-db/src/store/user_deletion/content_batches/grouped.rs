@@ -268,6 +268,22 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
         // A pin command's `e` tag names its target, not an ancestor to keep.
         .bind(community).bind(number).bind(crate::pins::COMMAND_KINDS.as_slice())
         .execute(tx.conn()).await?;
+    erase_event_metadata(tx, number).await?;
+    sqlx::query(
+        "DELETE FROM events e USING content_batch_work w
+        WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
+          AND e.community_id=$1 AND e.id=decode(w.row_key->>'id','hex')
+          AND e.created_at=(w.row_key->>'created_at')::timestamptz",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
+async fn erase_event_metadata(tx: &mut CommunityTx, number: i64) -> Result<()> {
+    let community = *tx.community().as_uuid();
     sqlx::query(
         "DELETE FROM thread_metadata tm USING content_batch_work w
         WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
@@ -279,10 +295,9 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
     .execute(tx.conn())
     .await?;
     sqlx::query(
-        "DELETE FROM events e USING content_batch_work w
-        WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
-          AND e.community_id=$1 AND e.id=decode(w.row_key->>'id','hex')
-          AND e.created_at=(w.row_key->>'created_at')::timestamptz",
+        "DELETE FROM agent_grant_admissions a USING content_batch_work w
+        WHERE w.table_name='events' AND w.batch=$2 AND w.action IN ('would_delete','would_scrub')
+          AND a.community_id=$1 AND a.event_id=decode(w.row_key->>'id','hex')",
     )
     .bind(community)
     .bind(number)
