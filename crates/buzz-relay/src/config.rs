@@ -487,9 +487,6 @@ pub struct Config {
     /// leaves all identity enforcement to NIP-42 alone.
     pub nip_fi: crate::nip_fi_config::NipFiRelayConfig,
 
-    /// Operator trust for NIP-FI Nostr assertions. Empty by default.
-    pub nip_fi_nostr_policy: crate::nip_fi_nostr_policy::NostrIssuerPolicy,
-
     /// Issuer binding written to communities created under a host suffix
     /// (`BUZZ_NIP_FI_PROVISION_BINDING`). `None` binds nothing at creation.
     /// Parsed whatever the NIP-FI mode, since creation happens in every mode.
@@ -1184,7 +1181,6 @@ impl Config {
             nip_fi_changes: env.get(&settings::NIP_FI_CHANGES).map_err(get)?,
             nip_fi_resolver_bounds,
             nip_fi,
-            nip_fi_nostr_policy: crate::nip_fi_nostr_policy::NostrIssuerPolicy::from_snapshot(env)?,
         })
     }
 

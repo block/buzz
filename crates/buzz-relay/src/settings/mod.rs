@@ -1444,12 +1444,6 @@ raw!(
     "JSON array of issuer configs; required when admission evaluates."
 );
 raw!(
-    NIP_FI_NOSTR_POLICY,
-    "BUZZ_NIP_FI_NOSTR_POLICY",
-    NIP_FI,
-    "JSON Nostr issuer allowlists keyed by canonical community URI (default off)."
-);
-raw!(
     NIP_FI_PROVISION_BINDING,
     "BUZZ_NIP_FI_PROVISION_BINDING",
     NIP_FI,
@@ -1851,7 +1845,6 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &NIP_FI_COMMUNITY_SOURCE,
     &NIP_FI_COMMUNITIES,
     &NIP_FI_ISSUERS,
-    &NIP_FI_NOSTR_POLICY,
     &NIP_FI_PROVISION_BINDING,
     &NIP_FI_MAX_CONNECTION_LIFETIME_SECS,
     &NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,

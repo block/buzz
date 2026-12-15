@@ -378,6 +378,15 @@ fn nip_fi_guard_steps(
 /// Paths the assertion guard never checks.
 fn nip_fi_guard_exempts(state: &AppState, request: &Request<Body>) -> bool {
     let path = request.uri().path();
+    // An empty virtual-issuer allowlist still needs a signed bootstrap path.
+    if path == api::nip_fi_allowlist::PATH
+        && matches!(
+            *request.method(),
+            axum::http::Method::GET | axum::http::Method::POST
+        )
+    {
+        return true;
+    }
 
     // Exempt paths bypass the assertion-token check.
     let exempt = NIP_FI_EXEMPT_PREFIXES.iter().any(|pattern| {
@@ -520,6 +529,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/operator/communities/nip-fi-policy",
             get(api::operator::community_nip_fi_policy_status)
                 .post(api::operator::set_community_nip_fi_policy),
+        )
+        .route(
+            "/operator/communities/nip-fi-allowlist",
+            get(api::operator::read_community_nip_fi_allowlist)
+                .post(api::operator::set_community_nip_fi_allowlist),
+        )
+        .route(
+            api::nip_fi_allowlist::PATH,
+            get(api::nip_fi_allowlist::read).post(api::nip_fi_allowlist::write),
         )
         .route(
             "/operator/communities/membership-policy",
@@ -3990,6 +4008,35 @@ mod tests {
         assert!(!is_exempt("/opener"), "/opener must not match /open/");
         assert!(is_exempt("/repos"));
         assert!(is_exempt("/repos/owner/name"));
+    }
+
+    #[tokio::test]
+    async fn nip_fi_allowlist_management_exemption_matches_only_get_and_post() {
+        use axum::http::Method;
+
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        for (method, path, exempt) in [
+            (Method::GET, "/api/nip-fi/allowlist", true),
+            (Method::POST, "/api/nip-fi/allowlist", true),
+            (Method::HEAD, "/api/nip-fi/allowlist", false),
+            (Method::DELETE, "/api/nip-fi/allowlist", false),
+            (Method::POST, "/api/nip-fi/allowlist/extra", false),
+            (Method::POST, "/events", false),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                nip_fi_guard_exempts(&state, &request),
+                exempt,
+                "{request:?}"
+            );
+        }
     }
 
     // Protected paths — guard must deny these in Enforce mode.

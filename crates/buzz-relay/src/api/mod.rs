@@ -13,6 +13,7 @@ pub mod media_access;
 pub mod mesh_demo;
 pub mod nip05;
 pub mod nip_fi;
+pub(crate) mod nip_fi_allowlist;
 pub mod operator;
 pub mod profiles;
 pub mod workflows;

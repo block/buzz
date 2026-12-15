@@ -3055,6 +3055,15 @@ async fn ingest_event_in_mode(
             .await,
     )?;
 
+    if matches!(
+        kind_u32,
+        buzz_core::kind::KIND_NIP_FI_ALLOWLIST_ADD | buzz_core::kind::KIND_NIP_FI_ALLOWLIST_REMOVE
+    ) {
+        return Err(IngestError::Rejected(
+            "invalid: allowlist commands require the allowlist management endpoint".into(),
+        ));
+    }
+
     if kind_u32 == KIND_AUTH {
         return Err(IngestError::Rejected(
             "invalid: AUTH events cannot be submitted".into(),

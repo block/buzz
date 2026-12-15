@@ -499,6 +499,10 @@ pub const KIND_NIP43_LEAVE_REQUEST: u32 = 28936;
 pub const KIND_IA_ARCHIVE_REQUEST: u32 = 9035;
 /// NIP-IA: Request that the relay unarchive a target identity.
 pub const KIND_IA_UNARCHIVE_REQUEST: u32 = 9036;
+/// Add a key to the host-bound NIP-FI Nostr allowlist.
+pub const KIND_NIP_FI_ALLOWLIST_ADD: u32 = 9037;
+/// Remove a key from the host-bound NIP-FI Nostr allowlist.
+pub const KIND_NIP_FI_ALLOWLIST_REMOVE: u32 = 9038;
 
 // NIP-IA identity archival announcement events (relay-signed)
 /// NIP-IA: Archived-identity delta (relay-signed).
@@ -817,6 +821,8 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_NIP43_LEAVE_REQUEST,
     KIND_IA_ARCHIVE_REQUEST,
     KIND_IA_UNARCHIVE_REQUEST,
+    KIND_NIP_FI_ALLOWLIST_ADD,
+    KIND_NIP_FI_ALLOWLIST_REMOVE,
     KIND_IA_ARCHIVED,
     KIND_IA_UNARCHIVED,
     KIND_IA_ARCHIVED_LIST,
