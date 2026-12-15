@@ -11,6 +11,8 @@
 -- is, until the outgoing key's own newer list replaces it.
 -- `blocked` is the keys the list names a `writer` and the writers it removed:
 -- the keys that may not read it, whatever else would let them.
+-- `readers_known` is FALSE for a row written before `removed` and `blocked`
+-- existed: the reader then uses the channel's membership rows, as that relay did.
 CREATE TABLE membership_authority_lists (
     community_id UUID NOT NULL,
     channel_id UUID NOT NULL,
@@ -22,6 +24,7 @@ CREATE TABLE membership_authority_lists (
     removed BYTEA[] NOT NULL DEFAULT '{}',
     handoff BOOLEAN NOT NULL DEFAULT FALSE,
     blocked BYTEA[] NOT NULL DEFAULT '{}',
+    readers_known BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (community_id, channel_id, list_id)
 );
 

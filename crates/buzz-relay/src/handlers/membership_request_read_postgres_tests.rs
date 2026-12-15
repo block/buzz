@@ -12,7 +12,9 @@ use uuid::Uuid;
 
 use super::authority_metadata_postgres_tests::{count, http_read};
 use super::group_state_postgres_tests::{community, state, test_conn};
-use super::membership_authority_list_postgres_tests::{sealed, Sealed};
+use super::membership_authority_list_postgres_tests::{
+    list_signed, naming, publish, sealed, Sealed,
+};
 use super::membership_authority_postgres_tests::with_flag;
 use super::membership_request_postgres_tests::{decide, plant_owner, plant_request};
 use crate::state::AppState;
@@ -656,6 +658,248 @@ async fn the_current_authority_reads_only_pending_requests_and_its_own() {
         vec![id(&decided)],
         "old authority, live"
     );
+}
+
+/// A channel the authority handed back to the relay drops its pending requests
+/// and keeps the rest: the requests the authority decided and their decisions
+/// stay readable to the people they concern, as before. The pending request is
+/// gone for everyone, and the old authority reads nothing of the channel.
+/// Mutation: keep `membership_authority IS NOT NULL` in the second half of
+/// `REQUEST_READ_CHANNELS_SQL` → the requester and the named person read
+/// nothing, RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_channel_handed_back_keeps_the_readers_of_decided_requests() {
+    let w = world("request-reads-after-none").await;
+    let (state, tenant, sealed) = (&w.state, &w.tenant, &w.sealed);
+    let [joiner, leaver, bystander, stranger, member] = std::array::from_fn(|_| Keys::generate());
+    plant_owner(state, tenant, sealed.channel, &member).await;
+    let join = plant_request(state, tenant, sealed.channel, &joiner, 9021).await;
+    let leave = plant_request(state, tenant, sealed.channel, &leaver, 9022).await;
+    let settled = decide(state, tenant, sealed, &leave, &[&bystander]).await;
+    assert!(super::membership_request_postgres_tests::live(state, tenant, &join).await);
+
+    let t = super::membership_authority_list_postgres_tests::now();
+    let handoff = list_signed(
+        tenant,
+        sealed,
+        &sealed.authority,
+        t - 60,
+        &[(&member.public_key().to_hex(), "owner")],
+        naming("none"),
+    );
+    publish(state, tenant, &sealed.authority, handoff)
+        .await
+        .expect("handoff to none");
+    assert!(
+        !super::membership_request_postgres_tests::live(state, tenant, &join).await,
+        "the pending request went with the authority"
+    );
+
+    let kinds = [9000, 9001, 9021, 9022, 9023];
+    for channel in [Some(sealed.channel), None] {
+        let f = filter(channel, &kinds);
+        let label = |who: &str| format!("{who} (#h: {})", channel.is_some());
+        assert_reads(
+            state,
+            tenant,
+            &leaver,
+            &label("requester"),
+            f.clone(),
+            ids(&[&leave, &settled]),
+        )
+        .await;
+        assert_reads(
+            state,
+            tenant,
+            &bystander,
+            &label("named person"),
+            f.clone(),
+            ids(&[&settled]),
+        )
+        .await;
+        for (who, name) in [
+            (&joiner, "withdrawn requester"),
+            (&stranger, "stranger"),
+            (&sealed.authority, "old authority"),
+        ] {
+            if channel.is_some() {
+                // Naming a channel one reads nothing of is refused.
+                assert_eq!(
+                    req(state, tenant, who, f.clone()).await,
+                    Err("restricted: not a channel member".to_owned()),
+                    "{}",
+                    label(name)
+                );
+            } else {
+                assert_reads(state, tenant, who, &label(name), f.clone(), vec![]).await;
+            }
+        }
+    }
+}
+
+/// A decision outlives its request. After a handoff to `none`, the removal of
+/// the last decided request of the channel by the two paths that take a request
+/// out of the protocol (an operator's moderation, which soft-deletes the event,
+/// and the requester's account deletion, which purges it) leaves the channel
+/// with no request row and the kind:9023 decision in place; the people it names
+/// keep reading it over REQ and HTTP, as NIP-MA says, and a key it does not
+/// name still reads nothing. Each removal leaves the state `remove_request`
+/// and the purge leave: the row deleted and the request event soft-deleted or
+/// gone.
+/// Mutation: make a channel eligible only while a request row remains (the old
+/// `kept` pre-filter of `REQUEST_READ_CHANNELS_SQL`) → the named person reads
+/// nothing on every path (RED).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_decision_stays_readable_after_the_last_request_of_a_handed_back_channel_is_removed() {
+    for removal in ["operator moderation", "account deletion"] {
+        let w = world(&format!("request-reads-decision-only-{}", removal.len())).await;
+        let (state, tenant, sealed) = (&w.state, &w.tenant, &w.sealed);
+        let [leaver, bystander, stranger, member] = std::array::from_fn(|_| Keys::generate());
+        plant_owner(state, tenant, sealed.channel, &member).await;
+        let leave = plant_request(state, tenant, sealed.channel, &leaver, 9022).await;
+        let settled = decide(state, tenant, sealed, &leave, &[&bystander]).await;
+        let t = super::membership_authority_list_postgres_tests::now();
+        let handoff = list_signed(
+            tenant,
+            sealed,
+            &sealed.authority,
+            t - 60,
+            &[(&member.public_key().to_hex(), "owner")],
+            naming("none"),
+        );
+        publish(state, tenant, &sealed.authority, handoff)
+            .await
+            .expect("handoff to none");
+
+        // The last request goes: its row always, its event by the path's way.
+        sqlx::query(
+            "DELETE FROM membership_authority_requests \
+             WHERE community_id = $1 AND channel_id = $2",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(sealed.channel)
+        .execute(state.db.pool())
+        .await
+        .expect("remove the request row");
+        let gone = if removal == "operator moderation" {
+            "UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2"
+        } else {
+            "DELETE FROM events WHERE community_id = $1 AND id = $2"
+        };
+        sqlx::query(gone)
+            .bind(tenant.community().as_uuid())
+            .bind(leave.id.as_bytes().as_slice())
+            .execute(state.db.pool())
+            .await
+            .expect("remove the request event");
+        assert_eq!(
+            super::membership_request_postgres_tests::rows(state, tenant, sealed.channel).await,
+            0,
+            "no request row is left: {removal}"
+        );
+
+        for channel in [Some(sealed.channel), None] {
+            let f = filter(channel, &[9023]);
+            let label = |who: &str| format!("{who} (#h: {}) after {removal}", channel.is_some());
+            assert_reads(
+                state,
+                tenant,
+                &bystander,
+                &label("the named person"),
+                f.clone(),
+                ids(&[&settled]),
+            )
+            .await;
+            if channel.is_some() {
+                assert_eq!(
+                    req(state, tenant, &stranger, f.clone()).await,
+                    Err("restricted: not a channel member".to_owned()),
+                    "{}",
+                    label("a stranger")
+                );
+                let (bridge, bridge_count) = http_read(state, tenant, &stranger, f).await;
+                assert_eq!(
+                    (bridge, bridge_count),
+                    (vec![], 0),
+                    "{}",
+                    label("a stranger")
+                );
+            } else {
+                assert_reads(state, tenant, &stranger, &label("a stranger"), f, vec![]).await;
+            }
+        }
+    }
+}
+
+/// A key that becomes a channel's authority while its subscription is open
+/// hears that channel's requests without resubscribing: the subscription
+/// named the channel, and the fan-out gate, not the scope the subscription
+/// was granted when it opened, decides each event.
+/// Mutation: grant a request-reading filter only the channels the reader
+/// reads at REQ time (`reads_channel` in the live scope of `handle_req`) → the
+/// request goes unheard, RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_new_authority_hears_requests_without_resubscribing() {
+    use super::authority_metadata_postgres_tests::live_reader;
+    use super::membership_authority_list_postgres_tests::{live_frames, now};
+    let w = world("request-live-handoff").await;
+    let (state, tenant, mine) = (&w.state, &w.tenant, &w.sealed);
+    // The key already is the authority of `mine`, which is what lets its
+    // subscription name channels at all; `theirs` is handed to it later.
+    let theirs = sealed(state, tenant).await;
+    let [joiner, member] = std::array::from_fn(|_| Keys::generate());
+    plant_owner(state, tenant, theirs.channel, &member).await;
+    let kinds = [9000, 9001, 9021, 9022];
+    let named = serde_json::json!({
+        "kinds": kinds,
+        "#h": [mine.channel.to_string(), theirs.channel.to_string()],
+    });
+    let mut heard = live_reader(state, tenant, &mine.authority, named).await;
+
+    let before = plant_request(state, tenant, theirs.channel, &joiner, 9021).await;
+    super::membership_authority_postgres_tests::count_events(state, tenant, theirs.channel, 9021)
+        .await;
+    fan_out_to(&w, &before, theirs.channel).await;
+    assert!(
+        live_frames(&mut heard).await.is_empty(),
+        "not the authority of that channel yet"
+    );
+
+    let t = now();
+    let handoff = list_signed(
+        tenant,
+        &theirs,
+        &theirs.authority,
+        t - 60,
+        &[(&member.public_key().to_hex(), "owner")],
+        naming(&mine.authority.public_key().to_hex()),
+    );
+    publish(state, tenant, &theirs.authority, handoff)
+        .await
+        .expect("handoff");
+    let after = plant_request(state, tenant, theirs.channel, &Keys::generate(), 9021).await;
+    fan_out_to(&w, &after, theirs.channel).await;
+    assert_eq!(
+        live_frames(&mut heard).await,
+        vec![("EVENT".to_owned(), after.id.to_hex())],
+        "the new authority hears the new request"
+    );
+}
+
+async fn fan_out_to(w: &World, event: &Event, channel: Uuid) {
+    let stored = buzz_core::StoredEvent::new(event.clone(), Some(channel));
+    let kind = u32::from(event.kind.as_u16());
+    super::event::deliver_persistent_event(
+        &w.tenant,
+        &w.state,
+        &stored,
+        kind,
+        &event.pubkey.to_hex(),
+    )
+    .await;
 }
 
 /// An authority of two private channels, A and B, outside both, asks for the

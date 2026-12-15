@@ -480,6 +480,24 @@ async fn apply_authority_list(
         .filter(|(_, role)| *role != MemberRole::Writer)
         .map(|(pubkey, _)| pubkey.clone())
         .collect();
+    // A writer reads nothing of the channel, the list included: the keys the
+    // list names one, and the writers it dropped, may not read it.
+    let blocked: Vec<Vec<u8>> = list
+        .members
+        .iter()
+        .filter(|(_, role)| **role == MemberRole::Writer)
+        .map(|(key, _)| {
+            hex::decode(key)
+                .map_err(|_| DbError::InvalidData("list member is not a hex key".into()))
+        })
+        .chain(
+            changes
+                .removed
+                .iter()
+                .filter(|(_, role)| *role == MemberRole::Writer)
+                .map(|(pubkey, _)| Ok(pubkey.clone())),
+        )
+        .collect::<Result<_>>()?;
     // The key's earlier list, which this one replaced, is no longer one the
     // relay serves, handoff list or not.
     if let Some(replaced) = &replaced {
@@ -494,6 +512,7 @@ async fn apply_authority_list(
         &list.members,
         &ListRecord {
             removed: &removed,
+            blocked: &blocked,
             // An upgrade naming another key leaves the owner's list live in
             // the owner's own coordinate, where nothing but the owner's next
             // list replaces it. It stands in for a handoff list: served,
@@ -808,44 +827,60 @@ async fn write_membership(
 pub struct ListGrant {
     /// The channel whose list it covers.
     pub channel: Uuid,
-    /// The one list it covers: the event that removed the reader, for a
-    /// removed reader, who reads that list and no other, so a replacement list
-    /// is never returned to it. `None` for the channel's authority, who reads
-    /// whichever list is current.
-    pub list_id: Option<Vec<u8>>,
+    /// The one list it covers, by its event id: a reader reads the lists its
+    /// grants name and no other, so a replacement list is never returned to a
+    /// reader the earlier one removed.
+    pub list_id: Vec<u8>,
+    /// Whether the reader holds it as the channel's authority (it reads each
+    /// list the channel keeps that does not block it), rather than as a key a
+    /// list names or removed. A key admitted only as an authority reads those
+    /// alone.
+    pub as_authority: bool,
 }
 
-/// The member lists a user may read without the channel, as `(channel, list
-/// id)` rows: [`Db::member_list_grants`]. `$1` is the community, `$2` the user.
-/// A reader's member-channel read selects the same arms with its memberships
-/// (`channel_members::get_member_channels_read_at`), and the named access lookup
-/// (`channel_members::get_named_access`) limits them to the channels it is asked
-/// about.
+/// The lists a user may read without reading their channels:
+/// [`Db::member_list_grants`]. `$1` is the community, `$2` the user. Each row is
+/// a live list as its channel (as `id`) and its list id. A reader's member-channel read selects the
+/// same rows with its memberships (`channel_members::get_member_channels_read_at`), and the named
+/// access lookup (`channel_members::get_named_access`) limits them to the channels it is asked about.
 ///
-/// Each arm seeks an index: the authority by the partial index on the channels
-/// that name one, the removed reader by its own `channel_members` rows. The
-/// authority's row has no list id (it reads whichever list is current); a
-/// removed reader's carries the event that removed it. Whether that event is
-/// still the channel's current list is the channel row's
-/// `membership_authority_list_id`: no arm names `events`, since this read is
-/// part of every reader's access lookup, which must not wait on a lock on it.
+/// Both halves read the lists the channel keeps (`membership_authority_lists`,
+/// one row for every live list a key besides the relay signed) and drop a list
+/// that blocks the user (it names the user a writer, or removed it while one):
+///
+/// - the channels the user is the authority of, reached through the partial
+///   index on channels with an authority, and every list of each;
+/// - the lists that name the user or that removed it, reached through the
+///   user's own membership rows. Only a key a list named or removed has a row
+///   in its channel, so no other channel is looked at; an active member who is
+///   not a writer reads the channel's lists through the channel and is left out.
+///
+/// No arm names `events`: this read is part of every reader's access lookup,
+/// which must not wait on a lock on it. A list the channel keeps is a row of
+/// `membership_authority_lists`, which holds the list's id, so the lists a
+/// reader is granted are named by those rows alone, and the read of the lists
+/// themselves (by id, from `events`) drops one that was taken down.
 pub(crate) const MEMBER_LIST_GRANTS_SQL: &str =
-    "SELECT c.id AS id, NULL::bytea AS list_id FROM channels c \
-             LEFT JOIN channel_members m ON m.community_id = c.community_id \
-               AND m.channel_id = c.id AND m.pubkey = $2 \
-             WHERE c.community_id = $1 AND c.membership_authority = $2 \
-               AND c.deleted_at IS NULL \
-               AND NOT COALESCE( \
-                    m.role::text = 'writer' AND (m.removed_at IS NULL \
-                      OR m.removed_by_event = c.membership_authority_list_id), FALSE) \
-         UNION ALL \
-         SELECT c.id AS id, m.removed_by_event AS list_id FROM channel_members m \
-             JOIN channels c ON c.community_id = m.community_id AND c.id = m.channel_id \
+    "SELECT h.channel_id AS id, h.list_id AS list_id, FALSE AS as_authority FROM channel_members m \
+             JOIN membership_authority_lists h ON h.community_id = m.community_id \
+               AND h.channel_id = m.channel_id \
              WHERE m.community_id = $1 AND m.pubkey = $2 \
-               AND m.removed_at IS NOT NULL AND m.removed_by_event IS NOT NULL \
-               AND m.role::text <> 'writer' \
-               AND c.membership_authority IS NOT NULL AND c.deleted_at IS NULL \
-               AND m.removed_by_event = c.membership_authority_list_id";
+               AND (m.removed_at IS NOT NULL OR m.role::text = 'writer') \
+               AND ((h.readers_known AND NOT ($2 = ANY(h.blocked)) \
+                     AND ($2 = ANY(h.members) OR $2 = ANY(h.removed))) \
+                    OR (NOT h.readers_known AND m.removed_at IS NOT NULL \
+                        AND m.removed_by_event = h.list_id AND m.role::text <> 'writer')) \
+             UNION \
+             SELECT h.channel_id AS id, h.list_id AS list_id, TRUE AS as_authority FROM channels c \
+             JOIN membership_authority_lists h ON h.community_id = c.community_id \
+               AND h.channel_id = c.id \
+             WHERE c.community_id = $1 AND c.membership_authority = $2 AND c.deleted_at IS NULL \
+               AND ((h.readers_known AND NOT ($2 = ANY(h.blocked))) \
+                    OR (NOT h.readers_known AND NOT EXISTS ( \
+                        SELECT 1 FROM channel_members w \
+                        WHERE w.community_id = h.community_id AND w.channel_id = h.channel_id \
+                          AND w.pubkey = $2 AND w.role::text = 'writer' \
+                          AND (w.removed_at IS NULL OR w.removed_by_event = h.list_id))))";
 
 /// A relay key for tests that call [`Db::apply_authority_list`] directly.
 #[cfg(test)]
@@ -903,78 +938,63 @@ impl Db {
 }
 
 impl Db {
-    /// Which of `pubkeys` the authority list `list_id` removed from its
-    /// channel, other than a key that was a `writer` when it went. A removal
-    /// by an earlier list does not count, so after a newer list a key the
-    /// older one removed is not among them.
+    /// Which of `candidates` may read the list `list_id`, a list some key signed
+    /// for the channel (NIP-MA, "Who can read the list"), without reading the
+    /// channel: the channel's authority as it is now, a key the list names, and
+    /// a key the list removed, except a key that is a `writer` on the list or
+    /// that the list removed while it was one. A list the channel keeps no row
+    /// for (the relay's own) has no such reader.
     ///
     /// Scope: [`Scope::Channel`].
-    #[datastore_span(name = "keys_removed_by_member_list", system = "postgresql")]
-    pub async fn keys_removed_by_member_list(
+    #[datastore_span(name = "member_list_readers", system = "postgresql")]
+    pub async fn member_list_readers(
         &self,
         scope: Scope,
         list_id: &[u8],
-        pubkeys: &[Vec<u8>],
+        candidates: &[Vec<u8>],
     ) -> Result<Vec<Vec<u8>>> {
         let (community_id, channel_id) = scope.channel_key()?;
         let rows = sqlx::query_scalar(
-            "SELECT pubkey FROM channel_members \
-             WHERE community_id = $1 AND channel_id = $2 AND pubkey = ANY($3) \
-               AND removed_at IS NOT NULL AND removed_by_event = $4 AND role::text <> 'writer'",
+            "SELECT cand.key FROM membership_authority_lists h \
+             LEFT JOIN channels c ON c.community_id = h.community_id AND c.id = h.channel_id \
+               AND c.deleted_at IS NULL \
+             CROSS JOIN LATERAL unnest($4::bytea[]) AS cand(key) \
+             WHERE h.community_id = $1 AND h.channel_id = $2 AND h.list_id = $3 \
+               AND ((h.readers_known AND NOT (cand.key = ANY(h.blocked)) \
+                     AND (cand.key = c.membership_authority OR cand.key = ANY(h.members) \
+                          OR cand.key = ANY(h.removed))) \
+                    OR (NOT h.readers_known \
+                        AND NOT EXISTS (SELECT 1 FROM channel_members w \
+                                        WHERE w.community_id = h.community_id \
+                                          AND w.channel_id = h.channel_id \
+                                          AND w.pubkey = cand.key AND w.role::text = 'writer' \
+                                          AND (w.removed_at IS NULL \
+                                               OR w.removed_by_event = h.list_id)) \
+                        AND (cand.key = c.membership_authority \
+                             OR EXISTS (SELECT 1 FROM channel_members r \
+                                        WHERE r.community_id = h.community_id \
+                                          AND r.channel_id = h.channel_id \
+                                          AND r.pubkey = cand.key AND r.removed_at IS NOT NULL \
+                                          AND r.removed_by_event = h.list_id))))",
         )
         .bind(community_id.as_uuid())
         .bind(channel_id)
-        .bind(pubkeys)
         .bind(list_id)
+        .bind(candidates)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
     }
 
-    /// Whether the channel's authority may read the list `list_id`, which it
-    /// signed: not when the list names it a `writer`, or removed it while it
-    /// was one (a writer reads nothing of the channel, the list included).
-    /// An authority the list does not name reads it, as does one named at
-    /// any other role.
+    /// The lists (kind:39002) the user may read without reading their channel
+    /// (NIP-MA, "Who can read the list"), in one query: of the channels the
+    /// user is the authority of, every list unless it blocks the user; and any
+    /// list that names the user or removed it, unless it blocks the user. A
+    /// list blocks a key it names a `writer`, and a key it removed while one.
     ///
-    /// Scope: [`Scope::Channel`].
-    #[datastore_span(name = "authority_may_read_member_list", system = "postgresql")]
-    pub async fn authority_may_read_member_list(
-        &self,
-        scope: Scope,
-        list_id: &[u8],
-        authority: &[u8],
-    ) -> Result<bool> {
-        let (community_id, channel_id) = scope.channel_key()?;
-        let writer: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM channel_members \
-             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 \
-               AND role::text = 'writer' \
-               AND (removed_at IS NULL OR removed_by_event = $4))",
-        )
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .bind(authority)
-        .bind(list_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(!writer)
-    }
-
-    /// The member lists (kind:39002) the user may read without reading the
-    /// channel itself (NIP-MA, "Who can read the list"), in one query:
-    ///
-    /// - a channel whose membership authority is the user, unless the
-    ///   channel's current list names the user a `writer` or removed it while
-    ///   it was one: the channel's current list, whichever it is;
-    /// - a channel whose current list removed the user, unless the user was
-    ///   then a `writer`: that list only. A removal by an earlier list does not
-    ///   count (the row records the list that made it), and a replacement
-    ///   list is not covered.
-    ///
-    /// The read of the list stays on its channel; no other kind of the
-    /// channel is readable through it. Every other reader of the list is a
-    /// member or reads an open channel, and gets it through the channel scope.
+    /// The read of a list stays on its channel; no other kind of the channel is
+    /// readable through it. Every other reader of a list is a member or reads
+    /// an open channel, and gets it through the channel scope.
     /// A reader's own member-channel read carries the same grants
     /// ([`crate::channel_members::ChannelSet::list_grants`]); this is the
     /// stand-alone form.
@@ -987,15 +1007,58 @@ impl Db {
                 "member_list_grants needs a user scope".into(),
             ));
         };
-        let rows: Vec<(Uuid, Option<Vec<u8>>)> = sqlx::query_as(MEMBER_LIST_GRANTS_SQL)
+        let rows: Vec<(Uuid, Vec<u8>, bool)> = sqlx::query_as(MEMBER_LIST_GRANTS_SQL)
             .bind(community_id.as_uuid())
             .bind(user.to_bytes().as_slice())
             .fetch_all(&self.pool)
             .await?;
         Ok(rows
             .into_iter()
-            .map(|(channel, list_id)| ListGrant { channel, list_id })
+            .map(|(channel, list_id, as_authority)| ListGrant {
+                channel,
+                list_id,
+                as_authority,
+            })
             .collect())
+    }
+
+    /// Whether the event `list_id` is a list the channel keeps for a key that
+    /// is not the relay: the current list of its authority, or a handoff list.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "is_authority_list", system = "postgresql")]
+    pub async fn is_authority_list(&self, scope: Scope, list_id: &[u8]) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM membership_authority_lists \
+             WHERE community_id = $1 AND channel_id = $2 AND list_id = $3)",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(list_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Whether `signer` has a live kind:39002 in the channel that the channel
+    /// keeps as an authority's list (see [`Db::is_authority_list`]).
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "has_authority_list", system = "postgresql")]
+    pub async fn has_authority_list(&self, scope: Scope, signer: &[u8]) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM events l \
+             JOIN membership_authority_lists h ON h.community_id = l.community_id \
+               AND h.channel_id = l.channel_id AND h.list_id = l.id \
+             WHERE l.community_id = $1 AND l.channel_id = $2 AND l.kind = 39002 \
+               AND l.pubkey = $3 AND l.deleted_at IS NULL)",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(signer)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Accept `event` as the membership authority's kind:39002 for the

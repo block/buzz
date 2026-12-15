@@ -125,38 +125,67 @@ pub(crate) const CREATE_WITH_MEMBERS: &str = "a channel with a membership author
 /// Refusal for a kind:9002 that carries `membership_authority`.
 pub(crate) const AUTHORITY_IMMUTABLE: &str = "a channel's membership authority can't be changed";
 
-/// Refusal for a kind:5 or kind:9005 that targets the current member list
-/// (kind:39002) of a channel with a membership authority. Such a list is
-/// replaced by a newer one from its authority, never removed: deleting it
-/// would leave the channel with no list for clients to follow.
-pub(crate) const MEMBER_LIST_UNDELETABLE: &str = "a channel's current member list can't be deleted";
+/// Refusal for a kind:5 or kind:9005 that targets a member list a membership
+/// authority signed: a channel's current list, or a handoff list the relay
+/// still serves. Such a list is replaced by a newer one from its signer, never
+/// removed: deleting it would leave the channel with no list for clients to
+/// follow, or a reader that missed a handoff with no way to find it.
+pub(crate) const MEMBER_LIST_UNDELETABLE: &str =
+    "a membership authority's member list can't be deleted";
 
-/// Refuses a deletion aimed at kind:39002 `kind` in `channel` when that
-/// channel names a membership authority. Any other kind, a missing channel
-/// and an ordinary channel pass. Callers run it after they have decided the
-/// sender may delete the target, so the refusal reveals nothing a sender
-/// without authority could not already see.
+/// Refuses a deletion aimed at `target` when it is a member list that
+/// `channel` keeps for a key besides the relay, whichever key is the
+/// channel's authority now and whether or not it has one. Any other event
+/// passes. Callers run it after they have decided the sender may delete the
+/// target, so the refusal reveals nothing a sender without authority could not
+/// already see.
 pub(crate) async fn refuse_member_list_deletion(
     state: &crate::state::AppState,
     community: buzz_core::CommunityId,
-    kind: u32,
-    channel: Option<uuid::Uuid>,
+    target: &buzz_core::StoredEvent,
 ) -> anyhow::Result<()> {
-    let Some(channel) = channel.filter(|_| kind == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS)
+    let Some(channel) = target
+        .channel_id
+        .filter(|_| event_kind(&target.event) == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS)
     else {
         return Ok(());
     };
-    match state
+    if state
         .db
-        .get_channel(buzz_db::Scope::Channel(community, channel))
-        .await
+        .is_authority_list(
+            buzz_db::Scope::Channel(community, channel),
+            target.event.id.as_bytes(),
+        )
+        .await?
     {
-        Ok(record) if record.membership_authority.is_some() => {
-            anyhow::bail!(MEMBER_LIST_UNDELETABLE)
-        }
-        Ok(_) | Err(buzz_db::DbError::ChannelNotFound(_)) => Ok(()),
-        Err(error) => Err(error.into()),
+        anyhow::bail!(MEMBER_LIST_UNDELETABLE);
     }
+    Ok(())
+}
+
+/// [`refuse_member_list_deletion`] for a deletion by coordinate: a kind:5 whose
+/// `a` tag names `signer`'s kind:39002 for `channel`.
+pub(crate) async fn refuse_member_list_coordinate_deletion(
+    state: &crate::state::AppState,
+    community: buzz_core::CommunityId,
+    channel: Option<uuid::Uuid>,
+    signer: &[u8],
+) -> anyhow::Result<()> {
+    let Some(channel) = channel else {
+        return Ok(());
+    };
+    if state
+        .db
+        .has_authority_list(buzz_db::Scope::Channel(community, channel), signer)
+        .await?
+    {
+        anyhow::bail!(MEMBER_LIST_UNDELETABLE);
+    }
+    Ok(())
+}
+
+fn event_kind(event: &Event) -> u32 {
+    u32::from(event.kind.as_u16())
 }
 
 /// Refusal for a kind:9005 that targets a request the authority has not yet

@@ -1591,3 +1591,464 @@ async fn an_upgrade_naming_another_key_is_kept_like_a_handoff_list() {
     );
     assert!(handoff_rows(&f, other.channel).await.is_empty());
 }
+
+/// What a user reads of a channel's lists outside the channel, key by key
+/// ([`crate::Db::member_list_grants`]), as sorted list ids.
+async fn reads_of(f: &Fixture, user: &Keys) -> Vec<Vec<u8>> {
+    let mut ids: Vec<Vec<u8>> =
+        f.db.member_list_grants(Scope::User(f.community, user.public_key()))
+            .await
+            .expect("reads")
+            .into_iter()
+            .map(|grant| grant.list_id)
+            .collect();
+    ids.sort();
+    ids
+}
+
+fn sorted(mut ids: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    ids.sort();
+    ids
+}
+
+/// A handoff list stays served after the channel moved on, and who may read it
+/// is the list's own rule (NIP-MA, "Who can read the list", with the handoff
+/// list in place of the current one): the channel's authority as it is now, a
+/// key the list names, and a key it removed, never a key it names a `writer`
+/// or removed while one. A key that is not named or removed by a list reads
+/// none of it, the outgoing authority included. Two lists of a channel are two
+/// rules: a key the newer list removed and the older one named reads both.
+/// An operator's takedown of a list ends its readers.
+/// Mutation: drop the `blocked` exclusion from either read, drop the authority
+/// arm, the `removed` arm or the `members` arm of `MEMBER_LISTS_SQL`, or the
+/// `deleted_at` test → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_handoff_list_is_read_by_its_own_readers() {
+    let f = Fixture::new().await;
+    let t = now() - 100;
+    let sealed = f.sealed().await;
+    let a = sealed.authority.clone();
+    let b = Keys::generate();
+    let (owner, kept, dropped, dropped_writer, named_writer, stranger) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let hex = |k: &Keys| k.public_key().to_hex();
+    f.accept(
+        &sealed,
+        t,
+        &[
+            (&hex(&owner), "owner"),
+            (&hex(&kept), "member"),
+            (&hex(&dropped), "member"),
+            (&hex(&dropped_writer), "writer"),
+        ],
+    )
+    .await;
+
+    // A hands the channel to B, naming a writer and dropping two keys.
+    let handoff = f.list_naming(
+        &sealed,
+        t + 10,
+        &[
+            (&hex(&owner), "owner"),
+            (&hex(&kept), "member"),
+            (&hex(&named_writer), "writer"),
+        ],
+        Some(&hex(&b)),
+    );
+    applied(f.apply(&sealed, &handoff).await.expect("handoff"));
+    let h = handoff.id.as_bytes().to_vec();
+    assert_eq!(reads_of(&f, &b).await, vec![h.clone()], "the new authority");
+    assert_eq!(reads_of(&f, &dropped).await, vec![h.clone()], "removed");
+    assert!(
+        reads_of(&f, &dropped_writer).await.is_empty(),
+        "removed writer"
+    );
+    assert!(reads_of(&f, &named_writer).await.is_empty(), "named writer");
+    assert!(reads_of(&f, &a).await.is_empty(), "the outgoing authority");
+    assert!(reads_of(&f, &stranger).await.is_empty(), "a stranger");
+    assert!(
+        reads_of(&f, &kept).await.is_empty(),
+        "a member reads it through the channel"
+    );
+
+    // B publishes a list that drops `kept`: two lists, two rules.
+    let current = f.list_as(&sealed, &b, t + 20, &[(&hex(&owner), "owner")], None);
+    applied(f.apply(&sealed, &current).await.expect("current list"));
+    let c = current.id.as_bytes().to_vec();
+    assert_eq!(
+        reads_of(&f, &b).await,
+        sorted(vec![h.clone(), c.clone()]),
+        "the authority reads every list"
+    );
+    assert_eq!(
+        reads_of(&f, &kept).await,
+        sorted(vec![h.clone(), c.clone()]),
+        "removed by the current list, and named by the handoff list"
+    );
+    assert_eq!(reads_of(&f, &dropped).await, vec![h.clone()]);
+    assert!(reads_of(&f, &named_writer).await.is_empty());
+
+    // The members of the reads: for the fan-out, the same rule per list.
+    let readers = |list: Vec<u8>, who: Vec<&Keys>| {
+        let (f, channel) = (&f, sealed.channel);
+        let keys: Vec<Vec<u8>> = who
+            .iter()
+            .map(|k| k.public_key().to_bytes().to_vec())
+            .collect();
+        async move {
+            let mut found =
+                f.db.member_list_readers(Scope::Channel(f.community, channel), &list, &keys)
+                    .await
+                    .expect("readers");
+            found.sort();
+            found
+        }
+    };
+    let everyone = vec![
+        &a,
+        &b,
+        &kept,
+        &dropped,
+        &dropped_writer,
+        &named_writer,
+        &stranger,
+    ];
+    let expect = |who: &[&Keys]| {
+        let mut keys: Vec<Vec<u8>> = who
+            .iter()
+            .map(|k| k.public_key().to_bytes().to_vec())
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(
+        readers(h.clone(), everyone.clone()).await,
+        expect(&[&b, &kept, &dropped])
+    );
+    assert_eq!(readers(c.clone(), everyone).await, expect(&[&b, &kept]));
+
+    // Taken down by the operator, the handoff list is served to no one: the
+    // read of the list drops it. The grants are decided from the channel's own
+    // rows and do not read `events` (a lock on it must not hold up a reader's
+    // access lookup), so they still name it.
+    sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(&h)
+        .execute(&f.pool)
+        .await
+        .expect("take down");
+    assert!(!f.is_live(&h).await);
+    assert_eq!(reads_of(&f, &dropped).await, vec![h.clone()]);
+}
+
+/// A channel the relay holds again after a handoff to `none` still serves the
+/// handoff list, and its readers keep their rule: the relay's own lists belong
+/// to the channel's members.
+/// Mutation: let the authority arm read a channel's lists whatever the column
+/// says (no `deleted_at` test), or key the removed arm on the channel having an
+/// authority → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_handoff_to_none_leaves_its_list_to_the_keys_it_dropped() {
+    let f = Fixture::new().await;
+    let t = now() - 100;
+    let sealed = f.sealed().await;
+    let (owner, dropped) = (Keys::generate(), Keys::generate());
+    let hex = |k: &Keys| k.public_key().to_hex();
+    f.accept(
+        &sealed,
+        t,
+        &[(&hex(&owner), "owner"), (&hex(&dropped), "member")],
+    )
+    .await;
+    let handoff = f.list_naming(&sealed, t + 10, &[(&hex(&owner), "owner")], Some("none"));
+    let done = applied(f.apply(&sealed, &handoff).await.expect("handoff"));
+    assert_eq!(f.column(sealed.channel).await, None);
+    assert_eq!(done.authority, None);
+    assert_eq!(
+        reads_of(&f, &dropped).await,
+        vec![handoff.id.as_bytes().to_vec()]
+    );
+    assert!(
+        reads_of(&f, &sealed.authority).await.is_empty(),
+        "the channel has no authority to read it any more"
+    );
+}
+
+/// The refusal of a deletion keys on what the channel keeps, not on who the
+/// authority is: an authority's current list and a handoff list are both kept,
+/// the relay's own list is not.
+/// Mutation: answer from the channel's column instead of the history → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_channel_keeps_every_list_a_key_besides_the_relay_signed() {
+    let f = Fixture::new().await;
+    let t = now() - 100;
+    let sealed = f.sealed().await;
+    let a = sealed.authority.clone();
+    let b = Keys::generate();
+    let owner = key();
+    let scope = Scope::Channel(f.community, sealed.channel);
+    let a_bytes = a.public_key().to_bytes().to_vec();
+    let b_bytes = b.public_key().to_bytes().to_vec();
+
+    let first = f.accept(&sealed, t, &[(&owner, "owner")]).await;
+    assert!(f.db.is_authority_list(scope.clone(), &first).await.unwrap());
+    assert!(f
+        .db
+        .has_authority_list(scope.clone(), &a_bytes)
+        .await
+        .unwrap());
+    assert!(!f
+        .db
+        .has_authority_list(scope.clone(), &b_bytes)
+        .await
+        .unwrap());
+
+    let handoff = f.list_naming(
+        &sealed,
+        t + 10,
+        &[(&owner, "owner")],
+        Some(&b.public_key().to_hex()),
+    );
+    applied(f.apply(&sealed, &handoff).await.expect("handoff"));
+    assert!(f
+        .db
+        .is_authority_list(scope.clone(), handoff.id.as_bytes())
+        .await
+        .unwrap());
+    assert!(
+        f.db.has_authority_list(scope.clone(), &a_bytes)
+            .await
+            .unwrap(),
+        "the outgoing key's handoff list is kept though it is no longer the authority"
+    );
+    let relay = f
+        .plant_list(&sealed, test_policy().relay_keys, t - 20, false)
+        .await;
+    assert!(!f
+        .db
+        .is_authority_list(scope.clone(), relay.id.as_bytes())
+        .await
+        .unwrap());
+    assert!(!f
+        .db
+        .has_authority_list(scope, &test_policy().relay_keys.public_key().to_bytes())
+        .await
+        .unwrap());
+}
+
+/// A key a list removed while it was a `writer` does not read that list, even
+/// when it is the channel's authority as the list hands the channel to it: the
+/// authority arm obeys the same exclusion as the others.
+/// Mutation: drop the removed writers from `blocked` in `apply_authority_list`
+/// → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_incoming_authority_removed_as_a_writer_does_not_read_the_handoff_list() {
+    let f = Fixture::new().await;
+    let t = now() - 100;
+    let sealed = f.sealed().await;
+    let b = Keys::generate();
+    let owner = key();
+    let b_hex = b.public_key().to_hex();
+    f.accept(&sealed, t, &[(&owner, "owner"), (&b_hex, "writer")])
+        .await;
+    let handoff = f.list_naming(&sealed, t + 10, &[(&owner, "owner")], Some(&b_hex));
+    applied(f.apply(&sealed, &handoff).await.expect("handoff"));
+    assert_eq!(f.column(sealed.channel).await, Some(b_hex));
+    assert!(
+        reads_of(&f, &b).await.is_empty(),
+        "removed while a writer by the list that handed it the channel"
+    );
+}
+
+/// An upgrade list that names another key is read, once the new authority has
+/// published, by its own rule as a handoff list is: the authority as it is now,
+/// the keys the upgrade names and the keys it removed, never a writer.
+/// Mutation: record an upgrade as an ordinary row, so the history stops
+/// holding it (`handoff: false` for `AuthorityChange::Upgraded`) → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_upgrade_list_is_read_by_its_own_readers() {
+    let f = Fixture::new().await;
+    let t = now() - 100;
+    let channel = f.ordinary().await;
+    let owner = channel.creator_keys.clone();
+    let owner_hex = Fixture::creator_hex(&channel);
+    let service = Keys::generate();
+    let (kept, dropped, named_writer, stranger) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let hex = |k: &Keys| k.public_key().to_hex();
+    f.set_role(channel.channel, &hex(&kept), "member").await;
+    f.set_role(channel.channel, &hex(&dropped), "member").await;
+
+    let upgrade = f.list_as(
+        &channel,
+        &owner,
+        t,
+        &[
+            (&owner_hex, "owner"),
+            (&hex(&kept), "member"),
+            (&hex(&named_writer), "writer"),
+        ],
+        Some(&hex(&service)),
+    );
+    applied(
+        f.apply_with(&channel, &upgrade, policy(true))
+            .await
+            .expect("upgrade"),
+    );
+    let current = f.list_as(&channel, &service, t + 10, &[(&owner_hex, "owner")], None);
+    applied(
+        f.apply_with(&channel, &current, policy(true))
+            .await
+            .expect("the service's list"),
+    );
+    let (u, c) = (
+        upgrade.id.as_bytes().to_vec(),
+        current.id.as_bytes().to_vec(),
+    );
+    assert_eq!(
+        reads_of(&f, &service).await,
+        sorted(vec![u.clone(), c.clone()]),
+        "the authority reads every list"
+    );
+    assert_eq!(
+        reads_of(&f, &kept).await,
+        sorted(vec![u.clone(), c.clone()]),
+        "named by the upgrade, removed by the service's list"
+    );
+    assert_eq!(reads_of(&f, &dropped).await, vec![u.clone()], "removed");
+    assert!(reads_of(&f, &named_writer).await.is_empty(), "named writer");
+    assert!(reads_of(&f, &stranger).await.is_empty(), "a stranger");
+}
+
+/// Whether `user` may read the kind:39000 of `channel` without reading the
+/// channel, by the list read and by the per-channel check the fan-out uses.
+async fn reads_metadata(f: &Fixture, channel: Uuid, user: &Keys) -> bool {
+    let listed =
+        f.db.group_metadata_channels(Scope::User(f.community, user.public_key()))
+            .await
+            .expect("group_metadata_channels")
+            .contains(&channel);
+    let live = !f
+        .db
+        .group_metadata_readers(
+            Scope::Channel(f.community, channel),
+            &[user.public_key().to_bytes().to_vec()],
+        )
+        .await
+        .expect("group_metadata_readers")
+        .is_empty();
+    assert_eq!(listed, live, "the two reads agree");
+    listed
+}
+
+/// The creator of a private authority channel reads its kind:39000 until the
+/// channel has accepted a list from its authority (NIP-MA), and not again: a
+/// handoff to a key that has not published yet does not reopen the window. An
+/// upgrade opens none: the owner's upgrade list is the channel's first list.
+/// The authority reads it always.
+/// Mutation: close the creator's branch by the current authority's lists only
+/// (drop the `membership_authority_lists` test from either SQL) → the handoff
+/// step goes RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_creator_does_not_read_the_metadata_again_after_a_handoff() {
+    let f = Fixture::new().await;
+    let t = now() - 100;
+    let sealed = f.sealed().await;
+    let (creator, k1, k2) = (
+        sealed.creator_keys.clone(),
+        sealed.authority.clone(),
+        Keys::generate(),
+    );
+    let owner = key();
+    assert!(
+        reads_metadata(&f, sealed.channel, &creator).await,
+        "the creator reads it before the first list"
+    );
+
+    // K1's first list closes the window.
+    f.accept(&sealed, t, &[(&owner, "owner")]).await;
+    assert!(!reads_metadata(&f, sealed.channel, &creator).await);
+    assert!(reads_metadata(&f, sealed.channel, &k1).await);
+
+    // K1 hands the channel to K2, which has not published: the creator still
+    // does not read, and K2, the authority now, does.
+    let handoff = f.list_naming(
+        &sealed,
+        t + 10,
+        &[(&owner, "owner")],
+        Some(&k2.public_key().to_hex()),
+    );
+    applied(f.apply(&sealed, &handoff).await.expect("handoff"));
+    assert!(
+        !reads_metadata(&f, sealed.channel, &creator).await,
+        "a handoff does not reopen the creator's read"
+    );
+    assert!(reads_metadata(&f, sealed.channel, &k2).await);
+    assert!(!reads_metadata(&f, sealed.channel, &k1).await);
+
+    // K2 publishes: nothing changes for the creator.
+    let first = f.list_as(&sealed, &k2, t + 20, &[(&owner, "owner")], None);
+    applied(f.apply(&sealed, &first).await.expect("K2's list"));
+    assert!(!reads_metadata(&f, sealed.channel, &creator).await);
+    assert!(reads_metadata(&f, sealed.channel, &k2).await);
+}
+
+/// An upgrade gives the creator no window to read the kind:39000: the owner's
+/// upgrade list is the channel's first list. A creator the upgrade dropped,
+/// and that is not the new authority, reads nothing of the channel, though the
+/// new authority has not published. The new authority reads it at once.
+/// Mutation: close the creator's branch by the authority's own lists only
+/// (drop the `membership_authority_lists` test from either SQL) → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_upgrade_leaves_the_dropped_creator_no_metadata_window() {
+    let f = Fixture::new().await;
+    let t = now() - 100;
+    let channel = f.ordinary().await;
+    let creator = channel.creator_keys.clone();
+    let (owner, service) = (Keys::generate(), Keys::generate());
+    f.set_role(channel.channel, &owner.public_key().to_hex(), "owner")
+        .await;
+    // An ordinary channel has no authority, so the creator reads no
+    // metadata this way: it is a member.
+    assert!(!reads_metadata(&f, channel.channel, &creator).await);
+
+    let upgrade = f.list_as(
+        &channel,
+        &owner,
+        t,
+        &[(&owner.public_key().to_hex(), "owner")],
+        Some(&service.public_key().to_hex()),
+    );
+    applied(
+        f.apply_with(&channel, &upgrade, policy(true))
+            .await
+            .expect("upgrade"),
+    );
+    assert!(!f
+        .roster(channel.channel)
+        .await
+        .iter()
+        .any(|(key, _)| { *key == Fixture::creator_hex(&channel) }));
+    assert!(
+        !reads_metadata(&f, channel.channel, &creator).await,
+        "the dropped creator has no window"
+    );
+    assert!(reads_metadata(&f, channel.channel, &service).await);
+}
