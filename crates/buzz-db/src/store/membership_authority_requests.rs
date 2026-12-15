@@ -16,10 +16,14 @@ use buzz_core::membership_authority::decision::{
 };
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
+use sqlx::Row;
 use uuid::Uuid;
 
 use crate::channel::ChannelRecord;
-use crate::channel_members::{lock_channel_for_member_put, select_active_members, MemberRecord};
+use crate::channel_members::{
+    acquire_channel_membership_lock, lock_channel_for_member_put,
+    lock_channel_ttl_shared_in_transaction, select_active_members, MemberRecord,
+};
 use crate::error::{DbError, Result};
 use crate::store::membership_authority_lists::prune_lists;
 use crate::{CommunityTx, Db, Scope};
@@ -67,6 +71,24 @@ pub enum RequestWrite {
     NotAuthorityChannel,
     /// The channel is archived: it takes no new requests. Nothing was stored.
     Archived,
+}
+
+/// The kind of the authority's member list, as the events table stores it.
+const MEMBER_LIST_KIND: i32 = buzz_core::kind::KIND_NIP29_GROUP_MEMBERS as i32;
+
+/// How a decision ended.
+#[derive(Debug)]
+pub enum DecisionWrite {
+    /// The decision settled its request. Committed.
+    Decided(Box<StoredEvent>),
+    /// The decision was already stored. Nothing changed.
+    Duplicate(Box<StoredEvent>),
+    /// The rules refused it, with the client-visible reason. Nothing was
+    /// written.
+    Refused(String),
+    /// The channel is gone, has no membership authority, or its authority is
+    /// not the decision's signer. Nothing was written.
+    NotAuthorityChannel,
 }
 
 /// What the relay holds about a stored request.
@@ -181,6 +203,164 @@ pub(crate) async fn remove_request(
     .await?;
     prune_lists(tx, channel_id).await?;
     Ok(())
+}
+
+/// The key set and place of the list `list_id` (or of the current list when
+/// `None`) among the channel's kept lists.
+async fn kept_list(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+    list_id: Option<&[u8]>,
+) -> Result<Option<ListKeys>> {
+    let community_id = tx.community();
+    let row: Option<(i64, Vec<Vec<u8>>)> = sqlx::query_as(
+        "SELECT seq, members FROM membership_authority_lists \
+         WHERE community_id = $1 AND channel_id = $2 \
+           AND ($3::bytea IS NULL OR list_id = $3) \
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(list_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    row.map(|(seq, members)| {
+        let members: BTreeSet<[u8; 32]> = members
+            .into_iter()
+            .map(|key| {
+                <[u8; 32]>::try_from(key)
+                    .map_err(|_| DbError::InvalidData("kept list key is not 32 bytes".into()))
+            })
+            .collect::<Result<_>>()?;
+        Ok(ListKeys { seq, members })
+    })
+    .transpose()
+}
+
+/// Settle a pending request with the authority's kind:9023 `event`, in one
+/// transaction: store the decision, check it against the request and the lists
+/// the channel kept, mark the request decided, and prune the lists nothing
+/// can cite any more.
+///
+/// The locks are the ones [`crate::Db::apply_authority_list`] takes, in the
+/// same order: the replacement lock of the authority's kind:39002, the
+/// membership lock, the shared TTL lock, then the channel row. So a decision
+/// and a list the authority publishes are applied one after the other, and
+/// the check sees the current list a decision lands on; a list accepted in
+/// between can't slip past it. A withdrawal of the request takes the
+/// membership lock first and then the row, so it is ordered too.
+async fn decide_request(
+    pool: &sqlx::PgPool,
+    push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    event: &nostr::Event,
+    decision: &Decision,
+) -> Result<DecisionWrite> {
+    let mut tx = crate::begin_community_event_write_transaction(
+        pool,
+        crate::WriteScope::Channel(community_id, channel_id),
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    tx.set_push_enqueue(push_enqueue);
+
+    let signer = event.pubkey.to_bytes();
+    crate::replaceable::take_replacement_lock(&mut tx, MEMBER_LIST_KIND, &signer, Some(channel_id))
+        .await?;
+    acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
+    lock_channel_ttl_shared_in_transaction(&mut tx, channel_id).await?;
+    // An archived channel still takes the authority's decisions (NIP-MA), so
+    // the archive is not read here: only the authority matters.
+    let channel: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+        "SELECT membership_authority FROM channels \
+         WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    match channel {
+        Some(Some(authority)) if authority.as_slice() == signer => {}
+        _ => {
+            tx.rollback().await?;
+            return Ok(DecisionWrite::NotAuthorityChannel);
+        }
+    }
+
+    let (stored, inserted) =
+        crate::event::insert_event_with_thread_metadata_tx(&mut tx, event, Some(channel_id), None)
+            .await?;
+    if !inserted {
+        tx.rollback().await?;
+        return Ok(DecisionWrite::Duplicate(Box::new(stored)));
+    }
+    // The people it names read it through these (NIP-MA, "Decision").
+    crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
+
+    let refuse = |reason: &str| DecisionWrite::Refused(reason.to_owned());
+    let request_id = decision.request.as_bytes();
+    let pending = sqlx::query(
+        "SELECT e.*, r.after_seq AS after_seq, r.decision_id IS NOT NULL AS decided \
+         FROM membership_authority_requests r \
+         JOIN events e ON e.community_id = r.community_id AND e.id = r.request_id \
+              AND e.deleted_at IS NULL \
+         WHERE r.community_id = $1 AND r.channel_id = $2 AND r.request_id = $3 \
+         FOR UPDATE OF r",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(request_id.as_slice())
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(pending) = pending else {
+        tx.rollback().await?;
+        return Ok(refuse(
+            "the decision's request is not a pending request in this channel",
+        ));
+    };
+    let (after_seq, decided): (i64, bool) =
+        (pending.try_get("after_seq")?, pending.try_get("decided")?);
+    if decided {
+        tx.rollback().await?;
+        return Ok(refuse(
+            "the decision's request is not a pending request in this channel",
+        ));
+    }
+    let request = crate::event::row_to_stored_event(pending)?
+        .ok_or_else(|| DbError::InvalidData("stored request can't be read".into()))?
+        .event;
+    let targets = request_targets(&request)
+        .map_err(|error| DbError::InvalidData(format!("stored request has no targets: {error}")))?;
+
+    let cited = match &decision.list {
+        Some(list) => kept_list(&mut tx, channel_id, Some(list.as_bytes().as_slice())).await?,
+        None => None,
+    };
+    let current = kept_list(&mut tx, channel_id, None).await?;
+    let facts = RequestFacts {
+        kind: u32::from(request.kind.as_u16()),
+        targets: &targets,
+        after_seq,
+    };
+    if let Err(rejection) = check_decision(decision, &facts, cited.as_ref(), current.as_ref()) {
+        tx.rollback().await?;
+        return Ok(DecisionWrite::Refused(rejection.to_string()));
+    }
+
+    sqlx::query(
+        "UPDATE membership_authority_requests SET decision_id = $4 \
+         WHERE community_id = $1 AND channel_id = $2 AND request_id = $3",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(request_id.as_slice())
+    .bind(event.id.as_bytes().as_slice())
+    .execute(tx.conn())
+    .await?;
+    prune_lists(&mut tx, channel_id).await?;
+    tx.commit().await?;
+    Ok(DecisionWrite::Decided(Box::new(stored)))
 }
 
 /// The channels, outside a reader's usual scope, in which it may read some
@@ -577,6 +757,29 @@ impl Db {
             event,
             cap,
             check,
+        )
+        .await
+    }
+
+    /// Settle a pending request with the authority's kind:9023 `event`, which
+    /// parsed as `decision`, in one transaction; see [`DecisionWrite`].
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "decide_membership_request", system = "postgresql")]
+    pub async fn decide_membership_request(
+        &self,
+        scope: Scope,
+        event: &nostr::Event,
+        decision: &Decision,
+    ) -> Result<DecisionWrite> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        decide_request(
+            &self.pool,
+            self.push_enqueue.clone(),
+            community_id,
+            channel_id,
+            event,
+            decision,
         )
         .await
     }
