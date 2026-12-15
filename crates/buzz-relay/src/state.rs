@@ -260,6 +260,16 @@ impl CommunityConnectionControl {
         }
     }
 
+    /// The virtual grant this socket was admitted under, as `(issuer,
+    /// principal, generation)`; `None` for a JWT session or before auth.
+    pub(crate) fn virtual_grant(&self) -> Option<(String, [u8; 32], i64)> {
+        let identity = self.proven_identity.read().ok()?;
+        let identity = identity.as_ref()?;
+        let (issuer, principal, generation) =
+            identity.nip_fi.as_ref()?.virtual_grant(&identity.pubkey)?;
+        Some((issuer.to_owned(), principal, generation))
+    }
+
     /// Registers the audio terminal-frame sender so `disconnect_nip_fi` can
     /// enqueue the denial payload before cancelling.
     ///

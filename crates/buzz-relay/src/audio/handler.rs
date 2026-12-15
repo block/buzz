@@ -895,6 +895,7 @@ async fn run_active_audio_connection(
             .as_ref()
             .map(crate::nip_fi_core::NipFiSession::from_assertion),
     );
+    let live_grant = crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, &control);
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_deny_set_check(tenant.community()).await;
     if let Some(assertion) = &nip_fi_assertion {
@@ -2251,6 +2252,7 @@ async fn run_active_audio_connection(
         ctrl_tx.clone(),
         fwd_cancel,
         cancel.clone(),
+        live_grant.clone(),
     ));
 
     // NIP-FI session-lifetime enforcement task was armed before admission
@@ -2372,6 +2374,7 @@ async fn run_active_audio_connection(
             Arc::clone(&missed_pongs),
             cancel.clone(),
             remote_session.as_mut(),
+            live_grant.as_ref(),
         )
         .await;
     }
@@ -2648,6 +2651,7 @@ async fn recv_loop(
     missed_pongs: Arc<AtomicU8>,
     cancel: CancellationToken,
     mut remote_session: Option<&mut crate::audio::join::RemoteHuddleSession>,
+    live_grant: Option<&crate::nip_fi_virtual_trust::AudioLiveGrant>,
 ) {
     use crate::audio::wire::{FrameHeader, V2_HEADER_LEN};
 
@@ -2706,6 +2710,10 @@ async fn recv_loop(
                                     continue;
                                 }
                             }
+                        }
+
+                        if !crate::nip_fi_virtual_trust::audio_frame_admitted(live_grant).await {
+                            continue;
                         }
 
                         // Non-owner path forwards the client's Opus to the
@@ -2910,6 +2918,7 @@ async fn audio_forward_loop(
     ctrl_tx: mpsc::Sender<WsMessage>,
     cancel: CancellationToken,
     connection_cancel: CancellationToken,
+    live_grant: Option<crate::nip_fi_virtual_trust::AudioLiveGrant>,
 ) {
     loop {
         tokio::select! {
@@ -2936,6 +2945,9 @@ async fn audio_forward_loop(
             frame = audio_rx.recv() => {
                 match frame {
                     Some(bytes) => {
+                        if !crate::nip_fi_virtual_trust::audio_frame_admitted(live_grant.as_ref()).await {
+                            continue;
+                        }
                         let _ = data_tx.try_send(WsMessage::Binary(bytes));
                     }
                     None => break,
@@ -4266,6 +4278,48 @@ mod tests {
         );
     }
 
+    /// A failed grant read drops the frame without closing the socket, the
+    /// same fail-closed rule as the root per-frame gate.
+    #[tokio::test]
+    async fn audio_grant_read_failure_drops_media_and_keeps_the_socket() {
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://u@127.0.0.1:1/x",
+        )
+        .await;
+        let control = CommunityConnectionControl::new(CancellationToken::new());
+        control.set_proven_identity(
+            vec![2; 32],
+            Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
+                "urn:buzz:nip-fi:allowlist:https://a.example.org",
+                None,
+                7,
+            )),
+        );
+        let gate = crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, &control)
+            .expect("virtual session is gated");
+        assert!(
+            !gate.admits().await,
+            "an unreadable grant must drop the frame"
+        );
+        assert!(
+            control.is_open(),
+            "a read failure must not close the socket"
+        );
+
+        let jwt = CommunityConnectionControl::new(CancellationToken::new());
+        jwt.set_proven_identity(
+            vec![1; 32],
+            Some(crate::nip_fi_core::NipFiSession::new(
+                "https://idp.example.org",
+                None,
+            )),
+        );
+        assert!(
+            crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, &jwt).is_none(),
+            "a JWT session is not gated"
+        );
+    }
+
     async fn handler_receives_message_of_size(size: usize) -> bool {
         let (received_tx, received_rx) = oneshot::channel();
         let received_tx = Arc::new(Mutex::new(Some(received_tx)));
@@ -4340,6 +4394,7 @@ mod tests {
             ctrl_tx,
             task_cancel,
             connection_cancel.clone(),
+            None,
         )
         .await;
 
@@ -4365,6 +4420,7 @@ mod tests {
             ctrl_tx,
             task_cancel,
             connection_cancel.clone(),
+            None,
         ));
         drop(peer_ctrl_tx);
 
@@ -8302,6 +8358,197 @@ mod tests {
     mod postgres_tests {
         use super::*;
         use buzz_db::Scope;
+
+        /// A virtual-grant audio socket whose grant is removed in shared storage,
+        /// with no revocation notification, stops at the next media frame in both
+        /// directions: the listener's forwarder and the sender's receive loop.
+        /// Mutation: make `audio_frame_admitted` ignore either call site → RED.
+        #[tokio::test]
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        async fn removed_virtual_grant_stops_audio_media_before_any_notification() {
+            use buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied;
+            use buzz_db::CreateCommunityWithOwnerResult::Created;
+
+            let state = audio_test_state_real_db_with(|_| {})
+                .await
+                .expect("PostgreSQL must be available");
+            let (owner, listener, sender) = (
+                nostr::Keys::generate().public_key(),
+                nostr::Keys::generate().public_key(),
+                nostr::Keys::generate().public_key(),
+            );
+            let host = format!("fi-audio-{}.example.org", Uuid::new_v4().simple());
+            let issuer = format!("urn:buzz:nip-fi:allowlist:https://{host}");
+            let Created(community) = state
+                .db
+                .create_community_with_owner(
+                    Scope::Fleet,
+                    &host,
+                    &owner.to_hex(),
+                    &nostr::Keys::generate(),
+                )
+                .await
+                .expect("create community")
+                .outcome
+            else {
+                panic!("new community should be created");
+            };
+            let scope = Scope::Home(community.id);
+            state
+                .db
+                .set_nip_fi_allowlist_enabled(scope.clone(), &host, true)
+                .await
+                .expect("enable allowlist");
+            let now = chrono::Utc::now().timestamp() as u64;
+            let edit = |key: nostr::PublicKey, id: u8, add: bool| {
+                let (state, scope, owner) = (Arc::clone(&state), scope.clone(), owner);
+                async move {
+                    let (_, outcome) = state
+                        .db
+                        .mutate_nip_fi_allowlist(
+                            scope,
+                            owner.as_bytes(),
+                            key.as_bytes(),
+                            &[id; 32],
+                            now,
+                            add,
+                        )
+                        .await
+                        .expect("allowlist edit");
+                    assert!(matches!(outcome, Applied { .. }), "edit must apply");
+                }
+            };
+            let gate = |key: nostr::PublicKey| {
+                let (state, issuer) = (Arc::clone(&state), issuer.clone());
+                async move {
+                    let generation = state
+                        .db
+                        .nip_fi_virtual_grant(&issuer, key.as_bytes())
+                        .await
+                        .expect("grant read")
+                        .expect("grant active");
+                    let control = CommunityConnectionControl::new(CancellationToken::new());
+                    control.set_proven_identity(
+                        key.to_bytes().to_vec(),
+                        Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
+                            issuer, None, generation,
+                        )),
+                    );
+                    let gate = crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, &control)
+                        .expect("virtual session is gated");
+                    (control, gate)
+                }
+            };
+            let denied = |control: &CommunityConnectionControl| {
+                *control.disconnect_reason().borrow()
+                    == Some(crate::state::CommunityDisconnectReason::AuthorizationDenied)
+                    && control.cancellation_token().is_cancelled()
+            };
+            edit(listener, 1, true).await;
+            edit(sender, 2, true).await;
+
+            // Listener: the forwarder delivers until the grant goes.
+            let (listener_control, listener_gate) = gate(listener).await;
+            let (audio_tx, audio_rx) = mpsc::channel(4);
+            let (_peer_ctrl_tx, peer_ctrl_rx) = mpsc::channel(1);
+            let (data_tx, mut data_rx) = mpsc::channel(4);
+            let forward = tokio::spawn(audio_forward_loop(
+                audio_rx,
+                peer_ctrl_rx,
+                data_tx,
+                mpsc::channel(1).0,
+                CancellationToken::new(),
+                listener_control.cancellation_token(),
+                Some(listener_gate),
+            ));
+            audio_tx.send(Bytes::from_static(b"before")).await.unwrap();
+            let delivered = tokio::time::timeout(Duration::from_secs(5), data_rx.recv())
+                .await
+                .expect("current grant delivers");
+            assert!(matches!(delivered, Some(WsMessage::Binary(b)) if b == "before"));
+            edit(listener, 3, false).await;
+            audio_tx.send(Bytes::from_static(b"after")).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), data_rx.recv())
+                    .await
+                    .is_err(),
+                "a removed listener must receive no further media"
+            );
+            assert!(
+                denied(&listener_control),
+                "a removed listener closes as denied"
+            );
+            forward.abort();
+
+            // Sender: the receive loop forwards until the grant goes.
+            let (sender_control, sender_gate) = gate(sender).await;
+            let room = Arc::new(crate::audio::room::Room::new(community.id, Uuid::new_v4()));
+            let (sender_id, ..) = room.add_peer(sender.to_hex(), 1).expect("sender joins");
+            let (_, _, _, mut heard, ..) = room.add_peer("peer".into(), 1).expect("peer joins");
+            let (socket_tx, socket_rx) = oneshot::channel::<WebSocket>();
+            let socket_tx = Arc::new(Mutex::new(Some(socket_tx)));
+            let app = {
+                let socket_tx = Arc::clone(&socket_tx);
+                Router::new().route(
+                    "/",
+                    get(move |ws: WebSocketUpgrade| {
+                        let socket_tx = Arc::clone(&socket_tx);
+                        async move {
+                            ws.on_upgrade(move |socket| async move {
+                                if let Some(tx) = socket_tx.lock().unwrap().take() {
+                                    let _ = tx.send(socket);
+                                }
+                            })
+                        }
+                    }),
+                )
+            };
+            let listener_socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener_socket.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener_socket, app).await });
+            let (mut client, _) = connect_async(format!("ws://{addr}/")).await.unwrap();
+            let (_ws_send, mut ws_recv) = socket_rx.await.expect("server socket").split();
+            let recv = {
+                let (room, control) = (Arc::clone(&room), sender_control.clone());
+                tokio::spawn(async move {
+                    recv_loop(
+                        &mut ws_recv,
+                        room,
+                        sender_id,
+                        1,
+                        mpsc::channel(4).0,
+                        Arc::new(AtomicU8::new(0)),
+                        control.cancellation_token(),
+                        None,
+                        Some(&sender_gate),
+                    )
+                    .await;
+                })
+            };
+            client
+                .send(Message::Binary(b"before".to_vec().into()))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), heard.recv())
+                .await
+                .expect("current grant forwards")
+                .expect("peer hears the sender");
+            edit(sender, 4, false).await;
+            client
+                .send(Message::Binary(b"after".to_vec().into()))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), recv)
+                .await
+                .expect("a removed sender's receive loop ends")
+                .unwrap();
+            assert!(
+                heard.try_recv().is_err(),
+                "a removed sender's media must not reach peers"
+            );
+            assert!(denied(&sender_control), "a removed sender closes as denied");
+            server.abort();
+        }
 
         /// iat > C straddling a cutoff at the deny check: the scan skips it, the
         /// handler completes a real audio join, and redelivery never closes it.

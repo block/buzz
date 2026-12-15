@@ -37,13 +37,70 @@ pub(crate) async fn live_grant_current(
     state: &AppState,
     conn_id: uuid::Uuid,
 ) -> Result<bool, buzz_db::DbError> {
-    let Some((issuer, principal, generation)) = state.conn_manager.virtual_grant(conn_id) else {
+    grant_current(state, state.conn_manager.virtual_grant(conn_id).as_ref()).await
+}
+
+/// Whether `grant` still carries its generation in shared storage; `Ok(true)`
+/// when there is no virtual grant to check.
+async fn grant_current(state: &AppState, grant: Option<&Grant>) -> Result<bool, buzz_db::DbError> {
+    let Some((issuer, principal, generation)) = grant else {
         return Ok(true);
     };
     state
         .db
-        .nip_fi_virtual_grant_current(&issuer, &principal, generation)
+        .nip_fi_virtual_grant_current(issuer, principal, *generation)
         .await
+}
+
+/// A virtual grant as `(issuer, principal, generation)`.
+type Grant = (String, [u8; 32], i64);
+
+/// An audio socket's admitted virtual grant, checked before each media frame
+/// it sends or receives, the audio twin of the root per-frame gate.
+#[derive(Clone)]
+pub(crate) struct AudioLiveGrant {
+    state: Arc<AppState>,
+    control: crate::state::CommunityConnectionControl,
+    grant: Grant,
+}
+
+impl AudioLiveGrant {
+    /// The gate for an authenticated audio socket; `None` for a JWT or Off
+    /// session, which this does not govern.
+    pub(crate) fn new(
+        state: &Arc<AppState>,
+        control: &crate::state::CommunityConnectionControl,
+    ) -> Option<Self> {
+        Some(Self {
+            state: Arc::clone(state),
+            control: control.clone(),
+            grant: control.virtual_grant()?,
+        })
+    }
+
+    /// Whether the next frame may pass. A withdrawn grant closes the socket
+    /// through the NIP-FI denial transition; a failed read drops the frame.
+    pub(crate) async fn admits(&self) -> bool {
+        match grant_current(&self.state, Some(&self.grant)).await {
+            Ok(true) => true,
+            Ok(false) => {
+                self.control.disconnect_nip_fi();
+                false
+            }
+            Err(error) => {
+                tracing::warn!(%error, "nip-fi virtual grant read failed");
+                false
+            }
+        }
+    }
+}
+
+/// Lets the frame through when `gate` is absent or admits it.
+pub(crate) async fn audio_frame_admitted(gate: Option<&AudioLiveGrant>) -> bool {
+    match gate {
+        Some(gate) => gate.admits().await,
+        None => true,
+    }
 }
 
 /// Close this pod's sockets admitted under `retired`, then tell peers to do
