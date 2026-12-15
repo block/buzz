@@ -130,9 +130,13 @@ impl PostgresStore {
         .rows_affected();
         let groups = sqlx::query(
             "DELETE FROM webhook_gateway_message_groups g
-             WHERE updated_at < $1 AND NOT EXISTS (
+             WHERE updated_at < $1
+               AND NOT EXISTS (
                  SELECT 1 FROM webhook_gateway_messages m
-                 WHERE m.group_id = g.id AND m.state = 'queued')",
+                 WHERE m.group_id = g.id AND m.state = 'queued')
+               AND NOT EXISTS (
+                 SELECT 1 FROM webhook_gateway_messages t
+                 WHERE t.thread_group_id = g.id AND t.state = 'queued')",
         )
         .bind(cutoff)
         .execute(&self.pool)

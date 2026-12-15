@@ -63,13 +63,17 @@ impl OutboxStore for PostgresStore {
                 .as_ref()
                 .filter(|_| state == DeliveryState::Queued)
             {
-                let live: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM webhook_gateway_message_groups WHERE id = $1)",
+                let live: Option<String> = sqlx::query_scalar(
+                    "UPDATE webhook_gateway_message_groups
+                     SET updated_at = GREATEST(updated_at, $2)
+                     WHERE id = $1
+                     RETURNING id",
                 )
                 .bind(thread)
-                .fetch_one(&mut *tx)
+                .bind(now)
+                .fetch_optional(&mut *tx)
                 .await?;
-                if !live {
+                if live.is_none() {
                     (state, content, error) =
                         (DeliveryState::Failed, "", Some(NO_THREAD_GROUP.to_owned()));
                 }
@@ -629,6 +633,85 @@ mod postgres_tests {
         .await
         .unwrap();
         assert_eq!(left, 0, "terminal messages reaped");
+
+        // A queued thread reply refreshes its group and keeps it through retention.
+        let at = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let stale = at - Duration::days(20);
+        sqlx::query(
+            "INSERT INTO webhook_gateway_message_groups (id, last_position, updated_at, root_event_id)
+             VALUES ('thread-g', 1, $1, $2)",
+        )
+        .bind(stale)
+        .bind("a".repeat(64))
+        .execute(store.pool())
+        .await
+        .unwrap();
+        store
+            .insert_delivery(NewDelivery {
+                integration_id,
+                secret_id,
+                delivery_id: "d-4".to_owned(),
+                event_type: "pull_request.opened".to_owned(),
+                body: br#"{"action":"opened"}"#.to_vec(),
+                received_at: at,
+            })
+            .await
+            .unwrap();
+        let claim = store
+            .claim_due(Utc::now(), Duration::seconds(60), 1)
+            .await
+            .unwrap()
+            .remove(0);
+        let reply = FanoutOutcome::Fanned {
+            messages: vec![crate::store::NewMessage {
+                group: None,
+                thread_group: Some("thread-g".into()),
+                mentions: vec![],
+                subscription_id: all,
+                channel_id: channel,
+                content: Ok("reply".into()),
+                data: None,
+            }],
+        };
+        store
+            .complete_fanout(integration_id, "d-4", claim.attempts, reply, at)
+            .await
+            .unwrap();
+        let group_updated = || async {
+            sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+                "SELECT max(updated_at) FROM webhook_gateway_message_groups WHERE id = 'thread-g'",
+            )
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+        };
+        assert_eq!(
+            group_updated().await,
+            Some(at),
+            "thread activity refreshes the group"
+        );
+        sqlx::query(
+            "UPDATE webhook_gateway_message_groups SET updated_at = $1 WHERE id = 'thread-g'",
+        )
+        .bind(stale)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        store.reap_expired(at, 14).await.unwrap();
+        assert_eq!(
+            group_updated().await,
+            Some(stale),
+            "a queued reply keeps its group"
+        );
+        let (state, _, _, _) = message_row(&store, &key("d-4", all)).await;
+        assert_eq!(state, "queued");
+        sqlx::query("DELETE FROM webhook_gateway_messages WHERE delivery_id = 'd-4'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        store.reap_expired(at, 14).await.unwrap();
+        assert_eq!(group_updated().await, None, "an idle group is reaped");
+
         crate::store::grouping_tests::exercise_grouped_delivery(store.clone()).await;
         let skipped =
             crate::store::grouping_tests::exercise_thread_replies(store.clone(), async || {
