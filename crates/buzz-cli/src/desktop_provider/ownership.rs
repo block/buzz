@@ -113,6 +113,12 @@ async fn platform_server_side_uid(server: u16, client: u16) -> Result<Option<u32
         .map_err(|_| ())?
 }
 
+/// No other platform has a way to prove the server side, so nothing is sent.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+async fn platform_server_side_uid(_: u16, _: u16) -> Result<Option<u32>, ()> {
+    Err(())
+}
+
 #[cfg(target_os = "macos")]
 mod darwin {
     use libc::{c_int, proc_fdinfo};
