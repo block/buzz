@@ -33,6 +33,12 @@ use super::{RelayProcess, VALID_RELAY_PRIVATE_KEY};
 
 const ALPHA: &str = "jwt-alpha.example.org";
 const BETA: &str = "jwt-beta.example.org";
+const MIXED: &str = "jwt-mixed.example.org";
+const OPERATOR: &str = "operator.example.org";
+const OPERATOR_PATH: &str = "/operator/communities/nip-fi-allowlist";
+const COMMUNITY_PATH: &str = "/api/nip-fi/allowlist";
+const ADD_KIND: u16 = 9037;
+const REMOVE_KIND: u16 = 9038;
 const CMD_AUD: &str = "https://jwt-cmd.example.org";
 const ISSUER: &str = "https://idp.example.org";
 const CMD_PRINCIPAL: &str = "disconnect-admin@idp.example.org";
@@ -276,6 +282,7 @@ struct LiveRelay {
     _process: RelayProcess,
     addr: String,
     http: reqwest::Client,
+    operator: Keys,
 }
 
 impl LiveRelay {
@@ -286,6 +293,9 @@ impl LiveRelay {
         let health = health_port.to_string();
         let metrics = reserve_port().to_string();
         let addr = format!("127.0.0.1:{}", reserve_port());
+        let operator = Keys::generate();
+        let operator_key = operator.public_key().to_hex();
+        let operator_origin = format!("http://{OPERATOR}");
         let env: Vec<(&str, &str)> = vec![
             ("BUZZ_RELAY_PRIVATE_KEY", VALID_RELAY_PRIVATE_KEY),
             ("BUZZ_BIND_ADDR", &addr),
@@ -294,6 +304,8 @@ impl LiveRelay {
             ("DATABASE_URL", &database_url),
             ("REDIS_URL", &redis_url),
             ("RELAY_URL", "ws://relay.example.org"),
+            ("RELAY_OPERATOR_API_ORIGIN", &operator_origin),
+            ("RELAY_OPERATOR_PUBKEYS", &operator_key),
             ("BUZZ_MULTI_COMMUNITY_RELAY", "true"),
             ("BUZZ_GIT_CONFORMANCE_PROBE", "false"),
             ("BUZZ_NIP_FI_MODE", "enforce"),
@@ -318,6 +330,7 @@ impl LiveRelay {
         Self {
             _process: process,
             addr,
+            operator,
             http: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(TIMEOUT)
@@ -326,9 +339,14 @@ impl LiveRelay {
         }
     }
 
-    async fn query(&self, host: &str, keys: &Keys, evidence: Option<&str>) -> (StatusCode, String) {
-        let body = json!([{"kinds": [0], "limit": 1}]).to_string();
-        let path = "/query";
+    async fn http_post(
+        &self,
+        host: &str,
+        keys: &Keys,
+        evidence: Option<&str>,
+        path: &str,
+        body: String,
+    ) -> (StatusCode, String) {
         let proof = EventBuilder::new(Kind::HttpAuth, "")
             .tags([
                 Tag::parse(["u", &format!("http://{host}{path}")]).unwrap(),
@@ -349,8 +367,72 @@ impl LiveRelay {
         if let Some(ev) = evidence {
             req = req.header(EVIDENCE_HEADER, ev);
         }
-        let resp = req.send().await.expect("HTTP query response");
+        let resp = req.send().await.expect("HTTP POST response");
         (resp.status(), resp.text().await.expect("HTTP body"))
+    }
+
+    async fn query(&self, host: &str, keys: &Keys, evidence: Option<&str>) -> (StatusCode, String) {
+        self.http_post(
+            host,
+            keys,
+            evidence,
+            "/query",
+            json!([{"kinds": [0], "limit": 1}]).to_string(),
+        )
+        .await
+    }
+
+    async fn set_allowlist_enabled(&self, community: &SeededCommunity, enabled: bool) {
+        let (status, body) = self
+            .http_post(
+                OPERATOR,
+                &self.operator,
+                None,
+                OPERATOR_PATH,
+                json!({
+                    "community_id": community.id.as_uuid(),
+                    "expected_host": community.host,
+                    "enabled": enabled,
+                })
+                .to_string(),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "operator toggle {}: {body}",
+            community.host
+        );
+    }
+
+    async fn edit_allowlist_key(&self, community: &SeededCommunity, kind: u16, target: &Keys) {
+        let event = EventBuilder::new(Kind::Custom(kind), "")
+            .tags([
+                Tag::public_key(target.public_key()),
+                Tag::parse(["aud", &format!("https://{}", community.host)]).unwrap(),
+            ])
+            .sign_with_keys(&community.owner)
+            .expect("sign allowlist edit event");
+        let (status, body) = self
+            .http_post(
+                community.host,
+                &community.owner,
+                None,
+                COMMUNITY_PATH,
+                serde_json::to_string(&event).expect("serialize allowlist edit"),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "community edit kind {kind} on {}: {body}",
+            community.host
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["accepted"],
+            true,
+            "{body}"
+        );
     }
 
     async fn disconnect(&self, cmd_jwt: &str, target: &Keys) -> (StatusCode, String) {
@@ -459,12 +541,18 @@ async fn assert_ws_closed_policy(socket: &mut Socket, label: &str) {
     );
 }
 
-async fn seed_community(host: &str) {
+struct SeededCommunity {
+    host: &'static str,
+    id: buzz_core::CommunityId,
+    owner: Keys,
+}
+
+async fn seed_community(host: &'static str) -> SeededCommunity {
     let database_url = std::env::var("DATABASE_URL").expect("isolated test database");
     let db = buzz_db::Db::from_pool(sqlx::PgPool::connect(&database_url).await.unwrap());
     let owner = Keys::generate();
     let relay_keys = Keys::parse(VALID_RELAY_PRIVATE_KEY).unwrap();
-    let _ = db
+    let result = db
         .create_community_with_owner_and_nip_fi_policy(
             buzz_db::Scope::Fleet,
             host,
@@ -476,13 +564,57 @@ async fn seed_community(host: &str) {
         )
         .await
         .expect("seed test community");
+    let buzz_db::CreateCommunityWithOwnerResult::Created(community) = result.outcome else {
+        panic!("fixture could not provision {host}");
+    };
+    SeededCommunity {
+        host,
+        id: community.id,
+        owner,
+    }
+}
+
+async fn assert_ws_fenced_after_virtual_removal(socket: &mut Socket, sub_id: &str, label: &str) {
+    // Either the removal close scan already closed the socket with Close(Policy),
+    // or a fresh REQ triggers the per-use virtual grant gate before closing.
+    let _ = tokio::time::timeout(
+        TIMEOUT,
+        socket.send(Message::text(
+            json!(["REQ", sub_id, {"kinds": [0], "limit": 1}]).to_string(),
+        )),
+    )
+    .await;
+    let outcome = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                Some(Ok(Message::Text(text))) => {
+                    let frame: Value = serde_json::from_str(&text).expect("WS JSON frame");
+                    assert!(
+                        !(frame[0] == "EOSE" && frame[1] == sub_id),
+                        "{label}: fenced virtual session must never serve EOSE after removal: {frame}"
+                    );
+                }
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("WS fenced close deadline");
+    assert!(
+        matches!(
+            outcome,
+            Some(Ok(Message::Close(Some(ref cf)))) if cf.code == CloseCode::Policy
+        ) || matches!(outcome, None | Some(Err(_))),
+        "{label}: expected fenced virtual session to close with Policy, got {outcome:?}"
+    );
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn external_jwt_baseline_admits_http_and_ws_and_enforces_isolation_pairing_and_disconnect() {
-    seed_community(ALPHA).await;
-    seed_community(BETA).await;
+    let _ = seed_community(ALPHA).await;
+    let _ = seed_community(BETA).await;
 
     let issuer = LocalJwksIssuer::start().await;
     let communities_env = json!([{
@@ -630,6 +762,169 @@ async fn external_jwt_baseline_admits_http_and_ws_and_enforces_isolation_pairing
         (StatusCode::FORBIDDEN, "authorization denied\n")
     );
     let (status, body) = relay.query(ALPHA, &agent, Some(&agent_bearer)).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::FORBIDDEN, "authorization denied\n")
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn virtual_grant_removal_fences_virtual_sessions_while_external_jwt_person_and_agent_sockets_survive(
+) {
+    let mixed = seed_community(MIXED).await;
+    let mixed_aud = format!("https://{MIXED}");
+
+    let issuer = LocalJwksIssuer::start().await;
+    let communities_env = json!([{
+        "canonical_uri": mixed_aud,
+        "authorized_issuers": [ISSUER],
+    }])
+    .to_string();
+    let relay = LiveRelay::start(&issuer.issuer_env_json(), &communities_env);
+    assert!(
+        issuer.fetches.load(Ordering::SeqCst) >= 1,
+        "relay must warm JWKS from the local loopback mesh server"
+    );
+
+    let principal = Keys::generate();
+    let agent = Keys::generate();
+
+    // 1. Operator enables virtual allowlist on MIXED and community owner grants `principal`.
+    relay.set_allowlist_enabled(&mixed, true).await;
+    relay.edit_allowlist_key(&mixed, ADD_KIND, &principal).await;
+
+    // 2. Open external JWT Person and Agent sockets (both reach EOSE).
+    let person_bearer = format!(
+        "Bearer {}",
+        issuer.mint_person_jwt(&mixed_aud, "mixed-person-1", &principal)
+    );
+    let agent_bearer = format!(
+        "Bearer {}",
+        issuer.mint_agent_jwt(&mixed_aud, "mixed-agent-1", &agent, &principal)
+    );
+
+    let (mut jwt_person_ws, reply) = relay
+        .ws_auth(MIXED, &principal, Some(&person_bearer))
+        .await
+        .expect("JWT Person WS upgrade");
+    assert_eq!(reply[2], true, "JWT Person WS AUTH: {reply}");
+    assert_ws_eose(&mut jwt_person_ws, "jwt-person-initial").await;
+
+    let (mut jwt_agent_ws, reply) = relay
+        .ws_auth(MIXED, &agent, Some(&agent_bearer))
+        .await
+        .expect("JWT Agent WS upgrade");
+    assert_eq!(reply[2], true, "JWT Agent WS AUTH: {reply}");
+    assert_ws_eose(&mut jwt_agent_ws, "jwt-agent-initial").await;
+
+    // 3. Open virtual self-Client and delegated-Agent sockets for the SAME principal (both reach EOSE).
+    let now_secs = Timestamp::now().as_secs();
+    let virtual_self_ev = buzz_auth::build_self_virtual_assertion_event(
+        &principal,
+        &mixed_aud,
+        now_secs,
+        now_secs + 180,
+    )
+    .expect("build virtual self event");
+    let virtual_self_header =
+        buzz_auth::encode_virtual_assertion_header(&virtual_self_ev).expect("encode self header");
+
+    let cond = buzz_auth::default_delegation_conditions(now_secs + 180);
+    let virtual_agent_ev = buzz_auth::build_delegated_virtual_assertion_event(
+        &agent,
+        &principal,
+        &mixed_aud,
+        now_secs,
+        now_secs + 180,
+        &cond,
+    )
+    .expect("build virtual delegated event");
+    let virtual_agent_header =
+        buzz_auth::encode_virtual_assertion_header(&virtual_agent_ev).expect("encode agent header");
+
+    let (mut virtual_client_ws, reply) = relay
+        .ws_auth(MIXED, &principal, Some(&virtual_self_header))
+        .await
+        .expect("virtual Client WS upgrade");
+    assert_eq!(reply[2], true, "virtual Client WS AUTH: {reply}");
+    assert_ws_eose(&mut virtual_client_ws, "virtual-client-initial").await;
+
+    let (mut virtual_agent_ws, reply) = relay
+        .ws_auth(MIXED, &agent, Some(&virtual_agent_header))
+        .await
+        .expect("virtual Agent WS upgrade");
+    assert_eq!(reply[2], true, "virtual Agent WS AUTH: {reply}");
+    assert_ws_eose(&mut virtual_agent_ws, "virtual-agent-initial").await;
+
+    // 4. Community owner removes `principal` from the virtual allowlist.
+    relay
+        .edit_allowlist_key(&mixed, REMOVE_KIND, &principal)
+        .await;
+
+    // 5. Both virtual sessions are fenced and subsequent virtual HTTP requests deny 403.
+    assert_ws_fenced_after_virtual_removal(
+        &mut virtual_client_ws,
+        "virtual-client-after-remove",
+        "virtual self-Client socket",
+    )
+    .await;
+    assert_ws_fenced_after_virtual_removal(
+        &mut virtual_agent_ws,
+        "virtual-agent-after-remove",
+        "virtual delegated-Agent socket",
+    )
+    .await;
+
+    let (status, body) = relay
+        .query(MIXED, &principal, Some(&virtual_self_header))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "removed virtual Client HTTP must deny: {body}"
+    );
+    let (status, body) = relay
+        .query(MIXED, &agent, Some(&virtual_agent_header))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "removed virtual Agent HTTP must deny: {body}"
+    );
+
+    // 6. Both external JWT sockets (Person and Agent) MUST survive virtual removal
+    //    and reach EOSE on fresh REQs, and external JWT HTTP queries MUST still succeed.
+    assert_ws_eose(&mut jwt_person_ws, "jwt-person-after-virtual-remove").await;
+    assert_ws_eose(&mut jwt_agent_ws, "jwt-agent-after-virtual-remove").await;
+
+    let (status, body) = relay.query(MIXED, &principal, Some(&person_bearer)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "JWT Person HTTP after virtual remove: {body}"
+    );
+    let (status, body) = relay.query(MIXED, &agent, Some(&agent_bearer)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "JWT Agent HTTP after virtual remove: {body}"
+    );
+
+    // 7. External issuer disconnect closes both JWT sockets and denies subsequent JWT HTTP reuse.
+    let cmd_jwt = issuer.mint_disconnect_jwt(&principal);
+    let (status, body) = relay.disconnect(&cmd_jwt, &principal).await;
+    assert_eq!(status, StatusCode::OK, "external JWT disconnect: {body}");
+
+    assert_ws_closed_policy(&mut jwt_person_ws, "external disconnect person WS").await;
+    assert_ws_closed_policy(&mut jwt_agent_ws, "external disconnect agent WS").await;
+
+    let (status, body) = relay.query(MIXED, &principal, Some(&person_bearer)).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::FORBIDDEN, "authorization denied\n")
+    );
+    let (status, body) = relay.query(MIXED, &agent, Some(&agent_bearer)).await;
     assert_eq!(
         (status, body.as_str()),
         (StatusCode::FORBIDDEN, "authorization denied\n")
