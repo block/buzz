@@ -339,6 +339,20 @@ fn owner_link_fences_self() -> Vec<FiStep> {
     ]
 }
 
+/// `fi-owner-link-owner`: P owns AGENT's session, then P itself gets an
+/// owner. The link ends P's own Client session; AGENT's session, whose
+/// principal is also P, is delegated and stays served.
+fn owner_link_spares_delegates() -> Vec<FiStep> {
+    trace![
+        policy(A, &[P]),
+        admit(client("s1", A), Allow),
+        admit(agent("s2", A), Allow),
+        owner_link(A, P, "owner-of-p"),
+        live("s1", 1_000, FiAccess::Allowed, Deny),
+        live("s2", 1_100, FiAccess::Allowed, Allow),
+    ]
+}
+
 fn selfagent(session: &'static str, community: &'static str) -> Adm {
     Adm {
         signer: AGENT,
@@ -1126,6 +1140,20 @@ fn verifier_success_without_a_terminal_admission_is_rejected() {
         ],
         "another community",
     );
+}
+
+#[test]
+fn an_owner_link_for_an_owner_spares_its_delegates() {
+    passes(
+        "nip_fi_owner_link_owner.jsonl",
+        &owner_link_spares_delegates(),
+        &[Expect::at("live", Allow, A), Expect::at("live", Deny, A)],
+    );
+    // P's own Client session served after P's owner link.
+    let mut served = owner_link_spares_delegates();
+    served.truncate(served.len() - 2);
+    served.push(live("s1", 1_000, FiAccess::Allowed, Allow));
+    fails_at("nip_fi_bad_owner_link_owner.jsonl", &served, "trust ended");
 }
 
 #[test]

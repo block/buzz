@@ -399,6 +399,8 @@ impl<'a> Seen<'a> {
 struct Session<'a> {
     community: &'a OpaqueId,
     principal: &'a ActorLabel,
+    /// Admitted on an owner's delegation, so `principal` is that owner.
+    delegated: bool,
     transport: FiTransport,
     deadline: u64,
     fenced: bool,
@@ -520,8 +522,11 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                     return Err(illegal(i, "owner link replaced a recorded owner".into()));
                 }
                 owners.insert((community, agent), owner);
+                // Only `agent`'s own Client sessions: a session another
+                // signer holds on `agent`'s delegation also has `agent` as
+                // its principal, and the link does not end it.
                 for s in sessions.values_mut() {
-                    if s.community == community && s.principal == agent {
+                    if s.community == community && s.principal == agent && !s.delegated {
                         s.fenced = true;
                     }
                 }
@@ -623,6 +628,7 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                     Session {
                         community,
                         principal,
+                        delegated: owner.is_some(),
                         transport: *transport,
                         deadline: *deadline,
                         fenced: false,
