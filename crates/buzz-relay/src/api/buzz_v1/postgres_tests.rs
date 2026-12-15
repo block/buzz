@@ -558,6 +558,17 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
     assert_eq!(persisted, 0, "denied intent must not persist");
 }
 
+/// The `buzz-v1-` names in a NIP-11 document's `supported_extensions`.
+fn buzz_v1_extensions(doc: &Value) -> Vec<&str> {
+    doc["supported_extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|name| name.starts_with("buzz-v1-"))
+        .collect()
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn accessory_discovery_is_host_bound_and_opt_in() {
@@ -570,18 +581,16 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
         .ensure_configured_community(Scope::Fleet, &host)
         .await
         .unwrap();
-    // The signal is listed only once its own flag is on.
-    for (enabled, signal) in [(false, false), (true, false), (true, true)] {
+    // The signal is listed only where `buzz_v1` is served, and only once its
+    // own flag is on. `(false, true)` cannot come from the environment (the
+    // flag is ignored while v1 is off); it pins that the listing sits inside
+    // the served block rather than trusting the flag alone.
+    for (enabled, signal) in [(false, false), (true, false), (true, true), (false, true)] {
         let mut state = (*fixture).clone();
         let config = Arc::make_mut(&mut state.config);
         config.buzz_v1_enabled = enabled;
         config.buzz_v1_read_state_signal_enabled = signal;
         config.buzz_v1_retention_seconds = 1234;
-        let features = if signal {
-            json!(["read_state_signal"])
-        } else {
-            json!([])
-        };
         let state = Arc::new(state);
         for known_host in [true, false] {
             let request_host = if known_host {
@@ -617,12 +626,25 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                     enabled && known_host,
                     "enabled={enabled} known_host={known_host} path={path}"
                 );
+                // A `buzz-v1-` extension names an addition to version 2, so it
+                // is listed only where `buzz_v1` is served. The read-state
+                // signal is the only one, and also needs its own flag.
+                assert_eq!(
+                    buzz_v1_extensions(&doc),
+                    if enabled && signal {
+                        vec!["buzz-v1-read-state-signal"]
+                    } else {
+                        Vec::new()
+                    },
+                    "enabled={enabled} signal={signal} path={path}"
+                );
                 if enabled && known_host {
                     // Exactly these fields: context and thread-cap limits are
-                    // gone. Features are added to version 2, never a new one.
+                    // gone. Additions to version 2 are named in
+                    // `supported_extensions`, not in this object.
                     assert_eq!(
                         doc["buzz_v1"],
-                        json!({"version":2,"features":features,"base_path":"/buzz/v1","retention_seconds":1234,
+                        json!({"version":2,"base_path":"/buzz/v1","retention_seconds":1234,
                             "max_rows":500,"max_intents":100,
                             "eligible_kinds":[9, 40002, 45001, 45003]})
                     );

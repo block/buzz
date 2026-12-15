@@ -53,7 +53,14 @@ fn live_message_body(
     match scenario.corpus.mode {
         CorpusMode::Legacy => format!("{TIMED_PREFIX}{ts} {me}"),
         CorpusMode::Zipf => {
-            let text = corpus::generate_message(&scenario.run_id, salt, seq, author);
+            let text = corpus::generate_message_sized(
+                &scenario.run_id,
+                salt,
+                seq,
+                author,
+                scenario.corpus.avg_bytes,
+                scenario.corpus.agent_share,
+            );
             format!("{TIMED_PREFIX}{ts} {text}")
         }
     }
@@ -190,6 +197,9 @@ async fn run_with(
     let connect_gap = Duration::from_secs_f64(1.0 / pop.connect_rate_per_sec);
 
     let mut tasks = Vec::new();
+    if shard.index == 0 && scenario.search.visibility.probes_per_minute > 0.0 {
+        tasks.push(tokio::spawn(super::visibility::probe_loop(shared.clone())));
+    }
     let (mut humans, mut agents, mut authors) = (0usize, 0usize, 0usize);
     let mut steps = Vec::new();
     let mut aborted = false;
@@ -255,11 +265,7 @@ async fn run_with(
         let reason = if lost > 0 {
             Some(format!("{lost} clients exited unexpectedly"))
         } else {
-            abort_reason(
-                &summaries,
-                scenario.abort.max_error_rate,
-                scenario.abort.max_p99_ms,
-            )
+            abort_reason(&summaries, &scenario.abort)
         };
         let report = json!({
             "step": n,
@@ -298,11 +304,7 @@ async fn run_with(
     // operations, so on its own it would fail healthy runs on p99.
     let closing = stats.snapshot();
     let closed = closing.since(&reported);
-    let shutdown_reason = abort_reason(
-        &closing.since(&last_window),
-        shared.scenario.abort.max_error_rate,
-        shared.scenario.abort.max_p99_ms,
-    );
+    let shutdown_reason = abort_reason(&closing.since(&last_window), &shared.scenario.abort);
     let report = json!({
         "run_id": shared.scenario.run_id,
         "steps": steps,
@@ -523,6 +525,13 @@ async fn publish(
     let pending = stats.begin(op);
     match conn.send_event(event).await {
         Ok(ok) if ok.accepted => pending.ok(),
+        Ok(ok)
+            if op == Op::PublishReaction
+                && (ok.message.contains("reaction already exists")
+                    || ok.message.contains("reaction target event not found")) =>
+        {
+            pending.ok()
+        }
         Ok(ok) => pending.err(&ok.message),
         Err(WsClientError::Timeout) => {
             pending.err("OK timeout");
@@ -1018,7 +1027,7 @@ impl Activity {
                 let event = EventBuilder::new(kind(KIND_REACTION), "+")
                     .tags([tag(["h", &target.channel]), tag(["e", &target.id])])
                     .sign_with_keys(keys);
-                answered = send(&shared.stats, conn, Op::PublishMessage, event).await?;
+                answered = send(&shared.stats, conn, Op::PublishReaction, event).await?;
             }
         } else if self.next_edit.is_some_and(|t| t <= now) {
             self.next_edit = rng.after(profile.edits_per_hour);
@@ -1032,11 +1041,13 @@ impl Activity {
                 ) ^ 0xED17;
                 let body = match shared.scenario.corpus.mode {
                     CorpusMode::Legacy => format!("lg-edit {seq}"),
-                    CorpusMode::Zipf => corpus::generate_message(
+                    CorpusMode::Zipf => corpus::generate_message_sized(
                         &shared.scenario.run_id,
                         salt,
                         seq,
                         AuthorKind::Human,
+                        shared.scenario.corpus.avg_bytes,
+                        shared.scenario.corpus.agent_share,
                     ),
                 };
                 let event = EventBuilder::new(kind(KIND_STREAM_MESSAGE_EDIT), body)
@@ -1569,6 +1580,8 @@ async fn agent(shared: Arc<Shared>, global: usize) {
     };
     let mut next_query = rng.after(query_per_hour);
     let mut next_post = rng.after(profile.events_per_hour);
+    let mut next_edit = rng.after(profile.edits_per_hour);
+    let mut next_delete = rng.after(profile.deletes_per_hour);
     let mut next_frame = rng.after(profile.observer_frames_per_hour);
     let mut next_turn = rng.after(profile.turn.per_hour);
     // A turn outlives a dropped socket, as a harness keeps working while it
@@ -1576,6 +1589,7 @@ async fn agent(shared: Arc<Shared>, global: usize) {
     let mut turn: Option<Turn> = None;
     let mut busy: Busy<'_> = None;
     let mut agent_msg_seq: u64 = 0;
+    let mut last_agent_sent: Option<(String, String)> = None;
 
     while let Some(mut conn) = connect(
         &shared,
@@ -1629,6 +1643,8 @@ async fn agent(shared: Arc<Shared>, global: usize) {
                 turn.as_ref().map_or(if_idle(next_turn), |t| t.due(idle)),
                 if_idle(next_query),
                 if_idle(next_post),
+                if_idle(next_edit),
+                if_idle(next_delete),
                 unacked.deadline(),
             ]
             .into_iter()
@@ -1733,7 +1749,7 @@ async fn agent(shared: Arc<Shared>, global: usize) {
                 Ok(())
             } else if idle && next_post.is_some_and(|t| t <= now) {
                 next_post = rng.after(profile.events_per_hour);
-                let channel = &channels[rng.below(channels.len())];
+                let channel = channels[rng.below(channels.len())].clone();
                 let seq = agent_msg_seq;
                 agent_msg_seq = agent_msg_seq.wrapping_add(1);
                 let salt = u64::from_le_bytes(
@@ -1743,12 +1759,59 @@ async fn agent(shared: Arc<Shared>, global: usize) {
                 ) ^ 0xA6E7;
                 let content =
                     live_message_body(&shared.scenario, AuthorKind::Agent, &me, salt, seq);
-                let event = EventBuilder::new(kind(KIND_STREAM_MESSAGE), content)
-                    .tags([tag(["h", channel])]);
-                busy = Some(Box::pin(async move {
-                    submit(sh, community, k, a, event, Op::HttpEvents).await;
-                    Outcome::Done
-                }));
+                match EventBuilder::new(kind(KIND_STREAM_MESSAGE), content)
+                    .tags([tag(["h", &channel])])
+                    .sign_with_keys(&keys)
+                {
+                    Ok(ev) => {
+                        last_agent_sent = Some((channel, ev.id.to_hex()));
+                        busy = Some(Box::pin(async move {
+                            submit_signed(sh, community, k, a, ev, Op::HttpEvents).await;
+                            Outcome::Done
+                        }));
+                    }
+                    Err(e) => shared.stats.err(Op::HttpEvents, &format!("sign: {e}")),
+                }
+                Ok(())
+            } else if idle && next_edit.is_some_and(|t| t <= now) {
+                next_edit = rng.after(profile.edits_per_hour);
+                if let Some((ref channel, ref target_id)) = last_agent_sent {
+                    let seq = agent_msg_seq;
+                    agent_msg_seq = agent_msg_seq.wrapping_add(1);
+                    let salt = u64::from_le_bytes(
+                        keys.public_key().to_bytes()[..8]
+                            .try_into()
+                            .unwrap_or([0; 8]),
+                    ) ^ 0xA6ED;
+                    let body = match shared.scenario.corpus.mode {
+                        CorpusMode::Legacy => format!("lg-agent-edit {seq}"),
+                        CorpusMode::Zipf => corpus::generate_message_sized(
+                            &shared.scenario.run_id,
+                            salt,
+                            seq,
+                            AuthorKind::Agent,
+                            shared.scenario.corpus.avg_bytes,
+                            shared.scenario.corpus.agent_share,
+                        ),
+                    };
+                    let event = EventBuilder::new(kind(KIND_STREAM_MESSAGE_EDIT), body)
+                        .tags([tag(["h", channel]), tag(["e", target_id])]);
+                    busy = Some(Box::pin(async move {
+                        submit(sh, community, k, a, event, Op::PublishEdit).await;
+                        Outcome::Done
+                    }));
+                }
+                Ok(())
+            } else if idle && next_delete.is_some_and(|t| t <= now) {
+                next_delete = rng.after(profile.deletes_per_hour);
+                if let Some((channel, target_id)) = last_agent_sent.take() {
+                    let event = EventBuilder::new(kind(KIND_DELETION), "")
+                        .tags([tag(["h", &channel]), tag(["e", &target_id])]);
+                    busy = Some(Box::pin(async move {
+                        submit(sh, community, k, a, event, Op::PublishDelete).await;
+                        Outcome::Done
+                    }));
+                }
                 Ok(())
             } else if next_frame.is_some_and(|t| t <= now) {
                 next_frame = rng.after(profile.observer_frames_per_hour);
@@ -2013,6 +2076,20 @@ async fn submit(
         Ok(event) => event,
         Err(e) => return shared.stats.err(op, &format!("sign: {e}")),
     };
+    submit_signed(shared, community, keys, auth, event, op).await;
+}
+
+async fn submit_signed(
+    shared: &Shared,
+    community: &Community,
+    keys: &Keys,
+    auth: &Tag,
+    event: Event,
+    op: Op,
+) {
+    if stopped(shared) {
+        return;
+    }
     let pending = shared.stats.begin(op);
     match shared.net.submit(keys, community, &event, Some(auth)).await {
         Ok(()) => pending.ok(),
@@ -2343,7 +2420,8 @@ hold_secs = 1
             .unwrap()
             .1;
         assert_eq!((sub.count, sub.errors), (1, 1));
-        let reason = abort_reason(&summary, 0.05, 5_000.0).expect("rejected subscriptions abort");
+        let reason = abort_reason(&summary, &crate::loadgen::scenario::Abort::default())
+            .expect("rejected subscriptions abort");
         assert!(reason.starts_with("subscribe_eose"), "{reason}");
     }
 
@@ -2516,7 +2594,8 @@ hold_secs = 1
         let publish = closed.iter().find(|(op, _)| *op == Op::PublishEphemeral);
         let publish = publish.unwrap().1;
         assert_eq!((publish.errors, publish.pending), (1, 0));
-        let reason = abort_reason(&closed, 0.05, 5_000.0).expect("the straggler fails the run");
+        let reason = abort_reason(&closed, &crate::loadgen::scenario::Abort::default())
+            .expect("the straggler fails the run");
         assert!(reason.starts_with("publish_ephemeral_ok"), "{reason}");
     }
 

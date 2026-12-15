@@ -30,8 +30,8 @@ use opensearch::GetParts;
 use uuid::Uuid;
 
 use opensearch_support::{
-    channel, channel_message, delete, document_of, find, message, message_at, next_version,
-    opensearch_url, raw_client, raw_exists, search, sync_db, unsupported_version, BackendFlag,
+    channel, channel_message, delete, document_of, find, fixed_backend, message, message_at,
+    next_version, opensearch_url, raw_client, raw_exists, search, sync_db, unsupported_version,
     Create, Proxy,
 };
 
@@ -250,7 +250,7 @@ async fn bluegreen_lifecycle(active_version: i32) {
     let svc = SearchService::with_opensearch_switch(
         buzz_db::SearchStore::from_pool(db.pool().clone()),
         base.clone(),
-        std::sync::Arc::new(BackendFlag(2)),
+        fixed_backend(buzz_search::BackendSetting::OpenSearch),
     )
     .with_index_registry(db.search_index_store());
     assert_eq!(

@@ -16,31 +16,17 @@ pub const BASE_PATH: &str = "/buzz/v1";
 
 /// The contract version discovery advertises. It stays 2: an addition never
 /// changes what version 2 defines, so a client built for 2 keeps working
-/// against every later relay (`docs/buzz-v1-activity.md`, Compatibility).
+/// against every later relay (`docs/buzz-v1-activity.md`, Compatibility). An
+/// addition is named in NIP-11 `supported_extensions` as `buzz-v1-<name>`,
+/// pushed inside the `buzz_v1_enabled` block of `nip11_document`, where the
+/// `buzz_v1` descriptor is set.
 pub const VERSION: u32 = 2;
 
-/// Additions to version 2 this relay serves, by name, as discovery lists
-/// them. A client sends a new intent type or parameter only when its name is
-/// here, and ignores names it does not know. Add a name with the addition.
-///
-/// `read_state_signal`: a committed write sends the person's own connections
-/// a kind-24260 event (`docs/buzz-v1-activity.md`, Read-state signal). Listed
-/// only when `BUZZ_V1_READ_STATE_SIGNAL_ENABLED` is set; see
-/// [`advertised_features`].
-pub const FEATURES: &[&str] = &[READ_STATE_SIGNAL];
-
-/// The name of the read-state signal feature.
-const READ_STATE_SIGNAL: &str = "read_state_signal";
-
-/// The names discovery lists on this relay: `FEATURES` less the ones an
-/// operator has not turned on yet.
-pub fn advertised_features(config: &crate::config::Config) -> Vec<String> {
-    FEATURES
-        .iter()
-        .filter(|name| **name != READ_STATE_SIGNAL || config.buzz_v1_read_state_signal_enabled)
-        .map(|name| (*name).to_owned())
-        .collect()
-}
+/// The `supported_extensions` name of the read-state signal, an addition to
+/// version 2 (`docs/buzz-v1-activity.md`, Read-state signal). Discovery lists it
+/// only where `buzz_v1` is served and only when
+/// `BUZZ_V1_READ_STATE_SIGNAL_ENABLED` is set.
+pub const READ_STATE_SIGNAL_EXTENSION: &str = "buzz-v1-read-state-signal";
 
 /// Narrow versioned router; unknown accessory paths never return SPA HTML.
 pub fn router(state: Arc<AppState>) -> Router {

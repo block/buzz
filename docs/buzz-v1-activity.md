@@ -12,20 +12,19 @@ On a known community host, NIP-11 (`GET /` with `Accept:
 application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 
 ```json
-{"buzz_v1":{"version":2,"features":["read_state_signal"],"base_path":"/buzz/v1",
-"retention_seconds":2592000,"max_rows":500,"max_intents":100,
-"eligible_kinds":[9,40002,45001,45003]}}
+{"buzz_v1":{"version":2,"base_path":"/buzz/v1","retention_seconds":2592000,
+"max_rows":500,"max_intents":100,"eligible_kinds":[9,40002,45001,45003]}}
 ```
 
 Version 2 is the contract below, and it stays 2: the relay adds to it and
 never changes or removes what it defines, so a client built for version 2
-keeps working against every later relay. `features` names the additions this
-relay serves (see [Compatibility](#compatibility)): today
-[`read_state_signal`](#read-state-signal), once the operator has turned it on
-([Rollout](#read-state-signal-rollout)). Version
-1 (`/me/sidebar`) was never used by a released client and is gone; a client
-that finds a version other than 2 shows no read state. Use the requesting
-origin plus this relative prefix. Discovery is a configured
+keeps working against every later relay. The relay names each addition in
+NIP-11 `supported_extensions` (see [Compatibility](#compatibility)), today
+[`buzz-v1-read-state-signal`](#read-state-signal), once the operator has turned
+it on ([Rollout](#read-state-signal-rollout)). Version 1
+(`/me/sidebar`) was never used by a released client and is gone; a client that
+finds a version other than 2 shows no read state. Use the requesting origin
+plus this relative prefix. Discovery is a configured
 capability, not a promise that the next request cannot fail. Unknown hosts and
 disabled deployments omit it, and a disabled deployment does not mount
 `/buzz/v1` at all. Absence means read state is unavailable, not that everything
@@ -225,7 +224,8 @@ sooner when they subscribe to the read-state signal.
 
 ### Read-state signal
 
-Feature `read_state_signal`, listed only when the operator has turned it on
+Extension `buzz-v1-read-state-signal`, listed in NIP-11 `supported_extensions`
+only where `buzz_v1` is served and only when the operator has turned it on
 ([Rollout](#read-state-signal-rollout)). After a `POST /me/read-state` in
 which at least one intent is `applied`, the relay sends one ephemeral event, signed by the
 relay's own key, to every connection of that person that asked for it, on
@@ -276,9 +276,9 @@ and the second is off by default:
 
 1. Deploy this release to every relay with the setting off. Nothing is sent
    or listed yet.
-2. Set `BUZZ_V1_READ_STATE_SIGNAL_ENABLED=true` on the relays. Discovery
-   lists the feature on a node once its own setting is on, and a client that
-   sees the feature subscribes.
+2. Set `BUZZ_V1_READ_STATE_SIGNAL_ENABLED=true` on the relays. A node
+   lists `buzz-v1-read-state-signal` in `supported_extensions` once its own
+   setting is on, and a client that sees it subscribes.
 3. To roll back to an earlier release, unset the setting on every relay first
    and wait for the rolling restart to finish, then roll back. A signal is
    never stored, so none outlives the change.
@@ -303,7 +303,7 @@ again.
   that stayed connected: read on your phone, come back to your desktop, and it
   catches up in one small read. A window on screen that has not gained focus
   catches up only at its next focus or reconnect.
-- **When discovery lists `read_state_signal`, subscribe to it** on each
+- **When `supported_extensions` lists `buzz-v1-read-state-signal`, subscribe to it** on each
   connection and read `since` when it arrives (see
   [Read-state signal](#read-state-signal)), so an open device catches up
   without waiting for focus. If the mention feed is open, read its first page
@@ -666,22 +666,23 @@ time.
 
 ## Compatibility
 
-Clients must ignore unknown response fields, unknown row kinds and unknown
-`features` names. Requests are strict: unknown parameters and intent types are
-rejected, so send a new one only when the relay lists its feature in
-`features`. A relay built before `features` existed sends none, which means
-the same as an empty list. A client that does not know a feature keeps using
-version 2 as it is. A new WebSocket event is a feature too, sent only to a
-connection that asked for it: the [read-state signal](#read-state-signal)
-reaches only the person's own connections, through a REQ that names their
-pubkey in `#p`.
+Clients must ignore unknown response fields and unknown row kinds. Requests
+are strict: unknown parameters and intent types are rejected, so send a new
+one only when the relay lists its name in NIP-11 `supported_extensions`, and
+ignore names you do not know. A name is `buzz-v1-<name>` and is listed only
+where `buzz_v1` itself is served. A relay that lacks a name does not have the
+addition, so a client that does not know one keeps using version 2 as it is.
+A new WebSocket event gets a name in `supported_extensions` and its own section
+here, which defines how a connection opts in: the
+[read-state signal](#read-state-signal) reaches only the person's own
+connections, through a REQ that names their pubkey in `#p`.
 
 The relay keeps `version` at 2 and keeps every version-2 request and response
 working. A new request parameter, intent type or WebSocket frame gets a name
-in `features`, its section here, and code that serves it. A new response
-field or row kind needs no name, since clients ignore what they don't know.
-No addition changes what a version-2 request does. A change that cannot keep
-version 2 working is not made under this path: it needs a new base path,
+in `supported_extensions`, its section here, and code that serves it. A new
+response field or row kind needs no name, since clients ignore what they don't
+know. No addition changes what a version-2 request does. A change that cannot
+keep version 2 working is not made under this path: it needs a new base path,
 served alongside this one until clients that know only version 2 are gone.
 Phone builds stay installed for weeks, so a relay that blanked them for a new
 version would break read state for everyone who has not updated.
