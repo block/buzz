@@ -1396,6 +1396,8 @@ pub struct LockedGroupStateSnapshot {
     pub members: Vec<MemberRecord>,
     /// `created_at` of the coordinate's live event, if it has one.
     pub latest_created_at: Option<u64>,
+    /// The tags of the coordinate's live event, if it has one.
+    pub latest_tags: Option<Vec<Vec<String>>>,
     kind: i32,
     relay_pubkey: Vec<u8>,
     tx: crate::CommunityTx,
@@ -1488,8 +1490,8 @@ pub async fn lock_group_state_snapshot(
     } else {
         Vec::new()
     };
-    let latest_created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT created_at FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
+    let latest: Option<(DateTime<Utc>, String)> = sqlx::query_as(
+        "SELECT created_at, tags::text FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
          AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
     )
     .bind(community_id.as_uuid())
@@ -1501,7 +1503,15 @@ pub async fn lock_group_state_snapshot(
     Ok(LockedGroupStateSnapshot {
         channel,
         members,
-        latest_created_at: latest_created_at.map(|created_at| created_at.timestamp() as u64),
+        latest_created_at: latest
+            .as_ref()
+            .map(|(created_at, _)| created_at.timestamp() as u64),
+        latest_tags: latest
+            .map(|(_, tags)| {
+                serde_json::from_str::<Vec<Vec<String>>>(&tags)
+                    .map_err(|e| DbError::InvalidData(format!("stored tags are not tags: {e}")))
+            })
+            .transpose()?,
         kind,
         relay_pubkey: relay_pubkey.to_vec(),
         tx,

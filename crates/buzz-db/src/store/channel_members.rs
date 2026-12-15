@@ -1808,6 +1808,42 @@ pub async fn membership_removal_fence(
     Ok(MembershipRemovalFence { still_removed, tx })
 }
 
+/// [`membership_removal_fence`] for a key that must still be an active member
+/// at `role`: the fence for the destructive effects of a role change (a
+/// demotion to writer or guest), held under the same advisory lock as
+/// [`add_member`]. The guard's `still_removed` is `true` while the key still
+/// holds `role` and nothing has changed it since the caller read it.
+pub async fn membership_role_fence(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    pubkey: &[u8],
+    role: &str,
+) -> Result<MembershipRemovalFence> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
+    let holds: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM channel_members \
+         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 \
+           AND removed_at IS NULL AND role::text = $4)",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(pubkey)
+    .bind(role)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(MembershipRemovalFence {
+        still_removed: holds,
+        tx,
+    })
+}
+
 /// Return which of the given (channel, pubkey) combinations are active
 /// memberships, restricted to non-deleted channels — one statement for any
 /// batch size (T2b). Semantics per pair match [`is_member`].
@@ -3295,6 +3331,21 @@ impl Db {
         membership_removal_fence(&self.pool, community_id, channel_id, pubkey).await
     }
 
+    /// [`membership_role_fence`]: the fence for the effects of a role change,
+    /// whose `still_removed` is whether the key still holds `role`.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "membership_role_fence", system = "postgresql")]
+    pub async fn membership_role_fence(
+        &self,
+        scope: Scope,
+        pubkey: &[u8],
+        role: &str,
+    ) -> Result<MembershipRemovalFence> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        membership_role_fence(&self.pool, community_id, channel_id, pubkey, role).await
+    }
+
     /// Return the active (channel, pubkey) membership pairs among the given
     /// sets, in one statement.
     ///
@@ -3705,6 +3756,65 @@ mod postgres_tests {
         let released = std::time::Instant::now();
         drop(held);
         assert!(read.await.unwrap().read_at >= released);
+    }
+
+    /// `membership_role_fence` takes the channel's membership advisory lock,
+    /// the one every add and removal takes, so a second fence (or a write) waits
+    /// until the first is dropped, and reports whether the key still holds the
+    /// role the caller read: `true` for the role it has, `false` for another
+    /// role and for a removed key.
+    /// Mutation: drop `acquire_channel_membership_lock` from the fence → the
+    /// second fence does not wait → RED; compare no role → the mismatch → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_role_fence_holds_the_lock_and_reports_the_role() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let (member, removed) = (random_pubkey(), random_pubkey());
+        let channel = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO channels (community_id, id, name, channel_type, visibility, created_by) \
+             VALUES ($1, $2, $2::text, 'stream', 'open', $3)",
+        )
+        .bind(community.as_uuid())
+        .bind(channel)
+        .bind(&member)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (key, removed_at) in [(&member, false), (&removed, true)] {
+            sqlx::query(
+                "INSERT INTO channel_members (community_id, channel_id, pubkey, role, removed_at) \
+                 VALUES ($1, $2, $3, 'member', CASE WHEN $4 THEN NOW() END)",
+            )
+            .bind(community.as_uuid())
+            .bind(channel)
+            .bind(key)
+            .bind(removed_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let first = membership_role_fence(&pool, community, channel, &member, "member")
+            .await
+            .unwrap();
+        assert!(first.still_removed, "the key holds the role it was read at");
+        let second = tokio::spawn({
+            let pool = pool.clone();
+            let member = member.clone();
+            async move { membership_role_fence(&pool, community, channel, &member, "writer").await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(!second.is_finished(), "the second fence waits for the lock");
+        drop(first);
+        let second = second.await.unwrap().unwrap();
+        assert!(!second.still_removed, "the key is not a writer");
+        drop(second);
+        let gone = membership_role_fence(&pool, community, channel, &removed, "member")
+            .await
+            .unwrap();
+        assert!(!gone.still_removed, "a removed key holds no role");
     }
 
     fn random_pubkey() -> Vec<u8> {
