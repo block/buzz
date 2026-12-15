@@ -9,7 +9,7 @@
 //!
 //! Each trace action is one of those decisions, or a change to what is
 //! trusted. The checker keeps its own trust state, built only from
-//! [`FiAction::Enable`], [`FiAction::Disable`] and allowed
+//! allowed [`FiAction::Enable`], [`FiAction::Disable`],
 //! [`FiAction::Grant`] and [`FiAction::Remove`] steps, and judges every
 //! allow against it, never against what the deciding process believed.
 //! That is what makes a stale pod visible: a pod still serving a removed
@@ -38,7 +38,8 @@
 //! ([`FiAction::Grant`], [`FiAction::Remove`]) while it is on. An allowed
 //! decision needs both: enabled, and the principal listed. An allowed list
 //! edit needs the editor to be the community's owner or admin and the
-//! allowlist to be on (`AuthoritySeparated`); operator status confers no
+//! allowlist to be on, and consumes its signed command once; an allowed
+//! switch needs deployment operator authentication (`AuthoritySeparated`); operator status confers no
 //! role, so operator-configured keys fail replay. Refused edits change
 //! nothing and, like every denial, are covered by scenario [`Expect`]s.
 //!
@@ -150,17 +151,26 @@ pub enum FiUse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FiAction {
-    /// The operator switched the community's allowlist on. Every community
-    /// starts off with an empty list.
+    /// A request to switch the community's allowlist on. Every community
+    /// starts off with an empty list. Only deployment operator
+    /// authentication may switch; a roster role confers nothing here.
     Enable {
         /// The community's canonical URI, opaque.
         community: OpaqueId,
+        /// The request carried deployment operator authentication.
+        operator: bool,
+        /// The decision.
+        verdict: FiVerdict,
     },
-    /// The operator switched it off: every admission in the community and
-    /// the work it queued is fenced, on every pod. Entries are kept.
+    /// A request to switch it off. `allow` fences every admission in the
+    /// community and the work it queued, on every pod. Entries are kept.
     Disable {
         /// The community, opaque.
         community: OpaqueId,
+        /// The request carried deployment operator authentication.
+        operator: bool,
+        /// The decision.
+        verdict: FiVerdict,
     },
     /// A request to add a key to the community's list. `allow` commits it
     /// to the shared store; `deny` changes nothing. Adding a key back after
@@ -172,6 +182,9 @@ pub enum FiAction {
         principal: ActorLabel,
         /// The editor's roster role in `community`.
         role: FiRole,
+        /// The signed command's event id, opaque. An allowed edit consumes
+        /// it; a second allowed edit on the same command is a replay.
+        command: OpaqueId,
         /// The decision.
         verdict: FiVerdict,
     },
@@ -186,6 +199,8 @@ pub enum FiAction {
         principal: ActorLabel,
         /// The editor's roster role in `community`.
         role: FiRole,
+        /// The signed command's event id, opaque.
+        command: OpaqueId,
         /// The decision.
         verdict: FiVerdict,
     },
@@ -352,6 +367,8 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
     }
     let mut enabled: BTreeSet<&OpaqueId> = BTreeSet::new();
     let mut lists: BTreeMap<&OpaqueId, BTreeSet<&ActorLabel>> = BTreeMap::new();
+    // (community, command) pairs an allowed edit consumed.
+    let mut consumed: BTreeSet<(&OpaqueId, &OpaqueId)> = BTreeSet::new();
     let mut sessions: BTreeMap<&OpaqueId, Session<'_>> = BTreeMap::new();
     // work -> the session that enqueued it.
     let mut work: BTreeMap<&OpaqueId, &OpaqueId> = BTreeMap::new();
@@ -373,23 +390,40 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
         }
         let kind = step.action.kind();
         match &step.action {
-            FiAction::Enable { community } => {
+            FiAction::Enable {
+                community,
+                operator,
+                verdict,
+            } => {
+                seen.insert((kind, Some(*verdict), community));
+                if *verdict == FiVerdict::Deny {
+                    continue;
+                }
+                may_switch(i, kind, *operator)?;
                 enabled.insert(community);
-                seen.insert((kind, None, community));
             }
-            FiAction::Disable { community } => {
+            FiAction::Disable {
+                community,
+                operator,
+                verdict,
+            } => {
+                seen.insert((kind, Some(*verdict), community));
+                if *verdict == FiVerdict::Deny {
+                    continue;
+                }
+                may_switch(i, kind, *operator)?;
                 enabled.remove(community);
                 for s in sessions.values_mut() {
                     if s.community == community {
                         s.fenced = true;
                     }
                 }
-                seen.insert((kind, None, community));
             }
             FiAction::Grant {
                 community,
                 principal,
                 role,
+                command,
                 verdict,
             } => {
                 seen.insert((kind, Some(*verdict), community));
@@ -397,12 +431,19 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                     continue;
                 }
                 may_edit(i, kind, *role, enabled.contains(community))?;
+                if !consumed.insert((community, command)) {
+                    return Err(illegal(
+                        i,
+                        format!("AuthoritySeparated: {kind} applied a consumed command"),
+                    ));
+                }
                 lists.entry(community).or_default().insert(principal);
             }
             FiAction::Remove {
                 community,
                 principal,
                 role,
+                command,
                 verdict,
             } => {
                 seen.insert((kind, Some(*verdict), community));
@@ -410,6 +451,12 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                     continue;
                 }
                 may_edit(i, kind, *role, enabled.contains(community))?;
+                if !consumed.insert((community, command)) {
+                    return Err(illegal(
+                        i,
+                        format!("AuthoritySeparated: {kind} applied a consumed command"),
+                    ));
+                }
                 if let Some(keys) = lists.get_mut(community) {
                     keys.remove(principal);
                 }
@@ -640,6 +687,18 @@ fn trusted(i: usize, kind: &str, inv: &str, s: &Session<'_>) -> Result<(), Trans
             step_index: i,
             detail: format!("{inv}: {kind} allowed on an admission whose trust ended"),
         });
+    }
+    Ok(())
+}
+
+/// `AuthoritySeparated`: only deployment operator authentication switches a
+/// community's allowlist; a roster owner cannot.
+fn may_switch(i: usize, kind: &str, operator: bool) -> Result<(), TransitionError> {
+    if !operator {
+        return Err(illegal(
+            i,
+            format!("AuthoritySeparated: {kind} allowed without operator authentication"),
+        ));
     }
     Ok(())
 }

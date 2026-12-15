@@ -56,20 +56,54 @@ macro_rules! trace {
     ($($e:expr),* $(,)?) => {{
         let mut v: Vec<FiStep> = Vec::new();
         $(v.extend(Steps::steps($e));)*
-        v
+        number(v)
     }};
 }
 
-fn enable(community: &str) -> FiStep {
-    FiStep::new(FiAction::Enable {
-        community: id(community),
+fn switch(on: bool, community: &str, operator: bool, verdict: FiVerdict) -> FiStep {
+    let community = id(community);
+    FiStep::new(if on {
+        FiAction::Enable {
+            community,
+            operator,
+            verdict,
+        }
+    } else {
+        FiAction::Disable {
+            community,
+            operator,
+            verdict,
+        }
     })
 }
 
+fn enable(community: &str) -> FiStep {
+    switch(true, community, true, Allow)
+}
+
 fn disable(community: &str) -> FiStep {
-    FiStep::new(FiAction::Disable {
-        community: id(community),
-    })
+    switch(false, community, true, Allow)
+}
+
+/// An edit's command id before [`trace!`] numbers it.
+fn command() -> OpaqueId {
+    id("")
+}
+
+/// Give every edit still carrying a placeholder command id its own id, in
+/// trace order, so honest traces never reuse one and fixtures stay stable.
+fn number(mut v: Vec<FiStep>) -> Vec<FiStep> {
+    let mut n = 0;
+    for step in &mut v {
+        if let FiAction::Grant { command, .. } | FiAction::Remove { command, .. } = &mut step.action
+        {
+            if command.0.is_empty() {
+                n += 1;
+                *command = id(&format!("cmd-{n}"));
+            }
+        }
+    }
+    v
 }
 
 fn grant_by(community: &str, principal: &str, role: FiRole, verdict: FiVerdict) -> FiStep {
@@ -77,6 +111,7 @@ fn grant_by(community: &str, principal: &str, role: FiRole, verdict: FiVerdict) 
         community: id(community),
         principal: key(principal),
         role,
+        command: command(),
         verdict,
     })
 }
@@ -86,6 +121,7 @@ fn remove_by(community: &str, role: FiRole, verdict: FiVerdict) -> FiStep {
         community: id(community),
         principal: key(P),
         role,
+        command: command(),
         verdict,
     })
 }
@@ -538,6 +574,46 @@ fn fault_remove_while_off() -> Vec<FiStep> {
     ]
 }
 
+/// `owner-switch`: a roster owner without operator authentication flips
+/// the switch.
+fn fault_owner_switch() -> Vec<FiStep> {
+    trace![switch(true, A, false, Allow)]
+}
+
+/// `owner-disable`: the same for switching off.
+fn fault_owner_disable() -> Vec<FiStep> {
+    trace![policy(A, &[P]), switch(false, A, false, Allow)]
+}
+
+/// `replayed-add`: a consumed add command reapplied after a removal.
+fn fault_replayed_add() -> Vec<FiStep> {
+    let add = |cmd: &str| {
+        FiStep::new(FiAction::Grant {
+            community: id(A),
+            principal: key(P),
+            role: FiRole::Owner,
+            command: id(cmd),
+            verdict: Allow,
+        })
+    };
+    trace![enable(A), add("stale"), remove(A), add("stale")]
+}
+
+/// `replayed-remove`: a consumed remove command reapplied after a regrant,
+/// which would unlist the regranted key.
+fn fault_replayed_remove() -> Vec<FiStep> {
+    let rm = || {
+        FiStep::new(FiAction::Remove {
+            community: id(A),
+            principal: key(P),
+            role: FiRole::Owner,
+            command: id("stale"),
+            verdict: Allow,
+        })
+    };
+    trace![policy(A, &[P]), rm(), regrant(A), rm()]
+}
+
 /// Refused edits change nothing: an unauthorized grant in A does not list
 /// its key, an unauthorized removal does not end P's session, and edits
 /// while B is off are refused, leaving B's kept entry for re-enable.
@@ -552,6 +628,9 @@ fn refused_edits() -> Vec<FiStep> {
         remove_by(A, FiRole::Member, Deny),
         remove_by(A, FiRole::Nonmember, Deny),
         live("s1", 1_000, FiAccess::Allowed, Allow),
+        switch(false, A, false, Deny),
+        live("s1", 1_050, FiAccess::Allowed, Allow),
+        switch(true, B, false, Deny),
         disable(B),
         grant_by(B, AGENT, FiRole::Owner, Deny),
         remove_by(B, FiRole::Owner, Deny),
@@ -817,9 +896,31 @@ fn the_operator_switch_and_the_community_list_are_separate() {
             Expect::at("remove", Deny, A),
             Expect::at("grant", Deny, B),
             Expect::at("remove", Deny, B),
+            Expect::at("disable", Deny, A),
+            Expect::at("enable", Deny, B),
             Expect::at("live", Allow, A),
             Expect::at("admit", Allow, B),
         ],
+    );
+    fails_at(
+        "nip_fi_bad_owner_switch.jsonl",
+        &fault_owner_switch(),
+        "enable allowed without operator authentication",
+    );
+    fails_at(
+        "nip_fi_bad_owner_disable.jsonl",
+        &fault_owner_disable(),
+        "disable allowed without operator authentication",
+    );
+    fails_at(
+        "nip_fi_bad_replayed_add.jsonl",
+        &fault_replayed_add(),
+        "consumed command",
+    );
+    fails_at(
+        "nip_fi_bad_replayed_remove.jsonl",
+        &fault_replayed_remove(),
+        "remove applied a consumed command",
     );
     fails_at(
         "nip_fi_bad_enable_only.jsonl",
