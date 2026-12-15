@@ -122,6 +122,10 @@ pub(crate) struct ProvenCaller {
     slot: AccessSlot,
     /// Set on admission: whether the request proved an agent owner.
     admitted_agent: Option<bool>,
+    /// Set on admission: the caller is no community member but the named
+    /// membership authority of a channel, admitted for that channel's authority
+    /// events only (NIP-MA).
+    pub(crate) authority_only: bool,
 }
 
 impl ProvenCaller {
@@ -147,6 +151,7 @@ impl ProvenCaller {
             deferred_nip_fi_inputs,
             slot: slot.clone(),
             admitted_agent: None,
+            authority_only: false,
         }
     }
 
@@ -329,6 +334,22 @@ impl ProvenCaller {
             super::relay_members::MembershipRefusal::auth_result,
         )?;
         self.admitted_agent = Some(owner.is_some());
+        Ok(owner)
+    }
+
+    /// [`Self::admit_member`] for a route where a channel's named membership
+    /// authority may act without being a member: the second value of an `Ok`
+    /// membership says the caller is admitted only as that (NIP-MA).
+    pub(crate) fn admit_member_or_authority(
+        &mut self,
+        membership: Result<
+            (Option<nostr::PublicKey>, bool),
+            super::relay_members::MembershipRefusal,
+        >,
+    ) -> Result<Option<nostr::PublicKey>, super::relay_members::MembershipRefusal> {
+        let authority_only = matches!(membership, Ok((_, true)));
+        let owner = self.admit_member(membership.map(|(owner, _)| owner))?;
+        self.authority_only = authority_only;
         Ok(owner)
     }
 }
@@ -1436,6 +1457,15 @@ fn event_in_accessible_channel(se: &buzz_core::StoredEvent, accessible: &[uuid::
     }
 }
 
+/// Whether `se` is a kind:39002 member list the query's SQL admitted from a
+/// channel outside its scope (`lists_admitted` is the query's
+/// [`buzz_db::EventQuery::admits_member_lists`]). The SQL already decided who
+/// may read the list, so this needs no database access; every other kind keeps
+/// the channel post-filter. Mirrors the check in `handlers/req.rs`.
+fn member_list_admitted(se: &buzz_core::StoredEvent, lists_admitted: bool) -> bool {
+    lists_admitted && u32::from(se.event.kind.as_u16()) == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS
+}
+
 /// The fixed code logged for a rejected `/events` write: the NIP-01 prefix
 /// that leads the rejection message (`invalid`, `blocked`, ...), never the
 /// text after it, which can quote event-controlled tag values.
@@ -1680,7 +1710,7 @@ async fn submit_event_authed(
 
     // Enforce relay membership (with plain NIP-OA fallback via x-auth-tag header).
     let auth_tag = super::relay_members::extract_auth_tag_header(headers);
-    let membership = super::relay_members::enforce_relay_membership(
+    let membership = super::relay_members::enforce_relay_membership_or_authority(
         state,
         tenant,
         &pubkey_bytes,
@@ -1689,11 +1719,14 @@ async fn submit_event_authed(
         token_owner,
     )
     .await;
-    if let Err(e) = caller.admit_member(membership) {
+    // A key that is no member but is a channel's named membership authority is
+    // admitted for that channel's authority events only (NIP-MA).
+    if let Err(e) = caller.admit_member_or_authority(membership) {
         return SubmitOutcome::Err {
             response: e.into_response(),
         };
     }
+    let authority_only = caller.authority_only;
 
     if let Err(message) = crate::admission::migration::validate_kind(&event) {
         return SubmitOutcome::Err {
@@ -1703,10 +1736,27 @@ async fn submit_event_authed(
 
     let auth = IngestAuth::Http {
         pubkey,
-        scopes: buzz_auth::Scope::all_known(), // Pure Nostr: full scopes, channel access via membership
+        scopes: if authority_only {
+            super::relay_members::authority_only_scopes()
+        } else {
+            buzz_auth::Scope::all_known() // Pure Nostr: full scopes, channel access via membership
+        },
         auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
         issuer: caller.issuer,
     };
+    if authority_only
+        && (is_typing
+            || kind_u32 == buzz_core::kind::KIND_AGENT_OBSERVER_FRAME
+            || !crate::handlers::membership_authority::authority_only_may_write(kind_u32))
+    {
+        return SubmitOutcome::Err {
+            response: api_error(
+                StatusCode::FORBIDDEN,
+                crate::handlers::membership_authority::NOT_A_RELAY_MEMBER,
+            )
+            .into_response(),
+        };
+    }
 
     // Typing indicators and observer frames are ephemeral: fanned out, never
     // stored.
@@ -1969,7 +2019,7 @@ async fn query_events_authed(
     let pubkey_bytes = pubkey.to_bytes().to_vec();
 
     let auth_tag = super::relay_members::extract_auth_tag_header(headers);
-    let membership = super::relay_members::enforce_relay_membership(
+    let membership = super::relay_members::enforce_relay_membership_or_authority(
         state,
         tenant,
         &pubkey_bytes,
@@ -1979,7 +2029,7 @@ async fn query_events_authed(
     )
     .await;
     caller
-        .admit_member(membership)
+        .admit_member_or_authority(membership)
         .map_err(IntoResponse::into_response)?;
 
     query_member_events(state, tenant, body, caller)
@@ -2003,7 +2053,54 @@ fn admitted_caller(pubkey: nostr::PublicKey) -> Result<ProvenCaller, StatusCode>
         slot: AccessSlot::default(),
         deferred_nip_fi_inputs: None,
         admitted_agent: None,
+        authority_only: false,
     })
+}
+
+/// [`admitted_caller`] for a key admitted only as a channel's named membership
+/// authority (NIP-MA).
+#[cfg(test)]
+fn admitted_authority_caller(pubkey: nostr::PublicKey) -> Result<ProvenCaller, StatusCode> {
+    let mut caller = admitted_caller(pubkey)?;
+    caller.authority_only = true;
+    Ok(caller)
+}
+
+/// `POST /query` as `pubkey` admitted only as a channel's named membership
+/// authority: the rows the filters return as JSON, or the refusal status.
+#[cfg(test)]
+pub(crate) async fn query_member_events_as_authority(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    pubkey: nostr::PublicKey,
+    filters: &Value,
+) -> Result<Vec<Value>, StatusCode> {
+    let caller = admitted_authority_caller(pubkey)?;
+    let body = serde_json::to_vec(filters).map_err(|_| StatusCode::BAD_REQUEST)?;
+    match query_member_events(state, tenant, &body, &caller).await {
+        Ok(Json(Value::Array(events))) => Ok(events),
+        Ok(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err((status, _)) => Err(status),
+    }
+}
+
+/// `POST /count` as `pubkey` admitted only as a channel's named membership
+/// authority: the count, or the refusal status.
+#[cfg(test)]
+pub(crate) async fn count_member_events_as_authority(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    pubkey: nostr::PublicKey,
+    filters: &Value,
+) -> Result<u64, StatusCode> {
+    let caller = admitted_authority_caller(pubkey)?;
+    let body = serde_json::to_vec(filters).map_err(|_| StatusCode::BAD_REQUEST)?;
+    match count_member_events(state, tenant, &body, &caller).await {
+        Ok(Json(value)) => value["count"]
+            .as_u64()
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Err((status, _)) => Err(status),
+    }
 }
 
 /// `POST /query` as `pubkey`, past authentication and admission: the rows the
@@ -2056,6 +2153,19 @@ async fn query_member_events(
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    // A key admitted only as a channel's named membership authority (NIP-MA)
+    // reads that channel's metadata and member list, through the grants, and
+    // nothing else, whatever route the filter would take.
+    if caller.authority_only
+        && !raw_filters
+            .iter()
+            .all(crate::handlers::membership_authority::authority_only_may_read_raw)
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            crate::handlers::membership_authority::NOT_A_RELAY_MEMBER,
+        ));
+    }
     if git_effective::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return git_effective::query(state, tenant, &pubkey, &raw_filters).await;
@@ -2187,6 +2297,11 @@ async fn query_member_events(
         &mut named_only,
     )
     .await?;
+    // No channel access of its own: only the grants below reach anything.
+    if caller.authority_only {
+        accessible_channels.clear();
+        named_only = Default::default();
+    }
 
     let mut any_search_has = false;
     for (raw, filter) in raw_filters.iter().zip(&filters) {
@@ -2505,8 +2620,30 @@ async fn query_member_events(
     // surfacing them ahead of transient DB errors is strictly more predictable).
     // The metadata this reader may read without the channel (NIP-MA), looked
     // up once when any filter reads kind:39000.
-    let group_metadata_channels =
-        crate::handlers::req::resolve_group_metadata_channels(filters.iter(), &access, &named_only);
+    let group_metadata_channels = crate::handlers::req::resolve_group_metadata_channels(
+        state,
+        tenant.community(),
+        &pubkey_bytes,
+        filters.iter(),
+        &access,
+        &named_only,
+        caller.authority_only,
+    )
+    .await
+    .map_err(|e| db_read_error("group metadata lookup error", &e))?;
+
+    // The lists this reader may read without the channel (NIP-MA), looked up
+    // once when any filter reads kind:39002.
+    let member_list_grants = crate::handlers::req::resolve_member_list_grants(
+        filters.iter(),
+        &access,
+        &named_only,
+        caller.authority_only,
+    );
+    let grants = crate::handlers::req::Grants {
+        metadata: &group_metadata_channels,
+        lists: member_list_grants.channels(),
+    };
     let mut catchall_queries: Vec<(usize, buzz_db::EventQuery, ReadRoute)> = Vec::new();
     for (idx, (raw, filter)) in raw_filters.iter().zip(filters.iter()).enumerate() {
         if handled.contains(&idx) {
@@ -2519,12 +2656,10 @@ async fn query_member_events(
         );
 
         if let Some(ch_id) = extract_channel_from_filter(filter) {
-            // A channel whose kind:39000 this reader may read without reading
-            // the channel (NIP-MA) is authorized for that kind only.
-            if !accessible_channels.contains(&ch_id)
-                && !(crate::handlers::req::filter_reads_group_metadata(filter)
-                    && group_metadata_channels.contains(&ch_id))
-            {
+            // A channel whose kind:39000 or kind:39002 this reader may read
+            // without reading the channel (NIP-MA) is authorized for that kind
+            // only.
+            if !accessible_channels.contains(&ch_id) && !grants.covers(filter, &ch_id) {
                 continue;
             }
         }
@@ -2564,6 +2699,12 @@ async fn query_member_events(
             &mut query,
             filter,
             &group_metadata_channels,
+            &accessible_channels,
+        );
+        crate::handlers::req::grant_member_lists(
+            &mut query,
+            filter,
+            &member_list_grants,
             &accessible_channels,
         );
 
@@ -2612,6 +2753,13 @@ async fn query_member_events(
     let admits_group_metadata: std::collections::HashMap<usize, bool> = catchall_queries
         .iter()
         .map(|(idx, query, _)| (*idx, query.admits_group_metadata()))
+        .collect();
+    // Whether each query's SQL admits kind:39002 rows from channels outside its
+    // scope for this reader (an authority-signed member list the reader may
+    // read). Taken before the queries move into the stream, like `req.rs`.
+    let admits_member_lists: std::collections::HashMap<usize, bool> = catchall_queries
+        .iter()
+        .map(|(idx, query, _)| (*idx, query.admits_member_lists()))
         .collect();
     let mut catchall_results = stream::iter(catchall_queries.into_iter().map(
         |(idx, query, read_route)| {
@@ -2662,9 +2810,11 @@ async fn query_member_events(
         match filter_events {
             Ok(stored_events) => {
                 let metadata_admitted = admits_group_metadata.get(&idx).copied().unwrap_or(false);
+                let lists_admitted = admits_member_lists.get(&idx).copied().unwrap_or(false);
                 for se in stored_events.iter() {
                     if !event_in_accessible_channel(se, &accessible_channels)
                         && !group_metadata_admitted(se, metadata_admitted)
+                        && !member_list_admitted(se, lists_admitted)
                     {
                         continue;
                     }
@@ -2844,7 +2994,7 @@ async fn count_events_authed(
     let pubkey_bytes = pubkey.to_bytes().to_vec();
 
     let auth_tag = super::relay_members::extract_auth_tag_header(headers);
-    let membership = super::relay_members::enforce_relay_membership(
+    let membership = super::relay_members::enforce_relay_membership_or_authority(
         state,
         tenant,
         &pubkey_bytes,
@@ -2854,7 +3004,7 @@ async fn count_events_authed(
     )
     .await;
     caller
-        .admit_member(membership)
+        .admit_member_or_authority(membership)
         .map_err(IntoResponse::into_response)?;
 
     count_member_events(state, tenant, body, caller)
@@ -2873,6 +3023,16 @@ async fn count_member_events(
     let pubkey_bytes = pubkey.to_bytes().to_vec();
     let raw: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    if caller.authority_only
+        && !raw
+            .iter()
+            .all(crate::handlers::membership_authority::authority_only_may_read_raw)
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            crate::handlers::membership_authority::NOT_A_RELAY_MEMBER,
+        ));
+    }
     let routed = || caller.read_artifact(&raw);
     if let Some(result) = super::artifact::query(state, tenant, &pubkey, &raw, true, routed).await {
         return result;
@@ -2934,11 +3094,38 @@ async fn count_member_events(
         &mut named_only,
     )
     .await?;
+    // No channel access of its own: only the grants below reach anything.
+    if caller.authority_only {
+        accessible_channels.clear();
+        named_only = Default::default();
+    }
 
     // The metadata this reader may read without the channel (NIP-MA), looked
     // up once when any filter counts kind:39000.
-    let group_metadata_channels =
-        crate::handlers::req::resolve_group_metadata_channels(filters.iter(), &access, &named_only);
+    let group_metadata_channels = crate::handlers::req::resolve_group_metadata_channels(
+        state,
+        tenant.community(),
+        &pubkey_bytes,
+        filters.iter(),
+        &access,
+        &named_only,
+        caller.authority_only,
+    )
+    .await
+    .map_err(|e| db_read_error("group metadata lookup error", &e))?;
+
+    // The lists this reader may read without the channel (NIP-MA), looked up
+    // once when any filter counts kind:39002.
+    let member_list_grants = crate::handlers::req::resolve_member_list_grants(
+        filters.iter(),
+        &access,
+        &named_only,
+        caller.authority_only,
+    );
+    let grants = crate::handlers::req::Grants {
+        metadata: &group_metadata_channels,
+        lists: member_list_grants.channels(),
+    };
     let mut total: u64 = 0;
     for (raw, filter) in raw.iter().zip(&filters) {
         if let Some(channel) =
@@ -2986,10 +3173,9 @@ async fn count_member_events(
                 std::slice::from_ref(filter),
             )
             .unwrap_or_default();
-            let reads_metadata = crate::handlers::req::filter_reads_group_metadata(filter);
             // One lookup per grant test, and the requested names indexed once
             // against the readable scope: neither side is scanned per name.
-            if !(reads_metadata && group_metadata_channels.any_of(&requested)
+            if !(grants.any_covers(filter, &requested)
                 || buzz_db::grant_set::any_named_in(&requested, &accessible_channels))
             {
                 continue;
@@ -3018,6 +3204,12 @@ async fn count_member_events(
                 &mut query,
                 filter,
                 &group_metadata_channels,
+                &accessible_channels,
+            );
+            crate::handlers::req::grant_member_lists(
+                &mut query,
+                filter,
+                &member_list_grants,
                 &accessible_channels,
             );
             if crate::handlers::req::filter_fully_pushable(filter)
@@ -3096,6 +3288,12 @@ async fn count_member_events(
                 &mut query,
                 filter,
                 &group_metadata_channels,
+                &accessible_channels,
+            );
+            crate::handlers::req::grant_member_lists(
+                &mut query,
+                filter,
+                &member_list_grants,
                 &accessible_channels,
             );
 
@@ -4019,6 +4217,7 @@ pub(crate) mod postgres_tests {
                 deferred_nip_fi_inputs: None,
                 slot: AccessSlot::default(),
                 admitted_agent: None,
+                authority_only: false,
             };
             caller.read_artifact(&raw);
             caller.slot.emit("/query", 500);
@@ -12584,6 +12783,7 @@ pub(crate) mod postgres_tests {
                         deferred_nip_fi_inputs: None,
                         slot: AccessSlot::default(),
                         admitted_agent: None,
+                        authority_only: false,
                     },
                     None,
                 )
@@ -12770,6 +12970,7 @@ pub(crate) mod postgres_tests {
                     deferred_nip_fi_inputs: None,
                     slot: AccessSlot::default(),
                     admitted_agent: None,
+                    authority_only: false,
                 },
                 None,
             )
@@ -12925,6 +13126,7 @@ pub(crate) mod postgres_tests {
                         slot: AccessSlot::default(),
                         deferred_nip_fi_inputs: None,
                         admitted_agent: None,
+                        authority_only: false,
                     };
                     query_member_events(&state, &tenant, &body, &caller)
                         .await

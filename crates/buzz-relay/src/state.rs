@@ -1715,6 +1715,14 @@ impl ChannelAccess {
     pub fn metadata_grants(&self) -> &[Uuid] {
         &self.member.metadata_grants
     }
+
+    /// The member lists (kind:39002) the reader may read without reading the
+    /// channel (NIP-MA), from the same read as its memberships and its
+    /// metadata grants. A removed reader's covers the one list that removed
+    /// it. Like them, no membership.
+    pub fn list_grants(&self) -> &[buzz_db::membership_authority::ListGrant] {
+        &self.member.list_grants
+    }
 }
 
 /// Minimum spacing between live thread-summary emits for one thread root on

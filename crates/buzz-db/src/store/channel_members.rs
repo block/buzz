@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::channel::{row_to_channel_record, ChannelRecord};
 use crate::error::{DbError, Result};
 use crate::store::authority_metadata::GROUP_METADATA_CHANNELS_SQL;
+use crate::store::membership_authority::MEMBER_LIST_GRANTS_SQL;
 use crate::{CommunityTx, Db, ReadAt, Scope};
 use buzz_core::{
     kind::{KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS},
@@ -2030,6 +2031,10 @@ pub struct ChannelSet {
     /// neither of the sets above, so it can never widen the reader's
     /// channels.
     pub metadata_grants: Vec<Uuid>,
+    /// The member lists (kind:39002) the reader may read without reading the
+    /// channel (NIP-MA, [`crate::Db::member_list_grants`]), filled and kept
+    /// apart from the memberships like [`ChannelSet::metadata_grants`].
+    pub list_grants: Vec<crate::membership_authority::ListGrant>,
 }
 
 impl FromIterator<(Uuid, String)> for ChannelSet {
@@ -2059,6 +2064,11 @@ pub async fn get_member_channel_ids(
         .implicit)
 }
 
+/// A row of the member read's one statement: `(channel, type, kind, list id)`,
+/// kind 0 a membership (with its type), 1 a metadata grant, 2 a member-list
+/// grant (with the list it covers).
+type MemberReadRow = (Uuid, Option<String>, i16, Option<Vec<u8>>);
+
 /// Every channel where the pubkey is an active member with read authority (not
 /// a writer), split by type, and the channels whose kind:39000 it may read
 /// without the channel ([`ChannelSet::metadata_grants`]), with
@@ -2082,33 +2092,43 @@ pub async fn get_member_channels_read_at(
     let read_at = std::time::Instant::now();
     // One statement, so the grants and the memberships are one snapshot, and
     // a reader with no authority channel costs no round trip of its own for
-    // them. A grant row carries no type and is kept out of the member sets.
-    // scope-lint: manual: every arm pins community_id = $1 (GROUP_METADATA_CHANNELS_SQL does)
+    // them. A grant row carries no type and is kept out of the member sets:
+    // kind 1 is a metadata grant, kind 2 a member-list grant (with the list it
+    // covers, if it covers one).
+    // scope-lint: manual: every arm pins community_id = $1 (the grant SQL does)
     let sql = format!(
-        "SELECT c.id, c.channel_type::text, false FROM channels c \
+        "SELECT c.id, c.channel_type::text, 0::int2, NULL::bytea FROM channels c \
          WHERE c.community_id = $1 AND c.deleted_at IS NULL \
            AND c.id = ANY(ARRAY( \
              SELECT cm.channel_id FROM channel_members cm \
              WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL \
                AND cm.role::text <> 'writer')) \
          UNION ALL \
-         SELECT g.id, NULL, true FROM ({GROUP_METADATA_CHANNELS_SQL}) g"
+         SELECT g.id, NULL, 1::int2, NULL FROM ({GROUP_METADATA_CHANNELS_SQL}) g \
+         UNION ALL \
+         SELECT g.id, NULL, 2::int2, g.list_id FROM ({MEMBER_LIST_GRANTS_SQL}) g"
     );
-    let rows: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let rows: Vec<MemberReadRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(community_id.as_uuid())
         .bind(pubkey)
         .fetch_all(&mut *connection)
         .await?;
     let mut members = Vec::new();
     let mut metadata_grants = Vec::new();
-    for (id, channel_type, grant) in rows {
-        match channel_type {
-            Some(channel_type) if !grant => members.push((id, channel_type)),
+    let mut list_grants = Vec::new();
+    for (id, channel_type, kind, list_id) in rows {
+        match (kind, channel_type) {
+            (0, Some(channel_type)) => members.push((id, channel_type)),
+            (2, _) => list_grants.push(crate::membership_authority::ListGrant {
+                channel: id,
+                list_id,
+            }),
             _ => metadata_grants.push(id),
         }
     }
     let mut value: ChannelSet = members.into_iter().collect();
     value.metadata_grants = metadata_grants;
+    value.list_grants = list_grants;
     Ok(ReadAt { value, read_at })
 }
 
@@ -2229,6 +2249,10 @@ pub struct NamedAccess {
     /// channel ([`crate::Db::group_metadata_channels`]'s rule), apart from the
     /// channels above: no membership.
     pub metadata_grants: Vec<Uuid>,
+    /// The named channels whose member list (kind:39002) the reader may read
+    /// without the channel ([`crate::Db::member_list_grants`]'s rule), each
+    /// with the one list it covers if it covers one: no membership either.
+    pub list_grants: Vec<crate::membership_authority::ListGrant>,
 }
 
 /// [`get_readable_named_only_channels`] and, in the same statement, the grants
@@ -2276,6 +2300,12 @@ async fn named_access(
         let id = row.try_get("channel_id")?;
         match row.try_get::<i16, _>("kind")? {
             1 => access.metadata_grants.push(id),
+            2 => access
+                .list_grants
+                .push(crate::membership_authority::ListGrant {
+                    channel: id,
+                    list_id: row.try_get("list_id")?,
+                }),
             _ => access.channels.push(ReadableNamedOnlyChannel {
                 id,
                 channel_type: row.try_get("channel_type")?,
@@ -2288,8 +2318,9 @@ async fn named_access(
 
 /// The SQL of [`get_readable_named_only_channels`]. `$1` is the community,
 /// `$2` the pubkey and, with `with_named`, `$3` the named channel ids. With
-/// `with_grants` (which needs `with_named`) it also returns, as rows of kind 1,
-/// the named channels the reader may read the metadata of without the channel.
+/// `with_grants` (which needs `with_named`) it also returns, as rows of kind 1
+/// and 2, the named channels the reader may read the metadata or the member
+/// list of without the channel.
 fn named_only_channels_sql(with_named: bool, with_grants: bool) -> String {
     // scope-lint: manual: every channels and channel_members arm binds community_id = $1
     let legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type");
@@ -2313,7 +2344,7 @@ fn named_only_channels_sql(with_named: bool, with_grants: bool) -> String {
     let channels = format!(
         r#"
         SELECT arms.id AS channel_id, arms.channel_type, bool_or(arms.opt_in) AS opt_in,
-               0::int2 AS kind
+               0::int2 AS kind, NULL::bytea AS list_id
         FROM (
           SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
           FROM channels c
@@ -2340,8 +2371,11 @@ fn named_only_channels_sql(with_named: bool, with_grants: bool) -> String {
     // (`get_member_channels_read_at`), limited to `$3`.
     format!(
         "{channels} UNION ALL \
-         SELECT g.id, NULL::text, NULL::bool, 1::int2 FROM ({GROUP_METADATA_CHANNELS_SQL}) g \
-         WHERE g.id = ANY($3)"
+         SELECT g.id, NULL::text, NULL::bool, 1::int2, NULL::bytea \
+           FROM ({GROUP_METADATA_CHANNELS_SQL}) g WHERE g.id = ANY($3) \
+         UNION ALL \
+         SELECT g.id, NULL::text, NULL::bool, 2::int2, g.list_id \
+           FROM ({MEMBER_LIST_GRANTS_SQL}) g WHERE g.id = ANY($3)"
     )
 }
 

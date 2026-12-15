@@ -54,6 +54,12 @@ pub enum Scope {
     /// enforced by git HTTP push routes (which use NIP-98 + owner check).
     /// Full enforcement deferred to v2 collaborator model.
     ReposWrite,
+    /// The relay's own marker, never granted by a token: the principal is the
+    /// named membership authority of a channel and not a community member
+    /// (NIP-MA). It is admitted for that channel's lists, decisions and
+    /// pending requests and nothing else; every gate that would give a member
+    /// more checks for it.
+    AuthorityOnly,
     /// A scope string not recognised by this version of the relay.
     ///
     /// Preserved as-is to allow forward-compatibility with future scope additions.
@@ -129,6 +135,7 @@ impl Scope {
             Self::FilesWrite => "files:write",
             Self::ReposRead => "repos:read",
             Self::ReposWrite => "repos:write",
+            Self::AuthorityOnly => "authority:only",
             Self::Unknown(s) => s.as_str(),
         }
     }
@@ -161,6 +168,7 @@ impl FromStr for Scope {
             "files:write" => Self::FilesWrite,
             "repos:read" => Self::ReposRead,
             "repos:write" => Self::ReposWrite,
+            "authority:only" => Self::AuthorityOnly,
             other => Self::Unknown(other.to_string()),
         })
     }

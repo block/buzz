@@ -3334,6 +3334,16 @@ async fn ingest_event_in_mode(
         None
     };
 
+    // A key admitted only as a channel's named membership authority (NIP-MA)
+    // publishes that channel's authority events and nothing else. The routing
+    // above already limited a member list to a channel whose authority signs it.
+    if crate::api::relay_members::is_authority_only(auth.scopes())
+        && !super::membership_authority::authority_only_may_write(kind_u32)
+    {
+        return Err(IngestError::Rejected(
+            super::membership_authority::NOT_A_RELAY_MEMBER.into(),
+        ));
+    }
     let pin_command = matches!(kind_u32, KIND_PIN_MESSAGE | KIND_UNPIN_MESSAGE);
     let required = match authority_list_channel {
         // A member list sets who is in the channel: the scope of kind:9000
@@ -3360,7 +3370,11 @@ async fn ingest_event_in_mode(
             "restricted: leave requests require a global token".into(),
         ));
     }
-    if !auth.scopes().contains(&required) {
+    // A key admitted only as a named authority holds no scope: the kind guard
+    // above is its check.
+    if !crate::api::relay_members::is_authority_only(auth.scopes())
+        && !auth.scopes().contains(&required)
+    {
         return Err(IngestError::AuthFailed(format!(
             "restricted: insufficient scope (need {})",
             required
