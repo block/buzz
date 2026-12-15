@@ -1,6 +1,5 @@
 //! Upload pipeline — validate, store, thumbnail, sidecar.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -214,7 +213,8 @@ struct MetadataInput {
 /// this for video uploads; use [`process_video_upload`] instead.
 ///
 /// An upload whose auth event names its usage also gets the variant that usage
-/// reads, written after this returns (see [`upload_variant`]).
+/// reads (see [`upload_variant`]), built by the returned [`AfterUpload`] so the
+/// caller can respond first.
 pub async fn process_upload(
     storage: &Arc<MediaStorage>,
     config: &MediaConfig,
@@ -222,9 +222,10 @@ pub async fn process_upload(
     auth_event: &nostr::Event,
     body: Bytes,
     attribution: Option<UploadAttribution>,
-) -> Result<BlobDescriptor, MediaError> {
+) -> Result<(BlobDescriptor, Option<AfterUpload>), MediaError> {
     let usage = Usage::from_auth(auth_event);
-    process_buffered_upload(
+    let mut after = None;
+    let descriptor = process_buffered_upload(
         BufferedUploadInput {
             storage,
             config,
@@ -238,9 +239,10 @@ pub async fn process_upload(
             let ext = mime_to_ext(&mime).to_string();
             Ok((mime, ext))
         },
-        |input| async move { prepare_image_metadata(storage, config, usage, input).await },
+        |input| async { prepare_image_metadata(storage, config, usage, input, &mut after).await },
     )
-    .await
+    .await?;
+    Ok((descriptor, after))
 }
 
 /// Process a generic non-media file upload end-to-end.
@@ -522,12 +524,14 @@ pub async fn process_video_upload(
 }
 
 /// Generate thumbnail and metadata without publishing the sidecar serve gate.
-/// Returns the completed [`BlobMeta`] on success.
+/// Returns the completed [`BlobMeta`] on success, and leaves the variant the
+/// upload's usage reads, if any, in `after`.
 async fn prepare_image_metadata(
     storage: &Arc<MediaStorage>,
     config: &MediaConfig,
     usage: Option<Usage>,
     input: MetadataInput,
+    after: &mut Option<AfterUpload>,
 ) -> Result<BlobMeta, MediaError> {
     let MetadataInput {
         sha256,
@@ -536,11 +540,8 @@ async fn prepare_image_metadata(
         body,
         uploaded_at,
     } = input;
-    let pass = Arc::new(UploadPass {
-        started: Instant::now(),
-        failed: AtomicBool::new(false),
-    });
-    // Started before the sidecar makes the image readable, so a request for
+    let started = Instant::now();
+    // Claimed before the sidecar makes the image readable, so a request for
     // the variant waits for this build instead of decoding the original
     // again. With every slot taken, the variant is built on request instead.
     let build =
@@ -560,55 +561,30 @@ async fn prepare_image_metadata(
         ext.clone(),
         body.clone(),
     );
-    let generated = tokio::task::spawn_blocking(move || {
+    let (mut meta, thumbs, decoded) = tokio::task::spawn_blocking(move || {
         generate_upload_sync(&cfg, &sha, &bytes, &mime_ref, &ext_ref, keep)
     })
     .await
-    .map_err(|_| MediaError::Internal)
-    .and_then(|generated| generated);
-    let (mut meta, thumbs, decoded) = pass.check(generated)?;
-
-    if let Some((variant, build)) = build {
-        tokio::spawn(build_after_upload(BuildAfterUpload {
-            storage: Arc::clone(storage),
-            build,
-            variant,
-            source: decoded.map_or(Source::Original(body, mime), Source::Decoded),
-            sha256: sha256.clone(),
-            pass: Arc::clone(&pass),
-        }));
-    }
+    .map_err(|_| MediaError::Internal)??;
     for (thumb, bytes) in thumbs {
-        pass.check(put_variant(storage, &sha256, thumb, &bytes).await)?;
+        put_variant(storage, &sha256, thumb, &bytes).await?;
     }
 
+    match build {
+        Some((variant, build)) => {
+            *after = Some(AfterUpload {
+                storage: Arc::clone(storage),
+                build,
+                variant,
+                source: decoded.map_or(Source::Original(body, mime), Source::Decoded),
+                sha256,
+                started,
+            });
+        }
+        None => record_build("upload", started),
+    }
     meta.uploaded_at = uploaded_at;
     Ok(meta)
-}
-
-/// The upload pass, timed in `buzz_media_build_seconds` until its last output
-/// is stored: the thumbnails, or the variant built after the response. Whichever
-/// finishes last drops it, which records the pass unless any part failed.
-struct UploadPass {
-    started: Instant,
-    failed: AtomicBool,
-}
-
-impl UploadPass {
-    fn check<T>(&self, result: Result<T, MediaError>) -> Result<T, MediaError> {
-        if result.is_err() {
-            self.failed.store(true, Ordering::Relaxed);
-        }
-        result
-    }
-}
-
-impl Drop for UploadPass {
-    fn drop(&mut self) {
-        if !*self.failed.get_mut() {
-            record_build("upload", self.started);
-        }
-    }
 }
 
 /// Record a build in `buzz_media_build_seconds`, from its start until its last
@@ -619,14 +595,16 @@ pub fn record_build(build: &'static str, started: Instant) {
         .record(started.elapsed().as_secs_f64());
 }
 
-/// A variant [`process_upload`] builds after it responds.
-struct BuildAfterUpload {
+/// The variant an upload's usage reads, built after the upload responds. It
+/// holds the variant's build claim, so requests for the variant wait for it.
+pub struct AfterUpload {
     storage: Arc<MediaStorage>,
     build: Build,
     variant: Variant,
     source: Source,
     sha256: String,
-    pass: Arc<UploadPass>,
+    /// When the upload pass started, which this build completes.
+    started: Instant,
 }
 
 enum Source {
@@ -636,33 +614,36 @@ enum Source {
     Original(Bytes, String),
 }
 
-/// On failure the variant is built on its first request instead, as it was
-/// before uploads built it.
-async fn build_after_upload(build: BuildAfterUpload) {
-    let (sha256, variant, pass) = (build.sha256.clone(), build.variant, Arc::clone(&build.pass));
-    if let Err(e) = pass.check(build.run().await) {
-        tracing::warn!(sha256, variant = variant.name, error = %e, "variant build after upload failed");
-    }
-}
-
-impl BuildAfterUpload {
-    /// Holds the build until the variant is stored or has failed.
-    async fn run(self) -> Result<(), MediaError> {
+impl AfterUpload {
+    /// Build and store the variant. On failure, or if this is dropped first,
+    /// the variant is built on its first request instead.
+    pub async fn run(self) {
         let Self {
             storage,
-            build: _build,
+            build,
             variant,
             source,
             sha256,
-            pass: _,
+            started,
         } = self;
-        let webp = tokio::task::spawn_blocking(move || match source {
-            Source::Decoded(img) => still_variant(img, variant),
-            Source::Original(body, mime) => generate_variant_sync(&body, &mime, variant),
-        })
-        .await
-        .map_err(|_| MediaError::Internal)??;
-        put_variant(&storage, &sha256, variant, &webp).await
+        let built = async {
+            let webp = tokio::task::spawn_blocking(move || match source {
+                Source::Decoded(img) => still_variant(img, variant),
+                Source::Original(body, mime) => generate_variant_sync(&body, &mime, variant),
+            })
+            .await
+            .map_err(|_| MediaError::Internal)??;
+            put_variant(&storage, &sha256, variant, &webp).await
+        };
+        match built.await {
+            Ok(()) => {
+                build.stored();
+                record_build("upload", started);
+            }
+            Err(e) => {
+                tracing::warn!(sha256, variant = variant.name, error = %e, "variant build after upload failed");
+            }
+        }
     }
 }
 
@@ -1234,24 +1215,11 @@ mod minio_tests {
         );
     }
 
-    /// Wait for any build of `variant` in progress, then read what it stored.
-    async fn variant_after_build(
-        storage: &MediaStorage,
-        sha256: &str,
-        variant: Variant,
-    ) -> Option<Vec<u8>> {
-        use crate::variant_build::{start, Start};
-        let key = variant.key(sha256);
-        if let Start::InProgress(build) = start(key.clone()) {
-            assert!(build.finished().await, "build of {key} finished");
-        }
-        storage.get(&key).await.ok()
-    }
-
-    /// A tagged upload writes the variant its usage reads, matching a build on
-    /// request: medium for a still attachment, emoji for an animated one. An
-    /// untagged upload writes nothing beyond its thumbnails. Each records one
-    /// `upload` build, ending when its last output is stored.
+    /// A tagged upload hands back the variant its usage reads, which a request
+    /// waits for until it is stored, matching a build on request: medium for a
+    /// still attachment. An animated attachment or an untagged upload writes
+    /// nothing beyond its thumbnails. Each records one `upload` build, ending
+    /// when its last output is stored.
     #[tokio::test]
     #[ignore = "requires MinIO"]
     async fn an_upload_builds_the_variant_its_usage_reads() {
@@ -1323,7 +1291,7 @@ mod minio_tests {
                     .unwrap();
             }
             let body = Bytes::from(body);
-            process_upload(
+            let (_, after) = process_upload(
                 &storage,
                 &minio_config(),
                 &test_tenant(),
@@ -1333,9 +1301,17 @@ mod minio_tests {
             )
             .await
             .expect("upload");
-            if let Some(built) = built {
+            assert_eq!(after.is_some(), built.is_some(), "{mime} {usage:?}");
+            if let (Some(after), Some(built)) = (after, built) {
+                let key = built.key(&sha256);
+                assert!(
+                    matches!(variant_build::start(key.clone()), Start::InProgress(_)),
+                    "{mime} {usage:?}: a request waits for {}",
+                    built.name
+                );
+                after.run().await;
                 assert_eq!(
-                    variant_after_build(&storage, &sha256, built).await,
+                    storage.get(&key).await.ok(),
                     Some(generate_variant_sync(&body, mime, built).unwrap()),
                     "{mime} {usage:?}: {} matches a build on request",
                     built.name
@@ -1343,7 +1319,7 @@ mod minio_tests {
             }
             for &lazy in lazy {
                 assert_eq!(
-                    variant_after_build(&storage, &sha256, lazy).await,
+                    storage.get(&lazy.key(&sha256)).await.ok(),
                     None,
                     "{mime} {usage:?}: {} is left for a request",
                     lazy.name
@@ -1390,7 +1366,9 @@ mod minio_tests {
             Arc::new(MediaStorage::new(&minio_config()).expect("MinIO client must initialise"));
         let ctx = test_tenant();
 
-        let result = process_upload(&storage, &minio_config(), &ctx, &auth, body, None).await;
+        let result = process_upload(&storage, &minio_config(), &ctx, &auth, body, None)
+            .await
+            .map(|(descriptor, _)| descriptor);
 
         assert!(
             matches!(result, Err(MediaError::HashMismatch)),

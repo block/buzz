@@ -53,13 +53,18 @@ suffixes:
 | Original | `.<ext>` | as uploaded | as uploaded | — | zoom, download |
 
 An upload builds the thumbnails before it responds. Right after, from the
-same decode, it builds the variant its [usage](#upload-usage) reads. Every
-other variant is built on first request.
+same decode, it builds the variant its [usage](#upload-usage) reads, holding
+the upload's lease until that variant is stored, so deleting the uploader's
+media waits for it. Every other variant is built on first request.
 
 Each relay process builds at most two variants at a time, counting the ones
 uploads start, and one build per variant: a request for a variant being built
-waits up to 5 seconds for it. An upload that finds both slots busy leaves its
-variant to the first request. A request that finds both slots busy gets:
+waits up to 5 seconds for it. A build runs to the end even if the request that
+started it goes away. If a build ends without a result, such as an upload's
+that failed or one whose storage read or write failed, a waiting request
+builds the variant itself; if the original can't make the variant, it gets
+404. An upload that finds both slots busy leaves its variant to the first
+request. A request that finds both slots busy gets:
 
 - **Thumbnails:** 404, as before variants. Shipped clients then try
   `.thumb.jpg`, and show initials if that fails too.

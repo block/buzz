@@ -11,23 +11,31 @@ use tokio::sync::{watch, Semaphore, SemaphorePermit};
 /// decode in memory, so excess requests are turned away instead of waiting.
 pub static VARIANT_BUILDS: Semaphore = Semaphore::const_new(2);
 
-/// Variants being built in this process, by storage key. A [`Build`]'s sender
-/// never sends: its receivers learn that the build ended when it drops.
-static BUILDING: LazyLock<Mutex<HashMap<String, watch::Receiver<()>>>> =
+/// Variants being built in this process, by storage key, each with what its
+/// build reported.
+static BUILDING: LazyLock<Mutex<HashMap<String, watch::Receiver<State>>>> =
     LazyLock::new(Default::default);
 
 /// How long a request waits for a build of the variant it asked for.
 const WAIT: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Building,
+    Stored,
+    Failed,
+}
+
 /// A build slot and the sole right to build one variant, held until dropped.
+/// Dropped without [`Build::stored`] or [`Build::failed`], it is abandoned.
 pub struct Build {
     key: String,
-    _done: watch::Sender<()>,
+    state: watch::Sender<State>,
     _slot: SemaphorePermit<'static>,
 }
 
 /// A build of the same variant that someone else holds.
-pub struct InProgress(watch::Receiver<()>);
+pub struct InProgress(watch::Receiver<State>);
 
 pub enum Start {
     Started(Build),
@@ -36,36 +44,66 @@ pub enum Start {
     Busy,
 }
 
+/// How a build that a request waited for ended.
+#[derive(Debug, PartialEq)]
+pub enum Waited {
+    /// The variant is in storage.
+    Stored,
+    /// The original can't make this variant; building again would fail too.
+    Failed,
+    /// The build ended without a result, such as a request that went away or
+    /// a transient storage error, so the variant can be built again.
+    Abandoned,
+    /// Still building after [`WAIT`].
+    TimedOut,
+}
+
 /// Start building the variant stored at `key`.
 pub fn start(key: String) -> Start {
     let mut building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(done) = building.get(&key) {
-        return Start::InProgress(InProgress(done.clone()));
+    if let Some(state) = building.get(&key) {
+        return Start::InProgress(InProgress(state.clone()));
     }
     let Ok(slot) = VARIANT_BUILDS.try_acquire() else {
         return Start::Busy;
     };
-    let (done, receiver) = watch::channel(());
+    let (state, receiver) = watch::channel(State::Building);
     building.insert(key.clone(), receiver);
     Start::Started(Build {
         key,
-        _done: done,
+        state,
         _slot: slot,
     })
 }
 
+impl Build {
+    /// The variant is in storage.
+    pub fn stored(self) {
+        self.state.send_replace(State::Stored);
+    }
+
+    /// The original can't make this variant.
+    pub fn failed(self) {
+        self.state.send_replace(State::Failed);
+    }
+}
+
 impl InProgress {
-    /// Whether the build ended, successfully or not, within [`WAIT`].
-    pub async fn finished(mut self) -> bool {
-        // `changed` errs once the build's sender drops, which is the only way
-        // it returns.
-        tokio::time::timeout(WAIT, self.0.changed()).await.is_ok()
+    /// Wait up to [`WAIT`] for the build to end.
+    pub async fn wait(mut self) -> Waited {
+        let ended = self.0.wait_for(|state| *state != State::Building);
+        match tokio::time::timeout(WAIT, ended).await {
+            Err(_) => Waited::TimedOut,
+            Ok(Err(_)) => Waited::Abandoned,
+            Ok(Ok(state)) if *state == State::Stored => Waited::Stored,
+            Ok(Ok(_)) => Waited::Failed,
+        }
     }
 }
 
 impl Drop for Build {
     fn drop(&mut self) {
-        // Runs before `_done` drops, so a waiter that wakes can start again.
+        // Runs before `state` drops, so a waiter that wakes can start again.
         BUILDING
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -81,19 +119,31 @@ mod tests {
         format!("{}.{variant}.webp", uuid::Uuid::new_v4())
     }
 
+    fn started(key: &str) -> Build {
+        let Start::Started(build) = start(key.to_owned()) else {
+            panic!("nothing else builds {key}");
+        };
+        build
+    }
+
     #[tokio::test]
-    async fn a_second_start_waits_for_the_first_and_can_start_after_it() {
-        let key = key("medium");
-        let Start::Started(first) = start(key.clone()) else {
-            panic!("first start");
-        };
-        let Start::InProgress(waiting) = start(key.clone()) else {
-            panic!("a second start of the same key must wait");
-        };
-        let waiter = tokio::spawn(waiting.finished());
-        drop(first);
-        assert!(waiter.await.unwrap(), "waiter sees the build end");
-        assert!(matches!(start(key), Start::Started(_)), "key is free again");
+    async fn a_waiter_learns_how_the_build_ended() {
+        let ends: [(fn(Build), Waited); 3] = [
+            (Build::stored, Waited::Stored),
+            (Build::failed, Waited::Failed),
+            (drop, Waited::Abandoned),
+        ];
+        for (end, want) in ends {
+            let key = key("medium");
+            let build = started(&key);
+            let Start::InProgress(waiting) = start(key.clone()) else {
+                panic!("a second start of the same key must wait");
+            };
+            let waiter = tokio::spawn(waiting.wait());
+            end(build);
+            assert_eq!(waiter.await.unwrap(), want);
+            assert!(matches!(start(key), Start::Started(_)), "key is free again");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -103,6 +153,6 @@ mod tests {
         let Start::InProgress(waiting) = start(key) else {
             panic!("second start must wait");
         };
-        assert!(!waiting.finished().await);
+        assert_eq!(waiting.wait().await, Waited::TimedOut);
     }
 }
