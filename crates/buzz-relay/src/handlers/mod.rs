@@ -87,6 +87,8 @@ mod membership_authority_postgres_tests;
 #[cfg(test)]
 mod membership_authority_starter_postgres_tests;
 #[cfg(test)]
+mod membership_authority_retry_postgres_tests;
+#[cfg(test)]
 mod membership_authority_token_postgres_tests;
 #[cfg(test)]
 mod membership_decision_postgres_tests;

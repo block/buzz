@@ -321,13 +321,14 @@ async fn a_refused_list_is_not_recorded() {
     assert_eq!(f.kept(sealed.channel).await.len(), 1);
 }
 
-/// A handoff list is refused whole: it is not recorded, and the requests
-/// waiting on the authority stay pending.
-/// Mutation: record the list before the `Handoff` refusal in
+/// A handoff list the channel declines (its next key is no point on the curve)
+/// is refused whole: it is not recorded, and the requests waiting on the
+/// authority stay pending.
+/// Mutation: record the list before the `InvalidKey` refusal in
 /// `apply_authority_list` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_refused_handoff_is_not_recorded_and_leaves_requests_pending() {
+async fn a_declined_handoff_is_not_recorded_and_leaves_requests_pending() {
     let f = Fixture::new().await;
     let sealed = f.sealed().await;
     let (a, b) = (key(), key());
@@ -336,23 +337,19 @@ async fn a_refused_handoff_is_not_recorded_and_leaves_requests_pending() {
     let request = f.plant_request(sealed.channel, 1).await;
     let before = f.kept(sealed.channel).await;
 
-    let next = key();
-    for value in [next.as_str(), "none"] {
+    let off_curve = "0".repeat(64);
+    for value in [off_curve.as_str()] {
         let handoff = f.list_naming(
             &sealed,
             t + 10,
             &[(&a, "owner"), (&b, "member")],
             Some(value),
         );
-        let policy = crate::membership_authority::AuthorityListPolicy {
-            allow_handoff: false,
-            ..crate::membership_authority::test_policy()
-        };
-        let write = f
-            .apply_with(&sealed, &handoff, policy)
-            .await
-            .expect("apply");
-        assert!(matches!(write, AuthorityListWrite::Handoff), "{write:?}");
+        let write = f.apply(&sealed, &handoff).await.expect("apply");
+        assert!(
+            matches!(write, AuthorityListWrite::Declined(_)),
+            "{write:?}"
+        );
         assert_eq!(f.kept(sealed.channel).await, before, "{value}");
         let decided: (Option<Vec<u8>>,) = sqlx::query_as(
             "SELECT decision_id FROM membership_authority_requests \
