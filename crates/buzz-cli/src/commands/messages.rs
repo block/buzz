@@ -3105,8 +3105,19 @@ mod tests {
             .unwrap();
         // An `@` right after the group mention is not a person mention.
         send("@design@aquill hi", &["design"]).await.unwrap();
+        // Blanking the group keeps a list continuation's indentation, so the
+        // line is not read as code and the person is still tagged.
+        send("1. first\n   @design @aquill", &["design"])
+            .await
+            .unwrap();
+        // After a closed code block the handle goes on its own line.
+        send("```\ncode\n```", &["design"]).await.unwrap();
         let sent = published.lock().unwrap().clone();
         assert!(tags(&sent[2], "p").is_empty(), "{}", sent[2]);
+        assert_eq!(tags(&sent[3], "g"), vec![DESIGN]);
+        assert_eq!(tags(&sent[3], "p"), vec![a.clone()]);
+        assert_eq!(sent[4]["content"], "```\ncode\n```\n@design");
+        assert_eq!(tags(&sent[4], "g"), vec![DESIGN]);
         let lookups: Vec<serde_json::Value> = requests
             .lock()
             .unwrap()
@@ -3141,7 +3152,7 @@ mod tests {
         // A person mention that would be refused is still refused.
         let error = send("@nobody hi", &["design"]).await.unwrap_err();
         assert!(matches!(error, CliError::Usage(_)), "{error:?}");
-        assert_eq!(published.lock().unwrap().len(), 3);
+        assert_eq!(published.lock().unwrap().len(), 5);
 
         let (url, published, requests) = members_relay(advertising(&authority), events).await;
         let client = BuzzClient::new(
