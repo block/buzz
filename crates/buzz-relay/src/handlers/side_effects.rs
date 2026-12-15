@@ -861,8 +861,9 @@ pub async fn validate_admin_event(
             }
         }
         9002 => {
-            // A channel's membership authority is named at creation and never
-            // changes (NIP-MA). The tag is refused while the relay honors the
+            // A channel's membership authority is named at creation, by an
+            // owner's upgrade list or by a handoff list, never by a settings
+            // event (NIP-MA). The tag is refused while the relay honors the
             // NIP or the channel has an authority, whoever sends it.
             if (state.config.membership_authority_enabled || channel.membership_authority.is_some())
                 && event.tags.iter().any(|t| {

@@ -106,8 +106,9 @@ pub struct ChannelRecord {
     pub handle: Option<String>,
     /// The 32-byte x-only key that signs this channel's member list
     /// (NIP-MA), or `None` for a channel whose membership the relay decides.
-    /// Set when the channel is created and never changed. Every membership
-    /// rule keys on this column, never on a config flag.
+    /// Set when the channel is created, or later by an upgrade list; a handoff
+    /// list changes or clears it. Never changed by a settings event. Every
+    /// membership rule keys on this column, never on a config flag.
     pub membership_authority: Option<Vec<u8>>,
     /// The community the channel belongs to: the `community` tag on its
     /// kind:39000 when it has a membership authority.
@@ -1720,8 +1721,10 @@ impl ChannelSettingsWriter<'_> {
         self.admin_adds
     }
 
-    /// Whether the channel names a membership authority (NIP-MA). The column
-    /// never changes, so this holds for the channel's life.
+    /// Whether the channel names a membership authority (NIP-MA) as of the
+    /// lock. A list can change the column (an upgrade, a handoff), but only in
+    /// a transaction that holds this lock, so the answer holds until the lock
+    /// is released.
     pub(crate) fn has_membership_authority(&self) -> bool {
         self.sealed
     }
