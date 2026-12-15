@@ -91,6 +91,14 @@ fn admit(a: Adm, verdict: FiVerdict) -> FiStep {
     })
 }
 
+fn owner_link(community: &str, agent: &str, owner: &str) -> FiStep {
+    FiStep::new(FiAction::OwnerLink {
+        community: id(community),
+        agent: key(agent),
+        owner: key(owner),
+    })
+}
+
 fn verified(session: &str, community: &str) -> FiStep {
     FiStep::new(FiAction::Verified {
         session: id(session),
@@ -206,6 +214,32 @@ fn remove_then_regrant() -> Vec<FiStep> {
         live("s2", 2_000, FiAccess::Allowed, Allow),
         execute("w1", 3_000, FiAccess::Allowed, Deny),
     ]
+}
+
+/// `fi-owner-link`: AGENT is listed and signs in as itself. Once P is
+/// recorded as its owner in A, the self session is refused and AGENT is
+/// served only on P's delegation. B, where no owner is recorded, still
+/// serves AGENT as a Client.
+fn owner_link_fences_self() -> Vec<FiStep> {
+    vec![
+        policy(A, &[P, AGENT]),
+        policy(B, &[AGENT]),
+        admit(selfagent("s1", A), Allow),
+        admit(selfagent("s2", B), Allow),
+        owner_link(A, AGENT, P),
+        live("s1", 1_000, FiAccess::Allowed, Deny),
+        admit(selfagent("s3", A), Deny),
+        admit(agent("s4", A), Allow),
+        live("s4", 1_100, FiAccess::Allowed, Allow),
+        live("s2", 1_200, FiAccess::Allowed, Allow),
+    ]
+}
+
+fn selfagent(session: &'static str, community: &'static str) -> Adm {
+    Adm {
+        signer: AGENT,
+        ..client(session, community)
+    }
 }
 
 /// One key listed in A and B: removing it in B leaves A's session and work
@@ -605,6 +639,41 @@ fn verifier_success_without_a_terminal_admission_is_rejected() {
         ],
         3,
         "another community",
+    );
+}
+
+#[test]
+fn a_recorded_owner_fences_and_refuses_self_sessions() {
+    passes(
+        "nip_fi_owner_link.jsonl",
+        &owner_link_fences_self(),
+        &[Expect::at("admit", Deny, A), Expect::at("live", Allow, B)],
+    );
+    let base = || owner_link_fences_self()[..5].to_vec();
+    let mut served = base();
+    served.push(live("s1", 1_000, FiAccess::Allowed, Allow));
+    fails_at("nip_fi_bad_owner_link_served.jsonl", &served, 5, "fenced");
+    let mut readmit = base();
+    readmit.push(admit(selfagent("s3", A), Allow));
+    fails_at(
+        "nip_fi_bad_owner_link_self.jsonl",
+        &readmit,
+        5,
+        "recorded owner",
+    );
+    let mut conflict = base();
+    conflict.push(admit(
+        Adm {
+            owner: Some("someone-else"),
+            ..agent("s5", A)
+        },
+        Allow,
+    ));
+    fails_at(
+        "nip_fi_bad_owner_conflict.jsonl",
+        &conflict,
+        5,
+        "conflicts with the recorded owner",
     );
 }
 

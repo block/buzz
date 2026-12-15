@@ -139,6 +139,18 @@ pub enum FiAction {
         /// The removed key.
         principal: ActorLabel,
     },
+    /// The relay recorded `owner` as the stored owner of `agent` in
+    /// `community`. From here on `agent` may only be admitted on delegated
+    /// evidence from that owner, and its earlier self (Client) sessions there
+    /// are fenced.
+    OwnerLink {
+        /// The community, opaque.
+        community: OpaqueId,
+        /// The owned key.
+        agent: ActorLabel,
+        /// Its recorded owner.
+        owner: ActorLabel,
+    },
     /// The event verifier accepted the carrier. An intermediate observation,
     /// not a decision: the session still owes a terminal [`FiAction::Admit`]
     /// after proof pairing, the grant read and the stored-owner check.
@@ -214,6 +226,7 @@ impl FiAction {
         match self {
             FiAction::Policy { .. } => "policy",
             FiAction::Remove { .. } => "remove",
+            FiAction::OwnerLink { .. } => "owner_link",
             FiAction::Verified { .. } => "verified",
             FiAction::Admit { .. } => "admit",
             FiAction::Use {
@@ -292,6 +305,8 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
     let mut seen: BTreeSet<(&'static str, Option<FiVerdict>, &OpaqueId)> = BTreeSet::new();
     // Verified sessions still owing a terminal admission -> their community.
     let mut pending: BTreeMap<&OpaqueId, &OpaqueId> = BTreeMap::new();
+    // (community, agent) -> recorded owner.
+    let mut owners: BTreeMap<(&OpaqueId, &ActorLabel), &ActorLabel> = BTreeMap::new();
 
     for (i, step) in trace.iter().enumerate() {
         if step.schema_version != FI_SCHEMA_VERSION {
@@ -318,6 +333,22 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                 }
                 for s in sessions.values_mut() {
                     if s.community == community && s.principal == principal {
+                        s.fenced = true;
+                    }
+                }
+                seen.insert((kind, None, community));
+            }
+            FiAction::OwnerLink {
+                community,
+                agent,
+                owner,
+            } => {
+                if owners.get(&(community, agent)).is_some_and(|o| *o != owner) {
+                    return Err(illegal(i, "owner link replaced a recorded owner".into()));
+                }
+                owners.insert((community, agent), owner);
+                for s in sessions.values_mut() {
+                    if s.community == community && s.principal == agent {
                         s.fenced = true;
                     }
                 }
@@ -383,6 +414,21 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                         i,
                         "DelegationTrusted: agent is its own owner".into(),
                     ));
+                }
+                match (owners.get(&(community, signer)), owner) {
+                    (Some(_), None) => {
+                        return Err(illegal(
+                            i,
+                            "SelfTrusted: self admission of a key with a recorded owner".into(),
+                        ));
+                    }
+                    (Some(o), Some(claimed)) if *o != claimed => {
+                        return Err(illegal(
+                            i,
+                            "DelegationTrusted: owner conflicts with the recorded owner".into(),
+                        ));
+                    }
+                    _ => {}
                 }
                 if !keys.contains(principal) {
                     let inv = if owner.is_some() {
