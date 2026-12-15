@@ -21,15 +21,14 @@ use buzz_search::generations::{self, GenerationError, Retired};
 use buzz_search::indexer::{Indexer, UNAVAILABLE_GAUGE};
 use buzz_search::opensearch::{IndexSettings, OpenSearchConfig, SearchIndex, MAPPING_VERSION};
 use buzz_search::target::check_active_mapping_at_startup;
-use buzz_search::SearchService;
 use nostr::Keys;
 use opensearch::indices::{IndicesCreateParts, IndicesGetSettingsParts};
 use uuid::Uuid;
 
 use opensearch_support::{
     active_index, find, generation_states, message, message_at, new_prefix, opensearch_client,
-    opensearch_url, raw_client, raw_exists, search, sync_db, sync_index, unsupported_version,
-    wait_until_backfilled, wait_until_found, Bulk, Proxy,
+    opensearch_url, raw_client, raw_exists, search, service, sync_db, sync_index,
+    unsupported_version, wait_until_backfilled, wait_until_found, Bulk, Proxy,
 };
 
 /// A relay neither adopts, writes into nor searches the index behind the
@@ -72,10 +71,7 @@ async fn an_unsupported_mapping_version_behind_the_alias_is_refused() {
         "{refused}"
     );
     let community = search_suite::mk_community(db.pool(), "versioned.example").await;
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     search(&service, community, "versioned")
         .await
         .expect_err("a search does not read an unsupported index");
@@ -184,11 +180,7 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
             .with_new_index_settle(Duration::ZERO)
             .run(),
     );
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    )
-    .with_index_registry(db.search_index_store());
+    let service = service(&db, &index).with_index_registry(db.search_index_store());
 
     // Adopted, never written, refused by searches, and no blue/green build
     // can start from it.
@@ -414,11 +406,7 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
                 .run(),
         )
     };
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    )
-    .with_index_registry(db.search_index_store());
+    let service = service(&db, &index).with_index_registry(db.search_index_store());
     // The name relays from before generations gave the index, whatever
     // this build's newest mapping version.
     let legacy = format!("{prefix}messages-v4");
