@@ -15,6 +15,7 @@ pub mod thumbnail;
 pub mod types;
 pub mod upload;
 pub mod upload_record;
+pub mod usage;
 pub mod validation;
 pub mod variant_build;
 

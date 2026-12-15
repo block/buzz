@@ -14,10 +14,11 @@ use crate::error::MediaError;
 use crate::storage::{BlobMeta, MediaStorage};
 use crate::thumbnail::{
     generate_image_metadata_sync, generate_upload_sync, generate_variant_sync, still_variant,
-    upload_variant, Usage, Variant, MEDIUM,
+    upload_variant, Variant, MEDIUM,
 };
 use crate::types::BlobDescriptor;
 use crate::upload_record::{record_upload_event, UploadAttribution, UploadEventFacts};
+use crate::usage::Usage;
 use crate::validation::{
     looks_like_mp4_iso_bmff, mime_to_ext, validate_content, validate_file_content,
     validate_video_file,

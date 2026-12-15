@@ -749,7 +749,7 @@ async fn upload_blob_result(
     ) {
         metrics::counter!(
             "buzz_media_upload_usage_total",
-            "usage" => buzz_media::thumbnail::Usage::label(&auth.auth_event)
+            "usage" => buzz_media::usage::Usage::label(&auth.auth_event)
         )
         .increment(1);
     }
@@ -5429,14 +5429,46 @@ mod tests {
                 );
             }
 
+            /// A HEAD and a satisfiable range of the stored original each count
+            /// one stored read and build nothing.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn head_and_range_reads_of_the_original_count_once() {
+                use metrics_util::debugging::DebuggingRecorder;
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {});
+                let recorder = DebuggingRecorder::new();
+                let snapshotter = recorder.snapshotter();
+                metrics::with_local_recorder(&recorder, || {
+                    assert_eq!(f.read("HEAD", "png").0, StatusCode::OK);
+                    assert_eq!(
+                        f.read_with("GET", &f.sha, "png", Some("bytes=0-7")).0,
+                        StatusCode::PARTIAL_CONTENT
+                    );
+                });
+                assert_eq!(
+                    series(
+                        &snapshotter,
+                        "buzz_media_reads_total",
+                        &["variant", "outcome"]
+                    ),
+                    [(vec!["original".to_owned(), "stored".to_owned()], 2)]
+                );
+                assert_eq!(
+                    series(&snapshotter, "buzz_media_build_seconds", &["build"]),
+                    []
+                );
+            }
+
             /// An accepted image upload counts once under its usage; other
-            /// files aren't counted.
+            /// files aren't counted. Strict NIP-FI admits the `usage` tag.
             #[test]
             #[ignore = "requires Postgres and MinIO"]
             fn accepted_image_uploads_are_counted_by_usage() {
                 use metrics_util::debugging::DebuggingRecorder;
                 let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
                 let f = Fixture::new(|_| {});
+                let (strict_rt, strict, strict_host) = media_fixture(media_enforce_test_state());
                 let recorder = DebuggingRecorder::new();
                 let snapshotter = recorder.snapshotter();
                 metrics::with_local_recorder(&recorder, || {
@@ -5454,10 +5486,25 @@ mod tests {
                         );
                         assert_eq!(status, StatusCode::OK, "upload: {response:?}");
                     }
+                    let keys = Keys::generate();
+                    let body = blank_png(64, 5);
+                    let sha = sha256_hex(&body);
+                    let proof = blossom_upload_auth_value_for(&keys, &strict_host, &sha, "emoji");
+                    let assertion = signed_assertion(&keys.public_key().to_hex());
+                    let (status, _, response) = upload_request_with(
+                        &strict_rt,
+                        &strict,
+                        "/upload",
+                        &strict_host,
+                        (Some(&sha), &body),
+                        &[&proof],
+                        Some(&assertion),
+                    );
+                    assert_eq!(status, StatusCode::OK, "strict upload: {response:?}");
                 });
                 assert_eq!(
                     series(&snapshotter, "buzz_media_upload_usage_total", &["usage"]),
-                    [(vec!["none".to_owned()], 1)]
+                    [(vec!["emoji".to_owned()], 1), (vec!["none".to_owned()], 1)]
                 );
             }
 
