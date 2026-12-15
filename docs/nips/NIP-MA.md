@@ -387,9 +387,11 @@ member first.
 
 A relay MUST accept the list as an upgrade when its signer holds the
 `owner` role on the channel's current membership, the channel has no
-authority, isn't a default channel and isn't archived, the list matches the
-channel's `d`, `t`, `P` and `community`, and it's no more than 10 minutes
-ahead of the relay's clock. It MUST reject an upgrade list that fails any
+authority, isn't a default channel and isn't archived, the list names a
+key (not `none`), matches the channel's `d`, `t`, `P` and `community`, is
+newer than every list the relay has accepted for the channel (including
+handoff lists from before the channel went back to the relay), and is no
+more than 10 minutes ahead of the relay's clock. It MUST reject an upgrade list that fails any
 of these. When it accepts one, as one atomic step, the relay:
 
 - makes the channel's membership exactly the list, as for any accepted list;
@@ -422,7 +424,7 @@ current authority changes nothing.
 
 When it accepts a handoff, as one atomic step, the relay applies the list,
 records the next authority (or none) and re-signs kind:39000, and from then
-on rejects every list from the outgoing key. It keeps serving the handoff
+on rejects every list from the outgoing key while it isn't the authority. It keeps serving the handoff
 list until the next authority's first list replaces it, or, after a handoff
 to `none`, for as long as it keeps the channel.
 
@@ -432,7 +434,9 @@ to `none`, for as long as it keeps the channel.
 - **To `none`:** the channel becomes an ordinary channel, starting from the
   handoff list. The relay signs its kind:39002 again and applies requests as
   it does elsewhere. Pending requests are dropped, as if withdrawn, and
-  decided ones stay. An owner can upgrade the channel again later.
+  decided ones stay. An owner can upgrade the channel again later, but a
+  reader that followed the channel to `none` doesn't follow the new
+  upgrade; it needs a fresh pin.
 
 No owner or admin takes part in a handoff, and none can block or force one.
 
@@ -450,8 +454,8 @@ A reader that grants something outside the relay follows these rules:
 1. **Pin the list.** Know the channel id, the community, and either the
    authority's key or the channel creator's key, from somewhere the relay
    doesn't control, such as the configuration of the thing being protected.
-   A creator pin lets the reader follow the creator's choice of authority,
-   at creation or by a later upgrade.
+   A creator pin lets the reader follow an upgrade the creator signs. For a
+   channel created with an authority, pin the authority.
 2. Follow the [reader algorithm](#reader-algorithm).
 3. Remember the newest valid list it has seen, durably, and never go back
    to an older one. This only protects a reader after first contact.
@@ -489,13 +493,11 @@ kind:39002 it sees like this:
 
 0. **A creator pin first finds the authority.** A reader pinned to the
    creator hasn't found the authority yet. Until it does, it looks for the
-   creator's choice: a kind:9007 signed by `A` with `h` equal to `C` and a
-   `membership_authority` tag, or a list signed by `A` whose
-   `membership_authority` names a key. A 9007 sets `A` to the key it names,
-   and the authority is found. A list is checked as below, and once it
-   becomes `H`, the authority is found and step 4 applies. Until then, a
-   list from the creator with no `membership_authority` grants nothing and
-   doesn't count toward `H`: it's from before the channel had an authority.
+   creator's upgrade: a list signed by `A` whose `membership_authority`
+   names a key. That list is checked as below, and once it becomes `H`, the
+   authority is found and step 4 applies. Until then, a list from the
+   creator with no `membership_authority`, or one naming `none`, grants
+   nothing and doesn't count toward `H`.
 1. **Malformed lists are ignored.** A list is malformed unless it's signed
    by `A`, has exactly one `d` equal to `C`, one `community` equal to `G`,
    exactly one `t` whose value is `stream`, `forum` or `group`, exactly one
@@ -516,8 +518,9 @@ kind:39002 it sees like this:
    ordering (later `created_at`, or the same `created_at` and a lower `id`)
    changes nothing.
 4. Otherwise the list becomes `H`. If it carries `membership_authority`
-   naming a key other than `A`, that key becomes `A`, for good: the reader
-   ignores every later list from the outgoing key. If it names `none`, the
+   naming a key other than `A`, that key becomes `A`: lists from the
+   outgoing key stop counting, unless a later handoff names it again. If it
+   names `none`, the
    chain ends: the list still grants until its `valid_until`, and the reader
    accepts no list for `C` after it.
 
@@ -608,8 +611,9 @@ close. These are known and accepted.
   but a reader pinned to the creator can't tell and would follow it. A
   creator pin trusts the creator for as long as the channel has no
   authority.
-- **One upgrade, one handoff.** The creator SHOULD sign at most one upgrade
-  list for a channel, and an authority at most one handoff. The relay
+- **One upgrade, one handoff.** Each time a channel has no authority, an
+  owner SHOULD sign at most one upgrade list for it, and an authority SHOULD
+  sign at most one handoff. The relay
   accepts only the first, but readers outside the relay can't see what the
   relay accepted, and a reader that sees a different one first follows that
   one for good. A key that signs two splits the readers that follow it.
