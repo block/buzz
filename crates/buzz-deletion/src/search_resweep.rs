@@ -3,10 +3,10 @@
 //! Verification in `cache_purged` waits out the indexer's write budget before
 //! it counts the community's documents. A bulk request that timed out on the
 //! relay but that OpenSearch applies even later still brings documents back,
-//! and nothing else would remove them: `retention_pending` is terminal, and
-//! the scheduled consistency check samples messages from Postgres. So once a
-//! request has been `retention_pending` for [`SEARCH_INDEX_RESWEEP_DELAY`], the
-//! drain purges the community's documents once more and records the count.
+//! and nothing else would remove them: `retention_pending` is terminal. So
+//! once a request has been `retention_pending` for
+//! [`SEARCH_INDEX_RESWEEP_DELAY`], the drain purges the community's documents
+//! once more and records the count.
 //!
 //! This narrows the gap rather than closing it. The indexer's bulk timeout
 //! bounds how long it waits for a response, not how long OpenSearch keeps the
