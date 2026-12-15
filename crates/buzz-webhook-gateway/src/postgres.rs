@@ -18,8 +18,7 @@ use uuid::Uuid;
 
 static GATEWAY_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-const GATEWAY_TABLES: [&str; 9] = [
-    "webhook_gateway_community_deletions",
+const GATEWAY_TABLES: [&str; 8] = [
     "webhook_gateway_integrations",
     "webhook_gateway_integration_secrets",
     "webhook_gateway_applied_operations",
@@ -335,8 +334,8 @@ impl Store for PostgresStore {
         .collect()
     }
 
-    async fn delete_community(&self, host: &str, operation: Uuid) -> Result<bool, StoreError> {
-        community::delete(&self.pool, host, operation).await
+    async fn delete_community(&self, host: &str) -> Result<(), StoreError> {
+        community::delete(&self.pool, host).await
     }
 
     async fn delete_owned_integration(
@@ -344,6 +343,7 @@ impl Store for PostgresStore {
         id: Uuid,
         community: &str,
         owner: nostr::PublicKey,
+        now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await?;
         lock_integration(&mut tx, id).await?;
@@ -370,8 +370,10 @@ impl Store for PostgresStore {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        // Once the operation journal expires there is no other host mapping.
-        community::purge_history(&mut tx, &[id]).await?;
+        sqlx::query("UPDATE webhook_gateway_deliveries SET state = 'failed', next_attempt_at = NULL, completed_at = $2, last_error = 'integration deleted' WHERE integration_id = $1 AND state = 'queued'")
+            .bind(id).bind(now).execute(&mut *tx).await?;
+        sqlx::query("UPDATE webhook_gateway_messages SET state = 'failed', next_attempt_at = NULL, completed_at = $2, last_error = 'integration deleted' WHERE integration_id = $1 AND state = 'queued'")
+            .bind(id).bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -454,11 +456,6 @@ impl Store for PostgresStore {
         now: DateTime<Utc>,
     ) -> Result<ApplyOutcome, StoreError> {
         let mut tx = self.pool.begin().await?;
-        if let Mutation::CreateIntegration { community_host, .. } = &operation.mutation {
-            if !community::allow_creation(&mut tx, community_host).await? {
-                return Ok(ApplyOutcome::NotFound);
-            }
-        }
         // Create retries can carry different generated IDs. Lock the operation
         // first so the journal and creation commit together under one key.
         sqlx::query(

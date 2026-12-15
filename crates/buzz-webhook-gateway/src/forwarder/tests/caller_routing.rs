@@ -304,7 +304,6 @@ async fn verify_schema(pool: &sqlx::PgPool) {
         .await
         .unwrap();
     for ddl in [
-        include_str!("../../../schema/tables/public/webhook_gateway_community_deletions.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_integrations.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_integration_secrets.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_applied_operations.sql"),

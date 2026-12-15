@@ -75,7 +75,7 @@ async fn delivery_admission_is_ordered_with_secret_rotation() {
     tokio::pin!(admitted);
     tokio::select! {
         result = &mut admitted => panic!("admission completed before the lock was released: {result:?}"),
-        _ = wait_for_blocked_writer(store.pool(), holder) => {}
+        () = wait_for_blocked_writer(store.pool(), holder) => {}
     }
     tx.commit().await.unwrap();
     assert_eq!(admitted.await.unwrap(), InsertOutcome::Inserted);
@@ -128,29 +128,29 @@ async fn delivery_admission_is_ordered_with_secret_rotation() {
     );
 }
 
-async fn wait_for_blocked_writer(pool: &PgPool, holder: i32) -> i32 {
+async fn wait_for_blocked_writer(pool: &PgPool, holder: i32) {
     tokio::time::timeout(StdDuration::from_secs(5), async {
         loop {
-            let waiting: Option<i32> = sqlx::query_scalar(
-                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
             )
             .bind(holder)
-            .fetch_optional(pool)
+            .fetch_one(pool)
             .await
             .unwrap();
-            if let Some(pid) = waiting {
-                break pid;
+            if waiting {
+                break;
             }
             tokio::time::sleep(StdDuration::from_millis(10)).await;
         }
     })
     .await
-    .expect("writer should wait for the lock")
+    .expect("writer should wait for the lock");
 }
 
 #[tokio::test]
 #[ignore = "requires Postgres: set BUZZ_TEST_DATABASE_URL to a scratch database"]
-async fn community_deletion_purges_only_the_target_and_fences_late_writes() {
+async fn community_deletion_purges_only_the_target_and_allows_reregistration() {
     use crate::store::{
         FanoutCommit, FanoutOutcome, MessageGroup, NewMessage, OutboxStore, Registration,
     };
@@ -232,12 +232,17 @@ async fn community_deletion_purges_only_the_target_and_fences_late_writes() {
         );
     }
 
-    // Simulate a pre-upgrade owner deletion whose journal still links it to this host.
-    sqlx::query("DELETE FROM webhook_gateway_integrations WHERE id = $1")
-        .bind(targets[2].integration_id)
-        .execute(store.pool())
+    // History is still attributable through the journal after owner deletion.
+    let retired = &targets[2];
+    assert!(store
+        .delete_owned_integration(
+            retired.integration_id,
+            &target,
+            retired.verified_owner().unwrap().owner,
+            now
+        )
         .await
-        .unwrap();
+        .unwrap());
 
     // A second instance must wait for an in-flight admission on the parent.
     let mut tx = store.pool().begin().await.unwrap();
@@ -248,33 +253,15 @@ async fn community_deletion_purges_only_the_target_and_fences_late_writes() {
     .fetch_one(&mut *tx)
     .await
     .unwrap();
-    let op = Uuid::new_v4();
-    let deletion = store.delete_community(&target, op);
+    let deletion = store.delete_community(&target);
     tokio::pin!(deletion);
-    let deleting_pid = tokio::select! {
-        result = &mut deletion => panic!("deletion skipped admission: {result:?}"),
-        pid = wait_for_blocked_writer(store.pool(), holder) => pid,
-    };
-    // A setup request that already verified the relay profile cannot race the purge.
-    let late = store.apply(create(&target), now);
-    tokio::pin!(late);
     tokio::select! {
-        result = &mut late => panic!("create overtook deletion: {result:?}"),
-        _ = wait_for_blocked_writer(store.pool(), deleting_pid) => {}
+        result = &mut deletion => panic!("deletion skipped admission: {result:?}"),
+        () = wait_for_blocked_writer(store.pool(), holder) => {}
     }
     tx.commit().await.unwrap();
-    assert!(deletion.await.unwrap());
-    assert_eq!(late.await.unwrap(), ApplyOutcome::NotFound);
-    assert!(store.delete_community(&target, op).await.unwrap());
-    assert!(!store.delete_community(&neighbor, op).await.unwrap());
-    assert!(!store
-        .delete_community(&target, Uuid::new_v4())
-        .await
-        .unwrap());
-    assert_eq!(
-        store.apply(create(&target), now).await.unwrap(),
-        ApplyOutcome::NotFound
-    );
+    deletion.await.unwrap();
+    store.delete_community(&target).await.unwrap();
     assert_eq!(
         store.insert_delivery(deliveries[0].clone()).await.unwrap(),
         InsertOutcome::MissingIntegration
@@ -312,4 +299,8 @@ async fn community_deletion_purges_only_the_target_and_fences_late_writes() {
             }
         );
     }
+    assert!(matches!(
+        store.apply(create(&target), now).await.unwrap(),
+        ApplyOutcome::Applied(_)
+    ));
 }

@@ -22,6 +22,7 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use chrono::{DateTime, Utc};
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 use nostr::{
     nips::nip98::{verify_auth_header, HttpMethod},
@@ -199,6 +200,7 @@ struct UserRequest<'a> {
     management: &'a UserManagement,
     community: &'a str,
     owner: PublicKey,
+    now: DateTime<Utc>,
     timestamp: Timestamp,
 }
 
@@ -232,6 +234,7 @@ async fn authorize<'a>(
             management,
             community,
             owner: proof.pubkey,
+            now,
             timestamp,
         }),
         Ok(false) => Err(Reject::ProofReused),
@@ -381,7 +384,7 @@ async fn delete(
     };
     match state
         .store
-        .delete_owned_integration(id, request.community, recorded)
+        .delete_owned_integration(id, request.community, recorded, request.now)
         .await
     {
         Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),

@@ -146,19 +146,13 @@ pub fn router(state: AppState) -> Router {
 pub fn private_router(
     state: AppState,
     handle: PrometheusHandle,
-    deletion: Option<(
-        crate::config::DeletionAuthority,
-        Arc<crate::channel_subscriptions::ChannelSubscriptions>,
-    )>,
+    deletion: Option<crate::config::DeletionAuthority>,
 ) -> Router {
     let mut app = Router::new()
         .route("/_liveness", get(live))
         .route("/_readiness", get(ready));
-    if let Some((authority, subscriptions)) = deletion {
-        app = app.merge(crate::management::community::routes(
-            authority,
-            subscriptions,
-        ));
+    if let Some(authority) = deletion {
+        app = app.merge(crate::management::community::routes(authority));
     }
     app.with_state(state)
         .route("/metrics", get(scrape_metrics).with_state(handle))

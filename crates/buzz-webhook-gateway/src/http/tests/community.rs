@@ -1,8 +1,6 @@
 use super::*;
 use crate::{
-    channel_subscriptions::ChannelSubscriptions,
     config::DeletionAuthority,
-    signer::GatewayKeySigner,
     store::{ApplyOutcome, IntegrationConfig, Mutation, Operation, Provider},
 };
 use nostr::{
@@ -33,7 +31,7 @@ async fn post(app: &Router, auth: &str, body: &str) -> StatusCode {
 }
 
 #[tokio::test]
-async fn only_private_job_signatures_can_delete_and_retries_are_bound_to_the_host() {
+async fn only_private_job_signatures_can_delete_and_retries_are_no_ops() {
     let state = memory_state();
     let store = Arc::clone(&state.store);
     let job = Keys::generate();
@@ -42,14 +40,10 @@ async fn only_private_job_signatures_can_delete_and_retries_are_bound_to_the_hos
         origin: ORIGIN.into(),
         pubkey: job.public_key(),
     };
-    let subscriptions = Arc::new(ChannelSubscriptions::new(
-        RelayScheme::Https,
-        Arc::new(GatewayKeySigner::new(other.clone())),
-    ));
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let public = router(state.clone());
     let disabled = private_router(state.clone(), recorder.handle(), None);
-    let app = private_router(state, recorder.handle(), Some((authority, subscriptions)));
+    let app = private_router(state, recorder.handle(), Some(authority));
     let host = "gone.example.org";
     let create = Operation {
         operation_id: Uuid::new_v4(),
@@ -70,7 +64,7 @@ async fn only_private_job_signatures_can_delete_and_retries_are_bound_to_the_hos
     let operation = Uuid::new_v4();
     let payload =
         |host: &str, op: Uuid| json!({"community_host":host, "operation_id":op}).to_string();
-    let body = payload(host, operation);
+    let body = json!({"community_host":host}).to_string();
     let auth = sign(&job, &body).await;
     assert_eq!(post(&public, &auth, &body).await, StatusCode::NOT_FOUND);
     assert_eq!(post(&disabled, &auth, &body).await, StatusCode::NOT_FOUND);
@@ -93,22 +87,16 @@ async fn only_private_job_signatures_can_delete_and_retries_are_bound_to_the_hos
     assert!(store.integration(id).await.unwrap().is_some());
     assert_eq!(post(&app, &auth, &body).await, StatusCode::OK);
     assert_eq!(post(&app, &auth, &body).await, StatusCode::UNAUTHORIZED);
-    // Whitespace gives the retry a distinct payload digest even in the same second.
-    let retry = format!("{body}\n");
+    let retry = payload(host, operation);
     assert_eq!(
         post(&app, &sign(&job, &retry).await, &retry).await,
         StatusCode::OK
     );
-    for conflict in [neighbor, payload(host, Uuid::new_v4())] {
-        assert_eq!(
-            post(&app, &sign(&job, &conflict).await, &conflict).await,
-            StatusCode::CONFLICT
-        );
-    }
-    assert_eq!(
-        store.apply(create, Utc::now()).await.unwrap(),
-        ApplyOutcome::NotFound
-    );
+    assert!(store
+        .applied_operation(create.operation_id)
+        .await
+        .unwrap()
+        .is_none());
     let intake = Request::post(format!("/v1/webhooks/{id}"))
         .header("host", host)
         .body(Body::empty())
@@ -117,4 +105,8 @@ async fn only_private_job_signatures_can_delete_and_retries_are_bound_to_the_hos
         public.oneshot(intake).await.unwrap().status(),
         StatusCode::NOT_FOUND
     );
+    assert!(matches!(
+        store.apply(create, Utc::now()).await.unwrap(),
+        ApplyOutcome::Applied(_)
+    ));
 }

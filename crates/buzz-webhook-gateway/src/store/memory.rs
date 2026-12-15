@@ -69,7 +69,6 @@ struct GroupState {
 
 #[derive(Default)]
 struct MemoryState {
-    deletions: HashMap<String, Uuid>,
     proofs: HashMap<nostr::EventId, DateTime<Utc>>,
     bindings: HashMap<nostr::PublicKey, Uuid>,
     owners: HashMap<Uuid, nostr::PublicKey>,
@@ -82,23 +81,6 @@ struct MemoryState {
 }
 
 impl MemoryState {
-    fn purge(&mut self, ids: &HashSet<Uuid>) {
-        self.integrations.retain(|id, _| !ids.contains(id));
-        self.secrets.retain(|id, _| !ids.contains(id));
-        self.owners.retain(|id, _| !ids.contains(id));
-        self.bindings.retain(|_, id| !ids.contains(id));
-        self.deliveries.retain(|(id, _), _| !ids.contains(id));
-        self.messages.retain(|key, message| {
-            if !ids.contains(&key.integration_id) {
-                return true;
-            }
-            if let Some(group) = &message.group {
-                self.groups.remove(&group.id);
-            }
-            false
-        });
-    }
-
     fn source_agent(&self, integration_id: Uuid) -> Option<nostr::PublicKey> {
         self.bindings
             .iter()
@@ -219,25 +201,43 @@ impl Store for MemoryStore {
         Ok(result)
     }
 
-    async fn delete_community(&self, host: &str, operation: Uuid) -> Result<bool, StoreError> {
+    async fn delete_community(&self, host: &str) -> Result<(), StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        if let Some(previous) = s.deletions.get(host) {
-            return Ok(*previous == operation);
-        }
-        if s.deletions.values().any(|id| *id == operation) {
-            return Ok(false);
-        }
-        s.deletions.insert(host.to_owned(), operation);
-        let ids = s
+        let mut ids: HashSet<_> = s
             .integrations
             .values()
             .filter(|i| i.community_host == host)
             .map(|i| i.id)
             .collect();
-        s.purge(&ids);
+        ids.extend(
+            s.operations
+                .values()
+                .filter(|op| {
+                    op.response["community_host"] == host
+                        && !s.integrations.contains_key(&op.integration_id)
+                })
+                .map(|op| op.integration_id),
+        );
+        s.integrations.retain(|id, _| !ids.contains(id));
+        s.secrets.retain(|id, _| !ids.contains(id));
+        s.owners.retain(|id, _| !ids.contains(id));
+        s.bindings.retain(|_, id| !ids.contains(id));
+        s.deliveries.retain(|(id, _), _| !ids.contains(id));
         s.operations
-            .retain(|_, op| op.response["community_host"] != host);
-        Ok(true)
+            .retain(|_, op| !ids.contains(&op.integration_id));
+        let MemoryState {
+            messages, groups, ..
+        } = &mut *s;
+        messages.retain(|key, message| {
+            if !ids.contains(&key.integration_id) {
+                return true;
+            }
+            if let Some(group) = &message.group {
+                groups.remove(&group.id);
+            }
+            false
+        });
+        Ok(())
     }
 
     async fn delete_owned_integration(
@@ -245,6 +245,7 @@ impl Store for MemoryStore {
         id: Uuid,
         community: &str,
         owner: nostr::PublicKey,
+        now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
         if !s
@@ -255,7 +256,26 @@ impl Store for MemoryStore {
         {
             return Ok(false);
         }
-        s.purge(&HashSet::from([id]));
+        s.integrations.remove(&id);
+        s.secrets.remove(&id);
+        s.owners.remove(&id);
+        s.bindings.retain(|_, bound| *bound != id);
+        for ((integration, _), delivery) in &mut s.deliveries {
+            if *integration == id && delivery.state == DeliveryState::Queued {
+                delivery.state = DeliveryState::Failed;
+                delivery.next_attempt_at = None;
+                delivery.completed_at = Some(now);
+                delivery.last_error = Some("integration deleted".into());
+            }
+        }
+        for (key, message) in &mut s.messages {
+            if key.integration_id == id && message.state == DeliveryState::Queued {
+                message.state = DeliveryState::Failed;
+                message.next_attempt_at = None;
+                message.completed_at = Some(now);
+                message.last_error = Some("integration deleted".into());
+            }
+        }
         Ok(true)
     }
 
@@ -297,11 +317,6 @@ impl Store for MemoryStore {
         now: DateTime<Utc>,
     ) -> Result<ApplyOutcome, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        if let super::Mutation::CreateIntegration { community_host, .. } = &operation.mutation {
-            if s.deletions.contains_key(community_host) {
-                return Ok(ApplyOutcome::NotFound);
-            }
-        }
         if let Some(applied) = s.operations.get(&operation.operation_id) {
             return Ok(if !applied.matches(&operation) {
                 ApplyOutcome::Conflict

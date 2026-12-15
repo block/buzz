@@ -35,8 +35,7 @@ response before purging the relay. An already dispatched request cannot be recal
 Use the exact lower-case relay host stored on the integrations, including when
 providers deliver to a shared public host. Call once per host if the relay uses aliases.
 
-Apply the gateway migrations and upgrade **all** replicas before enabling this
-route. Older versions do not check the deletion record. Set
+Set
 `BUZZ_WEBHOOK_DELETION_AUTHORITY` to a JSON object such as
 `{"origin":"https://jobs.example.org","pubkey":"<job public key in hex>"}`.
 Use a dedicated Nostr key pair for the job. Its private key can authorize deletion
@@ -49,23 +48,20 @@ proof in `Authorization` and a JSON body of at most 1 KiB.
 
 ```json
 {
-  "community_host": "gone.example.org",
-  "operation_id": "ac524d65-5186-45de-b0bd-d631886e54a3"
+  "community_host": "gone.example.org"
 }
 ```
 
-The first call and retries return HTTP 200 with `{"deleted":true}`, even for an
-empty community. Retry a timeout or 503 with the **same non-nil operation UUID**
-and a fresh proof. Reused proofs return 401. Reusing either the host or the
-operation ID with a different counterpart returns 409.
-
 One transaction removes integrations, encrypted secrets, agent bindings, operation
-history, deliveries, messages and their groups. The permanent host and operation
-ID prevent new registrations and make retries safe. The handling replica drops
-its subscription watches immediately. Other replicas check for deleted hosts
-during the five-minute retention sweep. Subscription artifacts live on the relay
-and are removed by its own deletion process. Gateway-wide proof IDs expire on
-their usual five-minute schedule.
+history, deliveries, messages and their groups. The gateway uses retained operation
+history to identify records for integrations their owners already removed.
+Subscription artifacts live on the relay.
+
+The endpoint returns HTTP 200 with `{"deleted":true}` even if nothing matched.
+Retry a timeout or 503 with a fresh proof. Reused proofs return 401. The job may
+include a non-nil UUID as `operation_id` in the signed body. The gateway stores
+no deletion record and allows later registrations. Each call removes the records
+present at that time, so keep the community offline through retries.
 
 ## Configure an individually owned integration
 
@@ -108,7 +104,7 @@ configuration exceeds that limit. Pass the `next` UUID as `?after=…` on the ne
 request and include it in the signed URL. Both listing and deletion verify current ownership with the relay.
 To delete one, sign an empty-body
 `POST /v1/integrations/{id}/delete`. The gateway removes the configuration and
-its verification secrets and gateway delivery history, then returns `{"deleted":true}`. A repeat delete returns
+its verification secrets and returns `{"deleted":true}`. A repeat delete returns
 `404`. Previously published messages and relay agent profiles are retained.
 
 ```json
