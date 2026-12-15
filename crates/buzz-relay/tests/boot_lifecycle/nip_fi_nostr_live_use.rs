@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use super::management::{agent_evidence, assert_read_served};
+use super::management_postgres_tests::{agent_evidence, assert_read_served};
 use super::*;
 
 /// Every channel a relay subscribes to except the NIP-FI disconnect ones,

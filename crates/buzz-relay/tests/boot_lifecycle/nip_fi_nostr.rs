@@ -21,9 +21,9 @@ use super::{
 };
 
 #[path = "nip_fi_nostr_live_use.rs"]
-mod live_use;
+mod live_use_postgres_tests;
 #[path = "nip_fi_nostr_management.rs"]
-mod management;
+mod management_postgres_tests;
 
 const A: &str = "alpha.example.org";
 const B: &str = "beta.example.org";
