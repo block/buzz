@@ -309,12 +309,16 @@ async fn disable_and_remove_fence_live_sessions_without_revoking_other_communiti
 
 fn agent_evidence(agent: &Keys, owner: &Keys) -> [String; 1] {
     let now = Timestamp::now().as_secs();
-    let scope = format!("kind={ASSERTION_KIND}&created_at<{}", now + 120);
+    agent_evidence_until(agent, owner, now, now + 120)
+}
+
+fn agent_evidence_until(agent: &Keys, owner: &Keys, issued: u64, deadline: u64) -> [String; 1] {
+    let scope = format!("kind={ASSERTION_KIND}&created_at<{deadline}");
     [carrier(&assertion(
         agent,
         A,
-        now,
-        now + 120,
+        issued,
+        issued + 120,
         Some(delegation(owner, agent, &scope)),
     ))]
 }
@@ -407,7 +411,7 @@ async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
         .unwrap();
     publish(&relay, author, &evidence, &add_agent).await;
 
-    let due = Timestamp::now().as_secs() + 15;
+    let due = Timestamp::now().as_secs() + 20;
     let before_disable = schedule(&relay, author, &evidence, &channel, due, "before disable").await;
     relay.set_enabled(&community, false).await;
     relay.set_enabled(&community, true).await;
@@ -422,24 +426,42 @@ async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
     .await;
     relay.edit_key(&community, REMOVE, author).await;
     relay.edit_key(&community, ADD, author).await;
-    let current = schedule(&relay, author, &evidence, &channel, due, "current grant").await;
+    // Only the owner delegation expires before release. Keep the new grant
+    // and the channel permissions unchanged from acceptance through release.
+    let delegation_deadline = due - 5;
+    let issued = Timestamp::now().as_secs();
     assert!(
-        Timestamp::now().as_secs() < due,
-        "changes must commit before release is due"
+        issued < delegation_deadline,
+        "fixture must have time to enqueue before the deadline"
+    );
+    let short_delegation = agent_evidence_until(&agent, author, issued, delegation_deadline);
+    let current = schedule(
+        &relay,
+        &agent,
+        &short_delegation,
+        &channel,
+        due,
+        "current grant",
+    )
+    .await;
+    let accepted_by = Timestamp::now().as_secs();
+    assert!(
+        accepted_by < delegation_deadline,
+        "relay must accept the send before the NIP-OA deadline"
     );
 
     let database_url = std::env::var("DATABASE_URL").unwrap();
     let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(35), async {
+    tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let mut terminal = true;
             for ((schedule_id, _), signer, expected) in [
                 (&before_disable, author, ("cancelled", Some("disconnected"))),
                 (&before_remove, &agent, ("cancelled", Some("disconnected"))),
-                (&current, author, ("sent", None)),
+                (&current, &agent, ("sent", None)),
             ] {
-                let (state, reason): (String, Option<String>) = sqlx::query_as(
-                    "SELECT state, reason FROM scheduled_sends WHERE community_id = $1 AND author = $2 AND schedule_id = $3",
+                let (state, reason, ended_at): (String, Option<String>, Option<i64>) = sqlx::query_as(
+                    "SELECT state, reason, ended_at FROM scheduled_sends WHERE community_id = $1 AND author = $2 AND schedule_id = $3",
                 )
                 .bind(community.id.as_uuid())
                 .bind(signer.public_key().as_bytes().as_slice())
@@ -451,6 +473,11 @@ async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
                     terminal = false;
                 } else {
                     assert_eq!((state.as_str(), reason.as_deref()), expected, "schedule {schedule_id}");
+                    if schedule_id == &current.0 {
+                        let published_at = u64::try_from(ended_at.expect("sent timestamp")).unwrap();
+                        println!("delegated send accepted_by={accepted_by} oa_deadline={delegation_deadline} due={due} published_at={published_at}");
+                        assert!(published_at >= due, "relay published before the send was due");
+                    }
                 }
             }
             if terminal {
