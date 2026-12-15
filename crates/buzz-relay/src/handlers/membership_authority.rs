@@ -118,6 +118,10 @@ pub(crate) const AUTHORITY_IMMUTABLE: &str = "a channel's membership authority c
 const HANDOFF_NOT_SUPPORTED: &str =
     "restricted: changing a membership authority is not supported yet";
 
+/// Refusal for a kind:9023 until the relay decides requests.
+pub(crate) const DECISIONS_NOT_ACCEPTED: &str =
+    "restricted: membership decisions are not accepted yet";
+
 /// The `restricted:` rejection for kind:9000, 9001, 9021 and 9022 on a channel
 /// with a membership authority.
 pub(crate) fn membership_set_by_authority() -> String {
