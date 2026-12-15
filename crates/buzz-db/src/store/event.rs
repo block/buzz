@@ -3808,7 +3808,10 @@ impl Db {
         Ok((stored, inserted, deleted, pin_lists))
     }
 
-    /// Soft-delete NIP-29 discovery events for a channel created by a specific relay pubkey.
+    /// Soft-delete NIP-29 discovery events for a channel created by a specific relay pubkey,
+    /// and the member list its membership authority signed (NIP-MA), so a deleted
+    /// channel's list is no longer served. The channel row is read whether or not it
+    /// is already deleted.
     ///
     /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "soft_delete_discovery_events", system = "postgresql")]
@@ -3826,7 +3829,9 @@ impl Db {
         .await?;
         let result = sqlx::query(
             "UPDATE events SET deleted_at = NOW() \
-             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND deleted_at IS NULL AND kind IN (39000, 39001, 39002)",
+             WHERE community_id = $1 AND channel_id = $2 AND deleted_at IS NULL AND kind IN (39000, 39001, 39002) \
+               AND (pubkey = $3 OR (kind = 39002 AND pubkey = \
+                    (SELECT membership_authority FROM channels WHERE community_id = $1 AND id = $2)))",
         )
         .bind(community_id.as_uuid())
         .bind(channel_id)
