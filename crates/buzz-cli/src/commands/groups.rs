@@ -437,7 +437,7 @@ pub(crate) async fn resolve_mention_groups(
         .await?;
     if events.len() > MAX_RESOLVED_GROUPS as usize {
         return Err(CliError::Other(format!(
-            "could not resolve group handles: the community has more than {MAX_RESOLVED_GROUPS} mentionable groups"
+            "could not resolve group handles: more than {MAX_RESOLVED_GROUPS} channels carry the mentionable label"
         )));
     }
     let groups: Vec<GroupSummary> = events

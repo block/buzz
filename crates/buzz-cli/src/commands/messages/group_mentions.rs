@@ -70,7 +70,7 @@ pub(super) fn with_group_handles(
     if all_shown(&inline) {
         return Ok(inline);
     }
-    let own_line = format!("{}\n{added}", content.trim_end_matches([' ', '\t']));
+    let own_line = format!("{content}\n{added}");
     if all_shown(&own_line) {
         return Ok(own_line);
     }
@@ -138,6 +138,11 @@ mod tests {
         // After a closing fence the handles go on a new line; inside an
         // unclosed code block they would not show.
         assert_eq!(add("```\ncode\n```"), "```\ncode\n```\n@design @ops");
+        // The last line keeps its trailing spaces.
+        assert_eq!(
+            add("text\n\n    printf x  "),
+            "text\n\n    printf x  \n@design @ops"
+        );
         let error = with_group_handles("```\ncode", &g).unwrap_err();
         assert!(error.to_string().contains("outside code"), "{error}");
     }
