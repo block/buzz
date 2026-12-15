@@ -152,18 +152,19 @@ size is not a useful cap: a 334 KB GIF can decode to 200 million pixels.
 An upload may say how its image will be displayed with one `usage` tag in its
 kind 24242 Blossom auth event: `emoji`, `attachment` or `avatar`
 ([NIP-B7-labels](nips/NIP-B7-labels.md)). A missing, repeated or unknown tag
-counts as no hint. The hint picks the variant built right after the upload
-responds:
+counts as no hint. Every image upload stores its thumbnails; the hint picks
+the variant also built right after the upload responds:
 
-| `usage` | Built at upload |
+| `usage` | Also built at upload |
 |---|---|
 | `emoji` | emoji |
-| `attachment` | medium for a still, nothing for an animation |
+| `attachment` | medium |
 | `avatar` | nothing: avatars draw the thumbnail |
 | no hint | nothing |
 
-An animation's medium is its original, so an animated attachment has nothing
-to build. Only clients that send the hint read medium, so an upload without
+Nothing is built when the original already serves as the variant: when it
+fits within the variant's edge, or for an animated attachment, whose medium is
+its original. Only clients that send the hint read medium, so an upload without
 one builds nothing ahead of a request. Every variant URL works for every
 upload, so a wrong or missing hint costs one build on request, never a
 missing image. `buzz_media_upload_usage_total` counts accepted image uploads
