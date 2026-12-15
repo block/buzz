@@ -118,15 +118,13 @@ pub const NOT_DELETED: &[i32] = &[
     45010, 1059,
 ];
 
-/// Kinds users can publish that are kept outside `events`: reports go to
-/// `moderation_reports`, and product feedback to `product_feedback`, which
-/// account cleanup deletes.
-pub const STORED_ELSEWHERE: &[i32] = &[1984, 42000];
+/// Reports and product feedback use dedicated tables. Allowlist commands
+/// store the roster change and replay receipt outside `events`.
+pub const STORED_ELSEWHERE: &[i32] = &[1984, 9037, 9038, 42000];
 
-/// The relay never stores these signed events.
+/// Ephemeral kinds (NIP-01: 20000–29999). The relay never stores them.
 pub const NOT_STORED: &[i32] = &[
-    // Allowlist commands (9037/9038) leave only replay receipts. The rest are ephemeral.
-    9037, 9038, 20001, 20002, 20003, 22242, 24134, 24200, 24242, 24243, 24245, 24810, 27235, 28936,
+    20001, 20002, 20003, 22242, 24134, 24200, 24242, 24243, 24245, 24810, 27235, 28936,
 ];
 
 /// Unregistered kinds that old data can still hold. Content deletes them.
