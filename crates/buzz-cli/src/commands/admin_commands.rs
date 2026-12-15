@@ -9,7 +9,7 @@ use crate::{client::BuzzClient, error::CliError};
 #[derive(Args)]
 pub(crate) struct AdminCommandsArgs {
     /// Host of the target community. Point --relay at the admin API origin.
-    #[arg(long, global = true)]
+    #[arg(long)]
     community: String,
     #[command(subcommand)]
     action: Action,
@@ -137,4 +137,41 @@ async fn run_rename(
     let event = client.sign_event(builder.tags([tag])).await?;
     let path = format!("/api/admin/v1/commands/{id}/run_rename?{query}");
     client.post_json_authed(&path, &json!(event)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn parses_documented_approval_command() {
+        let cli = crate::Cli::try_parse_from([
+            "buzz",
+            "--relay",
+            "https://admin.example.org",
+            "admin-commands",
+            "--community",
+            "chat.example.org",
+            "approve-rename",
+            "--id",
+            "019590d4-a6d7-7e16-8ab6-25857e8ae077",
+            "--channel",
+            "327083dd-ed10-4afa-9c7e-c92f860fafb6",
+            "--from",
+            "old-name",
+            "--name",
+            "new-name",
+        ])
+        .expect("parse documented invocation");
+        let crate::Cmd::AdminCommands(args) = cli.command else {
+            panic!("expected admin commands");
+        };
+        assert_eq!(args.community, "chat.example.org");
+        let Action::ApproveRename(rename) = args.action else {
+            panic!("expected a rename approval");
+        };
+        assert_eq!(rename.body()["expected_name"], "old-name");
+        assert_eq!(rename.body()["new_name"], "new-name");
+    }
 }
