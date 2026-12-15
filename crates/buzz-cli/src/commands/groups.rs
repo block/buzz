@@ -37,7 +37,12 @@ const GROUP_TYPE: &str = "group";
 /// Most kind:39002 memberships `groups list --member` reads.
 const MAX_LISTED_MEMBERSHIPS: u32 = 10_000;
 
-/// Most groups `messages send --mention-group` reads to resolve handles.
+/// The label a relay with [`MENTIONABLE_GROUPS_EXTENSION`] puts on every
+/// mentionable group's kind:39000, beside the bare `["mentionable"]` flag.
+const MENTIONABLE_LABEL: &str = "mentionable";
+
+/// Most mentionable groups `messages send --mention-group` reads to resolve
+/// handles.
 /// More is an error rather than a handle wrongly reported missing.
 const MAX_RESOLVED_GROUPS: u32 = 10_000;
 
@@ -414,14 +419,17 @@ pub(crate) async fn resolve_mention_groups(
     require_mentionable_groups_support(client, "--mention-group").await?;
     // Only mentionable groups count: turning mentionable on stores a unique
     // handle, but a group nobody edited since handles arrived shows one
-    // derived from its name, which may repeat another's. One read serves
-    // every handle, from the writer: a replica that has not seen a handle
-    // move to another group would mention the group that gave it up.
+    // derived from its name, which may repeat another's. A relay that
+    // advertises the extension labels every mentionable group
+    // `["t", "mentionable"]`, so one read of that label serves every handle;
+    // the type and flag are still checked. The read is from the writer: a
+    // replica that has not seen a handle move to another group would mention
+    // the group that gave it up.
     let events = client
         .query_paginated(
             serde_json::json!({
                 "kinds": [39000],
-                "#t": [GROUP_TYPE],
+                "#t": [MENTIONABLE_LABEL],
                 "consistency": "strong",
             }),
             MAX_RESOLVED_GROUPS + 1,
@@ -429,7 +437,7 @@ pub(crate) async fn resolve_mention_groups(
         .await?;
     if events.len() > MAX_RESOLVED_GROUPS as usize {
         return Err(CliError::Other(format!(
-            "could not resolve group handles: the community has more than {MAX_RESOLVED_GROUPS} groups"
+            "could not resolve group handles: the community has more than {MAX_RESOLVED_GROUPS} mentionable groups"
         )));
     }
     let groups: Vec<GroupSummary> = events
@@ -598,6 +606,7 @@ mod tests {
                     &["t", "group"],
                     &["public"],
                     &["admin_adds"],
+                    &["t", "mentionable"],
                     &["handle", "reviewers"],
                     &["mentionable"],
                 ],
@@ -606,6 +615,7 @@ mod tests {
                 ARCHIVED,
                 &[
                     &["t", "group"],
+                    &["t", "mentionable"],
                     &["archived", "true"],
                     &["handle", "retired"],
                     &["mentionable"],
@@ -613,7 +623,14 @@ mod tests {
             ),
             metadata(
                 STREAM,
-                &[&["t", "stream"], &["public"], &["handle", "stream"]],
+                // A stream that claims the label and flag is still no group.
+                &[
+                    &["t", "stream"],
+                    &["t", "mentionable"],
+                    &["public"],
+                    &["handle", "stream"],
+                    &["mentionable"],
+                ],
             ),
             metadata(
                 LABELED,
@@ -1014,7 +1031,9 @@ mod tests {
         );
         let filters = state.filters.lock().unwrap().clone();
         assert!(
-            filters.iter().all(|f| f["consistency"] == "strong"),
+            filters.iter().all(
+                |f| f["consistency"] == "strong" && strings(f, "#t") == vec![MENTIONABLE_LABEL]
+            ),
             "{filters:?}"
         );
         for handle in ["quiet", "retired", "stream", "labeled"] {
