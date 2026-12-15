@@ -788,7 +788,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             if let Some(deny_map) = app_state.nip_fi_deny_map.as_deref() {
                 deny_map.begin_restore();
             }
-        } else if nip_fi.mode.evaluates() {
+        } else if nip_fi.mode.evaluates() && !nip_fi.is_virtual_only() {
             return Err(anyhow::anyhow!(
                 "NIP-FI: failed to construct JWKS key source \
                  (empty or duplicate issuer config)"

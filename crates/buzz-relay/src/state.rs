@@ -1990,6 +1990,11 @@ impl AppState {
     pub(crate) fn nip_fi_communities(&self) -> crate::nip_fi_core::Communities<'_> {
         use crate::nip_fi_config::CommunitySource;
         use crate::nip_fi_core::Communities;
+        if self.config.nip_fi.is_virtual_only() {
+            // Empty static map: every JWT lookup is a confirmed unmapped miss
+            // (never grants JWT access, never masquerades as a resolver outage).
+            return Communities::Env(&self.config.nip_fi.communities);
+        }
         match (self.config.nip_fi.source, &self.nip_fi_resolver) {
             (CommunitySource::Env, _) => Communities::Env(&self.config.nip_fi.communities),
             (CommunitySource::Database, Some(resolver)) => Communities::Database(resolver),
@@ -3627,8 +3632,9 @@ type NipFiComponents = (
 fn build_nip_fi_components(config: &crate::config::Config) -> NipFiComponents {
     use buzz_auth::{FederatedAssertionVerifier, HttpJwksFetcher, ProductionJwksSource};
 
-    if !config.nip_fi.mode.evaluates() {
+    if !config.nip_fi.mode.evaluates() || config.nip_fi.is_virtual_only() {
         // Off: no enforcement. DenyProtected: verifier never consulted (always 503).
+        // Virtual-only: explicit BUZZ_NIP_FI_ISSUERS=[]; no external JWT issuers or JWKS.
         return (None, None);
     }
 

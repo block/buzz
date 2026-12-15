@@ -60,7 +60,10 @@ pub use jwks::{
 #[cfg(any(test, feature = "test-utils"))]
 pub use jwks::ToggleJwksFetcher;
 pub use provision::{BindRefusal, ProvisionBindingError, ProvisionBindingPolicy};
-pub use startup::{validate_nip_fi_config, NipFiMode, NipFiStartupError};
+pub use startup::{
+    validate_nip_fi_config, validate_nip_fi_config_allow_empty_registry, NipFiMode,
+    NipFiStartupError,
+};
 pub use verifier::{
     AssertionKeySet, FederatedAssertionVerifier, IssuerKeySource, VerifierError, VerifyAssertion,
 };

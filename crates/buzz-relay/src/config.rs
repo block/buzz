@@ -1081,6 +1081,7 @@ impl Config {
         let nip_fi_resolver_bounds =
             crate::nip_fi_resolver::ResolverBounds::from_snapshot(env, db_pool_size)?;
         if nip_fi.source == crate::nip_fi_config::CommunitySource::Database
+            && !nip_fi.is_virtual_only()
             && nip_fi_provision_binding.is_none()
         {
             return Err(ConfigError::InvalidValue(
@@ -1646,6 +1647,20 @@ mod tests {
         );
         let config = Config::from_env().expect("complete database-source config");
         assert!(config.nip_fi_provision_binding.is_some());
+    }
+
+    #[test]
+    fn database_source_virtual_only_starts_without_provision_binding() {
+        let _guards = env_guards();
+        std::env::set_var("BUZZ_NIP_FI_MODE", "enforce");
+        std::env::set_var("BUZZ_NIP_FI_COMMUNITY_SOURCE", "database");
+        std::env::set_var("BUZZ_NIP_FI_ISSUERS", "[]");
+        std::env::set_var("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS", "3600");
+        std::env::remove_var("BUZZ_NIP_FI_PROVISION_BINDING");
+
+        let config = Config::from_env().expect("virtual-only enforce config");
+        assert!(config.nip_fi.is_virtual_only());
+        assert!(config.nip_fi_provision_binding.is_none());
     }
 
     // Mutation: parsing the resolver bounds only when the resolver is built
