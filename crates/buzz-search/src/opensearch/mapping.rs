@@ -65,6 +65,11 @@ pub(crate) fn supported_versions_text() -> String {
         .join(", ")
 }
 
+/// The [`SearchError::Unsupported`] message of a `has:` search of an index
+/// whose mapping lacks the `has` field (see [`Mapping::supports_has`]).
+pub(crate) const HAS_REQUIRES_NEWER_MAPPING: &str =
+    "search_has requires mapping version 6 or newer";
+
 /// One supported mapping version's document shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mapping {

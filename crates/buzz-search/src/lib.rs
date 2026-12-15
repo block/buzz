@@ -150,15 +150,15 @@ impl SearchService {
     /// [`SearchError::Registry`]) so callers can distinguish 400 from 503.
     pub async fn ensure_search_has_supported(&self) -> Result<(), SearchError> {
         let Some(opensearch) = &self.opensearch else {
-            return Err(SearchError::Unsupported("search_has requires OpenSearch"));
+            return Err(SearchError::Unsupported(backend::HAS_REQUIRES_OPENSEARCH));
         };
         if !opensearch.is_opensearch_serving() {
-            return Err(SearchError::Unsupported("search_has requires OpenSearch"));
+            return Err(SearchError::Unsupported(backend::HAS_REQUIRES_OPENSEARCH));
         }
         let index = opensearch.target().resolve().await?;
         if !index.supports_has() {
             return Err(SearchError::Unsupported(
-                "search_has requires mapping version 6 or newer",
+                opensearch::HAS_REQUIRES_NEWER_MAPPING,
             ));
         }
         Ok(())
@@ -226,10 +226,10 @@ impl SearchService {
     ) -> Result<SearchResult, SearchError> {
         use backend::{primary, Engine, Route};
         let route = match &self.opensearch {
-            None if !query.has.is_empty() => {
-                return Err(SearchError::Unsupported("search_has requires OpenSearch"));
+            None => {
+                backend::admit_has_search(query, None)?;
+                Route::Postgres
             }
-            None => Route::Postgres,
             Some(opensearch) => opensearch.route(query)?,
         };
         let postgres = || {
@@ -271,10 +271,10 @@ impl SearchService {
     /// Postgres while the relay shadows, and records no metrics.
     pub async fn search_scored(&self, query: &SearchQuery) -> Result<ScoredResult, SearchError> {
         let target = match &self.opensearch {
-            None if !query.has.is_empty() => {
-                return Err(SearchError::Unsupported("search_has requires OpenSearch"));
+            None => {
+                backend::admit_has_search(query, None)?;
+                None
             }
-            None => None,
             Some(opensearch) => opensearch.serving(query)?,
         };
         match target {
