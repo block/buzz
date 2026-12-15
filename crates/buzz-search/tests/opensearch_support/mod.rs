@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use buzz_core::CommunityId;
 use buzz_db::channel::{ChannelType, ChannelVisibility};
+use buzz_db::search_index::GenerationNames;
 use buzz_db::search_outbox::SearchDocument;
 use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget, Scope};
 use buzz_search::opensearch::{supports_mapping_version, SearchIndex, MAPPING_VERSION};
@@ -512,6 +513,44 @@ pub async fn next_version(db: &Db) -> i64 {
         .fetch_one(db.pool())
         .await
         .expect("next version")
+}
+
+/// Record generations straight into the registry at [`MAPPING_VERSION`], in
+/// one transaction so they share one `now()`. Each row is `(generation,
+/// names, state, created)`, where `created` is how long ago its index was
+/// created, or `None` while it is not. A `retired` row is retired now.
+pub async fn seed_generations(db: &Db, rows: &[(i64, &GenerationNames, &str, Option<Duration>)]) {
+    let mut tx = db.pool().begin().await.expect("begin");
+    for (generation, names, state, created) in rows {
+        sqlx::query(
+            "INSERT INTO search_index_generations \
+                 (generation, index_name, write_alias, mapping_version, state, \
+                  index_created_at, retired_at) \
+             VALUES ($1, $2, $3, $4, $5::text, now() - $6 * interval '1 second', \
+                     CASE WHEN $5::text = 'retired' THEN now() END)",
+        )
+        .bind(generation)
+        .bind(&names.index_name)
+        .bind(&names.write_alias)
+        .bind(MAPPING_VERSION as i32)
+        .bind(state)
+        .bind(created.map(|age| age.as_secs_f64()))
+        .execute(&mut *tx)
+        .await
+        .expect("seed generation");
+    }
+    tx.commit().await.expect("commit generations");
+}
+
+/// `base` aimed at recorded generation `generation`.
+pub async fn recorded(db: &Db, base: &SearchIndex, generation: i64) -> SearchIndex {
+    let recorded = db
+        .search_index_store()
+        .get(generation)
+        .await
+        .expect("read generation")
+        .expect("generation is recorded");
+    base.at(&recorded)
 }
 
 /// Each generation's number and state, oldest first.
