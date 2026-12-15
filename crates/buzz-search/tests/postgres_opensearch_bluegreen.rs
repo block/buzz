@@ -31,8 +31,8 @@ use uuid::Uuid;
 
 use opensearch_support::{
     channel, channel_message, delete, document_of, find, fixed_backend, message, message_at,
-    new_prefix, next_version, opensearch_client, raw_client, raw_exists, search, service, sync_db,
-    unsupported_version, Create, Proxy,
+    new_prefix, next_version, opensearch_client, raw_client, raw_exists, search, series,
+    series_text, service, sync_db, unsupported_version, Create, Proxy,
 };
 
 /// Helper: bootstrap a clean active generation 1 with a completed backfill,
@@ -179,15 +179,6 @@ async fn bluegreen_lifecycle(active_version: i32) {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let scrape = recorder.handle();
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    let indexed = |series: &str| -> u64 {
-        scrape
-            .render()
-            .lines()
-            .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
-            .map_or(0, |value| {
-                value.parse::<f64>().expect("metric value") as u64
-            })
-    };
     let indexed_counts = || {
         [
             "buzz_search_indexed_documents_total{op=\"write\"}",
@@ -195,7 +186,7 @@ async fn bluegreen_lifecycle(active_version: i32) {
             "buzz_search_building_indexed_documents_total{op=\"write\"}",
             "buzz_search_building_indexed_documents_total{op=\"remove\"}",
         ]
-        .map(indexed)
+        .map(|name| series(&scrape, name))
     };
 
     let db = sync_db().await;
@@ -1083,12 +1074,7 @@ async fn bluegreen_stalled_build_surfaces_backlog_gauge_and_abort_drains_it() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let scrape = recorder.handle();
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    let building_depth = || {
-        scrape.render().lines().find_map(|line| {
-            line.strip_prefix("buzz_search_building_outbox_depth ")
-                .map(str::to_owned)
-        })
-    };
+    let building_depth = || series_text(&scrape, "buzz_search_building_outbox_depth");
 
     let db = sync_db().await;
     let community = search_suite::mk_community(db.pool(), "bluegreen-stalled.example").await;
