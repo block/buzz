@@ -429,10 +429,28 @@ async fn assert_scheduled_owner_grant(
 #[tokio::test]
 #[ignore = "requires PostgreSQL and Redis"]
 async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
-    let relay = Relay::start(&[
-        ("BUZZ_SCHEDULED_SENDS_ACCEPTING", "true"),
-        ("BUZZ_SCHEDULED_SENDS_ENABLED", "true"),
-    ]);
+    let relay = Relay::start(SCHEDULING);
+    queued_sends_follow_grant_changes(&relay, &relay).await;
+}
+
+// FI-TRACE-VIRTUAL-DEFERRED-TRUST, across pods: the accepting pod's release
+// sees grant changes another pod committed.
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn queued_messages_follow_grant_changes_committed_on_another_pod() {
+    let relay = Relay::start(SCHEDULING);
+    let manager = Relay::start(SCHEDULING);
+    queued_sends_follow_grant_changes(&relay, &manager).await;
+}
+
+const SCHEDULING: &[(&str, &str)] = &[
+    ("BUZZ_SCHEDULED_SENDS_ACCEPTING", "true"),
+    ("BUZZ_SCHEDULED_SENDS_ENABLED", "true"),
+];
+
+/// `relay` accepts every send; `manager` commits every grant change. Default
+/// Off runs no grant sweep, so each retired send is cancelled by release alone.
+async fn queued_sends_follow_grant_changes(relay: &Relay, manager: &Relay) {
     let community = seed(A, false).await;
     let author = &community.owner;
     let agent = Keys::generate();
@@ -454,23 +472,23 @@ async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
         .tags([tag(["h", &channel]), tag(["name", "schedule-test"])])
         .sign_with_keys(author)
         .unwrap();
-    publish(&relay, author, &evidence, &create).await;
+    publish(relay, author, &evidence, &create).await;
     let add_agent = buzz_sdk::build_add_member(channel_id, &agent.public_key().to_hex(), None)
         .unwrap()
         .sign_with_keys(author)
         .unwrap();
-    publish(&relay, author, &evidence, &add_agent).await;
+    publish(relay, author, &evidence, &add_agent).await;
 
     let database_url = std::env::var("DATABASE_URL").unwrap();
     let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
     let due = Timestamp::now().as_secs() + 20;
-    let before_disable = schedule(&relay, author, &evidence, &channel, due, "before disable").await;
+    let before_disable = schedule(relay, author, &evidence, &channel, due, "before disable").await;
     let initial_generation =
         assert_scheduled_owner_grant(&pool, &community, author, &before_disable.0).await;
-    relay.set_enabled(&community, false).await;
-    relay.set_enabled(&community, true).await;
+    manager.set_enabled(&community, false).await;
+    manager.set_enabled(&community, true).await;
     let before_remove = schedule(
-        &relay,
+        relay,
         &agent,
         &delegated,
         &channel,
@@ -481,8 +499,8 @@ async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
     let reenabled_generation =
         assert_scheduled_owner_grant(&pool, &community, &agent, &before_remove.0).await;
     assert_ne!(initial_generation, reenabled_generation, "re-enabled grant");
-    relay.edit_key(&community, REMOVE, author).await;
-    relay.edit_key(&community, ADD, author).await;
+    manager.edit_key(&community, REMOVE, author).await;
+    manager.edit_key(&community, ADD, author).await;
     // Only the owner delegation expires before release. Keep the new grant
     // and the channel permissions unchanged from acceptance through release.
     let delegation_deadline = due - 5;
@@ -493,7 +511,7 @@ async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
     );
     let short_delegation = agent_evidence_until(&agent, author, issued, delegation_deadline);
     let current = schedule(
-        &relay,
+        relay,
         &agent,
         &short_delegation,
         &channel,
