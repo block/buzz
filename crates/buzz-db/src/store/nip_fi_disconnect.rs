@@ -25,6 +25,7 @@ use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgConnection, Row};
 
+use crate::agent_grant::nip_fi_grant_fence_sql;
 use crate::error::{DbError, Result};
 use crate::observability::WriterOperation;
 use crate::Db;
@@ -695,11 +696,14 @@ impl Db {
 
     /// Delete up to `limit` expired rows from `nip_fi_disconnects` whose
     /// `retain_until_secs` has elapsed, that are no longer active, and that no
-    /// longer fence any pending row in `scheduled_sends`.
+    /// longer fence any pending schedule or enabled grant.
     ///
     /// Sweep-gated retention keeps disconnect rows around `max(L, 60s) + drift`
     /// in steady state while holding them for up to the full 120-day schedule
     /// horizon if a disconnect sweep is delayed or a community is write-fenced.
+    /// Retain shadow fences even on a pod that ignores them. If no sweeper
+    /// honors that mode, a matching grant holds the record until retirement or
+    /// replacement removes its admission.
     #[datastore_span(name = "prune_expired_nip_fi_disconnects", system = "postgresql")]
     pub async fn prune_expired_nip_fi_disconnects(&self, limit: i64) -> Result<u64> {
         if limit <= 0 {
@@ -708,7 +712,7 @@ impl Db {
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
         let (_, now_secs, now_nanos) = storage_clock_now_on(&mut conn).await?;
-        // scope-lint: fleet: operator-global nip_fi_disconnects pruner checks pending scheduled_sends across all non-tombstone communities
+        // scope-lint: fleet: operator-global pruner checks schedules and grants across all non-tombstone communities
         let deleted = sqlx::query(concat!(
             "DELETE FROM nip_fi_disconnects \
              WHERE id IN ( \
@@ -746,6 +750,13 @@ impl Db {
                 "s.admitted_at_secs",
                 "s.admitted_at_nanos"
             ),
+            "      ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM agent_grant_admissions a \
+                       JOIN communities c ON c.id = a.community_id \
+                       WHERE NOT a.disabled AND c.deletion_state <> 'tombstone' \
+                         AND ",
+            nip_fi_grant_fence_sql!(),
             "      ) \
                  ORDER BY d.retain_until_secs, d.id \
                  LIMIT $3 \

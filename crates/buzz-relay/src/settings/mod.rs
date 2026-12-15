@@ -509,6 +509,12 @@ pub static ALLOW_NIP_OA_AUTH: Startup<bool> = startup(
     Parse::Lenient(false, true_or_1),
     "Accept NIP-OA owner attestations for agent auth.",
 );
+pub static AGENT_BINDINGS: Startup<bool> = startup(
+    "BUZZ_AGENT_BINDINGS",
+    ACCESS,
+    strict_bool!("BUZZ_AGENT_BINDINGS", false),
+    "Accept new active agent role grants; retirements are always accepted.",
+);
 pub static WORKFLOW_ALLOW_HTTP_WEBHOOKS: Startup<bool> = startup(
     "BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS",
     ACCESS,
@@ -1782,6 +1788,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &PUBKEY_ALLOWLIST,
     &REQUIRE_RELAY_MEMBERSHIP,
     &ALLOW_NIP_OA_AUTH,
+    &AGENT_BINDINGS,
     &WORKFLOW_ALLOW_HTTP_WEBHOOKS,
     &AGE_ATTESTATION_REQUIRED,
     &MEDIA_READ_MODE,

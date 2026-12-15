@@ -88,6 +88,7 @@ Read once at startup.
 | `BUZZ_PUBKEY_ALLOWLIST` | `false` | Only allowlisted pubkeys may connect. |
 | `BUZZ_REQUIRE_RELAY_MEMBERSHIP` | `false` | Only relay members may connect. |
 | `BUZZ_ALLOW_NIP_OA_AUTH` | `false` | Accept NIP-OA owner attestations for agent auth. |
+| `BUZZ_AGENT_BINDINGS` | `false` | Accept new active agent role grants; retirements are always accepted. |
 | `BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS` | `false` | Allow plain-HTTP workflow webhooks. |
 | `BUZZ_AGE_ATTESTATION_REQUIRED` | `false` | Require an age attestation to join. |
 | `BUZZ_MEDIA_READ_MODE` | `off` | Media read authorization mode. |
