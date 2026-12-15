@@ -8,6 +8,9 @@
 //! authority has the final say. Everything else that writes membership
 //! refuses these channels (see `channel_members::refuse_authority_channel`).
 //!
+//! Each accepted list is also recorded in `membership_authority_lists`, in the
+//! same transaction, for the decisions that may cite it later.
+//!
 //! The list's size is bounded by the relay's maximum event size, which caps
 //! how many members one list can name. The spec leaves very large channels
 //! open (`docs/nips/NIP-MA.md`, "Open questions").
@@ -285,6 +288,21 @@ async fn apply_authority_list(
     if !changes.is_empty() {
         queue_discovery_refresh(&mut tx, channel_id).await?;
     }
+    // Kept in the same transaction as the list: a decision may cite it after a
+    // newer one has replaced it, and a list that is accepted is never missing
+    // from the history.
+    let seconds = i64::try_from(event.created_at.as_secs())
+        .map_err(|_| DbError::InvalidTimestamp(i64::MAX))?;
+    let list_created_at =
+        DateTime::<Utc>::from_timestamp(seconds, 0).ok_or(DbError::InvalidTimestamp(seconds))?;
+    crate::store::membership_authority_lists::record_list(
+        &mut tx,
+        channel_id,
+        event.id.as_bytes(),
+        list_created_at,
+        &list.members,
+    )
+    .await?;
     tx.commit().await?;
 
     Ok(AuthorityListWrite::Applied(Box::new(
@@ -337,35 +355,39 @@ pub(crate) async fn queue_discovery_refresh(
     Ok(())
 }
 
-/// The position of the newest list the authority has for the channel, which
-/// the next list must beat. It counts a soft-deleted list too: an operator can
-/// take the current kind:39002 down (NIP-MA), which changes no membership, and
-/// the next list still has to be newer than the one taken down. A superseded
+/// The position of the newest list the channel has accepted, which the next
+/// list must beat. It is read from the kept lists, so it survives an operator
+/// taking the kind:39002 down (NIP-MA); a channel whose lists predate those
+/// rows falls back to its newest kind:39002, live or taken down. A superseded
 /// list is hard-deleted ([`crate::replaceable::hard_deletes_superseded`]), so
-/// the newest row, live or not, is the list that was current.
-///
-/// This is not `replacement_sql`'s head read, which stops at live rows.
-/// A taken-down list's row stays after the next list lands, since a
+/// that newest row is the list that was current. It is not `replacement_sql`'s
+/// head read, which stops at live rows.
+/// A taken-down list's events row stays after the next list lands, since a
 /// supersede hard-deletes only live rows; those rows are harmless, because
-/// this read takes only the newest.
+/// the fallback takes only the newest.
 async fn held_head(
     tx: &mut crate::CommunityTx,
     kind: i32,
     signer: &[u8],
     channel_id: Uuid,
 ) -> Result<Option<ListHead>> {
-    let head: Option<(DateTime<Utc>, Vec<u8>)> = sqlx::query_as(
-        "SELECT created_at, id FROM events \
-         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id = $4 \
-         ORDER BY created_at DESC, id ASC LIMIT 1",
-    )
-    .bind(tx.community().as_uuid())
-    .bind(kind)
-    .bind(signer)
-    .bind(channel_id)
-    .fetch_optional(tx.conn())
-    .await?;
-    head.map(|(created_at, id)| {
+    let head = match crate::store::membership_authority_lists::newest_list(tx, channel_id).await? {
+        Some(kept) => Some(kept),
+        None => {
+            sqlx::query_as(
+                "SELECT created_at, id FROM events \
+                 WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id = $4 \
+                 ORDER BY created_at DESC, id ASC LIMIT 1",
+            )
+            .bind(tx.community().as_uuid())
+            .bind(kind)
+            .bind(signer)
+            .bind(channel_id)
+            .fetch_optional(tx.conn())
+            .await?
+        }
+    };
+    head.map(|(created_at, id): (DateTime<Utc>, Vec<u8>)| {
         Ok(ListHead {
             created_at: u64::try_from(created_at.timestamp())
                 .map_err(|_| DbError::InvalidTimestamp(created_at.timestamp()))?,
