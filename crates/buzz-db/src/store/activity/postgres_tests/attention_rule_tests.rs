@@ -334,7 +334,7 @@ async fn activity_thread_without_an_attention_pointer_follows_its_newest_reply()
     )
     .bind(f.community.as_uuid())
     .bind(root.id.as_bytes().as_slice())
-    .bind(DateTime::from_timestamp(root.created_at.as_u64() as i64, 0).expect("time"))
+    .bind(DateTime::from_timestamp(root.created_at.as_secs() as i64, 0).expect("time"))
     .bind(f.me.public_key().to_bytes().as_slice())
     .execute(&f.pool)
     .await
