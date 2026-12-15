@@ -1,0 +1,496 @@
+//! Runtime trace schema and independent replay checker for NIP-FI key
+//! allowlists (`docs/spec/NipFi.tla`).
+//!
+//! A community lists ordinary Nostr keys. A listed key signs in for itself
+//! as a Client; an agent signs in as an Agent with a NIP-OA tag from a
+//! listed owner. Either way the *principal* is the listed key, and both
+//! admissions consult the same list. The relay decides at admission, at
+//! every live use, at enqueue of deferred work and at its execution.
+//!
+//! Each trace action is one of those decisions, or a change to what is
+//! trusted. The checker keeps its own trust state, built only from
+//! [`FiAction::Policy`] and [`FiAction::Remove`] steps, and judges every
+//! allow against it, never against what the deciding process believed.
+//! That is what makes a stale pod visible: a pod still serving a removed
+//! key emits an allow the checker's current state forbids.
+//!
+//! The six invariants and where they bite:
+//!
+//! | Invariant | Rule |
+//! |-----------|------|
+//! | `SelfTrusted` | an allowed Client admission's signer is listed |
+//! | `DelegationTrusted` | an allowed Agent admission's owner is listed, its OA verified and owner ≠ agent |
+//! | `CommunityBound` | an allowed admission's signed audience is the bound community, which is configured |
+//! | `MembershipIndependent` | an allowed use or execution had access; listing never grants it |
+//! | `LiveTrustCurrent` | an allowed live use or enqueue is fresh, currently trusted and unfenced |
+//! | `DeferredTrustCurrent` | an allowed execution is currently trusted and unfenced; freshness is not required |
+//!
+//! A removal fences every admission of that principal in that community
+//! made before it. A later regrant lets new admissions in but never revives
+//! a fenced one or the work it queued.
+//!
+//! Denials are always legal here: the relay may refuse for reasons outside
+//! the model. Whether a scenario's refusals actually happened is coverage,
+//! declared by the scenario as [`Expect`] entries outside the emitter.
+//!
+//! The same independence rule as the rest of this crate applies: nothing
+//! here calls production decision code.
+//!
+//! Limits: like the rest of this crate, this checks the executions that
+//! ran. Signature and OA verification are trusted as [`FiEvidence`]; the
+//! checker judges only what the relay did with that result. Time is the
+//! deciding process's clock, so a use within skew of its deadline is judged
+//! as that process saw it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::transitions::TransitionError;
+use crate::{ActorLabel, OpaqueId};
+
+/// NIP-FI seam schema version. Bump on any backwards-incompatible change.
+pub const FI_SCHEMA_VERSION: u32 = 1;
+
+/// A relay decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FiVerdict {
+    /// The request proceeds.
+    Allow,
+    /// The request is refused.
+    Deny,
+}
+
+/// The transport an admission arrived on. All three share one admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FiTransport {
+    /// An HTTP request.
+    Http,
+    /// The root WebSocket.
+    Ws,
+    /// The audio WebSocket.
+    Audio,
+}
+
+/// What the sign-in event's checks found, apart from trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FiEvidence {
+    /// Signature, signer pairing, lifetime and any OA tag verified.
+    Valid,
+    /// The event or its signer pairing failed.
+    Invalid,
+    /// An `auth` tag is present and fails. Never falls back to self.
+    BadOa,
+}
+
+/// Channel and membership access at a use, read by the deciding process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FiAccess {
+    /// Member with access to the target.
+    Allowed,
+    /// Not a member.
+    Nonmember,
+    /// Banned.
+    Banned,
+    /// No access to the channel.
+    NoChannel,
+}
+
+/// The kind of use of an admitted session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FiUse {
+    /// A live request on the session (HTTP request body, WS frame).
+    Live,
+    /// Acceptance of deferred work, such as a Send Later instruction.
+    Enqueue,
+}
+
+/// One action at the NIP-FI seam.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FiAction {
+    /// The allowlist a community serves, from the shared source of truth.
+    /// A community with no `policy` step is unconfigured. Adding a key back
+    /// after a removal is a regrant.
+    Policy {
+        /// The community's canonical URI, opaque.
+        community: OpaqueId,
+        /// Its listed keys. Empty disables the issuer there.
+        keys: BTreeSet<ActorLabel>,
+    },
+    /// A removal committed to the shared store for `principal` in
+    /// `community`. It unlists the key and fences every earlier admission
+    /// of that principal there, on every pod. A later `policy` step listing
+    /// the key again is a regrant: it admits anew and revives nothing.
+    Remove {
+        /// The community, opaque.
+        community: OpaqueId,
+        /// The removed key.
+        principal: ActorLabel,
+    },
+    /// An admission decision.
+    Admit {
+        /// Opaque session id, shared by every use of this admission.
+        session: OpaqueId,
+        /// The transport.
+        transport: FiTransport,
+        /// The community the request's Host bound to.
+        community: OpaqueId,
+        /// The signed event's `aud`, opaque on the same labelling.
+        aud: OpaqueId,
+        /// The event's signer.
+        signer: ActorLabel,
+        /// The NIP-OA owner, `null` for a self Client. Required on the wire:
+        /// an emitter that forgets it must not read as a Client.
+        #[serde(deserialize_with = "Option::deserialize")]
+        owner: Option<ActorLabel>,
+        /// What the event's own checks found.
+        evidence: FiEvidence,
+        /// Earliest authority deadline in milliseconds: `exp`, `iat`+max age
+        /// and any OA `created_at<T`.
+        deadline: u64,
+        /// The decision.
+        verdict: FiVerdict,
+    },
+    /// A use of an admitted session.
+    Use {
+        /// The session used.
+        session: OpaqueId,
+        /// Live request or enqueue.
+        kind: FiUse,
+        /// The work an enqueue creates, `null` for live.
+        #[serde(deserialize_with = "Option::deserialize")]
+        work: Option<OpaqueId>,
+        /// Decision time in milliseconds.
+        at: u64,
+        /// Access read for this use.
+        access: FiAccess,
+        /// The decision.
+        verdict: FiVerdict,
+    },
+    /// Execution of deferred work.
+    Execute {
+        /// The work, as named by its enqueue.
+        work: OpaqueId,
+        /// Decision time in milliseconds.
+        at: u64,
+        /// Access read inside the execution transaction.
+        access: FiAccess,
+        /// The decision: `allow` publishes, `deny` ends it unsent.
+        verdict: FiVerdict,
+    },
+    /// The seam exited without recording anything.
+    ImplBug {
+        /// The seam that exited silently.
+        seam: String,
+    },
+}
+
+impl FiAction {
+    /// A short stable name for the action kind.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            FiAction::Policy { .. } => "policy",
+            FiAction::Remove { .. } => "remove",
+            FiAction::Admit { .. } => "admit",
+            FiAction::Use {
+                kind: FiUse::Live, ..
+            } => "live",
+            FiAction::Use {
+                kind: FiUse::Enqueue,
+                ..
+            } => "enqueue",
+            FiAction::Execute { .. } => "execute",
+            FiAction::ImplBug { .. } => "impl_bug",
+        }
+    }
+}
+
+/// One step in a NIP-FI trace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiStep {
+    /// Schema version; must equal [`FI_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// The action at the seam.
+    pub action: FiAction,
+}
+
+impl FiStep {
+    /// A step at the current schema version.
+    pub fn new(action: FiAction) -> Self {
+        Self {
+            schema_version: FI_SCHEMA_VERSION,
+            action,
+        }
+    }
+}
+
+/// A decision a scenario requires, declared by the scenario and never by
+/// the emitter. `community` narrows it to one community; for `execute`,
+/// the community of the session that enqueued the work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expect {
+    /// Action kind, as [`FiAction::kind`] names it.
+    pub kind: &'static str,
+    /// Required verdict, if the kind has one.
+    pub verdict: Option<FiVerdict>,
+    /// Required community, if any.
+    pub community: Option<OpaqueId>,
+}
+
+impl Expect {
+    /// Require a `kind` decision with `verdict` in `community`.
+    pub fn at(kind: &'static str, verdict: FiVerdict, community: &str) -> Self {
+        Self {
+            kind,
+            verdict: Some(verdict),
+            community: Some(OpaqueId(community.to_string())),
+        }
+    }
+}
+
+struct Session<'a> {
+    community: &'a OpaqueId,
+    principal: &'a ActorLabel,
+    deadline: u64,
+    fenced: bool,
+}
+
+/// Check a NIP-FI trace against the model, then check that every decision
+/// in `required` appeared.
+pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), TransitionError> {
+    if trace.is_empty() {
+        return Err(breach("empty nip-fi trace"));
+    }
+    let mut policy: BTreeMap<&OpaqueId, BTreeSet<&ActorLabel>> = BTreeMap::new();
+    let mut sessions: BTreeMap<&OpaqueId, Session<'_>> = BTreeMap::new();
+    // work -> the session that enqueued it.
+    let mut work: BTreeMap<&OpaqueId, &OpaqueId> = BTreeMap::new();
+    let mut seen: BTreeSet<(&'static str, Option<FiVerdict>, &OpaqueId)> = BTreeSet::new();
+
+    for (i, step) in trace.iter().enumerate() {
+        if step.schema_version != FI_SCHEMA_VERSION {
+            return Err(illegal(
+                i,
+                format!(
+                    "schema version {} is not {FI_SCHEMA_VERSION}",
+                    step.schema_version
+                ),
+            ));
+        }
+        let kind = step.action.kind();
+        match &step.action {
+            FiAction::Policy { community, keys } => {
+                policy.insert(community, keys.iter().collect());
+                seen.insert((kind, None, community));
+            }
+            FiAction::Remove {
+                community,
+                principal,
+            } => {
+                if let Some(keys) = policy.get_mut(community) {
+                    keys.remove(principal);
+                }
+                for s in sessions.values_mut() {
+                    if s.community == community && s.principal == principal {
+                        s.fenced = true;
+                    }
+                }
+                seen.insert((kind, None, community));
+            }
+            FiAction::Admit {
+                session,
+                community,
+                aud,
+                signer,
+                owner,
+                evidence,
+                deadline,
+                verdict,
+                ..
+            } => {
+                if sessions.contains_key(session) {
+                    return Err(illegal(i, "session admitted twice".into()));
+                }
+                seen.insert((kind, Some(*verdict), community));
+                if *verdict == FiVerdict::Deny {
+                    continue;
+                }
+                let role = if owner.is_some() { "Agent" } else { "Client" };
+                let principal = owner.as_ref().unwrap_or(signer);
+                if aud != community {
+                    return Err(illegal(
+                        i,
+                        "CommunityBound: admitted an event signed for another community".into(),
+                    ));
+                }
+                let Some(keys) = policy.get(community) else {
+                    return Err(illegal(
+                        i,
+                        "CommunityBound: admitted in an unconfigured community".into(),
+                    ));
+                };
+                if *evidence != FiEvidence::Valid {
+                    return Err(illegal(
+                        i,
+                        format!("{role} admitted on {evidence:?} evidence"),
+                    ));
+                }
+                if owner.as_ref() == Some(signer) {
+                    return Err(illegal(
+                        i,
+                        "DelegationTrusted: agent is its own owner".into(),
+                    ));
+                }
+                if !keys.contains(principal) {
+                    let inv = if owner.is_some() {
+                        "DelegationTrusted: owner"
+                    } else {
+                        "SelfTrusted: signer"
+                    };
+                    return Err(illegal(i, format!("{inv} is not listed in this community")));
+                }
+                sessions.insert(
+                    session,
+                    Session {
+                        community,
+                        principal,
+                        deadline: *deadline,
+                        fenced: false,
+                    },
+                );
+            }
+            FiAction::Use {
+                session,
+                kind: use_kind,
+                work: queued,
+                at,
+                access,
+                verdict,
+            } => {
+                let s = sessions.get(session);
+                let Some(s) = s else {
+                    if *verdict == FiVerdict::Allow {
+                        return Err(illegal(
+                            i,
+                            format!("{kind} allowed on a session never admitted"),
+                        ));
+                    }
+                    continue;
+                };
+                seen.insert((kind, Some(*verdict), s.community));
+                match (use_kind, queued) {
+                    (FiUse::Enqueue, None) => {
+                        return Err(illegal(i, "enqueue names no work".into()))
+                    }
+                    (FiUse::Live, Some(_)) => return Err(illegal(i, "live use names work".into())),
+                    _ => {}
+                }
+                if *verdict == FiVerdict::Deny {
+                    continue;
+                }
+                if *access != FiAccess::Allowed {
+                    return Err(illegal(
+                        i,
+                        format!("MembershipIndependent: {kind} allowed with {access:?}"),
+                    ));
+                }
+                if *at >= s.deadline {
+                    return Err(TransitionError::StateMismatch {
+                        step_index: i,
+                        detail: format!(
+                            "LiveTrustCurrent: {kind} at {at} on admission that lapsed at {}",
+                            s.deadline
+                        ),
+                    });
+                }
+                trusted(i, kind, "LiveTrustCurrent", s, &policy)?;
+                if let Some(w) = queued {
+                    if work.insert(w, session).is_some() {
+                        return Err(illegal(i, "work enqueued twice".into()));
+                    }
+                }
+            }
+            FiAction::Execute {
+                work: w,
+                access,
+                verdict,
+                ..
+            } => {
+                let Some(s) = work.get(w).and_then(|sid| sessions.get(sid)) else {
+                    if *verdict == FiVerdict::Allow {
+                        return Err(illegal(i, "executed work that was never accepted".into()));
+                    }
+                    continue;
+                };
+                seen.insert((kind, Some(*verdict), s.community));
+                if *verdict == FiVerdict::Deny {
+                    continue;
+                }
+                if *access != FiAccess::Allowed {
+                    return Err(illegal(
+                        i,
+                        format!("MembershipIndependent: execute allowed with {access:?}"),
+                    ));
+                }
+                trusted(i, kind, "DeferredTrustCurrent", s, &policy)?;
+            }
+            FiAction::ImplBug { seam } => {
+                return Err(breach(&format!("{seam} exited without recording a step")));
+            }
+        }
+    }
+
+    for e in required {
+        let found = seen.iter().any(|(k, v, c)| {
+            *k == e.kind
+                && (e.verdict.is_none() || *v == e.verdict)
+                && e.community.as_ref().is_none_or(|ec| ec == *c)
+        });
+        if !found {
+            return Err(breach(&format!("required decision {e:?} never appeared")));
+        }
+    }
+    Ok(())
+}
+
+/// The session's principal is listed now and its admission is unfenced.
+fn trusted(
+    i: usize,
+    kind: &str,
+    inv: &str,
+    s: &Session<'_>,
+    policy: &BTreeMap<&OpaqueId, BTreeSet<&ActorLabel>>,
+) -> Result<(), TransitionError> {
+    if s.fenced {
+        return Err(TransitionError::StateMismatch {
+            step_index: i,
+            detail: format!("{inv}: {kind} allowed on an admission a removal fenced"),
+        });
+    }
+    if !policy
+        .get(s.community)
+        .is_some_and(|k| k.contains(s.principal))
+    {
+        return Err(TransitionError::StateMismatch {
+            step_index: i,
+            detail: format!("{inv}: {kind} allowed for a principal no longer listed"),
+        });
+    }
+    Ok(())
+}
+
+fn illegal(step_index: usize, detail: String) -> TransitionError {
+    TransitionError::IllegalTransition { step_index, detail }
+}
+
+fn breach(detail: &str) -> TransitionError {
+    TransitionError::CoverageBreach {
+        detail: detail.to_string(),
+    }
+}
