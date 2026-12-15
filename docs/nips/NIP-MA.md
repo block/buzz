@@ -232,8 +232,9 @@ signature is what matters, not where it came from.
 
 ### Archive and deletion
 
-- The current list can't be deleted. The relay rejects a kind:5 or
-  kind:9005 that targets it.
+- The current list can't be deleted, and neither can a handoff list the
+  relay still serves. The relay rejects a kind:5 or kind:9005 that targets
+  either, so a reader that missed a handoff can always find it.
 - A decided request and its kind:9023 can't be deleted either. The relay
   rejects a kind:5 or kind:9005 that targets one, so the record of who asked
   and what the authority answered stays whole.
@@ -432,9 +433,14 @@ current authority changes nothing.
 When it accepts a handoff, as one atomic step, the relay applies the list,
 records the next authority (or none) and re-signs kind:39000, and from then
 on rejects every list from the outgoing key while it isn't the authority.
-It keeps serving the handoff list until the next authority's first list
-replaces it, or, after a handoff to `none`, for as long as it keeps the
-channel.
+It keeps serving the handoff list for as long as it keeps the channel,
+even after the next authority publishes, unless the outgoing key becomes
+the authority again and replaces it. That way a reader that missed a
+handoff can still catch up: it asks for the kind:39002 its `A` signed,
+finds the handoff, follows the key it names, and repeats until it reaches
+the current authority. Like any list that's no longer current, a handoff
+list stays readable by anyone it names and anyone the list before it
+removed, except a `writer`.
 
 - **To another key:** the handoff list stays the membership until the new
   authority publishes a newer list. Pending requests stay pending, for the
@@ -446,9 +452,7 @@ channel.
   may need a matching future `created_at`), and applies requests as it does
   elsewhere. Pending requests are dropped as if withdrawn: the relay deletes
   them in the same step. Decided requests and their decisions stay, readable
-  as before. The handoff list stays readable by anyone it names and anyone
-  the list before it removed, except a `writer`, under the same rules as a
-  current list. An owner can upgrade the channel again later. A reader
+  as before. An owner can upgrade the channel again later. A reader
   pinned to the creator follows a later upgrade the creator signs; any other
   reader that followed the channel to `none` needs a fresh pin.
 
@@ -591,6 +595,7 @@ A list the relay never saw, or rejected, can still be `H`.
 | 24 | creator pin `X`, nothing | two lists from `X`, seen together, naming `K1` and, newer, `K2` | the newer becomes `H`; pin moves to `K2`. Seen one at a time: `K1` first, example 23 applies; `K2` first, `K1` is older and ignored. Readers split only if `X` broke the MUST NOT: had `K1` handed off to `none`, a reader that fetches that list ends on `K2` (example 22) |
 | 25 | creator pin `X`, `H` is `X`'s upgrade naming `X` | newer list from `X` with no `membership_authority` | becomes `H`, grants (`X` is the authority) |
 | 26 | creator pin `X`, `H` from `X` as authority | newer list from `X` naming `K2` | becomes `H`, grants; pin moves to `K2` (a handoff) |
+| 27 | `A` = `K1`, `H` from `K1`; missed `K1`'s handoff to `K2`, `K2` has since published | asks for `K1`'s list, gets the handoff naming `K2`, then `K2`'s newer list | handoff becomes `H` and `A` = `K2` (step 4), then `K2`'s list becomes `H`, grants |
 
 ## Agent harnesses
 
