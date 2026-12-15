@@ -1,12 +1,15 @@
 //! Membership authority rules (NIP-MA, `docs/nips/NIP-MA.md`).
 //!
-//! A channel can name one key, its membership authority, when it is created.
-//! Only that key's member list (kind:39002) sets the channel's membership, so
-//! every other path that would add or remove someone is refused here or in
-//! `buzz-db`. Every rule keys on the stored `channels.membership_authority`
-//! column, never on the `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED` flag: the flag
-//! gates only whether a new create may name an authority, and turning it off
-//! never unseals an existing channel.
+//! A channel can name one key, its membership authority, when it is created,
+//! or be given one later by an owner's upgrade list. Only that key's member
+//! list (kind:39002) sets the channel's membership, so every other path that
+//! would add or remove someone is refused here or in `buzz-db`. The authority
+//! can hand the channel to another key or back to the relay with a list that
+//! names the next one. Every rule keys on the stored
+//! `channels.membership_authority` column, never on the
+//! `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED` flag: the flag gates only whether a
+//! channel may be given an authority (a create that names one, an upgrade),
+//! and turning it off never unseals an existing channel or blocks a handoff.
 
 use std::sync::Arc;
 
@@ -122,8 +125,11 @@ pub(crate) fn authority_only_may_read_raw(raw: &serde_json::Value) -> bool {
 pub(crate) const CREATE_WITH_MEMBERS: &str = "a channel with a membership authority starts with \
      no members; its authority publishes the member list";
 
-/// Refusal for a kind:9002 that carries `membership_authority`.
-pub(crate) const AUTHORITY_IMMUTABLE: &str = "a channel's membership authority can't be changed";
+/// Refusal for a kind:9002 that carries `membership_authority`. A channel's
+/// authority changes only by a list (an upgrade, a handoff), never by a
+/// settings event.
+pub(crate) const AUTHORITY_IMMUTABLE: &str =
+    "a channel's membership authority can't be changed by a settings event";
 
 /// Refusal for a kind:5 or kind:9005 that targets a member list a membership
 /// authority signed: a channel's current list, or a handoff list the relay
