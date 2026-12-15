@@ -192,6 +192,15 @@ pub(crate) async fn accept_list(
         AuthorityListWrite::Refused(rejection) => {
             return Err(IngestError::Rejected(format!("invalid: {rejection}")));
         }
+        // A resend of the current list, whose OK was lost: confirmed like any
+        // stored event, with nothing written and no effects.
+        AuthorityListWrite::Duplicate => {
+            return Ok(IngestResult {
+                event_id: event.id.to_hex(),
+                accepted: true,
+                message: "duplicate:".into(),
+            });
+        }
         // The channel was deleted, or its authority is not this signer, between
         // the routing read and the write.
         AuthorityListWrite::NotAuthorityChannel => {

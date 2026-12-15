@@ -1308,9 +1308,11 @@ mod authority_list {
     /// An operator can take the channel's kind:39002 down (NIP-MA), through
     /// the same delete the moderation actions run. That changes nobody's
     /// membership, and the next list must still be newer than the one taken
-    /// down: an older list is refused as not newer and a newer list applies.
+    /// down: an older list is refused as not newer, a resend is a duplicate, and
+    /// a newer list applies.
     /// Mutation: read the head from live rows only in `held_head` (add
-    /// `deleted_at IS NULL`) → the older list is applied, RED.
+    /// `deleted_at IS NULL`) → the older list is applied and the resend is
+    /// refused as not newer, RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn a_list_taken_down_still_orders_the_next_one() {
@@ -1341,6 +1343,11 @@ mod authority_list {
             f.apply(sealed.channel, &older).await,
             AuthorityListWrite::Refused(ListRejection::NotNewer)
         ));
+        // The same list again is a duplicate, and does not bring it back.
+        assert!(matches!(
+            f.apply(sealed.channel, &taken).await,
+            AuthorityListWrite::Duplicate
+        ));
         assert_eq!(f.roster(sealed.channel).await, roster);
         assert!(f.stored_lists(sealed.channel).await.is_empty());
 
@@ -1355,6 +1362,42 @@ mod authority_list {
             f.stored_lists(sealed.channel).await,
             vec![newer.id.as_bytes().to_vec()]
         );
+    }
+
+    /// A resend of the stored current list (a retry after a lost OK) is a
+    /// duplicate: it writes no member row and does not touch the stored list.
+    /// A different list at the head's second with a higher id is still not
+    /// newer than it.
+    /// Mutation: judge the head itself by the accept rule (no id check) → the
+    /// resend is refused as `NotNewer` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_resend_of_the_current_list_is_a_duplicate_and_writes_nothing() {
+        let f = Fixture::new().await;
+        let sealed = f.sealed(ChannelType::Stream).await;
+        let (a, b) = (key(), key());
+        let t = now();
+        let head = f.list(&sealed, t - 50, &[(&a, "owner"), (&b, "member")]);
+        applied(f.apply(sealed.channel, &head).await);
+        let roster = f.roster(sealed.channel).await;
+        assert!(matches!(
+            f.apply(sealed.channel, &head).await,
+            AuthorityListWrite::Duplicate
+        ));
+        assert_eq!(f.roster(sealed.channel).await, roster);
+        assert_eq!(
+            f.stored_lists(sealed.channel).await,
+            vec![head.id.as_bytes().to_vec()]
+        );
+        let rival = (0..)
+            .map(|_| f.list(&sealed, t - 50, &[(&a, "owner"), (&key(), "member")]))
+            .find(|rival| rival.id.as_bytes() > head.id.as_bytes())
+            .expect("a rival with a higher id");
+        assert!(matches!(
+            f.apply(sealed.channel, &rival).await,
+            AuthorityListWrite::Refused(ListRejection::NotNewer)
+        ));
+        assert_eq!(f.roster(sealed.channel).await, roster);
     }
 
     /// The authority has the final say: a list is applied past every relay
@@ -1543,11 +1586,6 @@ mod authority_list {
                 Some(ListRejection::NotNewer),
             ),
             (
-                "the current list again",
-                current.clone(),
-                Some(ListRejection::NotNewer),
-            ),
-            (
                 "signed by someone else",
                 f.list_with(&sealed, &stranger, t - 50, members, |_| {}),
                 None,
@@ -1649,6 +1687,7 @@ mod authority_list {
                 matches!(
                     write,
                     AuthorityListWrite::Applied(_)
+                        | AuthorityListWrite::Duplicate
                         | AuthorityListWrite::Refused(ListRejection::NotNewer)
                 ),
                 "{lock}: {write:?}"
