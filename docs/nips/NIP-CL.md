@@ -67,6 +67,8 @@ Example kind:39000 (signing fields and unrelated tags omitted):
 | `created_at` | 39000 | Time the channel was created, in unix seconds, as a decimal string. |
 | `auto_join` | 39000 | Present (bare, no value) while the relay joins new community members into this channel: the channel's `auto_join` setting is on and it is open, unarchived and without `admin_adds`. |
 | `admin_adds` | 39000 | Present (bare, no value) while only the channel's owners and admins can add people and nobody can join on their own. The event also carries NIP-29 `restricted` and `closed`. |
+| `handle` | 39000 | Groups only: the group's handle, the lowercase `[a-z0-9-]` name people type after `@` to mention it (NOSTR.md, Mentionable groups). |
+| `mentionable` | 39000 | Groups only: present (bare, no value) while messages may mention the group with a `g` tag. Such a group also carries `["t", "mentionable"]` after its type and labels. That value is not a label: clients skip it when reading labels, and the relay ignores it among a kind:9007 or kind:9002's labels. |
 
 **Channel type.** Clients MUST read the channel type from the first `t` tag.
 Later `t` tags are labels.
@@ -291,11 +293,14 @@ channels out" leave it out too, because `group` is not a legacy type. Its
 own opt-in is `#t` with the value `group` on a filter whose kinds are all
 39000–39003. That filter also returns the groups the reader can read. `#P`
 does not ask for groups, and `#t:["group"]` does not ask for system
-channels; `"#t": ["group", "system"]` asks for both.
+channels; `"#t": ["group", "system"]` asks for both. `#t` with the value
+`mentionable` asks for groups too: only a mentionable group's kind:39000
+carries it.
 
 | To find | Filter |
 | --- | --- |
 | All groups | `{"kinds": [39000], "#t": ["group"]}` |
+| Mentionable groups | `{"kinds": [39000], "#t": ["mentionable"]}` |
 | My groups | `{"kinds": [39002], "#p": ["<me>"], "#t": ["group"]}`, then their kind:39000 by `#d` |
 
 A relay that supports groups keeps every group open, listed and permanent,
