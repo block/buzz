@@ -552,12 +552,15 @@ These are accepted. Each is rare, and the counters above watch the first two.
   shows no preview until a new one arrives. A thread whose newest 512 replies
   are all for agents only gets no attention pointer from a rebuild, and reads
   as read until its next reply that earns attention.
-- A thread row written before the attention pointer existed has none. While
-  its newest reply earns attention it is unread as before; once a reply for
-  agents only follows, the thread reads as read until a rebuild or its next
-  reply that earns attention. The same holds for a reply that earns attention
-  and is written by a relay still running the previous release, followed by a
-  reply for agents only, during a rolling deploy.
+- A thread row with no attention pointer, such as one written before the
+  pointer existed, is checked against its newest 512 replies when its newest
+  reply is for agents only. That lookup costs a read of those replies for
+  each such thread until a rebuild or the next reply that earns attention
+  gives the row a pointer. A relay still running the previous release, during
+  a rolling deploy, does not move the pointer: a row that already has one can
+  keep naming an older reply, and the thread follows that reply until a
+  rebuild or the next reply that earns attention, written by a current relay,
+  moves it.
 - A `since` read walks all of the person's thread rows, live or not. They
   grow with every thread a person has ever been part of.
 - At most 64 people tagged by one message, and 1,024 people per channel per

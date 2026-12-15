@@ -18,8 +18,8 @@ CREATE TABLE thread_heads (
     updated_at TIMESTAMPTZ NOT NULL,
     -- The newest reply that earns attention (buzz_core::attention), the same
     -- fields without the text. NULL when none is known: a row older than
-    -- these columns follows its newest reply only while that reply earns
-    -- attention, until a rebuild or the next such reply fills them. No CHECK,
+    -- these columns is checked against its replies on read, until a rebuild
+    -- or the next such reply fills them. No CHECK,
     -- as the migration adds none; the writers store 32-byte ids.
     attention_at TIMESTAMPTZ,
     attention_id BYTEA,

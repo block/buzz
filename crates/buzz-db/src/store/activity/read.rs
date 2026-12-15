@@ -87,7 +87,7 @@ fn conversations_sql() -> String {
     )
 }
 
-// scope-lint: manual: f, cm, c, h, e, a all bind community_id = $1; legacy adds a constant type list
+// scope-lint: manual: f, cm, c, h, e, a, thread_metadata, r all bind community_id = $1; legacy adds a constant type list
 /// Threads the person muted, flagged, or was part of within the
 /// horizon, in channels they are still in. The horizon bounds the list by
 /// recent activity rather than by a person's whole history.
@@ -96,9 +96,15 @@ fn conversations_sql() -> String {
 /// reply that earns attention ([`buzz_core::attention`]). The row keeps that
 /// reply as its attention pointer, so the read looks no replies up. A reply
 /// that earns attention and is the newest is its own pointer, whatever the
-/// row stored, so a row written before the pointer existed, or by a relay
-/// that does not keep it, still follows it. The pointer counts only while its
-/// reply is live; a rebuild clears one that is not.
+/// row stored. The pointer counts only while its reply is live; a rebuild
+/// clears one that is not.
+///
+/// A row with no pointer and a newest reply that earns none is unknown: it
+/// may predate the pointer, or hold no reply that earns attention. Only such
+/// rows look the newest earning reply up among the thread's newest
+/// [`FILL_SCAN`] replies, as a rebuild reads them, and only for replies after
+/// the read position (one signed more than the 900 seconds ingest allows
+/// before it cannot have arrived after it).
 fn threads_sql() -> String {
     format!(
         r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id,
@@ -110,6 +116,20 @@ fn threads_sql() -> String {
             OR (f.engaged_at >= $8::timestamptz - make_interval(secs => $9)
                 AND e.id IS NOT NULL AND COALESCE(CASE WHEN {earns_head}
                     THEN h.activity_pubkey <> $2 AND h.activity_at > {floor}
+                    WHEN h.attention_id IS NULL THEN (
+                        SELECT r.pubkey <> $2 AND r.received_at > {floor}
+                        FROM (
+                            SELECT event_id, event_created_at FROM thread_metadata
+                            WHERE community_id = $1 AND root_event_id = f.root_id
+                                AND event_created_at > {floor} - interval '900 seconds'
+                            ORDER BY event_created_at DESC, event_id LIMIT {FILL_SCAN}
+                        ) n
+                        JOIN events r ON r.community_id = $1
+                            AND r.created_at = n.event_created_at AND r.id = n.event_id
+                        WHERE r.kind = ANY($5) AND r.deleted_at IS NULL
+                            AND r.channel_id = f.channel_id AND {earns_reply}
+                            AND r.received_at > {floor}
+                        ORDER BY r.received_at DESC, r.id LIMIT 1)
                     ELSE h.attention_pubkey <> $2 AND h.attention_at > {floor}
                         AND EXISTS (SELECT 1 FROM events a WHERE a.community_id = $1
                             AND a.created_at = h.attention_created_at
@@ -131,6 +151,7 @@ fn threads_sql() -> String {
         AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
         earns_head = earns_attention_sql("e.tags"),
+        earns_reply = earns_attention_sql("r.tags"),
         floor = "GREATEST(COALESCE(f.through_timestamp, '-infinity'), \
             COALESCE($4::timestamptz, 'infinity'))",
     )
@@ -1138,12 +1159,19 @@ async fn removed_threads(
 mod tests {
     use super::*;
 
-    /// A list read decides a thread's unread from its shared row alone: it
-    /// looks no replies up, so its cost does not grow with a thread's length
-    /// or with the number of threads whose newest reply is for agents only.
+    /// A list read decides a thread's unread from its shared row: it looks
+    /// replies up only for a row with no pointer, in one branch guarded by
+    /// that, so the cost of a thread whose row has a pointer does not grow
+    /// with its length or with the number of threads whose newest reply is for
+    /// agents only.
     #[test]
-    fn the_thread_read_looks_no_replies_up() {
-        assert!(!threads_sql().contains("thread_metadata"));
+    fn the_thread_read_looks_replies_up_only_for_a_row_without_a_pointer() {
+        let sql = threads_sql();
+        assert_eq!(sql.matches("FROM thread_metadata").count(), 1);
+        let lookup = sql.find("FROM thread_metadata").expect("lookup");
+        let guard = sql.find("WHEN h.attention_id IS NULL THEN").expect("guard");
+        let pointer = sql.find("ELSE h.attention_pubkey").expect("pointer branch");
+        assert!(guard < lookup && lookup < pointer);
     }
 
     #[test]

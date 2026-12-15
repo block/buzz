@@ -325,3 +325,49 @@ async fn activity_thread_without_an_attention_pointer_follows_its_newest_reply()
     .expect("clear the pointer");
     assert!(f.row(&root.id.to_hex()).await.unread);
 }
+
+/// A thread row with no attention pointer whose newest reply is for agents
+/// only (a row written before the pointer existed) is checked against its
+/// replies, not read as read: an unread answer stays unread until it is read,
+/// and a quiet reply alone leaves a read thread read. Mutation: drop the
+/// no-pointer lookup from the thread read → RED (the unread answer shows as
+/// read).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_thread_row_without_a_pointer_is_checked_when_its_newest_reply_is_quiet() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "my question", 10).await;
+    let answer = f.reply(&f.other, &root, "an answer", 20).await;
+    let status = f.event(
+        &f.other,
+        9,
+        "agent status",
+        30,
+        vec![Tag::parse(["audience", "agents"]).expect("tag")],
+    );
+    f.store(&status, f.channel, Some((&root, false))).await;
+    // A read verifies the row, so it is not rebuilt (and given a pointer) by
+    // the reads below.
+    assert!(f.row(&root.id.to_hex()).await.unread);
+    sqlx::query(
+        "UPDATE thread_heads SET attention_at = NULL, attention_id = NULL, \
+            attention_created_at = NULL, attention_pubkey = NULL WHERE community_id = $1",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear the pointer");
+    let row = f.row(&root.id.to_hex()).await;
+    assert!(row.unread, "the answer after the read is still unread");
+    assert_eq!(preview_text(&row), Some("agent status"));
+
+    assert_eq!(
+        f.mark_through(Some(&root), &answer).await,
+        IntentOutcome::Applied
+    );
+    assert!(
+        !f.row(&root.id.to_hex()).await.unread,
+        "only the quiet reply follows the answer I read"
+    );
+}
