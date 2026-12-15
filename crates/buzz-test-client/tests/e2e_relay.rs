@@ -6120,3 +6120,487 @@ async fn test_membership_authority_request_wire() {
         "a declined request makes nobody a member"
     );
 }
+
+/// Create an ordinary stream (no membership authority) and return its id; its
+/// creator is its owner.
+async fn create_stream_ws(url: &str, creator: &Keys, visibility: &str) -> String {
+    let channel_id = Uuid::new_v4().to_string();
+    let event = EventBuilder::new(Kind::Custom(9007), "")
+        .tags([
+            Tag::parse(["h", &channel_id]).unwrap(),
+            Tag::parse(["name", &format!("authority-change-e2e-{channel_id}")]).unwrap(),
+            Tag::parse(["channel_type", "stream"]).unwrap(),
+            Tag::parse(["visibility", visibility]).unwrap(),
+        ])
+        .sign_with_keys(creator)
+        .unwrap();
+    let (accepted, message) = submit_event_ws(url, creator, event).await;
+    assert!(accepted, "create stream: {message}");
+    channel_id
+}
+
+/// [`authority_list`] that also names `next` as the next authority: another
+/// key (hex) or `none`. Built with `UnsignedEvent` so a list may name its own
+/// signer, as an owner's upgrade list does.
+fn authority_list_naming(
+    signer: &Keys,
+    creator: &Keys,
+    community: &str,
+    channel_id: &str,
+    at: i64,
+    members: &[(&Keys, &str)],
+    next: &str,
+) -> nostr::Event {
+    let mut tags = vec![
+        Tag::parse(["d", channel_id]).unwrap(),
+        Tag::parse(["t", "stream"]).unwrap(),
+        Tag::parse(["P", &creator.public_key().to_hex()]).unwrap(),
+        Tag::parse(["community", community]).unwrap(),
+        Tag::parse(["membership_authority", next]).unwrap(),
+    ];
+    for (member, role) in members {
+        tags.push(Tag::parse(["p", &member.public_key().to_hex(), "", role]).unwrap());
+    }
+    let created_at = nostr::Timestamp::now().as_secs().saturating_add_signed(at);
+    nostr::UnsignedEvent::new(
+        signer.public_key(),
+        nostr::Timestamp::from(created_at),
+        Kind::Custom(39002),
+        tags,
+        "",
+    )
+    .sign_with_keys(signer)
+    .unwrap()
+}
+
+/// The kind:39002 events of `channel_id` that `reader` is served.
+async fn served_lists(url: &str, reader: &Keys, channel_id: &str) -> Vec<nostr::Event> {
+    read_filter_lenient(
+        url,
+        reader,
+        Filter::new()
+            .kind(Kind::Custom(39002))
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::D), channel_id),
+    )
+    .await
+}
+
+/// The value of tag `name` on `event`.
+fn tag_of(event: &nostr::Event, name: &str) -> Option<String> {
+    event
+        .tags
+        .iter()
+        .find(|tag| tag.as_slice().first().map(String::as_str) == Some(name))
+        .and_then(|tag| tag.as_slice().get(1).cloned())
+}
+
+/// The channel's current kind:39000, as `reader` reads it.
+async fn metadata_of(url: &str, reader: &Keys, channel_id: &str) -> nostr::Event {
+    read_filter_lenient(
+        url,
+        reader,
+        Filter::new()
+            .kind(Kind::Custom(39000))
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::D), channel_id),
+    )
+    .await
+    .into_iter()
+    .next()
+    .expect("kind:39000")
+}
+
+/// An owner gives an ordinary channel a membership authority (NIP-MA,
+/// "Upgrade"), through the real relay: the list that names a service key is
+/// accepted whole, kind:39000 names the key, the relay's own roster is no
+/// longer served, the service publishes and the owner's next list is refused.
+///
+/// Needs `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED=true` on the relay.
+#[tokio::test]
+#[ignore]
+async fn test_membership_authority_upgrade_wire() {
+    let url = relay_url();
+    let (creator, service) = (Keys::generate(), Keys::generate());
+    let (member, joiner, outsider) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let community = authority_community(&url, &creator, &service, &outsider).await;
+    let channel_id = create_stream_ws(&url, &creator, "open").await;
+    let (accepted, message) = post_ws(&url, &channel_id, &creator, "before").await;
+    assert!(accepted, "the creator posts in its own channel: {message}");
+
+    // The relay's own list is dated now, so the upgrade names a later time.
+    let upgrade = authority_list_naming(
+        &creator,
+        &creator,
+        &community,
+        &channel_id,
+        30,
+        &[(&creator, "owner"), (&member, "member")],
+        &service.public_key().to_hex(),
+    );
+    let (accepted, message) = submit_event_ws(&url, &creator, upgrade.clone()).await;
+    assert!(accepted, "the owner's upgrade is accepted: {message}");
+    assert_eq!(
+        tag_of(
+            &metadata_of(&url, &outsider, &channel_id).await,
+            "membership_authority"
+        ),
+        Some(service.public_key().to_hex()),
+        "kind:39000 names the new authority"
+    );
+    let served = served_lists(&url, &member, &channel_id).await;
+    assert_eq!(
+        served.iter().map(|event| event.id).collect::<Vec<_>>(),
+        vec![upgrade.id],
+        "the upgrade list is the only list served"
+    );
+    let (accepted, message) = post_ws(&url, &channel_id, &member, "hello").await;
+    assert!(accepted, "the listed member posts: {message}");
+
+    // A join is now a request for the service to decide.
+    let join = EventBuilder::new(Kind::Custom(9021), "")
+        .tags([Tag::parse(["h", &channel_id]).unwrap()])
+        .sign_with_keys(&joiner)
+        .unwrap();
+    let (accepted, message) = submit_event_ws(&url, &joiner, join).await;
+    assert!(
+        accepted && message.starts_with("pending:"),
+        "a join is stored as pending: {message:?}"
+    );
+
+    let first = authority_list(
+        &service,
+        &creator,
+        &community,
+        &channel_id,
+        40,
+        &[(&creator, "owner")],
+    );
+    let first_id = first.id;
+    let (accepted, message) = submit_event_ws(&url, &service, first).await;
+    assert!(accepted, "the new authority publishes: {message}");
+    // An open channel serves every kept list to anyone: the service's list
+    // is the current one and the upgrade list stays, now a past one.
+    let mut served = served_lists(&url, &member, &channel_id)
+        .await
+        .into_iter()
+        .map(|event| event.id)
+        .collect::<Vec<_>>();
+    served.sort();
+    let mut kept = vec![first_id, upgrade.id];
+    kept.sort();
+    assert_eq!(
+        served, kept,
+        "the upgrade list stays served beside the service's"
+    );
+
+    // The owner's upgrade stays live in the owner's own coordinate, so it is
+    // kept like a handoff list: no deletion removes it.
+    let delete = EventBuilder::new(Kind::Custom(5), "")
+        .tags([Tag::parse(["e", &upgrade.id.to_hex()]).unwrap()])
+        .sign_with_keys(&creator)
+        .unwrap();
+    let (accepted, message) = submit_event_ws(&url, &creator, delete).await;
+    assert!(!accepted, "the upgrade list cannot be deleted: {message}");
+    let redact = EventBuilder::new(Kind::Custom(9005), "")
+        .tags([
+            Tag::parse(["h", &channel_id]).unwrap(),
+            Tag::parse(["e", &upgrade.id.to_hex()]).unwrap(),
+        ])
+        .sign_with_keys(&creator)
+        .unwrap();
+    let (accepted, message) = submit_event_ws(&url, &creator, redact).await;
+    assert!(!accepted, "nor by a 9005: {message}");
+
+    let later = authority_list(
+        &creator,
+        &creator,
+        &community,
+        &channel_id,
+        50,
+        &[(&creator, "owner"), (&member, "member")],
+    );
+    let (accepted, message) = submit_event_ws(&url, &creator, later).await;
+    assert!(
+        !accepted && message.contains("restricted"),
+        "the owner's next list is refused: {message}"
+    );
+}
+
+/// The authority hands a channel to another key (NIP-MA, "Handoff"), through
+/// the real relay: the outgoing key's next list is refused, a list from the new
+/// key older than the handoff is refused, the new key publishes, and the handoff
+/// list stays served to the people it concerns and cannot be deleted.
+///
+/// Needs `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED=true` on the relay.
+#[tokio::test]
+#[ignore]
+async fn test_membership_authority_handoff_wire() {
+    let url = relay_url();
+    let (creator, a, b) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let (owner, kept, dropped, outsider) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let community = authority_community(&url, &creator, &a, &outsider).await;
+    let channel_id = create_authority_channel_ws(&url, &creator, &a, "private").await;
+    let first = authority_list(
+        &a,
+        &creator,
+        &community,
+        &channel_id,
+        -20,
+        &[(&owner, "owner"), (&kept, "member"), (&dropped, "member")],
+    );
+    let (accepted, message) = submit_event_ws(&url, &a, first).await;
+    assert!(accepted, "the authority's list is accepted: {message}");
+
+    let handoff = authority_list_naming(
+        &a,
+        &creator,
+        &community,
+        &channel_id,
+        -10,
+        &[(&owner, "owner"), (&kept, "member")],
+        &b.public_key().to_hex(),
+    );
+    let (accepted, message) = submit_event_ws(&url, &a, handoff.clone()).await;
+    assert!(accepted, "the handoff is accepted: {message}");
+    assert_eq!(
+        tag_of(
+            &metadata_of(&url, &kept, &channel_id).await,
+            "membership_authority"
+        ),
+        Some(b.public_key().to_hex()),
+        "kind:39000 names the new authority"
+    );
+
+    let outgoing = authority_list(
+        &a,
+        &creator,
+        &community,
+        &channel_id,
+        -5,
+        &[(&owner, "owner")],
+    );
+    let (accepted, message) = submit_event_ws(&url, &a, outgoing).await;
+    assert!(
+        !accepted && message.contains("restricted"),
+        "the outgoing key's next list is refused: {message}"
+    );
+    let older = authority_list(
+        &b,
+        &creator,
+        &community,
+        &channel_id,
+        -15,
+        &[(&owner, "owner")],
+    );
+    let (accepted, message) = submit_event_ws(&url, &b, older).await;
+    assert!(
+        !accepted && message.contains("not newer"),
+        "a list older than the handoff is refused: {message}"
+    );
+
+    let current = authority_list(
+        &b,
+        &creator,
+        &community,
+        &channel_id,
+        -2,
+        &[(&owner, "owner")],
+    );
+    let (accepted, message) = submit_event_ws(&url, &b, current.clone()).await;
+    assert!(accepted, "the new authority publishes: {message}");
+
+    let ids = |events: Vec<nostr::Event>| {
+        let mut ids: Vec<_> = events.iter().map(|event| event.id).collect();
+        ids.sort();
+        ids
+    };
+    let mut both = vec![handoff.id, current.id];
+    both.sort();
+    assert_eq!(
+        ids(served_lists(&url, &owner, &channel_id).await),
+        both,
+        "the handoff list stays served next to the new authority's"
+    );
+    assert_eq!(
+        ids(served_lists(&url, &b, &channel_id).await),
+        both,
+        "the new authority reads both"
+    );
+    assert_eq!(
+        ids(served_lists(&url, &dropped, &channel_id).await),
+        vec![handoff.id],
+        "the key the handoff list removed reads that list"
+    );
+    assert!(
+        served_lists(&url, &outsider, &channel_id).await.is_empty(),
+        "an outsider reads nothing"
+    );
+    let by_author = read_filter_lenient(
+        &url,
+        &kept,
+        Filter::new()
+            .kind(Kind::Custom(39002))
+            .author(a.public_key()),
+    )
+    .await;
+    assert_eq!(
+        by_author.iter().map(|event| event.id).collect::<Vec<_>>(),
+        vec![handoff.id],
+        "a reader pinned to the outgoing key finds the handoff where it looks"
+    );
+
+    // No deletion removes the handoff list: not its signer's kind:5, not an
+    // owner's kind:9005.
+    let delete = EventBuilder::new(Kind::Custom(5), "")
+        .tags([Tag::parse(["e", &handoff.id.to_hex()]).unwrap()])
+        .sign_with_keys(&a)
+        .unwrap();
+    let (accepted, message) = submit_event_ws(&url, &a, delete).await;
+    assert!(!accepted, "the handoff list cannot be deleted: {message}");
+    let redact = EventBuilder::new(Kind::Custom(9005), "")
+        .tags([
+            Tag::parse(["h", &channel_id]).unwrap(),
+            Tag::parse(["e", &handoff.id.to_hex()]).unwrap(),
+        ])
+        .sign_with_keys(&owner)
+        .unwrap();
+    let (accepted, message) = submit_event_ws(&url, &owner, redact).await;
+    assert!(!accepted, "nor by a 9005: {message}");
+    assert!(
+        served_lists(&url, &owner, &channel_id)
+            .await
+            .iter()
+            .any(|event| event.id == handoff.id),
+        "the handoff list is still served"
+    );
+}
+
+/// The authority hands a channel back to the relay (NIP-MA, "Handoff"), through
+/// the real relay: pending requests are gone, the relay signs its list again
+/// and newer than the handoff list, joins apply again, and a later upgrade has
+/// to be newer than the relay's list.
+///
+/// Needs `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED=true` on the relay.
+#[tokio::test]
+#[ignore]
+async fn test_membership_authority_handoff_to_none_wire() {
+    let url = relay_url();
+    let (creator, a, next) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let (waiting, joiner, outsider) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let community = authority_community(&url, &creator, &a, &outsider).await;
+    let channel_id = create_authority_channel_ws(&url, &creator, &a, "open").await;
+    let first = authority_list(
+        &a,
+        &creator,
+        &community,
+        &channel_id,
+        -30,
+        &[(&creator, "owner")],
+    );
+    let (accepted, message) = submit_event_ws(&url, &a, first).await;
+    assert!(accepted, "the authority's list is accepted: {message}");
+
+    let join = |who: &Keys| {
+        EventBuilder::new(Kind::Custom(9021), "")
+            .tags([Tag::parse(["h", &channel_id]).unwrap()])
+            .sign_with_keys(who)
+            .unwrap()
+    };
+    let (accepted, message) = submit_event_ws(&url, &waiting, join(&waiting)).await;
+    assert!(
+        accepted && message.starts_with("pending:"),
+        "a join waits for the authority: {message:?}"
+    );
+
+    let handoff = authority_list_naming(
+        &a,
+        &creator,
+        &community,
+        &channel_id,
+        -10,
+        &[(&creator, "owner")],
+        "none",
+    );
+    let (accepted, message) = submit_event_ws(&url, &a, handoff.clone()).await;
+    assert!(accepted, "the handoff to none is accepted: {message}");
+
+    let joins = || {
+        Filter::new()
+            .kind(Kind::Custom(9021))
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::H), channel_id.as_str())
+    };
+    assert!(
+        read_filter_lenient(&url, &waiting, joins())
+            .await
+            .is_empty(),
+        "the pending request went with the authority"
+    );
+    assert!(
+        tag_of(
+            &metadata_of(&url, &outsider, &channel_id).await,
+            "membership_authority"
+        )
+        .is_none(),
+        "kind:39000 names no authority"
+    );
+    let lists = served_lists(&url, &creator, &channel_id).await;
+    let relay_list = lists
+        .iter()
+        .find(|event| event.pubkey != a.public_key())
+        .expect("the relay signs its list again");
+    assert!(
+        relay_list.created_at > handoff.created_at,
+        "the relay's list is newer than the handoff list"
+    );
+    assert!(
+        lists.iter().any(|event| event.id == handoff.id),
+        "the handoff list stays served"
+    );
+
+    // The channel is ordinary again: a join applies.
+    let (accepted, message) = submit_event_ws(&url, &joiner, join(&joiner)).await;
+    assert!(
+        accepted && !message.starts_with("pending:"),
+        "a join applies again: {message:?}"
+    );
+    let (accepted, message) = post_ws(&url, &channel_id, &joiner, "hello").await;
+    assert!(accepted, "the joiner is a member: {message}");
+
+    // A later upgrade has to be newer than the relay's own list.
+    let older = authority_list_naming(
+        &creator,
+        &creator,
+        &community,
+        &channel_id,
+        -5,
+        &[(&creator, "owner")],
+        &next.public_key().to_hex(),
+    );
+    let (accepted, message) = submit_event_ws(&url, &creator, older).await;
+    assert!(
+        !accepted && message.contains("not newer"),
+        "an upgrade older than the relay's list is refused: {message}"
+    );
+    let upgrade = authority_list_naming(
+        &creator,
+        &creator,
+        &community,
+        &channel_id,
+        60,
+        &[(&creator, "owner"), (&joiner, "member")],
+        &next.public_key().to_hex(),
+    );
+    let (accepted, message) = submit_event_ws(&url, &creator, upgrade).await;
+    assert!(accepted, "a newer upgrade is accepted: {message}");
+    assert_eq!(
+        tag_of(
+            &metadata_of(&url, &outsider, &channel_id).await,
+            "membership_authority"
+        ),
+        Some(next.public_key().to_hex())
+    );
+}
