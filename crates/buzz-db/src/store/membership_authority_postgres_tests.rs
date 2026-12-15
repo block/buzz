@@ -1878,8 +1878,13 @@ mod authority_list {
 
         let next = f.list(&sealed, t + 10, &[(&owner, "owner")]);
         let failed =
-            f.db.apply_authority_list(Scope::Channel(f.community, sealed.channel), &next, now())
-                .await;
+            f.db.apply_authority_list(
+                Scope::Channel(f.community, sealed.channel),
+                &next,
+                now(),
+                crate::membership_authority::test_policy(),
+            )
+            .await;
         assert!(failed.is_err(), "{failed:?}");
         assert_eq!(
             f.roster(sealed.channel).await,

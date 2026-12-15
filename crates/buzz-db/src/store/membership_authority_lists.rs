@@ -14,7 +14,7 @@
 //! A list that handed the channel on (`handoff`) is never pruned: the relay
 //! serves it for as long as it keeps the channel, and its row is what says who
 //! may read it then. It stops being one when the outgoing key publishes again
-//! and its newer list replaces it.
+//! and its newer list replaces it ([`demote_handoff`]).
 //!
 //! Every function here runs on a caller-owned transaction that holds the
 //! channel's membership lock (the list's replacement lock first, where it
@@ -102,6 +102,28 @@ pub(crate) async fn prune_lists(tx: &mut CommunityTx, channel_id: Uuid) -> Resul
     .execute(tx.conn())
     .await?;
     Ok(result.rows_affected())
+}
+
+/// The list `list_id` is no longer a handoff list: the key that signed it
+/// published again and its newer list replaced it, so the relay no longer
+/// serves it. The row is then pruned like any other once no pending request
+/// can cite it.
+pub(crate) async fn demote_handoff(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+    list_id: &[u8],
+) -> Result<()> {
+    let community_id = tx.community();
+    sqlx::query(
+        "UPDATE membership_authority_lists SET handoff = FALSE \
+         WHERE community_id = $1 AND channel_id = $2 AND list_id = $3",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(list_id)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
 }
 
 /// Drop everything the channel kept for requests and decisions: its lists and

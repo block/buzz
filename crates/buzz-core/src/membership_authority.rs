@@ -183,6 +183,55 @@ pub enum NextAuthority {
     Relay,
 }
 
+/// What a list says about the channel's authority, from its
+/// `membership_authority` tag alone (the one reading the relay and a client
+/// both use, so they cannot differ): no tag leaves the authority as it is, a
+/// key hands the channel to that key (a key equal to the signer changes
+/// nothing), and `none` gives it back to the relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListedAuthority {
+    /// The list carries no `membership_authority` tag.
+    Unchanged,
+    /// The list names this key (lowercase hex).
+    Key(String),
+    /// The list names `none`.
+    Relay,
+}
+
+impl ListedAuthority {
+    /// The reading of a `membership_authority` tag value, `None` when the list
+    /// has no such tag. A key is compared and returned in lowercase.
+    pub fn from_tag(value: Option<&str>) -> Self {
+        match value {
+            None => Self::Unchanged,
+            Some("none") => Self::Relay,
+            Some(key) => Self::Key(key.to_ascii_lowercase()),
+        }
+    }
+
+    /// Who is the channel's authority once a list signed by `signer` (the
+    /// authority until it) is in force: the signer when the list names no one or
+    /// itself, the key it names, or nobody (`None`) for a channel back with the
+    /// relay.
+    pub fn authority_after(&self, signer: &str) -> Option<String> {
+        match self {
+            Self::Unchanged => Some(signer.to_ascii_lowercase()),
+            Self::Key(key) => Some(key.clone()),
+            Self::Relay => None,
+        }
+    }
+}
+
+impl From<&Option<NextAuthority>> for ListedAuthority {
+    fn from(next: &Option<NextAuthority>) -> Self {
+        match next {
+            None => Self::Unchanged,
+            Some(NextAuthority::Key(key)) => Self::Key(key.clone()),
+            Some(NextAuthority::Relay) => Self::Relay,
+        }
+    }
+}
+
 /// A well-formed authority list.
 ///
 /// To remember the held list durably, store the raw event and parse it
@@ -206,6 +255,11 @@ pub struct AuthorityList {
 }
 
 impl AuthorityList {
+    /// What the list says about the channel's authority.
+    pub fn listed_authority(&self) -> ListedAuthority {
+        ListedAuthority::from(&self.next_authority)
+    }
+
     /// This list's position in NIP-01 ordering.
     pub fn head(&self) -> ListHead {
         ListHead {
@@ -660,6 +714,27 @@ mod tests {
     //! the table doesn't spell out and the changing-authorities rules.
 
     use super::*;
+
+    /// The one reading of a list's `membership_authority` tag: none leaves the
+    /// authority as it is (the signer, for a list its authority signs), a key
+    /// hands the channel on or, for the signer's own key, changes nothing, and
+    /// `none` gives the channel back to the relay.
+    /// Mutation: read an absent tag as the relay, or `none` as a key → RED.
+    #[test]
+    fn a_lists_authority_is_read_from_its_tag_alone() {
+        let signer = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let after = |tag: Option<&str>| ListedAuthority::from_tag(tag).authority_after(&signer);
+        assert_eq!(after(None), Some(signer.clone()));
+        assert_eq!(after(Some(&signer)), Some(signer.clone()));
+        assert_eq!(after(Some(&other)), Some(other.clone()));
+        assert_eq!(after(Some("none")), None);
+        assert_eq!(
+            ListedAuthority::from_tag(Some(&other.to_uppercase())),
+            ListedAuthority::Key(other)
+        );
+        assert_eq!(ListedAuthority::from_tag(None), ListedAuthority::Unchanged);
+    }
     use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
     const T: u64 = 1_769_990_000;

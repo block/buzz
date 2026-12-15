@@ -446,3 +446,223 @@ async fn rebuild_never_advertises_a_group_the_relay_did_not() {
     rebuild().await;
     assert!(!flagged().await, "an archived group is not advertised");
 }
+
+/// A channel handed back to the relay keeps the old authority's handoff list
+/// live next to the relay's own lists. It is a list the relay served on the
+/// authority's behalf, not a sign the relay's key changed, so neither the
+/// preflight nor the per-channel check stops the account's cleanup.
+/// Mutation: drop the `membership_authority_lists` exclusion from either
+/// `mismatch` query → RED (the run fails with "relay signing key changed").
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_handoff_list_does_not_look_like_a_changed_relay_key() {
+    let f = Fixture::new().await;
+    seed_lists(&f).await;
+    let sealed: Uuid = sqlx::query_scalar("SELECT md5('1')::uuid")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let authority = nostr::Keys::generate();
+    let handoff = nostr::EventBuilder::new(nostr::Kind::Custom(39002), "")
+        .tags([nostr::Tag::identifier(sealed.to_string())])
+        .sign_with_keys(&authority)
+        .unwrap();
+    sqlx::query("INSERT INTO events(community_id,id,pubkey,created_at,kind,tags,content,sig,channel_id) VALUES($1,$2,$3,now(),39002,$4,'',$5,$6)")
+        .bind(f.options.community)
+        .bind(handoff.id.to_bytes().as_slice())
+        .bind(handoff.pubkey.to_bytes().as_slice())
+        .bind(serde_json::to_value(&handoff.tags).unwrap())
+        .bind(handoff.sig.serialize().as_slice())
+        .bind(sealed)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO membership_authority_lists(community_id,channel_id,list_id,seq,created_at,members,handoff) VALUES($1,$2,$3,1,now(),'{}',TRUE)")
+        .bind(f.options.community)
+        .bind(sealed)
+        .bind(handoff.id.to_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    f.run(ExecutionMode::Delete, &mut Vec::new()).await.unwrap();
+
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM channel_members WHERE community_id = $1 AND pubkey = decode($2, 'hex')")
+        .bind(f.options.community)
+        .bind(TARGET)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE id = $1 AND deleted_at IS NULL)",
+    )
+    .bind(handoff.id.to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(live, "the authority's list stays served");
+}
+
+/// A list for `channel`, as the membership authority's lists are signed.
+fn authority_list(
+    community: Uuid,
+    channel: Uuid,
+    creator: &str,
+    signer: &nostr::Keys,
+    at: u64,
+    members: &[(&str, &str)],
+    next: Option<&str>,
+) -> nostr::Event {
+    let mut tags: Vec<Vec<String>> = vec![
+        vec!["d".into(), channel.to_string()],
+        vec!["t".into(), "stream".into()],
+        vec!["P".into(), creator.into()],
+        vec!["community".into(), community.to_string()],
+    ];
+    for (key, role) in members {
+        tags.push(vec![
+            "p".into(),
+            (*key).into(),
+            String::new(),
+            (*role).into(),
+        ]);
+    }
+    if let Some(next) = next {
+        tags.push(vec!["membership_authority".into(), next.into()]);
+    }
+    nostr::UnsignedEvent::new(
+        signer.public_key(),
+        nostr::Timestamp::from(at),
+        nostr::Kind::Custom(39002),
+        tags.into_iter()
+            .map(|tag| nostr::Tag::parse(tag).expect("tag")),
+        "",
+    )
+    .sign_with_keys(signer)
+    .expect("sign list")
+}
+
+/// An owner upgrades a channel naming another key, that key publishes, then
+/// hands the channel back to the relay. The owner's upgrade list is still live
+/// in the owner's own coordinate, as nothing but the owner's next list
+/// replaces it, and the channel has no authority again. It is a list the relay
+/// served on the authority's behalf, not a sign the relay's key changed, so the
+/// account's cleanup goes ahead: the upgrade's history row must have been kept.
+/// Mutation: record an upgrade as an ordinary row (not a handoff) in
+/// `apply_authority_list` → RED (the run fails with "relay signing key differs").
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_upgrade_list_does_not_look_like_a_changed_relay_key() {
+    let f = Fixture::new().await;
+    seed_lists(&f).await;
+    let (owner, service) = (nostr::Keys::generate(), nostr::Keys::generate());
+    let owner_hex = owner.public_key().to_hex();
+    let channel = Uuid::new_v4();
+    sqlx::query("INSERT INTO channels(community_id,id,name,created_by) VALUES($1,$2,'upgraded',decode($3,'hex'))")
+        .bind(f.options.community)
+        .bind(channel)
+        .bind(&owner_hex)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for (key, role) in [(owner_hex.as_str(), "owner"), (TARGET, "member")] {
+        sqlx::query("INSERT INTO channel_members(community_id,channel_id,pubkey,role) VALUES($1,$2,decode($3,'hex'),$4::member_role)")
+            .bind(f.options.community)
+            .bind(channel)
+            .bind(key)
+            .bind(role)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+
+    let relay = nostr::Keys::parse(&format!("{:064x}", 1)).unwrap();
+    let policy = crate::membership_authority::AuthorityListPolicy {
+        allow_upgrade: true,
+        allow_handoff: true,
+        mentionable_groups: true,
+        relay_keys: &relay,
+    };
+    let db = Db::from_pool(f.pool.clone());
+    let community_id = CommunityId::from_uuid(f.options.community);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let service_hex = service.public_key().to_hex();
+    let roster = [(owner_hex.as_str(), "owner"), (TARGET, "member")];
+    let upgrade = authority_list(
+        f.options.community,
+        channel,
+        &owner_hex,
+        &owner,
+        now - 100,
+        &roster,
+        Some(&service_hex),
+    );
+    let first = authority_list(
+        f.options.community,
+        channel,
+        &owner_hex,
+        &service,
+        now - 50,
+        &roster,
+        None,
+    );
+    let to_none = authority_list(
+        f.options.community,
+        channel,
+        &owner_hex,
+        &service,
+        now - 10,
+        &roster,
+        Some("none"),
+    );
+    for list in [&upgrade, &first, &to_none] {
+        let write = db
+            .apply_authority_list(
+                crate::Scope::Channel(community_id, channel),
+                list,
+                now,
+                policy,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                write,
+                crate::membership_authority::AuthorityListWrite::Applied(_)
+            ),
+            "{write:?}"
+        );
+    }
+    let authority: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT membership_authority FROM channels WHERE community_id = $1 AND id = $2",
+    )
+    .bind(f.options.community)
+    .bind(channel)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(authority, None, "the channel is the relay's again");
+
+    f.run(ExecutionMode::Delete, &mut Vec::new()).await.unwrap();
+
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM channel_members WHERE community_id = $1 AND channel_id = $2 AND pubkey = decode($3, 'hex')")
+        .bind(f.options.community)
+        .bind(channel)
+        .bind(TARGET)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE id = $1 AND deleted_at IS NULL)",
+    )
+    .bind(upgrade.id.to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(live, "the owner's upgrade list stays served");
+}
