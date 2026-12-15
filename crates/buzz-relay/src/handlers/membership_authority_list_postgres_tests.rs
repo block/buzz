@@ -616,6 +616,126 @@ async fn an_owner_upgrades_a_channel_by_listing_an_authority() {
     assert_eq!(roster(&state, &tenant, channel.channel).await.len(), 1);
 }
 
+/// A membership change whose roster re-sign failed, then an upgrade: the CLI
+/// reads the channel's current kind:39002 from the writer (`consistency:
+/// "strong"`) and builds the upgrade list from it. The relay compares its
+/// roster with `channel_members` first, so no queued retry is needed (none is
+/// left here): while the re-sign cannot be done the read fails rather than
+/// answer the stale roster; once it can, it answers the roster re-signed from
+/// the table, and the upgrade built from it leaves the removed key out, as it
+/// stays out of the channel after the upgrade applies. `by_leave` makes the
+/// change the member's own kind:9022, which removes through `Db::remove_member`
+/// and queues no retry at all; otherwise it is the owner's kind:9001.
+async fn an_upgrade_after_a_failed_re_sign_keeps_the_departed_key_out(by_leave: bool) {
+    use super::membership_authority_effects_postgres_tests::{
+        command, inject_roster_fault, lift_roster_fault, members_table, strong_roster,
+    };
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "upgrade-after-failed-re-sign").await;
+    let channel = ordinary_of(&state, &tenant).await;
+    let (removed, service) = (Keys::generate(), Keys::generate());
+    let removed_hex = removed.public_key().to_hex();
+    let owner = channel.creator.public_key().to_hex();
+    publish(
+        &state,
+        &tenant,
+        &channel.creator,
+        command(9000, channel.channel, &channel.creator, &removed),
+    )
+    .await
+    .expect("the add");
+    // No follow-up is left: the retries were used up, or never queued.
+    sqlx::query("DELETE FROM outbox WHERE channel_id = $1 AND kind = $2")
+        .bind(channel.channel)
+        .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+        .execute(state.db.pool())
+        .await
+        .expect("the add's item is done");
+    inject_roster_fault(&state).await;
+    let (signer, change) = if by_leave {
+        let leave = EventBuilder::new(Kind::Custom(9022), "")
+            .tags([Tag::parse(["h", &channel.channel.to_string()]).expect("h tag")])
+            .sign_with_keys(&removed)
+            .expect("sign");
+        (&removed, leave)
+    } else {
+        (
+            &channel.creator,
+            command(9001, channel.channel, &channel.creator, &removed),
+        )
+    };
+    publish(&state, &tenant, signer, change)
+        .await
+        .expect("the change commits though its roster could not be signed");
+    if by_leave {
+        sqlx::query("DELETE FROM outbox WHERE channel_id = $1 AND kind = $2")
+            .bind(channel.channel)
+            .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+            .execute(state.db.pool())
+            .await
+            .expect("none left");
+    }
+    assert!(!members_table(&state, &tenant, channel.channel)
+        .await
+        .contains(&removed_hex));
+
+    // The base of the upgrade, as the CLI reads it.
+    assert!(
+        strong_roster(&state, &tenant, &channel.creator, channel.channel)
+            .await
+            .is_err(),
+        "the stale roster is not served while the refresh cannot be done"
+    );
+    lift_roster_fault(&state).await;
+    let base = strong_roster(&state, &tenant, &channel.creator, channel.channel)
+        .await
+        .expect("the strong read");
+    assert!(
+        !base.iter().any(|(key, _)| *key == removed_hex),
+        "the base names the departed key: {base:?}"
+    );
+
+    let service_hex = service.public_key().to_hex();
+    let members: Vec<(&str, &str)> = base
+        .iter()
+        .map(|(key, role)| (key.as_str(), role.as_str()))
+        .collect();
+    let upgrade = list_signed(
+        &tenant,
+        &channel,
+        &channel.creator,
+        now() + 100,
+        &members,
+        naming(&service_hex),
+    );
+    publish(&state, &tenant, &channel.creator, upgrade)
+        .await
+        .expect("the upgrade is accepted");
+    assert_eq!(
+        roster(&state, &tenant, channel.channel).await,
+        vec![(owner, "owner".to_owned())],
+        "the departed key stays out after the upgrade"
+    );
+}
+
+/// An owner's removal (kind:9001) whose roster re-sign failed.
+/// Mutation: skip the refresh in `refresh_stale_member_lists` → the strong
+/// read returns the removed key and the upgrade restores it (RED).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_upgrade_built_from_a_strong_read_never_restores_a_removed_key() {
+    an_upgrade_after_a_failed_re_sign_keeps_the_departed_key_out(false).await;
+}
+
+/// A member's own leave (kind:9022) whose roster re-sign failed: nothing
+/// queued a retry, and the upgrade still does not restore the leaver.
+/// Mutation: as above, or compare only a pending outbox item → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_upgrade_built_from_a_strong_read_never_restores_a_key_that_left() {
+    an_upgrade_after_a_failed_re_sign_keeps_the_departed_key_out(true).await;
+}
+
 /// An upgrade changes nobody's right to delete the channel: the upgrade list
 /// names its owners, so only they can, as in any channel with a list, and the
 /// creator, once the list demotes it, can't (NIP-MA lets a creator delete a
