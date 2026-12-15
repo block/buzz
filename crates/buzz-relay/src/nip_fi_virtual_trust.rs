@@ -315,4 +315,29 @@ mod tests {
         assert_eq!(apply_virtual_revocation(&state, &message), Some(0));
         assert!(!jwt.is_cancelled());
     }
+
+    /// The live gate reads the grant only for a virtual session: a JWT
+    /// session passes without touching the database, and a virtual session
+    /// whose grant cannot be read fails closed instead of passing.
+    /// Mutation: returning `Ok(true)` before the read lets the virtual
+    /// session through.
+    #[tokio::test]
+    async fn live_gate_reads_only_virtual_sessions_and_fails_closed() {
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://u@127.0.0.1:1/x",
+        )
+        .await;
+        let (jwt, _) = root(
+            &state.conn_manager,
+            [1u8; 32],
+            NipFiSession::new("https://idp.example.org", None),
+        );
+        let (virt, _) = root(
+            &state.conn_manager,
+            [2u8; 32],
+            NipFiSession::virtual_for_test(ISSUER, None, 7),
+        );
+        assert!(live_grant_current(&state, jwt).await.expect("no read"));
+        assert!(live_grant_current(&state, virt).await.is_err());
+    }
 }
