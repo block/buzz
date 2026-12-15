@@ -59,6 +59,19 @@ pub struct EventQuery {
     /// kind:39000 admits those channels' kind:39000 rows and no other kind from
     /// them.
     pub group_metadata_channels: Option<std::sync::Arc<crate::GrantSet>>,
+    /// With [`EventQuery::pubkey`] set, also return a channel's member list
+    /// (kind:39002) signed by that channel's own membership authority
+    /// (NIP-MA). The relay's group-state reads set `pubkey` to the relay key,
+    /// which signs every group-state row except an authority channel's list.
+    pub authority_lists: bool,
+    /// The member lists (kind:39002, NIP-MA) outside [`EventQuery::channel_ids`]
+    /// that [`EventQuery::reader`] may read: an authority channel's current
+    /// list for its authority, and, for a reader the list removed, that list
+    /// alone, bound by its event id (see [`crate::membership_authority::ListGrant`]).
+    /// Resolved up front, once per reader, with its member channels, so the
+    /// read keeps its `channel_id = ANY(..)` seek. A query that reads
+    /// kind:39002 admits those lists and no other kind from their channels.
+    pub member_list_grants: Vec<crate::membership_authority::ListGrant>,
     /// Return events created at or after this time.
     pub since: Option<DateTime<Utc>>,
     /// Return events created at or before this time.
@@ -168,6 +181,8 @@ impl EventQuery {
             kinds: None,
             pubkey: None,
             group_metadata_channels: None,
+            authority_lists: false,
+            member_list_grants: Vec::new(),
             since: None,
             until: None,
             limit: None,
@@ -232,6 +247,16 @@ impl EventQuery {
             }
             None => Scope::Community(community),
         }
+    }
+
+    /// Whether this query's channel scope also admits kind:39002 rows outside
+    /// [`EventQuery::channel_ids`], from [`EventQuery::member_list_grants`].
+    /// A kind:39002 row the query returns from a channel it does not name was
+    /// admitted by the database for that reason alone.
+    pub fn admits_member_lists(&self) -> bool {
+        self.channel_ids.is_some()
+            && self.channel_id.is_none()
+            && member_list_grants(self).is_some()
     }
 }
 
@@ -900,10 +925,7 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         qb.push(")");
     }
 
-    if let Some(ref pk) = q.pubkey {
-        qb.push(format!(" AND {col_prefix}pubkey = "))
-            .push_bind(pk.clone());
-    }
+    push_pubkey_filter(qb, col_prefix, q);
 
     // Multi-author IN pushdown (mutually exclusive with single pubkey in practice).
     if let Some(ref authors) = q.authors {
@@ -1144,6 +1166,7 @@ fn per_channel_scope(q: &EventQuery) -> Option<&[Uuid]> {
         && !q.global_only
         && q.p_tag_hex.is_none()
         && group_metadata_channels(q).is_none()
+        && member_list_grants(q).is_none()
         && !reference_tag_fence(q)
         && artifact_head_keys(q).is_none()
         && q.offset.unwrap_or(0) == 0
@@ -1502,6 +1525,70 @@ fn push_d_tag_filter(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q:
     }
 }
 
+/// A channel's member list, the one group-state kind its authority signs.
+const KIND_MEMBER_LIST: u32 = buzz_core::kind::KIND_NIP29_GROUP_MEMBERS;
+
+/// AND [`EventQuery::pubkey`], with an authority channel's member list added
+/// when [`EventQuery::authority_lists`] is set: kind:39002 whose signer is the
+/// membership authority of the row's own channel.
+///
+/// Two shapes, chosen so the read keeps its index:
+/// - With `d` values (the list's `d` is its channel id), the authorities of
+///   the named channels are looked up once, in an uncorrelated subquery, and
+///   the signer test stays one `pubkey = ANY(array)` the
+///   `(community_id, kind, pubkey, d_tag)` index can seek on. A correlated
+///   test cannot be an index condition and widened that read to every
+///   kind:39002 head with a matching `d`.
+/// - Otherwise (`#p` reads, which the mention join drives) the test is a
+///   primary-key probe of the row's own channel, run only for rows the
+///   relay's key did not already match.
+// scope-lint: manual: both subqueries pin channels.community_id (the bound community or the row's own)
+fn push_pubkey_filter(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
+    let Some(ref pk) = q.pubkey else {
+        return;
+    };
+    if !q.authority_lists {
+        qb.push(format!(" AND {col_prefix}pubkey = "))
+            .push_bind(pk.clone());
+        return;
+    }
+    // `events` unless the caller aliased it (`e.`), so the subquery's own
+    // unqualified names cannot capture the row's columns.
+    let row = col_prefix.strip_suffix('.').unwrap_or("events");
+    let named: Vec<&str> = match (&q.d_tag, &q.d_tags) {
+        (Some(d), _) => vec![d.as_str()],
+        (None, Some(ds)) => ds.iter().map(String::as_str).collect(),
+        (None, None) => Vec::new(),
+    };
+    if named.is_empty() {
+        qb.push(format!(" AND ({row}.pubkey = "))
+            .push_bind(pk.clone())
+            .push(format!(
+                " OR ({row}.kind = {KIND_MEMBER_LIST} AND {row}.pubkey = \
+                 (SELECT authority.membership_authority FROM channels authority \
+                  WHERE authority.community_id = {row}.community_id AND authority.id = {row}.channel_id)))"
+            ));
+        return;
+    }
+    // A `d` that is not a channel id names no authority channel.
+    let channels: Vec<Uuid> = named
+        .iter()
+        .filter_map(|d| Uuid::parse_str(d).ok())
+        .collect();
+    qb.push(format!(" AND {row}.pubkey = ANY (ARRAY["))
+        .push_bind(pk.clone())
+        .push("]::bytea[] || COALESCE((SELECT array_agg(authority.membership_authority) FROM channels authority WHERE authority.community_id = ")
+        .push_bind(q.community_id.as_uuid())
+        .push(" AND authority.id = ANY(")
+        .push_bind(channels)
+        .push(format!(
+            ") AND authority.membership_authority IS NOT NULL), ARRAY[]::bytea[])) \
+             AND ({row}.kind = {KIND_MEMBER_LIST} OR {row}.pubkey = "
+        ))
+        .push_bind(pk.clone())
+        .push(")");
+}
+
 // scope-lint: manual: pushes tag tests through push_exact_tag_match; reads no table
 /// AND one [`push_exact_tag_match`] per non-empty [`EventQuery::tag_values`]
 /// entry, so entries are ANDed and values within an entry are ORed.
@@ -1544,15 +1631,17 @@ fn push_channel_test(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q:
 /// arity, so a read rarely reused its cached plan and was planned again on
 /// each call, over every `events` partition when it has no `since`.
 ///
-/// A query that reads kind:39000 also admits that kind from
-/// [`EventQuery::group_metadata_channels`], the channels whose metadata the
+/// A query that reads kind:39000 or kind:39002 also admits that kind from
+/// [`EventQuery::group_metadata_channels`] or [`EventQuery::member_list_grants`],
+/// the channels whose metadata or member list the
 /// reader may read outside the set; no other kind gains a channel.
 fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
     let Some(ref ch_ids) = q.channel_ids else {
         return;
     };
     let metadata_channels = group_metadata_channels(q);
-    if ch_ids.is_empty() && metadata_channels.is_none() {
+    let list_grants = member_list_grants(q);
+    if ch_ids.is_empty() && metadata_channels.is_none() && list_grants.is_none() {
         if q.channel_ids_include_global {
             qb.push(" AND ")
                 .push(crate::channel_less_sql(&format!("{col_prefix}channel_id")));
@@ -1581,6 +1670,13 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
             qb.push(" OR ");
         }
         push_metadata_grant(qb, col_prefix, channels.as_slice());
+        first = false;
+    }
+    if let Some(grants) = list_grants {
+        if !first {
+            qb.push(" OR ");
+        }
+        push_list_grant(qb, col_prefix, grants);
     }
     qb.push(")");
 }
@@ -1594,6 +1690,51 @@ fn push_metadata_grant(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, 
     ))
     .push_bind(channels.to_vec());
     qb.push("))");
+}
+
+// scope-lint: manual: pushes kind, channel_id and id tests on the caller's row; reads no table
+/// The channel-scope term that admits kind:39002, and no other kind, from the
+/// lists `grants` covers ([`member_list_grants`]).
+fn push_list_grant(
+    qb: &mut QueryBuilder<sqlx::Postgres>,
+    col_prefix: &str,
+    grants: &[crate::membership_authority::ListGrant],
+) {
+    // An authority reads the channel's current list, whichever it is; a
+    // reader the list removed reads that list only, by its event id.
+    let current: Vec<Uuid> = grants
+        .iter()
+        .filter(|grant| grant.list_id.is_none())
+        .map(|grant| grant.channel)
+        .collect();
+    let removed_by: Vec<(Uuid, Vec<u8>)> = grants
+        .iter()
+        .filter_map(|grant| Some((grant.channel, grant.list_id.clone()?)))
+        .collect();
+    let mut arm_first = true;
+    qb.push("(");
+    if !current.is_empty() {
+        qb.push(format!(
+            "({col_prefix}kind = {KIND_MEMBER_LIST} AND {col_prefix}channel_id = ANY("
+        ))
+        .push_bind(current);
+        qb.push("))");
+        arm_first = false;
+    }
+    if !removed_by.is_empty() {
+        if !arm_first {
+            qb.push(" OR ");
+        }
+        let (channels, ids): (Vec<Uuid>, Vec<Vec<u8>>) = removed_by.into_iter().unzip();
+        qb.push(format!(
+            "({col_prefix}kind = {KIND_MEMBER_LIST} AND {col_prefix}channel_id = ANY("
+        ))
+        .push_bind(channels);
+        qb.push(format!(") AND {col_prefix}id = ANY("))
+            .push_bind(ids);
+        qb.push("))");
+    }
+    qb.push(")");
 }
 
 /// A channel's relay-signed metadata, the one kind its authority and creator
@@ -1676,7 +1817,22 @@ fn push_unnested_channel_scope(
         qb.push(" OR ");
         push_metadata_grant(qb, "", channels.as_slice());
     }
+    if let Some(grants) = member_list_grants(q) {
+        qb.push(" OR ");
+        push_list_grant(qb, "", grants);
+    }
     qb.push(")");
+}
+
+/// The member-list grants a query reads past [`EventQuery::channel_ids`]: set
+/// when the query reads kind:39002 and the reader may read some channel's list
+/// without reading the channel (NIP-MA).
+fn member_list_grants(q: &EventQuery) -> Option<&[crate::membership_authority::ListGrant]> {
+    let reads_lists = q
+        .kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.contains(&(KIND_MEMBER_LIST as i32)));
+    Some(q.member_list_grants.as_slice()).filter(|grants| reads_lists && !grants.is_empty())
 }
 
 // scope-lint: manual: pushes kind and tag tests on the caller's row; reads no table
@@ -1975,10 +2131,7 @@ pub(super) fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<
         qb.push(")");
     }
 
-    if let Some(ref pk) = q.pubkey {
-        qb.push(format!(" AND {col_prefix}pubkey = "))
-            .push_bind(pk.clone());
-    }
+    push_pubkey_filter(&mut qb, col_prefix, q);
 
     if let Some(ref authors) = q.authors {
         if !authors.is_empty() {
@@ -3915,6 +4068,39 @@ mod e_tag_filter_shape_tests {
         }
     }
 
+    /// A query that reads kind:39002 for a reader admits member lists outside
+    /// its channel set, which the per-channel candidate read cannot return:
+    /// it keeps the plain read.
+    #[test]
+    fn a_member_list_read_is_not_a_per_channel_read() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let mut q = EventQuery::for_community(community);
+        q.channel_ids = Some(vec![Uuid::new_v4()]);
+        q.channel_ids_include_global = false;
+        q.kinds = Some(vec![39002]);
+        q.limit = Some(10);
+        assert!(
+            per_channel_scope(&q).is_some(),
+            "without list channels it is"
+        );
+        assert!(!q.admits_member_lists());
+        q.reader = Some(vec![7; 32]);
+        assert!(
+            !q.admits_member_lists(),
+            "a reader with no list channel gains nothing"
+        );
+        assert!(per_channel_scope(&q).is_some());
+        q.member_list_grants = vec![crate::membership_authority::ListGrant {
+            channel: Uuid::new_v4(),
+            list_id: None,
+        }];
+        assert!(q.admits_member_lists());
+        assert!(per_channel_scope(&q).is_none());
+        q.kinds = Some(vec![9]);
+        assert!(!q.admits_member_lists());
+        assert!(per_channel_scope(&q).is_some(), "other kinds keep it");
+    }
+
     #[test]
     fn schedule_kinds_pin_routed_reads_to_writer() {
         let community = CommunityId::from_uuid(Uuid::new_v4());
@@ -5042,6 +5228,82 @@ mod postgres_tests {
             q.channel_ids_include_global = true;
             q.group_metadata_channels =
                 Some(std::sync::Arc::new(crate::GrantSet::from_ids([granted])));
+            assert_eq!(
+                unnested_channel_scope(&q).is_some(),
+                channels == UNNESTED_CHANNEL_SCOPE_MIN
+            );
+            let page: Vec<_> = query_events_on(&mut conn, &q, ReadDeadline::PerRead)
+                .await
+                .expect("page")
+                .into_iter()
+                .map(|stored| stored.event.id)
+                .collect();
+            assert_eq!(page, expected, "{channels} channels");
+        }
+    }
+
+    /// A reader's member-list grants (NIP-MA) hold for a page large enough to
+    /// unnest its access scope: it returns the current list of the channel the
+    /// reader is the authority of and the one list that removed the reader,
+    /// and nothing else from either channel, as a smaller scope does.
+    /// Mutation: drop the list-grant term from `push_unnested_channel_scope`
+    /// → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn unnested_access_scope_keeps_the_member_list_grants() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let db = crate::Db::from_pool(pool.clone());
+        let readable = make_test_channel(&pool, community_uuid, None).await;
+        let governed = make_test_channel(&pool, community_uuid, None).await;
+        let left = make_test_channel(&pool, community_uuid, None).await;
+        let now = Utc::now().timestamp() as u64;
+        let mut expected = Vec::new();
+        let mut removed_by = Vec::new();
+        for (age, kind, channel, visible) in [
+            (1, 39002, left, false),
+            (2, 39002, governed, true),
+            (3, 9, governed, false),
+            (4, 39002, left, true),
+            (5, 9, left, false),
+            (6, 9, readable, true),
+        ] {
+            let event = EventBuilder::new(Kind::Custom(kind), format!("{age} s old"))
+                .tags([Tag::parse(["d", &channel.to_string()]).expect("d tag")])
+                .custom_created_at(nostr::Timestamp::from(now - age))
+                .sign_with_keys(&Keys::generate())
+                .expect("sign");
+            db.insert_event(Scope::Channel(community, channel), &event)
+                .await
+                .expect("insert");
+            if visible {
+                expected.push(event.id);
+                if channel == left {
+                    removed_by = event.id.as_bytes().to_vec();
+                }
+            }
+        }
+
+        let mut conn = pool.acquire().await.expect("acquire");
+        for channels in [1, UNNESTED_CHANNEL_SCOPE_MIN] {
+            // The readable channel is last, behind ids that match no row.
+            let mut ids: Vec<Uuid> = (1..channels).map(|_| Uuid::new_v4()).collect();
+            ids.push(readable);
+            let mut q = EventQuery::for_community(community);
+            q.kinds = Some(vec![9, 39002]);
+            q.channel_ids = Some(ids);
+            q.channel_ids_include_global = true;
+            q.member_list_grants = vec![
+                crate::membership_authority::ListGrant {
+                    channel: governed,
+                    list_id: None,
+                },
+                crate::membership_authority::ListGrant {
+                    channel: left,
+                    list_id: Some(removed_by.clone()),
+                },
+            ];
             assert_eq!(
                 unnested_channel_scope(&q).is_some(),
                 channels == UNNESTED_CHANNEL_SCOPE_MIN

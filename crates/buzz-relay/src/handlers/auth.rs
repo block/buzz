@@ -321,6 +321,31 @@ pub(crate) async fn final_admission_denial(
     signed_auth_created_at: Option<u64>,
     token_owner: Option<nostr::PublicKey>,
 ) -> Option<AdmissionDenial> {
+    final_admission_denial_for(
+        state,
+        community,
+        pubkey,
+        auth_tag_json,
+        signed_auth_created_at,
+        token_owner,
+        false,
+    )
+    .await
+}
+
+/// [`final_admission_denial`] for a socket that was admitted only as a
+/// channel's named membership authority (NIP-MA): it may stay a non-member as
+/// long as the key still names a live channel's authority, read from the
+/// writer. The ban check runs first, as for every principal.
+pub(crate) async fn final_admission_denial_for(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    pubkey: nostr::PublicKey,
+    auth_tag_json: Option<&str>,
+    signed_auth_created_at: Option<u64>,
+    token_owner: Option<nostr::PublicKey>,
+    authority_only: bool,
+) -> Option<AdmissionDenial> {
     let ban = community_ban_verdict(
         state,
         community,
@@ -344,6 +369,18 @@ pub(crate) async fn final_admission_denial(
     )
     .await
     {
+        Ok(crate::api::relay_members::MembershipDecision::Denied)
+            if authority_only
+                && crate::api::relay_members::named_authority(
+                    state,
+                    community,
+                    pubkey.as_bytes(),
+                )
+                .await
+                .unwrap_or(false) =>
+        {
+            None
+        }
         Ok(crate::api::relay_members::MembershipDecision::Denied) => Some(AdmissionDenial {
             metric: "not_relay_member",
             reason: "restricted: not a relay member",
@@ -719,6 +756,13 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 }
             }
 
+            // A key that is no member but is a channel's named membership
+            // authority (NIP-MA) is admitted for that channel's authority
+            // events only. The allowlist is an admission rule of the community,
+            // which that exception skips, as it skips the relay membership
+            // gate below; the ban gate above already ran for it, and the final
+            // fence runs it again.
+            let mut authority_only = false;
             // Pubkey allowlist gate — only for pubkey-only auth.
             if state.config.pubkey_allowlist_enabled
                 && auth_ctx.auth_method == buzz_auth::AuthMethod::Nip42
@@ -733,6 +777,17 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 }
                 match classify_allowlist(allowlist) {
                     PolicyCheck::Allowed(()) => {}
+                    PolicyCheck::Denied
+                        if crate::api::relay_members::admitted_as_named_authority(
+                            &state,
+                            conn.tenant.community(),
+                            pubkey.as_bytes(),
+                            token_owner.is_some(),
+                        )
+                        .await =>
+                    {
+                        authority_only = true;
+                    }
                     PolicyCheck::Denied => {
                         metrics::counter!("buzz_auth_failures_total", "reason" => "allowlist_denied")
                             .increment(1);
@@ -779,56 +834,78 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             }
 
             // Relay membership gate — uses the shared helper with NIP-OA fallback.
-            let membership = crate::api::relay_members::check_relay_membership(
-                &state,
-                &conn.tenant,
-                pubkey.as_bytes(),
-                auth_tag_json.as_deref(),
-                Some(signed_auth_created_at),
-                token_owner,
-            )
-            .await;
-            if let Err(e) = &membership {
-                warn!(conn_id = %conn_id, pubkey = %pubkey.to_hex(), error = %e,
+            // Skipped for a key the allowlist gate admitted as a named authority.
+            let nip_oa_owner = if authority_only {
+                None
+            } else {
+                let membership = crate::api::relay_members::check_relay_membership(
+                    &state,
+                    &conn.tenant,
+                    pubkey.as_bytes(),
+                    auth_tag_json.as_deref(),
+                    Some(signed_auth_created_at),
+                    token_owner,
+                )
+                .await;
+                if let Err(e) = &membership {
+                    warn!(conn_id = %conn_id, pubkey = %pubkey.to_hex(), error = %e,
                     "relay membership DB lookup failed, denying (fail-closed)");
-            }
-            let nip_oa_owner = match classify_relay_membership(membership) {
-                PolicyCheck::Allowed(owner) => owner,
-                PolicyCheck::Denied => {
-                    metrics::counter!("buzz_auth_failures_total", "reason" => "not_relay_member")
-                        .increment(1);
-                    if !attempt.reject(&conn, AuthOutcome::NotRelayMember) {
-                        return;
-                    }
-                    // With an FI assertion, membership status must not be
-                    // distinguishable from a ban or allowlist denial.
-                    if conn.nip_fi_assertion.is_some() {
-                        deny_nip_fi_auth(&conn, buzz_auth::DenialClass::AuthorizationDenied);
-                        return;
-                    }
-                    conn.send(RelayMessage::ok(
-                        &event_id_hex,
-                        false,
-                        "restricted: not a relay member",
-                    ));
-                    return;
                 }
-                PolicyCheck::DependencyError => {
-                    metrics::counter!("buzz_auth_failures_total", "reason" => "relay_membership_check_error")
+                // The same exception, for a key the allowlist did not already
+                // admit that way.
+                match classify_relay_membership(membership) {
+                    PolicyCheck::Allowed(owner) => owner,
+                    PolicyCheck::Denied
+                        if crate::api::relay_members::admitted_as_named_authority(
+                            &state,
+                            conn.tenant.community(),
+                            pubkey.as_bytes(),
+                            token_owner.is_some(),
+                        )
+                        .await =>
+                    {
+                        authority_only = true;
+                        None
+                    }
+                    PolicyCheck::Denied => {
+                        metrics::counter!("buzz_auth_failures_total", "reason" => "not_relay_member")
                         .increment(1);
-                    if !attempt.reject(&conn, AuthOutcome::RelayMembershipCheckError) {
+                        if !attempt.reject(&conn, AuthOutcome::NotRelayMember) {
+                            return;
+                        }
+                        // With an FI assertion, membership status must not be
+                        // distinguishable from a ban or allowlist denial.
+                        if conn.nip_fi_assertion.is_some() {
+                            deny_nip_fi_auth(&conn, buzz_auth::DenialClass::AuthorizationDenied);
+                            return;
+                        }
+                        conn.send(RelayMessage::ok(
+                            &event_id_hex,
+                            false,
+                            "restricted: not a relay member",
+                        ));
                         return;
                     }
-                    if conn.nip_fi_assertion.is_some() {
-                        deny_nip_fi_auth(&conn, buzz_auth::DenialClass::AuthorizationUnavailable);
+                    PolicyCheck::DependencyError => {
+                        metrics::counter!("buzz_auth_failures_total", "reason" => "relay_membership_check_error")
+                        .increment(1);
+                        if !attempt.reject(&conn, AuthOutcome::RelayMembershipCheckError) {
+                            return;
+                        }
+                        if conn.nip_fi_assertion.is_some() {
+                            deny_nip_fi_auth(
+                                &conn,
+                                buzz_auth::DenialClass::AuthorizationUnavailable,
+                            );
+                            return;
+                        }
+                        conn.send(RelayMessage::ok(
+                            &event_id_hex,
+                            false,
+                            "error: internal error checking relay membership",
+                        ));
                         return;
                     }
-                    conn.send(RelayMessage::ok(
-                        &event_id_hex,
-                        false,
-                        "error: internal error checking relay membership",
-                    ));
-                    return;
                 }
             };
 
@@ -842,6 +919,13 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                     Some(signed_auth_created_at),
                 )
             });
+            // No community principal to link an owner to, and nothing beyond the
+            // authority's own channels to reach.
+            let nip_oa_owner = nip_oa_owner.filter(|_| !authority_only);
+            if authority_only {
+                auth_ctx.scopes = crate::api::relay_members::authority_only_scopes();
+                auth_ctx.channel_ids = None;
+            }
 
             if crate::nip_fi_core::virtual_owner_conflict(
                 conn.nip_fi_assertion.as_ref(),
@@ -989,13 +1073,14 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                     return;
                 }
             }
-            let denial = match final_admission_denial(
+            let denial = match final_admission_denial_for(
                 &state,
                 conn.tenant.community(),
                 pubkey,
                 auth_tag_json.as_deref(),
                 Some(signed_auth_created_at),
                 token_owner,
+                authority_only,
             )
             .await
             {
@@ -1088,6 +1173,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             // the ones they have never been in, under this socket's effect
             // permits. Agents are not.
             let auto_join = !admitted_agent
+                && !authority_only
                 && !crate::members_only::for_tenant(&state, &conn.tenant)
                     .await
                     .unwrap_or(true);
@@ -1096,6 +1182,10 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 let tenant = conn.tenant.clone();
                 let gate = Arc::clone(&conn.nip_fi_gate);
                 tokio::spawn(async move {
+                    // A restricted authority is joined into nothing.
+                    if authority_only {
+                        return;
+                    }
                     crate::handlers::side_effects::auto_join_default_channels(
                         &tenant,
                         &state,
