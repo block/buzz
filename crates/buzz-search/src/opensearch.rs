@@ -38,10 +38,10 @@ mod relevance;
 
 pub use config::{AwsSigV4, IndexSettings, OpenSearchConfig};
 pub use index::WriteAlias;
-pub(crate) use mapping::supported_versions_text;
 use mapping::Mapping;
 #[cfg(feature = "test-support")]
 pub use mapping::TEST_MAPPING_VERSION;
+pub(crate) use mapping::{supported_versions_text, HAS_REQUIRES_NEWER_MAPPING};
 pub use mapping::{supports_mapping_version, SUPPORTED_MAPPING_VERSIONS};
 
 use std::collections::VecDeque;
@@ -647,9 +647,7 @@ impl SearchIndex {
         };
         let mapping = self.mapping()?;
         if !query.has.is_empty() && !mapping.supports_has() {
-            return Err(SearchError::Unsupported(
-                "search_has requires mapping version 6 or newer",
-            ));
+            return Err(SearchError::Unsupported(HAS_REQUIRES_NEWER_MAPPING));
         }
         let text = normalized_search_text(&query.q);
         if text.is_none() && query.has.is_empty() {
