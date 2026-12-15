@@ -59,6 +59,14 @@ confirmation, not app runs.
    If later edits change behavior, remove it and return the PR to draft until the
    affected steps are redone.
 
+If an upgrade requires operator action, add an **Upgrade notes** section to
+the PR before requesting review. Write it for someone running their own Buzz
+instance. State which installations are affected, when operators need to act,
+what they need to do, and how they can verify it is safe to proceed. Link
+public documentation for longer procedures. Keep environment names, internal
+topology, contacts, schedules, and private links in the affected deployment's
+private coordination channel.
+
 ## Reviewing
 
 - Before reviewing, read [VISION.md](VISION.md), the `VISION_*.md` docs for the affected surface, and the PR's stated goal and linked
