@@ -189,6 +189,9 @@ mod membership_authority_lists_postgres_tests;
 mod membership_authority_requests_postgres_tests;
 
 #[cfg(test)]
+mod membership_authority_change_postgres_tests;
+
+#[cfg(test)]
 mod row_id_postgres_tests;
 
 #[cfg(test)]

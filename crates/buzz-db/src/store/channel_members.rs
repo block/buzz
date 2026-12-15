@@ -562,18 +562,22 @@ impl LockedMemberSnapshot {
         self.channel_id
     }
 
-    /// Return the newest relay-authored member snapshot timestamp for the
-    /// locked coordinate, using this guard's existing connection.
+    /// Return the `created_at` the relay's next member snapshot must pass: the
+    /// newest live kind:39002 of the channel, of any signer, using this guard's
+    /// existing connection. The relay's own lists are one order with the
+    /// handoff lists a channel keeps from when it had an authority (NIP-MA):
+    /// after a handoff to `none`, each relay list is dated past the handoff
+    /// list, which may itself be dated ahead of the relay's clock.
     pub async fn latest_member_event_timestamp(&mut self) -> Result<Option<u64>> {
-        let value: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
-            "SELECT created_at FROM events WHERE community_id = $1 AND kind = 39002 AND pubkey = $2 AND channel_id = $3 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
+        let community_id = self.tx.community();
+        let head = crate::membership_authority::newest_member_list(
+            self.tx.conn(),
+            community_id,
+            self.channel_id,
+            self.relay_pubkey.as_slice(),
         )
-        .bind(self.tx.community().as_uuid())
-        .bind(self.relay_pubkey.as_slice())
-        .bind(self.channel_id)
-        .fetch_optional(self.tx.conn())
         .await?;
-        Ok(value.map(|timestamp| timestamp.timestamp() as u64))
+        Ok(head.map(|head| head.created_at))
     }
 
     /// The tags of the relay's live kind:39002 of this channel, read behind the
