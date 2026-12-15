@@ -3155,5 +3155,10 @@ async fn has_filters_index_query_and_follow_edits_in_opensearch() {
     );
 
     task.abort();
-    index.delete().await.expect("delete index");
+    // The indexer wrote to the generation it registered, not to `index`.
+    active_index(&db, &index)
+        .await
+        .delete()
+        .await
+        .expect("delete index");
 }
