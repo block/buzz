@@ -37,20 +37,18 @@ use buzz_db::user_deletion::content_batches::ContentBatchOptions;
 use buzz_db::user_deletion::ExecutionMode;
 use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget, Scope};
 use buzz_search::indexer::Indexer;
-use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
+use buzz_search::opensearch::SearchIndex;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use search_suite::{opensearch_client, opensearch_client_at, opensearch_url};
+
 /// Searchable kinds written by the writers.
 const KINDS: [u16; 2] = [9, 40002];
 const EDIT: u16 = 40003;
-
-fn opensearch_url() -> String {
-    std::env::var("BUZZ_TEST_OPENSEARCH_URL").unwrap_or_else(|_| "http://localhost:9200".into())
-}
 
 fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
@@ -144,14 +142,7 @@ impl Proxy {
     }
 
     fn index(&self, prefix: &str) -> SearchIndex {
-        SearchIndex::new(&OpenSearchConfig {
-            url: self.url.clone(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: prefix.into(),
-            index_settings: Default::default(),
-        })
-        .expect("proxied client")
+        opensearch_client_at(&self.url, prefix)
     }
 
     fn set_faults(&self, faults: Option<Faults>) {
@@ -1408,14 +1399,7 @@ async fn run(db: &Db, seed: u64, ops: usize) -> Result<RunReport, Vec<String>> {
     stored_history(db, &world, &mut rng).await;
 
     let prefix = format!("cons-{}-", Uuid::new_v4().simple());
-    let direct = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix.clone(),
-        index_settings: Default::default(),
-    })
-    .expect("client");
+    let direct = opensearch_client(&prefix);
     direct.ensure().await.expect("create index");
     let proxy = Arc::new(Proxy::start(seed).await);
     let indexer = |workers: usize| {

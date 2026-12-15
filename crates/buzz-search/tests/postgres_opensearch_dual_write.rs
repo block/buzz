@@ -19,12 +19,14 @@ use std::time::Duration;
 use buzz_core::CommunityId;
 use buzz_db::{search_outbox, Db, Scope};
 use buzz_search::indexer::Indexer;
-use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
+use buzz_search::opensearch::SearchIndex;
 use buzz_search::SearchService;
 use nostr::Keys;
-use uuid::Uuid;
 
-use opensearch_support::{find, message, opensearch_url, raw_exists, sync_db, unsupported_version};
+use opensearch_support::{
+    find, message, new_prefix, opensearch_client, opensearch_client_at, opensearch_url, raw_exists,
+    sync_db, unsupported_version,
+};
 
 /// Per-alias fault injection for fan-out tests.
 #[derive(Clone)]
@@ -213,16 +215,7 @@ async fn outbox_rows_for_event(
 #[ignore = "requires Postgres and OpenSearch"]
 async fn dual_write_fans_out_null_rows_to_active_and_building_and_drops_retired() {
     let db = sync_db().await;
-    let url = opensearch_url();
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url,
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix,
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let base = opensearch_client(&new_prefix());
     let community = search_suite::mk_community(db.pool(), "dualwrite.example").await;
     let keys = Keys::generate();
 
@@ -382,15 +375,8 @@ async fn fan_out_divergence_cases_split_and_recover_through_indexer() {
     let faults = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     let (proxy_url, proxy_task) =
         start_alias_proxy(upstream, std::sync::Arc::clone(&faults), None).await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: proxy_url,
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix,
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let base = opensearch_client_at(&proxy_url, &prefix);
     let community = search_suite::mk_community(db.pool(), "diverge.example").await;
     let keys = Keys::generate();
 
@@ -578,15 +564,8 @@ async fn generation_becoming_writable_mid_batch_receives_the_row_through_indexer
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let gate = std::sync::Arc::new(tokio::sync::Mutex::new(Some((arrived_tx, release_rx))));
     let (proxy_url, proxy_task) = start_alias_proxy(upstream, faults, Some(gate)).await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: proxy_url,
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix,
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let base = opensearch_client_at(&proxy_url, &prefix);
     let community = search_suite::mk_community(db.pool(), "midflight.example").await;
 
     let g1 = base.generation_names(1);
@@ -741,14 +720,7 @@ async fn seed_active_and_building(
 #[ignore = "requires Postgres and OpenSearch"]
 async fn gone_building_index_does_not_stop_active_indexing() {
     let db = sync_db().await;
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let base = opensearch_client(&new_prefix());
     let (idx2, community, msg) = seed_active_and_building(&db, &base, true).await;
     let indexer = Indexer::new(db.clone(), base.clone()).with_new_index_settle(Duration::ZERO);
     let task = tokio::spawn(indexer.run());
@@ -789,14 +761,7 @@ async fn gone_building_index_does_not_stop_active_indexing() {
 #[ignore = "requires Postgres and OpenSearch"]
 async fn building_settle_does_not_pause_active_indexing() {
     let db = sync_db().await;
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let base = opensearch_client(&new_prefix());
     let (idx2, community, msg) = seed_active_and_building(&db, &base, false).await;
     let indexer =
         Indexer::new(db.clone(), base.clone()).with_new_index_settle(Duration::from_secs(20));
@@ -846,15 +811,8 @@ async fn building_transient_failures_do_not_starve_active_indexing() {
     let faults = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     let (proxy_url, proxy_task) =
         start_alias_proxy(upstream, std::sync::Arc::clone(&faults), None).await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: proxy_url,
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix,
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let base = opensearch_client_at(&proxy_url, &prefix);
     let community = search_suite::mk_community(db.pool(), "starve.example").await;
     let keys = Keys::generate();
 
@@ -1011,15 +969,8 @@ async fn mixed_whole_request_400_and_503_isolates_building_from_active() {
     let faults = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     let (proxy_url, proxy_task) =
         start_alias_proxy(upstream, std::sync::Arc::clone(&faults), None).await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: proxy_url,
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix,
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let base = opensearch_client_at(&proxy_url, &prefix);
     let community = search_suite::mk_community(db.pool(), "mixedwhole.example").await;
     let keys = Keys::generate();
 
@@ -1112,14 +1063,7 @@ async fn mixed_whole_request_400_and_503_isolates_building_from_active() {
 #[ignore = "requires Postgres and OpenSearch"]
 async fn an_unsupported_building_generation_does_not_stop_active_indexing() {
     let db = sync_db().await;
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let base = opensearch_client(&new_prefix());
     let (idx2, community, msg) = seed_active_and_building(&db, &base, false).await;
     sqlx::query("UPDATE search_index_generations SET mapping_version = $1 WHERE generation = 3")
         .bind(i32::try_from(unsupported_version()).expect("version"))

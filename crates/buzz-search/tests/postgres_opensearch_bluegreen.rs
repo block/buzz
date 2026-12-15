@@ -20,8 +20,8 @@ use buzz_db::{search_outbox, Db, Scope};
 use buzz_search::generations::{self, GenerationError, Retired};
 use buzz_search::indexer::Indexer;
 use buzz_search::opensearch::{
-    supports_mapping_version, OpenSearchConfig, SearchIndex, MAPPING_VERSION,
-    PRE_GENERATIONS_MAPPING_VERSION, TEST_MAPPING_VERSION,
+    supports_mapping_version, SearchIndex, MAPPING_VERSION, PRE_GENERATIONS_MAPPING_VERSION,
+    TEST_MAPPING_VERSION,
 };
 use buzz_search::SearchService;
 use nostr::{Event, Keys};
@@ -31,8 +31,8 @@ use uuid::Uuid;
 
 use opensearch_support::{
     channel, channel_message, delete, document_of, find, fixed_backend, message, message_at,
-    next_version, opensearch_url, raw_client, raw_exists, search, sync_db, unsupported_version,
-    Create, Proxy,
+    new_prefix, next_version, opensearch_client, raw_client, raw_exists, search, sync_db,
+    unsupported_version, Create, Proxy,
 };
 
 /// Helper: bootstrap a clean active generation 1 with a completed backfill,
@@ -61,15 +61,8 @@ async fn bootstrap_bluegreen_active_at(
         .await
         .expect("clear outbox");
 
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix.clone(),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let base = opensearch_client(&prefix);
     let names1 = if version == MAPPING_VERSION as i32 {
         base.generation_names(1)
     } else {
