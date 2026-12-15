@@ -882,7 +882,7 @@ async fn connect() -> Db {
         Ok("desired"),
         "run through scripts/postgres-test-run.sh, which gives each test a database of its own"
     );
-    let (pool, _) = search_suite::setup().await;
+    let pool = search_suite::setup().await;
     pool.close().await;
     let db = Db::new(&DbConfig {
         database_url,
