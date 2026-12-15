@@ -14,7 +14,7 @@
 mod opensearch_support;
 mod search_suite;
 
-use search_suite::{search_suite_tests, Backend};
+use search_suite::{search_query, search_suite_tests, Backend};
 
 // Not run here, with the reason:
 // - kind0_* and artifact_*: kinds 0 and 45010 are not searchable kinds;
@@ -62,9 +62,7 @@ use buzz_search::generations::{self, Retired};
 use buzz_search::indexer::{
     Indexer, IndexerError, IndexerFlags, IndexerFlagsGetter, INDEXER_ENABLED_GAUGE, WORKERS_GAUGE,
 };
-use buzz_search::opensearch::{
-    OpenSearchConfig, SearchIndex, MAPPING_VERSION, PRE_GENERATIONS_MAPPING_VERSION,
-};
+use buzz_search::opensearch::{SearchIndex, MAPPING_VERSION, PRE_GENERATIONS_MAPPING_VERSION};
 use buzz_search::SearchService;
 use nostr::{Event, Keys};
 use opensearch::indices::{IndicesCreateParts, IndicesExistsParts};
@@ -74,7 +72,8 @@ use uuid::Uuid;
 use buzz_search::BackendSetting;
 use opensearch_support::{
     active_index, channel, channel_message, delete, document_of, find, fixed_backend,
-    generation_states, message, message_at, next_version, opensearch_url, raw_client, search,
+    generation_states, message, message_at, new_prefix, next_version, opensearch_client,
+    opensearch_client_at, raw_client, search, series, series_text, series_value, service,
     signed_at, sync_db, sync_index, unsynced_db, wait_until_backfilled, wait_until_found, Bulk,
     Create, Proxy,
 };
@@ -117,7 +116,7 @@ async fn wait_until_indexed(db: &Db, index: &SearchIndex) {
 async fn admitted_messages_become_searchable() {
     let db = sync_db().await;
     let proxy = Proxy::start().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let index = proxy.index(&prefix);
     let community = search_suite::mk_community(db.pool(), "sync.example").await;
     let keys = Keys::generate();
@@ -144,11 +143,7 @@ async fn admitted_messages_become_searchable() {
     .expect("insert");
     tx.rollback().await.expect("rollback");
 
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    )
-    .with_index_registry(db.search_index_store());
+    let service = service(&db, &index).with_index_registry(db.search_index_store());
     wait_until_found(&db, &index, &service, community, "syncword", 1).await;
     assert_eq!(
         find(&service, community, "syncword").await,
@@ -200,10 +195,7 @@ async fn the_indexer_lease_hands_over() {
     let (index, _) = sync_index().await;
     let community = search_suite::mk_community(db.pool(), "lease.example").await;
     let keys = Keys::generate();
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
 
     // Both are signed now, a second apart, so the newest-first order the
     // assertion expects does not depend on how long the handover takes.
@@ -424,10 +416,7 @@ async fn a_paused_indexer_keeps_the_lease_and_the_queue() {
     flags.panics.store(false, Ordering::SeqCst);
     flags.indexing.store(true, Ordering::SeqCst);
     wait_until_indexed(&db, &index).await;
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     let mut found = find(&service, community, "pauseword").await;
     found.sort_unstable();
     let mut expected: Vec<_> = queued.iter().map(|event| *event.id.as_bytes()).collect();
@@ -475,11 +464,7 @@ async fn a_paused_backfill_still_indexes_new_messages() {
         .await
         .expect("insert");
     wait_until_indexed(&db, &index).await;
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    )
-    .with_index_registry(db.search_index_store());
+    let service = service(&db, &index).with_index_registry(db.search_index_store());
     assert_eq!(
         find(&service, community, "histword").await,
         vec![*live.id.as_bytes()]
@@ -513,12 +498,7 @@ async fn the_workers_flag_lowers_the_drain_workers() {
     let scrape = recorder.handle();
     // The test runtime has one thread, so the spawned indexer records here.
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    let workers_gauge = || {
-        scrape.render().lines().find_map(|line| {
-            line.strip_prefix(&format!("{WORKERS_GAUGE} "))
-                .map(str::to_owned)
-        })
-    };
+    let workers_gauge = || series_text(&scrape, WORKERS_GAUGE);
 
     let db = sync_db().await;
     let (index, prefix) = sync_index().await;
@@ -589,14 +569,7 @@ async fn the_workers_flag_lowers_the_drain_workers() {
 async fn admission_queues_while_opensearch_is_unreachable() {
     let db = sync_db().await;
     let community = search_suite::mk_community(db.pool(), "down.example").await;
-    let unreachable = SearchIndex::new(&OpenSearchConfig {
-        url: "http://127.0.0.1:9".into(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: "unreachable-".into(),
-        index_settings: Default::default(),
-    })
-    .expect("client");
+    let unreachable = opensearch_client_at("http://127.0.0.1:9", "unreachable-");
     db.insert_event(
         Scope::Home(community),
         &message(&Keys::generate(), "downword"),
@@ -616,10 +589,7 @@ async fn admission_queues_while_opensearch_is_unreachable() {
         .await
         .expect("indexing succeeds once OpenSearch is back");
     index.refresh().await.expect("refresh");
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     assert_eq!(find(&service, community, "downword").await.len(), 1);
     index.delete().await.expect("delete index");
 }
@@ -634,7 +604,7 @@ async fn a_rejected_bulk_item_is_parked_without_blocking_its_community() {
     let db = sync_db().await;
     // An index whose `content` is a keyword: a term longer than 32766 bytes
     // is rejected per document with HTTP 400.
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let response = raw_client()
         .indices()
         .create(IndicesCreateParts::Index(&format!(
@@ -648,14 +618,7 @@ async fn a_rejected_bulk_item_is_parked_without_blocking_its_community() {
         .await
         .expect("create index");
     assert!(response.status_code().is_success());
-    let index = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix.clone(),
-        index_settings: Default::default(),
-    })
-    .expect("client");
+    let index = opensearch_client(&prefix);
 
     let poisoned = search_suite::mk_community(db.pool(), "poisoned.example").await;
     let healthy = search_suite::mk_community(db.pool(), "healthy.example").await;
@@ -753,10 +716,7 @@ async fn writes_never_create_an_index() {
     index.ensure().await.expect("recreate index");
     indexer.drain().await.expect("indexing resumes");
     index.refresh().await.expect("refresh");
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     assert_eq!(find(&service, community, "orphan").await.len(), 1);
     index.delete().await.expect("delete index");
 }
@@ -770,10 +730,7 @@ async fn a_deleted_message_no_longer_matches() {
     let community = search_suite::mk_community(db.pool(), "delete.example").await;
     let keys = Keys::generate();
     let channel = channel(&db, community, &keys).await;
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     let indexer = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
             .with_new_index_settle(Duration::ZERO)
@@ -811,10 +768,7 @@ async fn an_edited_message_matches_its_current_text() {
     let community = search_suite::mk_community(db.pool(), "edit.example").await;
     let keys = Keys::generate();
     let channel = channel(&db, community, &keys).await;
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     let indexer = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
             .with_new_index_settle(Duration::ZERO)
@@ -883,10 +837,7 @@ async fn scrubbed_and_erased_messages_no_longer_match() {
     db.ensure_user(Scope::Home(community), staying.public_key().as_bytes())
         .await
         .expect("ensure user");
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     let indexer = Indexer::new(db.clone(), index.clone());
 
     let root = channel_message(&leaving, channel, 9, "scrubword referenced", &[], -2);
@@ -1005,10 +956,7 @@ async fn stored_messages_are_backfilled_newest_first_and_resume() {
     assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 0);
 
     db.enable_search_outbox().await.expect("enable outbox");
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     // Two keys per batch, and no more queued than one batch at a time.
     let indexer = || {
         Indexer::new(db.clone(), index.clone())
@@ -1154,11 +1102,7 @@ async fn the_indexer_backfills_on_its_own() {
         )
     };
     let mut indexer = start();
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    )
-    .with_index_registry(db.search_index_store());
+    let service = service(&db, &index).with_index_registry(db.search_index_store());
     wait_until_found(&db, &index, &service, community, "autoword", 5).await;
     let remaining = buzz_db::search_backfill::remaining(db.pool(), active_generation(&db).await)
         .await
@@ -1233,12 +1177,7 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     // The test runtime has one thread, so the spawned indexer records here.
     let _recorder = metrics::set_default_local_recorder(&recorder);
     // How many communities a scrape reports with a backfill left, if any.
-    let remaining = || {
-        scrape.render().lines().find_map(|line| {
-            line.strip_prefix("buzz_search_backfill_remaining_communities ")
-                .map(str::to_owned)
-        })
-    };
+    let remaining = || series_text(&scrape, "buzz_search_backfill_remaining_communities");
 
     let db = unsynced_db().await;
     let (index, prefix) = sync_index().await;
@@ -1424,10 +1363,7 @@ async fn backfill_out_of_candidates_still_counts_the_rest() {
     }
     held.rollback().await.expect("release the ninth");
     assert_eq!(backfill.await.expect("join").expect("backfill"), 0);
-    let remaining = scrape.render().lines().find_map(|line| {
-        line.strip_prefix("buzz_search_backfill_remaining_communities ")
-            .map(str::to_owned)
-    });
+    let remaining = series_text(&scrape, "buzz_search_backfill_remaining_communities");
     assert_eq!(
         remaining.as_deref(),
         Some("1"),
@@ -1480,10 +1416,7 @@ async fn throttling_keeps_rows_queued() {
     let report = indexer.drain().await.expect("drain");
     assert_eq!(report.written, 2);
     index.refresh().await.expect("refresh");
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     assert_eq!(find(&service, community, "slowword").await.len(), 2);
     index.delete().await.expect("delete index");
 }
@@ -1594,10 +1527,7 @@ async fn a_change_during_indexing_is_indexed_afterwards() {
     assert_eq!(report.batches, 2, "the edit's row is its own batch");
     assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 0);
     index.refresh().await.expect("refresh");
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     assert!(find(&service, community, "firstword").await.is_empty());
     assert_eq!(
         find(&service, community, "secondword").await,
@@ -1691,10 +1621,7 @@ async fn a_late_write_cannot_undo_a_newer_one() {
                 .conflicts
         }
     };
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
 
     // The edit's write lands first, then the original's late one.
     assert_eq!(write(vec![document("secondword")], vec![], 2).await, 0);
@@ -1753,10 +1680,7 @@ async fn a_newer_state_below_the_held_version_stays_queued() {
     db.insert_event(Scope::Channel(community, channel), &edit)
         .await
         .expect("insert edit");
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     let indexer = Indexer::new(db.clone(), index.clone());
 
     assert!(indexer.drain().await.is_err(), "a conflict fails the pass");
@@ -1847,10 +1771,7 @@ async fn a_late_request_from_before_a_clock_step_changes_nothing() {
         .await
         .expect("late write");
     index.refresh().await.expect("refresh");
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     assert!(
         find(&service, community, "firstword").await.is_empty(),
         "the late request put the original text back: {outcome:?}"
@@ -1925,10 +1846,7 @@ async fn two_workers_drain_without_loss() {
             event.content
         );
     }
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     let mut rewritten = 0;
     for community in stored
         .iter()
@@ -1976,10 +1894,7 @@ async fn instances_started_together_elect_one_leader() {
             )
         })
         .collect();
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             index.refresh().await.expect("refresh");
@@ -2019,7 +1934,7 @@ async fn instances_started_together_elect_one_leader() {
 async fn parked_rows_recover_after_cluster_fix_or_message_change() {
     let db = sync_db().await;
     // A `keyword` mapping rejects content over 32,766 bytes with HTTP 400.
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let response = raw_client()
         .indices()
         .create(IndicesCreateParts::Index(&format!(
@@ -2033,14 +1948,7 @@ async fn parked_rows_recover_after_cluster_fix_or_message_change() {
         .await
         .expect("create index");
     assert!(response.status_code().is_success());
-    let index = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix.clone(),
-        index_settings: Default::default(),
-    })
-    .expect("client");
+    let index = opensearch_client(&prefix);
 
     let community = search_suite::mk_community(db.pool(), "recover.example").await;
     let keys = Keys::generate();
@@ -2148,7 +2056,7 @@ async fn parked_rows_recover_after_cluster_fix_or_message_change() {
 async fn whole_request_400_stays_queued_while_oversized_only_batch_parks() {
     let db = sync_db().await;
     let proxy = Proxy::start().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let index = proxy.index(&prefix);
     index.ensure().await.expect("create index");
 
@@ -2218,7 +2126,7 @@ async fn whole_request_400_stays_queued_while_oversized_only_batch_parks() {
 async fn oversized_bulk_request_is_split_and_only_an_oversized_document_is_parked() {
     let db = sync_db().await;
     let proxy = Proxy::start().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let index = proxy.index(&prefix);
     index.ensure().await.expect("create index");
 
@@ -2292,7 +2200,7 @@ async fn oversized_bulk_request_is_split_and_only_an_oversized_document_is_parke
 async fn transient_parked_retry_failure_rotates_behind_other_communities() {
     let db = sync_db().await;
     let proxy = Proxy::start().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let index = proxy.index(&prefix);
     index.ensure().await.expect("create index");
 
@@ -2378,7 +2286,7 @@ async fn transient_parked_retry_failure_rotates_behind_other_communities() {
 async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another() {
     let db = sync_db().await;
     let proxy = Proxy::start().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let prefix = new_prefix();
     let index = proxy.index(&prefix);
     index.ensure().await.expect("create index");
 
@@ -2537,17 +2445,6 @@ async fn an_unreachable_index_registry_fails_only_opensearch_served_searches() {
     index.delete().await.expect("delete index");
 }
 
-/// A series' value in `scrape`, zero while it is unrecorded.
-fn series(scrape: &metrics_exporter_prometheus::PrometheusHandle, series: &str) -> u64 {
-    scrape
-        .render()
-        .lines()
-        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
-        .map_or(0, |value| {
-            value.parse::<f64>().expect("metric value") as u64
-        })
-}
-
 /// Wait until the gauge `name` reads exactly `value`.
 async fn wait_for_gauge(
     scrape: &metrics_exporter_prometheus::PrometheusHandle,
@@ -2619,15 +2516,6 @@ const TIMED_OUT: &str = "buzz_search_visibility_probes_total{outcome=\"timed_out
 const VISIBILITY_SAMPLES: &str = "buzz_search_visibility_seconds_count";
 const VISIBILITY_SUM: &str = "buzz_search_visibility_seconds_sum";
 
-/// A series' value in `scrape`, unrounded.
-fn series_value(scrape: &metrics_exporter_prometheus::PrometheusHandle, series: &str) -> f64 {
-    scrape
-        .render()
-        .lines()
-        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
-        .map_or(0.0, |value| value.parse().expect("metric value"))
-}
-
 /// Stop `index` refreshing on its own, so only an explicit refresh makes a
 /// write visible to search.
 async fn stop_refreshing(index: &SearchIndex) {
@@ -2694,10 +2582,7 @@ async fn a_new_message_counts_as_visible_only_once_a_search_returns_it() {
     stop_refreshing(&index).await;
     let community = search_suite::mk_community(db.pool(), "visible.example").await;
     let keys = Keys::generate();
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        index.clone(),
-    );
+    let service = service(&db, &index);
     let flags = LiveIndexerFlags::new();
     let task = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
@@ -2993,18 +2878,11 @@ async fn a_probe_of_a_replaced_index_records_nothing() {
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn has_filters_index_query_and_follow_edits_in_opensearch() {
-    use buzz_search::{ChannelScope, SearchError, SearchHas, SearchMode, SearchQuery, SearchSort};
+    use buzz_search::{ChannelScope, SearchError, SearchHas, SearchQuery};
 
     let db = sync_db().await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let index = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix,
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let index = opensearch_client(&prefix);
     let community = search_suite::mk_community(db.pool(), "has-filters.example").await;
     let channel = Uuid::new_v4();
     let keys = Keys::generate();
@@ -3147,19 +3025,11 @@ async fn has_filters_index_query_and_follow_edits_in_opensearch() {
         async move {
             let res = svc
                 .search(&SearchQuery {
-                    community,
-                    q,
                     channel_scope: ChannelScope::Channels(vec![channel]),
                     kinds: Some(vec![9]),
-                    authors: None,
-                    since: None,
-                    until: None,
-                    page: 1,
                     per_page: 20,
-                    mode: SearchMode::FullText,
-                    sort: SearchSort::Relevance,
-                    from: None,
                     has,
+                    ..search_query(community, &q)
                 })
                 .await
                 .expect("search");
@@ -3271,19 +3141,11 @@ async fn has_filters_index_query_and_follow_edits_in_opensearch() {
     assert!(!pg_svc.supports_search_has().await);
     let err = pg_svc
         .search(&SearchQuery {
-            community,
-            q: String::new(),
             channel_scope: ChannelScope::Channels(vec![channel]),
             kinds: Some(vec![9]),
-            authors: None,
-            since: None,
-            until: None,
-            page: 1,
             per_page: 20,
-            mode: SearchMode::FullText,
-            sort: SearchSort::Relevance,
-            from: None,
             has: vec![SearchHas::Link],
+            ..search_query(community, "")
         })
         .await
         .expect_err("Postgres must refuse search_has");
@@ -3293,5 +3155,10 @@ async fn has_filters_index_query_and_follow_edits_in_opensearch() {
     );
 
     task.abort();
-    index.delete().await.expect("delete index");
+    // The indexer wrote to the generation it registered, not to `index`.
+    active_index(&db, &index)
+        .await
+        .delete()
+        .await
+        .expect("delete index");
 }

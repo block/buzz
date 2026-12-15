@@ -19,12 +19,13 @@ use std::time::Duration;
 use buzz_core::CommunityId;
 use buzz_db::{search_outbox, Db, Scope};
 use buzz_search::indexer::Indexer;
-use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
-use buzz_search::SearchService;
+use buzz_search::opensearch::SearchIndex;
 use nostr::Keys;
-use uuid::Uuid;
 
-use opensearch_support::{find, message, opensearch_url, raw_exists, sync_db, unsupported_version};
+use opensearch_support::{
+    find, message, new_prefix, opensearch_client, opensearch_client_at, opensearch_url, raw_exists,
+    recorded, seed_generations, service, sync_db, unsupported_version,
+};
 
 /// Per-alias fault injection for fan-out tests.
 #[derive(Clone)]
@@ -213,16 +214,7 @@ async fn outbox_rows_for_event(
 #[ignore = "requires Postgres and OpenSearch"]
 async fn dual_write_fans_out_null_rows_to_active_and_building_and_drops_retired() {
     let db = sync_db().await;
-    let url = opensearch_url();
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url,
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix,
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let base = opensearch_client(&new_prefix());
     let community = search_suite::mk_community(db.pool(), "dualwrite.example").await;
     let keys = Keys::generate();
 
@@ -231,32 +223,16 @@ async fn dual_write_fans_out_null_rows_to_active_and_building_and_drops_retired(
     let g2 = base.generation_names(2);
     let g3 = base.generation_names(3);
 
-    sqlx::query(
-        "INSERT INTO search_index_generations \
-             (generation, index_name, write_alias, mapping_version, state, index_created_at, retired_at) \
-         VALUES \
-             (1, $1, $2, $7, 'retired', now(), now()), \
-             (2, $3, $4, $7, 'active', now(), NULL), \
-             (3, $5, $6, $7, 'building', NULL, NULL)",
+    seed_generations(
+        &db,
+        &[
+            (1, &g1, "retired", Some(Duration::ZERO)),
+            (2, &g2, "active", Some(Duration::ZERO)),
+            (3, &g3, "building", None),
+        ],
     )
-    .bind(&g1.index_name)
-    .bind(&g1.write_alias)
-    .bind(&g2.index_name)
-    .bind(&g2.write_alias)
-    .bind(&g3.index_name)
-    .bind(&g3.write_alias)
-    .bind(buzz_search::opensearch::MAPPING_VERSION as i32)
-    .execute(db.pool())
-    .await
-    .expect("seed generations");
-
-    let gen2 = db
-        .search_index_store()
-        .get(2)
-        .await
-        .expect("get gen 2")
-        .expect("gen 2");
-    let idx2 = base.at(&gen2);
+    .await;
+    let idx2 = recorded(&db, &base, 2).await;
     idx2.ensure().await.expect("create gen 2");
 
     // Mark gen 2 backfill complete so the test focuses on outbox fan-out.
@@ -318,14 +294,8 @@ async fn dual_write_fans_out_null_rows_to_active_and_building_and_drops_retired(
     idx2.refresh().await.expect("refresh gen 2");
     idx3.refresh().await.expect("refresh gen 3");
 
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
-    let svc3 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx3.clone(),
-    );
+    let svc2 = service(&db, &idx2);
+    let svc3 = service(&db, &idx3);
     assert_eq!(
         find(&svc2, community, "dualwritealpha").await,
         vec![*live_msg.id.as_bytes()]
@@ -382,62 +352,29 @@ async fn fan_out_divergence_cases_split_and_recover_through_indexer() {
     let faults = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     let (proxy_url, proxy_task) =
         start_alias_proxy(upstream, std::sync::Arc::clone(&faults), None).await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: proxy_url,
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix,
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let base = opensearch_client_at(&proxy_url, &prefix);
     let community = search_suite::mk_community(db.pool(), "diverge.example").await;
     let keys = Keys::generate();
 
     let g1 = base.generation_names(1);
     let g2 = base.generation_names(2);
-    sqlx::query(
-        "INSERT INTO search_index_generations \
-             (generation, index_name, write_alias, mapping_version, state, index_created_at) \
-         VALUES \
-             (1, $1, $2, $5, 'active', now()), \
-             (2, $3, $4, $5, 'building', now())",
+    seed_generations(
+        &db,
+        &[
+            (1, &g1, "active", Some(Duration::ZERO)),
+            (2, &g2, "building", Some(Duration::ZERO)),
+        ],
     )
-    .bind(&g1.index_name)
-    .bind(&g1.write_alias)
-    .bind(&g2.index_name)
-    .bind(&g2.write_alias)
-    .bind(buzz_search::opensearch::MAPPING_VERSION as i32)
-    .execute(db.pool())
-    .await
-    .expect("seed generations");
-
-    let gen1 = db
-        .search_index_store()
-        .get(1)
-        .await
-        .expect("get 1")
-        .expect("gen 1");
-    let gen2 = db
-        .search_index_store()
-        .get(2)
-        .await
-        .expect("get 2")
-        .expect("gen 2");
-    let idx1 = base.at(&gen1);
-    let idx2 = base.at(&gen2);
+    .await;
+    let idx1 = recorded(&db, &base, 1).await;
+    let idx2 = recorded(&db, &base, 2).await;
     idx1.ensure().await.expect("create gen 1");
     idx2.ensure().await.expect("create gen 2");
 
     let indexer = Indexer::new(db.clone(), base.clone());
-    let svc1 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx1.clone(),
-    );
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
+    let svc1 = service(&db, &idx1);
+    let svc2 = service(&db, &idx2);
 
     // Case 1: active ok + building transient failure.
     let m1 = message(&keys, "caseoneword");
@@ -578,37 +515,14 @@ async fn generation_becoming_writable_mid_batch_receives_the_row_through_indexer
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let gate = std::sync::Arc::new(tokio::sync::Mutex::new(Some((arrived_tx, release_rx))));
     let (proxy_url, proxy_task) = start_alias_proxy(upstream, faults, Some(gate)).await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: proxy_url,
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix,
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let base = opensearch_client_at(&proxy_url, &prefix);
     let community = search_suite::mk_community(db.pool(), "midflight.example").await;
 
     let g1 = base.generation_names(1);
     let g2 = base.generation_names(2);
-    sqlx::query(
-        "INSERT INTO search_index_generations \
-             (generation, index_name, write_alias, mapping_version, state, index_created_at) \
-         VALUES (1, $1, $2, $3, 'active', now())",
-    )
-    .bind(&g1.index_name)
-    .bind(&g1.write_alias)
-    .bind(buzz_search::opensearch::MAPPING_VERSION as i32)
-    .execute(db.pool())
-    .await
-    .expect("seed gen 1");
-    let gen1 = db
-        .search_index_store()
-        .get(1)
-        .await
-        .expect("get 1")
-        .expect("gen 1");
-    let idx1 = base.at(&gen1);
+    seed_generations(&db, &[(1, &g1, "active", Some(Duration::ZERO))]).await;
+    let idx1 = recorded(&db, &base, 1).await;
     idx1.ensure().await.expect("create gen 1");
 
     let msg = message(&Keys::generate(), "midflighttoken");
@@ -626,24 +540,8 @@ async fn generation_becoming_writable_mid_batch_receives_the_row_through_indexer
     arrived_rx.await.expect("bulk request arrived");
 
     // Record gen 2 as `building` before gen 1's completion commits.
-    sqlx::query(
-        "INSERT INTO search_index_generations \
-             (generation, index_name, write_alias, mapping_version, state, index_created_at) \
-         VALUES (2, $1, $2, $3, 'building', now())",
-    )
-    .bind(&g2.index_name)
-    .bind(&g2.write_alias)
-    .bind(buzz_search::opensearch::MAPPING_VERSION as i32)
-    .execute(db.pool())
-    .await
-    .expect("seed gen 2 mid-flight");
-    let gen2 = db
-        .search_index_store()
-        .get(2)
-        .await
-        .expect("get 2")
-        .expect("gen 2");
-    let idx2 = base.at(&gen2);
+    seed_generations(&db, &[(2, &g2, "building", Some(Duration::ZERO))]).await;
+    let idx2 = recorded(&db, &base, 2).await;
     idx2.ensure().await.expect("create gen 2");
 
     release_tx.send(()).expect("release bulk request");
@@ -664,14 +562,8 @@ async fn generation_becoming_writable_mid_batch_receives_the_row_through_indexer
     );
     idx1.refresh().await.expect("refresh 1");
     idx2.refresh().await.expect("refresh 2");
-    let svc1 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx1.clone(),
-    );
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
+    let svc1 = service(&db, &idx1);
+    let svc2 = service(&db, &idx2);
     assert_eq!(
         find(&svc1, community, "midflighttoken").await,
         vec![*msg.id.as_bytes()]
@@ -695,29 +587,16 @@ async fn seed_active_and_building(
     let keys = Keys::generate();
     let g2 = base.generation_names(2);
     let g3 = base.generation_names(3);
-    sqlx::query(
-        "INSERT INTO search_index_generations \
-             (generation, index_name, write_alias, mapping_version, state, index_created_at) \
-         VALUES \
-             (2, $1, $2, $5, 'active', now() - interval '1 hour'), \
-             (3, $3, $4, $5, 'building', CASE WHEN $6 THEN now() - interval '1 hour' END)",
+    let hour_ago = Some(Duration::from_secs(3600));
+    seed_generations(
+        db,
+        &[
+            (2, &g2, "active", hour_ago),
+            (3, &g3, "building", hour_ago.filter(|_| building_created)),
+        ],
     )
-    .bind(&g2.index_name)
-    .bind(&g2.write_alias)
-    .bind(&g3.index_name)
-    .bind(&g3.write_alias)
-    .bind(buzz_search::opensearch::MAPPING_VERSION as i32)
-    .bind(building_created)
-    .execute(db.pool())
-    .await
-    .expect("seed generations");
-    let gen2 = db
-        .search_index_store()
-        .get(2)
-        .await
-        .expect("get")
-        .expect("gen 2");
-    let idx2 = base.at(&gen2);
+    .await;
+    let idx2 = recorded(db, base, 2).await;
     idx2.ensure().await.expect("create gen 2");
     sqlx::query(
         "INSERT INTO search_backfill (community_id, enqueued, completed_at, generation) \
@@ -741,14 +620,7 @@ async fn seed_active_and_building(
 #[ignore = "requires Postgres and OpenSearch"]
 async fn gone_building_index_does_not_stop_active_indexing() {
     let db = sync_db().await;
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let base = opensearch_client(&new_prefix());
     let (idx2, community, msg) = seed_active_and_building(&db, &base, true).await;
     let indexer = Indexer::new(db.clone(), base.clone()).with_new_index_settle(Duration::ZERO);
     let task = tokio::spawn(indexer.run());
@@ -766,10 +638,7 @@ async fn gone_building_index_does_not_stop_active_indexing() {
     .expect("active generation drained and narrowed outbox row to building gen 3");
     task.abort();
     idx2.refresh().await.expect("refresh");
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
+    let svc2 = service(&db, &idx2);
     assert_eq!(
         find(&svc2, community, "activeisolatedword").await,
         vec![*msg.id.as_bytes()],
@@ -789,14 +658,7 @@ async fn gone_building_index_does_not_stop_active_indexing() {
 #[ignore = "requires Postgres and OpenSearch"]
 async fn building_settle_does_not_pause_active_indexing() {
     let db = sync_db().await;
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let base = opensearch_client(&new_prefix());
     let (idx2, community, msg) = seed_active_and_building(&db, &base, false).await;
     let indexer =
         Indexer::new(db.clone(), base.clone()).with_new_index_settle(Duration::from_secs(20));
@@ -815,10 +677,7 @@ async fn building_settle_does_not_pause_active_indexing() {
     .expect("active generation must drain well before building's 20s settle finishes");
     task.abort();
     idx2.refresh().await.expect("refresh");
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
+    let svc2 = service(&db, &idx2);
     assert_eq!(
         find(&svc2, community, "activeisolatedword").await,
         vec![*msg.id.as_bytes()],
@@ -846,64 +705,31 @@ async fn building_transient_failures_do_not_starve_active_indexing() {
     let faults = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     let (proxy_url, proxy_task) =
         start_alias_proxy(upstream, std::sync::Arc::clone(&faults), None).await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: proxy_url,
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix,
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let base = opensearch_client_at(&proxy_url, &prefix);
     let community = search_suite::mk_community(db.pool(), "starve.example").await;
     let keys = Keys::generate();
 
     let g1 = base.generation_names(1);
     let g2 = base.generation_names(2);
-    sqlx::query(
-        "INSERT INTO search_index_generations \
-             (generation, index_name, write_alias, mapping_version, state, index_created_at) \
-         VALUES \
-             (1, $1, $2, $5, 'active', now()), \
-             (2, $3, $4, $5, 'building', now())",
+    seed_generations(
+        &db,
+        &[
+            (1, &g1, "active", Some(Duration::ZERO)),
+            (2, &g2, "building", Some(Duration::ZERO)),
+        ],
     )
-    .bind(&g1.index_name)
-    .bind(&g1.write_alias)
-    .bind(&g2.index_name)
-    .bind(&g2.write_alias)
-    .bind(buzz_search::opensearch::MAPPING_VERSION as i32)
-    .execute(db.pool())
-    .await
-    .expect("seed generations");
-
-    let gen1 = db
-        .search_index_store()
-        .get(1)
-        .await
-        .expect("get 1")
-        .expect("gen 1");
-    let gen2 = db
-        .search_index_store()
-        .get(2)
-        .await
-        .expect("get 2")
-        .expect("gen 2");
-    let idx1 = base.at(&gen1);
-    let idx2 = base.at(&gen2);
+    .await;
+    let idx1 = recorded(&db, &base, 1).await;
+    let idx2 = recorded(&db, &base, 2).await;
     idx1.ensure().await.expect("create gen 1");
     idx2.ensure().await.expect("create gen 2");
 
     // Batch size of 2 so 5 queued rows span multiple batches and leave more
     // than a full batch of gen-2 retry rows at the queue head.
     let indexer = Indexer::new(db.clone(), base.clone()).with_batch_size(2);
-    let svc1 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx1.clone(),
-    );
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
+    let svc1 = service(&db, &idx1);
+    let svc2 = service(&db, &idx2);
 
     faults.lock().await.insert(
         g2.write_alias.clone(),
@@ -1011,50 +837,23 @@ async fn mixed_whole_request_400_and_503_isolates_building_from_active() {
     let faults = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     let (proxy_url, proxy_task) =
         start_alias_proxy(upstream, std::sync::Arc::clone(&faults), None).await;
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: proxy_url,
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix,
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let base = opensearch_client_at(&proxy_url, &prefix);
     let community = search_suite::mk_community(db.pool(), "mixedwhole.example").await;
     let keys = Keys::generate();
 
     let g1 = base.generation_names(1);
     let g2 = base.generation_names(2);
-    sqlx::query(
-        "INSERT INTO search_index_generations \
-             (generation, index_name, write_alias, mapping_version, state, index_created_at) \
-         VALUES \
-             (1, $1, $2, $5, 'active', now()), \
-             (2, $3, $4, $5, 'building', now())",
+    seed_generations(
+        &db,
+        &[
+            (1, &g1, "active", Some(Duration::ZERO)),
+            (2, &g2, "building", Some(Duration::ZERO)),
+        ],
     )
-    .bind(&g1.index_name)
-    .bind(&g1.write_alias)
-    .bind(&g2.index_name)
-    .bind(&g2.write_alias)
-    .bind(buzz_search::opensearch::MAPPING_VERSION as i32)
-    .execute(db.pool())
-    .await
-    .expect("seed generations");
-
-    let gen1 = db
-        .search_index_store()
-        .get(1)
-        .await
-        .expect("get 1")
-        .expect("gen 1");
-    let gen2 = db
-        .search_index_store()
-        .get(2)
-        .await
-        .expect("get 2")
-        .expect("gen 2");
-    let idx1 = base.at(&gen1);
-    let idx2 = base.at(&gen2);
+    .await;
+    let idx1 = recorded(&db, &base, 1).await;
+    let idx2 = recorded(&db, &base, 2).await;
     idx1.ensure().await.expect("create gen 1");
     idx2.ensure().await.expect("create gen 2");
 
@@ -1112,14 +911,7 @@ async fn mixed_whole_request_400_and_503_isolates_building_from_active() {
 #[ignore = "requires Postgres and OpenSearch"]
 async fn an_unsupported_building_generation_does_not_stop_active_indexing() {
     let db = sync_db().await;
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let base = opensearch_client(&new_prefix());
     let (idx2, community, msg) = seed_active_and_building(&db, &base, false).await;
     sqlx::query("UPDATE search_index_generations SET mapping_version = $1 WHERE generation = 3")
         .bind(i32::try_from(unsupported_version()).expect("version"))
@@ -1148,10 +940,7 @@ async fn an_unsupported_building_generation_does_not_stop_active_indexing() {
     .expect("active generation drained and narrowed the outbox row to building gen 3");
     task.abort();
     idx2.refresh().await.expect("refresh");
-    let svc2 = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx2.clone(),
-    );
+    let svc2 = service(&db, &idx2);
     assert_eq!(
         find(&svc2, community, "activeisolatedword").await,
         vec![*msg.id.as_bytes()],

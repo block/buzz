@@ -934,6 +934,20 @@ fn split_items<'a>(
     )
 }
 
+/// A client for the unauthenticated cluster at `url` that names its
+/// indexes with `prefix`.
+#[cfg(test)]
+pub(crate) fn test_client(url: &str, prefix: &str) -> SearchIndex {
+    SearchIndex::new(&OpenSearchConfig {
+        url: url.into(),
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: prefix.into(),
+        index_settings: Default::default(),
+    })
+    .expect("OpenSearch test client")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -990,14 +1004,7 @@ mod tests {
             .expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let index = SearchIndex::new(&OpenSearchConfig {
-            url,
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: DEFAULT_INDEX_PREFIX.into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let index = test_client(&url, DEFAULT_INDEX_PREFIX);
         let documents = [large_document(1), large_document(2), large_document(3)];
 
         let outcome = index
@@ -1080,14 +1087,7 @@ mod tests {
             .expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let index = SearchIndex::new(&OpenSearchConfig {
-            url,
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: DEFAULT_INDEX_PREFIX.into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let index = test_client(&url, DEFAULT_INDEX_PREFIX);
         let outcome = index
             .write(
                 CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -1198,14 +1198,7 @@ mod tests {
             .expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let client = SearchIndex::new(&OpenSearchConfig {
-            url,
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: DEFAULT_INDEX_PREFIX.into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let client = test_client(&url, DEFAULT_INDEX_PREFIX);
         // The name the canned response acknowledges.
         let names = SearchIndex::adopted_names("buzz-messages-v3-g2");
         let index = client.at(&IndexGeneration {
