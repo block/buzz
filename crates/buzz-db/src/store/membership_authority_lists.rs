@@ -32,6 +32,9 @@ use crate::CommunityTx;
 pub(crate) struct ListRecord<'a> {
     /// The keys the list dropped, other than a `writer`.
     pub removed: &'a [Vec<u8>],
+    /// The keys the list names a `writer`, and the writers it dropped: the keys
+    /// that may not read it.
+    pub blocked: &'a [Vec<u8>],
     /// Whether the list handed the channel to another key or to the relay.
     pub handoff: bool,
 }
@@ -60,8 +63,9 @@ pub(crate) async fn record_list(
         .collect::<Result<_>>()?;
     let seq: i64 = sqlx::query_scalar(
         "INSERT INTO membership_authority_lists \
-         (community_id, channel_id, list_id, seq, created_at, members, removed, handoff) \
-         SELECT $1, $2, $3, COALESCE(MAX(seq), 0) + 1, $4, $5, $6, $7 \
+         (community_id, channel_id, list_id, seq, created_at, members, removed, handoff, blocked, \
+          readers_known) \
+         SELECT $1, $2, $3, COALESCE(MAX(seq), 0) + 1, $4, $5, $6, $7, $8, TRUE \
          FROM membership_authority_lists WHERE community_id = $1 AND channel_id = $2 \
          RETURNING seq",
     )
@@ -72,6 +76,7 @@ pub(crate) async fn record_list(
     .bind(&keys)
     .bind(record.removed)
     .bind(record.handoff)
+    .bind(record.blocked)
     .fetch_one(tx.conn())
     .await?;
     prune_lists(tx, channel_id).await?;

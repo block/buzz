@@ -577,6 +577,7 @@ async fn a_decision_waits_for_a_list_in_flight_and_sees_it() {
         &dropping,
         &crate::store::membership_authority_lists::ListRecord {
             removed: &[],
+            blocked: &[],
             handoff: false,
         },
     )
