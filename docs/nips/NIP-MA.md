@@ -447,9 +447,9 @@ even after the next authority publishes, unless the outgoing key becomes
 the authority again and replaces it. That way a reader that missed a
 handoff can still catch up: it asks for the kind:39002 its `A` signed,
 finds the handoff, follows the key it names, and repeats until it reaches
-the current authority. Like any list that's no longer current, a handoff
-list stays readable by anyone it names and anyone the list before it
-removed, except a `writer`.
+the current authority. A handoff list stays readable under the rule in
+[Who can read the list](#who-can-read-the-list), with the handoff list in
+place of the current list.
 
 - **To another key:** the handoff list stays the membership until the new
   authority publishes a newer list. Pending requests stay pending, for the
