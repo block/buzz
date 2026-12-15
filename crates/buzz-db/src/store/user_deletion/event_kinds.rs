@@ -123,8 +123,11 @@ pub const NOT_DELETED: &[i32] = &[
 /// account cleanup deletes.
 pub const STORED_ELSEWHERE: &[i32] = &[1984, 42000];
 
-/// Ephemeral kinds (NIP-01: 20000–29999). The relay never stores them.
+/// The relay never stores these signed events.
 pub const NOT_STORED: &[i32] = &[
+    // Allowlist commands update community state and leave only a replay receipt.
+    9037, 9038,
+    // Ephemeral kinds (NIP-01: 20000–29999).
     20001, 20002, 20003, 22242, 24134, 24200, 24242, 24243, 24245, 24810, 27235, 28936,
 ];
 
