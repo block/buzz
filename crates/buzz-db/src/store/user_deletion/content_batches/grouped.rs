@@ -186,6 +186,7 @@ async fn children(
     let dependent = match table {
         "push_leases" => "EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=decode(w.row_key->>'author','hex') AND installation_id=w.row_key->>'installation_id')",
         "events" => "EXISTS(SELECT 1 FROM event_mentions WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))
+            OR EXISTS(SELECT 1 FROM membership_authority_requests WHERE community_id=$1 AND request_id=decode(w.row_key->>'id','hex'))
             OR EXISTS(SELECT 1 FROM push_match_queue WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))
             OR EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))
             OR EXISTS(SELECT 1 FROM operator_listener_outbox WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))",
@@ -288,6 +289,17 @@ async fn erase_event_metadata(tx: &mut CommunityTx, number: i64) -> Result<()> {
         WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
           AND tm.community_id=$1 AND tm.event_id=decode(w.row_key->>'id','hex')
           AND tm.event_created_at=(w.row_key->>'created_at')::timestamptz",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(tx.conn())
+    .await?;
+    // A request's identity goes with its event, in the same transaction, so no
+    // committed prefix has a live request event without it.
+    sqlx::query(
+        "DELETE FROM membership_authority_request_events r USING content_batch_work w
+        WHERE w.table_name='events' AND w.batch=$2 AND w.action IN ('would_delete','would_scrub')
+          AND r.community_id=$1 AND r.request_id=decode(w.row_key->>'id','hex')",
     )
     .bind(community)
     .bind(number)
@@ -476,15 +488,16 @@ pub(in crate::store::user_deletion) async fn remains(
     targets: &[Vec<u8>],
     relay: Option<&str>,
 ) -> Result<bool> {
-    // scope-lint: manual: authored.sql has e.community_id=$1; every EXISTS has community_id=$1
-    let query = format!("WITH authored AS ({}) SELECT EXISTS(SELECT 1 FROM authored WHERE kind=ANY($4))
+    // scope-lint: manual: authored.sql has e.community_id=$1; every EXISTS has community_id=$1; content_selected! joins on request.community_id=e.community_id
+    let query = format!(concat!("WITH authored AS ({}) SELECT EXISTS(SELECT 1 FROM authored e WHERE ", content_selected!("e"), ")
         OR EXISTS(SELECT 1 FROM reactions WHERE community_id=$1 AND pubkey=ANY($2))
         OR EXISTS(SELECT 1 FROM push_leases WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM scheduled_sends WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM operator_listener_outbox WHERE community_id=$1 AND (target_pubkey=ANY($2) OR listener_pubkey=ANY($2)))
         OR EXISTS(SELECT 1 FROM channel_heads WHERE community_id=$1 AND head_pubkey=ANY($2))
-        OR EXISTS(SELECT 1 FROM thread_heads WHERE community_id=$1 AND activity_pubkey=ANY($2))",include_str!("authored.sql"));
+        OR EXISTS(SELECT 1 FROM thread_heads WHERE community_id=$1 AND activity_pubkey=ANY($2))"),include_str!("authored.sql"));
+    // scope-lint: manual: authored.sql has e.community_id=$1; content_selected! joins on request.community_id=e.community_id
     let remains: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .bind(community)
         .bind(targets)

@@ -16,6 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nostr::{Event, EventId};
+
+use crate::channel::MemberRole;
 use uuid::Uuid;
 
 use super::is_lower_hex_key;
@@ -86,6 +88,9 @@ pub enum RequestRejection {
     /// More people than [`MAX_REQUEST_TARGETS`].
     #[error("a request may name at most {MAX_REQUEST_TARGETS} people")]
     TooManyTargets,
+    /// A kind:9000 asks for a role that is not a channel role.
+    #[error("invalid role: {0}")]
+    BadRole(String),
 }
 
 /// The people a request names, in tag order without repeats: the author of a
@@ -121,6 +126,135 @@ pub fn request_targets(event: &Event) -> Result<Vec<Key>, RequestRejection> {
             Ok(targets)
         }
         _ => Err(RequestRejection::NotARequest),
+    }
+}
+
+/// Most people one kind:9000 may name.
+pub const MAX_PUT_USER_TARGETS: usize = 100;
+
+/// One person a kind:9000 names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PutUserTarget {
+    /// The person's 32-byte public key.
+    pub pubkey: Vec<u8>,
+    /// `None` asks for no role change: an active member keeps their role, and
+    /// a new member gets the channel's `join_role`. Defaulting to Member made a
+    /// bare self-targeted PUT_USER silently demote an owner.
+    pub role: Option<MemberRole>,
+}
+
+/// Why a kind:9000's targets can't be read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PutUserRejection {
+    /// A role is not one of the channel roles.
+    #[error("invalid role: {0}")]
+    BadRole(String),
+    /// A `p` tag is not a 32-byte hex key.
+    #[error("p tag must be a 32-byte hex pubkey")]
+    BadTarget,
+    /// The event names nobody.
+    #[error("missing p tag")]
+    NoTargets,
+    /// More people than [`MAX_PUT_USER_TARGETS`].
+    #[error("a put-user may name at most {MAX_PUT_USER_TARGETS} people")]
+    TooManyTargets,
+}
+
+/// The people a kind:9000 names, in tag order without repeats. As in NIP-29,
+/// each `["p", pubkey, role]` may carry its own role; the event's `role` tag
+/// is the fallback. A person named twice keeps the first role.
+pub fn put_user_targets(event: &Event) -> Result<Vec<PutUserTarget>, PutUserRejection> {
+    let parse_role = |value: &str| {
+        value
+            .parse::<MemberRole>()
+            .map_err(|_| PutUserRejection::BadRole(value.to_owned()))
+    };
+    let event_role = event
+        .tags
+        .iter()
+        .find(|tag| tag.kind().to_string() == "role")
+        .and_then(|tag| tag.content())
+        .map(parse_role)
+        .transpose()?;
+    let mut targets: Vec<PutUserTarget> = Vec::new();
+    for tag in event
+        .tags
+        .iter()
+        .filter(|tag| tag.kind().to_string() == "p")
+    {
+        let values = tag.as_slice();
+        let pubkey = values
+            .get(1)
+            .and_then(|value| hex::decode(value).ok())
+            .filter(|bytes| bytes.len() == 32)
+            .ok_or(PutUserRejection::BadTarget)?;
+        let role = match values.get(2).filter(|value| !value.is_empty()) {
+            Some(value) => Some(parse_role(value)?),
+            None => event_role,
+        };
+        if !targets.iter().any(|target| target.pubkey == pubkey) {
+            targets.push(PutUserTarget { pubkey, role });
+        }
+    }
+    if targets.is_empty() {
+        return Err(PutUserRejection::NoTargets);
+    }
+    if targets.len() > MAX_PUT_USER_TARGETS {
+        return Err(PutUserRejection::TooManyTargets);
+    }
+    Ok(targets)
+}
+
+/// What a request asks for: each person it names, in tag order without
+/// repeats, and for a kind:9000 the role it asks for them (`None` for the
+/// other kinds, which ask for none, and for a kind:9000 that names none).
+/// The people are [`request_targets`]' (the signer of a kind:9021 or 9022, the
+/// distinct keys of a kind:9001 or 9000) and a kind:9000's roles are
+/// [`put_user_targets`]' (the first role a key is given). The relay reads a
+/// request by this when it stores it and when it decides whether a request
+/// repeats one already pending ([`same_request`]), so the two can't differ.
+pub fn request_shape(event: &Event) -> Result<Vec<(Key, Option<MemberRole>)>, RequestRejection> {
+    let keys = request_targets(event)?;
+    let mut roles: BTreeMap<Key, Option<MemberRole>> = BTreeMap::new();
+    if u32::from(event.kind.as_u16()) == KIND_NIP29_PUT_USER {
+        let targets = put_user_targets(event).map_err(|error| match error {
+            PutUserRejection::BadRole(role) => RequestRejection::BadRole(role),
+            PutUserRejection::BadTarget => RequestRejection::BadTarget,
+            PutUserRejection::NoTargets => RequestRejection::NoTargets,
+            PutUserRejection::TooManyTargets => RequestRejection::TooManyTargets,
+        })?;
+        for target in targets {
+            if let Ok(key) = Key::try_from(target.pubkey) {
+                roles.insert(key, target.role);
+            }
+        }
+    }
+    Ok(keys
+        .into_iter()
+        .map(|key| {
+            let role = roles.get(&key).copied().flatten();
+            (key, role)
+        })
+        .collect())
+}
+
+/// Whether `a` and `b`, two requests of one kind by one signer, ask for the
+/// same thing: the same people at the same roles ([`request_shape`]),
+/// whatever the order of the tags. A relay hint or a repeated tag changes
+/// nothing; another role does. A request that can't be read repeats nothing.
+pub fn same_request(a: &Event, b: &Event) -> bool {
+    let shape = |event: &Event| -> Option<BTreeSet<(Key, Option<&'static str>)>> {
+        Some(
+            request_shape(event)
+                .ok()?
+                .into_iter()
+                .map(|(key, role)| (key, role.map(|role| role.as_str())))
+                .collect(),
+        )
+    };
+    match (shape(a), shape(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -471,6 +605,83 @@ mod tests {
             request_targets(&event(9002, &[vec!["p", &a]])),
             Err(RequestRejection::NotARequest)
         );
+    }
+
+    fn event_by(signer: &Keys, kind: u32, tags: &[Vec<&str>]) -> Event {
+        EventBuilder::new(Kind::Custom(kind as u16), "")
+            .tags(
+                tags.iter()
+                    .map(|tag| Tag::parse(tag.iter().copied()).expect("tag")),
+            )
+            .sign_with_keys(signer)
+            .expect("sign")
+    }
+
+    /// A request is read by the people it names and, for a kind:9000, the first
+    /// role each is given; a retry is the same request when that reading is
+    /// the same, whatever the hint, order or repeats, and another when the
+    /// people or a kind:9000's role differ. A role that can't be parsed refuses
+    /// the request.
+    /// Mutation: compare the raw tags, read a role off a kind:9001, take the
+    /// last role of a key instead of the first, or skip the role of a kind:9000
+    /// → RED.
+    #[test]
+    fn a_retry_is_the_same_request_when_it_names_the_same_people_at_the_same_roles() {
+        let (a, b) = (key(), key());
+        let signer = Keys::generate();
+        let same = |kind: u32, first: &[Vec<&str>], second: &[Vec<&str>]| {
+            same_request(
+                &event_by(&signer, kind, first),
+                &event_by(&signer, kind, second),
+            )
+        };
+        let hint = "wss://relay.example";
+        // A kind:9001: its third element is a relay hint, not a role.
+        let removal = [vec!["p", &a], vec!["p", &b]];
+        assert!(same(9001, &removal, &[vec!["p", &a, hint], vec!["p", &b]]));
+        assert!(same(
+            9001,
+            &removal,
+            &[vec!["p", &b], vec!["p", &a], vec!["p", &a, "x"]]
+        ));
+        assert!(!same(9001, &removal, &[vec!["p", &a]]));
+        // A kind:9021 or 9022 is its signer's, whatever it carries.
+        for kind in [9021, 9022] {
+            assert!(same(kind, &[], &[vec!["p", &a, hint]]));
+            assert!(same(kind, &[vec!["p", &b]], &[vec!["p", &a]]));
+        }
+        // A kind:9000: the first role of a key, from its tag or the event's.
+        assert!(same(
+            9000,
+            &[vec!["p", &a, "member"]],
+            &[vec!["p", &a], vec!["role", "member"]]
+        ));
+        assert!(same(
+            9000,
+            &[vec!["p", &a, "member"]],
+            &[vec!["p", &a, "member"], vec!["p", &a, "admin"]]
+        ));
+        assert!(!same(
+            9000,
+            &[vec!["p", &a, "member"]],
+            &[vec!["p", &a, "admin"]]
+        ));
+        assert!(!same(9000, &[vec!["p", &a, "member"]], &[vec!["p", &a]]));
+        assert!(!same(
+            9000,
+            &[vec!["p", &a, "member"]],
+            &[vec!["p", &a, "admin"], vec!["p", &a, "member"]]
+        ));
+        // A role that is none refuses the request, and so repeats nothing.
+        assert_eq!(
+            request_shape(&event_by(&signer, 9000, &[vec!["p", &a, "emperor"]])),
+            Err(RequestRejection::BadRole("emperor".into()))
+        );
+        assert!(!same(
+            9000,
+            &[vec!["p", &a, "emperor"]],
+            &[vec!["p", &a, "emperor"]]
+        ));
     }
 
     fn well_formed(approved: &str, declined: &str) -> Vec<Vec<String>> {

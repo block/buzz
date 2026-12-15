@@ -2635,6 +2635,15 @@ async fn get_active_role_tx(
 }
 
 /// Transaction-aware variant of [`get_channel`].
+/// A live channel's row on `conn`.
+pub(crate) async fn get_channel_in(
+    conn: &mut PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+) -> Result<ChannelRecord> {
+    get_channel_tx(conn, community_id, channel_id).await
+}
+
 async fn get_channel_tx(
     tx: &mut PgConnection,
     community_id: CommunityId,

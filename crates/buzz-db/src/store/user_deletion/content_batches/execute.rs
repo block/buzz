@@ -111,6 +111,7 @@ pub(super) const SELECTIONS: &[(&str, &str)] = &[
     ("events", "id=decode($2->>'id','hex') AND created_at=($2->>'created_at')::timestamptz"),
     ("reactions", "event_id=decode($2->>'event_id','hex') AND event_created_at=($2->>'event_created_at')::timestamptz AND pubkey=decode($2->>'pubkey','hex') AND emoji=$2->>'emoji'"),
     ("event_mentions", "event_id=decode($2->>'event_id','hex') AND pubkey_hex=$2->>'pubkey_hex'"),
+    ("membership_authority_requests", "request_id=decode($2->>'request_id','hex')"),
     ("push_match_queue", "event_id=decode($2->>'event_id','hex')"),
     ("push_wake_outbox", "id=($2->>'id')::uuid"),
     ("operator_listener_outbox", "id=($2->>'id')::uuid"),

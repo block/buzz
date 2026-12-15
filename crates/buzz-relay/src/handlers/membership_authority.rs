@@ -85,15 +85,6 @@ const HANDOFF_NOT_SUPPORTED: &str =
 pub(crate) const DECISIONS_NOT_ACCEPTED: &str =
     "restricted: membership decisions are not accepted yet";
 
-/// The `restricted:` rejection for kind:9000, 9001, 9021 and 9022 on a channel
-/// with a membership authority.
-pub(crate) fn membership_set_by_authority() -> String {
-    format!(
-        "restricted: {}",
-        buzz_core::membership_authority::MEMBERSHIP_SET_BY_AUTHORITY
-    )
-}
-
 /// Refusal for a kind:5 or kind:9005 that targets the current member list
 /// (kind:39002) of a channel with a membership authority. Such a list is
 /// replaced by a newer one from its authority, never removed: deleting it
