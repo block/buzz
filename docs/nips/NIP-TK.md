@@ -95,7 +95,7 @@ The NIP-AR envelope tags (`ar`, `d`, `h`, `type`, `title`, `op`, `root`, `prev`)
 | `version` | yes | Content format version. This NIP defines `1`. |
 | `title` | yes | One-line title. The only text field in the core. |
 | `status` | yes | `open`, `active`, `done` or `canceled` (see Status). |
-| `source` | no | Event ID of the thread root in the home channel where the task started. |
+| `source` | no | Event ID of a thread root in the home channel, normally the thread where the task started. |
 | `channel` | no | ID of the channel where the task is discussed (see Discussion). It MUST NOT be the home channel. |
 | `parent` | no | `d` of the parent task. The parent MAY be in another channel. A task MUST NOT name itself. |
 | `people` | no | People and agents on the task. Each entry is `{"pubkey": <hex>, "role": <string>}`; `role` is optional. Absent means empty. |
@@ -145,14 +145,14 @@ A task names where people discuss it with two optional fields. They do not depen
 
 | `channel` | `source` | Where the task is discussed |
 | --- | --- | --- |
-| set | set or absent | The discussion channel. `source` is only the link to the thread where the task started. |
+| set | set or absent | The discussion channel. `source` is only a link to a thread, normally the one where the task started. |
 | absent | set | The source thread. |
 | absent | absent | The home channel as a whole. |
 
-- **`source`** is a thread root in the home channel. A task has one source thread at most.
+- **`source`** is a thread root in the home channel, normally the thread where the task started. A task has one source thread at most. After a move, a writer removes it or sets it to a thread in the new home channel (see [Access](#access)).
 - **`channel`** is a channel of its own for the task: a normal channel, or a NIP-CL system channel that no chat list shows. It has its own members. It can hold many threads, and it stays with the task when the task moves to another home channel.
 - **`channel` is a pointer and gives no access.** The home channel alone decides who reads and writes the task (see [Access](#access)). The discussion channel decides who reads and writes the discussion. So a person can see a task and not be in its discussion. Such a person joins the discussion channel under that channel's own rules, and is not a member before that. A reader that cannot read `channel` treats it as an unavailable reference, as for `parent`.
-- **Visibility.** The discussion channel MUST NOT be more open than the home channel: when the home channel is private, the discussion channel is private. A writer that sets `channel`, or moves a task that has one, MUST keep this rule.
+- **Visibility.** When the home channel is not open, the discussion channel MUST NOT be open. An unlisted open channel counts as open. A writer that sets `channel`, or moves a task that has one, MUST keep this rule.
 - A writer MAY set, change or remove `channel` in any revision. The relay does not create, archive or delete a channel for a task. Two tasks MAY name the same discussion channel.
 
 ### Limits
@@ -176,14 +176,15 @@ The relay MUST validate each kind-45012 revision before it accepts it, after the
 5. A limit is exceeded, a `pubkey` repeats in `people`, or a `key` repeats in `refs`.
 6. A plugin ID breaks the ID rule, or an extension block is not a JSON object or exceeds its budget.
 7. `parent` equals `d`.
-8. `channel` equals the home channel, does not name a channel of the community, or names an open channel while the home channel is private.
-9. `channel` differs from the `channel` of the current head, or the revision is a `create`, and the author cannot post a kind-9 message in the named channel.
+8. `channel` equals the home channel.
+9. The revision is a `create`, or its `channel` differs from the `channel` of the current head, and the author cannot post a kind-9 message in the named channel. A value that names no channel of the community counts as a channel that the author cannot post in.
+10. The revision is a `create` or a `move`, or its `channel` differs from the `channel` of the current head, and the named channel is open while the home channel of the revision is not open.
 
-Rules 8 and 9 use the state of the channels when the relay accepts the revision. The relay does not check a task again when a channel changes later. The reason for a channel that does not exist and for a channel that the author cannot post in is the same, so the check discloses no channel. An author who is not a member of the discussion channel can edit the other fields: rule 9 applies only when `channel` changes.
+Rules 9 and 10 apply only when the revision sets or changes `channel`, and rule 10 also when it moves the task. They use the state of the channels when the relay accepts the revision. Any other revision keeps its `channel` with no check, so a later change to a channel, such as its deletion or a new visibility, never blocks an edit of the task, and an author who is not a member of the discussion channel can edit the other fields. A missing channel and a channel that the author cannot post in fail the same rule with the same reason, so the check discloses no channel. A reader handles a `channel` that no longer exists as an unavailable reference.
 
 The relay rejects with a NIP-01 `OK` false message whose reason starts with `invalid: task:` and names the first rule that failed, for example `invalid: task: status tag does not match content`. It accepts or rejects the whole revision. It never stores part of a revision or repairs it.
 
-The relay checks only the revision itself, the NIP-AR head state and, for `channel`, the two channels. Except for rule 9, it does not compare `content` with earlier revisions. It does not check that a `parent`, a `p` pubkey or a referenced thing exists or can be read: such a check would disclose records that the writer cannot read. `createdBy` and `createdAt` are what the writer states.
+The relay checks only the revision itself, the NIP-AR head state and, for `channel`, the two channels. Except for the `channel` comparison of rules 9 and 10, it does not compare `content` with earlier revisions. It does not check that a `parent`, a `p` pubkey or a referenced thing exists or can be read: such a check would disclose records that the writer cannot read. `createdBy` and `createdAt` are what the writer states.
 
 A reader that gets a task from a relay that does not advertise task validation (see [Relay information document](#relay-information-document)) applies the same rules. When a revision breaks them, or has a `version` that the reader does not support, the reader shows the NIP-AR safe fallback (title, type and home link) and does not edit the task. A reader MUST handle a `parent` that it cannot read, that does not exist or that makes a cycle, as NIP-AR requires for references.
 
@@ -233,7 +234,7 @@ A plugin that needs more than the core adds one block under `ext.<pluginId>`:
 Access follows NIP-AR: a task has the access of its home channel, and it has no access rules of its own.
 
 - A person who cannot read the home channel does not get the task in any read, list, count or search.
-- A person who can post a kind-9 message in the home channel can create, edit, delete and restore its tasks. A move needs write access in both channels, and it changes the task's audience. NIP-AR rejects a move whose `root` is not an anchor in the destination, so a move removes `source` and `root` or sets them to an anchor in the destination. A move leaves `channel` as it is, so the discussion follows the task; the visibility rule of [Discussion](#discussion) applies to the destination.
+- A person who can post a kind-9 message in the home channel can create, edit, delete and restore its tasks. A move needs write access in both channels, and it changes the task's audience. NIP-AR rejects a move whose `root` is not an anchor in the destination, so a move removes `source` and `root` or sets them to an anchor in the destination. A move leaves `channel` as it is, so the discussion follows the task; the visibility rule of [Discussion](#discussion) applies to the destination, and the relay checks it on the move.
 
 Each plugin owns the checks for its own actions. For example, a plugin decides whether any member can steer its agent in a task, or only the agent's owner can. The task record grants no permission for those actions.
 
@@ -331,7 +332,7 @@ This section is informative. It lists what a relay that already runs NIP-AR buil
 - Register kind 45012 as a stored, channel-scoped kind that needs the `messages:write` scope, as kind 45010 does. Send it to the NIP-AR accept path, including the duplicate-revision shortcut.
 - Let the envelope check accept both revision kinds, and require `type` `buzz.task` on kind 45012.
 - In the head compare-and-set, after the NIP-AR home and `prev` checks, reject a revision whose kind differs from the kind of the current head event. The tables need no kind column: the head row names the head event, and the event has its kind.
-- After the envelope check, run the task validator of [Validation](#validation) on kind 45012. Rules 1 to 7 read only the event. Rules 8 and 9 read the visibility of the home channel and of the named channel, the author's membership in the named channel and the `channel` tag of the current head, in the transaction that advances the head. A task without `channel` needs none of these reads. The validator needs a JSON parser that reports duplicate keys and an RFC 8785 serializer for the extension budget, and it returns the `invalid: task:` reason.
+- After the envelope check, run the task validator of [Validation](#validation) on kind 45012. Rules 1 to 7 read only the event. Rules 9 and 10 read the `channel` tag of the current head. Only for a `create`, a `move` or a changed `channel` do they also read the visibility of the home channel and of the named channel and the author's membership in the named channel, in the transaction that advances the head. Every other revision needs none of these reads. The validator needs a JSON parser that reports duplicate keys and an RFC 8785 serializer for the extension budget, and it returns the `invalid: task:` reason.
 
 **Reads**
 
