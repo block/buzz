@@ -14,7 +14,7 @@ use buzz_db::search_index::GenerationNames;
 use buzz_db::search_outbox::SearchDocument;
 use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget, Scope};
 use buzz_search::opensearch::{supports_mapping_version, SearchIndex, MAPPING_VERSION};
-use buzz_search::{ChannelScope, SearchMode, SearchQuery, SearchService, SearchSort};
+use buzz_search::{SearchQuery, SearchService, SearchSort};
 use metrics_exporter_prometheus::PrometheusHandle;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use opensearch::http::transport::Transport;
@@ -107,20 +107,10 @@ pub async fn search(
 ) -> Result<buzz_search::SearchResult, buzz_search::SearchError> {
     service
         .search(&SearchQuery {
-            community,
-            q: q.into(),
-            channel_scope: ChannelScope::Any,
             // A search of every kind stays on Postgres.
             kinds: Some(search_outbox::SEARCHABLE_KINDS.to_vec()),
-            authors: None,
-            since: None,
-            until: None,
-            page: 1,
-            per_page: 10,
-            mode: SearchMode::FullText,
             sort: SearchSort::Newest,
-            from: None,
-            has: Vec::new(),
+            ..search_suite::search_query(community, q)
         })
         .await
 }
