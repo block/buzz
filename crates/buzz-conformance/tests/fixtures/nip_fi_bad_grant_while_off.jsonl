@@ -1,1 +1,1 @@
-{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"principal","by":"community"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"principal","role":"owner","verdict":"allow"}}

@@ -11,8 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use buzz_conformance::nip_fi::{
-    check_fi_trace, Expect, FiAccess, FiAction, FiEvidence, FiStep, FiTransport, FiUse, FiVerdict,
-    FiWriter,
+    check_fi_trace, Expect, FiAccess, FiAction, FiEvidence, FiRole, FiStep, FiTransport, FiUse,
+    FiVerdict,
 };
 use buzz_conformance::transitions::TransitionError;
 use buzz_conformance::{ActorLabel, OpaqueId};
@@ -72,11 +72,21 @@ fn disable(community: &str) -> FiStep {
     })
 }
 
-fn grant_by(community: &str, principal: &str, by: FiWriter) -> FiStep {
+fn grant_by(community: &str, principal: &str, role: FiRole, verdict: FiVerdict) -> FiStep {
     FiStep::new(FiAction::Grant {
         community: id(community),
         principal: key(principal),
-        by,
+        role,
+        verdict,
+    })
+}
+
+fn remove_by(community: &str, role: FiRole, verdict: FiVerdict) -> FiStep {
+    FiStep::new(FiAction::Remove {
+        community: id(community),
+        principal: key(P),
+        role,
+        verdict,
     })
 }
 
@@ -85,22 +95,18 @@ fn policy(community: &str, keys: &[&str]) -> Vec<FiStep> {
     let mut v = vec![enable(community)];
     v.extend(
         keys.iter()
-            .map(|k| grant_by(community, k, FiWriter::Community)),
+            .map(|k| grant_by(community, k, FiRole::Admin, Allow)),
     );
     v
 }
 
 /// The community lists `P` again, the allowlist already on.
 fn regrant(community: &str) -> FiStep {
-    grant_by(community, P, FiWriter::Community)
+    grant_by(community, P, FiRole::Owner, Allow)
 }
 
 fn remove(community: &str) -> FiStep {
-    FiStep::new(FiAction::Remove {
-        community: id(community),
-        principal: key(P),
-        by: FiWriter::Community,
-    })
+    remove_by(community, FiRole::Admin, Allow)
 }
 
 struct Adm {
@@ -503,26 +509,65 @@ fn fault_reenable_work() -> Vec<FiStep> {
     ]
 }
 
-/// `operator-key`: the operator writes the community's list.
+/// `operator-key`: a relay operator with no roster role writes the list.
 fn fault_operator_grant() -> Vec<FiStep> {
-    trace![enable(A), grant_by(A, P, FiWriter::Operator)]
+    trace![enable(A), grant_by(A, P, FiRole::Nonmember, Allow)]
 }
 
-/// `operator-remove`: the operator edits the list rather than the switch.
+/// `member-grant`: an ordinary member writes the list.
+fn fault_member_grant() -> Vec<FiStep> {
+    trace![enable(A), grant_by(A, P, FiRole::Member, Allow)]
+}
+
+/// `operator-remove`: an unauthorized editor's removal is committed.
 fn fault_operator_remove() -> Vec<FiStep> {
+    trace![policy(A, &[P]), remove_by(A, FiRole::Nonmember, Allow)]
+}
+
+/// `grant-while-off`: an admin's grant committed while the switch is off.
+fn fault_grant_while_off() -> Vec<FiStep> {
+    trace![grant_by(A, P, FiRole::Owner, Allow)]
+}
+
+/// `remove-while-off`: an admin's removal committed after switch-off.
+fn fault_remove_while_off() -> Vec<FiStep> {
     trace![
         policy(A, &[P]),
-        FiStep::new(FiAction::Remove {
-            community: id(A),
-            principal: key(P),
-            by: FiWriter::Operator,
-        }),
+        disable(A),
+        remove_by(A, FiRole::Owner, Allow)
     ]
 }
 
-/// `grant-while-off`: a list write the community cannot make while off.
-fn fault_grant_while_off() -> Vec<FiStep> {
-    trace![grant_by(A, P, FiWriter::Community)]
+/// Refused edits change nothing: an unauthorized grant in A does not list
+/// its key, an unauthorized removal does not end P's session, and edits
+/// while B is off are refused, leaving B's kept entry for re-enable.
+fn refused_edits() -> Vec<FiStep> {
+    trace![
+        policy(A, &[P]),
+        policy(B, &[P]),
+        grant_by(A, AGENT, FiRole::Member, Deny),
+        grant_by(A, AGENT, FiRole::Nonmember, Deny),
+        admit(selfagent("s0", A), Deny),
+        admit(client("s1", A), Allow),
+        remove_by(A, FiRole::Member, Deny),
+        remove_by(A, FiRole::Nonmember, Deny),
+        live("s1", 1_000, FiAccess::Allowed, Allow),
+        disable(B),
+        grant_by(B, AGENT, FiRole::Owner, Deny),
+        remove_by(B, FiRole::Owner, Deny),
+        enable(B),
+        admit(client("s2", B), Allow),
+    ]
+}
+
+/// The reversed honest trace: a refused grant that the trace claims
+/// committed would later have to admit the unlisted key.
+fn fault_refused_grant_admits() -> Vec<FiStep> {
+    trace![
+        policy(A, &[P]),
+        grant_by(A, AGENT, FiRole::Member, Deny),
+        admit(selfagent("s0", A), Allow),
+    ]
 }
 
 /// `enable-only`: switching on with an empty list admits nobody.
@@ -737,17 +782,44 @@ fn the_operator_switch_and_the_community_list_are_separate() {
     fails_at(
         "nip_fi_bad_operator_grant.jsonl",
         &fault_operator_grant(),
-        "written by the operator",
+        "Nonmember editor",
+    );
+    fails_at(
+        "nip_fi_bad_member_grant.jsonl",
+        &fault_member_grant(),
+        "Member editor",
     );
     fails_at(
         "nip_fi_bad_operator_remove.jsonl",
         &fault_operator_remove(),
-        "written by the operator",
+        "Nonmember editor",
     );
     fails_at(
         "nip_fi_bad_grant_while_off.jsonl",
         &fault_grant_while_off(),
-        "while the allowlist is off",
+        "AuthoritySeparated: grant allowed while the allowlist is off",
+    );
+    fails_at(
+        "nip_fi_bad_remove_while_off.jsonl",
+        &fault_remove_while_off(),
+        "AuthoritySeparated: remove allowed while the allowlist is off",
+    );
+    fails_at(
+        "nip_fi_bad_refused_grant_admits.jsonl",
+        &fault_refused_grant_admits(),
+        "SelfTrusted",
+    );
+    passes(
+        "nip_fi_refused_edits.jsonl",
+        &refused_edits(),
+        &[
+            Expect::at("grant", Deny, A),
+            Expect::at("remove", Deny, A),
+            Expect::at("grant", Deny, B),
+            Expect::at("remove", Deny, B),
+            Expect::at("live", Allow, A),
+            Expect::at("admit", Allow, B),
+        ],
     );
     fails_at(
         "nip_fi_bad_enable_only.jsonl",

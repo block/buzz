@@ -9,7 +9,8 @@
 //!
 //! Each trace action is one of those decisions, or a change to what is
 //! trusted. The checker keeps its own trust state, built only from
-//! [`FiAction::Policy`] and [`FiAction::Remove`] steps, and judges every
+//! [`FiAction::Enable`], [`FiAction::Disable`] and allowed
+//! [`FiAction::Grant`] and [`FiAction::Remove`] steps, and judges every
 //! allow against it, never against what the deciding process believed.
 //! That is what makes a stale pod visible: a pod still serving a removed
 //! key emits an allow the checker's current state forbids.
@@ -35,8 +36,11 @@
 //! community's allowlist on or off ([`FiAction::Enable`],
 //! [`FiAction::Disable`]); the community alone adds and removes keys
 //! ([`FiAction::Grant`], [`FiAction::Remove`]) while it is on. An allowed
-//! decision needs both: enabled, and the principal listed. A list write by
-//! the operator is illegal, so operator-configured keys fail replay.
+//! decision needs both: enabled, and the principal listed. An allowed list
+//! edit needs the editor to be the community's owner or admin and the
+//! allowlist to be on (`AuthoritySeparated`); operator status confers no
+//! role, so operator-configured keys fail replay. Refused edits change
+//! nothing and, like every denial, are covered by scenario [`Expect`]s.
 //!
 //! A removal fences every admission of that principal in that community
 //! made before it; disabling fences every admission in the community. A
@@ -115,15 +119,21 @@ pub enum FiAccess {
     NoChannel,
 }
 
-/// Who wrote a list entry.
+/// The editor's role on the bound community's roster, read in the
+/// mutation transaction. Relay operator status is not a role here: an
+/// operator with no roster role is [`FiRole::Nonmember`], so operator
+/// config or admin paths can never write entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FiWriter {
-    /// The community's own management path.
-    Community,
-    /// The relay operator: config, admin API or any path outside the
-    /// community's control.
-    Operator,
+pub enum FiRole {
+    /// Community owner.
+    Owner,
+    /// Community admin.
+    Admin,
+    /// An ordinary member.
+    Member,
+    /// Not on the roster.
+    Nonmember,
 }
 
 /// The kind of use of an admitted session.
@@ -152,27 +162,32 @@ pub enum FiAction {
         /// The community, opaque.
         community: OpaqueId,
     },
-    /// A key added to the community's list, committed to the shared store.
-    /// Adding a key back after a removal is a regrant.
+    /// A request to add a key to the community's list. `allow` commits it
+    /// to the shared store; `deny` changes nothing. Adding a key back after
+    /// a removal is a regrant.
     Grant {
         /// The community, opaque.
         community: OpaqueId,
         /// The added key.
         principal: ActorLabel,
-        /// Who wrote it.
-        by: FiWriter,
+        /// The editor's roster role in `community`.
+        role: FiRole,
+        /// The decision.
+        verdict: FiVerdict,
     },
-    /// A removal committed to the shared store for `principal` in
-    /// `community`. It unlists the key and fences every earlier admission
-    /// of that principal there, on every pod. A later grant is a regrant:
-    /// it admits anew and revives nothing.
+    /// A request to remove `principal` from `community`'s list. `allow`
+    /// unlists the key and fences every earlier admission of that
+    /// principal there, on every pod; `deny` changes nothing. A later
+    /// grant is a regrant: it admits anew and revives nothing.
     Remove {
         /// The community, opaque.
         community: OpaqueId,
         /// The removed key.
         principal: ActorLabel,
-        /// Who wrote it.
-        by: FiWriter,
+        /// The editor's roster role in `community`.
+        role: FiRole,
+        /// The decision.
+        verdict: FiVerdict,
     },
     /// The relay recorded `owner` as the stored owner of `agent` in
     /// `community`. From here on `agent` may only be admitted on delegated
@@ -374,28 +389,27 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
             FiAction::Grant {
                 community,
                 principal,
-                by,
+                role,
+                verdict,
             } => {
-                if *by != FiWriter::Community {
-                    return Err(illegal(i, "a list entry written by the operator".into()));
+                seen.insert((kind, Some(*verdict), community));
+                if *verdict == FiVerdict::Deny {
+                    continue;
                 }
-                if !enabled.contains(community) {
-                    return Err(illegal(
-                        i,
-                        "a key granted while the allowlist is off".into(),
-                    ));
-                }
+                may_edit(i, kind, *role, enabled.contains(community))?;
                 lists.entry(community).or_default().insert(principal);
-                seen.insert((kind, None, community));
             }
             FiAction::Remove {
                 community,
                 principal,
-                by,
+                role,
+                verdict,
             } => {
-                if *by != FiWriter::Community {
-                    return Err(illegal(i, "a list entry written by the operator".into()));
+                seen.insert((kind, Some(*verdict), community));
+                if *verdict == FiVerdict::Deny {
+                    continue;
                 }
+                may_edit(i, kind, *role, enabled.contains(community))?;
                 if let Some(keys) = lists.get_mut(community) {
                     keys.remove(principal);
                 }
@@ -404,7 +418,6 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                         s.fenced = true;
                     }
                 }
-                seen.insert((kind, None, community));
             }
             FiAction::OwnerLink {
                 community,
@@ -627,6 +640,24 @@ fn trusted(i: usize, kind: &str, inv: &str, s: &Session<'_>) -> Result<(), Trans
             step_index: i,
             detail: format!("{inv}: {kind} allowed on an admission whose trust ended"),
         });
+    }
+    Ok(())
+}
+
+/// `AuthoritySeparated`: only the bound community's owner or admin edits
+/// its list, and only while the operator has it switched on.
+fn may_edit(i: usize, kind: &str, role: FiRole, on: bool) -> Result<(), TransitionError> {
+    if !matches!(role, FiRole::Owner | FiRole::Admin) {
+        return Err(illegal(
+            i,
+            format!("AuthoritySeparated: {kind} allowed for a {role:?} editor"),
+        ));
+    }
+    if !on {
+        return Err(illegal(
+            i,
+            format!("AuthoritySeparated: {kind} allowed while the allowlist is off"),
+        ));
     }
     Ok(())
 }

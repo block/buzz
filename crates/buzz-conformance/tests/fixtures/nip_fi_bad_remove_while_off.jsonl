@@ -1,0 +1,4 @@
+{"schema_version":1,"action":{"type":"enable","community":"community-a"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"principal","role":"admin","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"disable","community":"community-a"}}
+{"schema_version":1,"action":{"type":"remove","community":"community-a","principal":"principal","role":"owner","verdict":"allow"}}
