@@ -282,6 +282,7 @@ async fn bluegreen_lifecycle(active_version: i32) {
     );
 
     // Run the indexer task so it creates gen 2, backfills it, and dual-writes live events.
+    let before_backfill = indexed_counts();
     let task = tokio::spawn(indexer.clone().run());
 
     // Wait for gen 2 to be created and backfilled.
@@ -307,8 +308,29 @@ async fn bluegreen_lifecycle(active_version: i32) {
     })
     .await
     .expect("indexer created and backfilled gen 2");
-    // Let the indexer task count the batch whose commit ended the wait.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // The backfill counts every document it put in gen 2 on the building
+    // counter alone. The indexer task counts a batch after its commit, so wait
+    // for the counts to settle; on a timeout the assertions report them.
+    let idx2 = base.at(&gen2);
+    idx2.refresh().await.expect("refresh gen 2");
+    let backfilled = idx2.count_documents().await.expect("count gen 2");
+    let backfill_deltas = || {
+        let now = indexed_counts();
+        [0, 1, 2, 3].map(|i| now[i] - before_backfill[i])
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        while backfill_deltas() != [0, 0, backfilled, 0] {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(backfilled >= 2, "gen 2 holds the stored messages");
+    assert_eq!(
+        backfill_deltas(),
+        [0, 0, backfilled, 0],
+        "the backfill counts gen 2's documents on the building counter only"
+    );
     let before = indexed_counts();
 
     // Live insert, edit, and delete during the build.
@@ -384,7 +406,6 @@ async fn bluegreen_lifecycle(active_version: i32) {
 
     // Verify BOTH gen 1 and gen 2 have the exact same state for pre-existing,
     // live insert, live edit (new text, not old), and live delete (absent).
-    let idx2 = base.at(&gen2);
     idx1.refresh().await.expect("refresh gen 1");
     idx2.refresh().await.expect("refresh gen 2");
     for (label, idx, version) in [

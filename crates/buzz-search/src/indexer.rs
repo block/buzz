@@ -1304,8 +1304,8 @@ impl Indexer {
         if let (Some(probe), Some((index, generation, message))) = (probe, sample) {
             probe.offer(index, generation, community, message);
         }
-        // Count the active generation only so throughput metrics do not double
-        // while a building generation is dual-written.
+        // Count each generation on its own counter so throughput metrics do not
+        // double while a building generation is dual-written.
         metrics::counter!("buzz_search_indexed_documents_total", "op" => "write")
             .increment(active_written);
         metrics::counter!("buzz_search_indexed_documents_total", "op" => "remove")
