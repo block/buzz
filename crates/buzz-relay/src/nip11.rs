@@ -555,6 +555,13 @@ pub(crate) async fn nip11_document(
             .get_or_insert_default()
             .push("buzz-groups".to_string());
     }
+    // A client sets a channel's membership authority only where NIP-11
+    // advertises this (NIP-MA); with the flag off the relay ignores the tag.
+    if state.config.membership_authority_enabled {
+        info.supported_extensions
+            .get_or_insert_default()
+            .push(buzz_core::membership_authority::NIP11_EXTENSION.to_string());
+    }
     info.webhook_gateway_api = state.config.webhook_gateway_api.clone();
     info.requires_nip_fi = policy.required;
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;
