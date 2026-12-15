@@ -48,15 +48,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 enum Refusal {
     Evidence,
     Admission,
-}
-
-impl Refusal {
-    fn http_body(self) -> &'static str {
-        match self {
-            Self::Evidence => "evidence rejected\n",
-            Self::Admission => "authorization denied\n",
-        }
-    }
+    Membership,
 }
 
 const DENIED_NOTICE: &str = "restricted: authorization denied";
@@ -330,17 +322,33 @@ impl Relay {
     ) {
         let (status, body) = self.query(host, keys, evidence).await;
         assert_eq!(
-            (status, body.as_str()),
-            (StatusCode::FORBIDDEN, class.http_body()),
-            "HTTP {label} at {host}",
+            status,
+            StatusCode::FORBIDDEN,
+            "HTTP {label} at {host}: {body}"
         );
+        match class {
+            Refusal::Evidence => assert_eq!(body, "evidence rejected\n", "HTTP {label} at {host}"),
+            Refusal::Admission => {
+                assert_eq!(body, "authorization denied\n", "HTTP {label} at {host}")
+            }
+            Refusal::Membership => assert_eq!(
+                serde_json::from_str::<Value>(&body).expect("JSON relay membership denial"),
+                json!({
+                    "error": "relay_membership_required",
+                    "message": "You must be a relay member to access this relay",
+                }),
+                "HTTP {label} at {host}",
+            ),
+        }
         match self.ws_auth(host, keys, evidence).await {
             Err(status) if class == Refusal::Evidence => assert_eq!(
                 status,
                 StatusCode::FORBIDDEN,
                 "WS upgrade {label} at {host}",
             ),
-            Ok((mut socket, reply)) if class == Refusal::Admission => {
+            Ok((mut socket, reply))
+                if matches!(class, Refusal::Admission | Refusal::Membership) =>
+            {
                 assert_eq!(reply, json!(["NOTICE", DENIED_NOTICE]), "WS {label}");
                 let close = tokio::time::timeout(TIMEOUT, async {
                     loop {
@@ -553,7 +561,7 @@ async fn virtual_client_trust_is_host_bound_and_does_not_add_membership() {
             CLOSED,
             &client,
             &[for_host(CLOSED)],
-            Refusal::Admission,
+            Refusal::Membership,
         )
         .await;
 
