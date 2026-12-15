@@ -8,9 +8,18 @@
 //! gates only whether a new create may name an authority, and turning it off
 //! never unseals an existing channel.
 
+use std::sync::Arc;
+
 use buzz_core::channel::ChannelType;
 use buzz_core::membership_authority::{is_lower_hex_key, MEMBERSHIP_AUTHORITY_TAG};
+use buzz_core::TenantContext;
+use buzz_db::membership_authority::AuthorityListWrite;
 use nostr::{Event, PublicKey};
+use uuid::Uuid;
+
+use super::event::dispatch_persistent_event;
+use super::ingest::{IngestError, IngestResult};
+use crate::state::AppState;
 
 /// Refusal for a kind:9007 that names an authority and also names members.
 pub(crate) const CREATE_WITH_MEMBERS: &str = "a channel with a membership authority starts with \
@@ -18,6 +27,11 @@ pub(crate) const CREATE_WITH_MEMBERS: &str = "a channel with a membership author
 
 /// Refusal for a kind:9002 that carries `membership_authority`.
 pub(crate) const AUTHORITY_IMMUTABLE: &str = "a channel's membership authority can't be changed";
+
+/// Refusal for an authority's list whose `membership_authority` tag names
+/// another key or `none`: a handoff, which a later change implements.
+const HANDOFF_NOT_SUPPORTED: &str =
+    "restricted: changing a membership authority is not supported yet";
 
 /// The `restricted:` rejection for kind:9000, 9001, 9021 and 9022 on a channel
 /// with a membership authority.
@@ -60,6 +74,106 @@ pub(crate) async fn refuse_member_list_deletion(
         Ok(_) | Err(buzz_db::DbError::ChannelNotFound(_)) => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+/// The refusal for every kind:39002 that is not an accepted authority list.
+/// It is the answer a client has always got for the relay's own kind.
+const RELAY_ONLY: &str = "restricted: relay-only kind";
+
+/// The channel a client-submitted kind:39002 is the member list of, when the
+/// channel is a live one in this community whose membership authority signed
+/// the event. Any other kind:39002 (an ordinary channel's, another signer's,
+/// a missing or deleted channel's, one without exactly one `d` tag) is refused
+/// with `restricted: relay-only kind`, as before.
+///
+/// This only routes the event. The list itself is judged by
+/// [`buzz_core::membership_authority::accept`] against the stored list,
+/// under the channel's locks, in [`accept_list`].
+pub(crate) async fn list_channel(
+    tenant: &TenantContext,
+    state: &AppState,
+    event: &Event,
+) -> Result<Uuid, IngestError> {
+    let refuse = || IngestError::Rejected(RELAY_ONLY.into());
+    let mut d_tags = event
+        .tags
+        .iter()
+        .filter(|tag| tag.kind().to_string() == "d");
+    let (Some(d_tag), None) = (d_tags.next(), d_tags.next()) else {
+        return Err(refuse());
+    };
+    let channel_id = d_tag
+        .content()
+        .and_then(|value| value.parse::<Uuid>().ok())
+        .ok_or_else(refuse)?;
+    match super::ingest::load_channel_for_write(tenant, state, channel_id).await? {
+        Some(channel) if channel.membership_authority_key() == Some(event.pubkey) => Ok(channel_id),
+        _ => Err(refuse()),
+    }
+}
+
+/// Accept the authority's list `event` for `channel_id`: apply it to the
+/// channel's membership, store it as the current list and fan it out. The
+/// caller checked the signature, the signer's authentication and the write
+/// gates, and that [`list_channel`] named this channel.
+pub(crate) async fn accept_list(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    event: &Event,
+    channel_id: Uuid,
+) -> Result<IngestResult, IngestError> {
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or_default();
+    let write = state
+        .db
+        .apply_authority_list(
+            buzz_db::Scope::Channel(tenant.community(), channel_id),
+            event,
+            now,
+        )
+        .await
+        .map_err(|error| match error {
+            buzz_db::DbError::CreatedAtFloorRejected => {
+                IngestError::Rejected("invalid: event timestamp too far from server time".into())
+            }
+            other => {
+                IngestError::Internal(format!("error: member list write failed: {}", other.kind()))
+            }
+        })?;
+    let applied = match write {
+        AuthorityListWrite::Applied(applied) => applied,
+        AuthorityListWrite::Refused(rejection) => {
+            return Err(IngestError::Rejected(format!("invalid: {rejection}")));
+        }
+        // The channel was deleted, or its authority is not this signer, between
+        // the routing read and the write.
+        AuthorityListWrite::NotAuthorityChannel => {
+            return Err(IngestError::Rejected(RELAY_ONLY.into()));
+        }
+        AuthorityListWrite::Handoff => {
+            return Err(IngestError::Rejected(HANDOFF_NOT_SUPPORTED.into()));
+        }
+    };
+
+    // The commit is the acceptance. What follows keeps the relay's caches and
+    // its subscribers in step with the new membership.
+    for pubkey in applied.changes.pubkeys() {
+        state.invalidate_membership(tenant, channel_id, pubkey);
+    }
+    dispatch_persistent_event(
+        tenant,
+        state,
+        &applied.stored,
+        buzz_core::kind::KIND_NIP29_GROUP_MEMBERS,
+        &event.pubkey.to_hex(),
+        None,
+    )
+    .await;
+
+    Ok(IngestResult {
+        event_id: event.id.to_hex(),
+        accepted: true,
+        message: String::new(),
+    })
 }
 
 /// The authority a kind:9007 names, if the relay honors it.
