@@ -29,11 +29,13 @@ use crate::{
 };
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub(super) enum Action {
-    ProposeRename,
-    ApproveRename,
-    RunRename,
+    #[serde(rename = "propose_rename")]
+    Propose,
+    #[serde(rename = "approve_rename")]
+    Approve,
+    #[serde(rename = "run_rename")]
+    Run,
 }
 
 pub(super) async fn inspect(
@@ -70,7 +72,7 @@ pub(super) async fn mutate(
     let tenant = resolve_tenant(&state, &query.community_host).await?;
     let scope = Scope::Home(tenant.community());
     let record = match action {
-        Action::ProposeRename => {
+        Action::Propose => {
             let rename = parse_rename(&body)?;
             if state
                 .db
@@ -105,7 +107,7 @@ pub(super) async fn mutate(
                 .await?
                 .ok_or_else(|| ApiError::conflict("request ID already has a different proposal"))?
         }
-        Action::ApproveRename => {
+        Action::Approve => {
             let rename = parse_rename(&body)?;
             state
                 .db
@@ -117,7 +119,7 @@ pub(super) async fn mutate(
                     )
                 })?
         }
-        Action::RunRename => {
+        Action::Run => {
             let event: Event = serde_json::from_slice(&body)
                 .map_err(|_| ApiError::bad_request("invalid_event", "expected a signed event"))?;
             run_rename(&state, &tenant, id, &actor, &event).await?

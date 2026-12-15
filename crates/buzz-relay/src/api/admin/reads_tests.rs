@@ -902,6 +902,12 @@ fn every_route() -> Vec<(&'static str, String, Check)> {
         ("GET", format!("/feedback/{id}"), View),
         ("PATCH", format!("/feedback/{id}"), Act),
         ("GET", format!("/feedback/{id}/attachments/{PK}"), View),
+        ("GET", format!("/commands/{id}?{host}"), Operator),
+        (
+            "POST",
+            format!("/commands/{id}/approve_rename?{host}"),
+            Operator,
+        ),
         ("GET", "/operators".into(), Operator),
         ("PUT", format!("/operators/{PK}"), Operator),
         ("DELETE", format!("/operators/{PK}"), Operator),
