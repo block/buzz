@@ -106,6 +106,7 @@ pub const PURGE_BATCH_ROWS: i64 = 5_000;
 /// here.
 pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "nip_fi_profile_heads",
+    "agent_grant_admissions",
     "api_tokens",
     "archived_identities",
     "artifact_heads",
@@ -117,6 +118,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "community_bans",
     "community_nip_fi_issuers",
     "event_mentions",
+    "user_mentions",
     "events",
     "git_grants",
     "git_repo_names",
@@ -213,6 +215,7 @@ const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
 /// ([`EXPECTED_SCOPED_TABLES`] gates it).
 pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "nip_fi_profile_heads",
+    "agent_grant_admissions",
     "personal_read_frontiers",
     "personal_read_accounts",
     "workflow_approvals",
@@ -234,6 +237,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "thread_metadata",
     "moderation_actions",
     "workflows",
+    "user_mentions",
     "event_mentions",
     "reactions",
     "push_match_queue",
@@ -10799,6 +10803,118 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(schedules(&db, bystander).await, 1);
     }
 
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn agent_grant_admissions_refuse_writes_after_the_fence_and_are_purged() {
+        use crate::agent_grant::{GrantRole, GrantWrite, RoleGrant};
+        use crate::scheduled_send::{NipFiAdmissionContext, NipFiAdmissionTime};
+
+        let (_, scratch) = scratch_desired_state_database("deletion_grant_admissions").await;
+        let db = Db::new(&DbConfig {
+            database_url: scratch.url().to_owned(),
+            ..DbConfig::default()
+        })
+        .await
+        .expect("connect scratch database");
+        let store = db.deletion_store();
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let (owner, agent, group) = grant_deletion_subjects(&db, community).await;
+        let grant = RoleGrant {
+            agent_pubkey: &agent,
+            role: GrantRole::Admin,
+            group_channel_id: group,
+            retires: None,
+            nip_fi: Some(NipFiAdmissionContext {
+                issuer: "https://issuer.example.org",
+                iat_secs: 1,
+                iat_nanos: 0,
+                admission: NipFiAdmissionTime::Exact(1, 0),
+                admission_owner: None,
+            }),
+        };
+        let event = |created_at| {
+            nostr::EventBuilder::new(nostr::Kind::Custom(30181), "")
+                .tags([nostr::Tag::parse(["d", &grant.address()]).expect("d")])
+                .custom_created_at(nostr::Timestamp::from(created_at))
+                .sign_with_keys(&owner)
+                .expect("sign grant")
+        };
+        let scope = crate::Scope::Home(community);
+        let written = db
+            .store_agent_role_grant(scope.clone(), &event(1_000), grant)
+            .await
+            .expect("store grant");
+        assert!(matches!(written, GrantWrite::Stored(_)), "{written:?}");
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        db.store_agent_role_grant(scope, &event(1_001), grant)
+            .await
+            .expect_err("a fenced community admits no grant");
+
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("agent_grant_admissions"), Some(&1));
+    }
+
+    async fn grant_deletion_subjects(
+        db: &Db,
+        community: CommunityId,
+    ) -> (nostr::Keys, [u8; 32], Uuid) {
+        use buzz_core::channel::{ChannelType, ChannelVisibility};
+
+        let owner = nostr::Keys::generate();
+        let owner_key = owner.public_key().to_bytes();
+        let agent = nostr::Keys::generate().public_key().to_bytes();
+        crate::user::ensure_user(db.pool(), community, &owner_key)
+            .await
+            .expect("owner");
+        crate::user::ensure_user(db.pool(), community, &agent)
+            .await
+            .expect("agent");
+        crate::user::set_agent_owner(db.pool(), community, &agent, &owner_key)
+            .await
+            .expect("record owner");
+        let group = Uuid::new_v4();
+        crate::channel::create_channel_with_id(
+            db.pool(),
+            community,
+            group,
+            "grants",
+            ChannelType::Group,
+            ChannelVisibility::Private,
+            None,
+            &owner_key,
+            None,
+            &[],
+        )
+        .await
+        .expect("create group");
+        (owner, agent, group)
+    }
+
     /// Once a community is fenced for deletion, admission refuses its writes
     /// (and so its outbox rows), claims and backfill skip it, and its rows do
     /// not count against the backfill bound; the purge
@@ -11079,6 +11195,101 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(deleted.get("outbox"), Some(&3));
         assert_eq!(queued(community).await, 0);
         assert_eq!(queued(bystander).await, 1);
+    }
+
+    /// Once a community's deletion starts, the per-user mentions index takes
+    /// no new row from its worker, and the purge removes the community's rows
+    /// and keeps another community's.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn user_mentions_are_fenced_and_purged() {
+        let (db, store) = store().await;
+        crate::user_mentions::activate(&db.pool)
+            .await
+            .expect("activate the index");
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let bystander = db
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("bystander community")
+            .id;
+        let user = nostr::Keys::generate().public_key();
+        // The row is written the way production writes it: an event that
+        // mentions the user, its queued item, and the worker applying it.
+        let post = |owner: CommunityId, text: &'static str| {
+            let db = db.clone();
+            async move {
+                let event = nostr::EventBuilder::new(nostr::Kind::Custom(1), text)
+                    .tags([nostr::Tag::parse(["p", user.to_hex().as_str()]).expect("p tag")])
+                    .sign_with_keys(&nostr::Keys::generate())
+                    .expect("event");
+                let mut tx = crate::begin_community_event_write_transaction(
+                    &db.pool,
+                    crate::WriteScope::Home(owner),
+                    crate::observability::WriterOperation::EventWrite,
+                )
+                .await
+                .expect("admit");
+                crate::event::insert_event_in_transaction(&mut tx, &event, None)
+                    .await
+                    .expect("insert event");
+                crate::insert_mentions_in_transaction(&mut tx, &event, None)
+                    .await
+                    .expect("index mentions");
+                tx.commit().await.expect("commit");
+                db.outbox_store()
+                    .claim_due(
+                        &Scope::Home(owner),
+                        &[crate::user_mentions::OUTBOX_KIND],
+                        10,
+                        std::time::Duration::from_secs(300),
+                    )
+                    .await
+                    .expect("claim")
+                    .items
+            }
+        };
+        let rows = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM user_mentions WHERE community_id = $1",
+                )
+                .bind(owner.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("count user mentions")
+            }
+        };
+        let indexer = db.user_mention_indexer();
+        for owner in [community, bystander] {
+            for item in post(owner, "first").await {
+                indexer.apply(&item).await.expect("index");
+            }
+        }
+        let late = post(community, "second").await;
+        assert_eq!(late.len(), 1);
+
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let refused = indexer
+            .apply(&late[0])
+            .await
+            .expect_err("the user's transaction is not admitted");
+        assert!(
+            matches!(refused, crate::DbError::AccessDenied(_)),
+            "{refused:?}"
+        );
+        assert_eq!(rows(community).await, 1, "a refused write changes nothing");
+        assert_eq!(rows(bystander).await, 1);
+
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("user_mentions"), Some(&1));
+        assert_eq!(rows(community).await, 0);
+        assert_eq!(rows(bystander).await, 1);
     }
 
     /// Once a community is fenced for deletion it takes no new grant, and

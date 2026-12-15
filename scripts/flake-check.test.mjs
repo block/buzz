@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  appendFileSync,
   copyFileSync,
   mkdirSync,
   mkdtempSync,
@@ -115,7 +116,7 @@ test("classification follows each runner's test file layout", () => {
     assert.equal(classify(file), runner, file);
   for (const file of [
     "crates/buzz-core/Cargo.toml",
-    "crates/buzz-feature-flags/tests/fixtures/relay-feature-selection/src/main.rs",
+    "crates/buzz-workflow/tests/fixtures/reqwest-selection/src/main.rs",
     "crates/buzz-core/build.rs",
     "scripts/flake-check.test.mjs",
     "web/src/x.test.mjs",
@@ -340,14 +341,14 @@ test("Rust files build only the targets they can be part of, merged per package 
     );
   assert.deepEqual(
     [
-      "crates/buzz-feature-flags/src/launchdarkly.rs::tests::a",
+      "crates/buzz-workflow/src/http.rs::tests::a",
       "crates/buzz-push-gateway/src/lib.rs::tests::b",
       "crates/buzz-core/src/filter.rs::tests::c",
       "crates/buzz-audit/src/lib.rs::tests::c",
       "crates/buzz-test-client/tests/e2e_relay.rs::d",
     ].map((entry) => graphs([entry])),
     [
-      ["-p buzz-feature-flags --lib --bins --features launchdarkly"],
+      ["-p buzz-workflow --lib --bins --features reqwest"],
       [
         "-p buzz-push-gateway --lib --bins",
         "-p buzz-push-gateway --lib --bins --features personal-dev-app-attest",
@@ -809,7 +810,7 @@ function repeatWithFakeCargo(entries, tests) {
       join(dir, "scripts/flake-check.mjs"),
     );
     for (const [crateDir, name] of [
-      ["crates/buzz-feature-flags", "buzz-feature-flags"],
+      ["crates/buzz-workflow", "buzz-workflow"],
       ["crates/buzz-push-gateway", "buzz-push-gateway"],
     ]) {
       mkdirSync(join(dir, crateDir, "src"), { recursive: true });
@@ -906,33 +907,33 @@ test("feature-gated Rust tests repeat in every graph the regular lanes test them
   const targets = (call) =>
     call.filter((arg) => arg === "--lib" || arg === "--bins").join(" ");
   const flags = {
-    pkg: "buzz-feature-flags",
-    binary: "buzz-feature-flags",
-    binaryName: "buzz_feature_flags",
+    pkg: "buzz-workflow",
+    binary: "buzz-workflow",
+    binaryName: "buzz_workflow",
   };
   const root = repeatWithFakeCargo(
     [
-      "crates/buzz-feature-flags/src/lib.rs::tests::plain",
-      "crates/buzz-feature-flags/src/launchdarkly.rs::tests::null_events",
+      "crates/buzz-workflow/src/lib.rs::tests::plain",
+      "crates/buzz-workflow/src/http.rs::tests::null_events",
     ],
     [
       { ...flags, name: "tests::plain" },
       {
         ...flags,
-        name: "launchdarkly::tests::null_events",
-        feature: "launchdarkly",
+        name: "http::tests::null_events",
+        feature: "reqwest",
       },
     ],
   );
   assert.equal(root.status, 0, root.summary);
-  // buzz-feature-flags is only tested with LaunchDarkly, so it is listed and
-  // run in that graph alone.
+  // buzz-workflow is only tested with reqwest, so it is listed and run in
+  // that graph alone.
   assert.deepEqual(
     root.calls.map((call) => [call[1], features(call)]),
     [
-      ["list", "launchdarkly"],
-      ["run", "launchdarkly"],
-      ["run", "launchdarkly"],
+      ["list", "reqwest"],
+      ["run", "reqwest"],
+      ["run", "reqwest"],
     ],
   );
   assert.match(
@@ -941,11 +942,11 @@ test("feature-gated Rust tests repeat in every graph the regular lanes test them
   );
   assert.match(
     root.summary,
-    /\| buzz-feature-flags launchdarkly::tests::null_events \[launchdarkly\] \| ✅ \| ✅ \| 0\/2 \|/,
+    /\| buzz-workflow http::tests::null_events \[reqwest\] \| ✅ \| ✅ \| 0\/2 \|/,
   );
   assert.match(
     root.summary,
-    /\| buzz-feature-flags tests::plain \[launchdarkly\] \| ✅ \| ✅ \| 0\/2 \|/,
+    /\| buzz-workflow tests::plain \[reqwest\] \| ✅ \| ✅ \| 0\/2 \|/,
   );
 
   // buzz-push-gateway is tested without and with personal-dev-app-attest, and
@@ -1067,4 +1068,72 @@ test("feature-gated Rust tests repeat in every graph the regular lanes test them
     ["list", "list"],
   );
   assert.doesNotMatch(unlisted.summary, /nothing to repeat/);
+});
+
+test("select repeats every binary sharing a helper and the tests a root includes", () => {
+  // A throwaway repository: binaries a and b both import tests/common, and b
+  // gets its only test through a module it includes by `#[path]`.
+  const repo = mkdtempSync(join(tmpdir(), "flake-fixture-"));
+  const files = {
+    "scripts/flake-check.mjs": read("./flake-check.mjs"),
+    "crates/fx/Cargo.toml": '[package]\nname = "fx"\n',
+    "crates/fx/src/lib.rs": "pub fn x() {}\n",
+    "crates/fx/tests/common/mod.rs": "pub fn helper() -> u8 {\n    1\n}\n",
+    "crates/fx/tests/a.rs":
+      "mod common;\n\n#[test]\nfn a_uses_helper() {\n    assert_eq!(common::helper(), 1);\n}\n",
+    "crates/fx/tests/b.rs":
+      'mod common;\n#[path = "b_cases/cases.rs"]\nmod cases;\n',
+    "crates/fx/tests/b_cases/cases.rs":
+      "#[test]\nfn b_included() {\n    assert_eq!(super::common::helper(), 1);\n}\n",
+  };
+  const run = (args, options = {}) =>
+    execFileSync(args[0], args.slice(1), {
+      cwd: repo,
+      encoding: "utf8",
+      ...options,
+    });
+  const gitIn = (...args) =>
+    run([
+      "git",
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=f@x",
+      "-c",
+      "commit.gpgsign=false",
+      ...args,
+    ]);
+  try {
+    for (const [file, text] of Object.entries(files)) {
+      mkdirSync(join(repo, file, ".."), { recursive: true });
+      writeFileSync(join(repo, file), text);
+    }
+    gitIn("init", "-q");
+    gitIn("add", "-A");
+    gitIn("commit", "-qm", "fixture", "--no-verify");
+    const select = (file) => {
+      appendFileSync(join(repo, file), "// edit\n");
+      gitIn("add", "-A");
+      const tree = gitIn("write-tree").trim();
+      gitIn("reset", "-q", "--hard");
+      const { GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, ...env } = process.env;
+      const out = run(
+        [process.execPath, "scripts/flake-check.mjs", "select", "HEAD", tree],
+        { env },
+      );
+      return out
+        .match(/^rust=(.*)$/m)[1]
+        .split(" ")
+        .filter(Boolean);
+    };
+    assert.deepEqual(select("crates/fx/tests/common/mod.rs"), [
+      "crates/fx/tests/a.rs::a_uses_helper",
+      "crates/fx/tests/b.rs::cases::b_included",
+    ]);
+    assert.deepEqual(select("crates/fx/tests/b.rs"), [
+      "crates/fx/tests/b.rs::cases::b_included",
+    ]);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
 });
