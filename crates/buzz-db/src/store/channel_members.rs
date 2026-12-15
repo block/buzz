@@ -547,7 +547,6 @@ impl LockedMemberSnapshot {
         &mut self,
         event: &nostr::Event,
     ) -> Result<(buzz_core::StoredEvent, bool)> {
-        let community_id = self.tx.community();
         let channel_id = self.channel_id;
         if self.membership_authority.is_some() {
             return Err(DbError::AccessDenied(RELAY_SIGNED_LIST_REFUSAL.into()));
@@ -559,96 +558,7 @@ impl LockedMemberSnapshot {
                 "member snapshot replacement does not match its locked coordinate".into(),
             ));
         }
-        let kind = buzz_core::kind::event_kind_i32(event);
-        if kind != 39002 {
-            return Err(DbError::InvalidData(
-                "member snapshot replacement requires kind 39002".into(),
-            ));
-        }
-        let pubkey = event.pubkey.to_bytes();
-        let created_at_secs = event.created_at.as_secs() as i64;
-        let created_at = chrono::DateTime::from_timestamp(created_at_secs, 0)
-            .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
-        let (head_sql, supersede_sql) = crate::replaceable::replacement_sql(
-            true,
-            crate::replaceable::hard_deletes_superseded(kind),
-        );
-        // scope-lint: manual: replacement_sql head read: events WHERE community_id = $1 (replacement_scope!)
-        let existing: Option<(chrono::DateTime<Utc>, Vec<u8>)> = sqlx::query_as(head_sql)
-            .bind(community_id.as_uuid())
-            .bind(kind)
-            .bind(pubkey.as_slice())
-            .bind(channel_id)
-            .fetch_optional(self.tx.conn())
-            .await?;
-        let incoming_id = event.id.as_bytes().as_slice();
-        if let Some((existing_ts, existing_id)) = existing {
-            if created_at < existing_ts
-                || (created_at == existing_ts && incoming_id >= existing_id.as_slice())
-            {
-                return Ok((
-                    buzz_core::StoredEvent::with_received_at(
-                        event.clone(),
-                        Utc::now(),
-                        Some(channel_id),
-                        false,
-                    ),
-                    false,
-                ));
-            }
-        }
-        let tags = serde_json::to_value(&event.tags)?;
-        validate_channel_roster_snapshot(&mut self.tx, channel_id, &tags).await?;
-        crate::replica_fence::guard_event_created_at_floor(
-            &mut self.tx,
-            created_at,
-            Some(channel_id),
-        )
-        .await?;
-        // A superseded roster is deleted, not soft-deleted.
-        // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
-        let retired = sqlx::query_as(supersede_sql)
-            .bind(community_id.as_uuid())
-            .bind(kind)
-            .bind(pubkey.as_slice())
-            .bind(channel_id)
-            .fetch_all(self.tx.conn())
-            .await?;
-        crate::user_mentions::stage_removed(
-            &mut self.tx,
-            &crate::user_mentions::removed_from_rows(retired),
-        )
-        .await?;
-        let received_at = Utc::now();
-        let sig = event.sig.serialize();
-        let inserted = sqlx::query("INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
-            .bind(community_id.as_uuid()).bind(event.id.as_bytes().as_slice())
-            .bind(pubkey.as_slice()).bind(created_at).bind(kind).bind(tags)
-            .bind(&event.content).bind(sig.as_slice()).bind(received_at).bind(channel_id)
-            .bind(crate::event::extract_d_tag(event)).execute(self.tx.conn()).await?;
-        if inserted.rows_affected() == 0 {
-            return Err(DbError::InvalidData(
-                "member snapshot event id already exists".into(),
-            ));
-        }
-        crate::store::event_follow_up::after_admitted_insert(
-            &mut self.tx,
-            event.id.as_bytes().as_slice(),
-            created_at,
-            kind,
-            Some(channel_id),
-        )
-        .await?;
-        crate::insert_mentions_in_transaction(&mut self.tx, event, Some(channel_id)).await?;
-        Ok((
-            buzz_core::StoredEvent::with_received_at(
-                event.clone(),
-                received_at,
-                Some(channel_id),
-                true,
-            ),
-            true,
-        ))
+        replace_member_list_on(&mut self.tx, channel_id, event).await
     }
 
     /// Commit the replacement and release the membership lock.
@@ -656,6 +566,108 @@ impl LockedMemberSnapshot {
         self.tx.commit().await?;
         Ok(())
     }
+}
+
+/// Store `event`, a kind:39002 member list of `channel_id`, as the channel's
+/// current list on a transaction that holds the channel's replacement lock
+/// for the event's signer and its membership lock. The caller checked who may
+/// sign the list; this checks the rest of the roster rules.
+///
+/// The list must name exactly the active members and their roles
+/// ([`validate_channel_roster_snapshot`]), so the caller writes the
+/// membership first, on the same transaction. A list that does not beat the
+/// stored head is returned as `(event, false)` and writes nothing. The
+/// superseded head is deleted, not soft-deleted
+/// ([`crate::replaceable::hard_deletes_superseded`]). The caller owns the
+/// commit.
+pub(crate) async fn replace_member_list_on(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+    event: &nostr::Event,
+) -> Result<(buzz_core::StoredEvent, bool)> {
+    let community_id = tx.community();
+    let kind = buzz_core::kind::event_kind_i32(event);
+    if kind != 39002 {
+        return Err(DbError::InvalidData(
+            "member snapshot replacement requires kind 39002".into(),
+        ));
+    }
+    let pubkey = event.pubkey.to_bytes();
+    let created_at_secs = event.created_at.as_secs() as i64;
+    let created_at = chrono::DateTime::from_timestamp(created_at_secs, 0)
+        .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
+    let (head_sql, supersede_sql) = crate::replaceable::replacement_sql(
+        true,
+        crate::replaceable::hard_deletes_superseded(kind),
+    );
+    // scope-lint: manual: replacement_sql head read: events WHERE community_id = $1 (replacement_scope!)
+    let existing: Option<(chrono::DateTime<Utc>, Vec<u8>)> = sqlx::query_as(head_sql)
+        .bind(community_id.as_uuid())
+        .bind(kind)
+        .bind(pubkey.as_slice())
+        .bind(channel_id)
+        .fetch_optional(tx.conn())
+        .await?;
+    let incoming_id = event.id.as_bytes().as_slice();
+    if let Some((existing_ts, existing_id)) = existing {
+        if created_at < existing_ts
+            || (created_at == existing_ts && incoming_id >= existing_id.as_slice())
+        {
+            return Ok((
+                buzz_core::StoredEvent::with_received_at(
+                    event.clone(),
+                    Utc::now(),
+                    Some(channel_id),
+                    false,
+                ),
+                false,
+            ));
+        }
+    }
+    let tags = serde_json::to_value(&event.tags)?;
+    validate_channel_roster_snapshot(tx, channel_id, &tags).await?;
+    crate::replica_fence::guard_event_created_at_floor(tx, created_at, Some(channel_id)).await?;
+    // A superseded roster is deleted, not soft-deleted.
+    // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
+    let retired = sqlx::query_as(supersede_sql)
+        .bind(community_id.as_uuid())
+        .bind(kind)
+        .bind(pubkey.as_slice())
+        .bind(channel_id)
+        .fetch_all(tx.conn())
+        .await?;
+    crate::user_mentions::stage_removed(tx, &crate::user_mentions::removed_from_rows(retired))
+        .await?;
+    let received_at = Utc::now();
+    let sig = event.sig.serialize();
+    let inserted = sqlx::query("INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
+        .bind(community_id.as_uuid()).bind(event.id.as_bytes().as_slice())
+        .bind(pubkey.as_slice()).bind(created_at).bind(kind).bind(tags)
+        .bind(&event.content).bind(sig.as_slice()).bind(received_at).bind(channel_id)
+        .bind(crate::event::extract_d_tag(event)).execute(tx.conn()).await?;
+    if inserted.rows_affected() == 0 {
+        return Err(DbError::InvalidData(
+            "member snapshot event id already exists".into(),
+        ));
+    }
+    crate::store::event_follow_up::after_admitted_insert(
+        tx,
+        event.id.as_bytes().as_slice(),
+        created_at,
+        kind,
+        Some(channel_id),
+    )
+    .await?;
+    crate::insert_mentions_in_transaction(tx, event, Some(channel_id)).await?;
+    Ok((
+        buzz_core::StoredEvent::with_received_at(
+            event.clone(),
+            received_at,
+            Some(channel_id),
+            true,
+        ),
+        true,
+    ))
 }
 
 /// Capture all active members while holding the same per-channel lock used by
@@ -1115,6 +1127,27 @@ struct MemberPutActor<'a> {
     invite_refusals: Option<&'a HashMap<Vec<u8>, &'static str>>,
 }
 
+/// The upsert behind every write that adds people or changes their roles:
+/// `$1` community, `$2` channel, `$3` pubkeys, `$4` roles (parallel arrays),
+/// `$5` the inviter. A removed row comes back to life; `sync_modified_at`
+/// moves only when a client's view of the row changes (a return, or a change
+/// to or from `writer`).
+pub(crate) const UPSERT_MEMBERS_SQL: &str = r#"
+    INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
+    SELECT $1, $2, t.pubkey, t.role::member_role, $5
+    FROM UNNEST($3::bytea[], $4::text[]) AS t(pubkey, role)
+    ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
+        sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
+            OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
+                AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
+            THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+        removed_at = NULL,
+        removed_by = NULL,
+        removed_by_event = NULL,
+        role = EXCLUDED.role
+    RETURNING channel_id, pubkey, role::text AS role, joined_at, invited_by, removed_at
+"#;
+
 /// The decisions and upsert of [`put_members`], on a transaction that holds
 /// `channel_id`'s [`lock_channel_for_member_put`] locks. The caller owns the
 /// commit.
@@ -1257,29 +1290,14 @@ async fn put_members_on(
     let mut written: std::collections::HashMap<Vec<u8>, MemberRecord> =
         std::collections::HashMap::with_capacity(write_keys.len());
     if !write_keys.is_empty() {
-        let rows = sqlx::query(
-            r#"
-            INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-            SELECT $1, $2, t.pubkey, t.role::member_role, $5
-            FROM UNNEST($3::bytea[], $4::text[]) AS t(pubkey, role)
-            ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
-                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
-                    OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
-                        AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
-                    THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
-                removed_at = NULL,
-                removed_by = NULL,
-                role = EXCLUDED.role
-            RETURNING channel_id, pubkey, role::text AS role, joined_at, invited_by, removed_at
-            "#,
-        )
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .bind(&write_keys)
-        .bind(&write_roles)
-        .bind(invited_by)
-        .fetch_all(tx.conn())
-        .await?;
+        let rows = sqlx::query(UPSERT_MEMBERS_SQL)
+            .bind(community_id.as_uuid())
+            .bind(channel_id)
+            .bind(&write_keys)
+            .bind(&write_roles)
+            .bind(invited_by)
+            .fetch_all(tx.conn())
+            .await?;
         for row in rows {
             let member = row_to_member_record(row)?;
             written.insert(member.pubkey.clone(), member);
