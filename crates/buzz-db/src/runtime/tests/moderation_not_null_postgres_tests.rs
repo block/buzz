@@ -22,6 +22,14 @@ const CHECK: i64 = 20261210222000;
 const VALIDATE: i64 = 20261210222100;
 /// Sets NOT NULL and drops the checks.
 const SET_NOT_NULL: i64 = 20261210222200;
+/// The three contract migrations, in order.
+const CONTRACT: [&str; 3] = [
+    include_str!("../../../../../migrations/20261210222000_moderation_channel_not_null_check.sql"),
+    include_str!(
+        "../../../../../migrations/20261210222100_moderation_channel_not_null_validate.sql"
+    ),
+    include_str!("../../../../../migrations/20261210222200_moderation_channel_not_null_set.sql"),
+];
 
 /// One report and one action with `channel` (NULL or the home id).
 async fn seed(pool: &PgPool, channel: Option<Uuid>) {
@@ -237,6 +245,35 @@ async fn contract_applies_after_the_backfill() {
     assert!(refused.to_string().contains("channel_id"), "{refused}");
 }
 
+/// A fully migrated database with both columns nullable again, as before the
+/// contract. Community deletion checks the database against the whole
+/// deletion catalog, and later migrations add tables to it, so no partial
+/// migration can serve that fixture.
+async fn migrated_before_contract(prefix: &str) -> (PgPool, ScratchDb) {
+    let (pool, scratch) = ScratchDb::migrated(&admin_url().await, prefix).await;
+    sqlx::raw_sql(
+        "ALTER TABLE moderation_reports ALTER COLUMN channel_id DROP NOT NULL; \
+         ALTER TABLE moderation_actions ALTER COLUMN channel_id DROP NOT NULL;",
+    )
+    .execute(&pool)
+    .await
+    .expect("make channel_id nullable again");
+    (pool, scratch)
+}
+
+/// Run the contract migrations again, each in its own transaction as the
+/// migrator runs them.
+async fn replay_contract(pool: &PgPool) {
+    for sql in CONTRACT {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::raw_sql(sql)
+            .execute(&mut *tx)
+            .await
+            .expect("contract step");
+        tx.commit().await.expect("commit");
+    }
+}
+
 /// A community `host` with one report and one action storing NULL.
 async fn seed_null_community(db: &Db, host: &str) -> Uuid {
     let community = *db
@@ -297,12 +334,7 @@ async fn run_script(url: &str, script: &str) -> (bool, String) {
 #[ignore = "requires Postgres"]
 async fn readiness_check_needs_a_completed_backfill_and_no_null_rows() {
     const READY: &str = "check-moderation-home-channel-ready.sql";
-    let (pool, scratch) = ScratchDb::migrated_through(
-        &admin_url().await,
-        "mod_not_null_ready",
-        BACKFILL_AUDIT_TABLE,
-    )
-    .await;
+    let (pool, scratch) = migrated_before_contract("mod_not_null_ready").await;
     let db = Db::from_pool(pool.clone());
     let host = |name: &str| format!("{name}-{}.example", Uuid::new_v4().simple());
     let (active_host, purged_host, aborted_host) =
@@ -410,7 +442,8 @@ async fn readiness_check_needs_a_completed_backfill_and_no_null_rows() {
         (true, "completed|0|0".into())
     );
 
-    migration::run_migrations_through(&pool, SET_NOT_NULL)
-        .await
-        .expect("the contract applies after recovery");
+    replay_contract(&pool).await;
+    for table in ["moderation_reports", "moderation_actions"] {
+        assert!(!nullable(&pool, table).await, "{table} is NOT NULL");
+    }
 }
