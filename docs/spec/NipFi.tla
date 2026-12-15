@@ -63,19 +63,22 @@ LoseAccess ==
     /\ UNCHANGED <<other, local, configured, role, evidence, stage, current,
                    fresh, fenced, enqueueOK>>
 
+\* Removal leaves the socket open throughout the trace (no notification).
+\* A fence records that the captured generation no longer matches.
 \* Snapshot the enqueue decision for the invariant. Live admission
 \* expiry cannot undo it. Execution checks all durable gates atomically.
 Trusted == "principal" \in current /\ ~fenced
 Use ==
     /\ Pending
     /\ stage = "queued" \/ fresh \/ Fault = "expired"
+    /\ stage' \in (IF stage = "live" THEN {"served", "queued"} ELSE {"executed"})
     /\ Trusted
-       \/ (stage = "live" /\ Fault = "cached")
+       \/ (stage' = "served" /\ Fault = "cached")
+       \/ (stage' = "served" /\ Fault = "live-regrant" /\ "principal" \in current)
        \/ (stage = "queued" /\ Fault = "snapshot")
        \/ (stage = "queued" /\ Fault = "regrant" /\ "principal" \in current)
     /\ access = "allowed" \/ Fault = "grant"
        \/ (stage = "queued" /\ Fault = "permissions")
-    /\ stage' \in (IF stage = "live" THEN {"served", "queued"} ELSE {"executed"})
     /\ enqueueOK' = IF stage' = "queued"
                     THEN fresh /\ Trusted /\ access = "allowed"
                     ELSE enqueueOK

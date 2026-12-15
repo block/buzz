@@ -431,6 +431,7 @@ fcheck fi-audience   CommunityBound        audience
 fcheck fi-cross      CommunityBound        borrow
 fcheck fi-membership MembershipIndependent grant
 fcheck fi-live       LiveTrustCurrent      cached
+fcheck fi-live-regrant LiveTrustCurrent    live-regrant
 fcheck fi-expired    LiveTrustCurrent      expired
 fcheck fi-deferred   DeferredTrustCurrent  snapshot
 fcheck fi-self-ok    NoSelf
