@@ -424,6 +424,17 @@ fcheck() {
 echo
 echo "NIP-FI virtual issuer"
 fcheck fi-policy     pass
+fcheck fi-operator-edit AuthoritySeparated operator-edit
+fcheck fi-member-edit AuthoritySeparated member-edit
+fcheck fi-disabled-edit AuthoritySeparated disabled-edit
+fcheck fi-community-switch AuthoritySeparated community-switch
+fcheck fi-disabled-admit CommunityBound disabled-admit
+fcheck fi-disabled-entry NoDisabledEntry
+fcheck fi-disabled-live LiveTrustCurrent disabled-live
+fcheck fi-disabled-release DeferredTrustCurrent disabled-release
+fcheck fi-live-switch LiveTrustCurrent live-switch
+fcheck fi-enqueue-switch LiveTrustCurrent enqueue-switch
+fcheck fi-release-switch DeferredTrustCurrent release-switch
 fcheck fi-client     SelfTrusted           client
 fcheck fi-owner      DelegationTrusted     owner
 fcheck fi-oa         DelegationTrusted     oa
