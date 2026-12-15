@@ -134,8 +134,8 @@ pub use community::{
 };
 pub use concurrency_gate::{ConcurrencyGate, GatePermit};
 pub use error::{DbError, Result};
+pub use event::{is_request_read_kind, EventQuery, OutsideScope, DEFAULT_MAX_PAGE_LIMIT};
 pub use event::{ChannelHeadPrecondition, ChannelHeadWriteStatus, DeletionTarget};
-pub use event::{EventQuery, DEFAULT_MAX_PAGE_LIMIT};
 pub use grant_set::GrantSet;
 pub use leader_lock::SessionLeader;
 pub use nip_fi_binding::{NipFiBindingRecord, NipFiUnbind, RowCapExceeded};

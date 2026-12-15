@@ -185,6 +185,27 @@ pub async fn handle_count(
     let grants = super::req::Grants {
         metadata: &group_metadata_channels,
         lists: member_list_grants.channels(),
+        ..Default::default()
+    };
+
+    // The requests and decisions this reader may read without the channel
+    // (NIP-MA), looked up once when any filter counts them.
+    let request_reads = match super::req::resolve_request_reads(
+        &state,
+        conn.tenant.community(),
+        &pubkey_bytes,
+        filters.iter(),
+        authority_only,
+    )
+    .await
+    {
+        Ok(reads) => reads.within_token_scope(token_channel_ids.as_deref()),
+        Err(e) => {
+            warn!(sub_id = %sub_id, error_kind = %e.kind(), "Request read lookup failed");
+            conn.send(RelayMessage::closed(&sub_id, DATABASE_ERROR_CLOSED));
+            access.error("database_error");
+            return;
+        }
     };
 
     // B2: acquire effect permit immediately before the first DB count query.
@@ -298,13 +319,17 @@ pub async fn handle_count(
             // without reading the channel (NIP-MA) is authorized for that kind
             // only. The requested names are indexed (the short side) and the
             // filter's scope scanned once, not hashed whole.
+            let reads_requests = super::req::filter_reads_requests(filter);
             let in_scope =
                 buzz_db::grant_set::names_found_in(&requested_channels, [filter_scope.as_ref()]);
             let authorized_requested: Vec<_> = requested_channels
                 .iter()
                 .copied()
                 .filter(|channel_id| {
-                    in_scope.contains(channel_id) || grants.covers(filter, channel_id)
+                    in_scope.contains(channel_id)
+                        || grants.covers(filter, channel_id)
+                        || (reads_requests
+                            && super::req::reads_channel(&request_reads, *channel_id))
                 })
                 .collect();
             if authorized_requested.is_empty() {
@@ -340,6 +365,7 @@ pub async fn handle_count(
                 &filter_scope,
             );
             super::req::grant_member_lists(&mut query, filter, &member_list_grants, &filter_scope);
+            super::req::grant_request_reads(&mut query, filter, &request_reads, &filter_scope);
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
@@ -433,6 +459,7 @@ pub async fn handle_count(
                 &filter_scope,
             );
             super::req::grant_member_lists(&mut query, filter, &member_list_grants, &filter_scope);
+            super::req::grant_request_reads(&mut query, filter, &request_reads, &filter_scope);
             // The readable list is the query's own: moved in (a copy only when
             // the scope was borrowed, once), after the grants were narrowed
             // from it by reference.

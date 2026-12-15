@@ -793,6 +793,53 @@ async fn an_addressed_history_timeout_closes_as_live_unavailable() {
     assert_eq!(reasons, vec!["statement_cancelled".to_owned()]);
 }
 
+/// A REQ for membership requests and decisions (kinds 9000 and 9023) resolves
+/// what its reader may read of them on the writer, which has no statement
+/// timeout, so that read must not name `events`: with the table held, the
+/// replica page is cancelled by its deadline and the REQ closes, instead of
+/// waiting on the lock for good.
+///
+/// Mutation: read the reader's own requests from `events` again in
+/// `REQUEST_READ_CHANNELS_SQL` → the REQ waits behind the lock and the bound
+/// is exceeded (RED).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres and Redis"]
+async fn a_request_kind_req_does_not_wait_on_an_events_lock() {
+    use sqlx::Connection as _;
+    use std::str::FromStr as _;
+    let options = sqlx::postgres::PgConnectOptions::from_str(&crate::test_support::database_url())
+        .expect("url")
+        .options([("statement_timeout", "300")]);
+    let reader = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options)
+        .await
+        .expect("reader");
+    let f = relay_with_reader_pool(reader).await;
+    let bob = Keys::generate();
+    let mut reader = Reader::connect(&f, &bob, None);
+    f.state.db.fence().force_open_for_tests(chrono::Utc::now());
+
+    let mut locker = sqlx::PgConnection::connect(&crate::test_support::database_url())
+        .await
+        .expect("locker");
+    sqlx::query("BEGIN").execute(&mut locker).await.unwrap();
+    sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut locker)
+        .await
+        .expect("lock events");
+    let answered = tokio::time::timeout(
+        Duration::from_secs(8),
+        reader.req(&f, "r", vec![json!({"kinds": [9000, 9023]})]),
+    )
+    .await;
+    sqlx::query("ROLLBACK").execute(&mut locker).await.unwrap();
+    let frames = answered.expect("the REQ answered while events was locked");
+    assert!(
+        matches!(frames.as_slice(), [Frame::Closed { .. }]),
+        "{frames:?}"
+    );
+}
+
 /// A live mention frame that finds the send buffer full closes only that
 /// mention subscription: once the client drains, it gets `CLOSED` with the
 /// interrupted reason, nothing more arrives for it, its topic is released, and

@@ -91,6 +91,8 @@ mod membership_notice_postgres_tests;
 #[cfg(test)]
 mod membership_request_postgres_tests;
 #[cfg(test)]
+mod membership_request_read_postgres_tests;
+#[cfg(test)]
 mod mentionable_groups_postgres_tests;
 /// Community moderation authorization seam (capability helper).
 pub mod moderation_authz;

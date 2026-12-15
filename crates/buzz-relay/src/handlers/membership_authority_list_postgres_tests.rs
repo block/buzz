@@ -1647,7 +1647,7 @@ async fn deleting_the_channel_stops_serving_the_authority_list() {
 
 /// What a live connection was sent since the last read: each frame's verb and,
 /// for an EVENT, its id.
-async fn live_frames(
+pub(super) async fn live_frames(
     frames: &mut tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
 ) -> Vec<(String, String)> {
     // The list is fanned out before the call that published it returns, but
