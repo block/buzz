@@ -49,6 +49,8 @@ mod governance_postgres_tests;
 #[cfg(test)]
 mod group_gates_postgres_tests;
 #[cfg(test)]
+mod group_mentions_postgres_tests;
+#[cfg(test)]
 pub(crate) mod group_state_postgres_tests;
 /// Rules for groups (`channel_type = group`).
 pub(crate) mod groups;

@@ -4117,6 +4117,11 @@ async fn ingest_event_in_mode(
         validate_link_preview_tags(&event, &tenant_media_base)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
+    // A message's, edit's or forum post's `g` tags mention groups (NOSTR.md,
+    // Mentionable groups). Other kinds keep `g` for other uses.
+    if channel_id.is_some() {
+        super::groups::check_group_mentions(state, tenant.community(), &event).await?;
+    }
 
     let migration_media = if migration_write {
         Some(super::media_access::authorize_media_references(tenant, state, &event).await?)

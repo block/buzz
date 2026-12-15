@@ -539,6 +539,21 @@ relay`) and publishes no group as mentionable; handles, and turning
 written, so a group's snapshot written before the switch changed keeps its
 old flag until the group's next edit.
 
+While group mentions are on, a message (kind:9 and kind:40002), an edit
+(kind:40003), a forum post (kind:45001) or a forum comment (kind:45003) in a
+channel may carry up to 32 distinct `["g", "<group id>"]` tags, each naming
+a mentionable, unarchived group of the same community by its id in
+canonical lowercase hyphenated form; like a `p` mention, this does not
+depend on a channel-scoped token's channels. Anything else is refused
+before the event is stored with
+`invalid: g tag must name a mentionable group in this community`, the same
+reason whether the group is missing, private, archived, not mentionable
+or in another community; more than 32 groups is refused
+with `invalid: at most 32 groups may be mentioned in one event`. While
+group mentions are off, and on every other kind, the relay leaves `g` tags
+alone: they mention nobody. Global kinds keep `g` for other uses, such as
+a NIP-52 geohash.
+
 ### Community maintainers
 
 A community member has one role (`owner`, `admin` or `member`) and any number
