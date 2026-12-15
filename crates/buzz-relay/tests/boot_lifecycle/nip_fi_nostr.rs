@@ -5,7 +5,7 @@ use std::time::Duration;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use tokio::net::TcpStream;
@@ -20,13 +20,27 @@ use super::{
     RelayProcess, VALID_RELAY_PRIVATE_KEY,
 };
 
+#[path = "nip_fi_nostr_management.rs"]
+mod management;
+
 const A: &str = "alpha.example.org";
 const B: &str = "beta.example.org";
 const CLOSED: &str = "closed.example.org";
 const DISABLED: &str = "disabled.example.org";
+const OPERATOR: &str = "operator.example.org";
 const TIMEOUT: Duration = Duration::from_secs(5);
 const EVIDENCE_HEADER: &str = "nostr-federated-identity";
 const ASSERTION_KIND: u16 = 27236;
+const OPERATOR_PATH: &str = "/operator/communities/nip-fi-allowlist";
+const COMMUNITY_PATH: &str = "/api/nip-fi/allowlist";
+const ADD: u16 = 9037;
+const REMOVE: u16 = 9038;
+const VIRTUAL_ONLY: &[(&str, &str)] = &[
+    ("BUZZ_NIP_FI_MODE", "enforce"),
+    ("BUZZ_NIP_FI_COMMUNITY_SOURCE", "database"),
+    ("BUZZ_NIP_FI_ISSUERS", "[]"),
+    ("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS", "600"),
+];
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -51,18 +65,21 @@ struct Relay {
     _process: RelayProcess,
     addr: String,
     http: reqwest::Client,
+    operator: Keys,
 }
 
 impl Relay {
-    fn start(policy: Option<Value>) -> Self {
+    fn start(extra: &[(&str, &str)]) -> Self {
         let database_url = std::env::var("DATABASE_URL").expect("isolated test database");
         let redis_url = std::env::var("REDIS_URL").expect("test Redis URL");
         let health_port = reserve_closed_port();
         let health = health_port.to_string();
         let metrics = reserve_closed_port().to_string();
         let addr = format!("127.0.0.1:{}", reserve_closed_port());
-        let policy = policy.map(|value| value.to_string());
-        let mut env = vec![
+        let operator = Keys::generate();
+        let operator_key = operator.public_key().to_hex();
+        let operator_origin = format!("http://{OPERATOR}");
+        let mut env: Vec<(&str, &str)> = vec![
             ("BUZZ_RELAY_PRIVATE_KEY", VALID_RELAY_PRIVATE_KEY),
             ("BUZZ_BIND_ADDR", &addr),
             ("BUZZ_HEALTH_PORT", &health),
@@ -70,12 +87,12 @@ impl Relay {
             ("DATABASE_URL", &database_url),
             ("REDIS_URL", &redis_url),
             ("RELAY_URL", "ws://relay.example.org"),
+            ("RELAY_OPERATOR_API_ORIGIN", &operator_origin),
+            ("RELAY_OPERATOR_PUBKEYS", &operator_key),
             ("BUZZ_MULTI_COMMUNITY_RELAY", "true"),
             ("BUZZ_GIT_CONFORMANCE_PROBE", "false"),
         ];
-        if let Some(policy) = &policy {
-            env.push(("BUZZ_NIP_FI_NOSTR_POLICY", policy));
-        }
+        env.extend_from_slice(extra);
         let mut process = RelayProcess::spawn(&env);
         let readiness = wait_for_readiness(&mut process, health_port);
         if !readiness.starts_with("HTTP/1.1 200") {
@@ -92,6 +109,7 @@ impl Relay {
         Self {
             _process: process,
             addr,
+            operator,
             http: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(TIMEOUT)
@@ -108,27 +126,134 @@ impl Relay {
         path: &str,
         body: String,
     ) -> (StatusCode, String) {
-        let proof = EventBuilder::new(Kind::HttpAuth, "")
-            .tags([
-                tag(["u", &format!("http://{host}{path}")]),
-                tag(["method", "POST"]),
-                tag(["payload", &hex::encode(Sha256::digest(&body))]),
-                tag(["nonce", &uuid::Uuid::new_v4().to_string()]),
-            ])
-            .sign_with_keys(keys)
-            .unwrap();
+        self.http_request(Method::POST, host, keys, evidence, path, Some(body))
+            .await
+    }
+
+    async fn http_request(
+        &self,
+        method: Method,
+        host: &str,
+        keys: &Keys,
+        evidence: &[String],
+        path: &str,
+        body: Option<String>,
+    ) -> (StatusCode, String) {
+        let proof = EventBuilder::new(Kind::HttpAuth, "").tags([
+            tag(["u", &format!("http://{host}{path}")]),
+            tag(["method", method.as_str()]),
+            tag(["nonce", &uuid::Uuid::new_v4().to_string()]),
+        ]);
+        let payload = body
+            .as_ref()
+            .map(|body| tag(["payload", &hex::encode(Sha256::digest(body))]));
+        let proof = proof.tags(payload).sign_with_keys(keys).unwrap();
         let proof = STANDARD.encode(serde_json::to_vec(&proof).unwrap());
         let mut request = self
             .http
-            .post(format!("http://{}{path}", self.addr))
+            .request(method, format!("http://{}{path}", self.addr))
             .header("host", host)
-            .header("authorization", format!("Nostr {proof}"))
-            .header("content-type", "application/json");
+            .header("authorization", format!("Nostr {proof}"));
         for value in evidence {
             request = request.header(EVIDENCE_HEADER, value);
         }
-        let response = request.body(body).send().await.expect("HTTP response");
+        if let Some(body) = body {
+            request = request
+                .header("content-type", "application/json")
+                .body(body);
+        }
+        let response = request.send().await.expect("HTTP response");
         (response.status(), response.text().await.unwrap())
+    }
+
+    async fn toggle(
+        &self,
+        community: &Community,
+        actor: &Keys,
+        enabled: bool,
+    ) -> (StatusCode, String) {
+        self.http_post(
+            OPERATOR,
+            actor,
+            &[],
+            OPERATOR_PATH,
+            json!({
+                "community_id": community.id.as_uuid(),
+                "expected_host": community.host,
+                "enabled": enabled,
+            })
+            .to_string(),
+        )
+        .await
+    }
+
+    async fn set_enabled(&self, community: &Community, enabled: bool) {
+        let (status, body) = self.toggle(community, &self.operator, enabled).await;
+        assert_eq!(status, StatusCode::OK, "toggle {}: {body}", community.host);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({
+                "community_id": community.id.as_uuid(),
+                "expected_host": community.host,
+                "enabled": enabled,
+            })
+        );
+    }
+
+    async fn edit(&self, host: &str, actor: &Keys, event: &Event) -> (StatusCode, String) {
+        self.http_post(
+            host,
+            actor,
+            &[],
+            COMMUNITY_PATH,
+            serde_json::to_string(event).unwrap(),
+        )
+        .await
+    }
+
+    async fn edit_key(&self, community: &Community, operation: u16, key: &Keys) {
+        let event = edit_event(community.host, &community.owner, operation, key);
+        self.assert_edit_applied(community, &event).await;
+    }
+
+    async fn assert_edit_applied(&self, community: &Community, event: &Event) {
+        let (status, body) = self.edit(community.host, &community.owner, event).await;
+        assert_eq!(status, StatusCode::OK, "edit {}: {body}", community.host);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["accepted"],
+            true,
+            "{body}"
+        );
+    }
+
+    async fn read_entries(&self, host: &str, actor: &Keys) -> (StatusCode, String) {
+        self.http_request(Method::GET, host, actor, &[], COMMUNITY_PATH, None)
+            .await
+    }
+
+    async fn assert_entries(&self, community: &Community, keys: &[&Keys]) {
+        let (status, body) = self.read_entries(community.host, &community.owner).await;
+        assert_eq!(status, StatusCode::OK, "list {}: {body}", community.host);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["enabled"], true, "{body}");
+        let mut actual: Vec<String> = serde_json::from_value(body["keys"].clone()).unwrap();
+        actual.sort_unstable();
+        let mut expected: Vec<_> = keys.iter().map(|key| key.public_key().to_hex()).collect();
+        expected.sort_unstable();
+        assert_eq!(actual, expected, "list {}", community.host);
+    }
+
+    async fn assert_missing_evidence(&self, host: &str, keys: &Keys) {
+        let (status, body) = self.query(host, keys, &[]).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::UNAUTHORIZED, "authentication required\n"),
+            "ordinary HTTP at {host}",
+        );
+        match self.ws_auth(host, keys, &[]).await {
+            Err(status) => assert_eq!(status, StatusCode::UNAUTHORIZED),
+            Ok((_, auth)) => panic!("ordinary WS at {host} upgraded: {auth}"),
+        }
     }
 
     async fn ws_auth(
@@ -294,24 +419,69 @@ fn delegation(owner: &Keys, agent: &Keys, conditions: &str) -> Tag {
     buzz_sdk::nip_oa::parse_auth_tag(&auth).unwrap()
 }
 
-async fn seed(host: &str, members_only: bool) {
-    use sqlx::Connection as _;
+fn edit_event(host: &str, actor: &Keys, kind: u16, target: &Keys) -> Event {
+    edit_event_at(host, actor, kind, target, Timestamp::now())
+}
 
+fn edit_event_at(
+    host: &str,
+    actor: &Keys,
+    kind: u16,
+    target: &Keys,
+    created_at: Timestamp,
+) -> Event {
+    EventBuilder::new(Kind::Custom(kind), "")
+        .custom_created_at(created_at)
+        .tags([
+            Tag::public_key(target.public_key()),
+            tag(["aud", &format!("https://{host}")]),
+        ])
+        .sign_with_keys(actor)
+        .unwrap()
+}
+
+fn self_evidence(keys: &Keys, host: &str) -> [String; 1] {
+    let now = Timestamp::now().as_secs();
+    [carrier(&assertion(keys, host, now, now + 120, None))]
+}
+
+struct Community {
+    host: &'static str,
+    id: buzz_core::CommunityId,
+    owner: Keys,
+}
+
+async fn seed(host: &'static str, members_only: bool) -> Community {
     let database_url = std::env::var("DATABASE_URL").expect("isolated test database");
-    let mut db = sqlx::PgConnection::connect(&database_url).await.unwrap();
-    sqlx::query("INSERT INTO communities (id, host, require_relay_membership) VALUES ($1, $2, $3)")
-        .bind(uuid::Uuid::new_v4())
-        .bind(host)
-        .bind(members_only)
-        .execute(&mut db)
+    let db = buzz_db::Db::from_pool(sqlx::PgPool::connect(&database_url).await.unwrap());
+    let owner = Keys::generate();
+    let relay_keys = Keys::parse(VALID_RELAY_PRIVATE_KEY).unwrap();
+    let result = db
+        .create_community_with_owner_and_nip_fi_policy(
+            buzz_db::Scope::Fleet,
+            host,
+            &owner.public_key().to_hex(),
+            &[],
+            false,
+            members_only,
+            &relay_keys,
+        )
         .await
         .unwrap();
+    let buzz_db::CreateCommunityWithOwnerResult::Created(community) = result.outcome else {
+        panic!("fixture could not provision {host}");
+    };
+    Community {
+        host,
+        id: community.id,
+        owner,
+    }
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL and Redis"]
 async fn default_off_preserves_ordinary_nostr_admission() {
-    let relay = Relay::start(None);
+    let relay = Relay::start(&[]);
     seed(A, false).await;
     let client = Keys::generate();
     relay.assert_admitted(A, &client, &[]).await;
@@ -320,14 +490,14 @@ async fn default_off_preserves_ordinary_nostr_admission() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL and Redis"]
 async fn default_off_rejects_a_valid_virtual_carrier() {
-    let relay = Relay::start(None);
+    let relay = Relay::start(&[]);
     seed(A, false).await;
     let client = Keys::generate();
     let now = Timestamp::now().as_secs();
     let evidence = carrier(&assertion(&client, A, now, now + 120, None));
     relay
         .assert_denied(
-            "valid assertion with policy unset",
+            "valid assertion with feature disabled by default",
             A,
             &client,
             &[evidence],
@@ -341,19 +511,14 @@ async fn default_off_rejects_a_valid_virtual_carrier() {
 #[ignore = "requires PostgreSQL and Redis"]
 async fn virtual_client_trust_is_host_bound_and_does_not_add_membership() {
     let client = Keys::generate();
-    let client_hex = client.public_key().to_hex();
-    let relay = Relay::start(Some(json!({
-        "version": 1,
-        "communities": {
-            format!("https://{A}"): [&client_hex],
-            format!("https://{B}"): [&client_hex],
-            format!("https://{CLOSED}"): [&client_hex],
-        },
-    })));
+    let relay = Relay::start(&[]);
     // The hosts come into existence after startup, exercising runtime resolution.
-    for (host, closed) in [(A, false), (B, false), (CLOSED, true), (DISABLED, false)] {
-        seed(host, closed).await;
+    for (host, closed) in [(A, false), (B, false), (CLOSED, true)] {
+        let community = seed(host, closed).await;
+        relay.set_enabled(&community, true).await;
+        relay.edit_key(&community, ADD, &client).await;
     }
+    seed(DISABLED, false).await;
 
     let now = Timestamp::now().as_secs();
     let for_host = |host| carrier(&assertion(&client, host, now, now + 120, None));
@@ -402,16 +567,14 @@ async fn virtual_delegation_preserves_agent_authorship_and_requires_owner_trust(
     let untrusted_owner = Keys::generate();
     let agent = Keys::generate();
     let listed_agent = Keys::generate();
-    let listed_agent_hex = listed_agent.public_key().to_hex();
-    let relay = Relay::start(Some(json!({
-        "version": 1,
-        "communities": {
-            format!("https://{A}"): [owner.public_key().to_hex(), &listed_agent_hex],
-            format!("https://{B}"): [untrusted_owner.public_key().to_hex(), &listed_agent_hex],
-        },
-    })));
-    seed(A, false).await;
-    seed(B, false).await;
+    let relay = Relay::start(&[]);
+    let a = seed(A, false).await;
+    let b = seed(B, false).await;
+    for (community, trusted_owner) in [(&a, &owner), (&b, &untrusted_owner)] {
+        relay.set_enabled(community, true).await;
+        relay.edit_key(community, ADD, trusted_owner).await;
+        relay.edit_key(community, ADD, &listed_agent).await;
+    }
 
     let now = Timestamp::now().as_secs();
     let conditions = format!("kind={ASSERTION_KIND}&created_at<{}", now + 120);
@@ -530,11 +693,10 @@ async fn virtual_delegation_preserves_agent_authorship_and_requires_owner_trust(
 #[ignore = "requires PostgreSQL and Redis"]
 async fn invalid_virtual_evidence_does_not_fall_back_to_ordinary_nostr_auth() {
     let client = Keys::generate();
-    let relay = Relay::start(Some(json!({
-        "version": 1,
-        "communities": {format!("https://{A}"): [client.public_key().to_hex()]},
-    })));
-    seed(A, false).await;
+    let relay = Relay::start(&[]);
+    let community = seed(A, false).await;
+    relay.set_enabled(&community, true).await;
+    relay.edit_key(&community, ADD, &client).await;
 
     let now = Timestamp::now().as_secs();
     let event = assertion(&client, A, now, now + 120, None);

@@ -1,0 +1,473 @@
+//! Public allowlist management and its effect on ordinary connections.
+
+use super::*;
+
+fn assert_error(response: (StatusCode, String), status: StatusCode, reason: &str) {
+    let (actual, body) = response;
+    assert_eq!(actual, status, "expected {reason}: {body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"],
+        reason
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn virtual_only_enforcement_bootstraps_through_community_management() {
+    let relay = Relay::start(VIRTUAL_ONLY);
+    let community = seed(A, false).await;
+    let client = Keys::generate();
+    relay.set_enabled(&community, true).await;
+    relay.assert_entries(&community, &[]).await;
+
+    let command = edit_event(A, &community.owner, ADD, &client);
+    let unbound_proof = EventBuilder::new(Kind::HttpAuth, "")
+        .tags([
+            tag(["u", &format!("http://{A}{COMMUNITY_PATH}")]),
+            tag(["method", "POST"]),
+        ])
+        .sign_with_keys(&community.owner)
+        .unwrap();
+    let encoded = STANDARD.encode(serde_json::to_vec(&unbound_proof).unwrap());
+    let response = relay
+        .http
+        .post(format!("http://{}{COMMUNITY_PATH}", relay.addr))
+        .header("host", A)
+        .header("authorization", format!("Nostr {encoded}"))
+        .json(&command)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(response
+        .text()
+        .await
+        .unwrap()
+        .contains("missing payload tag"));
+    relay.assert_entries(&community, &[]).await;
+
+    let (status, body) = relay
+        .http_post(
+            A,
+            &community.owner,
+            &[],
+            "/events",
+            serde_json::to_string(&command).unwrap(),
+        )
+        .await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::UNAUTHORIZED, "authentication required\n")
+    );
+    relay.assert_edit_applied(&community, &command).await;
+    relay.assert_entries(&community, &[&client]).await;
+    relay.assert_missing_evidence(A, &community.owner).await;
+    relay.assert_missing_evidence(A, &client).await;
+    relay
+        .assert_admitted(A, &client, &self_evidence(&client, A))
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn operator_switch_and_community_entries_require_separate_authority() {
+    let relay = Relay::start(&[]);
+    let a = seed(A, false).await;
+    let b = seed(B, false).await;
+    let client = Keys::generate();
+
+    let (status, body) = relay.toggle(&a, &a.owner, true).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "community owner toggled: {body}"
+    );
+    let (status, body) = relay
+        .http_post(
+            OPERATOR,
+            &relay.operator,
+            &[],
+            OPERATOR_PATH,
+            json!({
+                "community_id": a.id.as_uuid(), "expected_host": A, "enabled": true,
+                "keys": [client.public_key().to_hex()],
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "operator submitted entries: {body}"
+    );
+
+    let read_path = format!(
+        "{OPERATOR_PATH}?community_id={}&expected_host={A}",
+        a.id.as_uuid()
+    );
+    let (status, body) = relay
+        .http_request(
+            Method::GET,
+            OPERATOR,
+            &relay.operator,
+            &[],
+            &read_path,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "operator switch readback: {body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["enabled"],
+        false,
+        "{body}"
+    );
+
+    let disabled_edit = edit_event(A, &a.owner, ADD, &client);
+    assert_error(
+        relay.edit(A, &a.owner, &disabled_edit).await,
+        StatusCode::FORBIDDEN,
+        "allowlist_disabled",
+    );
+
+    relay.set_enabled(&a, true).await;
+    relay.set_enabled(&b, true).await;
+    relay.assert_entries(&a, &[]).await;
+    let evidence = self_evidence(&client, A);
+    relay
+        .assert_denied(
+            "enabled but unlisted",
+            A,
+            &client,
+            &evidence,
+            Refusal::Evidence,
+        )
+        .await;
+
+    for actor in [&relay.operator, &b.owner] {
+        let event = edit_event(A, actor, ADD, &client);
+        assert_error(
+            relay.edit(A, actor, &event).await,
+            StatusCode::FORBIDDEN,
+            "authorization_denied",
+        );
+        assert_error(
+            relay.read_entries(A, actor).await,
+            StatusCode::FORBIDDEN,
+            "authorization_denied",
+        );
+    }
+
+    let wrong_audience = edit_event(B, &a.owner, ADD, &client);
+    assert_error(
+        relay.edit(A, &a.owner, &wrong_audience).await,
+        StatusCode::BAD_REQUEST,
+        "invalid_event",
+    );
+    let mismatched_proof = edit_event(A, &b.owner, ADD, &client);
+    assert_error(
+        relay.edit(A, &a.owner, &mismatched_proof).await,
+        StatusCode::FORBIDDEN,
+        "authorization_denied",
+    );
+    relay.assert_entries(&a, &[]).await;
+
+    relay.edit_key(&a, ADD, &client).await;
+    relay.assert_entries(&a, &[&client]).await;
+    relay.assert_entries(&b, &[]).await;
+    relay.assert_admitted(A, &client, &evidence).await;
+    relay
+        .assert_denied(
+            "listed in another community",
+            B,
+            &client,
+            &self_evidence(&client, B),
+            Refusal::Evidence,
+        )
+        .await;
+}
+
+async fn assert_read_served(socket: &mut Socket) {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    send(socket, json!(["REQ", &id, {"kinds": [0], "limit": 1}])).await;
+    let frame = ws_frame(socket, |frame| frame[1] == id && frame[0] != "EVENT").await;
+    assert_eq!(frame, json!(["EOSE", id]));
+}
+
+async fn assert_old_session_fenced(socket: &mut Socket) {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let request = Message::text(json!(["REQ", &id, {"kinds": [0], "limit": 1}]).to_string());
+    // The server may already be closing after the committed trust change.
+    // The receive loop checks for a refusal, and fails on any data or EOSE.
+    let _ = tokio::time::timeout(TIMEOUT, socket.send(request))
+        .await
+        .expect("REQ send deadline");
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if (frame[0] == "NOTICE" && frame[1] == DENIED_NOTICE)
+                        || (frame[0] == "CLOSED" && frame[1] == id && frame[2] == DENIED_NOTICE)
+                    {
+                        return;
+                    }
+                    assert!(
+                        !matches!(frame[0].as_str(), Some("EVENT" | "EOSE")) || frame[1] != id,
+                        "old session still served a new REQ: {frame}",
+                    );
+                }
+                Some(Ok(Message::Close(Some(frame)))) if frame.code == CloseCode::Policy => return,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                other => panic!("expected old session refusal or policy close: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("old session refusal deadline");
+}
+
+// FI-TRACE-VIRTUAL-LIVE-TRUST
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn disable_and_remove_fence_live_sessions_without_revoking_other_communities() {
+    let relay = Relay::start(&[]);
+    let peer = Relay::start(&[]);
+    let a = seed(A, false).await;
+    let b = seed(B, false).await;
+    let client = Keys::generate();
+    let agent = Keys::generate();
+    relay.set_enabled(&a, true).await;
+    relay.set_enabled(&b, true).await;
+    let first_add = edit_event_at(
+        A,
+        &a.owner,
+        ADD,
+        &client,
+        Timestamp::from_secs(Timestamp::now().as_secs() - 1),
+    );
+    relay.assert_edit_applied(&a, &first_add).await;
+    relay.edit_key(&b, ADD, &client).await;
+
+    let evidence = self_evidence(&client, A);
+    let agent_evidence = agent_evidence(&agent, &client);
+    let mut before_disable = relay.assert_admitted(A, &client, &evidence).await;
+    let mut agent_before_disable = peer.assert_admitted(A, &agent, &agent_evidence).await;
+    let mut neighbor = peer
+        .assert_admitted(B, &client, &self_evidence(&client, B))
+        .await;
+    assert_read_served(&mut before_disable).await;
+
+    relay.set_enabled(&a, false).await;
+    peer.assert_denied(
+        "disabled after admission",
+        A,
+        &client,
+        &evidence,
+        Refusal::Evidence,
+    )
+    .await;
+    assert_old_session_fenced(&mut agent_before_disable).await;
+    relay.set_enabled(&a, true).await;
+    relay.assert_entries(&a, &[&client]).await;
+    let mut before_remove = peer.assert_admitted(A, &client, &evidence).await;
+    let mut agent_before_remove = peer.assert_admitted(A, &agent, &agent_evidence).await;
+    assert_old_session_fenced(&mut before_disable).await;
+    assert_read_served(&mut before_remove).await;
+
+    relay.edit_key(&a, REMOVE, &client).await;
+    assert_error(
+        relay.edit(A, &a.owner, &first_add).await,
+        StatusCode::CONFLICT,
+        "event_replayed",
+    );
+    relay.assert_entries(&a, &[]).await;
+    peer.assert_denied(
+        "removed after admission",
+        A,
+        &client,
+        &evidence,
+        Refusal::Evidence,
+    )
+    .await;
+    peer.assert_denied(
+        "delegating owner removed",
+        A,
+        &agent,
+        &agent_evidence,
+        Refusal::Evidence,
+    )
+    .await;
+    relay.edit_key(&a, ADD, &client).await;
+    let mut regranted = peer.assert_admitted(A, &client, &evidence).await;
+    let mut agent_regranted = peer.assert_admitted(A, &agent, &agent_evidence).await;
+    assert_old_session_fenced(&mut before_remove).await;
+    assert_old_session_fenced(&mut agent_before_remove).await;
+    assert_read_served(&mut regranted).await;
+    assert_read_served(&mut agent_regranted).await;
+    assert_read_served(&mut neighbor).await;
+}
+
+fn agent_evidence(agent: &Keys, owner: &Keys) -> [String; 1] {
+    let now = Timestamp::now().as_secs();
+    let scope = format!("kind={ASSERTION_KIND}&created_at<{}", now + 120);
+    [carrier(&assertion(
+        agent,
+        A,
+        now,
+        now + 120,
+        Some(delegation(owner, agent, &scope)),
+    ))]
+}
+
+async fn publish(relay: &Relay, author: &Keys, evidence: &[String], event: &Event) {
+    let (status, body) = relay
+        .http_post(
+            A,
+            author,
+            evidence,
+            "/events",
+            serde_json::to_string(event).unwrap(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "publish kind {}: {body}",
+        event.kind.as_u16()
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["accepted"],
+        true,
+        "{body}"
+    );
+}
+
+async fn schedule(
+    relay: &Relay,
+    author: &Keys,
+    evidence: &[String],
+    channel: &str,
+    due: u64,
+    text: &str,
+) -> (String, Event) {
+    let message = EventBuilder::new(Kind::Custom(9), text)
+        .tag(tag(["h", channel]))
+        .custom_created_at(Timestamp::from_secs(due))
+        .sign_with_keys(author)
+        .unwrap();
+    let schedule_id = uuid::Uuid::new_v4().simple().to_string();
+    let instruction = EventBuilder::new(
+        Kind::Custom(30360),
+        serde_json::to_string(&message).unwrap(),
+    )
+    .tags([
+        tag(["d", &schedule_id]),
+        tag(["not_before", &due.to_string()]),
+        tag(["generation", "1"]),
+    ])
+    .sign_with_keys(author)
+    .unwrap();
+    publish(relay, author, evidence, &instruction).await;
+    (schedule_id, message)
+}
+
+// FI-TRACE-VIRTUAL-DEFERRED-TRUST
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
+    let relay = Relay::start(&[
+        ("BUZZ_SCHEDULED_SENDS_ACCEPTING", "true"),
+        ("BUZZ_SCHEDULED_SENDS_ENABLED", "true"),
+    ]);
+    let community = seed(A, false).await;
+    let author = &community.owner;
+    let agent = Keys::generate();
+    relay.set_enabled(&community, true).await;
+    let first_add = edit_event_at(
+        A,
+        author,
+        ADD,
+        author,
+        Timestamp::from_secs(Timestamp::now().as_secs() - 1),
+    );
+    relay.assert_edit_applied(&community, &first_add).await;
+    let evidence = self_evidence(author, A);
+    let delegated = agent_evidence(&agent, author);
+
+    let channel_id = uuid::Uuid::new_v4();
+    let channel = channel_id.to_string();
+    let create = EventBuilder::new(Kind::Custom(9007), "")
+        .tags([tag(["h", &channel]), tag(["name", "schedule-test"])])
+        .sign_with_keys(author)
+        .unwrap();
+    publish(&relay, author, &evidence, &create).await;
+    let add_agent = buzz_sdk::build_add_member(channel_id, &agent.public_key().to_hex(), None)
+        .unwrap()
+        .sign_with_keys(author)
+        .unwrap();
+    publish(&relay, author, &evidence, &add_agent).await;
+
+    let due = Timestamp::now().as_secs() + 15;
+    let before_disable = schedule(&relay, author, &evidence, &channel, due, "before disable").await;
+    relay.set_enabled(&community, false).await;
+    relay.set_enabled(&community, true).await;
+    let before_remove = schedule(
+        &relay,
+        &agent,
+        &delegated,
+        &channel,
+        due,
+        "before owner removal",
+    )
+    .await;
+    relay.edit_key(&community, REMOVE, author).await;
+    relay.edit_key(&community, ADD, author).await;
+    let current = schedule(&relay, author, &evidence, &channel, due, "current grant").await;
+    assert!(
+        Timestamp::now().as_secs() < due,
+        "changes must commit before release is due"
+    );
+
+    let database_url = std::env::var("DATABASE_URL").unwrap();
+    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(35), async {
+        loop {
+            let mut terminal = true;
+            for ((schedule_id, _), signer, expected) in [
+                (&before_disable, author, ("cancelled", Some("disconnected"))),
+                (&before_remove, &agent, ("cancelled", Some("disconnected"))),
+                (&current, author, ("sent", None)),
+            ] {
+                let (state, reason): (String, Option<String>) = sqlx::query_as(
+                    "SELECT state, reason FROM scheduled_sends WHERE community_id = $1 AND author = $2 AND schedule_id = $3",
+                )
+                .bind(community.id.as_uuid())
+                .bind(signer.public_key().as_bytes().as_slice())
+                .bind(schedule_id)
+                .fetch_one(&pool)
+                .await
+                .expect("accepted schedule row");
+                if state == "pending" {
+                    terminal = false;
+                } else {
+                    assert_eq!((state.as_str(), reason.as_deref()), expected, "schedule {schedule_id}");
+                }
+            }
+            if terminal {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("worker must settle all three schedules");
+
+    let (status, body) = relay.http_post(A, author, &evidence, "/query", json!([{
+        "kinds": [9], "#h": [channel], "ids": [before_disable.1.id, before_remove.1.id, current.1.id],
+    }]).to_string()).await;
+    assert_eq!(status, StatusCode::OK, "scheduled messages query: {body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!([current.1])
+    );
+}
