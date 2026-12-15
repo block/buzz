@@ -430,7 +430,7 @@ async fn assert_scheduled_owner_grant(
 #[ignore = "requires PostgreSQL and Redis"]
 async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
     let relay = Relay::start(SCHEDULING);
-    queued_sends_follow_grant_changes(&relay, &relay).await;
+    queued_sends_follow_grant_changes(&relay, None).await;
 }
 
 // FI-TRACE-VIRTUAL-DEFERRED-TRUST, across pods: the accepting pod's release
@@ -440,7 +440,7 @@ async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
 async fn queued_messages_follow_grant_changes_committed_on_another_pod() {
     let relay = Relay::start(SCHEDULING);
     let manager = Relay::start(&[]);
-    queued_sends_follow_grant_changes(&relay, &manager).await;
+    queued_sends_follow_grant_changes(&relay, Some(manager)).await;
 }
 
 const SCHEDULING: &[(&str, &str)] = &[
@@ -450,7 +450,8 @@ const SCHEDULING: &[(&str, &str)] = &[
 
 /// `relay` accepts every send; `manager` commits every grant change. Default
 /// Off runs no grant sweep, so each retired send is cancelled by release alone.
-async fn queued_sends_follow_grant_changes(relay: &Relay, manager: &Relay) {
+async fn queued_sends_follow_grant_changes(relay: &Relay, peer: Option<Relay>) {
+    let manager = peer.as_ref().unwrap_or(relay);
     let community = seed(A, false).await;
     let author = &community.owner;
     let agent = Keys::generate();
@@ -501,6 +502,9 @@ async fn queued_sends_follow_grant_changes(relay: &Relay, manager: &Relay) {
     assert_ne!(initial_generation, reenabled_generation, "re-enabled grant");
     manager.edit_key(&community, REMOVE, author).await;
     manager.edit_key(&community, ADD, author).await;
+    // Even a pod with scheduling disabled can hold the release leader lock.
+    // Stop it before the due time so only the accepting pod can release.
+    drop(peer);
     // Only the owner delegation expires before release. Keep the new grant
     // and the channel permissions unchanged from acceptance through release.
     let delegation_deadline = due - 5;
