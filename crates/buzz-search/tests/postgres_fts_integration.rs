@@ -79,7 +79,7 @@ async fn profile_names(
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn profile_names_match_name_words_only() {
-    let (pool, schema) = setup().await;
+    let pool = setup().await;
     let c = mk_community(&pool, "profile-names.example").await;
     let other = mk_community(&pool, "profile-names-other.example").await;
 
@@ -174,7 +174,7 @@ async fn profile_names_match_name_words_only() {
         vec![emile, emilee]
     );
 
-    teardown(pool, &schema).await;
+    teardown(pool).await;
 }
 
 /// Stored kind:0 content is whatever the signer sent. Content that cannot
@@ -182,7 +182,7 @@ async fn profile_names_match_name_words_only() {
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn profile_names_survive_unparsable_content() {
-    let (pool, schema) = setup().await;
+    let pool = setup().await;
     let c = mk_community(&pool, "profile-names-unparsable.example").await;
 
     let plain = put_profile(&pool, c, r#"{"name":"Wes"}"#, 1_700_000_000).await;
@@ -223,7 +223,7 @@ async fn profile_names_survive_unparsable_content() {
         vec![bracketed]
     );
 
-    teardown(pool, &schema).await;
+    teardown(pool).await;
 }
 
 /// Insert a kind:30382 verified profile for `subject`, signed by `author`.
@@ -312,7 +312,7 @@ async fn people(
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn profile_names_match_verified_names() {
-    let (pool, schema) = setup().await;
+    let pool = setup().await;
     let c = mk_community(&pool, "profile-names-verified.example").await;
     let other = mk_community(&pool, "profile-names-verified-other.example").await;
     let relay = rand_bytes32();
@@ -493,14 +493,14 @@ async fn profile_names_match_verified_names() {
         Some(&ken_profile)
     );
 
-    teardown(pool, &schema).await;
+    teardown(pool).await;
 }
 
 /// Verified-name search reads `idx_nip_fi_profile_heads_names`.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn profile_names_use_verified_name_index() {
-    let (setup_pool, schema) = setup().await;
+    let setup_pool = setup().await;
     let c = mk_community(&setup_pool, "profile-names-verified-index.example").await;
     let relay = rand_bytes32();
     for i in 0..2_000 {
@@ -554,7 +554,7 @@ async fn profile_names_use_verified_name_index() {
         "verified-name search did not use its index"
     );
     pool.close().await;
-    teardown(setup_pool, &schema).await;
+    teardown(setup_pool).await;
 }
 
 /// Connect the way the relay does: [`buzz_db::search::test_pool_options`].
@@ -629,7 +629,7 @@ where
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn abandoned_search_cancels_its_statement() {
-    let (pool, schema) = setup().await;
+    let pool = setup().await;
     let c = mk_community(&pool, "abandoned-search.example").await;
     insert_event(
         &pool,
@@ -663,13 +663,13 @@ async fn abandoned_search_cancels_its_statement() {
         svc.search_profile_names(c, "proj", None, 1, 10)
     })
     .await;
-    teardown(pool, &schema).await;
+    teardown(pool).await;
 }
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn cancel_signals_only_the_named_backend() {
-    let (pool, schema) = setup().await;
+    let pool = setup().await;
     let mut victim = pool.acquire().await.expect("victim connection");
     let (pid, started_us): (i32, i64) = sqlx::query_as(
         "SELECT pid, (EXTRACT(EPOCH FROM backend_start) * 1000000)::bigint \
@@ -738,5 +738,5 @@ async fn cancel_signals_only_the_named_backend() {
         err.as_database_error().and_then(|e| e.code()).as_deref(),
         Some("57014")
     );
-    teardown(pool, &schema).await;
+    teardown(pool).await;
 }

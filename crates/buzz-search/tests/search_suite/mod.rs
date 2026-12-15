@@ -64,7 +64,7 @@ impl Fixture {
     /// Connect to the test database and build the backend's search service.
     /// For OpenSearch, that includes a new index of the test's own.
     pub async fn setup(backend: Backend) -> (PgPool, Fixture) {
-        let (pool, _schema) = setup().await;
+        let pool = setup().await;
         let fixture = match backend {
             Backend::Postgres => Fixture {
                 service: SearchService::new(buzz_db::SearchStore::from_pool(pool.clone())),
@@ -97,7 +97,7 @@ impl Fixture {
         if let Some((_, index)) = self.opensearch {
             index.delete().await.expect("delete test index");
         }
-        teardown(pool, "").await;
+        teardown(pool).await;
     }
 }
 
@@ -169,7 +169,7 @@ pub async fn test_index() -> SearchIndex {
 }
 
 pub const TEST_DB_URL: &str = "postgres://buzz:buzz_dev@localhost:5432/buzz"; // sadscan:disable np.postgres.1 -- local test-only credentials
-pub async fn setup() -> (PgPool, String) {
+pub async fn setup() -> PgPool {
     let url = std::env::var("BUZZ_TEST_DATABASE_URL").unwrap_or_else(|_| TEST_DB_URL.to_string());
     // The PostgreSQL lane supplies an isolated desired-state database. Outside
     // that lane use a dedicated database with the production migrations.
@@ -183,10 +183,10 @@ pub async fn setup() -> (PgPool, String) {
             .await
             .expect("apply production migrations");
     }
-    (pool, String::new())
+    pool
 }
 
-pub async fn teardown(pool: PgPool, _schema: &str) {
+pub async fn teardown(pool: PgPool) {
     pool.close().await;
     // The test runner owns database cleanup.
 }

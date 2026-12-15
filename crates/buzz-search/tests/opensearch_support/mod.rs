@@ -41,7 +41,7 @@ pub async fn sync_db() -> Db {
 /// A database layer as a relay without OpenSearch runs it: admission queues
 /// nothing.
 pub async fn unsynced_db() -> Db {
-    let (pool, _) = search_suite::setup().await;
+    let pool = search_suite::setup().await;
     pool.close().await;
     Db::new(&DbConfig {
         database_url: std::env::var("BUZZ_TEST_DATABASE_URL")
