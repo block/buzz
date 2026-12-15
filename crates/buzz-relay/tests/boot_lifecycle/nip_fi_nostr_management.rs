@@ -626,3 +626,194 @@ async fn queued_sends_follow_grant_changes(relay: &Relay, peer: Option<Relay>) {
         "refused enqueue must not persist schedule {expired_id}"
     );
 }
+
+fn wall_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    u64::try_from(since.unwrap().as_millis()).unwrap()
+}
+
+async fn sleep_until_ms(at: u64) {
+    tokio::time::sleep(Duration::from_millis(at.saturating_sub(wall_ms()))).await;
+}
+
+/// The relay's own `now`, read on this host, lies between `before` and
+/// `after`; a bracket inside `[T−1 s, T)` proves admission saw `now < T`, one
+/// inside `[T, T+1 s)` pins the first expired second.
+async fn bracketed_enqueue(
+    relay: &Relay,
+    agent: &Keys,
+    evidence: &[String],
+    instruction: &Event,
+) -> (u64, (StatusCode, String), u64) {
+    let before = wall_ms();
+    let body = serde_json::to_string(instruction).unwrap();
+    let response = relay.http_post(A, agent, evidence, "/events", body).await;
+    (before, response, wall_ms())
+}
+
+// FI-TRACE-VIRTUAL-DEFERRED-TRUST, at the NIP-OA deadline T itself: a
+// delegated enqueue whose admission reads `now` in `[T−1, T)` is accepted, a
+// new enqueue under the same delegation at `now >= T` is refused while a
+// fresh delegation is not, and the accepted send executes after T. The grant
+// and the agent's channel membership stay unchanged throughout.
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn a_delegated_send_accepted_just_before_its_deadline_executes_after_it() {
+    let relay = Relay::start(SCHEDULING);
+    let community = seed(A, false).await;
+    let owner = &community.owner;
+    let agent = Keys::generate();
+    relay.set_enabled(&community, true).await;
+    let first_add = edit_event_at(
+        A,
+        owner,
+        ADD,
+        owner,
+        Timestamp::from_secs(Timestamp::now().as_secs() - 1),
+    );
+    relay.assert_edit_applied(&community, &first_add).await;
+    let evidence = self_evidence(owner, A);
+    let channel_id = uuid::Uuid::new_v4();
+    let channel = channel_id.to_string();
+    let create = EventBuilder::new(Kind::Custom(9007), "")
+        .tags([tag(["h", &channel]), tag(["name", "deadline-test"])])
+        .sign_with_keys(owner)
+        .unwrap();
+    publish(&relay, owner, &evidence, &create).await;
+    let add_agent = buzz_sdk::build_add_member(channel_id, &agent.public_key().to_hex(), None)
+        .unwrap()
+        .sign_with_keys(owner)
+        .unwrap();
+    publish(&relay, owner, &evidence, &add_agent).await;
+
+    let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    // Everything that decides the send besides the deadline: the owner's
+    // grant generation and the agent's channel membership.
+    let unchanged = || {
+        let pool = pool.clone();
+        let (community, owner, agent) = (community.id, owner.public_key(), agent.public_key());
+        async move {
+            sqlx::query_as::<_, (Option<i64>, String, Option<chrono::DateTime<chrono::Utc>>)>(
+                "SELECT g.generation, m.role::text, m.removed_at
+                 FROM nip_fi_virtual_grants g, channel_members m
+                 WHERE g.community_id = $1 AND g.pubkey = $2
+                   AND m.community_id = $1 AND m.channel_id = $3 AND m.pubkey = $4",
+            )
+            .bind(community.as_uuid())
+            .bind(owner.as_bytes().as_slice())
+            .bind(channel_id)
+            .bind(agent.as_bytes().as_slice())
+            .fetch_one(&pool)
+            .await
+            .expect("grant and membership")
+        }
+    };
+    let decided_by = unchanged().await;
+    assert!(
+        decided_by.0.is_some() && decided_by.2.is_none(),
+        "{decided_by:?}"
+    );
+
+    let issued = Timestamp::now().as_secs();
+    let deadline = issued + 3;
+    let due = deadline + 5;
+    let short = agent_evidence_until(&agent, owner, issued, deadline);
+    let (accepted_id, accepted_message, accepted) =
+        schedule_instruction(&agent, &channel, due, "accepted at T-1");
+    sleep_until_ms((deadline - 1) * 1000 + 50).await;
+    let (before, response, after) = bracketed_enqueue(&relay, &agent, &short, &accepted).await;
+    println!("T={deadline} enqueue@T-1 before_ms={before} after_ms={after} response={response:?}");
+    assert!(
+        before >= (deadline - 1) * 1000 && after < deadline * 1000,
+        "the T-1 enqueue must start and end inside [T-1, T): {before}..{after}"
+    );
+    assert_eq!(response.0, StatusCode::OK, "enqueue at T-1: {}", response.1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&response.1).unwrap()["accepted"],
+        true,
+        "{}",
+        response.1
+    );
+    assert_scheduled_owner_grant(&pool, &community, &agent, &accepted_id).await;
+
+    sleep_until_ms(deadline * 1000).await;
+    let (refused_id, _, refused) = schedule_instruction(&agent, &channel, due, "refused at T");
+    let (before, response, after) = bracketed_enqueue(&relay, &agent, &short, &refused).await;
+    println!("T={deadline} enqueue@T before_ms={before} after_ms={after} response={response:?}");
+    assert!(
+        before >= deadline * 1000 && after < (deadline + 1) * 1000,
+        "the T enqueue must start and end inside [T, T+1): {before}..{after}"
+    );
+    assert_eq!(
+        (response.0, response.1.as_str()),
+        (StatusCode::FORBIDDEN, "evidence rejected\n"),
+        "an enqueue at T under the expired delegation"
+    );
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM scheduled_sends WHERE community_id = $1 AND schedule_id = $2",
+    )
+    .bind(community.id.as_uuid())
+    .bind(&refused_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0, "refused enqueue must not persist {refused_id}");
+    // Control: the same instruction at the same moment under a fresh
+    // delegation is accepted, so the refusal is the deadline's.
+    let now = Timestamp::now().as_secs();
+    let fresh = agent_evidence_until(&agent, owner, now, now + 120);
+    let (before, response, after) = bracketed_enqueue(&relay, &agent, &fresh, &refused).await;
+    println!("T={deadline} control@T before_ms={before} after_ms={after} response={response:?}");
+    assert_eq!(
+        response.0,
+        StatusCode::OK,
+        "fresh delegation at T: {}",
+        response.1
+    );
+
+    let (state, ended_at): (String, Option<i64>) =
+        tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                let row: (String, Option<i64>) = sqlx::query_as(
+                    "SELECT state, ended_at FROM scheduled_sends
+                     WHERE community_id = $1 AND author = $2 AND schedule_id = $3",
+                )
+                .bind(community.id.as_uuid())
+                .bind(agent.public_key().as_bytes().as_slice())
+                .bind(&accepted_id)
+                .fetch_one(&pool)
+                .await
+                .expect("accepted schedule row");
+                if row.0 != "pending" {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("release must settle the accepted send");
+    println!("T={deadline} due={due} release state={state} ended_at={ended_at:?}");
+    assert_eq!(state, "sent", "a send accepted at T-1 executes after T");
+    let ended_at = u64::try_from(ended_at.expect("sent timestamp")).unwrap();
+    assert!(
+        ended_at >= due && due > deadline,
+        "{ended_at} {due} {deadline}"
+    );
+    let (status, body) = relay
+        .http_post(
+            A,
+            owner,
+            &self_evidence(owner, A),
+            "/query",
+            json!([{"kinds": [9], "#h": [channel], "ids": [accepted_message.id]}]).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!([accepted_message])
+    );
+    assert_eq!(unchanged().await, decided_by, "grant or membership changed");
+}
