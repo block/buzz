@@ -16,9 +16,13 @@ application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 "max_rows":500,"max_intents":100,"eligible_kinds":[9,40002,45001,45003]}}
 ```
 
-Version 2 is the contract below. Version 1 (`/me/sidebar`) was never used by a
-released client and is gone; a client that finds another version shows no read
-state. Use the requesting origin plus this relative prefix. Discovery is a configured
+Version 2 is the contract below, and it stays 2: the relay adds to it and
+never changes or removes what it defines, so a client built for version 2
+keeps working against every later relay. The relay names each addition in
+NIP-11 `supported_extensions` (see [Compatibility](#compatibility)). Version 1
+(`/me/sidebar`) was never used by a released client and is gone; a client that
+finds a version other than 2 shows no read state. Use the requesting origin
+plus this relative prefix. Discovery is a configured
 capability, not a promise that the next request cannot fail. Unknown hosts and
 disabled deployments omit it, and a disabled deployment does not mount
 `/buzz/v1` at all. Absence means read state is unavailable, not that everything
@@ -162,6 +166,15 @@ A page examines at most 2,000 of the person's mentions. With `unread=true`, or
 when many of them cannot be shown (deleted, or in a channel the person left),
 a page can come back short, or empty, with a `next`: follow it. `next` is null
 only at the end of the feed.
+
+#### Channel-wide mentions (`buzz-v1-channel-mentions`)
+
+Listed in `supported_extensions` only when the relay records who a
+channel-wide message addressed (NIP-EM). Then `include_channel_mentions=true`
+on this feed returns recipient evidence instead: the same rows plus `at` and
+`mention_kind` (`direct` or `channel`; channel rows carry `audience`), with no
+unread state or mute. It cannot be combined with `unread=true`, and its cursors
+are not valid without it. See `docs/channel-mention-deployment.md`.
 
 ### Totals
 
@@ -587,9 +600,24 @@ time.
 ## Compatibility
 
 Clients must ignore unknown response fields and unknown row kinds. Requests
-are strict: unknown parameters and intent types are rejected, so send a new one
-only after the relay advertises a version that has it. The relay sends no new
-WebSocket frames.
+are strict: unknown parameters and intent types are rejected, so send a new
+one only when the relay lists its name in NIP-11 `supported_extensions`, and
+ignore names you do not know. A name is `buzz-v1-<name>` and is listed only
+where `buzz_v1` itself is served. A relay that lacks a name does not have the
+addition, so a client that does not know one keeps using version 2 as it is.
+The relay sends no new WebSocket frames. A frame added later gets a name in
+`supported_extensions` and its own section here, which defines how a
+connection opts in.
+
+The relay keeps `version` at 2 and keeps every version-2 request and response
+working. A new request parameter, intent type or WebSocket frame gets a name
+in `supported_extensions`, its section here, and code that serves it. A new
+response field or row kind needs no name, since clients ignore what they don't
+know. No addition changes what a version-2 request does. A change that cannot
+keep version 2 working is not made under this path: it needs a new base path,
+served alongside this one until clients that know only version 2 are gone.
+Phone builds stay installed for weeks, so a relay that blanked them for a new
+version would break read state for everyone who has not updated.
 
 Version 2 includes the intents `mark_read`, `mark_unread` with a
 `message_id`, and `carry_unread`.

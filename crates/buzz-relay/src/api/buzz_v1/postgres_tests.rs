@@ -570,10 +570,12 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
         .ensure_configured_community(Scope::Fleet, &host)
         .await
         .unwrap();
-    for enabled in [false, true] {
+    for (enabled, channel_mentions) in [(false, false), (false, true), (true, false), (true, true)]
+    {
         let mut state = (*fixture).clone();
         let config = Arc::make_mut(&mut state.config);
         config.buzz_v1_enabled = enabled;
+        config.channel_mentions_enabled = channel_mentions;
         config.buzz_v1_retention_seconds = 1234;
         let state = Arc::new(state);
         for known_host in [true, false] {
@@ -610,8 +612,29 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                     enabled && known_host,
                     "enabled={enabled} known_host={known_host} path={path}"
                 );
+                // A `buzz-v1-` extension names an addition to version 2, so it
+                // is listed only where `buzz_v1` is served, and channel
+                // evidence only with its own switch on as well.
+                let additions: Vec<&str> = doc["supported_extensions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|name| name.starts_with("buzz-v1-"))
+                    .collect();
+                let expected: &[&str] = if enabled && channel_mentions {
+                    &[super::CHANNEL_MENTIONS_EXTENSION]
+                } else {
+                    &[]
+                };
+                assert_eq!(
+                    additions, expected,
+                    "enabled={enabled} channel_mentions={channel_mentions} known_host={known_host} path={path}"
+                );
                 if enabled && known_host {
-                    // Exactly these fields: context and thread-cap limits are gone.
+                    // Exactly these fields: context and thread-cap limits are
+                    // gone. Additions to version 2 are named in
+                    // `supported_extensions`, not in this object.
                     assert_eq!(
                         doc["buzz_v1"],
                         json!({"version":2,"base_path":"/buzz/v1","retention_seconds":1234,

@@ -42,8 +42,8 @@ profiles, not the relay's authoritative recipient list.
 
 ## Opt-in recipient evidence API
 
-NIP-11 advertises `buzz_v1.channel_mentions: {"version": 1}` only with the
-fleet switch enabled. Clients request
+NIP-11 lists `buzz-v1-channel-mentions` in `supported_extensions`, beside the
+`buzz_v1` descriptor, only with the fleet switch enabled. Clients request
 `GET /buzz/v1/me/mentions?include_channel_mentions=true&limit=100`, authenticated
 with the existing NIP-98 contract. This opt-in response contains `rows` and
 `next`, without server unread counts, read floors, or mute state. Existing

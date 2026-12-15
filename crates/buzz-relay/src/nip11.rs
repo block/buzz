@@ -115,10 +115,8 @@ pub struct RelayInfo {
 /// Private read-state accessory contract and enforced client request limits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuzzV1Descriptor {
-    /// Opt-in recipient evidence, independent of server read and mute state.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel_mentions: Option<serde_json::Value>,
-    /// Accessory contract version, not a Nostr protocol number.
+    /// Accessory contract version, not a Nostr protocol number. Stays 2 as
+    /// additions are made; those are named in `supported_extensions`.
     pub version: u32,
     /// Relay-relative API prefix; callers retain the requesting origin.
     pub base_path: String,
@@ -568,18 +566,21 @@ pub(crate) async fn nip11_document(
         }
         if state.config.buzz_v1_enabled {
             use buzz_db::personal_read::{ELIGIBLE_KINDS, MAX_INTENTS};
+            // An addition to version 2 pushes its `buzz-v1-<name>` onto
+            // `supported_extensions` here (`docs/buzz-v1-activity.md`).
             info.buzz_v1 = Some(BuzzV1Descriptor {
-                channel_mentions: state
-                    .config
-                    .channel_mentions_enabled
-                    .then(|| serde_json::json!({"version":1})),
-                version: 2,
+                version: crate::api::buzz_v1::VERSION,
                 base_path: crate::api::buzz_v1::BASE_PATH.to_owned(),
                 retention_seconds: state.config.buzz_v1_retention_seconds,
                 max_rows: buzz_db::activity::MAX_LIMIT,
                 max_intents: MAX_INTENTS,
                 eligible_kinds: ELIGIBLE_KINDS,
             });
+            if state.config.channel_mentions_enabled {
+                info.supported_extensions
+                    .get_or_insert_default()
+                    .push(crate::api::buzz_v1::CHANNEL_MENTIONS_EXTENSION.to_string());
+            }
         }
         if state.config.membership_snapshot_enabled {
             info.membership_snapshot = Some(serde_json::json!({
