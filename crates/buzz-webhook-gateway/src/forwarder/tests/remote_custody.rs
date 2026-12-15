@@ -28,19 +28,29 @@ fn response(event: Event) -> Value {
 async fn sign(State(c): State<Custodian>, Json(request): Json<Value>) -> Json<Value> {
     assert_eq!(request["agent_pubkey"], c.keys.public_key().to_hex());
     c.signs.fetch_add(1, Ordering::SeqCst);
-    let post = &request["post"];
-    let mut event = EventBuilder::new(Kind::Custom(9), post["content"].as_str().unwrap())
+    let (field, kind) = match request.get("edit") {
+        Some(_) => ("edit", 40003),
+        None => ("post", 9),
+    };
+    let body = &request[field];
+    let mut event = EventBuilder::new(Kind::Custom(kind), body["content"].as_str().unwrap())
         .tags([
             Tag::parse(["h", request["channel_id"].as_str().unwrap()]).unwrap(),
-            Tag::parse(["nonce", post["operation_id"].as_str().unwrap()]).unwrap(),
+            Tag::parse(["nonce", body["operation_id"].as_str().unwrap()]).unwrap(),
         ])
         .custom_created_at(Timestamp::from_secs(
             request["created_at"].as_u64().unwrap(),
         ));
-    if let Some(data) = post["message_data_json"].as_str() {
+    if let Some(target) = body["target_event_id"].as_str() {
+        event = event.tag(Tag::parse(["e", target]).unwrap());
+    }
+    if let Some(data) = body["message_data_json"].as_str() {
         event = event.tag(Tag::parse([MESSAGE_DATA_TAG, data]).unwrap());
     }
-    Json(json!({"post":response(event.sign_with_keys(&c.keys).unwrap())}))
+    for pubkey in body["mention_pubkeys"].as_array().into_iter().flatten() {
+        event = event.tag(Tag::parse(["p", pubkey.as_str().unwrap()]).unwrap());
+    }
+    Json(json!({ field: response(event.sign_with_keys(&c.keys).unwrap()) }))
 }
 
 async fn auth(State(c): State<Custodian>, Json(request): Json<Value>) -> Json<Value> {
@@ -225,6 +235,82 @@ async fn custody_cannot_add_or_replace_card_data() {
                 if reason == "custody service returned an invalid response"
         ));
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn custody_signs_mentions_on_posts_but_not_edits() {
+    let keys = Keys::generate();
+    let author = keys.public_key();
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = requests.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let api = Router::new()
+        .route(
+            "/sign-message",
+            post(
+                move |state: State<Custodian>, Json(mut request): Json<Value>| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(request.clone());
+                        if request["channel_id"] == json!(Uuid::nil()) {
+                            request["post"]
+                                .as_object_mut()
+                                .unwrap()
+                                .remove("mention_pubkeys");
+                        }
+                        sign(state, Json(request)).await
+                    }
+                },
+            ),
+        )
+        .with_state(Custodian {
+            keys,
+            signs: Arc::new(AtomicUsize::new(0)),
+        });
+    let server = tokio::spawn(async { axum::serve(listener, api).await.unwrap() });
+    let remote = RemoteSigner::new(base, false).unwrap();
+    let person = Keys::generate().public_key();
+    let p_tags = |event: &Event| -> Vec<String> {
+        event
+            .tags
+            .iter()
+            .filter(|t| t.as_slice()[0] == "p")
+            .map(|t| t.as_slice()[1].clone())
+            .collect()
+    };
+    let post = ClaimedMessage {
+        mentions: vec![person],
+        ..claimed(1, Uuid::new_v4())
+    };
+    let signed = remote.sign_message(author, &post).await.unwrap();
+    assert_eq!(p_tags(&signed), [person.to_hex()]);
+
+    let edit = ClaimedMessage {
+        follow_up: Some(FollowUp {
+            action: GroupKeyAction::UpdateMessage,
+            root_event_id: "ab".repeat(32),
+        }),
+        ..post.clone()
+    };
+    let signed = remote.sign_message(author, &edit).await.unwrap();
+    assert_eq!(signed.kind, Kind::Custom(40003));
+    assert!(p_tags(&signed).is_empty());
+
+    let old_custodian = ClaimedMessage {
+        channel_id: Uuid::nil(),
+        ..post.clone()
+    };
+    let signed = remote.sign_message(author, &old_custodian).await.unwrap();
+    assert!(
+        p_tags(&signed).is_empty(),
+        "a custodian without p tags is still accepted"
+    );
+
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent[0]["post"]["mention_pubkeys"], json!([person.to_hex()]));
+    assert!(sent[1]["edit"].get("mention_pubkeys").is_none());
     server.abort();
 }
 

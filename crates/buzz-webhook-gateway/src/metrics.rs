@@ -205,10 +205,14 @@ pub fn record_intake(outcome: IntakeOutcome) {
 /// What became of the entries a delivery's `mentions_expr` produced.
 #[derive(Debug, Clone, Copy)]
 pub enum MentionOutcome {
-    /// Became a `p` tag.
+    /// Was stored to become a `p` tag. A message that is sent as an edit
+    /// drops its tags when it is signed.
     Tagged,
     /// Was neither a pubkey nor an `npub`.
     Invalid,
+    /// Was sent to a remote signer that signed no `p` tags. Counted per
+    /// signed event, so a resigned retry counts again.
+    DroppedBySigner,
 }
 
 /// Record `count` mention entries with one outcome.
@@ -219,6 +223,7 @@ pub fn record_mentions(outcome: MentionOutcome, count: usize) {
     let label = match outcome {
         MentionOutcome::Tagged => "tagged",
         MentionOutcome::Invalid => "invalid",
+        MentionOutcome::DroppedBySigner => "dropped_by_signer",
     };
     metrics::counter!("webhook_gateway_mentions_total", "outcome" => label)
         .increment(u64::try_from(count).unwrap_or(u64::MAX));
@@ -251,6 +256,7 @@ mod tests {
         record_fanout(FanoutResult::Fanned(2));
         record_fanout(FanoutResult::Retry);
         record_mentions(MentionOutcome::Invalid, 1);
+        record_mentions(MentionOutcome::DroppedBySigner, 1);
         let t0 = DateTime::<Utc>::UNIX_EPOCH;
         record_queue_age(
             QueueStage::Forward,
@@ -278,6 +284,7 @@ mod tests {
             "cause=\"store\"",
             "outcome=\"queued\"",
             "outcome=\"unauthorized\"",
+            "outcome=\"dropped_by_signer\"",
         ] {
             assert!(rendered.contains(needle), "missing {needle}: {rendered}");
         }

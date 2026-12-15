@@ -3,6 +3,7 @@
 use crate::{
     config::RelayScheme,
     forwarder::{message_tag, MESSAGE_DATA_TAG},
+    metrics::{record_mentions, MentionOutcome},
     relay_client::bounded_body,
     relay_ws::{shared::SharedSockets, RelaySession},
     signer::SignerError,
@@ -182,8 +183,9 @@ impl RemoteSigner {
         if let Some((key, tags)) = &reference {
             payload[key] = json!(tags[1]);
         }
-        if !message.mentions.is_empty() {
-            payload["mention_pubkeys"] = json!(message.mentions);
+        let mentions = message.tagged_mentions();
+        if !mentions.is_empty() {
+            payload["mention_pubkeys"] = json!(mentions);
         }
         let request = json!({
             "agent_pubkey": author,
@@ -212,7 +214,7 @@ impl RemoteSigner {
             Some((_, expected)) => refs.next().is_some_and(|tag| tag == expected.as_slice()),
             None => true,
         };
-        let expected_mentions: Vec<String> = message.mentions.iter().map(|k| k.to_hex()).collect();
+        let expected_mentions: Vec<String> = mentions.iter().map(|k| k.to_hex()).collect();
         let signed_mentions: Vec<&str> = event
             .tags
             .iter()
@@ -233,6 +235,7 @@ impl RemoteSigner {
                     .iter()
                     .filter(|t| t.as_slice()[0] == "p")
                     .all(|t| t.as_slice().len() == 2));
+        let dropped_mentions = signed_mentions.is_empty() && !expected_mentions.is_empty();
         let data_matches = match &message.data {
             Some(data) => one_tag(&event, MESSAGE_DATA_TAG, data),
             None => !event
@@ -257,6 +260,13 @@ impl RemoteSigner {
             })
         {
             return Err(invalid_response());
+        }
+        if dropped_mentions {
+            record_mentions(MentionOutcome::DroppedBySigner, expected_mentions.len());
+            tracing::warn!(
+                mentions = expected_mentions.len(),
+                "webhook gateway signer returned no p tags; upgrade the custodian to sign mention_pubkeys"
+            );
         }
         Ok(event)
     }

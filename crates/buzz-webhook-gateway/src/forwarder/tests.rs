@@ -112,7 +112,7 @@ async fn message_event_is_deterministic_per_row_and_targets_the_channel() {
 }
 
 #[tokio::test]
-async fn mentions_become_p_tags_on_roots_replies_and_edits() {
+async fn mentions_become_p_tags_on_roots_and_replies_but_not_edits() {
     let author: Arc<dyn NostrSigner> = Arc::new(Keys::generate());
     let pubkey = author.get_public_key().await.unwrap();
     let people = [Keys::generate().public_key(), Keys::generate().public_key()];
@@ -121,10 +121,19 @@ async fn mentions_become_p_tags_on_roots_replies_and_edits() {
         mentions: people.to_vec(),
         ..plain.clone()
     };
-    for (action, kind) in [
-        (None, CHANNEL_MESSAGE_KIND),
-        (Some(GroupKeyAction::ReplyInThread), CHANNEL_MESSAGE_KIND),
-        (Some(GroupKeyAction::UpdateMessage), Kind::Custom(40003)),
+    let tagged = people.map(|k| k.to_hex()).to_vec();
+    for (action, kind, expected) in [
+        (None, CHANNEL_MESSAGE_KIND, tagged.clone()),
+        (
+            Some(GroupKeyAction::ReplyInThread),
+            CHANNEL_MESSAGE_KIND,
+            tagged.clone(),
+        ),
+        (
+            Some(GroupKeyAction::UpdateMessage),
+            Kind::Custom(40003),
+            vec![],
+        ),
     ] {
         let follow_up = action.map(|action| FollowUp {
             action,
@@ -143,7 +152,7 @@ async fn mentions_become_p_tags_on_roots_replies_and_edits() {
             .filter(|t| t.as_slice()[0] == "p")
             .map(|t| t.as_slice()[1].clone())
             .collect();
-        assert_eq!(p, people.map(|k| k.to_hex()));
+        assert_eq!(p, expected);
         assert_eq!(event.id, message_event_id(pubkey, &message));
         let resent = ClaimedMessage {
             attempts: 9,
@@ -160,7 +169,7 @@ async fn mentions_become_p_tags_on_roots_replies_and_edits() {
         };
         let bare = build_message_event(&author, &bare).await.unwrap();
         assert!(bare.tags.iter().all(|t| t.as_slice()[0] != "p"));
-        assert_ne!(bare.id, event.id);
+        assert_eq!(bare.id == event.id, expected.is_empty());
     }
 }
 

@@ -109,7 +109,7 @@ pub struct ClaimedMessage {
     /// Set once the message's group, or the group it replies under, has an
     /// accepted first message.
     pub follow_up: Option<FollowUp>,
-    /// Pubkeys the event tags with `p`, in the order they were stored.
+    /// Pubkeys the delivery mentions, in the order they were stored.
     pub mentions: Vec<nostr::PublicKey>,
     pub key: MessageKey,
     pub community_host: String,
@@ -129,6 +129,20 @@ pub struct ClaimedMessage {
     pub signed_event: Option<nostr::Event>,
     /// The event an earlier attempt sent, if one reported back.
     pub event_id: Option<String>,
+}
+
+impl ClaimedMessage {
+    /// The pubkeys the signed event tags with `p`. An edit tags none: clients
+    /// read an edited message's mentions from the message it edits.
+    pub fn tagged_mentions(&self) -> &[nostr::PublicKey] {
+        match &self.follow_up {
+            Some(FollowUp {
+                action: super::GroupKeyAction::UpdateMessage,
+                ..
+            }) => &[],
+            _ => &self.mentions,
+        }
+    }
 }
 
 /// Durable delivery settlement and the per-channel message outbox.
