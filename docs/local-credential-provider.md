@@ -126,8 +126,9 @@ secret, in:
   process, for example after the desktop crashed. Before it sends a token to an
   advertised endpoint, a caller MUST connect and confirm, by numeric user ID,
   that a process of the same user holds the server side of that connection
-  (`lsof` on macOS, `/proc/net/tcp` on Linux). If it cannot confirm this within
-  about one second, it MUST send nothing on that connection. This is the check
+  (the process table through libproc on macOS, `/proc/net/tcp` on Linux). If
+  it cannot confirm this within about one second, it MUST send nothing on that
+  connection. This is the check
   `buzz-agent-command` performs for advertised agent sessions
   (block/buzz-app `crates/agent-command`).
 - A refused connection means the desktop is not running. The caller MAY delete

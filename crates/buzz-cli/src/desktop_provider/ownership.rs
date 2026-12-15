@@ -2,15 +2,11 @@ use super::{ProviderError, QUICK_TIMEOUT};
 #[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(any(not(target_os = "linux"), test))]
-use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
-/// `lsof` can take seconds on a busy Mac.
+/// A scan of the process table can be slow on a busy machine.
 const SAME_USER_TIMEOUT: Duration = Duration::from_secs(5);
 const SAME_USER_RETRY_DELAY: Duration = Duration::from_millis(50);
-#[cfg(any(not(target_os = "linux"), test))]
-const MAX_LSOF_BYTES: u64 = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Same-user check
@@ -107,55 +103,177 @@ pub(super) fn proc_net_tcp_uid(table: &str, server: u16, client: u16) -> Option<
     })
 }
 
-/// macOS: `lsof` lists the socket's owning process with its UID.
-#[cfg(not(target_os = "linux"))]
+/// macOS: the process table, read through libproc. This is the source `lsof`
+/// reads, without the cost of a process that lists every file of every
+/// process.
+#[cfg(target_os = "macos")]
 async fn platform_server_side_uid(server: u16, client: u16) -> Result<Option<u32>, ()> {
-    let mut command = tokio::process::Command::new("/usr/sbin/lsof");
-    command.args(["-nP", "-F", "un", &format!("-iTCP@127.0.0.1:{server}")]);
-    lsof_server_side_uid(command, server, client).await
-}
-
-#[cfg(any(not(target_os = "linux"), test))]
-async fn lsof_server_side_uid(
-    mut command: tokio::process::Command,
-    server: u16,
-    client: u16,
-) -> Result<Option<u32>, ()> {
-    let mut child = command
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| ())?;
-    let mut output = Vec::new();
-    child
-        .stdout
-        .take()
-        .ok_or(())?
-        .take(MAX_LSOF_BYTES + 1)
-        .read_to_end(&mut output)
+    tokio::task::spawn_blocking(move || darwin::server_side_uid(server, client))
         .await
-        .map_err(|_| ())?;
-    if output.len() as u64 > MAX_LSOF_BYTES || !child.wait().await.map_err(|_| ())?.success() {
-        return Err(());
-    }
-    Ok(lsof_uid(&String::from_utf8_lossy(&output), server, client))
+        .map_err(|_| ())?
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
-pub(super) fn lsof_uid(output: &str, server: u16, client: u16) -> Option<u32> {
-    let want = format!("n127.0.0.1:{server}->127.0.0.1:{client}");
-    let mut uid = None;
-    for line in output.lines() {
-        if let Some(value) = line.strip_prefix('u') {
-            uid = value.parse().ok();
-        } else if line.strip_prefix('p').is_some() {
-            uid = None;
-        } else if line == want {
-            return uid;
+#[cfg(target_os = "macos")]
+mod darwin {
+    use libc::{c_int, proc_fdinfo};
+    use std::mem::size_of;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    // `struct socket_fdinfo` (sys/proc_info.h): its size, and the offsets of
+    // the fields that identify a TCP connection. The libc crate does not
+    // define this struct.
+    pub(super) const SOCKET_FDINFO_SIZE: usize = 792;
+    pub(super) const SOI_KIND: usize = 256;
+    pub(super) const INSI_FPORT: usize = 264;
+    pub(super) const INSI_LPORT: usize = 268;
+    pub(super) const INSI_VFLAG: usize = 288;
+    pub(super) const INSI_FADDR4: usize = 308;
+    pub(super) const INSI_LADDR4: usize = 324;
+    const PROC_PIDFDSOCKETINFO: c_int = 3;
+    pub(super) const SOCKINFO_TCP: i32 = 2;
+    pub(super) const INI_IPV4: u8 = 1;
+    const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+
+    /// The process that held the server side of the last proven connection.
+    /// It is only where the search starts: each connection is proven by the
+    /// socket table of the process that holds it.
+    pub(super) static LAST_HOLDER: AtomicI32 = AtomicI32::new(0);
+
+    /// The UID of a process that holds the socket
+    /// `127.0.0.1:server -> 127.0.0.1:client`.
+    pub(super) fn server_side_uid(server: u16, client: u16) -> Result<Option<u32>, ()> {
+        let hint = LAST_HOLDER.load(Ordering::Relaxed);
+        if hint > 0 {
+            if let Some(uid) = holder_uid(hint, server, client) {
+                return Ok(Some(uid));
+            }
         }
+        for pid in all_pids()? {
+            if pid == hint {
+                continue;
+            }
+            if let Some(uid) = holder_uid(pid, server, client) {
+                LAST_HOLDER.store(pid, Ordering::Relaxed);
+                return Ok(Some(uid));
+            }
+        }
+        Ok(None)
     }
-    None
+
+    fn all_pids() -> Result<Vec<c_int>, ()> {
+        // SAFETY: a null buffer of size 0 only asks for the count.
+        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        let mut room = usize::try_from(count).map_err(|_| ())? + 64;
+        // A list that fills the buffer may have lost processes started
+        // meanwhile, so it is read again with more room.
+        for _ in 0..4 {
+            let mut pids: Vec<c_int> = vec![0; room];
+            let bytes = c_int::try_from(room * size_of::<c_int>()).map_err(|_| ())?;
+            // SAFETY: `pids` holds `bytes` bytes.
+            let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+            let listed = usize::try_from(listed).map_err(|_| ())?;
+            if listed < room {
+                pids.truncate(listed);
+                return Ok(pids);
+            }
+            room *= 2;
+        }
+        Err(())
+    }
+
+    /// The UID of `pid` if it holds the socket. A process that cannot be
+    /// read, for example another user's or one that exited, holds nothing.
+    fn holder_uid(pid: c_int, server: u16, client: u16) -> Option<u32> {
+        let holds = sockets(pid)?.into_iter().any(|fd| {
+            let mut info = [0u8; SOCKET_FDINFO_SIZE];
+            // SAFETY: `info` holds `SOCKET_FDINFO_SIZE` bytes, the size of
+            // `struct socket_fdinfo`.
+            let read = unsafe {
+                libc::proc_pidfdinfo(
+                    pid,
+                    fd,
+                    PROC_PIDFDSOCKETINFO,
+                    info.as_mut_ptr().cast(),
+                    SOCKET_FDINFO_SIZE as c_int,
+                )
+            };
+            usize::try_from(read) == Ok(SOCKET_FDINFO_SIZE) && is_server_side(&info, server, client)
+        });
+        holds.then(|| uid(pid)).flatten()
+    }
+
+    /// The socket descriptors of `pid`.
+    fn sockets(pid: c_int) -> Option<Vec<c_int>> {
+        const ENTRY: usize = size_of::<proc_fdinfo>();
+        // SAFETY: a null buffer of size 0 only asks for the size.
+        let size =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        let mut fds = vec![
+            proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0
+            };
+            usize::try_from(size).ok()? / ENTRY
+        ];
+        let bytes = c_int::try_from(fds.len() * ENTRY).ok()?;
+        // SAFETY: `fds` holds `bytes` bytes.
+        let size = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                bytes,
+            )
+        };
+        fds.truncate(usize::try_from(size).ok()? / ENTRY);
+        Some(
+            fds.into_iter()
+                .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+                .map(|fd| fd.proc_fd)
+                .collect(),
+        )
+    }
+
+    fn uid(pid: c_int) -> Option<u32> {
+        const SIZE: usize = size_of::<libc::proc_bsdinfo>();
+        const UID: usize = std::mem::offset_of!(libc::proc_bsdinfo, pbi_uid);
+        let mut info = [0u8; SIZE];
+        // SAFETY: `info` holds `SIZE` bytes, the size of `struct proc_bsdinfo`.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                SIZE as c_int,
+            )
+        };
+        (usize::try_from(read) == Ok(SIZE)).then(|| u32::from_ne_bytes(word(&info, UID)))
+    }
+
+    /// Whether `info`, a `struct socket_fdinfo`, is the server side of the
+    /// IPv4 TCP connection `127.0.0.1:server -> 127.0.0.1:client`.
+    pub(super) fn is_server_side(
+        info: &[u8; SOCKET_FDINFO_SIZE],
+        server: u16,
+        client: u16,
+    ) -> bool {
+        // Ports are stored in network byte order in the low half of an int.
+        let port = |at| u16::from_be(i32::from_ne_bytes(word(info, at)) as u16);
+        i32::from_ne_bytes(word(info, SOI_KIND)) == SOCKINFO_TCP
+            && info[INSI_VFLAG] & INI_IPV4 != 0
+            && word(info, INSI_LADDR4) == LOOPBACK
+            && word(info, INSI_FADDR4) == LOOPBACK
+            && port(INSI_LPORT) == server
+            && port(INSI_FPORT) == client
+    }
+
+    fn word(bytes: &[u8], at: usize) -> [u8; 4] {
+        let mut word = [0; 4];
+        word.copy_from_slice(&bytes[at..at + 4]);
+        word
+    }
 }
 
 #[cfg(test)]
@@ -163,7 +281,7 @@ mod tests {
     use super::*;
     use crate::desktop_provider::{call, Endpoint};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     type OwnerFuture =
         std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<u32>, ()>> + Send>>;
@@ -354,34 +472,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lsof_failure_and_output_overflow_are_not_missing_proof() {
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command.args(["-c", "exit 1"]);
-        assert_eq!(lsof_server_side_uid(command, 1, 2).await, Err(()));
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command.args(["-c", "exec yes x"]);
-        assert_eq!(lsof_server_side_uid(command, 1, 2).await, Err(()));
-    }
-    #[tokio::test]
-    async fn proof_timeout_and_cancellation_close_the_socket_and_kill_lsof() {
+    async fn proof_timeout_and_cancellation_close_the_socket() {
         for cancel in [false, true] {
-            let scratch = tempfile::tempdir().unwrap();
-            let pid_file = scratch.path().join("lookup.pid");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = Endpoint::parse(&format!(
                 "http://127.0.0.1:{}/rpc",
                 listener.local_addr().unwrap().port()
             ))
             .unwrap();
-            let lookup = Arc::new(move |server, client| {
-                let pid_file = pid_file.clone();
-                Box::pin(async move {
-                    let mut command = tokio::process::Command::new("/bin/sh");
-                    command.args(["-c", "echo $$ > \"$1\"; exec sleep 30", "lookup"]);
-                    command.arg(pid_file);
-                    lsof_server_side_uid(command, server, client).await
-                }) as OwnerFuture
-            }) as OwnerLookup;
+            let asked = Arc::new(tokio::sync::Notify::new());
+            let lookup = {
+                let asked = asked.clone();
+                Arc::new(move |_, _| {
+                    asked.notify_one();
+                    Box::pin(std::future::pending()) as OwnerFuture
+                }) as OwnerLookup
+            };
             let request = tokio::spawn(OWNER_LOOKUP.scope(lookup, async move {
                 call(
                     &endpoint,
@@ -393,19 +499,9 @@ mod tests {
                 .await
             }));
             let (mut stream, _) = listener.accept().await.unwrap();
-            let pid_file = scratch.path().join("lookup.pid");
-            let pid = tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    if let Ok(pid) = tokio::fs::read_to_string(&pid_file).await {
-                        if let Ok(pid) = pid.trim().parse::<u32>() {
-                            break pid;
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), asked.notified())
+                .await
+                .unwrap();
             if cancel {
                 request.abort();
                 assert!(request.await.unwrap_err().is_cancelled());
@@ -425,24 +521,75 @@ mod tests {
                 bytes.is_empty(),
                 "no bytes before failed or cancelled proof"
             );
-            tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    let alive = tokio::process::Command::new("/bin/kill")
-                        .args(["-0", &pid.to_string()])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .await
-                        .unwrap()
-                        .success();
-                    if !alive {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("owned lookup child survived proof cancellation");
+        }
+    }
+
+    /// The real lookup finds this process on the server side of a real
+    /// connection, from a misleading start, and only while it holds it.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn libproc_finds_the_process_on_the_server_side() {
+        use std::sync::atomic::Ordering;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap().port();
+        let stream = TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+        let client = stream.local_addr().unwrap().port();
+        let (accepted, _) = listener.accept().await.unwrap();
+        let me = std::process::id() as i32;
+        let lookup = move |server, client| {
+            tokio::task::spawn_blocking(move || darwin::server_side_uid(server, client))
+        };
+
+        // pid 1 holds no such socket, so the search goes on to this process.
+        darwin::LAST_HOLDER.store(1, Ordering::Relaxed);
+        assert_eq!(
+            lookup(server, client).await.unwrap(),
+            Ok(Some(current_uid()))
+        );
+        assert_eq!(darwin::LAST_HOLDER.load(Ordering::Relaxed), me);
+        assert_eq!(
+            lookup(server, client).await.unwrap(),
+            Ok(Some(current_uid()))
+        );
+        assert_eq!(
+            lookup(server, client.wrapping_add(1)).await.unwrap(),
+            Ok(None)
+        );
+
+        // The holder found last is searched again, not trusted.
+        drop((stream, accepted));
+        assert_eq!(lookup(server, client).await.unwrap(), Ok(None));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn socket_info_matches_only_this_loopback_server_side() {
+        use darwin::*;
+        let info = |kind: i32, vflag: u8, local: [u8; 4], lport: u16, fport: u16| {
+            let mut info = [0u8; SOCKET_FDINFO_SIZE];
+            info[SOI_KIND..SOI_KIND + 4].copy_from_slice(&kind.to_ne_bytes());
+            info[INSI_VFLAG] = vflag;
+            info[INSI_LADDR4..INSI_LADDR4 + 4].copy_from_slice(&local);
+            info[INSI_FADDR4..INSI_FADDR4 + 4].copy_from_slice(&[127, 0, 0, 1]);
+            for (at, port) in [(INSI_LPORT, lport), (INSI_FPORT, fport)] {
+                info[at..at + 4].copy_from_slice(&i32::from(port.to_be()).to_ne_bytes());
+            }
+            info
+        };
+        let loopback = [127, 0, 0, 1];
+        assert!(is_server_side(
+            &info(SOCKINFO_TCP, INI_IPV4, loopback, 4100, 50000),
+            4100,
+            50000
+        ));
+        for other in [
+            info(SOCKINFO_TCP, INI_IPV4, loopback, 50000, 4100),
+            info(SOCKINFO_TCP, INI_IPV4, loopback, 4100, 50001),
+            info(SOCKINFO_TCP, INI_IPV4, [10, 0, 0, 1], 4100, 50000),
+            info(SOCKINFO_TCP, 2, loopback, 4100, 50000),
+            info(1, INI_IPV4, loopback, 4100, 50000),
+        ] {
+            assert!(!is_server_side(&other, 4100, 50000));
         }
     }
 }
