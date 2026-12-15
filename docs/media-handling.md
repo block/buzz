@@ -62,6 +62,17 @@ time. A request that finds both slots busy gets:
 - **Other variants:** 503 with `Retry-After`. Falling back would fetch the
   large file the variant exists to avoid.
 
+Before storing an upload or building a variant, the relay asks storage whether
+the object is already there. Storage reads retry only transient failures
+(timeouts, rate limiting, server errors), so a missing object answers at once
+and a new upload or first variant read doesn't wait on a retry. Writes and
+deletes aren't retried.
+
+Private-media read checks gate a read only in `enforce` mode. In `shadow`
+mode the relay serves the read at once and runs the check in the background;
+reads beyond a per-process cap are not checked. See
+[operator-private-media.md](operator-private-media.md).
+
 ### Rules for every variant
 
 - **Never upscale.** When the original fits within a variant's long edge, the

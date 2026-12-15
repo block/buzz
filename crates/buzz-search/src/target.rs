@@ -8,14 +8,21 @@
 //! [`READ_TIMEOUT`] in all: for a read in flight, and then for its own read
 //! if that one failed. A failed read fails the search rather than guessing an
 //! index.
+//!
+//! A relay checks the active generation once at startup too
+//! ([`check_active_mapping_at_startup`]): a release that dropped its mapping
+//! version refuses to start, which halts a rolling update on its first new
+//! pod.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use buzz_db::search_index::SearchIndexStore;
+use buzz_db::search_index::{IndexGeneration, SearchIndexStore};
 use tokio::sync::Mutex;
 
-use crate::opensearch::{supported_versions_text, supports_mapping_version, SearchIndex};
+use crate::opensearch::{
+    supported_versions_text, supports_mapping_version, SearchIndex, SUPPORTED_MAPPING_VERSIONS,
+};
 use crate::SearchError;
 
 /// How long a relay keeps searching the generation it last read after
@@ -116,5 +123,140 @@ impl Recorded {
         };
         *cached = Some((read_at, index.clone()));
         Ok(index)
+    }
+}
+
+/// How long a starting relay waits to read the active generation.
+const STARTUP_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a relay must not start with OpenSearch configured.
+#[derive(Debug, thiserror::Error)]
+pub enum StartupCheckError {
+    /// Reading the active generation from Postgres failed.
+    #[error("search index registry: {0}")]
+    Read(#[from] buzz_db::DbError),
+    /// Reading the active generation took longer than the startup bound.
+    #[error("search index registry read timed out after {}s", STARTUP_READ_TIMEOUT.as_secs())]
+    ReadTimedOut,
+    /// The active generation has a mapping version older than any this build
+    /// supports; the text names the index and the way out.
+    #[error("{0}")]
+    DroppedActive(String),
+}
+
+/// Refuse to start a relay whose release dropped the active generation's
+/// mapping version, read from `store` (the primary).
+///
+/// That is the one case a deploy introduces, and the version is always older
+/// than the oldest this build supports. An active version newer than this
+/// build supports comes from promoting before every relay is upgraded, or
+/// from rolling relays back after a promote: the relay logs a warning and
+/// starts, with its searches through OpenSearch and its indexing failing, so
+/// a search index never costs the relay its capacity or blocks a rollback.
+///
+/// Passes when no generation is recorded yet, and looks only at `active`:
+/// a relay never searches a `building`, `retiring` or `retired` generation,
+/// and skips a `building` one it cannot write.
+pub async fn check_active_mapping_at_startup(
+    store: &SearchIndexStore,
+) -> Result<(), StartupCheckError> {
+    let active = tokio::time::timeout(STARTUP_READ_TIMEOUT, store.active())
+        .await
+        .map_err(|_| StartupCheckError::ReadTimedOut)??;
+    if let Some(warning) = startup_verdict(active.as_ref())? {
+        tracing::warn!("{warning}");
+    }
+    Ok(())
+}
+
+/// Whether a relay may start with `active` as the active generation: `Ok`
+/// with a warning to log when it starts on a version it does not support.
+fn startup_verdict(active: Option<&IndexGeneration>) -> Result<Option<String>, StartupCheckError> {
+    let Some(active) = active else {
+        return Ok(None);
+    };
+    if supports_mapping_version(active.mapping_version) {
+        return Ok(None);
+    }
+    let problem = format!(
+        "active search index {} (generation {}) has mapping version {}, which this relay \
+         does not support (it supports {})",
+        active.index_name,
+        active.generation,
+        active.mapping_version,
+        supported_versions_text()
+    );
+    let dropped = SUPPORTED_MAPPING_VERSIONS
+        .iter()
+        .all(|supported| active.mapping_version < *supported);
+    if !dropped {
+        return Ok(Some(format!(
+            "{problem}. Starting anyway: searches through OpenSearch and indexing fail \
+             until this relay runs a release that supports that version or the index is \
+             replaced"
+        )));
+    }
+    Err(StartupCheckError::DroppedActive(format!(
+        "{problem}, so it refuses to start. Deploy the previous release and finish \
+         `buzz-admin search-index promote` and `retire` of a generation at a supported \
+         version before deploying this one, or replace the index in place: set \
+         `buzz.relay.search.backend` to 0 and run \
+         `buzz-admin search-index replace --active {}`",
+        active.generation
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use buzz_db::search_index::IndexState;
+
+    use super::*;
+    use crate::opensearch::MAPPING_VERSION;
+
+    fn active_at(mapping_version: i32) -> IndexGeneration {
+        IndexGeneration {
+            generation: 7,
+            index_name: format!("buzz-messages-v{mapping_version}-g7-abc"),
+            write_alias: format!("buzz-messages-v{mapping_version}-g7-abc-write"),
+            mapping_version,
+            state: IndexState::Active,
+            created_age: None,
+            promoted_age: None,
+        }
+    }
+
+    /// A relay refuses to start only on an active version older than every
+    /// version it supports; on a newer one it starts with a warning.
+    #[test]
+    fn startup_refuses_only_an_active_version_older_than_every_supported_one() {
+        let oldest = *SUPPORTED_MAPPING_VERSIONS.iter().min().expect("versions");
+        assert!(matches!(startup_verdict(None), Ok(None)));
+        for version in [oldest, MAPPING_VERSION as i32] {
+            assert!(
+                matches!(startup_verdict(Some(&active_at(version))), Ok(None)),
+                "{version}"
+            );
+        }
+
+        let dropped = active_at(oldest - 1);
+        let refused = startup_verdict(Some(&dropped)).expect_err("refused");
+        let StartupCheckError::DroppedActive(message) = &refused else {
+            panic!("{refused}");
+        };
+        for named in [
+            dropped.index_name.as_str(),
+            &format!("mapping version {}", dropped.mapping_version),
+            &supported_versions_text(),
+            "replace --active 7",
+        ] {
+            assert!(message.contains(named), "{named}: {message}");
+        }
+
+        let newer = active_at(MAPPING_VERSION as i32 + 1);
+        let warning = startup_verdict(Some(&newer))
+            .expect("a newer active version starts the relay")
+            .expect("and warns");
+        assert!(warning.contains(&newer.index_name), "{warning}");
+        assert!(warning.contains("indexing fail"), "{warning}");
     }
 }

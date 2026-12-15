@@ -60,6 +60,7 @@ fn query(community: CommunityId, q: &str, mode: SearchMode, sort: SearchSort) ->
         mode,
         sort,
         from: None,
+        has: Vec::new(),
     }
 }
 

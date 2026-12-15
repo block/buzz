@@ -134,6 +134,25 @@ pub(super) async fn apply(
     }
     let changed = if op.snapshot.is_some() {
         events::replace_snapshot(tx, scope, op, replacements).await?
+    } else if op.table.name == "event_mentions" {
+        // The mentioned user's index row is another key: queue its cleanup
+        // in this transaction instead of deleting it.
+        // scope-lint: manual: the fixed event_mentions identity; WHERE community_id=$1
+        let sql = format!(
+            "DELETE FROM {} t WHERE community_id=$1 AND ({}) AND encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex')=$3 \
+             RETURNING t.event_id, t.event_created_at, t.channel_id, t.pubkey_hex",
+            op.table.name, op.table.identity
+        );
+        let rows: Vec<crate::user_mentions::MentionRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(scope.community)
+            .bind(&op.key)
+            .bind(&op.fingerprint)
+            .fetch_all(tx.conn())
+            .await?;
+        let changed = rows.len() as u64;
+        crate::user_mentions::stage_removed(tx, &crate::user_mentions::removed_from_rows(rows))
+            .await?;
+        changed
     } else {
         // scope-lint: manual: table names are fixed consts; template has WHERE community_id = $1
         let sql = format!(

@@ -23,8 +23,8 @@ use crate::{CommunityTx, Db, Scope};
 
 // Compatibility exports preserve the pre-extraction public event-store paths.
 pub use crate::reminder::{
-    claim_due_reminder, claim_due_reminder_with_stamp, query_due_reminders, release_due_reminder,
-    DueReminder,
+    claim_due_reminder_with_stamp, query_due_reminders, release_due_reminder, DueReminder,
+    DueReminderKey,
 };
 
 /// Largest page [`query_events`] will return when [`EventQuery::max_limit`] is
@@ -557,7 +557,7 @@ async fn insert_event_on(
     .bind(&event.content)
     .bind(sig_bytes.as_slice())
     .bind(received_at)
-    .bind(channel_id)
+    .bind(crate::channel_to_db(channel_id))
     .bind(d_tag.as_deref())
     .bind(not_before)
     .execute(tx.conn())
@@ -2235,7 +2235,7 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     .bind(&event.content)
     .bind(sig_bytes.as_slice())
     .bind(received_at)
-    .bind(channel_id)
+    .bind(crate::channel_to_db(channel_id))
     .bind(d_tag.as_deref())
     .bind(not_before)
     .execute(tx.conn())
