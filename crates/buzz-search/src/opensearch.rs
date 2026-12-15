@@ -680,12 +680,7 @@ impl SearchIndex {
         // A partly failed search is an error, not fewer hits. Serverless
         // reports `_shards` as all zeros, so there only `timed_out` can
         // catch it.
-        if body["timed_out"] == true {
-            return Err(SearchError::Timeout("search timed out"));
-        }
-        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
-            return Err(SearchError::Engine("search shards failed".into()));
-        }
+        refuse_partial(&body, "search", OnTimeout::Timeout("search timed out"))?;
         let hits = body["hits"]["hits"]
             .as_array()
             .into_iter()
@@ -742,14 +737,7 @@ impl SearchIndex {
             .await
             .map_err(transport_error)?;
         let body = checked(response).await?;
-        if body["timed_out"] == true {
-            return Err(SearchError::Engine("community purge scan timed out".into()));
-        }
-        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
-            return Err(SearchError::Engine(
-                "community purge scan shards failed".into(),
-            ));
-        }
+        refuse_partial(&body, "community purge scan", OnTimeout::Engine)?;
         let invalid = || SearchError::Engine("unexpected community purge hit shape".into());
         body["hits"]["hits"]
             .as_array()
@@ -768,29 +756,12 @@ impl SearchIndex {
     /// and `track_total_hits: true` so it works identically on Managed
     /// OpenSearch and OpenSearch Serverless.
     pub async fn count_documents(&self) -> Result<u64, SearchError> {
-        let response = self
-            .client
-            .search(SearchParts::Index(&[&self.index]))
-            .body(json!({
-                "size": 0,
-                "track_total_hits": true,
-                "query": { "match_all": {} }
-            }))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        let body = checked(response).await?;
-        if body["timed_out"] == true {
-            return Err(SearchError::Engine("index document count timed out".into()));
-        }
-        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
-            return Err(SearchError::Engine(
-                "index document count shards failed".into(),
-            ));
-        }
-        body["hits"]["total"]["value"]
-            .as_u64()
-            .ok_or_else(|| SearchError::Engine("missing hit total in document count".into()))
+        self.count_matching(
+            json!({ "match_all": {} }),
+            "index document count",
+            "document count",
+        )
+        .await
     }
 
     /// Count indexed documents remaining for `community`. Returns `0` when
@@ -802,31 +773,40 @@ impl SearchIndex {
         if self.missing().await? {
             return Ok(0);
         }
+        self.count_matching(
+            json!({ "term": { "community": community.as_uuid().to_string() } }),
+            "community purge count",
+            "purge count",
+        )
+        .await
+    }
+
+    /// Count the documents `query` matches with `_search` (`size: 0`,
+    /// `track_total_hits: true`). `context` names the count in its timeout
+    /// and shard errors, and `total_context` in the error for an answer
+    /// without a hit total.
+    async fn count_matching(
+        &self,
+        query: Value,
+        context: &str,
+        total_context: &str,
+    ) -> Result<u64, SearchError> {
         let response = self
             .client
             .search(SearchParts::Index(&[&self.index]))
             .body(json!({
                 "size": 0,
                 "track_total_hits": true,
-                "query": { "term": { "community": community.as_uuid().to_string() } }
+                "query": query
             }))
             .send()
             .await
             .map_err(transport_error)?;
         let body = checked(response).await?;
-        if body["timed_out"] == true {
-            return Err(SearchError::Engine(
-                "community purge count timed out".into(),
-            ));
-        }
-        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
-            return Err(SearchError::Engine(
-                "community purge count shards failed".into(),
-            ));
-        }
+        refuse_partial(&body, context, OnTimeout::Engine)?;
         body["hits"]["total"]["value"]
             .as_u64()
-            .ok_or_else(|| SearchError::Engine("missing hit total in purge count".into()))
+            .ok_or_else(|| SearchError::Engine(format!("missing hit total in {total_context}")))
     }
 
     /// Whether a search of this index returns `community`'s `event`: one
@@ -879,19 +859,40 @@ impl SearchIndex {
         };
         // Serverless reports `_shards` as all zeros, so there only
         // `timed_out` can catch a partial answer.
-        if body["timed_out"] == true {
-            return Err(SearchError::Timeout("visibility search timed out"));
-        }
-        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
-            return Err(SearchError::Engine(
-                "visibility search shards failed".into(),
-            ));
-        }
+        refuse_partial(
+            &body,
+            "visibility search",
+            OnTimeout::Timeout("visibility search timed out"),
+        )?;
         body["hits"]["total"]["value"]
             .as_u64()
             .map(|hits| Some(hits > 0))
             .ok_or_else(|| SearchError::Engine("missing hit total in visibility search".into()))
     }
+}
+
+/// How [`refuse_partial`] reports a search that ended at its own timeout.
+enum OnTimeout {
+    /// As [`SearchError::Timeout`] with this message.
+    Timeout(&'static str),
+    /// As [`SearchError::Engine`]: "`context` timed out".
+    Engine,
+}
+
+/// Refuse a partial `_search` answer: one that ended at its own timeout
+/// (reported as `on_timeout` says) or failed on any shard ("`context`
+/// shards failed").
+fn refuse_partial(body: &Value, context: &str, on_timeout: OnTimeout) -> Result<(), SearchError> {
+    if body["timed_out"] == true {
+        return Err(match on_timeout {
+            OnTimeout::Timeout(message) => SearchError::Timeout(message),
+            OnTimeout::Engine => SearchError::Engine(format!("{context} timed out")),
+        });
+    }
+    if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+        return Err(SearchError::Engine(format!("{context} shards failed")));
+    }
+    Ok(())
 }
 
 fn document_id(community: CommunityId, event_id: &[u8; 32]) -> String {

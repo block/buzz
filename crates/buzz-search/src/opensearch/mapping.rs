@@ -181,35 +181,26 @@ impl Mapping {
         document: &SearchDocument,
     ) -> Value {
         match self {
-            Self::V4 | Self::V5 => json!({
-                "community": community.as_uuid().to_string(),
-                "event_id": hex::encode(document.event_id),
-                "kind": document.kind,
-                "author": hex::encode(document.pubkey),
-                "channel": document.channel_id.map(|id| id.to_string()),
-                "channel_type": document.channel_type,
-                "author_is_agent": document.author_owner.is_some(),
-                "author_owner": document.author_owner.map(hex::encode),
-                "thread_root": document.thread_root.map(hex::encode),
-                "mentions": document.mentions,
-                "created_at": document.created_at.timestamp(),
-                "content": document.content,
-            }),
-            Self::V6 => json!({
-                "community": community.as_uuid().to_string(),
-                "event_id": hex::encode(document.event_id),
-                "kind": document.kind,
-                "author": hex::encode(document.pubkey),
-                "channel": document.channel_id.map(|id| id.to_string()),
-                "channel_type": document.channel_type,
-                "author_is_agent": document.author_owner.is_some(),
-                "author_owner": document.author_owner.map(hex::encode),
-                "thread_root": document.thread_root.map(hex::encode),
-                "mentions": document.mentions,
-                "has": document.has,
-                "created_at": document.created_at.timestamp(),
-                "content": document.content,
-            }),
+            Self::V4 | Self::V5 | Self::V6 => {
+                let mut source = json!({
+                    "community": community.as_uuid().to_string(),
+                    "event_id": hex::encode(document.event_id),
+                    "kind": document.kind,
+                    "author": hex::encode(document.pubkey),
+                    "channel": document.channel_id.map(|id| id.to_string()),
+                    "channel_type": document.channel_type,
+                    "author_is_agent": document.author_owner.is_some(),
+                    "author_owner": document.author_owner.map(hex::encode),
+                    "thread_root": document.thread_root.map(hex::encode),
+                    "mentions": document.mentions,
+                    "created_at": document.created_at.timestamp(),
+                    "content": document.content,
+                });
+                if self.supports_has() {
+                    source["has"] = json!(document.has);
+                }
+                source
+            }
             #[cfg(feature = "test-support")]
             Self::Test => json!({
                 "community": community.as_uuid().to_string(),
@@ -266,7 +257,7 @@ impl Mapping {
                 let age_at =
                     (relevance && query.since.is_none() && query.until.is_none()).then_some(now);
                 Some(SearchRequest {
-                    body: v4_search_body(query, text, offset, size, age_at, timeout),
+                    body: text_search_body(query, text, offset, size, age_at, timeout),
                     age_at,
                 })
             }
@@ -297,7 +288,7 @@ impl Mapping {
     /// One hit of a search this mapping built.
     pub(crate) fn parse_hit(self, hit: &Value) -> Result<SearchHit, SearchError> {
         let fields = match self {
-            Self::V4 | Self::V5 | Self::V6 => &V4_FIELDS,
+            Self::V4 | Self::V5 | Self::V6 => &STANDARD_FIELDS,
             #[cfg(feature = "test-support")]
             Self::Test => &TEST_FIELDS,
         };
@@ -332,7 +323,8 @@ struct Fields {
     created_at: &'static str,
 }
 
-const V4_FIELDS: Fields = Fields {
+/// The field names of every released mapping.
+const STANDARD_FIELDS: Fields = Fields {
     author: "author",
     author_is_agent: "author_is_agent",
     created_at: "created_at",
@@ -401,6 +393,20 @@ fn filters(query: &SearchQuery, fields: &Fields) -> Vec<Value> {
     filter
 }
 
+/// What every released mapping's search body starts with: the page, no hit
+/// count, the cluster-side timeout and the fields a hit reads back.
+fn search_body_head(offset: i64, size: u32, timeout: Duration) -> Value {
+    json!({
+        "from": offset,
+        "size": size,
+        // No hit count: counting would visit every match.
+        "track_total_hits": false,
+        "timeout": format!("{}ms", timeout.as_millis()),
+        // Only what a hit needs: never `content`, which versions 5+ store.
+        "_source": ["event_id", "kind", "author", "channel", "created_at"],
+    })
+}
+
 /// The request body of a standalone filter-only search (no search words,
 /// e.g. `has:link`): pure filter context ordered newest-first.
 fn filter_only_search_body(
@@ -409,23 +415,17 @@ fn filter_only_search_body(
     per_page: u32,
     timeout: Duration,
 ) -> Value {
-    json!({
-        "from": offset,
-        "size": per_page,
-        "track_total_hits": false,
-        "timeout": format!("{}ms", timeout.as_millis()),
-        // Only what a hit needs: never `content`, which versions 5+ store.
-        "_source": ["event_id", "kind", "author", "channel", "created_at"],
-        "query": { "bool": { "filter": filters(query, &V4_FIELDS) } },
-        "sort": [{ "created_at": "desc" }, { "event_id": "asc" }]
-    })
+    let mut body = search_body_head(offset, per_page, timeout);
+    body["query"] = json!({ "bool": { "filter": filters(query, &STANDARD_FIELDS) } });
+    body["sort"] = json!([{ "created_at": "desc" }, { "event_id": "asc" }]);
+    body
 }
 
-/// The request body of a version 4, 5 or 6 search: `text` decides what matches and
-/// its Q. Relevance order multiplies Q by the age factor when `age_at` is
-/// `Some` (omitted when `since` or `until` is set); newest order is by time
-/// alone.
-fn v4_search_body(
+/// The request body of a search with words on a released mapping: `text`
+/// decides what matches and its Q. Relevance order multiplies Q by the age
+/// factor when `age_at` is `Some` (omitted when `since` or `until` is set);
+/// newest order is by time alone.
+fn text_search_body(
     query: &SearchQuery,
     text: relevance::TextQuery,
     offset: i64,
@@ -433,16 +433,11 @@ fn v4_search_body(
     age_at: Option<i64>,
     timeout: Duration,
 ) -> Value {
-    let mut body = json!({
-        "from": offset,
-        "size": per_page,
-        // No hit count: counting would visit every match.
-        "track_total_hits": false,
-        "timeout": format!("{}ms", timeout.as_millis()),
-        // Only what a hit needs: never `content`, which version 5 stores.
-        "_source": ["event_id", "kind", "author", "channel", "created_at"],
-        "query": { "bool": { "filter": filters(query, &V4_FIELDS), "must": [text.matched.clone()] } },
-    });
+    let mut body = search_body_head(offset, per_page, timeout);
+    body["query"] = json!({ "bool": {
+        "filter": filters(query, &STANDARD_FIELDS),
+        "must": [text.matched.clone()]
+    } });
     match query.sort {
         SearchSort::Relevance => {
             if let Some(rescore) = relevance::rescore(&text, age_at) {
