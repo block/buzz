@@ -30,8 +30,11 @@ enum State {
 /// Dropped without [`Build::stored`] or [`Build::failed`], it is abandoned.
 pub struct Build {
     key: String,
-    state: watch::Sender<State>,
+    // Fields drop in order: the slot is free before dropping `state` wakes
+    // waiters of an abandoned build, so the one that builds again isn't
+    // turned away as busy.
     _slot: SemaphorePermit<'static>,
+    state: watch::Sender<State>,
 }
 
 /// A build of the same variant that someone else holds.
