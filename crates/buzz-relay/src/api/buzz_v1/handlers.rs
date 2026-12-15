@@ -451,6 +451,7 @@ mod tests {
             }),
             unread: true,
             state: "default",
+            follow: None,
             sort_at: 1_700_000_000_000_000 - i as i64,
         }
     }

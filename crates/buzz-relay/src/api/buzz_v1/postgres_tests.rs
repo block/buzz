@@ -610,6 +610,14 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                     enabled && known_host,
                     "enabled={enabled} known_host={known_host} path={path}"
                 );
+                // The `set_follow` addition is named beside the other
+                // extensions, and only where `/buzz/v1` is served.
+                let extensions = doc["supported_extensions"].as_array().unwrap();
+                assert_eq!(
+                    extensions.contains(&json!("buzz-v1-thread-follow")),
+                    enabled && known_host,
+                    "enabled={enabled} known_host={known_host} path={path}"
+                );
                 if enabled && known_host {
                     // Exactly these fields: context and thread-cap limits are gone.
                     assert_eq!(
@@ -893,6 +901,70 @@ async fn accessory_a_reply_for_agents_only_earns_no_attention() {
     // The answer tagged me; the quiet reply did too, and is no mention.
     assert_eq!(page["totals"]["mention"], 1, "{page}");
     assert_eq!(f.unread_mentions().await, [answer.id.to_hex()]);
+}
+
+/// Following a thread over the wire: `set_follow` lists a thread the person
+/// never took part in, and its row says `follow: "followed"` beside state
+/// `default`; unfollowed it shows `muted` and no `follow`. A channel target
+/// or an unknown follow is invalid, and changes nothing.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_set_follow_round_trip() {
+    let f = Accessory::new().await;
+    start_before_everything(&f.state, f.community, &f.actor).await;
+    f.join(&f.other).await;
+    let h = Tag::parse(["h", &f.channel.to_string()]).unwrap();
+    let root = EventBuilder::new(Kind::Custom(9), "their topic")
+        .tag(h.clone())
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.publish(&root, &f.other).await;
+    let aside = EventBuilder::new(Kind::Custom(9), "thinking aloud")
+        .tag(h)
+        .tag(Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap())
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.publish(&aside, &f.other).await;
+    let threads = || f.get("/buzz/v1/me/activity?kinds=thread");
+    assert_eq!(threads().await["rows"], json!([]));
+
+    let target = json!({"channel_id": f.channel, "root_id": root.id.to_hex()});
+    let follow = |follow: &str| json!({"type":"set_follow","target":target,"follow":follow});
+    let result = f
+        .write(json!([
+            follow("followed"),
+            {"type":"set_follow","target":{"channel_id": f.channel},"follow":"followed"},
+            follow("loud"),
+        ]))
+        .await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"applied"},{"status":"invalid"},{"status":"invalid"}]),
+        "{result}"
+    );
+    let page = threads().await;
+    let row = &page["rows"][0];
+    assert_eq!(row["id"], root.id.to_hex(), "{page}");
+    assert_eq!(
+        (&row["unread"], &row["state"], &row["follow"]),
+        (&json!(true), &json!("default"), &json!("followed")),
+        "{page}"
+    );
+    assert_eq!(page["totals"]["thread"], 1, "{page}");
+
+    let result = f.write(json!([follow("unfollowed")])).await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"applied"}]),
+        "{result}"
+    );
+    let page = threads().await;
+    let row = &page["rows"][0];
+    assert_eq!(
+        (&row["unread"], &row["state"]),
+        (&json!(false), &json!("muted"))
+    );
+    assert!(row.get("follow").is_none(), "{page}");
 }
 
 /// Pages continue from `next`, a `since` read returns what changed after its
