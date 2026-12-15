@@ -239,11 +239,15 @@ mixed-version rollout. Rollback must preserve cleanup of existing evidence.
 
 #### Discovery and query
 
-A relay using the Buzz v1 API advertises this optional NIP-11 capability:
+A relay using the Buzz v1 API advertises this optional capability by listing
+`buzz-v1-channel-mentions` in NIP-11 `supported_extensions`, alongside its
+`buzz_v1` descriptor:
 
 ```json
-{"buzz_v1":{"version":2,"base_path":"/buzz/v1","channel_mentions":{"version":1}}}
+{"supported_extensions":["buzz-v1-channel-mentions"],"buzz_v1":{"version":2,"base_path":"/buzz/v1"}}
 ```
+
+Clients MUST NOT send `include_channel_mentions` to a relay that does not list it.
 
 An authenticated client opts in with
 `GET /buzz/v1/me/mentions?include_channel_mentions=true&limit=100`.
