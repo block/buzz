@@ -545,6 +545,28 @@ fn fault_reenable_work() -> Vec<FiStep> {
     ]
 }
 
+/// `disabled-release`: queued work released while the switch is off.
+fn fault_disabled_release() -> Vec<FiStep> {
+    trace![
+        policy(A, &[P]),
+        admit(agent("s1", A), Allow),
+        enqueue("s1", "w1", 1_000, Allow),
+        disable(A),
+        execute("w1", 2_000, FiAccess::Allowed, Allow),
+    ]
+}
+
+/// `enqueue-switch`: the pre-disable session queues work after re-enable.
+fn fault_reenable_enqueue() -> Vec<FiStep> {
+    trace![
+        policy(A, &[P]),
+        admit(client("s1", A), Allow),
+        disable(A),
+        enable(A),
+        enqueue("s1", "w1", 1_000, Allow),
+    ]
+}
+
 /// `operator-key`: a relay operator with no roster role writes the list.
 fn fault_operator_grant() -> Vec<FiStep> {
     trace![enable(A), grant_by(A, P, FiRole::Nonmember, Allow)]
@@ -852,6 +874,16 @@ fn the_operator_switch_and_the_community_list_are_separate() {
         "nip_fi_bad_reenable_live.jsonl",
         &fault_reenable_live(),
         "trust ended",
+    );
+    fails_at(
+        "nip_fi_bad_disabled_release.jsonl",
+        &fault_disabled_release(),
+        "DeferredTrustCurrent",
+    );
+    fails_at(
+        "nip_fi_bad_reenable_enqueue.jsonl",
+        &fault_reenable_enqueue(),
+        "LiveTrustCurrent",
     );
     fails_at(
         "nip_fi_bad_reenable_work.jsonl",
