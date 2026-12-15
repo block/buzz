@@ -1281,6 +1281,7 @@ mod postgres_tests {
     mod invite_postgres_tests;
     mod member_postgres_tests;
     mod membership_policy_postgres_tests;
+    mod nip_fi_allowlist_trace_postgres_tests;
     mod operator_grant_postgres_tests;
     use std::{
         collections::HashSet,

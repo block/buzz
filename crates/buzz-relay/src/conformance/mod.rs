@@ -42,6 +42,7 @@ pub use buzz_conformance::{
     TraceAction, TraceStep, Tracer, Verdict,
 };
 
+pub(crate) mod nip_fi;
 mod tracers;
 pub use tracers::{JsonlTracer, NoopTracer};
 

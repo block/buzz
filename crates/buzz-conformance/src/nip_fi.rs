@@ -328,6 +328,30 @@ impl FiStep {
     }
 }
 
+/// The emit trait the relay calls at the NIP-FI seam.
+pub trait FiTracer: Send + Sync {
+    /// Record one step.
+    fn record(&self, step: FiStep);
+
+    /// Whether recorded steps are observed. Callers may skip building emit
+    /// inputs when this is false, never skip an emit when it is true.
+    fn enabled(&self) -> bool {
+        true
+    }
+}
+
+/// The production tracer: records nothing.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopFiTracer;
+
+impl FiTracer for NoopFiTracer {
+    fn record(&self, _step: FiStep) {}
+
+    fn enabled(&self) -> bool {
+        false
+    }
+}
+
 /// A decision a scenario requires, declared by the scenario and never by
 /// the emitter. `community` narrows it to one community and `transport` to
 /// one transport; for `live`, `enqueue` and `execute`, both are those of the

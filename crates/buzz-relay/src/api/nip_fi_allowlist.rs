@@ -184,7 +184,7 @@ pub(crate) async fn write(
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "invalid_community_audience"))?;
     let command = parse_command(&event, &audience, Timestamp::now().as_secs())
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "invalid_event"))?;
-    let (_role, outcome) = state
+    let (role, outcome) = state
         .db
         .mutate_nip_fi_allowlist(
             Scope::Home(tenant.community()),
@@ -196,6 +196,15 @@ pub(crate) async fn write(
         )
         .await
         .map_err(|error| unavailable(&slot, error))?;
+    crate::conformance::nip_fi::edit(
+        state.fi_tracer.as_ref(),
+        &audience,
+        &command.target,
+        event.id.as_bytes(),
+        command.add,
+        role,
+        &outcome,
+    );
     match outcome {
         buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied { retired } => {
             if let Some(retired) = retired {

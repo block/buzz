@@ -95,6 +95,14 @@ pub async fn set_community_nip_fi_allowlist(
         .db
         .set_nip_fi_allowlist_enabled(scope, &change.expected_host, change.enabled)
         .await;
+    if let Ok(stored) = &result {
+        crate::conformance::nip_fi::switch(
+            state.fi_tracer.as_ref(),
+            &change.expected_host,
+            change.enabled,
+            stored.is_some(),
+        );
+    }
     if let Ok(Some(committed)) = &result {
         crate::nip_fi_virtual_trust::revoke_virtual_grants(&state, &committed.retired).await;
     }
