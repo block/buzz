@@ -401,7 +401,8 @@ pub async fn run_nip_fi_disconnect_consumer(
     use tokio::sync::broadcast::error::{RecvError, TryRecvError};
     let mode = state.config.nip_fi.mode;
     let Some(deny_map) = state.nip_fi_deny_map.clone() else {
-        return;
+        // No JWT command issuer: virtual revocations still arrive here.
+        return crate::nip_fi_virtual_trust::consume_revocations(&state, rx).await;
     };
     let retry = std::time::Duration::from_secs(1);
     'generation: loop {

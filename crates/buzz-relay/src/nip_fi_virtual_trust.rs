@@ -103,6 +103,28 @@ pub(crate) fn apply_virtual_revocation(
     Some(close_retired(state, std::slice::from_ref(&grant)))
 }
 
+/// Apply peers' virtual revocations on a pod without a deny map. A lag
+/// rescans the grant table instead, since the dropped message is unknown.
+pub(crate) async fn consume_revocations(
+    state: &AppState,
+    mut rx: tokio::sync::broadcast::Receiver<buzz_pubsub::NipFiDisconnect>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match rx.recv().await {
+            Ok(message) => {
+                apply_virtual_revocation(state, &message);
+            }
+            Err(RecvError::Lagged(_)) => {
+                if let Err(e) = close_withdrawn_sessions(state).await {
+                    tracing::warn!(error = %e, "nip-fi virtual revocation: rescan failed");
+                }
+            }
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
 /// Close root and audio sockets whose virtual grant is one of `retired`.
 fn close_retired(state: &AppState, retired: &[RetiredGrant]) -> usize {
     let retired: HashSet<(&str, [u8; 32], i64)> = retired
@@ -297,6 +319,41 @@ mod tests {
         );
         assert!(old.is_cancelled());
         assert!(!fresh.is_cancelled());
+    }
+
+    /// A pod with no JWT command issuer has no deny map, yet its disconnect
+    /// consumer still applies a peer's virtual revocation.
+    /// Mutation: returning when the deny map is absent leaves the socket open.
+    #[tokio::test]
+    async fn consumer_without_deny_map_applies_peer_revocations() {
+        let state = crate::state::tests::test_state().await;
+        assert!(state.nip_fi_deny_map.is_none());
+        let block = [1u8; 32];
+        let (_, old) = root(
+            &state.conn_manager,
+            block,
+            NipFiSession::virtual_for_test(ISSUER, None, 4),
+        );
+        let (_, fresh) = root(
+            &state.conn_manager,
+            block,
+            NipFiSession::virtual_for_test(ISSUER, None, 5),
+        );
+        let (tx, rx) = tokio::sync::broadcast::channel(4);
+        let (_sub, sub_rx) = tokio::sync::watch::channel(buzz_pubsub::NipFiSubscription::default());
+        let consumer = tokio::spawn(crate::api::nip_fi::run_nip_fi_disconnect_consumer(
+            Arc::clone(&state),
+            rx,
+            sub_rx,
+            Vec::new(),
+        ));
+        tx.send(revocation_message(&retired(block, 4)))
+            .expect("send");
+        tokio::time::timeout(std::time::Duration::from_secs(5), old.cancelled())
+            .await
+            .expect("peer revocation closes the retired socket");
+        assert!(!fresh.is_cancelled());
+        consumer.abort();
     }
 
     /// A JWT-issuer message never takes the virtual path, even with a
