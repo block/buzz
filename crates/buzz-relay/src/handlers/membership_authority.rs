@@ -314,6 +314,9 @@ pub(crate) async fn accept_list(
             buzz_db::Scope::Channel(tenant.community(), channel_id),
             event,
             now,
+            buzz_db::membership_authority::AuthorityListPolicy {
+                relay_keys: &state.relay_keypair,
+            },
         )
         .await
         .map_err(|error| match error {

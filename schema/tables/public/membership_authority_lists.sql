@@ -5,6 +5,12 @@
 -- from 1. `created_at` is the list event's own, which with `list_id` keeps the
 -- ordering the next list must beat even if the relay's copy of the current list
 -- is taken down. Written in the transaction that accepts a list.
+-- `removed` is the keys the list dropped, other than a key that was a `writer`
+-- when it went. `handoff` marks a list that handed the channel to another key
+-- or to the relay: it is served, and its row kept, for as long as the channel
+-- is, until the outgoing key's own newer list replaces it.
+-- `blocked` is the keys the list names a `writer` and the writers it removed:
+-- the keys that may not read it, whatever else would let them.
 CREATE TABLE membership_authority_lists (
     community_id UUID NOT NULL,
     channel_id UUID NOT NULL,
@@ -13,6 +19,9 @@ CREATE TABLE membership_authority_lists (
     created_at TIMESTAMPTZ NOT NULL,
     accepted_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     members BYTEA[] NOT NULL,
+    removed BYTEA[] NOT NULL DEFAULT '{}',
+    handoff BOOLEAN NOT NULL DEFAULT FALSE,
+    blocked BYTEA[] NOT NULL DEFAULT '{}',
     PRIMARY KEY (community_id, channel_id, list_id)
 );
 

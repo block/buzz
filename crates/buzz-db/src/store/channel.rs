@@ -1179,19 +1179,35 @@ pub(crate) async fn replace_signed_group_state_under_lock(
     signer: &nostr::Keys,
 ) -> Result<(StoredEvent, bool)> {
     let relay_pubkey = signer.public_key().to_bytes();
-    let latest: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT created_at FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
-         AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
-    )
-    .bind(tx.community().as_uuid())
-    .bind(kind)
-    .bind(relay_pubkey.as_slice())
-    .bind(channel_id)
-    .fetch_optional(tx.conn())
-    .await?;
+    let community_id = tx.community();
+    // The relay's member list is dated past every live list of the channel,
+    // the handoff lists of earlier authorities included (NIP-MA). Its other
+    // state events order only against its own.
+    let latest: Option<u64> = if kind == 39002 {
+        crate::membership_authority::newest_member_list(
+            tx.conn(),
+            community_id,
+            channel_id,
+            relay_pubkey.as_slice(),
+        )
+        .await?
+        .map(|head| head.created_at)
+    } else {
+        let created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT created_at FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
+             AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
+        )
+        .bind(community_id.as_uuid())
+        .bind(kind)
+        .bind(relay_pubkey.as_slice())
+        .bind(channel_id)
+        .fetch_optional(tx.conn())
+        .await?;
+        created_at.map(|timestamp| timestamp.timestamp() as u64)
+    };
     let now = nostr::Timestamp::now().as_secs();
     let timestamp = latest
-        .map(|timestamp| (timestamp.timestamp() as u64).saturating_add(1))
+        .map(|timestamp| timestamp.saturating_add(1))
         .unwrap_or(now)
         .max(now);
     let event = nostr::EventBuilder::new(nostr::Kind::Custom(kind as u16), "")

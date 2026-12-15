@@ -806,7 +806,12 @@ mod authority_list {
 
         async fn apply(&self, channel: Uuid, event: &Event) -> AuthorityListWrite {
             self.db
-                .apply_authority_list(Scope::Channel(self.community, channel), event, now())
+                .apply_authority_list(
+                    Scope::Channel(self.community, channel),
+                    event,
+                    now(),
+                    crate::membership_authority::test_policy(),
+                )
                 .await
                 .expect("apply list")
         }
@@ -1310,7 +1315,7 @@ mod authority_list {
     /// membership, and the next list must still be newer than the one taken
     /// down: an older list is refused as not newer, a resend is a duplicate, and
     /// a newer list applies.
-    /// Mutation: read the head from live rows only in `held_head` (add
+    /// Mutation: read the head from live rows only in `newest_member_list` (add
     /// `deleted_at IS NULL`) → the older list is applied and the resend is
     /// refused as not newer, RED.
     #[tokio::test]
@@ -1672,8 +1677,13 @@ mod authority_list {
             let channel = sealed.channel;
             let waiting = event.clone();
             let mut task = tokio::spawn(async move {
-                db.apply_authority_list(Scope::Channel(community, channel), &waiting, now())
-                    .await
+                db.apply_authority_list(
+                    Scope::Channel(community, channel),
+                    &waiting,
+                    now(),
+                    crate::membership_authority::test_policy(),
+                )
+                .await
             });
             assert!(
                 tokio::time::timeout(Duration::from_millis(400), &mut task)
@@ -1704,12 +1714,14 @@ mod authority_list {
                 f.db.apply_authority_list(
                     Scope::Channel(f.community, racing.channel),
                     &older,
-                    now()
+                    now(),
+                    crate::membership_authority::test_policy()
                 ),
                 f.db.apply_authority_list(
                     Scope::Channel(f.community, racing.channel),
                     &newer,
-                    now()
+                    now(),
+                    crate::membership_authority::test_policy()
                 ),
             );
             let (first, second) = (first.expect("older"), second.expect("newer"));
