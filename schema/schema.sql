@@ -122,6 +122,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/relay_operators.sql
 \i tables/public/relay_admin_actions.sql
 \i tables/public/relay_admin_outbox.sql
+\i tables/public/operator_command_requests.sql
 \i tables/public/operator_listener_pubkeys.sql
 \i tables/public/operator_listener_outbox.sql
 \i tables/public/relay_operator_audit.sql

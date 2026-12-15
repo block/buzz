@@ -283,6 +283,8 @@ pub enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Propose, approve and run commands with two relay operators
+    AdminCommands(commands::admin_commands::AdminCommandsArgs),
     /// Archive, unarchive, and list archived agent identities
     #[command(subcommand)]
     Agents(AgentsCmd),
@@ -2950,6 +2952,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
     };
 
     match command {
+        Cmd::AdminCommands(args) => commands::admin_commands::dispatch(args, &client).await,
         Cmd::Agents(sub) => commands::agents::dispatch(sub, &client).await,
         Cmd::Messages(sub) => commands::messages::dispatch(sub, &client, &cli.format).await,
         Cmd::Channels(sub) => commands::channels::dispatch(sub, &client, &cli.format).await,

@@ -12,6 +12,7 @@ mod backfills;
 mod direct;
 mod error;
 mod migration;
+mod operator_commands;
 mod reads;
 
 use buzz_db::Scope;
@@ -64,6 +65,11 @@ pub fn router(state: Arc<crate::state::AppState>) -> Router {
         .route(
             "/feedback/{id}/attachments/{sha256}",
             get(feedback_attachment),
+        )
+        .route("/commands/{id}", get(operator_commands::inspect))
+        .route(
+            "/commands/{id}/{action}",
+            axum::routing::post(operator_commands::mutate),
         )
         .route("/operators", get(list_operators))
         .route("/operators/{pubkey}", put(upsert_operator))
@@ -1518,6 +1524,8 @@ fn summarize_body(body: &str, tags: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod postgres_tests {
+    mod operator_commands_postgres_tests;
+
     use super::*;
     use auth::ADMIN_API_PREFIX;
     use axum::{

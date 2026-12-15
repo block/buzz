@@ -17,6 +17,9 @@ pub fn canonical_channel_name(name: &str) -> &str {
         .trim_end()
 }
 
+/// Binds a signed kind:9002 event to a two-operator command request.
+pub const OPERATOR_COMMAND_TAG: &str = "operator-command";
+
 /// Maximum length of a canonical channel name, in characters. Matches
 /// `channels.name VARCHAR(255)`, so the relay can refuse a longer name before
 /// it stores the command event instead of failing when it applies it.

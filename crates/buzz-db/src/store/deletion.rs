@@ -107,6 +107,7 @@ pub const PURGE_BATCH_ROWS: i64 = 5_000;
 pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "nip_fi_profile_heads",
     "agent_grant_admissions",
+    "operator_command_requests",
     "api_tokens",
     "archived_identities",
     "artifact_heads",
@@ -216,6 +217,7 @@ const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
 pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "nip_fi_profile_heads",
     "agent_grant_admissions",
+    "operator_command_requests",
     "personal_read_frontiers",
     "personal_read_accounts",
     "workflow_approvals",
@@ -5287,6 +5289,8 @@ pub(crate) mod owner_provenance_contract {
 
 #[cfg(test)]
 pub(crate) mod postgres_tests {
+    mod operator_command_postgres_tests;
+
     use super::*;
     use crate::test_support::ScratchDb;
     use crate::Scope;

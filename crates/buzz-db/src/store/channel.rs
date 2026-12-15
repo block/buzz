@@ -1840,6 +1840,9 @@ pub struct ChannelMetadataEdit {
     /// Set when the actor is the channel's owner or admin. An operator rename
     /// without it applies only to a listed channel.
     pub channel_authority: bool,
+    /// When present, the exact approved request must be consumed atomically
+    /// with the channel write.
+    pub operator_command_id: Option<Uuid>,
 }
 
 /// The result of [`Db::apply_channel_metadata_event`].
@@ -1970,6 +1973,27 @@ pub(crate) async fn apply_channel_metadata_event(
             ));
         }
     }
+    if let Some(id) = edit.operator_command_id {
+        if !edit.operator_rename || !locked.listed() {
+            return Err(DbError::AccessDenied(
+                "operator commands can rename only listed channels".into(),
+            ));
+        }
+        let new_name = edit.columns.name.as_deref().ok_or_else(|| {
+            DbError::AccessDenied("operator command must rename a channel".into())
+        })?;
+        let (current_name, _) = locked.name_and_type();
+        let current_name = current_name.to_owned();
+        crate::operator_commands::consume_rename(
+            locked.tx(),
+            id,
+            channel_id,
+            &current_name,
+            new_name,
+            event,
+        )
+        .await?;
+    }
     let (locked_name, channel_type) = locked.name_and_type();
     // Any `admin_adds` tag, `false` too, is refused on a type that can never
     // have the setting, as `auto_join` is: a no-op write would still post an
@@ -2000,6 +2024,7 @@ pub(crate) async fn apply_channel_metadata_event(
         archived,
         operator_rename: _,
         channel_authority: _,
+        operator_command_id: _,
     } = edit;
     let actor = event.pubkey.to_bytes();
     if !columns.is_empty() {
