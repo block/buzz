@@ -375,6 +375,17 @@ async fn schedule(
     due: u64,
     text: &str,
 ) -> (String, Event) {
+    let (schedule_id, message, instruction) = schedule_instruction(author, channel, due, text);
+    publish(relay, author, evidence, &instruction).await;
+    (schedule_id, message)
+}
+
+fn schedule_instruction(
+    author: &Keys,
+    channel: &str,
+    due: u64,
+    text: &str,
+) -> (String, Event, Event) {
     let message = EventBuilder::new(Kind::Custom(9), text)
         .tag(tag(["h", channel]))
         .custom_created_at(Timestamp::from_secs(due))
@@ -392,8 +403,7 @@ async fn schedule(
     ])
     .sign_with_keys(author)
     .unwrap();
-    publish(relay, author, evidence, &instruction).await;
-    (schedule_id, message)
+    (schedule_id, message, instruction)
 }
 
 async fn assert_scheduled_owner_grant(
@@ -579,5 +589,40 @@ async fn queued_sends_follow_grant_changes(relay: &Relay, peer: Option<Relay>) {
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap(),
         json!([current.1])
+    );
+
+    // The same delegation can no longer enqueue: T has passed.
+    assert!(Timestamp::now().as_secs() >= delegation_deadline);
+    let (expired_id, _, expired) = schedule_instruction(
+        &agent,
+        &channel,
+        Timestamp::now().as_secs() + 20,
+        "after deadline",
+    );
+    let (status, body) = relay
+        .http_post(
+            A,
+            &agent,
+            &short_delegation,
+            "/events",
+            serde_json::to_string(&expired).unwrap(),
+        )
+        .await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::FORBIDDEN, "evidence rejected\n"),
+        "expired delegation enqueue"
+    );
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM scheduled_sends WHERE community_id = $1 AND schedule_id = $2",
+    )
+    .bind(community.id.as_uuid())
+    .bind(&expired_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored, 0,
+        "refused enqueue must not persist schedule {expired_id}"
     );
 }
