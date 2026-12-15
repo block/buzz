@@ -1846,20 +1846,11 @@ pub async fn emit_group_discovery_events(
         &relay_pubkey_hex,
         |channel, members| {
             // A group is published as mentionable only while the relay routes
-            // its mentions: the switch is on and the group is not archived.
-            let masked;
-            let channel = if channel.mentionable
-                && (!state.config.mentionable_groups || channel.archived_at.is_some())
-            {
-                masked = buzz_db::channel::ChannelRecord {
-                    mentionable: false,
-                    ..channel.clone()
-                };
-                &masked
-            } else {
-                channel
-            };
-            Ok(buzz_db::channel::group_metadata_tags(channel, members)
+            // its mentions (the builder also leaves out archived groups).
+            let channel = channel
+                .clone()
+                .publishing_mentionable(state.config.mentionable_groups);
+            Ok(buzz_db::channel::group_metadata_tags(&channel, members)
                 .into_iter()
                 .map(Tag::parse)
                 .collect::<Result<Vec<_>, _>>()?)

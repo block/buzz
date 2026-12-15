@@ -107,6 +107,16 @@ pub struct ChannelRecord {
 }
 
 impl ChannelRecord {
+    /// This record as kind:39000 should publish it when the writer may (or may
+    /// not) advertise the group as mentionable: `mentionable` stays only where
+    /// `allowed`. The relay passes its `mentionable_groups` switch; a writer
+    /// that cannot read the switch passes whether the group's live kind:39000
+    /// already advertises it, so it never turns the flag on.
+    pub fn publishing_mentionable(mut self, allowed: bool) -> Self {
+        self.mentionable &= allowed;
+        self
+    }
+
     /// The facts every group-state event publishes about this channel.
     pub fn identity(&self) -> ChannelIdentity {
         ChannelIdentity {
@@ -1161,11 +1171,14 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     if channel.admin_adds {
         tags.push(tag(&["admin_adds"]));
     }
-    // A group's mention settings, as stored. Only a group created before
-    // handles existed and not edited since has no handle; it cannot be
-    // mentionable, since turning that on stores one.
+    // A group's mention settings. Only a group created before handles existed
+    // and not edited since has no handle; it cannot be mentionable, since
+    // turning that on stores one. An archived group cannot be mentioned, so it
+    // is never published as mentionable; a writer that also knows the relay's
+    // switch masks the record first ([`ChannelRecord::publishing_mentionable`]).
+    let mentionable = channel.mentionable && channel.archived_at.is_none();
     if channel.channel_type == ChannelType::Group.as_str() {
-        if channel.mentionable {
+        if mentionable {
             tags.push(tag(&["mentionable"]));
         }
         if let Some(handle) = channel.handle.as_deref() {
@@ -1205,7 +1218,7 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     // A mentionable group is also findable by `#t:["mentionable"]`, so a
     // client lists every one in one read. A label never holds the value
     // after this release; one stored earlier is not repeated.
-    if channel.mentionable
+    if mentionable
         && channel.channel_type == ChannelType::Group.as_str()
         && !channel
             .labels
@@ -3049,6 +3062,16 @@ mod group_metadata_tag_tests {
             .map(|t| t[1].as_str())
             .collect();
         assert_eq!(t_values, ["group", "mentionable"]);
+        // An archived group is not published as mentionable.
+        let mut archived = group.clone();
+        archived.archived_at = Some(chrono::Utc::now());
+        let tags = group_metadata_tags(&archived, &[]);
+        assert!(!tags.contains(&mentionable));
+        assert!(!tags.contains(&vec!["t".to_string(), "mentionable".to_string()]));
+        assert!(tags.contains(&handle));
+        // A writer that may not advertise it masks the record.
+        let tags = group_metadata_tags(&group.clone().publishing_mentionable(false), &[]);
+        assert!(!tags.contains(&mentionable));
         let mut stream = group.clone();
         stream.channel_type = ChannelType::Stream.as_str().to_owned();
         let tags = group_metadata_tags(&stream, &[]);
