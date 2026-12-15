@@ -40,10 +40,15 @@ to approve a different change.
 This workflow accepts typed rename arguments. Ordinary channel edits keep
 their existing authorization and entry points.
 
-Before applying the operator command table migration, suspend any community
-deletion executors that do not purge `operator_command_requests` and let
-in-flight deletions finish. Include scheduled drain jobs with their own image.
-Apply the migration, upgrade every executor, and verify that each running
-version purges the new table before resuming deletions or enabling proposals.
-On rollback, keep compatible executors in service while the table can contain
-rows.
+## Upgrade and rollback
+
+Deploy a release containing [deletion compatibility PR #10488](https://github.com/block/buzz/pull/10488)
+on the relay and every community deletion executor before applying the
+operator command table migration. Include scheduled drain jobs that use a
+separate image. Verify the running versions before proceeding.
+
+After applying the migration, verify that `operator_command_requests`
+exists. Test proposal, independent approval, execution and retry against a
+disposable listed channel. While the table can contain rows, roll back
+deletion executors only to the compatibility release or a later release that
+purges the table.
