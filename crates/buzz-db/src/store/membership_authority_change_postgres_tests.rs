@@ -589,10 +589,9 @@ fn tag_value<'a>(tags: &'a [Vec<String>], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-fn policy(allow_upgrade: bool, allow_handoff: bool) -> AuthorityListPolicy<'static> {
+fn policy(allow_upgrade: bool) -> AuthorityListPolicy<'static> {
     AuthorityListPolicy {
         allow_upgrade,
-        allow_handoff,
         ..test_policy()
     }
 }
@@ -638,7 +637,7 @@ async fn an_owner_upgrades_a_channel_in_one_step() {
         Some(&service_hex),
     );
     let done = applied(
-        f.apply_with(&channel, &upgrade, policy(true, true))
+        f.apply_with(&channel, &upgrade, policy(true))
             .await
             .expect("apply"),
     );
@@ -693,7 +692,7 @@ async fn an_owner_upgrades_a_channel_in_one_step() {
         None,
     );
     let write = f
-        .apply_with(&channel, &again, policy(true, true))
+        .apply_with(&channel, &again, policy(true))
         .await
         .expect("apply");
     assert!(
@@ -702,7 +701,7 @@ async fn an_owner_upgrades_a_channel_in_one_step() {
     );
     let older = f.list_as(&channel, &service, t - 5, &[(&member, "owner")], None);
     let write = f
-        .apply_with(&channel, &older, policy(true, true))
+        .apply_with(&channel, &older, policy(true))
         .await
         .expect("apply");
     assert!(
@@ -711,7 +710,7 @@ async fn an_owner_upgrades_a_channel_in_one_step() {
     );
     let first = f.list_as(&channel, &service, t + 10, &[(&member, "owner")], None);
     applied(
-        f.apply_with(&channel, &first, policy(true, true))
+        f.apply_with(&channel, &first, policy(true))
             .await
             .expect("apply"),
     );
@@ -735,7 +734,7 @@ async fn an_owner_may_upgrade_a_channel_to_itself() {
         Some(&owner_hex),
     );
     let done = applied(
-        f.apply_with(&channel, &upgrade, policy(true, true))
+        f.apply_with(&channel, &upgrade, policy(true))
             .await
             .expect("apply"),
     );
@@ -751,7 +750,7 @@ async fn an_owner_may_upgrade_a_channel_to_itself() {
         None,
     );
     applied(
-        f.apply_with(&channel, &next, policy(true, true))
+        f.apply_with(&channel, &next, policy(true))
             .await
             .expect("apply"),
     );
@@ -931,7 +930,7 @@ async fn every_upgrade_precondition_is_enforced_and_a_refusal_writes_nothing() {
         let event = f.list_as(&channel, &signing, at, &[(&listed, role)], Some(&named));
         let before = f.snapshot(channel.channel).await;
         let write = f
-            .apply_with(&channel, &event, policy(allow_upgrade, true))
+            .apply_with(&channel, &event, policy(allow_upgrade))
             .await
             .expect("apply");
         assert!(refused(&write), "{label}: {write:?}");
@@ -1405,33 +1404,6 @@ async fn a_handoff_to_none_returns_the_channel_to_the_relay() {
     }
 }
 
-/// A handoff list is not applied where the policy doesn't allow handoffs, and
-/// is then refused whole.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn a_policy_without_handoff_refuses_a_handoff_whole() {
-    let f = Fixture::new().await;
-    let t = now() - 100;
-    let sealed = f.sealed().await;
-    let owner = key();
-    f.accept(&sealed, t, &[(&owner, "owner")]).await;
-    let before = f.snapshot(sealed.channel).await;
-    for next in [key_hex(), "none".to_string()] {
-        let handoff = f.list_naming(
-            &sealed,
-            t + 10,
-            &[(&owner, "owner"), (&key(), "member")],
-            Some(&next),
-        );
-        let write = f
-            .apply_with(&sealed, &handoff, policy(true, false))
-            .await
-            .expect("apply");
-        assert!(matches!(write, AuthorityListWrite::Handoff), "{write:?}");
-        assert_eq!(f.snapshot(sealed.channel).await, before);
-    }
-}
-
 fn key_hex() -> String {
     Keys::generate().public_key().to_hex()
 }
@@ -1480,7 +1452,7 @@ async fn a_change_waits_for_a_group_state_snapshot_and_ends_newer() {
             Scope::Channel(community, channel_id),
             &upgrade,
             now(),
-            policy(true, true),
+            policy(true),
         )
         .await
     });
@@ -1551,7 +1523,7 @@ async fn an_upgrade_naming_another_key_is_kept_like_a_handoff_list() {
         Some(&service.public_key().to_hex()),
     );
     applied(
-        f.apply_with(&channel, &upgrade, policy(true, true))
+        f.apply_with(&channel, &upgrade, policy(true))
             .await
             .expect("upgrade"),
     );
@@ -1564,7 +1536,7 @@ async fn an_upgrade_naming_another_key_is_kept_like_a_handoff_list() {
     // does the event, which nothing replaces.
     let first = f.list_as(&channel, &service, t + 10, &roster, None);
     applied(
-        f.apply_with(&channel, &first, policy(true, true))
+        f.apply_with(&channel, &first, policy(true))
             .await
             .expect("service"),
     );
@@ -1584,14 +1556,14 @@ async fn an_upgrade_naming_another_key_is_kept_like_a_handoff_list() {
     // upgrade list: it stops being one and is pruned.
     let back = f.list_as(&channel, &service, t + 20, &roster, Some(&owner_hex));
     applied(
-        f.apply_with(&channel, &back, policy(true, true))
+        f.apply_with(&channel, &back, policy(true))
             .await
             .expect("back"),
     );
     // The creator is the authority again, so the list names its own key.
     let again = f.list_as(&channel, &owner, t + 30, &roster, Some(&owner_hex));
     applied(
-        f.apply_with(&channel, &again, policy(true, true))
+        f.apply_with(&channel, &again, policy(true))
             .await
             .expect("owner again"),
     );
@@ -1613,7 +1585,7 @@ async fn an_upgrade_naming_another_key_is_kept_like_a_handoff_list() {
         Some(&other_hex),
     );
     applied(
-        f.apply_with(&other, &own, policy(true, true))
+        f.apply_with(&other, &own, policy(true))
             .await
             .expect("self upgrade"),
     );

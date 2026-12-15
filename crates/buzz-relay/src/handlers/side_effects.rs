@@ -2751,6 +2751,11 @@ async fn fenced_standing_eviction(
 /// kind:39001. The kind:39000 and kind:39001 refresh is retried by the outbox
 /// worker, as is the relay's kind:39002 roster after an ordinary kind:9000 or
 /// kind:9001; the notices and subscription closes are best effort.
+///
+/// A list that changed the channel's authority has `resigned` the relay's
+/// kind:39000 and kind:39001 (and, for a handoff to none, its kind:39002) in its
+/// own transaction; they are delivered last, after the people the list removed
+/// are out. Without them, the relay re-signs kind:39000 and kind:39001 here.
 pub(crate) async fn announce_authority_list(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -2758,11 +2763,12 @@ pub(crate) async fn announce_authority_list(
     authority: &[u8],
     channel_type: &str,
     changes: &buzz_db::membership_authority::AuthorityListChanges,
+    resigned: &[buzz_core::StoredEvent],
 ) {
     use buzz_db::channel::MemberRole;
     use futures_util::stream::{self, StreamExt};
 
-    if changes.is_empty() {
+    if changes.is_empty() && resigned.is_empty() {
         return;
     }
     let group = super::groups::is_group(channel_type);
@@ -2771,8 +2777,15 @@ pub(crate) async fn announce_authority_list(
     // The relay re-signs kind:39000 and kind:39001, whose admins follow the
     // list, before anyone is told: a member-added or member-removed
     // notification is the cue to read the channel, and what it reads must
-    // already be the new membership. It signs no kind:39002 for this channel.
-    if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
+    // already be the new membership. It signs no kind:39002 for a channel that
+    // has an authority.
+    if !resigned.is_empty() {
+        let relay_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
+        for stored in resigned {
+            let kind = event_kind_u32(&stored.event);
+            dispatch_persistent_event(tenant, state, stored, kind, &relay_hex, None).await;
+        }
+    } else if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
         warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
     }
 
