@@ -848,8 +848,9 @@ Save these. Losing any of them is data loss. See NOTES.txt printed by `helm inst
 - **Minimal-mode is not yet supported.** The relay's `BUZZ_PUBSUB=local` /
   filesystem media paths are upstream work in progress — even quickstart
   currently stands up real Redis and S3 rather than the relay's single-node
-  fallbacks. (Full-text search already runs in Postgres, so no separate search
-  service is provisioned.)
+  fallbacks. (Full-text search runs in Postgres by default, so the chart provisions no
+  search service; the optional OpenSearch backend is described in
+  [docs/opensearch-search-deployment.md](../../../docs/opensearch-search-deployment.md).)
 - **Cosign signing of the published chart** is a follow-up (the relay image is
   attested via `actions/attest-build-provenance`; the chart is not yet). The
   chart itself is published to GHCR — see [Releasing](#releasing).

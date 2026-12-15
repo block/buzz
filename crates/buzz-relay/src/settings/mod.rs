@@ -793,7 +793,7 @@ pub static SEARCH_INDEXER_WORKERS: Startup<usize> = startup(
         };
         crate::config::parse_search_indexer_workers(raw)
     }),
-    "OpenSearch indexer workers, 1 to 32, at most half the primary pool.",
+    "OpenSearch indexer workers, 1 to 32, each holding a connection from the indexer's own pool (workers + 2).",
 );
 pub static SEARCH_INDEXER_BATCH_SIZE: Startup<i64> = startup(
     "BUZZ_SEARCH_INDEXER_BATCH_SIZE",

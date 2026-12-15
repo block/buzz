@@ -131,7 +131,7 @@ Read once at startup.
 | `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` | `not set` | Refresh interval of each new index (positive, default 30s). |
 | `AWS_REGION` | `not set` | AWS region, the fallback for SigV4 and S3. |
 | `AWS_DEFAULT_REGION` | `not set` | AWS region used when AWS_REGION is blank. |
-| `BUZZ_SEARCH_INDEXER_WORKERS` | `1` | OpenSearch indexer workers, 1 to 32, at most half the primary pool. |
+| `BUZZ_SEARCH_INDEXER_WORKERS` | `1` | OpenSearch indexer workers, 1 to 32, each holding a connection from the indexer's own pool (workers + 2). |
 | `BUZZ_SEARCH_INDEXER_BATCH_SIZE` | `2000` | Outbox rows claimed per OpenSearch indexer batch, 1 to 10000 (default 2000). |
 
 ### Media
