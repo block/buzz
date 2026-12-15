@@ -111,6 +111,11 @@ impl Drop for Build {
     }
 }
 
+/// Held by tests that take build slots, so tests running in parallel never
+/// find every slot taken.
+#[cfg(test)]
+pub(crate) static SLOTS_IN_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +133,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_waiter_learns_how_the_build_ended() {
+        let _slots = SLOTS_IN_TESTS.lock().await;
         let ends: [(fn(Build), Waited); 3] = [
             (Build::stored, Waited::Stored),
             (Build::failed, Waited::Failed),
@@ -148,6 +154,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_waiter_gives_up_after_the_wait() {
+        let _slots = SLOTS_IN_TESTS.lock().await;
         let key = key("emoji");
         let _held = start(key.clone());
         let Start::InProgress(waiting) = start(key) else {

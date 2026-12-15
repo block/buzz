@@ -561,8 +561,12 @@ async fn prepare_image_metadata(
         ext.clone(),
         body.clone(),
     );
-    let (mut meta, thumbs, decoded) = tokio::task::spawn_blocking(move || {
-        generate_upload_sync(&cfg, &sha, &bytes, &mime_ref, &ext_ref, keep)
+    // The decode holds the claim, so dropping the upload mid-decode doesn't
+    // free its slot while the full-size image is still in memory.
+    let (mut meta, thumbs, decoded, build) = tokio::task::spawn_blocking(move || {
+        let (meta, thumbs, decoded) =
+            generate_upload_sync(&cfg, &sha, &bytes, &mime_ref, &ext_ref, keep)?;
+        Ok::<_, MediaError>((meta, thumbs, decoded, build))
     })
     .await
     .map_err(|_| MediaError::Internal)??;
@@ -627,16 +631,27 @@ impl AfterUpload {
             started,
         } = self;
         let built = async {
-            let webp = tokio::task::spawn_blocking(move || match source {
-                Source::Decoded(img) => still_variant(img, variant),
-                Source::Original(body, mime) => generate_variant_sync(&body, &mime, variant),
+            // The encoder owns the claim and its slot: dropping this future,
+            // as on lease loss, doesn't stop a blocking job, so another build
+            // of this variant may start only once the encoder exits.
+            #[cfg(test)]
+            let held = tests::held_encoder(&sha256);
+            let (build, webp) = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                tests::hold_encoder(held);
+                let webp = match source {
+                    Source::Decoded(img) => still_variant(img, variant),
+                    Source::Original(body, mime) => generate_variant_sync(&body, &mime, variant),
+                };
+                (build, webp)
             })
             .await
-            .map_err(|_| MediaError::Internal)??;
-            put_variant(&storage, &sha256, variant, &webp).await
+            .map_err(|_| MediaError::Internal)?;
+            put_variant(&storage, &sha256, variant, &webp?).await?;
+            Ok::<_, MediaError>(build)
         };
         match built.await {
-            Ok(()) => {
+            Ok(build) => {
                 build.stored();
                 record_build("upload", started);
             }
@@ -746,6 +761,86 @@ mod tests {
             upload_ip_header: None,
             upload_port_header: None,
         }
+    }
+
+    type HeldEncoder = (
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
+
+    static HELD_ENCODERS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, HeldEncoder>>,
+    > = std::sync::LazyLock::new(Default::default);
+
+    /// Pause the encoder of the next variant build after an upload of
+    /// `sha256`. The receiver resolves once the encoder runs; it stays paused
+    /// until the sender sends or drops.
+    fn hold_encoder_of(
+        sha256: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (running, encoder_runs) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        HELD_ENCODERS
+            .lock()
+            .unwrap()
+            .insert(sha256.to_owned(), (running, released));
+        (encoder_runs, release)
+    }
+
+    pub(super) fn held_encoder(sha256: &str) -> Option<HeldEncoder> {
+        HELD_ENCODERS.lock().unwrap().remove(sha256)
+    }
+
+    pub(super) fn hold_encoder(held: Option<HeldEncoder>) {
+        if let Some((running, released)) = held {
+            let _ = running.send(());
+            let _ = released.recv();
+        }
+    }
+
+    /// Dropping an upload's variant build, as on lease loss, leaves the
+    /// variant claimed until its encoder exits, so a waiter can't start a
+    /// second decode beside it.
+    #[tokio::test]
+    async fn a_dropped_build_keeps_its_claim_until_its_encoder_exits() {
+        use crate::thumbnail::MEDIUM;
+        use crate::variant_build::Waited;
+
+        let _slots = variant_build::SLOTS_IN_TESTS.lock().await;
+        let sha256 = uuid::Uuid::new_v4().simple().to_string();
+        let key = MEDIUM.key(&sha256);
+        let Start::Started(build) = variant_build::start(key.clone()) else {
+            panic!("nothing else builds {key}");
+        };
+        let (encoder_runs, release) = hold_encoder_of(&sha256);
+        let config = MediaConfig {
+            // Never reached: the build is dropped before it stores anything.
+            s3_endpoint: "http://localhost:9000".to_string(),
+            s3_access_key: "unused".to_string(),
+            s3_secret_key: "unused".to_string(),
+            ..test_config()
+        };
+        let after = AfterUpload {
+            storage: Arc::new(MediaStorage::new(&config).unwrap()),
+            build,
+            variant: MEDIUM,
+            source: Source::Decoded(image::DynamicImage::new_rgb8(1600, 1200)),
+            sha256,
+            started: Instant::now(),
+        };
+        let run = tokio::spawn(after.run());
+        encoder_runs.await.unwrap();
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+
+        let Start::InProgress(encoding) = variant_build::start(key) else {
+            panic!("the variant stays claimed while its encoder runs");
+        };
+        drop(release);
+        assert_eq!(encoding.wait().await, Waited::Abandoned);
     }
 
     /// A 640x640 image, so its thumbnail is 320x320, whose left half has the
@@ -1259,6 +1354,7 @@ mod minio_tests {
             }
         }
 
+        let _slots = variant_build::SLOTS_IN_TESTS.lock().await;
         let recorder = metrics_util::debugging::DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         // The test runtime runs every task on this thread.
