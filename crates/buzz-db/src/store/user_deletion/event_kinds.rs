@@ -125,10 +125,8 @@ pub const STORED_ELSEWHERE: &[i32] = &[1984, 42000];
 
 /// The relay never stores these signed events.
 pub const NOT_STORED: &[i32] = &[
-    // Allowlist commands update community state and leave only a replay receipt.
-    9037, 9038,
-    // Ephemeral kinds (NIP-01: 20000–29999).
-    20001, 20002, 20003, 22242, 24134, 24200, 24242, 24243, 24245, 24810, 27235, 28936,
+    // Allowlist commands (9037/9038) leave only replay receipts. The rest are ephemeral.
+    9037, 9038, 20001, 20002, 20003, 22242, 24134, 24200, 24242, 24243, 24245, 24810, 27235, 28936,
 ];
 
 /// Unregistered kinds that old data can still hold. Content deletes them.
