@@ -3053,6 +3053,12 @@ mod tests {
                 "3e8b0f4d-5c6a-4b8d-be9f-a0b1c2d3e4f5",
                 &[&["handle", "design"]],
             ),
+            // A group from before handles has none until it is edited, so
+            // its name never resolves.
+            group(
+                "6b1e3c7a-8f9d-4eb0-a1c2-d3e4f5061728",
+                &[&["name", "legacy"], &["mentionable"]],
+            ),
             group(
                 "4f9c1a5e-6d7b-4c9e-8fa0-b1c2d3e4f506",
                 &[&["handle", "twin"], &["mentionable"]],
@@ -3126,6 +3132,7 @@ mod tests {
             ("retired", "no mentionable group"),
             ("nobody", "no mentionable group"),
             ("twin", "more than one"),
+            ("legacy", "no mentionable group"),
             ("Not A Handle", "lowercase letters"),
         ] {
             let error = send("hi", &[handle]).await.unwrap_err();

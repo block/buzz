@@ -906,6 +906,8 @@ mod tests {
         assert_eq!(output[0]["group_id"], GROUP);
         assert_eq!(output[0]["handle"], "reviewers");
         assert_eq!(output[0]["mentionable"], true);
+        // The relay's `["t", "mentionable"]` marker is not a label.
+        assert_eq!(output[0]["labels"], json!([]));
         assert_eq!(output[1]["handle"], "quiet");
         assert_eq!(output[1]["mentionable"], false);
         assert!(output[0].get("channel_id").is_none(), "{output}");
