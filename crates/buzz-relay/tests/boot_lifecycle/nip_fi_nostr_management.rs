@@ -439,7 +439,7 @@ async fn queued_messages_keep_their_original_grant_across_disable_and_remove() {
 #[ignore = "requires PostgreSQL and Redis"]
 async fn queued_messages_follow_grant_changes_committed_on_another_pod() {
     let relay = Relay::start(SCHEDULING);
-    let manager = Relay::start(SCHEDULING);
+    let manager = Relay::start(&[]);
     queued_sends_follow_grant_changes(&relay, &manager).await;
 }
 
@@ -454,7 +454,7 @@ async fn queued_sends_follow_grant_changes(relay: &Relay, manager: &Relay) {
     let community = seed(A, false).await;
     let author = &community.owner;
     let agent = Keys::generate();
-    relay.set_enabled(&community, true).await;
+    manager.set_enabled(&community, true).await;
     let first_add = edit_event_at(
         A,
         author,
@@ -462,7 +462,7 @@ async fn queued_sends_follow_grant_changes(relay: &Relay, manager: &Relay) {
         author,
         Timestamp::from_secs(Timestamp::now().as_secs() - 1),
     );
-    relay.assert_edit_applied(&community, &first_add).await;
+    manager.assert_edit_applied(&community, &first_add).await;
     let evidence = self_evidence(author, A);
     let delegated = agent_evidence(&agent, author);
 
