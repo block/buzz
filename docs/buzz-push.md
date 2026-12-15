@@ -59,3 +59,17 @@ losing community membership or their allowlist entry when the relay requires
 one. Private channels, unlisted channels, DMs and system channels still require
 membership. Anyone in the community can already read a listed channel with
 `REQ`, so the exception wakes no one for content they cannot read.
+
+A message (kind:9, 40002, 40003) or forum post or comment (kind:45001,
+45003) that tags a mentionable group with `g` counts every current member of
+the group, except its author, as `p`-tagged, while the relay's
+`BUZZ_MENTIONABLE_GROUPS` switch is on (NOSTR.md, Mentionable groups). Those
+members match `#p` lease filters, count toward `p_tags_max` beside the
+event's own `p` tags (each member the group adds once), and are woken in a listed channel they are not in exactly as a
+`p`-tagged non-member is. Everything else still reads the event as sent: a
+lease still needs to be eligible and to pass the event's own read gates, and
+leases cannot select by `#g`. Members are read when the event is matched,
+usually within seconds of it being stored, so someone who joins the group in
+that gap can be woken. A non-member's wake is delivered only while they are
+still in the group; a channel member's wake already queued is delivered even
+if they leave the group first, since they can read the channel either way.
