@@ -417,16 +417,22 @@ pub(crate) async fn resolve_mention_groups(
     // derived from its name, which may repeat another's. One read serves
     // every handle, from the writer: a replica that has not seen a handle
     // move to another group would mention the group that gave it up.
-    let groups: Vec<GroupSummary> = client
-        .query_all_bounded(
+    let events = client
+        .query_paginated(
             serde_json::json!({
                 "kinds": [39000],
                 "#t": [GROUP_TYPE],
                 "consistency": "strong",
             }),
-            MAX_RESOLVED_GROUPS,
+            MAX_RESOLVED_GROUPS + 1,
         )
-        .await?
+        .await?;
+    if events.len() > MAX_RESOLVED_GROUPS as usize {
+        return Err(CliError::Other(format!(
+            "could not resolve group handles: the community has more than {MAX_RESOLVED_GROUPS} groups"
+        )));
+    }
+    let groups: Vec<GroupSummary> = events
         .iter()
         .filter(|event| is_group(&ChannelSummary::from_event(event)))
         .map(GroupSummary::from_event)
