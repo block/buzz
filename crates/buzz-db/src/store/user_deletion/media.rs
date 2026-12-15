@@ -226,6 +226,12 @@ impl Db {
     }
 }
 
+/// Tables media cleanup changes, for the table registry's check. Stored files
+/// are outside the database. Written by hand: keep it in sync with the media
+/// cleanup SQL.
+#[cfg(test)]
+pub(super) const CLEANED_TABLES: &[&str] = &["media_uploaders"];
+
 fn validate_keys(pubkeys: &[String]) -> Result<Vec<Vec<u8>>> {
     if pubkeys.is_empty() || pubkeys.len() > MAX_TARGETS {
         return Err(DbError::InvalidData(

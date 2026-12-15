@@ -14,6 +14,8 @@ mod inventory;
 mod media;
 /// Profile cleanup with read-only preview and bounded delete batches.
 pub mod profile_batches;
+/// What user deletion does with every relay table; shared by every stage.
+pub mod table_registry;
 pub use agent_ownership::UserDeletionTargets;
 mod requests;
 pub use discovery::normalize_user_deletion_pubkey;
