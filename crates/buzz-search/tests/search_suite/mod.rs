@@ -370,8 +370,8 @@ pub async fn search_does_not_return_other_community_events(backend: Backend) {
 }
 
 pub async fn kind0_search_by_display_name_works_without_flattening(backend: Backend) {
-    // The case I worried might regress without the kind:0 content-flattening
-    // hack. Postgres FTS over raw JSON content tokenizes through the
+    // Profiles are found by display name without flattening kind:0 content:
+    // Postgres FTS over the raw JSON content tokenizes through the
     // punctuation and finds display_name/nip05 values.
     let (pool, fx) = Fixture::setup(backend).await;
 
