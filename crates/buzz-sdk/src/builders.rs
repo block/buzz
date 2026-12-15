@@ -1104,13 +1104,13 @@ pub fn build_create_channel(
 pub const MAX_GROUP_INITIAL_MEMBERS: usize = 32;
 
 /// Build a create event (kind 9007) for a group: a named list of people
-/// (`channel_type = group`, NOSTR.md "Groups"). A group is always open and
-/// has `admin_adds` on, so the event says both. `creator` is the signer, who
-/// becomes the owner; `members` are people added beside them. As the relay
-/// does, repeats and the creator are dropped from `members` before the
-/// [`MAX_GROUP_INITIAL_MEMBERS`] cap applies. The relay refuses the create
-/// if any of them, or the creator, is an agent. Check the relay's NIP-11
-/// `buzz-groups` extension first: a relay without it refuses the type.
+/// (`channel_type = group`, NOSTR.md "Groups"). A group is always open, and
+/// this builder makes it admin-adds, so the event says both. `creator` is the
+/// signer, who becomes the owner; `members` are people added beside them.
+/// As the relay does, repeats and the creator are dropped from `members`
+/// before the [`MAX_GROUP_INITIAL_MEMBERS`] cap applies. The relay refuses
+/// the create if any of them, or the creator, is an agent. Check the relay's
+/// NIP-11 `buzz-groups` extension first: a relay without it refuses the type.
 pub fn build_create_group(
     channel_id: Uuid,
     name: &str,

@@ -28,8 +28,8 @@ const GROUP_TYPE: &str = "group";
 /// Most kind:39002 memberships `groups list --member` reads.
 const MAX_LISTED_MEMBERSHIPS: u32 = 10_000;
 
-/// A group as `groups list` and `get` print it. Channel settings that a group
-/// cannot change (type, visibility, `admin_adds`, `ttl`) are left out.
+/// A group as `groups list` and `get` print it. Channel settings that this
+/// command does not manage (type, visibility, `admin_adds`, `ttl`) are left out.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct GroupSummary {
     group_id: String,
