@@ -158,7 +158,8 @@ enum Command {
         #[command(subcommand)]
         command: deletions::DeletionsCommand,
     },
-    /// Replace or retire the deployment's OpenSearch message index generation.
+    /// List, start, abort, promote, replace or retire the deployment's
+    /// OpenSearch message index generations.
     SearchIndex {
         #[command(subcommand)]
         command: search_index::SearchIndexCommand,

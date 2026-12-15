@@ -3215,11 +3215,8 @@ async fn handle_bridge_search(
             }
             // Defense-in-depth: apply the full per-event visibility gate, which
             // covers author-only kinds, the persona shared-gate (kind:30175), and
-            // result-gated kinds. Kind:30175 is not in the FTS positive allowlist
-            // today (migration 8 indexes only 0,9,40002,45001,45003), so this
-            // branch cannot currently return unshared persona content — but the
-            // check here ensures that a future FTS allowlist change cannot silently
-            // reopen the bypass.
+            // result-gated kinds, so no search backend's choice of kinds can
+            // return an event the reader may not see.
             if !crate::handlers::req::event_visible_to_reader(&stored.event, pubkey_bytes) {
                 continue;
             }

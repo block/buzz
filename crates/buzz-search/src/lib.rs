@@ -146,8 +146,9 @@ impl SearchService {
     /// generation supports the `has` field (mapping version 6+).
     ///
     /// Returns [`SearchError::Unsupported`] when Postgres/shadow or an older
-    /// mapping is serving, and propagates transient registry errors (e.g.
-    /// [`SearchError::Registry`]) so callers can distinguish 400 from 503.
+    /// mapping is serving, and propagates a failed read of the index registry
+    /// as it is, so callers can answer an unsupported query apart from a
+    /// failed read.
     pub async fn ensure_search_has_supported(&self) -> Result<(), SearchError> {
         let Some(opensearch) = &self.opensearch else {
             return Err(SearchError::Unsupported(backend::HAS_REQUIRES_OPENSEARCH));

@@ -346,7 +346,8 @@ pub struct Config {
     /// and the settings of new indexes: `BUZZ_OPENSEARCH_INDEX_SHARDS`,
     /// `BUZZ_OPENSEARCH_INDEX_REPLICAS`, `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL`).
     /// When set, admitted messages are queued in the search outbox and the
-    /// indexer keeps the index up to date; searches still use Postgres.
+    /// indexer keeps the index up to date; `BUZZ_SEARCH_BACKEND` decides
+    /// whether searches read it.
     pub opensearch: Option<buzz_search::opensearch::OpenSearchConfig>,
 
     /// Search indexer workers on the lease-holding instance
