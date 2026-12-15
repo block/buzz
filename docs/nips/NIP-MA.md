@@ -389,8 +389,9 @@ A relay MUST accept the list as an upgrade when its signer holds the
 `owner` role on the channel's current membership, the channel has no
 authority, isn't a default channel and isn't archived, the list names a
 key (not `none`), matches the channel's `d`, `t`, `P` and `community`, is
-newer than every list the relay has accepted for the channel (including
-handoff lists from before the channel went back to the relay), and is no
+newer than every list the relay has accepted or signed for the channel
+(including its own lists and handoff lists from before the channel went
+back to the relay), and is no
 more than 10 minutes ahead of the relay's clock. It MUST reject an
 upgrade list that fails any of these. When it accepts one, as one atomic
 step, the relay:
@@ -404,6 +405,11 @@ From then on the channel works like one created with that authority. Its
 first list from the authority has to be newer than the upgrade list. If the
 owner named another key, the owner's later lists are rejected like anyone
 else's.
+
+As with any authority's list, the relay doesn't enforce the channel's
+role limits on an upgrade list (a group's people-only rule, for example);
+the signer is trusted to keep them, as in [What the authority
+promises](#what-the-authority-promises).
 
 Upgrading changes what people see. Joining an open channel becomes a
 request, and `join_role` stops applying, because roles come only from the
@@ -434,11 +440,16 @@ channel.
   authority publishes a newer list. Pending requests stay pending, for the
   new authority to decide.
 - **To `none`:** the channel becomes an ordinary channel, starting from the
-  handoff list. The relay signs its kind:39002 again and applies requests as
-  it does elsewhere. Pending requests are dropped, as if withdrawn, and
-  decided ones stay. An owner can upgrade the channel again later. A
-  reader pinned to the creator follows a later upgrade the creator signs;
-  any other reader that followed the channel to `none` needs a fresh pin.
+  handoff list. The relay signs its kind:39002 again, each one newer than
+  the handoff list (which can be up to 10 minutes ahead of the relay's
+  clock), and applies requests as it does elsewhere. Pending requests are
+  dropped as if withdrawn: the relay deletes them in the same step. Decided
+  requests and their decisions stay, and everything stored while the channel
+  had an authority keeps that era's read rules, so removed people can still
+  read the handoff list and the decisions that name them. An owner can
+  upgrade the channel again later. A reader pinned to the creator follows a
+  later upgrade the creator signs; any other reader that followed the
+  channel to `none` needs a fresh pin.
 
 No owner or admin takes part in a handoff, and none can block or force one.
 
