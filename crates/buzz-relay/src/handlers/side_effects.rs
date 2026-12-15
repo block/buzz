@@ -612,8 +612,17 @@ pub async fn validate_standard_deletion_event(
         // it wrote as a member.
         let write =
             super::ingest::ChannelWrite::for_own_target_kind(event_kind_u32(&target_event.event));
-        if let (super::ingest::ChannelWrite::Post, Some(channel_id)) =
-            (write, target_event.channel_id)
+        // A request that waits for its authority is the requester's to take
+        // back, member or not.
+        let own_pending_request = super::membership_authority::is_own_pending_request(
+            state,
+            tenant.community(),
+            &target_event,
+            &actor_bytes,
+        )
+        .await?;
+        if let (super::ingest::ChannelWrite::Post, Some(channel_id), false) =
+            (write, target_event.channel_id, own_pending_request)
         {
             match super::ingest::check_channel_membership(
                 tenant.community(),
@@ -643,6 +652,14 @@ pub async fn validate_standard_deletion_event(
             tenant.community(),
             event_kind_u32(&target_event.event),
             target_event.channel_id,
+        )
+        .await?;
+        super::membership_authority::refuse_request_record_deletion(
+            state,
+            tenant.community(),
+            &target_event,
+            super::membership_authority::RequestRecordDeleter::Author,
+            &actor_bytes,
         )
         .await?;
     }
@@ -1165,6 +1182,14 @@ pub async fn validate_admin_event(
                 tenant.community(),
                 event_kind_u32(&target_event.event),
                 Some(channel_id),
+            )
+            .await?;
+            super::membership_authority::refuse_request_record_deletion(
+                state,
+                tenant.community(),
+                &target_event,
+                super::membership_authority::RequestRecordDeleter::Admin,
+                &[],
             )
             .await?;
             Ok(())

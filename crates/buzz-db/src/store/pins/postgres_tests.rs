@@ -609,6 +609,7 @@ async fn a_message_delete_locks_only_the_months_it_reads() {
                     Some(created_at),
                     None,
                     None,
+                    crate::store::membership_authority_requests::Removal::Member,
                 )
                 .await
                 .expect("delete");

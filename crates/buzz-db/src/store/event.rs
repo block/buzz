@@ -3801,6 +3801,7 @@ impl Db {
                     Some(target.created_at),
                     target.parent_event_id,
                     target.root_event_id,
+                    crate::store::membership_authority_requests::Removal::Member,
                 )
                 .await?;
             deleted.push(was_deleted);

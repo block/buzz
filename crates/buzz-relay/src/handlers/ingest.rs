@@ -3157,6 +3157,61 @@ fn ingest_authority_list<'a>(
     })
 }
 
+/// The channel of a kind:5's targets and whether it takes back only its sender's own pending
+/// membership requests (which needs no channel membership).
+struct DeletionTargets {
+    channel_id: Option<Uuid>,
+    withdraws_own_request: bool,
+}
+
+/// Boxed here, not built in `ingest_event_in_mode`: its opt-level-0 frame, nested in a scheduled send.
+fn deletion_targets<'a>(
+    tenant: &'a TenantContext,
+    state: &'a Arc<AppState>,
+    event: &'a Event,
+) -> IngestFuture<'a, DeletionTargets> {
+    Box::pin(async move {
+        let target_ids = crate::handlers::side_effects::extract_target_event_ids(event);
+        if target_ids.is_empty() {
+            return Ok(DeletionTargets {
+                channel_id: None,
+                withdraws_own_request: false,
+            });
+        }
+        let actor = effective_message_author(event, &state.relay_keypair.public_key());
+        let mut targets = Vec::with_capacity(target_ids.len());
+        for target_id in &target_ids {
+            targets.push(
+                crate::handlers::side_effects::authorized_standard_deletion_target(
+                    tenant, state, &actor, target_id,
+                )
+                .await
+                .map_err(|e| {
+                    IngestError::Internal(format!("error: looking up deletion target: {e}"))
+                })?
+                .ok_or_else(|| {
+                    IngestError::Rejected(format!(
+                        "invalid: {}",
+                        crate::handlers::side_effects::DELETION_TARGET_DENIED
+                    ))
+                })?,
+            );
+        }
+        let withdraws_own_request = super::membership_authority::withdraws_only_own_requests(
+            state,
+            tenant.community(),
+            &targets,
+            &actor,
+        )
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: looking up deletion target: {e}")))?;
+        Ok(DeletionTargets {
+            channel_id: targets[0].channel_id,
+            withdraws_own_request,
+        })
+    })
+}
+
 async fn ingest_event_in_mode(
     state: &Arc<AppState>,
     tracer: &Arc<dyn buzz_conformance::Tracer>,
@@ -3530,6 +3585,9 @@ async fn ingest_event_in_mode(
         None
     };
     let target_denied = |reason: &str| IngestError::Rejected(format!("invalid: {reason}"));
+    // Whether this kind:5 takes back only its sender's own pending membership
+    // requests, which needs no channel membership.
+    let mut withdraws_own_request = false;
     let mut channel_id = if kind_u32 == KIND_REACTION {
         let reader = effective_message_author(&event, &state.relay_keypair.public_key());
         match derive_reaction_channel(tenant.community(), &state.db, &event, &reader).await {
@@ -3557,23 +3615,9 @@ async fn ingest_event_in_mode(
         // the target exists and where. The target's channel, soft-deleted or
         // not (kind:5 carries no h-tag), then faces the token-channel,
         // membership, and archived checks.
-        match crate::handlers::side_effects::extract_target_event_ids(&event).first() {
-            Some(target_id) => {
-                let actor = effective_message_author(&event, &state.relay_keypair.public_key());
-                crate::handlers::side_effects::authorized_standard_deletion_target(
-                    tenant, state, &actor, target_id,
-                )
-                .await
-                .map_err(|e| {
-                    IngestError::Internal(format!("error: looking up deletion target: {e}"))
-                })?
-                .ok_or_else(|| {
-                    target_denied(crate::handlers::side_effects::DELETION_TARGET_DENIED)
-                })?
-                .channel_id
-            }
-            None => None,
-        }
+        let targets = deletion_targets(tenant, state, &event).await?;
+        withdraws_own_request = targets.withdraws_own_request;
+        targets.channel_id
     } else {
         extract_channel_id(&event)
     };
@@ -3646,7 +3690,7 @@ async fn ingest_event_in_mode(
         _ => None,
     };
     if let Some(ch_id) = channel_id {
-        if !skips_membership_gate(kind_u32) {
+        if !skips_membership_gate(kind_u32) && !withdraws_own_request {
             // Spec AuthCheck (line 794): emit the verdict at the actual
             // call site. claimed_community comes from the event's h tag
             // (recorded separately to bite M2 / M8 — claim or A-host

@@ -165,6 +165,140 @@ pub(crate) async fn refuse_member_list_deletion(
     }
 }
 
+/// Refusal for a kind:9005 that targets a request the authority has not yet
+/// decided. Only its requester can take a pending request back, with a
+/// kind:5: a channel admin removing it would decide it unseen.
+pub(crate) const PENDING_REQUEST_UNREMOVABLE: &str =
+    "a pending membership request can't be removed";
+
+/// Refusal for a kind:5 or kind:9005 that targets a request the authority
+/// has decided, or a decision. The relay keeps both for the life of the
+/// channel. (NIP-MA forbids only removing a pending request; refusing these
+/// too is this relay's reading of "keeps a request and its decision".)
+pub(crate) const REQUEST_RECORD_UNDELETABLE: &str =
+    "a decided membership request and its decision can't be deleted";
+
+/// Refusal for a kind:5 by anyone but the requester of a pending request: an
+/// agent's owner may delete the agent's events, but the request is the
+/// requester's to take back, not its owner's.
+pub(crate) const WITHDRAWAL_NOT_BY_REQUESTER: &str =
+    "only the requester can withdraw a pending membership request";
+
+/// Who asks to delete a request record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestRecordDeleter {
+    /// A kind:5. The deletion path has already established that the sender may
+    /// delete the target (its author, or its agent's owner); a pending request
+    /// is taken back only by the key that stored it.
+    Author,
+    /// A kind:9005 by a channel admin.
+    Admin,
+}
+
+/// The request-record rules for deleting `target`, in the channel it was
+/// stored in:
+///
+/// - a kind:9023 decision is never deleted;
+/// - a decided request is never deleted;
+/// - a pending request is deleted only by its requester: the key stored with
+///   it, which must be `actor` ([`RequestRecordDeleter::Author`]).
+///
+/// Any other event, and a request that has no row (it was withdrawn, or the
+/// channel has no membership authority and keeps no rows), pass. Callers run
+/// it after they have decided the sender may delete the target.
+pub(crate) async fn refuse_request_record_deletion(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    target: &buzz_core::StoredEvent,
+    by: RequestRecordDeleter,
+    actor: &[u8],
+) -> anyhow::Result<()> {
+    use buzz_core::membership_authority::decision::is_request_kind;
+    let kind = u32::from(target.event.kind.as_u16());
+    let is_decision = kind == buzz_core::kind::KIND_NIP29_REQUEST_DECISION;
+    let Some(channel) = target
+        .channel_id
+        .filter(|_| is_decision || is_request_kind(kind))
+    else {
+        return Ok(());
+    };
+    if is_decision {
+        anyhow::bail!(REQUEST_RECORD_UNDELETABLE);
+    }
+    match state
+        .db
+        .get_membership_request(
+            buzz_db::Scope::Channel(community, channel),
+            target.event.id.as_bytes(),
+        )
+        .await?
+    {
+        None => Ok(()),
+        Some(request) if request.decided => anyhow::bail!(REQUEST_RECORD_UNDELETABLE),
+        Some(_) if by == RequestRecordDeleter::Admin => {
+            anyhow::bail!(PENDING_REQUEST_UNREMOVABLE)
+        }
+        Some(request) if request.pubkey.as_slice() != actor => {
+            anyhow::bail!(WITHDRAWAL_NOT_BY_REQUESTER)
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// Whether `actor` withdraws its own pending request by deleting `target`:
+/// the request is `actor`'s own and still pending (only a channel with a
+/// membership authority has such a request). Such a deletion needs no channel membership, since a
+/// request that waits for the authority may outlive the requester's access
+/// (it can be removed from a private channel while its request stands).
+pub(crate) async fn is_own_pending_request(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    target: &buzz_core::StoredEvent,
+    actor: &[u8],
+) -> anyhow::Result<bool> {
+    let kind = u32::from(target.event.kind.as_u16());
+    let Some(channel) = target
+        .channel_id
+        .filter(|_| buzz_core::membership_authority::decision::is_request_kind(kind))
+    else {
+        return Ok(false);
+    };
+    if target.event.pubkey.to_bytes().as_slice() != actor {
+        return Ok(false);
+    }
+    Ok(state
+        .db
+        .get_membership_request(
+            buzz_db::Scope::Channel(community, channel),
+            target.event.id.as_bytes(),
+        )
+        .await?
+        .is_some_and(|request| !request.decided))
+}
+
+/// Whether a kind:5 naming `targets` takes back only its sender's own pending
+/// requests: every target is one. A kind:5 that names anything else too (an
+/// ordinary message, another person's request) faces the channel's membership
+/// gate for the whole event, so the withdrawal can't carry it past the gate.
+/// (Ingest takes one target per kind:5 today; this keeps the gate right if
+/// that changes.)
+pub(crate) async fn withdraws_only_own_requests(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    targets: &[buzz_core::StoredEvent],
+    actor: &[u8],
+) -> anyhow::Result<bool> {
+    if targets.is_empty() {
+        return Ok(false);
+    }
+    for target in targets {
+        if !is_own_pending_request(state, community, target, actor).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The refusal for every kind:39002 that is not an accepted authority list.
 /// It is the answer a client has always got for the relay's own kind.
 const RELAY_ONLY: &str = "restricted: relay-only kind";
