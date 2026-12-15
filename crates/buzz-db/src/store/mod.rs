@@ -20,6 +20,8 @@ pub mod backfill;
 pub mod channel;
 /// Channel membership and roster persistence.
 pub mod channel_members;
+/// Acceptance-time channel-wide recipient evidence.
+pub mod channel_mentions;
 /// Community lifecycle and host-map persistence.
 pub mod community;
 /// Monotonic community auth policy and operator acceptance receipts.

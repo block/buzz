@@ -1161,6 +1161,12 @@ pub static LIVE_MENTIONS_ENABLED: Startup<bool> = startup(
     Parse::Lenient(false, exactly_true),
     "Serve live mention subscriptions across readable channels (exactly true).",
 );
+pub static CHANNEL_MENTIONS_ENABLED: Startup<bool> = startup(
+    "BUZZ_CHANNEL_MENTIONS_ENABLED",
+    SERVER,
+    Parse::Lenient(false, exactly_true),
+    "Record channel-wide mention recipients at acceptance; enable fleet-wide after upgrade (exactly true).",
+);
 
 // ── Feature flag provider ──────────────────────────────────────────────────
 
@@ -1862,6 +1868,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &MEMBERSHIP_SNAPSHOT_ENABLED,
     &MEMBERSHIP_PUBLIC_ENABLED,
     &LIVE_MENTIONS_ENABLED,
+    &CHANNEL_MENTIONS_ENABLED,
     &FEATURE_FLAGS_PROVIDER,
     &LAUNCHDARKLY_SDK_KEY,
     &LAUNCHDARKLY_RELAY_PROXY_URL,

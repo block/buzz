@@ -54,6 +54,7 @@ Read once at startup.
 | `BUZZ_HUDDLE_AUDIO_AVAILABLE` | `true` | Advertise huddle audio; set false on horizontally scaled relays. |
 | `BUZZ_EPHEMERAL_TTL_OVERRIDE` | `not set` | Force every ephemeral channel to this TTL in seconds (testing). |
 | `BUZZ_LIVE_MENTIONS_ENABLED` | `false` | Serve live mention subscriptions across readable channels (exactly true). |
+| `BUZZ_CHANNEL_MENTIONS_ENABLED` | `false` | Record channel-wide mention recipients at acceptance; enable fleet-wide after upgrade (exactly true). |
 
 ### Database and Redis
 

@@ -110,6 +110,7 @@ pub(super) fn selection(item: &Value) -> Result<(&'static str, &'static str)> {
     Ok(match item["table"].as_str() {
         Some("events") => ("events", "id=decode($2->>'id','hex') AND created_at=($2->>'created_at')::timestamptz"),
         Some("reactions") => ("reactions", "event_id=decode($2->>'event_id','hex') AND event_created_at=($2->>'event_created_at')::timestamptz AND pubkey=decode($2->>'pubkey','hex') AND emoji=$2->>'emoji'"),
+        Some("event_channel_mentions") => ("event_channel_mentions", "event_id=decode($2->>'event_id','hex') AND pubkey_hex=$2->>'pubkey_hex'"),
         Some("event_mentions") => ("event_mentions", "event_id=decode($2->>'event_id','hex') AND pubkey_hex=$2->>'pubkey_hex'"),
         Some("push_match_queue") => ("push_match_queue", "event_id=decode($2->>'event_id','hex')"),
         Some("push_wake_outbox") => ("push_wake_outbox", "id=($2->>'id')::uuid"),

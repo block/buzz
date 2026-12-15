@@ -21,6 +21,10 @@ pub const BASE_PATH: &str = "/buzz/v1";
 /// `buzz_v1` descriptor is set.
 pub const VERSION: u32 = 2;
 
+/// Opt-in channel-wide recipient evidence on `/me/mentions`
+/// (`include_channel_mentions=true`), listed only with the fleet switch on.
+pub const CHANNEL_MENTIONS_EXTENSION: &str = "buzz-v1-channel-mentions";
+
 /// Narrow versioned router; unknown accessory paths never return SPA HTML.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()

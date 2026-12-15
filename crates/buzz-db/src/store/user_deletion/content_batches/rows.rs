@@ -48,6 +48,11 @@ pub(super) async fn event_rows(
     let reason = json!({"type": "event_records"});
     for (table, key, warning) in [
         (
+            "event_channel_mentions",
+            "jsonb_build_object('pubkey_hex',pubkey_hex,'event_id',encode(event_id,'hex'))",
+            "NULL::text",
+        ),
+        (
             "event_mentions",
             "jsonb_build_object('pubkey_hex',pubkey_hex,'event_id',encode(event_id,'hex'))",
             "NULL::text",

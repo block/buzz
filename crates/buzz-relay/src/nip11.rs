@@ -576,6 +576,11 @@ pub(crate) async fn nip11_document(
                 max_intents: MAX_INTENTS,
                 eligible_kinds: ELIGIBLE_KINDS,
             });
+            if state.config.channel_mentions_enabled {
+                info.supported_extensions
+                    .get_or_insert_default()
+                    .push(crate::api::buzz_v1::CHANNEL_MENTIONS_EXTENSION.to_string());
+            }
         }
         if state.config.membership_snapshot_enabled {
             info.membership_snapshot = Some(serde_json::json!({

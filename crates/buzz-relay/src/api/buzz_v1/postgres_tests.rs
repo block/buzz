@@ -570,10 +570,12 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
         .ensure_configured_community(Scope::Fleet, &host)
         .await
         .unwrap();
-    for enabled in [false, true] {
+    for (enabled, channel_mentions) in [(false, false), (false, true), (true, false), (true, true)]
+    {
         let mut state = (*fixture).clone();
         let config = Arc::make_mut(&mut state.config);
         config.buzz_v1_enabled = enabled;
+        config.channel_mentions_enabled = channel_mentions;
         config.buzz_v1_retention_seconds = 1234;
         let state = Arc::new(state);
         for known_host in [true, false] {
@@ -611,16 +613,23 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                     "enabled={enabled} known_host={known_host} path={path}"
                 );
                 // A `buzz-v1-` extension names an addition to version 2, so it
-                // is listed only where `buzz_v1` is served. None exists yet, so
-                // this is a tripwire for the first addition.
-                let names_an_addition = doc["supported_extensions"]
+                // is listed only where `buzz_v1` is served, and channel
+                // evidence only with its own switch on as well.
+                let additions: Vec<&str> = doc["supported_extensions"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .any(|name| name.as_str().is_some_and(|n| n.starts_with("buzz-v1-")));
-                assert!(
-                    !names_an_addition || enabled,
-                    "enabled={enabled} known_host={known_host} path={path}"
+                    .filter_map(Value::as_str)
+                    .filter(|name| name.starts_with("buzz-v1-"))
+                    .collect();
+                let expected: &[&str] = if enabled && channel_mentions {
+                    &[super::CHANNEL_MENTIONS_EXTENSION]
+                } else {
+                    &[]
+                };
+                assert_eq!(
+                    additions, expected,
+                    "enabled={enabled} channel_mentions={channel_mentions} known_host={known_host} path={path}"
                 );
                 if enabled && known_host {
                     // Exactly these fields: context and thread-cap limits are
@@ -1224,4 +1233,258 @@ async fn accessory_message_intents_round_trip() {
     // mark_read names a message.
     let result = f.write(json!([{"type":"mark_read","target":target}])).await;
     assert_eq!(result["outcomes"], json!([{"status":"invalid"}]));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn channel_evidence_is_opt_in_and_independent_of_server_read_and_mute() {
+    let mut f = Accessory::new().await;
+    Arc::make_mut(&mut Arc::make_mut(&mut f.state).config).channel_mentions_enabled = true;
+    buzz_db::channel_mentions::set_enabled(true);
+    sqlx::query("INSERT INTO users (community_id,pubkey) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+        .bind(f.community.as_uuid())
+        .bind(f.actor.public_key().as_bytes().as_slice())
+        .execute(f.state.db.pool())
+        .await
+        .unwrap();
+    let event = EventBuilder::new(Kind::Custom(9), "everyone")
+        .tags([
+            Tag::parse(["h", &f.channel.to_string()]).unwrap(),
+            Tag::parse(["mention-all", "people"]).unwrap(),
+        ])
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.state
+        .db
+        .insert_event(Scope::Channel(f.community, f.channel), &event)
+        .await
+        .unwrap();
+    assert!(f.get("/buzz/v1/me/mentions").await["rows"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let path = "/buzz/v1/me/mentions?include_channel_mentions=true&limit=1";
+    let page = f.get(path).await;
+    assert_eq!(page["rows"][0]["id"], event.id.to_hex());
+    assert_eq!(page["rows"][0]["mention_kind"], "channel");
+    assert_eq!(page["rows"][0]["audience"], "people");
+    assert!(page["rows"][0].get("unread").is_none());
+    f.write(json!([{"type":"set_state","target":{"channel_id":f.channel},"state":"muted"}]))
+        .await;
+    f.write(json!([{"type":"mark_read","target":{"channel_id":f.channel},"message_id":event.id.to_hex()}])).await;
+    assert_eq!(f.get(path).await["rows"], page["rows"]);
+    let direct = f.post("direct", 601, true).await;
+    let first = f.get(path).await;
+    assert_eq!(first["rows"][0]["id"], direct);
+    assert_eq!(first["rows"][0]["mention_kind"], "direct");
+    let cursor = first["next"].as_str().unwrap();
+    assert_eq!(
+        f.get(&format!("{path}&before={cursor}")).await["rows"][0]["id"],
+        event.id.to_hex()
+    );
+    for invalid in [
+        format!("/buzz/v1/me/mentions?before={cursor}"),
+        format!("{path}&unread=true"),
+    ] {
+        let proof = proof(&f.actor, &f.host, &invalid, "GET", None);
+        assert_eq!(
+            request(f.state.clone(), &f.host, &invalid, "GET", Some(&proof), b"")
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn channel_evidence_direct_precedence_precedes_async_p_index_and_revokes_access() {
+    let mut f = Accessory::new().await;
+    Arc::make_mut(&mut Arc::make_mut(&mut f.state).config).channel_mentions_enabled = true;
+    buzz_db::channel_mentions::set_enabled(true);
+    sqlx::query("INSERT INTO users (community_id,pubkey) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+        .bind(f.community.as_uuid())
+        .bind(f.actor.public_key().as_bytes().as_slice())
+        .execute(f.state.db.pool())
+        .await
+        .unwrap();
+    let event = EventBuilder::new(Kind::Custom(9), "mixed addressing")
+        .tags([
+            Tag::parse(["h", &f.channel.to_string()]).unwrap(),
+            Tag::parse(["mention-all", "people"]).unwrap(),
+            Tag::parse(["p", &f.actor.public_key().to_hex()]).unwrap(),
+        ])
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.state
+        .db
+        .insert_event(Scope::Channel(f.community, f.channel), &event)
+        .await
+        .unwrap();
+    let path = "/buzz/v1/me/mentions?include_channel_mentions=true";
+    let page = f.get(path).await;
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["rows"][0]["mention_kind"], "direct");
+    sqlx::query("UPDATE channel_members SET removed_at=now() WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3")
+        .bind(f.community.as_uuid()).bind(f.channel).bind(f.actor.public_key().as_bytes().as_slice())
+        .execute(f.state.db.pool()).await.unwrap();
+    assert!(f.get(path).await["rows"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn channel_evidence_workflow_owner_is_attribution_unless_also_personally_addressed() {
+    let mut f = Accessory::new().await;
+    Arc::make_mut(&mut Arc::make_mut(&mut f.state).config).channel_mentions_enabled = true;
+    buzz_db::channel_mentions::set_enabled(true);
+    sqlx::query("INSERT INTO users (community_id,pubkey) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+        .bind(f.community.as_uuid())
+        .bind(f.actor.public_key().as_bytes().as_slice())
+        .execute(f.state.db.pool())
+        .await
+        .unwrap();
+    for direct in [false, true] {
+        let owner = f.actor.public_key().to_hex();
+        let mut tags = vec![
+            Tag::parse(["h", &f.channel.to_string()]).unwrap(),
+            Tag::parse(["mention-all", "people"]).unwrap(),
+            Tag::parse(["buzz:workflow", "true"]).unwrap(),
+            Tag::parse(["p", &owner, "", "owner"]).unwrap(),
+        ];
+        if direct {
+            tags.push(Tag::parse(["p", &owner]).unwrap());
+        }
+        let event = EventBuilder::new(Kind::Custom(9), format!("workflow direct {direct}"))
+            .tags(tags)
+            .sign_with_keys(&f.other)
+            .unwrap();
+        f.state
+            .db
+            .insert_event(Scope::Channel(f.community, f.channel), &event)
+            .await
+            .unwrap();
+        let page = f
+            .get("/buzz/v1/me/mentions?include_channel_mentions=true")
+            .await;
+        let row = page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == event.id.to_hex())
+            .unwrap();
+        assert_eq!(
+            row["mention_kind"],
+            if direct { "direct" } else { "channel" }
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn channel_evidence_direct_rows_match_the_mentions_reader() {
+    let mut f = Accessory::new().await;
+    Arc::make_mut(&mut Arc::make_mut(&mut f.state).config).channel_mentions_enabled = true;
+    buzz_db::channel_mentions::set_enabled(true);
+    let actor = f.actor.public_key().to_hex();
+    let channel = |name: &'static str, kind| {
+        let db = f.state.db.clone();
+        let (community, owner) = (f.community, f.actor.public_key().to_bytes());
+        async move {
+            db.create_channel(
+                Scope::Home(community),
+                name,
+                kind,
+                buzz_db::channel::ChannelVisibility::Open,
+                None,
+                &owner,
+                None,
+            )
+            .await
+            .unwrap()
+            .id
+        }
+    };
+    let forum = channel("forum", buzz_db::channel::ChannelType::Forum).await;
+    let workflow = channel("workflow", buzz_db::channel::ChannelType::Workflow).await;
+    let group = channel("group", buzz_db::channel::ChannelType::Group).await;
+    let mention = |channel: uuid::Uuid, kind: u16, extra: Vec<Tag>| {
+        let mut tags = vec![
+            Tag::parse(["h", &channel.to_string()]).unwrap(),
+            Tag::parse(["p", &actor]).unwrap(),
+        ];
+        tags.extend(extra);
+        EventBuilder::new(Kind::Custom(kind), format!("{channel} {kind}"))
+            .tags(tags)
+            .sign_with_keys(&f.other)
+            .unwrap()
+    };
+    let post = mention(forum, 45001, vec![]);
+    let comment = mention(
+        forum,
+        45003,
+        vec![Tag::parse(["e", &post.id.to_hex(), "", "reply"]).unwrap()],
+    );
+    let in_workflow = mention(workflow, 9, vec![]);
+    let in_group = mention(group, 9, vec![]);
+    let at = |event: &nostr::Event| {
+        chrono::DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).unwrap()
+    };
+    for (channel, event) in [
+        (forum, &post),
+        (forum, &comment),
+        (workflow, &in_workflow),
+        (group, &in_group),
+    ] {
+        let db = &f.state.db;
+        // The comment is stored as a reply rooted in the post, as ingest does.
+        let thread = (event.id == comment.id).then(|| buzz_db::event::ThreadMetadataParams {
+            event_id: comment.id.as_bytes(),
+            event_created_at: at(&comment),
+            channel_id: forum,
+            parent_event_id: Some(post.id.as_bytes()),
+            parent_event_created_at: Some(at(&post)),
+            root_event_id: Some(post.id.as_bytes()),
+            root_event_created_at: Some(at(&post)),
+            depth: 1,
+            broadcast: false,
+        });
+        db.insert_event_with_thread_metadata(Scope::Channel(f.community, channel), event, thread)
+            .await
+            .unwrap();
+        db.insert_mentions(Scope::Channel(f.community, channel), event)
+            .await
+            .unwrap();
+    }
+    let direct = f.get("/buzz/v1/me/mentions").await.to_string();
+    let page = f
+        .get("/buzz/v1/me/mentions?include_channel_mentions=true")
+        .await;
+    let row = |id: String| {
+        page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .cloned()
+    };
+    // Every direct mention the existing reader lists, and only those, keeps
+    // its row when a client opts into channel-wide evidence.
+    for (event, listed) in [
+        (&post, true),
+        (&comment, true),
+        (&in_workflow, true),
+        (&in_group, false),
+    ] {
+        let id = event.id.to_hex();
+        assert_eq!(direct.contains(&id), listed, "mentions reader: {direct}");
+        let found = row(id);
+        assert_eq!(found.is_some(), listed, "evidence: {page}");
+        if let Some(found) = found {
+            assert_eq!(found["mention_kind"], "direct");
+        }
+    }
+    assert_eq!(
+        row(comment.id.to_hex()).unwrap()["root_id"],
+        post.id.to_hex()
+    );
 }

@@ -126,6 +126,8 @@ async fn batch_crossing_selection_pages_removes_side_rows_before_events() {
                 .execute(db.pool()).await.unwrap();
         }
     }
+    sqlx::query("INSERT INTO event_channel_mentions (community_id,event_id,pubkey_hex,channel_id,event_created_at,received_at,audience) SELECT community_id,event_id,pubkey_hex,$2,event_created_at,now(),'people' FROM event_mentions WHERE community_id=$1")
+        .bind(c.as_uuid()).bind(ch).execute(db.pool()).await.unwrap();
     let mut opts = options(c, &alice);
     opts.batch_size = 100;
     let result = db
@@ -133,7 +135,7 @@ async fn batch_crossing_selection_pages_removes_side_rows_before_events() {
         .run_message_batches(&opts, ExecutionMode::Delete, None, &mut Vec::new())
         .await
         .unwrap();
-    assert_eq!(result.items, 103);
+    assert_eq!(result.items, 104);
     assert_eq!(row(&db, c, &survivor).await, before);
     let remaining: i64 =
         sqlx::query_scalar("SELECT count(*) FROM event_mentions WHERE community_id=$1")
@@ -142,6 +144,13 @@ async fn batch_crossing_selection_pages_removes_side_rows_before_events() {
             .await
             .unwrap();
     assert_eq!(remaining, 0);
+    let channel_remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM event_channel_mentions WHERE community_id=$1")
+            .bind(c.as_uuid())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(channel_remaining, 0);
 }
 
 pub(super) async fn row(db: &Db, community: CommunityId, e: &nostr::Event) -> Value {

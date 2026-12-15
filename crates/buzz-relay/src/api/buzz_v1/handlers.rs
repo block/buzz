@@ -35,6 +35,8 @@ pub(super) struct ActivityQuery {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MentionsQuery {
+    /// Opt into recipient evidence without server read/mute state.
+    include_channel_mentions: Option<bool>,
     /// Cursor of the next older page.
     before: Option<String>,
     limit: Option<usize>,
@@ -240,6 +242,20 @@ pub(super) async fn mentions(
     tokio::time::timeout(Duration::from_secs(8), async {
         let principal = auth::authorize(&state, &slot, &headers, &uri, "GET", None).await?;
         let Query(query) = query.map_err(|_| Error::invalid())?;
+        if query.include_channel_mentions == Some(true) {
+            if !state.config.channel_mentions_enabled || query.unread == Some(true) {
+                return Err(Error::invalid());
+            }
+            let (before,limit)=parse_page(query.before,query.limit,"evidence1",&[2]).ok_or_else(Error::invalid)?;
+            let page=state.db.mention_evidence(principal.tenant.community(),&principal.actor,
+                state.config.buzz_v1_retention_seconds,before.as_ref(),limit).await.map_err(|_| Error::unavailable())?;
+            auth::recheck(&state,&headers,&principal).await?;
+            let channels:Vec<Uuid>=page.rows.iter().map(|r|r.channel_id).collect::<BTreeSet<_>>().into_iter().collect();
+            let memberships=state.db.membership_pairs(Scope::Channels(principal.tenant.community(),channels.clone()),
+                &[principal.actor.to_bytes().to_vec()]).await.map_err(|_| Error::unavailable())?;
+            if memberships.len()!=channels.len() { return Err(Error::unavailable()); }
+            return auth::response(json!({"rows":page.rows,"next":page.next.as_ref().map(|c|encode_cursor(c,"evidence1"))}));
+        }
         let (query, filter) = parse_mentions(query).ok_or_else(Error::invalid)?;
         let page = read(&state, &headers, &principal, &query).await?;
         auth::json_response(body(
@@ -428,6 +444,7 @@ mod tests {
 
     fn feed(before: Option<String>, unread: bool) -> MentionsQuery {
         MentionsQuery {
+            include_channel_mentions: None,
             before,
             limit: None,
             unread: unread.then_some(true),
@@ -566,6 +583,7 @@ mod tests {
         assert!(parse_query(query(Some("thread,mention"), None)).is_none());
 
         let (page, all) = parse_mentions(MentionsQuery {
+            include_channel_mentions: None,
             limit: Some(50),
             ..feed(None, false)
         })

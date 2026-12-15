@@ -167,6 +167,15 @@ when many of them cannot be shown (deleted, or in a channel the person left),
 a page can come back short, or empty, with a `next`: follow it. `next` is null
 only at the end of the feed.
 
+#### Channel-wide mentions (`buzz-v1-channel-mentions`)
+
+Listed in `supported_extensions` only when the relay records who a
+channel-wide message addressed (NIP-EM). Then `include_channel_mentions=true`
+on this feed returns recipient evidence instead: the same rows plus `at` and
+`mention_kind` (`direct` or `channel`; channel rows carry `audience`), with no
+unread state or mute. It cannot be combined with `unread=true`, and its cursors
+are not valid without it. See `docs/channel-mention-deployment.md`.
+
 ### Totals
 
 `totals` is the number of unread rows of each kind over the whole set,
