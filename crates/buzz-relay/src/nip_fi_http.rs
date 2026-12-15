@@ -541,72 +541,89 @@ where
     }
 
     let community = resolve_for_admission(communities, headers).await;
-    // Every denial names the verified NIP-98 key, as shadow's does.
-    let signed = std::cell::Cell::new(None);
-    let extract_nip98 = || {
-        let proof = extract_nip98();
-        signed.set(proof.as_ref().ok().filter(|p| p.signed).map(|p| p.pubkey));
-        proof
-    };
-    let record = |deny: WouldDeny| {
-        let label = crate::nip_fi_shadow::label(&community);
-        crate::nip_fi_shadow::record_denial("http", label, deny.by(signed.get()));
-    };
-    let (proof, assertion, now_mono) = evaluate_enforce_steps(
-        headers,
-        community.as_ref(),
-        verifier,
-        deny_map,
-        extract_nip98,
-    )
-    .map_err(
-        |EnforceDenial {
-             deny,
-             pubkey,
-             result,
-         }| {
-            record(deny);
-            if let Some(result) = result {
-                slot.attempt(AuthMethod::NipFi, pubkey, pubkey.is_some());
-                slot.finish(result);
-            }
-            let reason = match deny.stage {
-                Stage::Pairing => Some("nip_fi_http_key_mismatch"),
-                Stage::DenySet if deny.class == DenialClass::AuthorizationDenied => {
-                    Some("nip_fi_http_denied_pubkey")
+    // Every denial names the verified NIP-98 key, as shadow's does. The
+    // block ends the `Cell` borrow before the virtual issuer's awaits.
+    let (proof, assertion, now_mono) = {
+        let signed = std::cell::Cell::new(None);
+        let extract_nip98 = || {
+            let proof = extract_nip98();
+            signed.set(proof.as_ref().ok().filter(|p| p.signed).map(|p| p.pubkey));
+            proof
+        };
+        let record = |deny: WouldDeny| {
+            let label = crate::nip_fi_shadow::label(&community);
+            crate::nip_fi_shadow::record_denial("http", label, deny.by(signed.get()));
+        };
+        let (proof, assertion, now_mono) = evaluate_enforce_steps(
+            headers,
+            community.as_ref(),
+            verifier,
+            deny_map,
+            extract_nip98,
+        )
+        .map_err(
+            |EnforceDenial {
+                 deny,
+                 pubkey,
+                 result,
+             }| {
+                record(deny);
+                if let Some(result) = result {
+                    slot.attempt(AuthMethod::NipFi, pubkey, pubkey.is_some());
+                    slot.finish(result);
                 }
-                _ => None,
-            };
-            if let Some(reason) = reason {
-                metrics::counter!("buzz_auth_failures_total", "reason" => reason).increment(1);
-            }
-            if deny.stage == Stage::Community {
-                crate::nip_fi_core::community_denial(communities, headers, deny.class)
-            } else {
-                http_denial(deny.class)
-            }
-        },
-    )?;
-    // The handler may have awaited (tenant lookup) since the guard resolved
-    // the community; a snapshot that went stale meanwhile admits nothing.
-    if let Ok(community) = &community {
-        community.deadline().check().map_err(|class| {
-            record(WouldDeny::new(
-                Stage::Deadline,
-                class,
-                crate::nip_fi_shadow::STALE,
-            ));
-            slot.attempt(AuthMethod::NipFi, Some(proof.pubkey), true);
-            slot.finish(AuthResult::Denied(
-                crate::access::AuthReason::AuthorizationUnavailable,
-            ));
-            http_denial(class)
-        })?;
+                let reason = match deny.stage {
+                    Stage::Pairing => Some("nip_fi_http_key_mismatch"),
+                    Stage::DenySet if deny.class == DenialClass::AuthorizationDenied => {
+                        Some("nip_fi_http_denied_pubkey")
+                    }
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    metrics::counter!("buzz_auth_failures_total", "reason" => reason).increment(1);
+                }
+                if deny.stage == Stage::Community {
+                    crate::nip_fi_core::community_denial(communities, headers, deny.class)
+                } else {
+                    http_denial(deny.class)
+                }
+            },
+        )?;
+        // The handler may have awaited (tenant lookup) since the guard resolved
+        // the community; a snapshot that went stale meanwhile admits nothing.
+        if let Ok(community) = &community {
+            community.deadline().check().map_err(|class| {
+                record(WouldDeny::new(
+                    Stage::Deadline,
+                    class,
+                    crate::nip_fi_shadow::STALE,
+                ));
+                slot.attempt(AuthMethod::NipFi, Some(proof.pubkey), true);
+                slot.finish(AuthResult::Denied(
+                    crate::access::AuthReason::AuthorizationUnavailable,
+                ));
+                http_denial(class)
+            })?;
+        }
+        (proof, assertion, now_mono)
+    };
+
+    // The virtual issuer's last checks: agent-key exclusivity and a grant
+    // still current in shared storage. A denial is terminal, like any above.
+    let label = crate::nip_fi_shadow::label(&community);
+    if let Some(class) = virtual_http_denial(owner_state, &community, &assertion, &proof).await {
+        let deny = WouldDeny::new(Stage::Owner, class, "virtual_grant");
+        crate::nip_fi_shadow::record_denial("http", label, deny.by(Some(proof.pubkey)));
+        slot.attempt(AuthMethod::NipFi, Some(proof.pubkey), true);
+        slot.finish(AuthResult::Denied(match class {
+            DenialClass::AuthorizationDenied => crate::access::AuthReason::Restricted,
+            _ => crate::access::AuthReason::AuthorizationUnavailable,
+        }));
+        return Err(http_denial(class));
     }
 
     // Step 8: admit. An agent token's admission ends at its owner step, so
     // its verdict is recorded when the request ends.
-    let label = crate::nip_fi_shadow::label(&community);
     if assertion.owner().is_none() || !defer_agent_verdict(&label, proof.pubkey) {
         crate::nip_fi_shadow::record_admit("http", &label);
     }
@@ -619,6 +636,41 @@ where
         extra: proof.extra,
         signed: proof.signed,
     })
+}
+
+/// [`crate::nip_fi_core::virtual_admission_denial`] for an HTTP request: the
+/// stored owner of the proven key decides self-evidence exclusivity. Without
+/// relay state a virtual assertion cannot be checked, so it is unavailable.
+async fn virtual_http_denial<X>(
+    state: Option<&crate::state::AppState>,
+    community: &Result<ResolvedCommunity, DenialClass>,
+    assertion: &VerifiedAssertion,
+    proof: &Nip98Proof<X>,
+) -> Option<DenialClass> {
+    if !assertion.is_virtual_issuer() {
+        return None;
+    }
+    let (Some(state), Ok(Ok(Some(virtual_community)))) = (
+        state,
+        community.as_ref().map(ResolvedCommunity::virtual_issuer),
+    ) else {
+        return Some(DenialClass::AuthorizationUnavailable);
+    };
+    let owner = match assertion.owner() {
+        Some(_) => None,
+        None => match crate::handlers::auth::admitted_owner(
+            state,
+            virtual_community.community,
+            proof.pubkey,
+            None,
+        )
+        .await
+        {
+            Ok(owner) => owner,
+            Err(denial) => return Some(denial.class),
+        },
+    };
+    crate::nip_fi_core::virtual_admission_denial(state, assertion, owner).await
 }
 
 /// Record the verdict enforce would reach for a request whose NIP-98 step

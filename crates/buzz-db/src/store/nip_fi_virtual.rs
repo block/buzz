@@ -127,12 +127,17 @@ impl Db {
         Ok(self.nip_fi_virtual_grant(issuer, pubkey).await? == Some(generation))
     }
 
-    /// List active keys in the serving community for assertion verification.
-    pub async fn nip_fi_virtual_keys(&self, scope: Scope) -> Result<Vec<[u8; 32]>> {
+    /// The serving community's active grants, `(key, generation)`, for
+    /// assertion verification: one read decides trust and the generation the
+    /// admitted session captures.
+    pub async fn nip_fi_virtual_community_grants(
+        &self,
+        scope: Scope,
+    ) -> Result<Vec<([u8; 32], i64)>> {
         let community_id = *scope.home_key()?.as_uuid();
         let mut conn = acquire_writer(&self.pool, WriterOperation::Authorization).await?;
-        let keys: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT g.pubkey FROM nip_fi_virtual_grants g
+        let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT g.pubkey, g.generation FROM nip_fi_virtual_grants g
              JOIN communities c ON c.id = g.community_id
              WHERE g.community_id = $1 AND g.generation IS NOT NULL
                AND c.archived_at IS NULL AND c.deleted_at IS NULL AND c.deletion_state = 'active'
@@ -141,7 +146,9 @@ impl Db {
         .bind(community_id)
         .fetch_all(&mut *conn)
         .await?;
-        keys.into_iter().map(key_bytes).collect()
+        rows.into_iter()
+            .map(|(key, generation)| Ok((key_bytes(key)?, generation)))
+            .collect()
     }
 
     /// Snapshot of the active grants for the local socket close scan.

@@ -403,6 +403,27 @@ pub(crate) async fn admitted_owner(
     }
 }
 
+/// Socket refusal for a virtual-issuer admission check (see
+/// [`crate::nip_fi_core::virtual_admission_denial`]).
+pub(crate) const fn virtual_denial(class: buzz_auth::DenialClass) -> AdmissionDenial {
+    match class {
+        buzz_auth::DenialClass::AuthorizationDenied => AdmissionDenial {
+            metric: "nip_fi_virtual_denied",
+            reason: "restricted: authorization denied",
+            outcome: AuthOutcome::NotRelayMember,
+            class,
+            owner_reason: None,
+        },
+        _ => AdmissionDenial {
+            metric: "nip_fi_virtual_unavailable",
+            reason: "restricted: authorization unavailable",
+            outcome: AuthOutcome::RelayMembershipCheckError,
+            class: buzz_auth::DenialClass::AuthorizationUnavailable,
+            owner_reason: None,
+        },
+    }
+}
+
 /// Refusal when a proven agent's owner link cannot be recorded. Without the
 /// link, revoking the owner cannot find the agent's live sockets.
 pub(crate) const OWNER_LINK_ERROR: &str = "error: internal error recording agent owner";
@@ -925,18 +946,29 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             );
             // An admitted owner (NIP-OA, a NIP-FI agent token, or a stored
             // `agent_owner_pubkey`) makes this socket an agent's.
-            let admitted_agent =
+            let owner =
                 match admitted_owner(&state, conn.tenant.community(), pubkey, nip_oa_owner).await {
-                    Ok(Some(owner)) => {
-                        state.conn_manager.set_admitted_owner(conn_id, owner);
-                        true
-                    }
-                    Ok(None) => false,
+                    Ok(owner) => owner,
                     Err(denial) => {
                         deny_admission(&conn, &attempt, &event_id_hex, denial);
                         return;
                     }
                 };
+            if let Some(owner) = owner {
+                state.conn_manager.set_admitted_owner(conn_id, owner);
+            }
+            let admitted_agent = owner.is_some();
+            // The virtual issuer's last checks, after the bind: a concurrent
+            // owner link or grant removal is either seen here or closes the
+            // bound socket.
+            if let Some(assertion) = &conn.nip_fi_assertion {
+                if let Some(class) =
+                    crate::nip_fi_core::virtual_admission_denial(&state, assertion, owner).await
+                {
+                    deny_admission(&conn, &attempt, &event_id_hex, virtual_denial(class));
+                    return;
+                }
+            }
             let denial = match final_admission_denial(
                 &state,
                 conn.tenant.community(),

@@ -1147,8 +1147,17 @@ async fn run_active_audio_connection(
     if let Ok(Some(owner)) = owner {
         control.bind_owner(owner);
     }
+    let virtual_denial = match (&owner, &nip_fi_assertion) {
+        (Ok(owner), Some(assertion)) => {
+            crate::nip_fi_core::virtual_admission_denial(&state, assertion, *owner)
+                .await
+                .map(crate::handlers::auth::virtual_denial)
+        }
+        _ => None,
+    };
     let denial = match owner {
         Err(denial) => Some(denial),
+        Ok(_) if virtual_denial.is_some() => virtual_denial,
         Ok(_) => {
             crate::handlers::auth::final_admission_denial(
                 &state,
