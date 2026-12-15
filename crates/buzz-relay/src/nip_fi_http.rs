@@ -66,7 +66,6 @@ use crate::nip_fi_core::ResolvedCommunity;
 use crate::nip_fi_core::{
     asserted_key_matches, assertion_denied, evaluate_attached_assertion, http_denial, Communities,
 };
-use buzz_auth::CommunityBinding;
 
 /// One resolution of the request `Host`, shared by every step of a request.
 pub(crate) type Resolution = Result<ResolvedCommunity, DenialClass>;
@@ -555,7 +554,7 @@ where
     };
     let (proof, assertion, now_mono) = evaluate_enforce_steps(
         headers,
-        community.as_deref(),
+        community.as_ref(),
         verifier,
         deny_map,
         extract_nip98,
@@ -636,7 +635,7 @@ async fn observe_shadow_verdict<D: HttpDenyMap>(
 ) {
     let community = resolve_for_admission(communities, headers).await;
     let mut verdict =
-        evaluate_enforce_steps(headers, community.as_deref(), verifier, deny_map, || {
+        evaluate_enforce_steps(headers, community.as_ref(), verifier, deny_map, || {
             signed.map(|key| Nip98Proof::new(key, ())).ok_or(())
         })
         .map_err(|d| d.deny)
@@ -726,7 +725,7 @@ impl EnforceDenial {
 /// effects, so shadow observation can share it. Only the enforcing caller logs.
 fn evaluate_enforce_steps<D, X, E, F>(
     headers: &HeaderMap,
-    community: Result<&CommunityBinding, &DenialClass>,
+    community: Result<&ResolvedCommunity, &DenialClass>,
     verifier: Option<&dyn VerifyAssertion>,
     deny_map: &D,
     extract_nip98: F,
@@ -2572,7 +2571,7 @@ mod tests {
         let mut state = (*crate::state::tests::test_state().await).clone();
         let closed_pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
-            .connect_lazy("postgres://buzz:buzz@127.0.0.1:1/unused")
+            .connect_lazy("postgres://buzz:buzz@127.0.0.1:1/unused") // sadscan:disable np.postgres.1 -- closed-port test pool
             .expect("lazy pool");
         closed_pool.close().await;
         state.db = buzz_db::Db::from_pool(closed_pool);

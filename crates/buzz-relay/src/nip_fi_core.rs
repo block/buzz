@@ -90,14 +90,93 @@ pub(crate) fn resolve_community<'a>(
         .ok_or(DenialClass::AuthorizationUnavailable)
 }
 
-/// A community resolved for one enforce admission.
+/// A community resolved for one enforce admission: the JWT issuers it
+/// authorizes, or none for a community reached only through its virtual
+/// issuer. `CommunityBinding` itself always authorizes some JWT issuer.
 #[derive(Clone)]
 pub(crate) struct ResolvedCommunity {
-    binding: std::sync::Arc<CommunityBinding>,
+    issuers: Issuers,
     deadline: AdmissionDeadline,
 }
 
+#[derive(Clone)]
+enum Issuers {
+    /// A JWT binding, with the community's virtual issuer state alongside.
+    Jwt(std::sync::Arc<CommunityBinding>, VirtualIssuer),
+    /// No JWT binding: only the virtual issuer can admit here.
+    VirtualOnly(VirtualCommunity),
+}
+
+/// The tenant-bound community whose virtual issuer an event must name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VirtualCommunity {
+    pub(crate) community: buzz_core::CommunityId,
+    pub(crate) audience: String,
+}
+
+/// Whether a JWT-bound community also runs a virtual issuer. A failed
+/// lookup is not "off": an event then is `authorization_unavailable`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum VirtualIssuer {
+    Off,
+    Unavailable,
+    On(VirtualCommunity),
+}
+
+impl VirtualIssuer {
+    fn from_lookup(
+        lookup: Result<Option<crate::nip_fi_nostr_policy::ResolvedNostrPolicy<'_>>, DenialClass>,
+    ) -> Self {
+        match lookup {
+            Ok(Some(policy)) => Self::On(VirtualCommunity {
+                community: policy.community,
+                audience: policy.audience,
+            }),
+            Ok(None) => Self::Off,
+            Err(_) => Self::Unavailable,
+        }
+    }
+}
+
 impl ResolvedCommunity {
+    /// A community resolved from a JWT binding, with no virtual issuer.
+    pub(crate) fn jwt(binding: std::sync::Arc<CommunityBinding>) -> Self {
+        Self {
+            issuers: Issuers::Jwt(binding, VirtualIssuer::Off),
+            deadline: AdmissionDeadline::default(),
+        }
+    }
+
+    /// A community only its virtual issuer admits to.
+    pub(crate) fn virtual_only(community: VirtualCommunity) -> Self {
+        Self {
+            issuers: Issuers::VirtualOnly(community),
+            deadline: AdmissionDeadline::default(),
+        }
+    }
+
+    /// The JWT binding Bearer evidence verifies against; `None` on a
+    /// virtual-only community, which no JWT can enter.
+    pub(crate) fn jwt_binding(&self) -> Option<&CommunityBinding> {
+        match &self.issuers {
+            Issuers::Jwt(binding, _) => Some(binding),
+            Issuers::VirtualOnly(_) => None,
+        }
+    }
+
+    /// The community's virtual issuer state.
+    pub(crate) fn virtual_issuer(&self) -> Result<Option<&VirtualCommunity>, DenialClass> {
+        match &self.issuers {
+            Issuers::Jwt(_, VirtualIssuer::Off) => Ok(None),
+            Issuers::Jwt(_, VirtualIssuer::Unavailable) => {
+                Err(DenialClass::AuthorizationUnavailable)
+            }
+            Issuers::Jwt(_, VirtualIssuer::On(community)) | Issuers::VirtualOnly(community) => {
+                Ok(Some(community))
+            }
+        }
+    }
+
     /// The deadline admission must re-check after its own awaits.
     pub(crate) fn deadline(&self) -> AdmissionDeadline {
         self.deadline.clone()
@@ -105,20 +184,12 @@ impl ResolvedCommunity {
 
     /// The shadow `community` label: the configured URI for an `env`
     /// binding, whose set is bounded by config, else `bound`, since the
-    /// database's host set is unbounded.
+    /// database's and the tenant binding's host sets are unbounded.
     pub(crate) fn shadow_label(&self) -> metrics::SharedString {
-        if self.deadline.0.is_none() {
-            self.binding.expected_aud().to_owned().into()
-        } else {
-            metrics::SharedString::const_str(crate::nip_fi_shadow::BOUND)
+        match (&self.issuers, &self.deadline.0) {
+            (Issuers::Jwt(binding, _), None) => binding.expected_aud().to_owned().into(),
+            _ => metrics::SharedString::const_str(crate::nip_fi_shadow::BOUND),
         }
-    }
-}
-
-impl std::ops::Deref for ResolvedCommunity {
-    type Target = CommunityBinding;
-    fn deref(&self) -> &CommunityBinding {
-        &self.binding
     }
 }
 
@@ -144,6 +215,9 @@ pub(crate) enum Communities<'a> {
     /// The `database` source with no resolver built: every host is
     /// `authorization_unavailable`.
     Unavailable,
+    /// The relay's JWT source, falling back to a virtual-only community at
+    /// a Host the JWT source confirms unmapped.
+    Relay(&'a crate::state::AppState),
 }
 
 impl Communities<'_> {
@@ -155,19 +229,48 @@ impl Communities<'_> {
         headers: &HeaderMap,
     ) -> Result<ResolvedCommunity, DenialClass> {
         match self {
-            Self::Env(map) => resolve_community(headers, map).map(|b| ResolvedCommunity {
-                binding: std::sync::Arc::clone(b),
-                deadline: AdmissionDeadline::default(),
-            }),
+            Self::Env(map) => resolve_community(headers, map)
+                .map(|binding| ResolvedCommunity::jwt(std::sync::Arc::clone(binding))),
             Self::Database(resolver) => {
                 let host = request_host(headers).ok_or(DenialClass::AuthorizationUnavailable)?;
                 let (binding, fresh) = resolver.resolve(host).await?;
                 Ok(ResolvedCommunity {
-                    binding,
                     deadline: AdmissionDeadline(Some(fresh)),
+                    ..ResolvedCommunity::jwt(binding)
                 })
             }
             Self::Unavailable => Err(DenialClass::AuthorizationUnavailable),
+            Self::Relay(state) => {
+                let jwt = state.nip_fi_jwt_communities();
+                // Only an attached event consults the virtual issuer, so every
+                // other request resolves exactly as the JWT source alone does.
+                if !matches!(extract_evidence(headers), Ok(AttachedEvidence::Event(_))) {
+                    return Box::pin(jwt.resolve(headers)).await;
+                }
+                let virtual_issuer = || crate::nip_fi_nostr_policy::resolve_request(state, headers);
+                match Box::pin(jwt.resolve(headers)).await {
+                    Ok(mut community) => {
+                        if let Issuers::Jwt(_, slot) = &mut community.issuers {
+                            *slot = VirtualIssuer::from_lookup(virtual_issuer().await);
+                        }
+                        Ok(community)
+                    }
+                    // Only a confirmed JWT miss may fall back; an unavailable
+                    // JWT resolver stays unavailable.
+                    Err(class) if jwt.confirms_unmapped(headers) => {
+                        match VirtualIssuer::from_lookup(virtual_issuer().await) {
+                            VirtualIssuer::On(community) => {
+                                Ok(ResolvedCommunity::virtual_only(community))
+                            }
+                            VirtualIssuer::Off => Err(class),
+                            VirtualIssuer::Unavailable => {
+                                Err(DenialClass::AuthorizationUnavailable)
+                            }
+                        }
+                    }
+                    Err(class) => Err(class),
+                }
+            }
         }
     }
 
@@ -181,6 +284,7 @@ impl Communities<'_> {
                 request_host(headers).is_none_or(|host| resolver.confirms_unmapped(host))
             }
             Self::Unavailable => false,
+            Self::Relay(state) => state.nip_fi_jwt_communities().confirms_unmapped(headers),
         }
     }
 }
@@ -200,26 +304,36 @@ impl<'a> From<&'a NipFiCommunities> for Communities<'a> {
 /// the JWT verifier.
 pub(crate) fn evaluate_attached_assertion(
     headers: &HeaderMap,
-    community: &CommunityBinding,
+    community: &ResolvedCommunity,
     verifier: Option<&dyn VerifyAssertion>,
 ) -> Result<VerifiedAssertion, AssertionRejection> {
     match extract_evidence(headers).map_err(AssertionRejection::Transport)? {
-        AttachedEvidence::Jws(token) => verifier
-            .ok_or(AssertionRejection::VerifierUnavailable)?
-            .verify_assertion(token, community),
-        AttachedEvidence::Event(event) => verify_attached_event(event, community),
+        // A virtual-only community has no JWT issuer: Bearer is refused as an
+        // unauthorized issuer, before (and whether or not) a verifier exists.
+        AttachedEvidence::Jws(token) => match community.jwt_binding() {
+            Some(binding) => verifier
+                .ok_or(AssertionRejection::VerifierUnavailable)?
+                .verify_assertion(token, binding),
+            None => Err(VerifierError::UnknownIssuer),
+        },
+        AttachedEvidence::Event(event) => verify_attached_event(event, community.virtual_issuer()),
     }
     .map_err(AssertionRejection::Verifier)
 }
 
-/// Verify a virtual-issuer sign-in event against `community`'s allowlist.
+/// Verify a virtual-issuer sign-in event for the community's virtual issuer.
 /// A community with no virtual issuer rejects it exactly as it rejects a JWT
 /// from an issuer it does not authorize, so "disabled here" is not an oracle.
 fn verify_attached_event(
     _event: &str,
-    _community: &CommunityBinding,
+    virtual_issuer: Result<Option<&VirtualCommunity>, DenialClass>,
 ) -> Result<VerifiedAssertion, VerifierError> {
-    Err(VerifierError::UnknownIssuer)
+    match virtual_issuer {
+        Err(_) => Err(VerifierError::KeySourceUnavailable),
+        // Until the virtual issuer verifier lands, an enabled community
+        // rejects too.
+        Ok(_) => Err(VerifierError::UnknownIssuer),
+    }
 }
 
 /// The assertion's `nostr_pubkey` claim equals the key the client proved.
@@ -607,12 +721,12 @@ pub(crate) mod tests {
     use axum::http::HeaderValue;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn community() -> CommunityBinding {
-        CommunityBinding::clone(
+    fn community() -> ResolvedCommunity {
+        ResolvedCommunity::jwt(std::sync::Arc::clone(
             communities()
                 .resolve(super::test_support::TEST_HOST)
                 .expect("mapped"),
-        )
+        ))
     }
 
     /// An agent assertion for `agent` owned by `owner`, from `test-issuer`.
@@ -1001,6 +1115,239 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(v.calls(), 0);
+    }
+
+    fn virtual_community(audience: &str) -> VirtualCommunity {
+        VirtualCommunity {
+            community: buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(7)),
+            audience: audience.to_owned(),
+        }
+    }
+
+    // A virtual-only community authorizes no JWT issuer, so Bearer evidence
+    // there is an unknown issuer and never reaches the JWT verifier, which
+    // would otherwise be asked to verify against a binding that does not
+    // exist. Mutation: dispatching Bearer to the verifier admits its key.
+    #[test]
+    fn virtual_only_community_refuses_bearer_before_the_jwt_verifier() {
+        let community = ResolvedCommunity::virtual_only(virtual_community("https://v.example"));
+        let v = ScriptedVerifier::new(Ok(Some(nostr::Keys::generate().public_key())));
+        for verifier in [Some(&v as &dyn VerifyAssertion), None] {
+            let rejection =
+                evaluate_attached_assertion(&headers("Bearer a.b.c"), &community, verifier)
+                    .unwrap_err();
+            assert_eq!(
+                rejection,
+                AssertionRejection::Verifier(VerifierError::UnknownIssuer)
+            );
+            assert_eq!(rejection.denial_class(), DenialClass::EvidenceRejected);
+        }
+        assert_eq!(v.calls(), 0);
+        assert!(community.jwt_binding().is_none());
+        assert_eq!(
+            community.virtual_issuer(),
+            Ok(Some(&virtual_community("https://v.example")))
+        );
+        assert_eq!(
+            community.shadow_label(),
+            metrics::SharedString::const_str(crate::nip_fi_shadow::BOUND)
+        );
+    }
+
+    mod relay_resolution {
+        use super::super::*;
+        use super::headers;
+        use crate::nip_fi_policy::{OpenPolicy, PolicySource};
+        use buzz_db::community_auth::CommunityAuthPolicy;
+        use futures_util::future::{BoxFuture, FutureExt};
+        use std::sync::Arc;
+
+        const HOST: &str = "virtual.example.org";
+        const AUD: &str = "https://virtual.example.org";
+        const KEY: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+        struct HostMiss;
+        impl PolicySource for HostMiss {
+            fn lookup<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Option<CommunityAuthPolicy>, ()>> {
+                async { Ok(None) }.boxed()
+            }
+        }
+
+        struct LookupUnavailable;
+        impl PolicySource for LookupUnavailable {
+            fn lookup<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Option<CommunityAuthPolicy>, ()>> {
+                async { Err(()) }.boxed()
+            }
+        }
+
+        /// A relay whose JWT source maps only `jwt_aud` (if any), with a
+        /// Nostr allowlist for [`AUD`] and `aud`'s host, and `tenants` as
+        /// the host binding.
+        async fn relay(
+            jwt_aud: Option<&str>,
+            tenants: Arc<dyn PolicySource>,
+        ) -> crate::state::AppState {
+            let base = crate::state::tests::test_state_with_unreachable_database_url(
+                "postgres://127.0.0.1:1/none",
+            )
+            .await;
+            let mut state = (*base).clone();
+            let config = Arc::make_mut(&mut state.config);
+            config.nip_fi.source = crate::nip_fi_config::CommunitySource::Env;
+            config.nip_fi.communities = match jwt_aud {
+                Some(aud) => NipFiCommunities::for_test_any_host(aud, &["https://issuer.test"]),
+                None => NipFiCommunities::default(),
+            };
+            let raw = serde_json::json!({
+                "version": 1,
+                "communities": { AUD: [KEY], "https://jwt.example.org": [KEY] }
+            });
+            config.nip_fi_nostr_policy = serde_json::from_value(raw).expect("policy");
+            state.nip_fi_policy = tenants;
+            state
+        }
+
+        fn at(host: &'static str, evidence: &'static str) -> HeaderMap {
+            let mut h = headers(evidence);
+            h.insert(
+                axum::http::header::HOST,
+                axum::http::HeaderValue::from_static(host),
+            );
+            h
+        }
+
+        fn open() -> Arc<dyn PolicySource> {
+            Arc::new(OpenPolicy(uuid::Uuid::from_u128(9)))
+        }
+
+        // An event at a Host the JWT source confirms unmapped resolves to a
+        // virtual-only community of the bound tenant, with the tenant's
+        // audience. Mutation: dropping the fallback leaves it unresolved.
+        #[tokio::test]
+        async fn event_at_a_confirmed_jwt_miss_resolves_virtual_only() {
+            let state = relay(None, open()).await;
+            let community = state
+                .nip_fi_communities()
+                .resolve(&at(HOST, "Nostr eyJ9"))
+                .await
+                .expect("virtual-only");
+            assert!(community.jwt_binding().is_none());
+            let bound = community.virtual_issuer().unwrap().unwrap();
+            assert_eq!(bound.audience, AUD);
+            assert_eq!(bound.community.as_uuid(), &uuid::Uuid::from_u128(9));
+        }
+
+        // Every non-event request resolves exactly as the JWT source alone,
+        // and so does an event at a Host whose tenant is unbound or whose
+        // allowlist is absent: existing JWT outcomes are unchanged.
+        // Mutation: falling back for Bearer turns its 503 into a 403.
+        #[tokio::test]
+        async fn only_an_event_with_a_bound_allowlist_falls_back() {
+            let state = relay(None, open()).await;
+            for evidence in ["Bearer a.b.c", "junk"] {
+                assert_eq!(
+                    state
+                        .nip_fi_communities()
+                        .resolve(&at(HOST, evidence))
+                        .await
+                        .err(),
+                    Some(DenialClass::AuthorizationUnavailable),
+                    "{evidence}"
+                );
+            }
+            assert_eq!(
+                state
+                    .nip_fi_communities()
+                    .resolve(&at("unlisted.example.org", "Nostr eyJ9"))
+                    .await
+                    .err(),
+                Some(DenialClass::AuthorizationUnavailable)
+            );
+            let state = relay(None, Arc::new(HostMiss)).await;
+            let headers = at(HOST, "Nostr eyJ9");
+            assert!(state.nip_fi_communities().resolve(&headers).await.is_err());
+            assert!(state.nip_fi_communities().confirms_unmapped(&headers));
+        }
+
+        // A failed tenant lookup never establishes absence: the fallback is
+        // unavailable, not unmapped. Mutation: treating the error as "off"
+        // marks the 503 as an expected unmapped-Host rejection.
+        #[tokio::test]
+        async fn failed_tenant_lookup_is_unavailable() {
+            let state = relay(None, Arc::new(LookupUnavailable)).await;
+            assert_eq!(
+                state
+                    .nip_fi_communities()
+                    .resolve(&at(HOST, "Nostr eyJ9"))
+                    .await
+                    .err(),
+                Some(DenialClass::AuthorizationUnavailable)
+            );
+        }
+
+        // A JWT resolver that cannot answer confirms nothing, so an event
+        // there never reaches the virtual issuer. Mutation: falling back on
+        // any JWT error admits through an outage.
+        #[tokio::test]
+        async fn unavailable_jwt_source_never_falls_back() {
+            let mut state = relay(None, open()).await;
+            Arc::make_mut(&mut state.config).nip_fi.source =
+                crate::nip_fi_config::CommunitySource::Database;
+            assert!(state.nip_fi_resolver.is_none());
+            let headers = at(HOST, "Nostr eyJ9");
+            assert_eq!(
+                state.nip_fi_communities().resolve(&headers).await.err(),
+                Some(DenialClass::AuthorizationUnavailable)
+            );
+            assert!(!state.nip_fi_communities().confirms_unmapped(&headers));
+        }
+
+        // A JWT-bound community keeps its binding for Bearer and carries its
+        // virtual issuer for events; an unavailable lookup makes an event
+        // `authorization_unavailable`, never an unknown issuer.
+        #[tokio::test]
+        async fn jwt_community_carries_its_virtual_issuer_state() {
+            let host = "jwt.example.org";
+            let aud = "https://jwt.example.org";
+            let state = relay(Some(aud), open()).await;
+            let community = state
+                .nip_fi_communities()
+                .resolve(&at(host, "Nostr eyJ9"))
+                .await
+                .unwrap();
+            assert!(community.jwt_binding().is_some());
+            assert_eq!(community.virtual_issuer().unwrap().unwrap().audience, aud);
+
+            let state = relay(Some(aud), Arc::new(LookupUnavailable)).await;
+            let community = state
+                .nip_fi_communities()
+                .resolve(&at(host, "Nostr eyJ9"))
+                .await
+                .unwrap();
+            assert_eq!(
+                community.virtual_issuer(),
+                Err(DenialClass::AuthorizationUnavailable)
+            );
+            let rejection =
+                evaluate_attached_assertion(&at(host, "Nostr eyJ9"), &community, None).unwrap_err();
+            assert_eq!(
+                rejection.denial_class(),
+                DenialClass::AuthorizationUnavailable
+            );
+
+            let community = state
+                .nip_fi_communities()
+                .resolve(&at(host, "Bearer a.b.c"))
+                .await
+                .unwrap();
+            assert_eq!(community.virtual_issuer(), Ok(None));
+        }
     }
 
     #[test]

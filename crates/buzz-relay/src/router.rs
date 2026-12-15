@@ -278,7 +278,7 @@ async fn nip_fi_assertion_guard_with_policy(
     // Shadow resolves exactly as enforce does; enforce hands the binding to
     // the handler's admission, so a request costs one resolution.
     let community = state.nip_fi_communities().resolve(request.headers()).await;
-    let verdict = nip_fi_guard_steps(&state, request.headers(), community.as_deref());
+    let verdict = nip_fi_guard_steps(&state, request.headers(), community.as_ref());
     // Shadow: transparent, but the guard's verdict is recorded in enforce's
     // order, ahead of any handler step.
     // The resolved binding rides along so the handler's observed admission
@@ -349,7 +349,7 @@ fn guard_result(request: &Request<Body>, result: AuthResult) -> AuthResult {
 fn nip_fi_guard_steps(
     state: &AppState,
     headers: &axum::http::HeaderMap,
-    community: Result<&buzz_auth::CommunityBinding, &buzz_auth::DenialClass>,
+    community: Result<&crate::nip_fi_core::ResolvedCommunity, &buzz_auth::DenialClass>,
 ) -> Result<(), (crate::nip_fi_shadow::WouldDeny, AuthResult)> {
     let community = community.map_err(|class| {
         (

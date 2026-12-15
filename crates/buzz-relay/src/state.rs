@@ -1986,8 +1986,14 @@ impl AppState {
         crate::nip_fi_policy::required_dependencies_ready(self)
     }
 
-    /// The NIP-FI community source admission resolves against.
+    /// The NIP-FI community source admission resolves against: the JWT
+    /// source, with the virtual-only fallback.
     pub(crate) fn nip_fi_communities(&self) -> crate::nip_fi_core::Communities<'_> {
+        crate::nip_fi_core::Communities::Relay(self)
+    }
+
+    /// The JWT community source alone.
+    pub(crate) fn nip_fi_jwt_communities(&self) -> crate::nip_fi_core::Communities<'_> {
         use crate::nip_fi_config::CommunitySource;
         use crate::nip_fi_core::Communities;
         if self.config.nip_fi.is_virtual_only() {
