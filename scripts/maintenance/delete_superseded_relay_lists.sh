@@ -9,18 +9,21 @@
 # next run.
 #
 # It reads the candidate rows once, then deletes them in batches over one
-# psql session. Each batch is one READ COMMITTED transaction in one
-# community. It takes the shared community deletion lock, then deletes its
-# rows, and their event_mentions rows, only while the community is active and
-# not deleted. It deletes a row only if it is still a soft-deleted
-# relay-signed row of one of these kinds that no moderation report targets. A
-# row with a newer row in its list keeps one, so the batch does not check that
-# again. A batch that finds its community not active stops that community; its
-# rows go with its deletion. A batch that fails in the database (for example,
-# it waits longer than LOCK_TIMEOUT for the lock, or runs longer than
-# STATEMENT_TIMEOUT) is rolled back, and the script reports it, skips the rest
-# of that community, and goes on with the others. If the psql session ends
-# (it cannot reach the database, or the connection drops), it stops.
+# psql session. Each batch is one READ COMMITTED transaction over one or more
+# communities (--max-communities). It takes the shared community deletion
+# lock of each of them, in community order, then deletes their rows, and
+# their event_mentions rows, only in the communities that are active and not
+# deleted. It deletes a row only if it is still a soft-deleted relay-signed
+# row of one of these kinds that no moderation report targets. A row with a
+# newer row in its list keeps one, so the batch does not check that again. A
+# batch that finds a community not active stops that community; its rows go
+# with its deletion. A batch that fails in the database (for example, it
+# waits longer than LOCK_TIMEOUT for a lock, or runs longer than
+# STATEMENT_TIMEOUT) is rolled back. When it spanned several communities, the
+# script runs each of them again alone. When a batch in one community fails,
+# the script reports it, skips the rest of that community, and goes on with
+# the others. If the psql session ends (it cannot reach the database, or the
+# connection drops), it stops.
 #
 # Batch size adapts to load: after each batch the script resizes the next one
 # so that it takes about --target-ms in the database. A batch slower than the
@@ -45,8 +48,8 @@
 #   DATABASE_URL=postgres://... [PLAN_DATABASE_URL=postgres://...] \
 #     scripts/maintenance/delete_superseded_relay_lists.sh \
 #     [--dry-run | --rehearse] [--batch-size N] [--max-batch-size N] \
-#     [--max-mentions N] [--target-ms MS] [--max-batches N] [--pause SECONDS] \
-#     <relay pubkey, 64 hex> [community host]
+#     [--max-mentions N] [--max-communities N] [--target-ms MS] \
+#     [--max-batches N] [--pause SECONDS] <relay pubkey, 64 hex> [community host]
 #
 # The relay pubkey is the public key of BUZZ_RELAY_PRIVATE_KEY. Without a
 # community host, it covers every active community.
@@ -67,6 +70,11 @@
 #                    every member it lists, so one row can carry thousands. A
 #                    batch closes before the row that would take it over its
 #                    limit; a row over the limit on its own goes alone.
+#   --max-communities the most communities in any batch, 1 to 1000 (default
+#                    100). Each batch costs a round trip and a commit, so on a
+#                    deployment with many small communities, filling a batch
+#                    from several of them cuts the run time. 1 keeps every
+#                    batch in one community.
 #   --target-ms      the database time to aim each batch at, in milliseconds,
 #                    0 to 60000 (default 500). The time runs from the start of
 #                    the transaction, so it includes the lock wait. 0 keeps
@@ -86,7 +94,8 @@ set -euo pipefail
 
 usage() {
     echo "usage: $0 [--dry-run | --rehearse] [--batch-size N] [--max-batch-size N]" \
-        "[--max-mentions N] [--target-ms MS] [--max-batches N] [--pause SECONDS]" \
+        "[--max-mentions N] [--max-communities N] [--target-ms MS] [--max-batches N]" \
+        "[--pause SECONDS]" \
         "<relay pubkey hex> [community host]" >&2
     exit 2
 }
@@ -105,6 +114,7 @@ rehearse=false
 batch_size=25
 max_batch_size=1000
 max_mentions=5000
+max_communities=100
 target_ms=500
 max_batches=0
 pause=0
@@ -115,6 +125,7 @@ while [[ $# -gt 0 ]]; do
     --batch-size) [[ $# -ge 2 ]] || usage; batch_size=$2; shift 2 ;;
     --max-batch-size) [[ $# -ge 2 ]] || usage; max_batch_size=$2; shift 2 ;;
     --max-mentions) [[ $# -ge 2 ]] || usage; max_mentions=$2; shift 2 ;;
+    --max-communities) [[ $# -ge 2 ]] || usage; max_communities=$2; shift 2 ;;
     --target-ms) [[ $# -ge 2 ]] || usage; target_ms=$2; shift 2 ;;
     --max-batches) [[ $# -ge 2 ]] || usage; max_batches=$2; shift 2 ;;
     --pause) [[ $# -ge 2 ]] || usage; pause=$2; shift 2 ;;
@@ -136,6 +147,7 @@ fi
 check_count --max-batch-size "$max_batch_size" 1 1000
 check_count --batch-size "$batch_size" 1 "$max_batch_size"
 check_count --max-mentions "$max_mentions" 1 1000000
+check_count --max-communities "$max_communities" 1 1000
 check_count --target-ms "$target_ms" 0 60000
 check_count --max-batches "$max_batches" 0 100000000
 [[ $pause =~ ^[0-9]+(\.[0-9]+)?$ ]] || {
@@ -190,6 +202,7 @@ if ((target_ms > 0)); then
 else
     limits="batches of up to $batch_size events and $max_mentions event_mentions rows"
 fi
+limits+=", in up to $max_communities communities"
 ((max_batches == 0)) || limits+=", at most $max_batches batches"
 [[ $pause =~ ^0+(\.0+)?$ ]] || limits+=", $pause s apart"
 $rehearse && limits+="; rehearsal, every batch rolls back"
@@ -220,34 +233,43 @@ start_session() {
     exec 3>"$work/in" 4<"$work/out"
 }
 
-# The session reports a batch with an optional "result <active> <events>
-# <mentions> <milliseconds>" line, an optional "failed" line, then "end".
+# The session reports a batch with an optional "result <events> <mentions>
+# <milliseconds> <inactive communities, comma-separated, or ->" line, an
+# optional "failed" line, then "end". :communities lists the batch's
+# communities in order; :row_communities, :created_ats and :ids list its rows.
 read -r -d '' batch_sql <<'SQL' || true
 BEGIN ISOLATION LEVEL READ COMMITTED;
 SET LOCAL lock_timeout = :'lock_timeout';
 SET LOCAL statement_timeout = :'statement_timeout';
-SELECT pg_advisory_xact_lock_shared(
-    hashtextextended('buzz-community-deletion:' || :'community_id'::uuid::text, 0)
-) \gset
+-- One lock at a time, in community order.
+SELECT count(*) AS locked FROM (
+    SELECT pg_advisory_xact_lock_shared(
+        hashtextextended('buzz-community-deletion:' || c::text, 0)
+    )
+    FROM unnest(:'communities'::uuid[]) WITH ORDINALITY AS l(c, n)
+    ORDER BY n
+) AS l \gset
 \if :ERROR
 \else
 -- The ANY arrays let the planner prune partitions and seek the primary key;
--- the IN list keeps the delete to the listed (created_at, id) pairs.
+-- the IN list keeps the delete to the listed (community, created_at, id)
+-- rows.
 WITH active AS (
-    SELECT 1 FROM communities
-    WHERE id = :'community_id' AND deletion_state = 'active' AND deleted_at IS NULL
+    SELECT id FROM communities
+    WHERE id = ANY (:'communities'::uuid[])
+      AND deletion_state = 'active' AND deleted_at IS NULL
 ),
 batch AS (
-    SELECT k.created_at, decode(k.id, 'hex') AS id
-    FROM unnest(:'created_ats'::timestamptz[], :'ids'::text[]) AS k(created_at, id)
+    SELECT k.community_id, k.created_at, decode(k.id, 'hex') AS id
+    FROM unnest(:'row_communities'::uuid[], :'created_ats'::timestamptz[], :'ids'::text[])
+        AS k(community_id, created_at, id)
 ),
 gone AS (
     DELETE FROM events e
-    WHERE EXISTS (SELECT 1 FROM active)
-      AND e.community_id = :'community_id'
+    WHERE e.community_id = ANY (ARRAY(SELECT id FROM active))
       AND e.created_at = ANY (:'created_ats'::timestamptz[])
       AND e.id = ANY (ARRAY(SELECT id FROM batch))
-      AND (e.created_at, e.id) IN (SELECT created_at, id FROM batch)
+      AND (e.community_id, e.created_at, e.id) IN (SELECT community_id, created_at, id FROM batch)
       AND e.kind IN (13534, 13535, 39000, 39001, 39002)
       AND e.pubkey = decode(:'relay_pubkey', 'hex')
       AND e.deleted_at IS NOT NULL
@@ -255,20 +277,24 @@ gone AS (
           SELECT 1 FROM moderation_reports mr
           WHERE mr.community_id = e.community_id AND mr.target_event_id = e.id
       )
-    RETURNING e.id
+    RETURNING e.community_id, e.id
 ),
 gone_mentions AS (
     DELETE FROM event_mentions m
     USING gone
-    WHERE m.community_id = :'community_id' AND m.event_id = gone.id
+    WHERE m.community_id = gone.community_id AND m.event_id = gone.id
     RETURNING 1
 )
--- now() is the start of the transaction, so the time includes the lock wait.
+-- now() is the start of the transaction, so the time includes the lock waits.
 SELECT 'result',
-       EXISTS (SELECT 1 FROM active),
        (SELECT count(*) FROM gone),
        (SELECT count(*) FROM gone_mentions),
-       round(extract(epoch FROM clock_timestamp() - now()) * 1000)::bigint;
+       round(extract(epoch FROM clock_timestamp() - now()) * 1000)::bigint,
+       coalesce((
+           SELECT string_agg(c::text, ',' ORDER BY n)
+           FROM unnest(:'communities'::uuid[]) WITH ORDINALITY AS l(c, n)
+           WHERE c NOT IN (SELECT id FROM active)
+       ), '-');
 \endif
 \if :ERROR
 \echo failed
@@ -286,18 +312,20 @@ session_ended() {
     local status=0
     wait "$session_pid" || status=$?
     session_pid=
-    echo "the psql session ended (exit $status) in community $batch_community; stopping" >&2
+    echo "the psql session ended (exit $status) in a batch from community" \
+        "${batch_communities[0]}; stopping" >&2
     exit 1
 }
 
 # Runs the rows in the batch arrays in the session, and commits, or rolls
-# back when rehearsing. Sets result to "<active> <events> <mentions>
-# <milliseconds>", or to nothing when the batch failed.
+# back when rehearsing. Sets result to "<events> <mentions> <milliseconds>
+# <inactive communities>", or to nothing when the batch failed.
 run_batch() {
     local line failed=false
     result=
     {
-        printf '\\set community_id %s\n' "$batch_community"
+        printf "\\\\set communities '{%s}'\n" "$(IFS=,; echo "${batch_communities[*]}")"
+        printf "\\\\set row_communities '{%s}'\n" "$(IFS=,; echo "${batch_row_communities[*]}")"
         printf "\\\\set created_ats '{%s}'\n" "$(IFS=,; echo "${batch_created[*]}")"
         printf "\\\\set ids '{%s}'\n" "$(IFS=,; echo "${batch_ids[*]}")"
         printf '%s\n' "$batch_sql"
@@ -345,7 +373,8 @@ adapt_batch() {
     fi
 }
 
-batch_community=
+batch_communities=()
+batch_row_communities=()
 batch_created=()
 batch_ids=()
 batch_mentions=0
@@ -353,59 +382,122 @@ batch_full=false
 stopped_community=
 result=
 
+# Reports that the batch in community $1 alone failed, and skips the rest of
+# that community.
+community_failed() {
+    echo "a batch in community $1 failed (see the psql error above);" \
+        "skipping its rows" >&2
+    stopped_community=$1
+    failed_communities=$((failed_communities + 1))
+}
+
+# Runs the batch arrays once and reports the result; leaves result empty when
+# the batch failed.
+run_and_report() {
+    local events gone_mentions ms inactive community where gone_list
+    batches=$((batches + 1))
+    run_batch
+    [[ -n $result ]] || return 0
+    read -r events gone_mentions ms inactive <<<"$result"
+    if [[ $inactive != - ]]; then
+        IFS=, read -r -a gone_list <<<"$inactive"
+        for community in "${gone_list[@]}"; do
+            echo "community $community is no longer active; skipping its rows" >&2
+            # The plan orders rows by community, so only the batch's last
+            # community can have rows after it.
+            stopped_community=$community
+            skipped_communities=$((skipped_communities + 1))
+        done
+        ((${#gone_list[@]} < ${#batch_communities[@]})) || return 0
+    fi
+    deleted=$((deleted + events))
+    mentions=$((mentions + gone_mentions))
+    if ((${#batch_communities[@]} == 1)); then
+        where="community ${batch_communities[0]}"
+    else
+        where="${#batch_communities[@]} communities, ${batch_communities[0]} to"
+        where+=" ${batch_communities[${#batch_communities[@]} - 1]}"
+    fi
+    echo "batch $batches in $where: $verb $events events" \
+        "and $gone_mentions event_mentions rows in $ms ms" \
+        "($deleted of $listed events so far)" >&2
+    adapt_batch "$events" "$ms" "$batch_full"
+}
+
+# After a batch over several communities failed, runs each community's rows
+# alone, so that one community that cannot go does not hold back the rest.
+run_each_alone() {
+    local rows_c=("${batch_row_communities[@]}") rows_t=("${batch_created[@]}")
+    local rows_i=("${batch_ids[@]}") n=${#batch_ids[@]} i=0
+    echo "a batch over ${#batch_communities[@]} communities failed (see the psql" \
+        "error above); running each of them alone" >&2
+    batch_full=false
+    while ((i < n)); do
+        batch_communities=("${rows_c[i]}")
+        batch_row_communities=()
+        batch_created=()
+        batch_ids=()
+        while ((i < n)) && [[ ${rows_c[i]} == "${batch_communities[0]}" ]]; do
+            batch_row_communities+=("${rows_c[i]}")
+            batch_created+=("${rows_t[i]}")
+            batch_ids+=("${rows_i[i]}")
+            i=$((i + 1))
+        done
+        run_and_report
+        [[ -n $result ]] || community_failed "${batch_communities[0]}"
+    done
+}
+
 flush_batch() {
     [[ ${#batch_ids[@]} -gt 0 ]] || return 0
-    local active events gone_mentions ms
     if ((batches > 0)) && [[ ! $pause =~ ^0+(\.0+)?$ ]]; then
         sleep "$pause"
     fi
     [[ -n $session_pid ]] || start_session
-    batches=$((batches + 1))
-    run_batch
+    run_and_report
+    if [[ -z $result ]]; then
+        if ((${#batch_communities[@]} > 1)); then
+            run_each_alone
+        else
+            community_failed "${batch_communities[0]}"
+        fi
+    fi
+    batch_communities=()
+    batch_row_communities=()
     batch_created=()
     batch_ids=()
     batch_mentions=0
     if ((max_batches > 0 && batches >= max_batches)); then
         limit_hit=true
     fi
-    if [[ -z $result ]]; then
-        echo "a batch in community $batch_community failed (see the psql error" \
-            "above); skipping its rows" >&2
-        stopped_community=$batch_community
-        failed_communities=$((failed_communities + 1))
-        return 0
-    fi
-    read -r active events gone_mentions ms <<<"$result"
-    if [[ $active != t ]]; then
-        echo "community $batch_community is no longer active; skipping its rows" >&2
-        stopped_community=$batch_community
-        skipped_communities=$((skipped_communities + 1))
-    else
-        deleted=$((deleted + events))
-        mentions=$((mentions + gone_mentions))
-        echo "batch $batches in community $batch_community: $verb $events events" \
-            "and $gone_mentions event_mentions rows in $ms ms" \
-            "($deleted of $listed events so far)" >&2
-        adapt_batch "$events" "$ms" "$batch_full"
-    fi
 }
 
+# A batch closes at its event or event_mentions limit (a full batch), or
+# before a community past --max-communities, or at the end of the plan.
+last_community=
 while IFS='|' read -r community created_at id row_mentions; do
     [[ $community == "$stopped_community" ]] && continue
-    if [[ $community != "$batch_community" ]]; then
+    if ((${#batch_ids[@]} > 0)); then
         batch_full=false
-    elif ((${#batch_ids[@]} >= size_limit)) ||
-        ((${#batch_ids[@]} > 0 && batch_mentions + row_mentions > mention_limit)); then
-        batch_full=true
+        close=false
+        if ((${#batch_ids[@]} >= size_limit || batch_mentions + row_mentions > mention_limit)); then
+            batch_full=true
+            close=true
+        elif [[ $community != "$last_community" ]] &&
+            ((${#batch_communities[@]} >= max_communities)); then
+            close=true
+        fi
+        if $close; then
+            flush_batch
+            $limit_hit && break
+            [[ $community == "$stopped_community" ]] && continue
+        fi
     fi
-    if [[ $community != "$batch_community" ]] ||
-        ((${#batch_ids[@]} >= size_limit)) ||
-        ((${#batch_ids[@]} > 0 && batch_mentions + row_mentions > mention_limit)); then
-        flush_batch
-        $limit_hit && break
-        [[ $community == "$stopped_community" ]] && continue
-        batch_community=$community
+    if [[ ${#batch_ids[@]} -eq 0 || $community != "$last_community" ]]; then
+        batch_communities+=("$community")
     fi
+    last_community=$community
+    batch_row_communities+=("$community")
     batch_created+=("\"$created_at\"")
     batch_ids+=("$id")
     batch_mentions=$((batch_mentions + row_mentions))

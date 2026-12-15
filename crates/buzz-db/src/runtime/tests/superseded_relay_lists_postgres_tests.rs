@@ -493,6 +493,74 @@ async fn batch_reads_the_community_after_the_deletion_lock() {
     assert_eq!(seed.ids(&pool).await, sorted(rows));
 }
 
+/// One batch covers several communities. It takes each community's deletion
+/// lock and checks each community after its lock: here deletion fences the
+/// middle one while the batch waits for that lock, and the batch deletes only
+/// the rows of the other two.
+///
+/// Mutations: lock only the first community → RED; check only the first
+/// community → RED; keep every batch in one community → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn one_batch_spans_communities_and_checks_each_after_its_lock() {
+    let (pool, scratch) = ScratchDb::migrated(&admin_url().await, "relay_lists_span").await;
+    let db_url = database_url(scratch.name()).await;
+    let mut seeds = [
+        Seed::new(&pool).await,
+        Seed::new(&pool).await,
+        Seed::new(&pool).await,
+    ];
+    // The plan orders by community, so the fenced one is the middle one.
+    seeds.sort_by_key(|seed| seed.community);
+    let mut heads = Vec::new();
+    let mut fenced_rows = Vec::new();
+    for (i, seed) in seeds.iter_mut().enumerate() {
+        let old = seed.row(&pool, 13534, RELAY, None, 100, 0x50, true).await;
+        let head = seed.row(&pool, 13534, RELAY, None, 200, 0x50, false).await;
+        if i == 1 {
+            fenced_rows = vec![old, head.clone()];
+        }
+        heads.push(head);
+    }
+    let fenced = seeds[1].community;
+
+    let mut executor = hold_deletion_lock(&pool, fenced).await;
+    let child = start_script_behind_lock(&pool, &db_url, "relay-lists-span").await;
+    sqlx::query(
+        "SELECT set_config('buzz.deletion_executor_community', $1::text, true), \
+                set_config('buzz.deletion_fence_generation', \
+                    (SELECT deletion_fence_generation::text FROM communities WHERE id = $1), true)",
+    )
+    .bind(fenced)
+    .execute(&mut *executor)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE communities SET deletion_state = 'quiescing' WHERE id = $1")
+        .bind(fenced)
+        .execute(&mut *executor)
+        .await
+        .unwrap();
+    executor.commit().await.unwrap();
+
+    let output = finish(child).await;
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("community {fenced} is no longer active")),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("deleted 2 events") && stdout.contains("ran 1 batches"),
+        "{stdout}"
+    );
+    assert_eq!(seeds[0].ids(&pool).await, vec![heads[0].clone()]);
+    assert_eq!(seeds[1].ids(&pool).await, sorted(fenced_rows));
+    assert_eq!(seeds[2].ids(&pool).await, vec![heads[2].clone()]);
+}
+
 /// The batch checks each row again after it takes the lock. A row that a
 /// moderation report targets by then stays, though the plan listed it.
 ///
