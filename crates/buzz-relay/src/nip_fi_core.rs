@@ -174,7 +174,7 @@ impl Communities<'_> {
     /// Whether a failed [`Communities::resolve`] for `headers` is a
     /// confirmed unmapped Host rather than an unavailable dependency. The
     /// static map has no dependency, so every failure there is unmapped.
-    fn confirms_unmapped(self, headers: &HeaderMap) -> bool {
+    pub(crate) fn confirms_unmapped(self, headers: &HeaderMap) -> bool {
         match self {
             Self::Env(_) => true,
             Self::Database(resolver) => {

@@ -2,14 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use buzz_auth::nip_fi::provision::canonical_authority;
-use buzz_core::TenantContext;
+use axum::http::{header, HeaderMap, StatusCode};
+use buzz_auth::{nip_fi::provision::canonical_authority, DenialClass};
+use buzz_core::{CommunityId, TenantContext};
 use nostr::PublicKey;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::config::ConfigError;
 use crate::settings::{registry::EnvSnapshot, NIP_FI_NOSTR_POLICY};
+use crate::state::AppState;
 
 /// Keys trusted by one community's Nostr issuer.
 #[derive(Clone, Debug, Deserialize)]
@@ -44,14 +46,38 @@ fn parse_keys<'de, D: Deserializer<'de>>(de: D) -> Result<BTreeSet<PublicKey>, D
 
 /// Operator policy for independently configured community allowlists.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(try_from = "ConfiguredPolicy")]
 pub struct NostrIssuerPolicy {
+    version: Option<i64>,
+    communities: BTreeMap<String, NostrKeyScope>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfiguredPolicy {
+    version: i64,
     #[serde(deserialize_with = "parse_communities")]
     communities: BTreeMap<String, NostrKeyScope>,
 }
 
+impl TryFrom<ConfiguredPolicy> for NostrIssuerPolicy {
+    type Error = &'static str;
+
+    fn try_from(document: ConfiguredPolicy) -> Result<Self, Self::Error> {
+        if document.version <= 0 {
+            return Err("version must be a positive signed 64-bit integer");
+        }
+        Ok(Self {
+            version: Some(document.version),
+            communities: document.communities,
+        })
+    }
+}
+
 /// The canonical audience and allowlist for the bound community.
 pub struct ResolvedNostrPolicy<'a> {
+    /// The community selected by the host binding.
+    pub community: CommunityId,
     /// The exact audience the signed assertion must carry.
     pub audience: String,
     /// The community's effective allowlist.
@@ -79,11 +105,23 @@ impl NostrIssuerPolicy {
         }
         serde_json::from_str(&raw).map_err(|err| {
             ConfigError::InvalidValue(format!(
-                "BUZZ_NIP_FI_NOSTR_POLICY has an invalid policy at line {} column {}; expected canonical HTTPS community URIs and hex Nostr public keys",
+                "BUZZ_NIP_FI_NOSTR_POLICY has an invalid policy at line {} column {}; expected a positive version and canonical HTTPS community URIs mapped to hex Nostr public keys",
                 err.line(),
                 err.column()
             ))
         })
+    }
+
+    /// Configured grant version. None leaves shared policy untouched.
+    pub fn version(&self) -> Option<i64> {
+        self.version
+    }
+
+    /// Explicit allowlists to reconcile at the configured version.
+    pub fn communities(&self) -> impl Iterator<Item = (&str, &NostrKeyScope)> {
+        self.communities
+            .iter()
+            .map(|(uri, scope)| (uri.as_str(), scope))
     }
 
     /// Resolve policy for a tenant the server has already bound to the request.
@@ -95,7 +133,11 @@ impl NostrIssuerPolicy {
         }
         let audience = format!("https://{}", tenant.host());
         let scope = self.resolve_audience(&audience)?;
-        Some(ResolvedNostrPolicy { audience, scope })
+        Some(ResolvedNostrPolicy {
+            community: tenant.community(),
+            audience,
+            scope,
+        })
     }
 
     /// Resolve an audience the server established through community binding.
@@ -103,6 +145,29 @@ impl NostrIssuerPolicy {
         self.communities
             .get(audience)
             .filter(|scope| !scope.0.is_empty())
+    }
+}
+
+/// Resolve the virtual issuer against the authoritative request host binding.
+/// A missing host row has no policy. A failed lookup gives no admission proof.
+pub async fn resolve_request<'a>(
+    state: &'a AppState,
+    headers: &HeaderMap,
+) -> Result<Option<ResolvedNostrPolicy<'a>>, DenialClass> {
+    let config = &state.config.nip_fi_nostr_policy;
+    if config.communities.is_empty() {
+        return Ok(None);
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    match crate::nip_fi_policy::resolve(state, headers).await {
+        Ok(binding) => Ok(binding
+            .tenant(host)
+            .and_then(|tenant| config.resolve(&tenant))),
+        Err(response) if response.status() == StatusCode::NOT_FOUND => Ok(None),
+        Err(_) => Err(DenialClass::AuthorizationUnavailable),
     }
 }
 
@@ -139,9 +204,12 @@ fn parse_communities<'de, D: Deserializer<'de>>(
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::nip_fi_policy::{OpenPolicy, PolicySource};
     use crate::settings::RELAY_SETTINGS;
     use crate::tenant::{bind_community, HostResolver};
-    use buzz_core::tenant::CommunityId;
+    use buzz_db::community_auth::CommunityAuthPolicy;
+    use futures_util::future::{BoxFuture, FutureExt};
+    use std::sync::Arc;
 
     const ENV: &str = "BUZZ_NIP_FI_NOSTR_POLICY";
     const CLIENT: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
@@ -166,6 +234,7 @@ mod tests {
     #[tokio::test]
     async fn configured_policy_follows_host_binding_for_existing_and_new_tenants() {
         let raw = serde_json::json!({
+            "version": 1,
             "communities": {
                 "https://isolated.example.org": [OWNER],
                 "https://disabled.example.org": [],
@@ -224,26 +293,90 @@ mod tests {
         let tenant = bind_community(&tenants, "unlisted.example.org")
             .await
             .unwrap();
-        let per_community =
-            format!(r#"{{"communities":{{"https://listed.example.org":["{CLIENT}"]}}}}"#);
+        let per_community = format!(
+            r#"{{"version":1,"communities":{{"https://listed.example.org":["{CLIENT}"]}}}}"#
+        );
 
-        for raw in [None, Some(""), Some("{}"), Some(per_community.as_str())] {
+        for (raw, version) in [
+            (None, None),
+            (Some(""), None),
+            (Some(r#"{"version":2,"communities":{}}"#), Some(2)),
+            (Some(per_community.as_str()), Some(1)),
+        ] {
             let config = startup(raw).unwrap();
+            assert_eq!(config.nip_fi_nostr_policy.version(), version);
             assert!(config.nip_fi_nostr_policy.resolve(&tenant).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn configured_uri_requires_successful_request_host_binding() {
+        struct HostMiss;
+        impl PolicySource for HostMiss {
+            fn lookup<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Option<CommunityAuthPolicy>, ()>> {
+                async { Ok(None) }.boxed()
+            }
+        }
+
+        struct LookupUnavailable;
+        impl PolicySource for LookupUnavailable {
+            fn lookup<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<Option<CommunityAuthPolicy>, ()>> {
+                async { Err(()) }.boxed()
+            }
+        }
+
+        let base = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        let mut state = (*base).clone();
+        let raw = serde_json::json!({
+            "version": 1,
+            "communities": { "https://new.example.org": [CLIENT] }
+        });
+        Arc::make_mut(&mut state.config).nip_fi_nostr_policy =
+            startup(Some(&raw.to_string())).unwrap().nip_fi_nostr_policy;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "NEW.example.org.:443".parse().unwrap());
+
+        state.nip_fi_policy = Arc::new(HostMiss);
+        assert!(resolve_request(&state, &headers).await.unwrap().is_none());
+        state.nip_fi_policy = Arc::new(LookupUnavailable);
+        assert!(matches!(
+            resolve_request(&state, &headers).await,
+            Err(DenialClass::AuthorizationUnavailable)
+        ));
+        let id = uuid::Uuid::from_u128(123);
+        state.nip_fi_policy = Arc::new(OpenPolicy(id));
+        let resolved = resolve_request(&state, &headers).await.unwrap().unwrap();
+        assert_eq!(resolved.community.as_uuid(), &id);
+        assert_eq!(resolved.audience, "https://new.example.org");
+        assert!(resolved.scope.trusts(&PublicKey::from_hex(CLIENT).unwrap()));
     }
 
     #[test]
     fn malformed_policy_refuses_startup_without_logging_config_values() {
         for raw in [
             r#"[]"#,
-            r#"{"relay_wide":[]}"#,
-            r#"{"communities":{"https://example.org":["private-value"]}}"#,
-            r#"{"communities":{"https://example.org":["ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]}}"#,
-            r#"{"communities":{"https://example.org":{"clients":["private-value"]}}}"#,
-            r#"{"communities":{"https://private-value.example.org:443":[]}}"#,
-            r#"{"communities":{"https://private-value.example.org/":[]}}"#,
-            r#"{"communities":{"https://private-value.example.org":[],"https://private-value.example.org":[]}}"#,
+            r#"{"version":1,"relay_wide":[],"communities":{}}"#,
+            r#"{}"#,
+            r#"{"communities":{}}"#,
+            r#"{"version":1}"#,
+            r#"{"version":0,"communities":{}}"#,
+            r#"{"version":-1,"communities":{}}"#,
+            r#"{"version":9223372036854775808,"communities":{}}"#,
+            r#"{"version":1,"communities":{"https://example.org":["private-value"]}}"#,
+            r#"{"version":1,"communities":{"https://example.org":["ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]}}"#,
+            r#"{"version":1,"communities":{"https://example.org":{"clients":["private-value"]}}}"#,
+            r#"{"version":1,"communities":{"https://private-value.example.org:443":[]}}"#,
+            r#"{"version":1,"communities":{"https://private-value.example.org/":[]}}"#,
+            r#"{"version":1,"communities":{"https://private-value.example.org":[],"https://private-value.example.org":[]}}"#,
         ] {
             let err = startup(Some(raw)).unwrap_err().to_string();
             assert!(err.contains(ENV), "{err}");
