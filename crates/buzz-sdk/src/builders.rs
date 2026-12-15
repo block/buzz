@@ -1104,9 +1104,11 @@ pub fn build_create_channel(
 pub const MAX_GROUP_INITIAL_MEMBERS: usize = 32;
 
 /// Build a create event (kind 9007) for a group: a named list of people
-/// (`channel_type = group`, NOSTR.md "Groups"). A group is always open, and
-/// this builder makes it admin-adds, so the event says both. `creator` is the
-/// signer, who becomes the owner; `members` are people added beside them.
+/// (`channel_type = group`, NOSTR.md "Groups"). A group is always open, so
+/// the event says so. `admin_adds` works as for a channel, except that a group
+/// keeps it on unless told otherwise: `true` emits `["admin_adds", "true"]`,
+/// `false` emits `["admin_adds", "false"]`. `creator` is the signer, who
+/// becomes the owner; `members` are people added beside them.
 /// As the relay does, repeats and the creator are dropped from `members`
 /// before the [`MAX_GROUP_INITIAL_MEMBERS`] cap applies. The relay refuses
 /// the create if any of them, or the creator, is an agent. Check the relay's
@@ -1117,6 +1119,7 @@ pub fn build_create_group(
     about: Option<&str>,
     creator: &str,
     members: &[&str],
+    admin_adds: bool,
 ) -> Result<EventBuilder, SdkError> {
     if let Some(error) = buzz_core::channel::channel_name_error(name) {
         return Err(SdkError::InvalidTag(error.replacen("channel", "group", 1)));
@@ -1135,10 +1138,15 @@ pub fn build_create_group(
             people.len()
         )));
     }
-    let p_tags = people
+    let mut extra = people
         .iter()
         .map(|pubkey| tag(&["p", pubkey]))
         .collect::<Result<Vec<_>, _>>()?;
+    // A group without the tag keeps `admin_adds` on, so turning it off has to
+    // be said.
+    if !admin_adds {
+        extra.push(tag(&["admin_adds", "false"])?);
+    }
     Ok(build_create_channel(
         channel_id,
         name,
@@ -1147,9 +1155,9 @@ pub fn build_create_group(
         about,
         None,
         false,
-        true,
+        admin_adds,
     )?
-    .tags(p_tags))
+    .tags(extra))
 }
 
 /// Build a NIP-29 join-request event (kind 9021).
@@ -4484,6 +4492,24 @@ mod tests {
         assert!(has_tag(&ev, "about", "General chat"));
     }
 
+    /// A group create without admin-only adds says so, since a group with no
+    /// tag keeps `admin_adds` on. Mutation: drop the `["admin_adds", "false"]`
+    /// tag, or emit `true` regardless → RED.
+    #[test]
+    fn create_group_can_turn_admin_adds_off() {
+        let creator = "c".repeat(64);
+        let ev = sign(build_create_group(uuid(), "open-door", None, &creator, &[], false).unwrap());
+        let admin_adds: Vec<_> = ev
+            .tags
+            .iter()
+            .filter(|t| t.kind().to_string() == "admin_adds")
+            .collect();
+        assert_eq!(admin_adds.len(), 1, "exactly one admin_adds tag");
+        assert!(has_tag(&ev, "admin_adds", "false"));
+        assert!(has_tag(&ev, "channel_type", "group"));
+        assert!(has_tag(&ev, "visibility", "open"));
+    }
+
     #[test]
     fn create_group_is_open_with_admin_adds_and_its_members() {
         let cid = uuid();
@@ -4496,6 +4522,7 @@ mod tests {
                 Some("Design reviewers"),
                 &creator,
                 &[&member, &member.to_ascii_uppercase(), &creator],
+                true,
             )
             .unwrap(),
         );
@@ -4517,10 +4544,10 @@ mod tests {
             vec![member],
             "a repeated member is named once, and the creator not at all"
         );
-        assert!(build_create_group(cid, "##", None, &creator, &[]).is_err());
-        assert!(build_create_group(cid, &"g".repeat(256), None, &creator, &[]).is_err());
-        assert!(build_create_group(cid, "g", None, &creator, &["not-hex"]).is_err());
-        assert!(build_create_group(cid, "g", None, "not-hex", &[]).is_err());
+        assert!(build_create_group(cid, "##", None, &creator, &[], true).is_err());
+        assert!(build_create_group(cid, &"g".repeat(256), None, &creator, &[], true).is_err());
+        assert!(build_create_group(cid, "g", None, &creator, &["not-hex"], true).is_err());
+        assert!(build_create_group(cid, "g", None, "not-hex", &[], true).is_err());
     }
 
     /// The cap counts people besides the creator, once each, as the relay's
@@ -4536,10 +4563,10 @@ mod tests {
         let mut members: Vec<&str> = people.iter().map(String::as_str).collect();
         members.push(&people[0]);
         members.push(&creator);
-        assert!(build_create_group(cid, "g", None, &creator, &members).is_ok());
+        assert!(build_create_group(cid, "g", None, &creator, &members, true).is_ok());
         let one_more = "f".repeat(64);
         members.push(&one_more);
-        assert!(build_create_group(cid, "g", None, &creator, &members).is_err());
+        assert!(build_create_group(cid, "g", None, &creator, &members, true).is_err());
     }
 
     #[test]
