@@ -191,20 +191,35 @@ impl<'a> From<&'a NipFiCommunities> for Communities<'a> {
     }
 }
 
-/// Extract and verify the attached assertion for `community`.
+/// Extract and verify the attached evidence for `community`: the one seam
+/// every HTTP route, the root WebSocket and the audio WebSocket share.
 ///
 /// Transport extraction runs before the verifier-presence check, so a
 /// malformed header is `evidence_rejected` even while no verifier exists.
+/// A `Nostr` event goes to the community's virtual issuer and never needs
+/// the JWT verifier.
 pub(crate) fn evaluate_attached_assertion(
     headers: &HeaderMap,
     community: &CommunityBinding,
     verifier: Option<&dyn VerifyAssertion>,
 ) -> Result<VerifiedAssertion, AssertionRejection> {
-    let token = extract_bearer_token(headers).map_err(AssertionRejection::Transport)?;
-    let verifier = verifier.ok_or(AssertionRejection::VerifierUnavailable)?;
-    verifier
-        .verify_assertion(token, community)
-        .map_err(AssertionRejection::Verifier)
+    match extract_evidence(headers).map_err(AssertionRejection::Transport)? {
+        AttachedEvidence::Jws(token) => verifier
+            .ok_or(AssertionRejection::VerifierUnavailable)?
+            .verify_assertion(token, community),
+        AttachedEvidence::Event(event) => verify_attached_event(event, community),
+    }
+    .map_err(AssertionRejection::Verifier)
+}
+
+/// Verify a virtual-issuer sign-in event against `community`'s allowlist.
+/// A community with no virtual issuer rejects it exactly as it rejects a JWT
+/// from an issuer it does not authorize, so "disabled here" is not an oracle.
+fn verify_attached_event(
+    _event: &str,
+    _community: &CommunityBinding,
+) -> Result<VerifiedAssertion, VerifierError> {
+    Err(VerifierError::UnknownIssuer)
 }
 
 /// The assertion's `nostr_pubkey` claim equals the key the client proved.
@@ -307,19 +322,27 @@ impl NipFiSession {
 
 // ── Transport extraction ──────────────────────────────────────────────────────
 
-/// Extract the single `Bearer <token>` from the `Nostr-Federated-Identity`
-/// header.
+/// The credential in a well-formed `Nostr-Federated-Identity` field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttachedEvidence<'a> {
+    /// `Bearer <compact-JWS>`: an issuer-minted assertion.
+    Jws(&'a str),
+    /// `Nostr <base64 event>`: a virtual-issuer sign-in event, still encoded.
+    Event(&'a str),
+}
+
+/// Extract the single credential from the `Nostr-Federated-Identity` header.
 ///
 /// Rejects all forms the spec prohibits:
 /// - Absent → `MissingEvidence`
 /// - Repeated (multiple header values) → `EvidenceRejected`
 /// - Comma-combined (`,` in a single value) → `EvidenceRejected`
-/// - Empty after `Bearer ` stripping → `EvidenceRejected`
-/// - Non-`Bearer ` prefix → `EvidenceRejected`
-/// - Whitespace in the token (after scheme) → `EvidenceRejected`
+/// - A scheme other than exactly `Bearer` or `Nostr` → `EvidenceRejected`
+/// - Empty after the scheme → `EvidenceRejected`
+/// - Whitespace in the credential (after scheme) → `EvidenceRejected`
 ///
 /// [FI-TRACE-TRANSPORT-CLOSED]
-pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Result<&str, DenialClass> {
+pub(crate) fn extract_evidence(headers: &HeaderMap) -> Result<AttachedEvidence<'_>, DenialClass> {
     let mut values = headers.get_all(CLIENT_ATTACHED_HEADER).iter();
     let first = match values.next() {
         Some(v) => v,
@@ -334,14 +357,25 @@ pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Result<&str, DenialCl
     if raw.contains(',') {
         return Err(DenialClass::EvidenceRejected);
     }
-    let token = raw
-        .strip_prefix("Bearer ")
-        .ok_or(DenialClass::EvidenceRejected)?;
-    // Empty or whitespace-containing token denies.
-    if token.is_empty() || token.contains(ascii_whitespace) {
+    let (scheme, credential) = raw.split_once(' ').ok_or(DenialClass::EvidenceRejected)?;
+    // Empty or whitespace-containing credential denies.
+    if credential.is_empty() || credential.contains(ascii_whitespace) {
         return Err(DenialClass::EvidenceRejected);
     }
-    Ok(token)
+    match scheme {
+        "Bearer" => Ok(AttachedEvidence::Jws(credential)),
+        "Nostr" => Ok(AttachedEvidence::Event(credential)),
+        _ => Err(DenialClass::EvidenceRejected),
+    }
+}
+
+/// [`extract_evidence`] restricted to `Bearer`, for the admin disconnect
+/// command JWT: a `Nostr` event carries no command authority.
+pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Result<&str, DenialClass> {
+    match extract_evidence(headers)? {
+        AttachedEvidence::Jws(token) => Ok(token),
+        AttachedEvidence::Event(_) => Err(DenialClass::EvidenceRejected),
+    }
 }
 
 fn ascii_whitespace(c: char) -> bool {
@@ -905,6 +939,68 @@ pub(crate) mod tests {
             assert_eq!(rejection, AssertionRejection::Verifier(err));
             assert_eq!(rejection.denial_class(), err.denial_class());
         }
+    }
+
+    #[test]
+    fn evidence_schemes_are_closed_and_case_exact() {
+        assert_eq!(
+            extract_evidence(&headers("Bearer a.b.c")),
+            Ok(AttachedEvidence::Jws("a.b.c"))
+        );
+        assert_eq!(
+            extract_evidence(&headers("Nostr eyJ9")),
+            Ok(AttachedEvidence::Event("eyJ9"))
+        );
+        for value in [
+            "nostr eyJ9",
+            "NOSTR eyJ9",
+            "bearer a.b.c",
+            "Basic a.b.c",
+            "Nostr",
+            "Nostr ",
+            "Nostr  eyJ9",
+            "Nostr eyJ9 x",
+            "Nostr eyJ9,Bearer a.b.c",
+            "Bearer a.b.c,Nostr eyJ9",
+            " Nostr eyJ9",
+        ] {
+            assert_eq!(
+                extract_evidence(&headers(value)),
+                Err(DenialClass::EvidenceRejected),
+                "{value:?}"
+            );
+        }
+        let mut repeated = headers("Nostr eyJ9");
+        repeated.append(
+            CLIENT_ATTACHED_HEADER,
+            HeaderValue::from_static("Bearer a.b.c"),
+        );
+        assert_eq!(
+            extract_evidence(&repeated),
+            Err(DenialClass::EvidenceRejected)
+        );
+    }
+
+    #[test]
+    fn command_bearer_refuses_a_nostr_event() {
+        assert_eq!(extract_bearer_token(&headers("Bearer a.b.c")), Ok("a.b.c"));
+        assert_eq!(
+            extract_bearer_token(&headers("Nostr eyJ9")),
+            Err(DenialClass::EvidenceRejected)
+        );
+    }
+
+    #[test]
+    fn event_bypasses_the_jwt_verifier_and_rejects_without_a_virtual_issuer() {
+        let v = ScriptedVerifier::new(Ok(Some(nostr::Keys::generate().public_key())));
+        for verifier in [Some(&v as &dyn VerifyAssertion), None] {
+            assert_eq!(
+                evaluate_attached_assertion(&headers("Nostr eyJ9"), &community(), verifier)
+                    .unwrap_err(),
+                AssertionRejection::Verifier(VerifierError::UnknownIssuer)
+            );
+        }
+        assert_eq!(v.calls(), 0);
     }
 
     #[test]
