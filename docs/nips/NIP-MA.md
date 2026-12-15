@@ -456,14 +456,12 @@ place of the current list.
   new authority to decide.
 - **To `none`:** the channel becomes an ordinary channel, starting from the
   handoff list. The relay signs its kind:39002 again, each one newer than
-  the handoff list (which can be up to 10 minutes ahead of the relay's
-  clock; a later upgrade has to be newer than the relay's newest list, so it
-  may need a matching future `created_at`), and applies requests as it does
-  elsewhere. Pending requests are dropped as if withdrawn: the relay deletes
-  them in the same step. Decided requests and their decisions stay, readable
-  as before. An owner can upgrade the channel again later. A reader
-  pinned to the creator follows a later upgrade the creator signs; any other
-  reader that followed the channel to `none` needs a fresh pin.
+  the handoff list, and applies requests as it does elsewhere. Pending
+  requests are dropped as if withdrawn: the relay deletes them in the same
+  step. Decided requests and their decisions stay, readable as before. An
+  owner can upgrade the channel again later. A reader pinned to the creator
+  follows a later upgrade the creator signs; any other reader that followed
+  the channel to `none` needs a fresh pin.
 
 No owner or admin takes part in a handoff, and none can block or force one.
 
@@ -677,9 +675,3 @@ channel. Before creating one, a client checks NIP-11 for the extension.
 After creating it, it checks that the returned kind:39000 carries
 `membership_authority`. If it doesn't, the channel isn't protected, and the
 client treats that as a failure.
-
-## Open questions
-
-- **Large channels.** The whole list lives in one event, and a few thousand
-  members makes an event of hundreds of kilobytes. Big channels would need
-  the list split across events, or a cap.
