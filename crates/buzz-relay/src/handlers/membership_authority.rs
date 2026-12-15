@@ -154,11 +154,21 @@ pub(crate) async fn accept_list(
         }
     };
 
-    // The commit is the acceptance. What follows keeps the relay's caches and
-    // its subscribers in step with the new membership.
+    // The commit is the acceptance, and it carries the durable effect on the
+    // people the list removed: their workflows in the channel are disabled in
+    // it. What follows keeps the relay's caches and its subscribers in step
+    // with the new membership.
+    if applied.workflows_disabled > 0 {
+        state
+            .workflow_engine
+            .invalidate_channel_workflows(tenant.community(), channel_id);
+    }
     for pubkey in applied.changes.pubkeys() {
         state.invalidate_membership(tenant, channel_id, pubkey);
     }
+    // The first list ends the creator's read of the channel's kind:39000: drop
+    // what its cached metadata grants say.
+    state.invalidate_metadata_grants(tenant, channel_id, &applied.creator);
     dispatch_persistent_event(
         tenant,
         state,
@@ -166,6 +176,15 @@ pub(crate) async fn accept_list(
         buzz_core::kind::KIND_NIP29_GROUP_MEMBERS,
         &event.pubkey.to_hex(),
         None,
+    )
+    .await;
+    super::side_effects::announce_authority_list(
+        tenant,
+        state,
+        channel_id,
+        &event.pubkey.to_bytes(),
+        &applied.channel_type,
+        &applied.changes,
     )
     .await;
 

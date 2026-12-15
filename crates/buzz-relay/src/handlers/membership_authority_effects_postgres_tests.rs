@@ -1,0 +1,710 @@
+//! Postgres-backed tests for what follows an accepted authority list: the
+//! durable discovery refresh, and the live effects on the keys it removed or
+//! demoted, which run under the channel's membership lock.
+
+use std::sync::Arc;
+
+use buzz_core::TenantContext;
+use nostr::{EventBuilder, Keys, Kind, Tag};
+
+use super::authority_metadata_postgres_tests::live_reader;
+use super::group_state_postgres_tests::{community, create_channel, group_state_tags, state};
+use super::membership_authority_list_postgres_tests::{key, list, now, publish, sealed};
+use super::membership_authority_postgres_tests::with_flag;
+use crate::state::AppState;
+
+/// What a live connection was sent since the last read: each frame's verb and,
+/// for an EVENT, its id.
+async fn live_frames(
+    frames: &mut tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+) -> Vec<(String, String)> {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut seen = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        let axum::extract::ws::Message::Text(text) = frame else {
+            continue;
+        };
+        let message: serde_json::Value = serde_json::from_str(&text).expect("relay frame");
+        let verb = message[0].as_str().unwrap_or_default().to_owned();
+        let id = if verb == "EVENT" {
+            message[2]["id"].as_str().unwrap_or_default().to_owned()
+        } else {
+            message[2].as_str().unwrap_or_default().to_owned()
+        };
+        seen.push((verb, id));
+    }
+    seen
+}
+
+/// A list that changes membership queues the durable follow-up that re-signs
+/// the channel's discovery events, so a refresh that failed after the commit is
+/// done later: the worker finds the relay-signed kind:39001 older than the
+/// list (here lost, as a failed refresh leaves it) and signs it again, whose
+/// admins follow the list, then the item is gone. A refresh that already
+/// happened is left alone (no second re-sign), and a renewal that changes
+/// nobody queues nothing.
+/// Mutation: drop the enqueue from `apply_authority_list` → no item (RED); make
+/// the handler skip the re-sign (always `Done`) → the kind:39001 stays lost
+/// (RED); make it re-sign even when fresh → the second half goes RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_failed_discovery_refresh_after_a_list_is_retried_by_the_worker() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-discovery-retry").await;
+    let sealed = sealed(&state, &tenant).await;
+    let (owner, admin) = (key(), key());
+    let t = now();
+    let channel = sealed.channel;
+    let items = |state: Arc<AppState>| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM outbox WHERE channel_id = $1 AND kind = $2",
+        )
+        .bind(channel)
+        .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+        .fetch_one(state.db.pool())
+        .await
+        .expect("count items")
+    };
+    let admins = |state: Arc<AppState>, tenant: TenantContext| async move {
+        group_state_tags(&state, &tenant, channel, 39001)
+            .await
+            .into_iter()
+            .filter(|tag| tag[0] == "p")
+            .map(|tag| tag[1].clone())
+            .collect::<Vec<_>>()
+    };
+    let relay = state.relay_keypair.public_key().to_bytes();
+    let live_admin_event_id = |state: Arc<AppState>, tenant: TenantContext| async move {
+        sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT id FROM events WHERE community_id = $1 AND channel_id = $2 \
+             AND pubkey = $3 AND kind = 39001 AND deleted_at IS NULL \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel)
+        .bind(relay.as_slice())
+        .fetch_one(state.db.pool())
+        .await
+        .expect("39001 id")
+    };
+    let live_admin_events = |state: Arc<AppState>, tenant: TenantContext| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM events WHERE community_id = $1 AND channel_id = $2 \
+             AND pubkey = $3 AND kind = 39001 AND deleted_at IS NULL",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel)
+        .bind(relay.as_slice())
+        .fetch_one(state.db.pool())
+        .await
+        .expect("count 39001")
+    };
+
+    publish(
+        &state,
+        &tenant,
+        &sealed.authority,
+        list(
+            &tenant,
+            &sealed,
+            t - 100,
+            &[(&owner, "owner"), (&admin, "admin")],
+        ),
+    )
+    .await
+    .expect("list");
+    assert_eq!(items(state.clone()).await, 1, "a changing list queues one");
+    // A renewal that changes nobody queues nothing.
+    publish(
+        &state,
+        &tenant,
+        &sealed.authority,
+        list(
+            &tenant,
+            &sealed,
+            t - 90,
+            &[(&owner, "owner"), (&admin, "admin")],
+        ),
+    )
+    .await
+    .expect("renewal");
+    assert_eq!(items(state.clone()).await, 1, "a renewal queues nothing");
+
+    // Make the item due, as it is after its grace.
+    sqlx::query("UPDATE outbox SET next_attempt_at = now() WHERE channel_id = $1 AND kind = $2")
+        .bind(channel)
+        .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+        .execute(state.db.pool())
+        .await
+        .expect("due");
+    // The inline refresh happened: the worker does not sign again. (The
+    // item's second is passed by the time it runs.)
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let id_before = live_admin_event_id(state.clone(), tenant.clone()).await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let mut worker = super::authority_discovery_worker::worker(&state);
+    worker.tick(&shutdown).await.expect("tick");
+    assert_eq!(items(state.clone()).await, 0, "the item is done");
+    assert_eq!(
+        live_admin_event_id(state.clone(), tenant.clone()).await,
+        id_before,
+        "a refresh that already happened is not repeated"
+    );
+
+    // A failed refresh leaves the old (here: lost) kind:39001. A second list
+    // changes the roster and its refresh is lost; the worker restores it.
+    let second = list(&tenant, &sealed, t - 80, &[(&owner, "owner")]);
+    let write = state
+        .db
+        .apply_authority_list(
+            buzz_db::Scope::Channel(tenant.community(), channel),
+            &second,
+            now(),
+        )
+        .await
+        .expect("the list commits");
+    assert!(matches!(
+        write,
+        buzz_db::membership_authority::AuthorityListWrite::Applied(_)
+    ));
+    // (The inline refresh never ran, as when it failed.) The relay's
+    // kind:39001 still names the admin the list dropped.
+    assert!(admins(state.clone(), tenant.clone()).await.contains(&admin));
+    assert_eq!(live_admin_events(state.clone(), tenant.clone()).await, 1);
+    sqlx::query("UPDATE outbox SET next_attempt_at = now() WHERE channel_id = $1 AND kind = $2")
+        .bind(channel)
+        .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+        .execute(state.db.pool())
+        .await
+        .expect("due");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    worker.tick(&shutdown).await.expect("tick");
+    assert_eq!(items(state.clone()).await, 0, "the item is done");
+    assert!(
+        !admins(state.clone(), tenant.clone()).await.contains(&admin),
+        "the worker re-signed the admins to follow the list"
+    );
+}
+
+/// Two membership changes in one second, the second one's inline refresh
+/// failing, leave a kind:39001 stamped past the second change's outbox item
+/// (each replacement is stamped one second past the last) that still shows
+/// the older roster. The worker does not take that timestamp as proof of a
+/// refresh: it compares the live tags with the channel's current roster, signs
+/// again what is out of step, and, once the event is in step, leaves it alone.
+/// Mutation: make the worker skip an item when the live kind:39001 is newer
+/// than the item (the old freshness read) → the stale admin stays (RED); make
+/// the re-sign unconditional (`skip_unchanged` false) → the last assertion,
+/// that a repeat leaves the event alone, goes RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn two_changes_in_one_second_with_a_lost_refresh_are_still_repaired() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-discovery-same-second").await;
+    let sealed = sealed(&state, &tenant).await;
+    let (owner, admin) = (key(), key());
+    let t = now();
+    let channel = sealed.channel;
+    let relay = state.relay_keypair.public_key().to_bytes();
+    let community_id = *tenant.community().as_uuid();
+    let live = |state: Arc<AppState>| async move {
+        sqlx::query_as::<_, (Vec<u8>, chrono::DateTime<chrono::Utc>)>(
+            "SELECT id, created_at FROM events WHERE community_id = $1 AND channel_id = $2 \
+             AND pubkey = $3 AND kind = 39001 AND deleted_at IS NULL \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(community_id)
+        .bind(channel)
+        .bind(relay.as_slice())
+        .fetch_one(state.db.pool())
+        .await
+        .expect("39001")
+    };
+    // The first change: it lands with its inline refresh, and refreshes
+    // that follow in the same second stamp the live kind:39001 past it.
+    publish(
+        &state,
+        &tenant,
+        &sealed.authority,
+        list(
+            &tenant,
+            &sealed,
+            t - 100,
+            &[(&owner, "owner"), (&admin, "admin")],
+        ),
+    )
+    .await
+    .expect("first list");
+    for _ in 0..2 {
+        super::side_effects::emit_group_discovery_events(&tenant, &state, channel)
+            .await
+            .expect("refresh");
+    }
+    // The second change commits and its inline refresh is lost.
+    let second = list(&tenant, &sealed, t - 80, &[(&owner, "owner")]);
+    state
+        .db
+        .apply_authority_list(
+            buzz_db::Scope::Channel(tenant.community(), channel),
+            &second,
+            now(),
+        )
+        .await
+        .expect("the second list commits");
+    let admins = |state: Arc<AppState>, tenant: TenantContext| async move {
+        group_state_tags(&state, &tenant, channel, 39001)
+            .await
+            .into_iter()
+            .filter(|tag| tag[0] == "p")
+            .map(|tag| tag[1].clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        admins(state.clone(), tenant.clone()).await.contains(&admin),
+        "the live kind:39001 still names the admin the second list dropped"
+    );
+    // The precondition of the race: the live kind:39001 is stamped past the
+    // second change's item to the second, so a timestamp compare calls it fresh.
+    let item_second: i64 = sqlx::query_scalar(
+        "SELECT max(extract(epoch FROM date_trunc('second', created_at)))::bigint \
+         FROM outbox WHERE channel_id = $1 AND kind = $2",
+    )
+    .bind(channel)
+    .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("item second");
+    assert!(
+        live(state.clone()).await.1.timestamp() > item_second,
+        "the live kind:39001 is newer than the item"
+    );
+    sqlx::query("UPDATE outbox SET next_attempt_at = now() WHERE channel_id = $1 AND kind = $2")
+        .bind(channel)
+        .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+        .execute(state.db.pool())
+        .await
+        .expect("due");
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let mut worker = super::authority_discovery_worker::worker(&state);
+    worker.tick(&shutdown).await.expect("tick");
+    assert!(
+        !admins(state.clone(), tenant.clone()).await.contains(&admin),
+        "the worker re-signed the admins from the current roster"
+    );
+    // Once the event shows the roster, a repeat changes nothing.
+    let before = live(state.clone()).await.0;
+    super::side_effects::refresh_group_discovery_events(&tenant, &state, channel)
+        .await
+        .expect("repeat");
+    assert_eq!(
+        live(state.clone()).await.0,
+        before,
+        "an event already in step is not signed again"
+    );
+}
+
+/// The live effects of a list that removed a key or demoted it to writer
+/// check the key's standing and act on it under the channel's membership
+/// advisory lock, the one a list's write and a re-add take (as a kick does), so
+/// a later list can't land between the check and the effects. Holding the lock,
+/// as a later list's write would, the effects wait (they are not done while it
+/// is held); the later list then puts the key back and it opens a subscription;
+/// once the lock is released the effects see the key's new standing and do
+/// nothing, so it keeps the subscription. Run for both a removal and a demotion
+/// to writer.
+/// Mutation: read the standing without the fence (the old unfenced read, or
+/// `fenced_standing_effects` returning before it takes the fence) → the effects
+/// finish while the lock is held → RED; evict without the `still_removed`
+/// check → the new subscription is closed → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_live_effects_of_a_list_wait_for_a_later_lists_lock_and_see_its_result() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-fenced-effects").await;
+    for demote in [false, true] {
+        let sealed = sealed(&state, &tenant).await;
+        let (owner, target) = (Keys::generate(), Keys::generate());
+        let hex = |k: &Keys| k.public_key().to_hex();
+        let t = now();
+        let channel = sealed.channel;
+        let scope = buzz_db::Scope::Channel(tenant.community(), channel);
+        publish(
+            &state,
+            &tenant,
+            &sealed.authority,
+            list(
+                &tenant,
+                &sealed,
+                t - 100,
+                &[(&hex(&owner), "owner"), (&hex(&target), "member")],
+            ),
+        )
+        .await
+        .expect("first list");
+        // List 1 removes the key or demotes it to writer, and commits; its
+        // live effects have not run.
+        let members: Vec<(String, &str)> = if demote {
+            vec![(hex(&owner), "owner"), (hex(&target), "writer")]
+        } else {
+            vec![(hex(&owner), "owner")]
+        };
+        let pairs: Vec<(&str, &str)> = members.iter().map(|(k, r)| (k.as_str(), *r)).collect();
+        let one = list(&tenant, &sealed, t - 80, &pairs);
+        let write = state
+            .db
+            .apply_authority_list(scope.clone(), &one, now())
+            .await
+            .expect("list one commits");
+        let buzz_db::membership_authority::AuthorityListWrite::Applied(applied) = write else {
+            panic!("list one is applied");
+        };
+
+        // A later list's write holds the membership lock.
+        let fence = state
+            .db
+            .membership_removal_fence(scope.clone(), &target.public_key().to_bytes())
+            .await
+            .expect("hold the membership lock");
+        let effects = tokio::spawn({
+            let (state, tenant) = (state.clone(), tenant.clone());
+            let authority = sealed.authority.public_key().to_bytes();
+            async move {
+                super::side_effects::announce_authority_list(
+                    &tenant,
+                    &state,
+                    channel,
+                    &authority,
+                    &applied.channel_type,
+                    &applied.changes,
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !effects.is_finished(),
+            "demote={demote}: the effects wait for the membership lock"
+        );
+
+        // The later list puts the key back as a member, and it subscribes.
+        sqlx::query(
+            "UPDATE channel_members SET removed_at = NULL, role = 'member' \
+             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel)
+        .bind(target.public_key().to_bytes().as_slice())
+        .execute(state.db.pool())
+        .await
+        .expect("the key is a member again");
+        state.invalidate_membership(&tenant, channel, &target.public_key().to_bytes());
+        let filter = serde_json::json!({"kinds": [39002], "#d": [channel.to_string()]});
+        let mut rx = live_reader(&state, &tenant, &target, filter).await;
+        drop(fence);
+        effects
+            .await
+            .expect("the effects finish once the lock is free");
+
+        // The effects found the key's new standing and left its subscription.
+        let next = list(
+            &tenant,
+            &sealed,
+            t - 40,
+            &[(&hex(&owner), "owner"), (&hex(&target), "member")],
+        );
+        publish(&state, &tenant, &sealed.authority, next.clone())
+            .await
+            .expect("a later list");
+        assert_eq!(
+            live_frames(&mut rx).await,
+            vec![("EVENT".to_string(), next.id.to_hex())],
+            "demote={demote}: the key keeps its subscription"
+        );
+    }
+}
+
+/// The creator's right to delete an authority channel (kind:9008) lasts until
+/// the relay accepts the authority's first list, then only an owner the list
+/// names has it. Before: the creator deletes, a stranger can't. After a list
+/// is accepted through ingest: the creator, who the list names a plain member,
+/// is refused, and the owner it names deletes the channel.
+/// Mutation: drop the `NOT EXISTS` list test of
+/// `creator_may_delete_authority_channel` → the creator deletes after the list
+/// → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_creator_may_delete_an_authority_channel_only_until_its_first_list_is_accepted() {
+    use nostr::{EventBuilder, Kind, Tag};
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-creator-delete-list").await;
+    let deleted = |state: Arc<AppState>, tenant: TenantContext, channel: uuid::Uuid| async move {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT deleted_at IS NOT NULL FROM channels WHERE community_id = $1 AND id = $2",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel)
+        .fetch_one(state.db.pool())
+        .await
+        .expect("channel row")
+    };
+    let delete = |keys: &Keys, channel: uuid::Uuid| {
+        EventBuilder::new(Kind::Custom(9008), "")
+            .tags([Tag::parse(["h", &channel.to_string()]).expect("h tag")])
+            .sign_with_keys(keys)
+            .expect("sign delete")
+    };
+
+    // Before any list the creator may, a stranger may not.
+    let early = sealed(&state, &tenant).await;
+    let stranger = Keys::generate();
+    assert!(
+        publish(&state, &tenant, &stranger, delete(&stranger, early.channel))
+            .await
+            .is_err()
+    );
+    publish(
+        &state,
+        &tenant,
+        &early.creator,
+        delete(&early.creator, early.channel),
+    )
+    .await
+    .expect("the creator deletes before the first list");
+    assert!(deleted(state.clone(), tenant.clone(), early.channel).await);
+
+    // The first list is accepted: only its owner may.
+    let late = sealed(&state, &tenant).await;
+    let owner = Keys::generate();
+    publish(
+        &state,
+        &tenant,
+        &late.authority,
+        list(
+            &tenant,
+            &late,
+            now() - 100,
+            &[
+                (&owner.public_key().to_hex(), "owner"),
+                (&late.creator.public_key().to_hex(), "member"),
+            ],
+        ),
+    )
+    .await
+    .expect("the first list");
+    let refused = publish(
+        &state,
+        &tenant,
+        &late.creator,
+        delete(&late.creator, late.channel),
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "the creator after the first list: {refused:?}"
+    );
+    assert!(!deleted(state.clone(), tenant.clone(), late.channel).await);
+    publish(&state, &tenant, &owner, delete(&owner, late.channel))
+        .await
+        .expect("the listed owner deletes");
+    assert!(deleted(state.clone(), tenant.clone(), late.channel).await);
+}
+
+/// When the newest live kind `kind` event of `channel` that mentions `who`
+/// (or, with `without`, one that does not mention them) was stored.
+async fn stored_at(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    channel: uuid::Uuid,
+    kind: i32,
+    who: &str,
+    without: bool,
+) -> chrono::DateTime<chrono::Utc> {
+    sqlx::query_scalar(
+        "SELECT received_at FROM events WHERE community_id = $1 AND kind = $2 \
+         AND deleted_at IS NULL AND tags::text LIKE '%' || $3 || '%' \
+         AND (tags::text LIKE '%' || $4 || '%') <> $5 \
+         ORDER BY created_at DESC, received_at DESC LIMIT 1",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(kind)
+    .bind(channel.to_string())
+    .bind(who)
+    .bind(without)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("the event")
+}
+
+/// A member-added or member-removed notification (kind:44100, 44101) is the
+/// cue for the person to read the channel, so what it then reads, the relay's
+/// re-signed roster and admin lists, must already be stored when the
+/// notification is: a read made on receiving it sees the change. (It was sent
+/// first, and on a slow relay the read came back with the old roster and
+/// nothing prompted another.) An add and a removal of an ordinary channel, and a
+/// list that names an admin, are checked in the order they were stored.
+/// Mutation: emit the notifications before the discovery events in
+/// `persist_put_user`, `persist_remove_user`'s caller or `announce_authority_list`
+/// → the matching assertion is RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_membership_notification_follows_the_re_signed_roster_and_admins() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "notification-after-roster").await;
+    let (creator, viewer) = (Keys::generate(), Keys::generate());
+    let viewer_hex = viewer.public_key().to_hex();
+    let channel = create_channel(&state, &tenant, &creator, &[&["visibility", "private"]]).await;
+    let command = |kind: u16| {
+        EventBuilder::new(Kind::Custom(kind), "")
+            .tags([
+                Tag::parse(["h", &channel.to_string()]).expect("h tag"),
+                Tag::parse(["p", &viewer_hex]).expect("p tag"),
+            ])
+            .sign_with_keys(&creator)
+            .expect("sign")
+    };
+
+    // The add: the roster that names the person is stored before the 44100.
+    publish(&state, &tenant, &creator, command(9000))
+        .await
+        .expect("the add");
+    let roster = stored_at(&state, &tenant, channel, 39002, &viewer_hex, false).await;
+    let notice = stored_at(&state, &tenant, channel, 44100, &viewer_hex, false).await;
+    assert!(roster <= notice, "roster {roster} after the 44100 {notice}");
+
+    // The removal: the roster without them, before the 44101.
+    publish(&state, &tenant, &creator, command(9001))
+        .await
+        .expect("the removal");
+    let roster = stored_at(&state, &tenant, channel, 39002, &viewer_hex, true).await;
+    let notice = stored_at(&state, &tenant, channel, 44101, &viewer_hex, false).await;
+    assert!(roster <= notice, "roster {roster} after the 44101 {notice}");
+
+    // An authority's list that names an admin: the re-signed admin list first.
+    let authority_channel = sealed(&state, &tenant).await;
+    let (owner, admin) = (key(), key());
+    publish(
+        &state,
+        &tenant,
+        &authority_channel.authority,
+        list(
+            &tenant,
+            &authority_channel,
+            now() - 50,
+            &[(&owner, "owner"), (&admin, "admin")],
+        ),
+    )
+    .await
+    .expect("the list");
+    let admins = stored_at(
+        &state,
+        &tenant,
+        authority_channel.channel,
+        39001,
+        &admin,
+        false,
+    )
+    .await;
+    let notice = stored_at(
+        &state,
+        &tenant,
+        authority_channel.channel,
+        44100,
+        &admin,
+        false,
+    )
+    .await;
+    assert!(admins <= notice, "admins {admins} after the 44100 {notice}");
+}
+
+/// A failed post-commit re-sign of a channel's roster (kind:39002) leaves it
+/// stale until something re-signs it, and the next membership change does: it
+/// builds the roster from the `channel_members` table under the channel's
+/// lock, not from the live event, whether or not the table changed since the
+/// failure, so the roster then matches the table. (A pure resend of the
+/// request that failed is answered as a duplicate and re-signs nothing: that gap
+/// is silent until the next change.) No new transaction wraps the re-sign.
+/// Mutation: build the roster from the live event's tags instead of the table
+/// in `store_group_members_event`, or skip the roster when the table is
+/// unchanged → the second assertion is RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_roster_left_stale_by_a_failed_re_sign_is_re_signed_by_the_next_change() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "roster-heals-on-next-change").await;
+    let (creator, first, second) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let channel = create_channel(&state, &tenant, &creator, &[&["visibility", "private"]]).await;
+    let add = |who: &Keys| {
+        EventBuilder::new(Kind::Custom(9000), "")
+            .tags([
+                Tag::parse(["h", &channel.to_string()]).expect("h tag"),
+                Tag::parse(["p", &who.public_key().to_hex()]).expect("p tag"),
+            ])
+            .sign_with_keys(&creator)
+            .expect("sign")
+    };
+    let table = || async {
+        let mut keys: Vec<String> = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT pubkey FROM channel_members WHERE community_id = $1 AND channel_id = $2 \
+             AND removed_at IS NULL",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel)
+        .fetch_all(state.db.pool())
+        .await
+        .expect("members")
+        .into_iter()
+        .map(hex::encode)
+        .collect();
+        keys.sort();
+        keys
+    };
+    let roster = || async {
+        let mut keys: Vec<String> = group_state_tags(&state, &tenant, channel, 39002)
+            .await
+            .into_iter()
+            .filter(|tag| tag[0] == "p")
+            .map(|tag| tag[1].clone())
+            .collect();
+        keys.sort();
+        keys
+    };
+
+    // One failed re-sign: any write of a roster raises, as a database failure would.
+    sqlx::query(
+        "CREATE FUNCTION fail_roster_write() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'injected fault: roster re-sign'; END $$",
+    )
+    .execute(state.db.pool())
+    .await
+    .expect("fault function");
+    sqlx::query(
+        "CREATE TRIGGER fail_roster_write BEFORE INSERT ON events \
+         FOR EACH ROW WHEN (NEW.kind = 39002) EXECUTE FUNCTION fail_roster_write()",
+    )
+    .execute(state.db.pool())
+    .await
+    .expect("fault trigger");
+    publish(&state, &tenant, &creator, add(&first))
+        .await
+        .expect("the add commits though its roster could not be signed");
+    assert!(table().await.contains(&first.public_key().to_hex()));
+    assert!(
+        !roster().await.contains(&first.public_key().to_hex()),
+        "the roster is stale after the failed re-sign"
+    );
+
+    // The fault passes; the next change, of someone else, re-signs from the table.
+    sqlx::query("DROP TRIGGER fail_roster_write ON events")
+        .execute(state.db.pool())
+        .await
+        .expect("lift the fault");
+    publish(&state, &tenant, &creator, add(&second))
+        .await
+        .expect("the next change");
+    assert_eq!(
+        roster().await,
+        table().await,
+        "the roster matches the table"
+    );
+    assert!(roster().await.contains(&first.public_key().to_hex()));
+}

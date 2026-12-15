@@ -13,6 +13,7 @@ pub mod artifact_sync;
 #[cfg(test)]
 mod artifact_sync_postgres_tests;
 pub mod auth;
+pub mod authority_discovery_worker;
 #[cfg(test)]
 mod authority_metadata_postgres_tests;
 /// Pure NIP-29 channel membership-authority decisions (kinds 9000/9001/9022).
@@ -71,6 +72,8 @@ pub mod ingest;
 /// Local media publication authorization.
 pub mod media_access;
 pub(crate) mod membership_authority;
+#[cfg(test)]
+mod membership_authority_effects_postgres_tests;
 #[cfg(test)]
 mod membership_authority_list_postgres_tests;
 #[cfg(test)]

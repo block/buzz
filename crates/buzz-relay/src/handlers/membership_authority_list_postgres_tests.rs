@@ -722,3 +722,317 @@ async fn an_archived_channel_accepts_the_authoritys_list() {
         vec![(owner, "owner".to_string())]
     );
 }
+
+/// Kind:44100 or 44101 notices that name `channel` and `target`.
+async fn notices(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: Uuid,
+    target: &str,
+    kind: i32,
+) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE community_id = $1 AND kind = $2 \
+         AND tags @> $3::jsonb AND tags @> $4::jsonb",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(kind)
+    .bind(serde_json::json!([["h", channel.to_string()]]))
+    .bind(serde_json::json!([["p", target]]))
+    .fetch_one(state.db.pool())
+    .await
+    .expect("count notices")
+}
+
+/// The kind:40099 system messages of `channel` of type `kind_name`.
+async fn system_notices(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: Uuid,
+    kind_name: &str,
+) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE community_id = $1 AND channel_id = $2 \
+         AND kind = 40099 AND content::jsonb ->> 'type' = $3",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .bind(kind_name)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("count system messages")
+}
+
+/// A list fires the notices the individual changes would: a joined notice
+/// and a kind:44100 for each person added or given another role, a removed
+/// notice and a kind:44101 for each person dropped. A renewal fires nothing,
+/// and a list the accept rule refuses fires nothing. The relay re-signs
+/// kind:39001 with the list's admins and owners each time a list changes the
+/// roster, and signs no kind:39002 of its own.
+/// Mutation: drop the `announce_authority_list` call, its removal half, its
+/// role-change half or its discovery re-sign → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_list_fires_the_notices_of_the_changes_it_stands_for() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-notices").await;
+    let sealed = sealed(&state, &tenant).await;
+    let (owner, admin, member, dropped) = (key(), key(), key(), key());
+    let t = now();
+    let channel = sealed.channel;
+
+    // No notice for the channel at creation: nobody was added.
+    assert_eq!(
+        system_notices(&state, &tenant, channel, "member_joined").await,
+        0
+    );
+
+    let first = list(
+        &tenant,
+        &sealed,
+        t - 100,
+        &[
+            (&owner, "owner"),
+            (&admin, "admin"),
+            (&member, "member"),
+            (&dropped, "member"),
+        ],
+    );
+    publish(&state, &tenant, &sealed.authority, first)
+        .await
+        .expect("first list");
+    for person in [&owner, &admin, &member, &dropped] {
+        assert_eq!(
+            notices(&state, &tenant, channel, person, 44100).await,
+            1,
+            "{person}"
+        );
+    }
+    assert_eq!(
+        system_notices(&state, &tenant, channel, "member_joined").await,
+        4
+    );
+    let admins =
+        super::group_state_postgres_tests::group_state_tags(&state, &tenant, channel, 39001).await;
+    let mut admin_keys: Vec<&str> = admins
+        .iter()
+        .filter(|tag| tag[0] == "p")
+        .map(|tag| tag[1].as_str())
+        .collect();
+    admin_keys.sort();
+    let mut expected = vec![owner.as_str(), admin.as_str()];
+    expected.sort();
+    assert_eq!(admin_keys, expected, "kind:39001 follows the list");
+
+    // A renewal changes nobody: nothing fires.
+    let renewal = list(
+        &tenant,
+        &sealed,
+        t - 90,
+        &[
+            (&owner, "owner"),
+            (&admin, "admin"),
+            (&member, "member"),
+            (&dropped, "member"),
+        ],
+    );
+    let live_ids = || async {
+        sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT id FROM events WHERE community_id = $1 AND channel_id = $2 \
+             AND kind IN (39000, 39001) AND deleted_at IS NULL ORDER BY id",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel)
+        .fetch_all(state.db.pool())
+        .await
+        .expect("live discovery events")
+    };
+    let discovery_before = live_ids().await;
+    publish(&state, &tenant, &sealed.authority, renewal.clone())
+        .await
+        .expect("renewal");
+    assert_eq!(
+        live_ids().await,
+        discovery_before,
+        "a renewal re-signs nothing"
+    );
+    assert_eq!(
+        system_notices(&state, &tenant, channel, "member_joined").await,
+        4
+    );
+    assert_eq!(notices(&state, &tenant, channel, &member, 44100).await, 1);
+    // The same list again is refused and fires nothing.
+    assert!(publish(&state, &tenant, &sealed.authority, renewal)
+        .await
+        .is_err());
+    assert_eq!(
+        system_notices(&state, &tenant, channel, "member_joined").await,
+        4
+    );
+
+    // A role change and a removal. A system message is keyed by its content
+    // and second, as for a kind:9000, so the second list comes a second later.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let second = list(
+        &tenant,
+        &sealed,
+        t - 50,
+        &[(&owner, "owner"), (&admin, "member"), (&member, "admin")],
+    );
+    publish(&state, &tenant, &sealed.authority, second)
+        .await
+        .expect("second list");
+    assert_eq!(
+        system_notices(&state, &tenant, channel, "member_joined").await,
+        6
+    );
+    assert_eq!(notices(&state, &tenant, channel, &admin, 44100).await, 2);
+    assert_eq!(notices(&state, &tenant, channel, &member, 44100).await, 2);
+    assert_eq!(notices(&state, &tenant, channel, &owner, 44100).await, 1);
+    assert_eq!(
+        system_notices(&state, &tenant, channel, "member_removed").await,
+        1
+    );
+    assert_eq!(notices(&state, &tenant, channel, &dropped, 44101).await, 1);
+    assert_eq!(notices(&state, &tenant, channel, &member, 44101).await, 0);
+    let admins =
+        super::group_state_postgres_tests::group_state_tags(&state, &tenant, channel, 39001).await;
+    let mut admin_keys: Vec<&str> = admins
+        .iter()
+        .filter(|tag| tag[0] == "p")
+        .map(|tag| tag[1].as_str())
+        .collect();
+    admin_keys.sort();
+    let mut expected = vec![owner.as_str(), member.as_str()];
+    expected.sort();
+    assert_eq!(admin_keys, expected, "kind:39001 follows the newer list");
+    assert_eq!(count_events(&state, &tenant, channel, 39002).await, 1);
+}
+
+/// An authority group follows the authority's list as published: an agent
+/// (a key whose owner the relay recorded) and the `bot` role are applied,
+/// whatever a group would refuse in an ordinary add. The relay's people-only
+/// check applies to relay-managed adds, not to the list. The group's creator
+/// is no owner, and the roster is the list's alone.
+/// Mutation: refuse a group list that names a `bot` row, or one that names a
+/// key with a recorded agent owner, in `accept_list` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_authority_group_applies_the_list_as_published_agents_and_bots_included() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-group-agents").await;
+    let sealed = sealed_of(&state, &tenant, "group", "open").await;
+    let (person, agent) = super::groups_postgres_tests::person_and_agent(&state, &tenant).await;
+    let bot = Keys::generate();
+    let (person_hex, agent_hex, bot_hex) = (
+        person.public_key().to_hex(),
+        agent.public_key().to_hex(),
+        bot.public_key().to_hex(),
+    );
+    // The creator is no owner of an authority group, and there are no rows
+    // before the first list.
+    assert_eq!(roster(&state, &tenant, sealed.channel).await, vec![]);
+    let group_list = |at, members: &[(&str, &str)]| {
+        list_signed(&tenant, &sealed, &sealed.authority, at, members, |tags| {
+            for tag in tags.iter_mut().filter(|tag| tag[0] == "t") {
+                tag[1] = "group".into();
+            }
+        })
+    };
+    publish(
+        &state,
+        &tenant,
+        &sealed.authority,
+        group_list(
+            now() - 100,
+            &[
+                (&person_hex, "owner"),
+                (&agent_hex, "member"),
+                (&bot_hex, "bot"),
+            ],
+        ),
+    )
+    .await
+    .expect("a list naming an agent and a bot is accepted");
+    let mut expected = vec![
+        (person_hex.clone(), "owner".to_owned()),
+        (agent_hex.clone(), "member".to_owned()),
+        (bot_hex.clone(), "bot".to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(roster(&state, &tenant, sealed.channel).await, expected);
+
+    // An agent at another role, and a later list that moves the bot to admin,
+    // are applied the same way.
+    publish(
+        &state,
+        &tenant,
+        &sealed.authority,
+        group_list(
+            now() - 50,
+            &[
+                (&person_hex, "owner"),
+                (&agent_hex, "admin"),
+                (&bot_hex, "member"),
+            ],
+        ),
+    )
+    .await
+    .expect("a second list");
+    let mut expected = vec![
+        (person_hex, "owner".to_owned()),
+        (agent_hex, "admin".to_owned()),
+        (bot_hex, "member".to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(roster(&state, &tenant, sealed.channel).await, expected);
+}
+
+/// A group keeps no joined or removed system messages (its history is the
+/// events that manage it) but still gets the kind:44100 and kind:44101
+/// notices, as a kind:9000 would give.
+/// Mutation: drop the `group` argument of `emit_member_notice` in
+/// `announce_authority_list` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_group_gets_the_notifications_but_no_system_messages() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-group").await;
+    let sealed = sealed_of(&state, &tenant, "group", "open").await;
+    let (owner, member) = (key(), key());
+    let t = now();
+    let group_list = |at, members: &[(&str, &str)]| {
+        list_signed(&tenant, &sealed, &sealed.authority, at, members, |tags| {
+            for tag in tags.iter_mut().filter(|tag| tag[0] == "t") {
+                tag[1] = "group".into();
+            }
+        })
+    };
+    publish(
+        &state,
+        &tenant,
+        &sealed.authority,
+        group_list(t - 100, &[(&owner, "owner"), (&member, "member")]),
+    )
+    .await
+    .expect("group list");
+    publish(
+        &state,
+        &tenant,
+        &sealed.authority,
+        group_list(t - 50, &[(&owner, "owner")]),
+    )
+    .await
+    .expect("removal");
+    let channel = sealed.channel;
+    assert_eq!(notices(&state, &tenant, channel, &member, 44100).await, 1);
+    assert_eq!(notices(&state, &tenant, channel, &member, 44101).await, 1);
+    assert_eq!(
+        system_notices(&state, &tenant, channel, "member_joined").await,
+        0
+    );
+    assert_eq!(
+        system_notices(&state, &tenant, channel, "member_removed").await,
+        0
+    );
+}
