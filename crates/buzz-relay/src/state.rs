@@ -3793,8 +3793,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fi_components_exist_only_in_evaluating_modes() {
+    fn fi_components_exist_only_in_evaluating_modes_with_external_issuers() {
         let mut config = crate::config::Config::for_test();
+        config.nip_fi.source = crate::nip_fi_config::CommunitySource::Database;
+        for mode in [buzz_auth::NipFiMode::Shadow, buzz_auth::NipFiMode::Enforce] {
+            config.nip_fi.mode = mode;
+            let (verifier, jwks) = build_nip_fi_components(&config);
+            assert!(
+                verifier.is_none() && jwks.is_none(),
+                "virtual-only {mode:?}"
+            );
+        }
         config.nip_fi.jwks_configs = vec![buzz_auth::IssuerJwksConfig {
             issuer: "https://issuer.example".to_owned(),
             contract: buzz_auth::JwksSourceContract::new(
@@ -3804,6 +3813,21 @@ pub(crate) mod tests {
             )
             .expect("valid test contract"),
         }];
+        let keys = &config.nip_fi.jwks_configs[0];
+        config.nip_fi.registry.insert(
+            buzz_auth::IssuerPolicy::new(
+                keys.issuer.clone(),
+                vec!["https://community.example".to_owned()],
+                buzz_auth::TokenClass::DedicatedNipFi,
+                buzz_auth::FreshnessClass::OfflineJwt,
+                vec![jsonwebtoken::Algorithm::ES256],
+                30,
+                3600,
+                None,
+                keys.contract.clone(),
+            )
+            .expect("valid external issuer"),
+        );
         for source in [
             crate::nip_fi_config::CommunitySource::Env,
             crate::nip_fi_config::CommunitySource::Database,
