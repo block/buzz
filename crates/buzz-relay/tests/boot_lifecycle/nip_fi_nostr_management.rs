@@ -328,7 +328,7 @@ async fn disable_and_remove_fence_live_sessions_without_revoking_other_communiti
     assert_read_served(&mut neighbor).await;
 }
 
-fn agent_evidence(agent: &Keys, owner: &Keys) -> [String; 1] {
+pub(super) fn agent_evidence(agent: &Keys, owner: &Keys) -> [String; 1] {
     let now = Timestamp::now().as_secs();
     agent_evidence_until(agent, owner, now, now + 120)
 }

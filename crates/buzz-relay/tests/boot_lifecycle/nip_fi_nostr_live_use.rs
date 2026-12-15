@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use super::management::assert_read_served;
+use super::management::{agent_evidence, assert_read_served};
 use super::*;
 
 /// Every channel a relay subscribes to except the NIP-FI disconnect ones,
@@ -126,11 +126,17 @@ struct Held {
     pending: (Socket, String),
     /// Never used after the commit, so only the poller's rescan can close it.
     idle: Socket,
+    /// A NIP-OA agent admitted through the listed key: removing the key
+    /// revokes it too, matched by its verified owner.
+    agent: Socket,
     /// The same grant on the notified pod: proof the revocation was sent.
     notified: Socket,
+    /// The agent on the notified pod: the disconnect path matches it by its
+    /// verified owner.
+    notified_agent: Socket,
 }
 
-async fn hold(withheld: &Relay, notified: &Relay, client: &Keys) -> Held {
+async fn hold(withheld: &Relay, notified: &Relay, client: &Keys, agent: &Keys) -> Held {
     let evidence = self_evidence(client, A);
     let mut read = withheld.assert_admitted(A, client, &evidence).await;
     let mut write = withheld.assert_admitted(A, client, &evidence).await;
@@ -144,13 +150,22 @@ async fn hold(withheld: &Relay, notified: &Relay, client: &Keys) -> Held {
     assert_read_served(&mut read).await;
     let pending = withheld.ws_upgrade(A, &evidence).await.unwrap();
     let idle = withheld.assert_admitted(A, client, &evidence).await;
+    let mut delegated = withheld
+        .assert_admitted(A, agent, &agent_evidence(agent, client))
+        .await;
+    assert_read_served(&mut delegated).await;
+    let notified_agent = notified
+        .assert_admitted(A, agent, &agent_evidence(agent, client))
+        .await;
     let notified = notified.assert_admitted(A, client, &evidence).await;
     Held {
         read,
         write,
         pending,
         idle,
+        agent: delegated,
         notified,
+        notified_agent,
     }
 }
 
@@ -168,28 +183,41 @@ async fn publish_note(socket: &mut Socket, keys: &Keys) -> Value {
     ws_frame(socket, |frame| frame[0] == "OK" && frame[1] == id).await
 }
 
-/// The notified pod closes its socket; the withheld pod's stays silent.
+/// The notified pod closes the client's socket and the agent's, the agent
+/// by its verified owner; the withheld pod's stay silent.
 async fn assert_only_notified_pod_closed(held: &mut Held) {
-    let close = tokio::time::timeout(TIMEOUT, async {
-        loop {
-            match held.notified.next().await {
-                Some(Ok(Message::Close(frame))) => break frame,
-                Some(Ok(Message::Text(text))) => {
-                    assert_eq!(text.as_str(), json!(["NOTICE", DENIED_NOTICE]).to_string())
+    for (what, socket) in [
+        ("notified client", &mut held.notified),
+        ("notified agent", &mut held.notified_agent),
+    ] {
+        let close = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Close(frame))) => break frame,
+                    Some(Ok(Message::Text(text))) => assert_eq!(
+                        text.as_str(),
+                        json!(["NOTICE", DENIED_NOTICE]).to_string(),
+                        "{what}"
+                    ),
+                    Some(Ok(_)) => {}
+                    other => panic!("{what}: {other:?}"),
                 }
-                Some(Ok(_)) => {}
-                other => panic!("notified pod: {other:?}"),
             }
-        }
-    })
-    .await
-    .expect("the notified pod must close the revoked socket");
-    assert!(matches!(close, Some(frame) if frame.code == CloseCode::Policy));
-    let silent = tokio::time::timeout(Duration::from_millis(500), held.read.next()).await;
-    assert!(
-        silent.is_err(),
-        "withheld pod heard the revocation: {silent:?}"
-    );
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}: the notified pod must close it"));
+        assert!(
+            matches!(close, Some(frame) if frame.code == CloseCode::Policy),
+            "{what}"
+        );
+    }
+    for (what, socket) in [("client", &mut held.read), ("agent", &mut held.agent)] {
+        let silent = tokio::time::timeout(Duration::from_millis(500), socket.next()).await;
+        assert!(
+            silent.is_err(),
+            "withheld {what} heard the revocation: {silent:?}"
+        );
+    }
 }
 
 /// The next REQ and EVENT on the held sockets and the pending AUTH are each
@@ -207,6 +235,7 @@ async fn assert_next_use_refused(
         mut write,
         pending: (mut pending, challenge),
         idle,
+        agent: mut delegated,
         ..
     } = held;
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -214,6 +243,9 @@ async fn assert_next_use_refused(
     assert_use_refused(&mut read, req, "held REQ").await;
     let note = note(client);
     assert_use_refused(&mut write, json!(["EVENT", note]), "held EVENT").await;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let req = json!(["REQ", &id, {"kinds": [0], "limit": 1}]);
+    assert_use_refused(&mut delegated, req, "held agent REQ").await;
     let reply = ws_answer(&mut pending, &challenge, host, client).await;
     assert_eq!(reply, json!(["NOTICE", DENIED_NOTICE]), "pending AUTH");
     assert!(
@@ -365,6 +397,7 @@ async fn a_pod_that_never_hears_the_revocation_refuses_the_next_use() {
     let withheld = Relay::start_on(&login.url, VIRTUAL_ONLY);
     let community = seed(A, false).await;
     let client = Keys::generate();
+    let agent = Keys::generate();
     admin.set_enabled(&community, true).await;
     let clock = Clock::new();
     let edit = |operation| {
@@ -386,7 +419,7 @@ async fn a_pod_that_never_hears_the_revocation_refuses_the_next_use() {
     for regrant in [false, true] {
         edit(ADD).await;
         let captured = generation(&community, &client).await.unwrap();
-        let mut held = hold(&withheld, &notified, &client).await;
+        let mut held = hold(&withheld, &notified, &client, &agent).await;
         edit(REMOVE).await;
         assert_eq!(generation(&community, &client).await, None);
         assert_only_notified_pod_closed(&mut held).await;
@@ -419,7 +452,7 @@ async fn a_pod_that_never_hears_the_revocation_refuses_the_next_use() {
     let mut current = None;
     for reenable in [false, true] {
         let captured = generation(&community, &client).await.unwrap();
-        let mut held = hold(&withheld, &notified, &client).await;
+        let mut held = hold(&withheld, &notified, &client, &agent).await;
         admin.set_enabled(&community, false).await;
         assert_eq!(generation(&community, &client).await, None);
         assert_only_notified_pod_closed(&mut held).await;
