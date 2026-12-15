@@ -25,7 +25,9 @@ use super::{
     tenant_for_host, CommunityQuery,
 };
 use crate::{
-    access::AccessSlot, handlers::side_effects::persist_channel_metadata, state::AppState,
+    access::AccessSlot,
+    handlers::{event::dispatch_persistent_event, side_effects::persist_channel_metadata},
+    state::AppState,
 };
 
 #[derive(Deserialize)]
@@ -184,6 +186,10 @@ async fn run_rename(
     }
     validate_event(event, &record, actor)?;
     let mutation = persist_channel_metadata(tenant, event, state, Some(id)).await;
+    if let Ok((stored, true)) = &mutation {
+        dispatch_persistent_event(tenant, state, stored, KIND_NIP29_EDIT_METADATA, actor, None)
+            .await;
+    }
     // Another request may have won the channel lock, or a successful request
     // may have lost its response. Return the committed receipt in either case.
     let record = load(state, tenant, id).await?;

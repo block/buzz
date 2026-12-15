@@ -40,6 +40,10 @@ to approve a different change.
 This workflow accepts typed rename arguments. Ordinary channel edits keep
 their existing authorization and entry points.
 
-Apply the operator command table migration before enabling the workflow.
-Upgrade the community deletion executors to a version that purges the table
-before routing proposals to the new relay.
+Before applying the operator command table migration, suspend any community
+deletion executors that do not purge `operator_command_requests` and let
+in-flight deletions finish. Include scheduled drain jobs with their own image.
+Apply the migration, upgrade every executor, and verify that each running
+version purges the new table before resuming deletions or enabling proposals.
+On rollback, keep compatible executors in service while the table can contain
+rows.

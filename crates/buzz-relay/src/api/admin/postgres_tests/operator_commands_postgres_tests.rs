@@ -23,7 +23,9 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn operator_rename_requires_exact_independent_approval_and_executes_once() {
-        let (pool, community, host, state) = direct_fixture().await;
+        let (pool, community, host, mut state) = direct_fixture().await;
+        let (audit_tx, mut audit_rx) = tokio::sync::mpsc::channel(8);
+        Arc::get_mut(&mut state).unwrap().audit_tx = Some(audit_tx);
         let proposer = test_operator_keys();
         let approver = Keys::generate();
         state
@@ -149,6 +151,22 @@ mod postgres_tests {
         assert_eq!(two.0, StatusCode::OK, "{}", two.1);
         let winner = one.1["executed_event_id"].as_str().unwrap();
         assert_eq!(two.1["executed_event_id"], winner);
+
+        let retry = post(&state, &approver, &run, &body).await;
+        assert_eq!(retry.0, StatusCode::OK, "{}", retry.1);
+        assert_eq!(retry.1["executed_event_id"], winner);
+
+        let mut rename_audits = Vec::new();
+        while let Ok(audit) = audit_rx.try_recv() {
+            if audit.detail["event_kind"] == buzz_core::kind::KIND_NIP29_EDIT_METADATA {
+                rename_audits.push(audit);
+            }
+        }
+        assert_eq!(rename_audits.len(), 1, "one audit entry for kind 9002");
+        let audit = &rename_audits[0];
+        assert_eq!(audit.action, buzz_audit::AuditAction::EventCreated);
+        assert_eq!(audit.community_id, community);
+        assert_eq!(audit.object_id.as_deref(), Some(winner));
         let loser = if event.id.to_hex() == winner {
             other_event.id
         } else {

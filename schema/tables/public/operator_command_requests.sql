@@ -12,8 +12,10 @@ CREATE TABLE operator_command_requests (
     executed_event_id text,
     executed_at timestamp with time zone,
     PRIMARY KEY (community_id, id),
-    CHECK ((approved_by IS NULL AND approved_at IS NULL)
+    CONSTRAINT operator_command_requests_approval_shape
+        CHECK ((approved_by IS NULL AND approved_at IS NULL)
         OR (approved_by IS NOT NULL AND approved_by <> proposed_by AND approved_at IS NOT NULL)),
-    CHECK ((executed_event_id IS NULL AND executed_at IS NULL)
+    CONSTRAINT operator_command_requests_execution_shape
+        CHECK ((executed_event_id IS NULL AND executed_at IS NULL)
         OR (approved_by IS NOT NULL AND executed_event_id IS NOT NULL AND executed_at IS NOT NULL))
 );

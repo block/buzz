@@ -153,6 +153,33 @@ BEGIN
     END IF;
 END $$;
 
+-- Restore the multi-column state checks from operator_command_requests.sql.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'operator_command_requests'::regclass
+          AND conname = 'operator_command_requests_approval_shape'
+    ) THEN
+        ALTER TABLE operator_command_requests
+            ADD CONSTRAINT operator_command_requests_approval_shape CHECK (
+                (approved_by IS NULL AND approved_at IS NULL)
+                OR (approved_by IS NOT NULL AND approved_by <> proposed_by AND approved_at IS NOT NULL)
+            );
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'operator_command_requests'::regclass
+          AND conname = 'operator_command_requests_execution_shape'
+    ) THEN
+        ALTER TABLE operator_command_requests
+            ADD CONSTRAINT operator_command_requests_execution_shape CHECK (
+                (executed_event_id IS NULL AND executed_at IS NULL)
+                OR (approved_by IS NOT NULL AND executed_event_id IS NOT NULL AND executed_at IS NOT NULL)
+            );
+    END IF;
+END $$;
+
 -- pgschema reconciles DDL but does not apply seed DML or table storage
 -- parameters from schema/schema.sql. Restore those parts of the desired-state
 -- contract explicitly and fail the bootstrap if the live catalog disagrees.
