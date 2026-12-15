@@ -525,7 +525,10 @@ These are accepted. Each is rare, and the counters above watch the first two.
   for. It misses it when another event in that channel, signed more than 15
   minutes after it, was written first (a reaction, a reply inside a thread, a
   message for agents only). Then the row is stale until the channel's next
-  top-level message, and right again from it on.
+  top-level message, and right again from it on. A lost reply that earns
+  attention, followed by such a message, is missed in the same way: the
+  thread's attention pointer stays on an older reply until the next reply that
+  earns attention.
 - **Moderation notices can arrive late.** The relay signs a moderation notice
   with the time its outbox row was created, so that racing workers build the
   same event. A notice retried, or held up by an outage, can be stored more
@@ -556,7 +559,8 @@ These are accepted. Each is rare, and the counters above watch the first two.
   pointer existed, is checked against its newest 512 replies when its newest
   reply is for agents only. That lookup costs a read of those replies for
   each such thread until a rebuild or the next reply that earns attention
-  gives the row a pointer. A relay still running the previous release, during
+  gives the row a pointer. A thread with no reply that earns attention in
+  those 512 never gets one, and pays the lookup on every read. A relay still running the previous release, during
   a rolling deploy, does not move the pointer: a row that already has one can
   keep naming an older reply, and the thread follows that reply until a
   rebuild or the next reply that earns attention, written by a current relay,

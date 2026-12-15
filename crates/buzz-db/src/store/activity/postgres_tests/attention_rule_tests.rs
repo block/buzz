@@ -304,7 +304,8 @@ async fn activity_rebuild_points_a_thread_at_the_reply_that_earns_attention() {
 
 /// A thread row written before rows kept an attention pointer (or by a relay
 /// that does not yet) still reads unread when its newest reply earns
-/// attention. Mutation: read only the pointer → RED.
+/// attention, whatever a stale pointer names. Mutation: read only the pointer
+/// → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_thread_without_an_attention_pointer_follows_its_newest_reply() {
@@ -323,6 +324,21 @@ async fn activity_thread_without_an_attention_pointer_follows_its_newest_reply()
     .execute(&f.pool)
     .await
     .expect("clear the pointer");
+    assert!(f.row(&root.id.to_hex()).await.unread);
+    // A stale pointer (a relay of the previous release moved the newest reply
+    // but not the pointer) is overruled by a newest reply that earns attention.
+    sqlx::query(
+        "UPDATE thread_heads SET attention_at = activity_at - interval '1 minute', \
+            attention_id = $2, attention_created_at = $3, attention_pubkey = $4 \
+         WHERE community_id = $1",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root.id.as_bytes().as_slice())
+    .bind(DateTime::from_timestamp(root.created_at.as_u64() as i64, 0).expect("time"))
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("point at an older reply");
     assert!(f.row(&root.id.to_hex()).await.unread);
 }
 
