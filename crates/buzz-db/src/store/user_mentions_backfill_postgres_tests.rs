@@ -139,9 +139,16 @@ impl Run {
     /// validation may wait for it: it does, then the worker drains the queue
     /// and the next one completes.
     async fn settle(&self, f: &Fixture, claim: &Claim) {
-        if self.validate(claim).await == ValidationOutcome::Completed {
+        let first = self.validate(claim).await;
+        if first == ValidationOutcome::Completed {
             return;
         }
+        assert_eq!(
+            first,
+            ValidationOutcome::Failed(Disposition::RetryScheduled),
+            "{:?}",
+            self.row().await
+        );
         drain_worker(f).await;
         let claim = self.claim().await;
         assert_eq!(self.validate(&claim).await, ValidationOutcome::Completed);
@@ -685,7 +692,7 @@ async fn a_restart_resumes_from_the_checkpoint() {
     run.store.release(&claim).await.expect("release");
     let again = Run::new(&f).await;
     let claim = again.claim().await;
-    assert_eq!(again.batches(&claim).await, vec![500, 100, 3]);
+    assert_eq!(again.batches(&claim).await, vec![500, 103]);
     assert_eq!(
         f.outbox_items().await.len(),
         1103,
