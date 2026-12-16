@@ -140,19 +140,18 @@ pub async fn handle_admitted_req(
                     } else {
                         Vec::new()
                     };
-                for group in groups {
-                    match reader_in_group(&state, conn.tenant.community(), group, &pubkey_bytes)
+                if !groups.is_empty() {
+                    // One cached read of the reader's groups for every group
+                    // the filter names (see `member_groups_cached`).
+                    match state
+                        .member_groups_cached(conn.tenant.community(), &pubkey_bytes)
                         .await
                     {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            not_in = Some(crate::addressed::NOT_IN_GROUP.to_string());
-                            break;
-                        }
+                        Ok(mine) if groups.iter().all(|group| mine.contains(group)) => {}
+                        Ok(_) => not_in = Some(crate::addressed::NOT_IN_GROUP.to_string()),
                         Err(e) => {
                             warn!(conn_id = %conn_id, error_kind = %e.kind(), "live mention group check failed");
                             not_in = Some(DATABASE_ERROR_CLOSED.to_string());
-                            break;
                         }
                     }
                 }
@@ -2137,27 +2136,6 @@ pub(crate) async fn claim_admitted_live(
         super::close::release_scope_topics(state, &conn.tenant, &replaced.scope).await;
     }
     Some(owner)
-}
-
-/// Whether `pubkey` is a current member of `group`, and `group` is a group.
-async fn reader_in_group(
-    state: &AppState,
-    community: buzz_core::CommunityId,
-    group: uuid::Uuid,
-    pubkey: &[u8],
-) -> Result<bool, buzz_db::DbError> {
-    if !state.is_member_cached(community, group, pubkey).await? {
-        return Ok(false);
-    }
-    match state
-        .db
-        .get_channel(buzz_db::Scope::Channel(community, group))
-        .await
-    {
-        Ok(channel) => Ok(super::groups::is_group(&channel.channel_type)),
-        Err(buzz_db::DbError::ChannelNotFound(_)) => Ok(false),
-        Err(e) => Err(e),
-    }
 }
 
 /// How long Redis may take to confirm the addressed and global topics.

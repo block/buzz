@@ -1366,10 +1366,12 @@ async fn group_mentions_reach_current_members_live_and_in_history() {
         matches!(refused.last(), Some(Frame::Closed { reason }) if reason == crate::addressed::NOT_IN_GROUP),
         "{refused:?}"
     );
-    // A channel id is not a group, even for a member of the channel.
+    // A channel id is not a group, even for a member of the channel: its
+    // creator is refused.
     let stream =
         json!({"kinds": [9], "#g": [channel.to_string()], "#t": [crate::addressed::MARKER]});
-    let refused = live.req(&f, "s", vec![stream]).await;
+    let mut creator = Reader::connect(&f, &alice, None);
+    let refused = creator.req(&f, "s", vec![stream]).await;
     assert!(
         matches!(refused.last(), Some(Frame::Closed { reason }) if reason == crate::addressed::NOT_IN_GROUP),
         "{refused:?}"
