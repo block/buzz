@@ -34,6 +34,8 @@
 //! The handler answers inside its worker's deadline: a call waits for its
 //! flush for at most [`Config::with_lease`]'s share of the lease and defers
 //! instead, and a flush skips calls whose handler has already given up. The
+//! worker's own deadline starts before its claim, so [`policy`] also makes a
+//! handler it abandons defer, not retry. The
 //! indexing flags of the legacy indexer apply too: no engine call is made
 //! while indexing is paused or the flag provider has not initialized, and
 //! `buzz.relay.search.indexer-workers` caps the communities written at once.
@@ -72,6 +74,10 @@ const LINGER: Duration = Duration::from_millis(50);
 const MIN_DEFER: Duration = Duration::from_secs(5);
 const MAX_DEFER: Duration = Duration::from_secs(60);
 
+/// Wait before an item is claimed again after its worker abandoned the call at
+/// the batch deadline. See [`policy`].
+const TIMEOUT_DEFER: Duration = Duration::from_secs(15);
+
 /// Wait before an item whose partition another batch held is claimed again.
 const BUSY_DEFER: Duration = Duration::from_secs(1);
 
@@ -82,11 +88,18 @@ const MIN_WRITE_BUDGET: Duration = Duration::from_millis(50);
 /// The worker policy for [`INDEX_ITEM_KIND`]: batches of 500 (also the most
 /// handler calls at once), a lease that outlasts a flush of several
 /// communities, and no done records.
+///
+/// A handler the worker abandons at its deadline defers its item instead of
+/// retrying it. The deadline starts before the claim, so under load (a slow
+/// claim, a long queue of communities) the worker can reach it before the
+/// handler's own, later deadline; a retry would use up attempts while the
+/// system is only busy.
 pub fn policy() -> Policy {
     Policy {
         batch: MAX_FLUSH_ITEMS as i64,
         lease: Duration::from_secs(180),
         poll_interval: Duration::from_secs(2),
+        timeout_defer: Some(TIMEOUT_DEFER),
         ..Policy::new(INDEX_ITEM_KIND)
     }
 }
