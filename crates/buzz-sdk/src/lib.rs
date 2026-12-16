@@ -88,6 +88,10 @@ pub use buzz_core::channel::ChannelType as ChannelKind;
 pub use buzz_core::channel::ChannelVisibility as Visibility;
 /// Member role.
 pub use buzz_core::channel::MemberRole;
+/// A membership authority's verdict on one person a request names (NIP-MA).
+pub use buzz_core::membership_authority::decision::Verdict as RequestVerdict;
+/// The authority a member list hands a channel to (NIP-MA).
+pub use buzz_core::membership_authority::NextAuthority;
 
 /// Errors returned by SDK builder functions.
 #[derive(Debug, thiserror::Error)]
