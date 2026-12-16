@@ -714,7 +714,7 @@ mod postgres_tests {
 
         // Duplicate runs: the AUTH retry and a second pass find nothing to do.
         auto_join_default_channels(&tenant, &state, &member_hex, None).await;
-        finish_default_channel_joins(&tenant, &state, &member_hex, None)
+        finish_default_channel_joins(&tenant, &state, &member_hex, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -824,7 +824,7 @@ mod postgres_tests {
         let pass = tokio::spawn({
             let (state, tenant, member_hex) =
                 (state.clone(), tenant.clone(), member_hex.to_owned());
-            async move { finish_default_channel_joins(&tenant, &state, &member_hex, None).await }
+            async move { finish_default_channel_joins(&tenant, &state, &member_hex, None, None).await }
         });
         tokio::time::timeout(Duration::from_secs(10), arrived)
             .await
@@ -919,7 +919,7 @@ mod postgres_tests {
             current.token,
             "the old pass must not finish the new admission"
         );
-        finish_default_channel_joins(&tenant, &state, &member_hex, None)
+        finish_default_channel_joins(&tenant, &state, &member_hex, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1042,7 +1042,7 @@ mod postgres_tests {
             );
         }
         // The new admission's own pass applies the policy and finishes.
-        finish_default_channel_joins(&tenant, &state, &member_hex, None)
+        finish_default_channel_joins(&tenant, &state, &member_hex, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1107,6 +1107,29 @@ mod postgres_tests {
                 .token,
             new.token,
             "the older admission's item must not finish the newer admission"
+        );
+
+        // The item's own pass, started for the older admission after the newer
+        // one replaced it, as when the replacement lands after the worker
+        // validated the item and before the pass reads: no join, and the
+        // newer admission stays pending.
+        finish_default_channel_joins(&tenant, &state, &member_hex, Some(old.token), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            channel_roles(&state, community, &channels, &member).await,
+            [None, None],
+            "a pass made for the older admission must not run the newer one"
+        );
+        assert_eq!(
+            state
+                .db
+                .pending_default_channel_join(Scope::Home(community), &member_hex)
+                .await
+                .unwrap()
+                .unwrap()
+                .token,
+            new.token
         );
 
         run_join_worker_for(&state, community, new.token).await;

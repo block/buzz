@@ -678,8 +678,9 @@ transaction and queues one item, keyed by the token, in that same transaction.
 The channel joins are separate steps, each in its own channel transaction. The
 admitting request runs them first; the item (due 30 seconds later) and the
 member's next sign-in are the retries, and all three run the same idempotent
-pass. An item names its admission and does nothing once the member was removed
-or re-admitted. Each channel step still re-checks the token under a `FOR SHARE`
+pass. An item names its admission, and the pass compares that token with the
+admission it reads, so an item does nothing once the member was removed or
+re-admitted, however late it runs. Each channel step still re-checks the token under a `FOR SHARE`
 lock on the member's roster row, taken after the channel membership lock, so a
 removal or re-admission wins over a pass that read the admission earlier. That
 read is the one deliberate cross-scope read left in the path; sharding replaces

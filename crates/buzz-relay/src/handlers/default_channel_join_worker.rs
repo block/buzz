@@ -48,24 +48,9 @@ impl Handler for DefaultChannelJoinHandler {
                 error: "default-channel item names no admission".to_owned(),
             };
         };
-        // The item belongs to one admission. A removal or re-admission since
-        // then makes it a no-op, so a late item never completes the next
-        // admission, which has its own item.
-        match self
-            .state
-            .db
-            .pending_default_channel_join(Scope::Home(item.community), pubkey)
-            .await
-        {
-            Ok(Some(current)) if current.token == token => {}
-            Ok(_) => return Outcome::Done,
-            Err(error) => {
-                return Outcome::Retry {
-                    error: format!("admission lookup failed: {error}"),
-                    after: None,
-                }
-            }
-        }
+        // The item belongs to one admission. The pass reads the current one and
+        // compares it with `token` itself, so an item that outlived its
+        // admission does nothing however it was delayed.
         let host = match self
             .state
             .db
@@ -83,8 +68,14 @@ impl Handler for DefaultChannelJoinHandler {
             }
         };
         let tenant = TenantContext::resolved(item.community, host);
-        match super::side_effects::finish_default_channel_joins(&tenant, &self.state, pubkey, None)
-            .await
+        match super::side_effects::finish_default_channel_joins(
+            &tenant,
+            &self.state,
+            pubkey,
+            Some(token),
+            None,
+        )
+        .await
         {
             Ok(()) => Outcome::Done,
             Err(error) => Outcome::Retry {
