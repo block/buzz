@@ -48,14 +48,15 @@ constant paths, and applies `.nest(...)` prefixes from `router::build_router`.
 It fails when one of those registrations is missing from the table or a stale
 row remains, and on any shape it cannot classify: `.route_service`,
 `.nest_service`, `.fallback_service`, or `.fallback` (except allow-listed
-registrations, each pinned to its builder and exact argument and allowed once),
+registrations, each pinned to its builder and exact argument and allowed once,
+and the two settings lookups pinned to their source files and call sites),
 `.nest` outside `build_router`, a nest target that does not resolve to exactly
 one router builder, or a builder nested more than once. New or repeated
 `.merge(...)` registrations also fail; existing root aliases and the Git
 settings merge are pinned to their exact builder and argument.
 `scripts/check-community-ban-route-inventory.test.py` pins each of those shapes
-with a fixture. Route method expressions must start with a known HTTP helper
-and contain only known method helpers or `.with_state`, `.layer`, and
+with a fixture. Route method expressions must start with a known HTTP helper,
+optionally qualified with `axum::routing::`, and contain only known method helpers or `.with_state`, `.layer`, and
 `.route_layer` modifiers. Unclassified chains, including `on`, `on_service`,
 and `*_service` helpers, fail even when mixed with a known method.
 Run both directly with:
@@ -79,9 +80,10 @@ accessory-route cases exercise their production handlers. The matrix creates
 unique tenant hosts and identities. Unset `BUZZ_KLIPY_API_KEY`: GIF controls
 assert the exact provider-disabled response without contacting a provider.
 The malformed JPEG and invalid Git-push repository-name controls assert their
-validation responses; Git reads, workflow and media-read controls assert exact
-missing-resource responses. Successful reads
-and writes must return their expected JSON shape, not merely avoid a ban.
+validation responses. Git reads, workflow, media-read and invite-revoke
+controls assert exact missing-resource responses. Successful reads and writes
+must return their expected JSON shape, including invite list, activity, and
+mentions responses.
 Ordinary-member routes also run a clear delegated-agent control.
 Do not point these tests at a shared, development, or hosted database or relay.
 
