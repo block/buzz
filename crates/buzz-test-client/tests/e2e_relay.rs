@@ -5111,7 +5111,9 @@ async fn read_filter_lenient(url: &str, keys: &Keys, filter: Filter) -> Vec<nost
     events
 }
 
-/// What one COUNT returns to `keys`, or zero when the relay refuses it.
+/// What one COUNT returns to `keys`, or zero when the relay refuses it as
+/// restricted. Any other CLOSED, a database error say, fails the test, so it
+/// cannot pass for a zero count.
 async fn count_filter_lenient(url: &str, keys: &Keys, filter: Filter) -> u64 {
     let mut ws = BuzzTestClient::connect(url, keys).await.expect("connect");
     let sid = sub_id("writer-count");
@@ -5125,8 +5127,15 @@ async fn count_filter_lenient(url: &str, keys: &Keys, filter: Filter) -> u64 {
                 count,
             } if subscription_id == sid => break count,
             RelayMessage::Closed {
-                subscription_id, ..
-            } if subscription_id == sid => break 0,
+                subscription_id,
+                message,
+            } if subscription_id == sid => {
+                assert!(
+                    message.starts_with("restricted:"),
+                    "COUNT closed for another reason: {message}"
+                );
+                break 0;
+            }
             _ => {}
         }
     };
