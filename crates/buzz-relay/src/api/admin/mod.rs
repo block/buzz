@@ -6472,6 +6472,150 @@ mod postgres_tests {
         }
     }
 
+    // ── 0. a report's delete reads the thread rows of the report's channel ─────
+
+    /// A reply under a root, both in one channel, and an event report on the
+    /// reply that names `report_channel`. Returns the root's `reply_count` once
+    /// the report's delete has run.
+    async fn root_reply_count_after_report_delete(label: &str, wrong_channel: bool) -> i32 {
+        let pool = e2e_pool().await;
+        let (community_id, host) = e2e_community(&pool, label).await;
+        let actor = vec![5u8; 32];
+        let channel_id = uuid::Uuid::new_v4();
+        let report_channel = if wrong_channel {
+            let other = uuid::Uuid::new_v4();
+            sqlx::query(
+                r#"INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by)
+                   VALUES ($1, $2, 'report-other-ch', 'stream', 'open', $3)"#,
+            )
+            .bind(other)
+            .bind(community_id)
+            .bind(&actor)
+            .execute(&pool)
+            .await
+            .expect("create other channel");
+            other
+        } else {
+            channel_id
+        };
+        sqlx::query(
+            r#"INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by)
+               VALUES ($1, $2, 'report-thread-ch', 'stream', 'open', $3)"#,
+        )
+        .bind(channel_id)
+        .bind(community_id)
+        .bind(&actor)
+        .execute(&pool)
+        .await
+        .expect("create channel");
+        let root_id = vec![0x31u8; 32];
+        let reply_id = vec![0x32u8; 32];
+        let created = chrono::Utc::now();
+        for (id, content) in [(&root_id, "root"), (&reply_id, "reply")] {
+            sqlx::query(
+                r#"INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id)
+                   VALUES ($1, $2, $3, $4, 9, '[]', $5, $6, now(), $7)"#,
+            )
+            .bind(community_id)
+            .bind(id.as_slice())
+            .bind(&actor)
+            .bind(created)
+            .bind(content)
+            .bind(vec![0u8; 64])
+            .bind(channel_id)
+            .execute(&pool)
+            .await
+            .expect("insert event");
+        }
+        for (id, parent, depth, replies) in
+            [(&root_id, None, 0, 1), (&reply_id, Some(&root_id), 1, 0)]
+        {
+            sqlx::query(
+                r#"INSERT INTO thread_metadata
+                   (community_id, event_created_at, event_id, channel_id, parent_event_id,
+                    parent_event_created_at, root_event_id, root_event_created_at, depth,
+                    reply_count, descendant_count, broadcast)
+                   VALUES ($1, $2, $3, $4, $5, $6, $5, $6, $7, $8, $8, true)"#,
+            )
+            .bind(community_id)
+            .bind(created)
+            .bind(id.as_slice())
+            .bind(channel_id)
+            .bind(parent.map(|p| p.as_slice()))
+            .bind(parent.map(|_| created))
+            .bind(depth)
+            .bind(replies)
+            .execute(&pool)
+            .await
+            .expect("insert thread metadata");
+        }
+        let report_id: uuid::Uuid = sqlx::query_scalar(
+            r#"INSERT INTO moderation_reports
+               (community_id, report_event_id, reporter_pubkey, target_kind, target_event_id,
+                channel_id, report_type)
+               VALUES ($1, $2, $3, 'event', $4, $5, 'harassment') RETURNING id"#,
+        )
+        .bind(community_id)
+        .bind(vec![0x33u8; 32])
+        .bind(vec![0u8; 32])
+        .bind(reply_id.as_slice())
+        .bind(report_channel)
+        .fetch_one(&pool)
+        .await
+        .expect("insert event report");
+
+        let state = state_from_pool(pool.clone()).await;
+        let tenant = e2e_tenant(community_id, &host);
+        let report = state
+            .db
+            .admin_get_report(Scope::Fleet, report_id)
+            .await
+            .expect("load report")
+            .expect("report exists");
+        crate::handlers::report_resolution::resolve_report_with_enforcement(
+            &state,
+            &tenant,
+            &report,
+            "delete",
+            Some("thread counters"),
+            None,
+            uuid::Uuid::new_v4(),
+            &actor,
+            "operator",
+            "relay_operator",
+        )
+        .await
+        .expect("delete enforcement must succeed");
+        sqlx::query_scalar(
+            "SELECT reply_count FROM thread_metadata WHERE community_id = $1 AND event_id = $2",
+        )
+        .bind(community_id)
+        .bind(root_id.as_slice())
+        .fetch_one(&pool)
+        .await
+        .expect("root counters")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres — report delete reads the report channel's thread rows"]
+    async fn report_delete_updates_the_parent_counters_in_the_report_channel() {
+        assert_eq!(
+            root_reply_count_after_report_delete("report-delete-counters", false).await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres — report delete does not read another channel's thread rows"]
+    async fn report_delete_does_not_find_thread_rows_in_another_channel() {
+        // The report names another channel, so the target's thread row is not
+        // found there and no counter moves.
+        assert_eq!(
+            root_reply_count_after_report_delete("report-delete-other-ch", true).await,
+            1
+        );
+    }
+
     // ── 1. delete-then-crash-before-tombstone re-drive ────────────────────────
 
     #[tokio::test]
