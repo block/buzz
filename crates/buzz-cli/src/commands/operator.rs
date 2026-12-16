@@ -752,11 +752,19 @@ impl Origin {
 }
 
 /// Map a command API error answer to a CLI error with its code and message.
+/// The admin host nests `{"error":{"code","message"}}`; the operator origin
+/// answers flat `{"error":"<code>","message"}`.
 fn command_error(status: StatusCode, value: Option<&Value>) -> CliError {
     let detail = match value {
         Some(value) => {
-            let code = value["error"].as_str().unwrap_or("no error code");
-            match value["message"].as_str() {
+            let error = &value["error"];
+            let (code, message) = if error.is_object() {
+                (error["code"].as_str(), error["message"].as_str())
+            } else {
+                (error.as_str(), value["message"].as_str())
+            };
+            let code = code.unwrap_or("no error code");
+            match message {
                 Some(message) => format!("{code}: {message}"),
                 None => code.to_owned(),
             }
@@ -1491,6 +1499,24 @@ mod tests {
             known_backfill_code(Some("<script>")),
             "unrecognized error code"
         );
+    }
+
+    #[test]
+    fn command_errors_read_the_nested_admin_shape() {
+        let same = json!({ "error": {
+            "code": "same_signer",
+            "message": "the approver must differ from the proposer",
+            "requestId": "r1",
+        } });
+        assert!(matches!(
+            command_error(StatusCode::CONFLICT, Some(&same)),
+            CliError::Conflict(d) if d == "same_signer: the approver must differ from the proposer"
+        ));
+        let denied = json!({ "error": { "code": "forbidden", "message": "not an operator" } });
+        assert!(matches!(
+            command_error(StatusCode::FORBIDDEN, Some(&denied)),
+            CliError::Auth(d) if d == "forbidden: not an operator"
+        ));
     }
 
     #[test]
