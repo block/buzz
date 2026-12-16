@@ -756,6 +756,49 @@ mod postgres_tests {
         assert_eq!(cursor, None, "an empty page wraps to the start");
     }
 
+    /// Rows written in one transaction share a creation time, so the cursor
+    /// must order by id within it: with every row at one instant, the row
+    /// behind a full page of rows that stay put is still reached.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn equal_creation_times_do_not_hide_the_next_row() {
+        let fx = fixture().await;
+        fenced_rows(&fx, BATCH).await;
+        let (active, _) = insert_legacy(&fx, Legacy::pending("reporter_notice")).await;
+        // One instant for all 51 rows, and the active row last by id.
+        let last = Uuid::from_u128(u128::MAX);
+        sqlx::query("UPDATE relay_admin_outbox SET created_at = '2026-01-01T00:00:00Z'")
+            .execute(&fx.db.pool)
+            .await
+            .expect("equalize creation times");
+        sqlx::query("UPDATE relay_admin_outbox SET id = $2 WHERE id = $1")
+            .bind(active)
+            .bind(last)
+            .execute(&fx.db.pool)
+            .await
+            .expect("order the active row last");
+
+        let shutdown = CancellationToken::new();
+        let looped = tokio::spawn({
+            let db = fx.db.clone();
+            let shutdown = shutdown.clone();
+            async move {
+                db.run_legacy_admin_outbox_requeue(Duration::from_secs(3600), shutdown)
+                    .await
+            }
+        });
+        let moved = async {
+            while legacy_state(&fx, last).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), moved)
+            .await
+            .expect("the active row moves while the fence is up");
+        shutdown.cancel();
+        looped.await.expect("the loop ends");
+    }
+
     /// A page ends at its last row, and a short page starts over.
     #[tokio::test]
     #[ignore = "requires Postgres"]
