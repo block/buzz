@@ -1383,3 +1383,90 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
         );
     }
 }
+
+/// A status event carries a mention of its schedule's author. Expiring the
+/// status deletes its `event_mentions` row and queues a cleanup item that
+/// names the author, in that transaction; the author's index row stays until
+/// the worker applies the item.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn expiring_a_status_queues_cleanup_of_the_authors_index_row() {
+    let f = fixture().await;
+    crate::user_mentions::activate(f.db.pool()).await.unwrap();
+    let author = Keys::generate();
+    let id = schedule_id();
+    f.open(&author, &id, ACTIVE).await;
+    let mut tx =
+        f.db.begin_event_write_transaction(crate::WriteScope::Home(f.community))
+            .await
+            .unwrap();
+    cancel_schedules_in_transaction(
+        &mut tx,
+        CancelTarget::Pubkey(&author.public_key().to_bytes()),
+        "banned",
+        T,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let status = signed(
+        &Keys::generate(),
+        KIND_SCHEDULE_STATUS,
+        T + 5,
+        &[
+            ["d", &format!("{}:{id}", author.public_key().to_hex())],
+            ["p", &author.public_key().to_hex()],
+        ],
+    );
+    assert!(f
+        .db
+        .store_cancellation_status(f.community, &author.public_key().to_bytes(), &id, &status)
+        .await
+        .unwrap());
+
+    let home = crate::Scope::Home(f.community);
+    let claim = || async {
+        f.db.outbox_store()
+            .claim_due(
+                &home,
+                &[crate::user_mentions::OUTBOX_KIND],
+                100,
+                std::time::Duration::from_secs(300),
+            )
+            .await
+            .unwrap()
+            .items
+    };
+    let indexer = f.db.user_mention_indexer();
+    for item in claim().await {
+        indexer.apply(&item).await.unwrap();
+    }
+    let rows = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM user_mentions WHERE community_id = $1 AND pubkey_hex = $2",
+        )
+        .bind(f.community.as_uuid())
+        .bind(author.public_key().to_hex())
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap()
+    };
+    assert_eq!(rows().await, 1, "the status is indexed");
+
+    f.db.expire_schedules(T, T + 5).await.unwrap();
+    assert!(!f.stored(&status).await);
+    assert_eq!(
+        rows().await,
+        1,
+        "the expiring transaction deletes no index row"
+    );
+    let cleanup = claim().await;
+    assert_eq!(cleanup.len(), 1, "one cleanup item for the removed status");
+    assert_eq!(
+        cleanup[0].payload["recipients"],
+        serde_json::json!([author.public_key().to_hex()])
+    );
+    assert_eq!(cleanup[0].channel_id, None, "status events have no channel");
+    indexer.apply(&cleanup[0]).await.unwrap();
+    assert_eq!(rows().await, 0);
+}
