@@ -178,6 +178,8 @@ If you approve, record your decision against the **original** ID and the digest 
 ud approve "$DELETE_ID" --approved-by "$APPROVED_BY" --inventory-digest "$DIGEST"
 ```
 
+**Two-signer mode.** When the relay's operator signer mode is 2, the worker claims a deletion only if its approval was recorded by an operator command, so `ud approve --approved-by` (free text, never signed evidence) is not enough. The requester proposes `buzz operator propose user-deletion-approve --request-id "$DELETE_ID" --inventory-digest "$DIGEST"` and the approver runs `buzz operator approve <command-id>`. The command requires the request to still be `inventoried` with that digest, and records the approver's pubkey as `approved_by` with the command's `command_id`. In mode 1 either approval works.
+
 **Requesting operator — resume after approval.** In your original shell, inspect the recorded approver and digest. Confirm the named person is the person who reviewed the request. Before the first deletion run, check for a matching approval recorded under a different operator identity. During a relay rollout or rollback, run the deletion only with the serving relay's signing key. Use a relay pod, or set the configured shell's signer to that key. Older relays do not take the community-wide roster lock, so a removal signed with a different key can race their roster writes.
 
 ```bash
