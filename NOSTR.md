@@ -511,9 +511,9 @@ names a mentionable group with a `["g", "<group id>"]` tag.
   a client that echoes every `t` after the first as labels does not fail. A
   client shows `t` values after the first as labels except `mentionable`,
   and checks that the first `t` is `group` and that the bare flag is
-  present before it lists a group as mentionable. A label stored as
-  `mentionable` before this release is not published and is dropped on the
-  next label edit. `[["t", "mentionable"]]` alone clears the labels, like
+  present before it lists a group as mentionable. A group's label stored as
+  `mentionable` before this release is not published; a stream or forum
+  keeps publishing it. Either way it is dropped on the next label edit. `[["t", "mentionable"]]` alone clears the labels, like
   `["t", ""]`.
 - A connection whose token is limited to some channels may still read the
   stored kind:39000 of every mentionable group, as it may look up a profile

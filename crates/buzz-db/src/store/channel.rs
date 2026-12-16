@@ -1224,14 +1224,16 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     // inference, then one `t` per label, then the creator. The same tags lead
     // 39001 and 39002 (see `buzz_core::channel::group_state_identity_tags`).
     tags.push(tag(&["t", &channel.channel_type]));
-    // A label stored as `mentionable` before that value was the discovery
-    // tag is not published: `["t","mentionable"]` means the bare flag is
-    // there too, so a read bound to it (a scoped token's) never sees a group
-    // that stopped being mentionable.
+    // A group's label stored as `mentionable` before that value was the
+    // discovery tag is not published: on a group, `["t","mentionable"]` means
+    // the bare flag is there too, so a read bound to it (a scoped token's)
+    // never sees a group that stopped being mentionable. Other channel types
+    // keep publishing such a label; clients need the bare flag anyway.
+    let is_group = channel.channel_type == ChannelType::Group.as_str();
     for label in channel
         .labels
         .iter()
-        .filter(|label| *label != buzz_core::channel::MENTIONABLE_GROUP_TAG)
+        .filter(|label| !is_group || *label != buzz_core::channel::MENTIONABLE_GROUP_TAG)
     {
         tags.push(tag(&["t", label]));
     }
@@ -3098,6 +3100,12 @@ mod group_metadata_tag_tests {
             .filter(|t| t[..] == ["t", "mentionable"])
             .count();
         assert_eq!(count, 1);
+        // A stream keeps publishing its legacy label.
+        let mut legacy_stream = legacy.clone();
+        legacy_stream.channel_type = ChannelType::Stream.as_str().to_owned();
+        legacy_stream.mentionable = false;
+        assert!(group_metadata_tags(&legacy_stream, &[])
+            .contains(&vec!["t".to_string(), "mentionable".to_string()]));
         assert!(tags.contains(&handle));
         // A writer that may not advertise it masks the record.
         let tags = group_metadata_tags(&group.clone().publishing_mentionable(false), &[]);
