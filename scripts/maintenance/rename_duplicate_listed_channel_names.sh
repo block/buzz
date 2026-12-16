@@ -37,6 +37,18 @@
 # (add-member also finds only an unarchived community), run this script, and
 # archive it again. For one being deleted, it stops: no rename can land there,
 # and its duplicates go when its deletion completes.
+#
+# With two signers (operator_signer_mode.signers = 2) the relay accepts no
+# operator kind:9002 rename. The script then proposes each rename as a
+# `channel_rename` operator command with `buzz operator propose
+# channel-rename`, sent to BUZZ_OPERATOR_ORIGIN (the relay's
+# RELAY_OPERATOR_API_ORIGIN). Each one waits until a second operator runs
+# `buzz operator approve <command id>`, which signs and applies the rename,
+# archived listed channels included. The key need not be a community member
+# then. Run the script again after the approvals to check nothing remains;
+# a rename still pending is proposed again under a new id, so cancel stale
+# ones with `buzz operator cancel <command id>`.
+#
 # BUZZ_RELAY_URL defaults to wss://<community host>. It also gives the
 # clients' starter channel ids unless BUZZ_STARTER_ORIGIN is set (below), so
 # it must be the URL clients use. BUZZ_CLI defaults to `buzz`. The script
@@ -62,6 +74,12 @@ fi
 relay_url=${BUZZ_RELAY_URL:-wss://$host}
 buzz=${BUZZ_CLI:-buzz}
 plan_sql="$(cd "$(dirname "$0")" && pwd)/plan_duplicate_listed_channel_renames.sql"
+
+signers=$(psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -A -t \
+    -c "SELECT COALESCE((SELECT signers FROM operator_signer_mode), 1)")
+if [[ $signers -ge 2 ]] && ! $dry_run; then
+    : "${BUZZ_OPERATOR_ORIGIN:?set BUZZ_OPERATOR_ORIGIN: with two signers renames are operator commands}"
+fi
 
 # The ids released desktop and mobile apps create their starter channels at:
 # UUIDv5 of "starter-channel:v1:<origin>:<slug>" (starter_channel_uuid in
@@ -139,14 +157,24 @@ while IFS= read -r -d '' channel && IFS= read -r -d '' name &&
         continue
     fi
     status=0
-    BUZZ_RELAY_URL=$relay_url "$buzz" channels update \
-        --channel="$channel" --name="$new_name" </dev/null >/dev/null || status=$?
-    if [[ $status -eq 0 ]]; then
+    if [[ $signers -ge 2 ]]; then
+        "$buzz" operator --origin="$BUZZ_OPERATOR_ORIGIN" propose channel-rename \
+            --community-host="$host" --channel-id="$channel" \
+            --expected-name="$name" --new-name="$new_name" </dev/null >/dev/null ||
+            status=$?
+    else
+        BUZZ_RELAY_URL=$relay_url "$buzz" channels update \
+            --channel="$channel" --name="$new_name" </dev/null >/dev/null || status=$?
+    fi
+    if [[ $status -eq 0 && $signers -ge 2 ]]; then
+        printf 'proposed renaming %s from %q to %q\n' "$channel" "$name" "$new_name"
+        renamed=$((renamed + 1))
+    elif [[ $status -eq 0 ]]; then
         printf 'renamed %s from %q to %q\n' "$channel" "$name" "$new_name"
         renamed=$((renamed + 1))
     elif [[ $status -eq 3 ]]; then
         echo "the relay refused the key for $host: it must be a relay operator" \
-            "and a member of $host (renamed $renamed before this)" >&2
+            "and, with one signer, a member of $host (renamed $renamed before this)" >&2
         exit 1
     else
         printf 'could not rename %s from %q to %q\n' \
@@ -156,6 +184,14 @@ while IFS= read -r -d '' channel && IFS= read -r -d '' name &&
 done <"$plan"
 
 $dry_run && exit 0
+
+if [[ $signers -ge 2 ]]; then
+    echo "proposed $renamed, failed $failed. Each rename waits for a second" \
+        "operator: \`buzz operator list\`, then \`buzz operator approve <id>\`." \
+        "Run this script again afterwards to check that none remain."
+    [[ $failed -eq 0 ]] || exit 1
+    exit 0
+fi
 
 read_plan
 # Three fields, so three NUL bytes, for each rename.
