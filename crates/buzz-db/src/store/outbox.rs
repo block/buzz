@@ -541,7 +541,7 @@ pub(crate) async fn enqueue_many_in_backfill(
         .iter()
         .map(|i| i64::try_from(i.run_after_secs.min(max_delay)).unwrap_or(i64::MAX))
         .collect();
-    // scope-lint: manual: the caller admitted every community in `items`, and each row carries its own (community, channel) key
+    // scope-lint: fleet: a backfill batch queues items across communities, each admitted by the caller and keyed by its own (community, channel)
     let queued = sqlx::query(
         "INSERT INTO outbox \
          (community_id, channel_id, id, kind, dedup_key, payload, state, attempts, \
