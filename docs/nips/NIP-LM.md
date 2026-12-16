@@ -52,7 +52,9 @@ mention groups). It delivers the events that tag one of those groups with
 `g`. The reader must be a member of every group the filter names, or the
 REQ ends with `"restricted: buzz:mentions #g names a group you are not in"`,
 and each delivery checks that the reader is still in a group the event
-names, with the same cache bound as channel revocation below. History can
+names. A reader who has left every group a mention names gets that `CLOSED`
+instead of the event, as the REQ would now be refused; the client reads its
+groups again and opens a REQ for the ones it is still in. History can
 include events that tag a group with `g` from before it became mentionable
 or while group mentions were off; those tags were never checked, but every
 event still comes from a channel the reader can read.

@@ -321,6 +321,7 @@ async fn gate_addressed_recipients(
         .await;
     let mut passed = Vec::with_capacity(matches.len());
     let mut unverified = Vec::new();
+    let mut left = Vec::new();
     for (found, reader) in matches.into_iter().zip(&readers) {
         if !found.addressed && found.groups.is_empty() {
             passed.push(found);
@@ -351,10 +352,28 @@ async fn gate_addressed_recipients(
             Some(Some(mine)) if found.groups.iter().any(|group| mine.contains(group)) => {
                 passed.push(found)
             }
-            Some(Some(_)) => {}
+            // The reader has left every group the match named, so the
+            // subscription names a group they are not in: close it as its
+            // REQ would now be refused, so it costs no further reads and the
+            // client re-reads its groups (as a channel subscription is
+            // evicted when its reader stops being a member).
+            Some(Some(_)) => left.push(found),
             // A failed lookup fails closed.
             _ => unverified.push(found),
         }
+    }
+    for found in left {
+        let state = state.clone();
+        tokio::spawn(async move {
+            super::close::close_addressed_holder(
+                &state,
+                found.conn_id(),
+                found.sub_id(),
+                found.generation,
+                crate::addressed::NOT_IN_GROUP,
+            )
+            .await;
+        });
     }
     (passed, unverified)
 }

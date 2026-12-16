@@ -59,7 +59,7 @@ async fn start_redis_delivery(f: &Fixture) {
 }
 
 /// One frame the relay sent a test connection.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Frame {
     Event { sub: String, id: String },
     Eose,
@@ -1323,7 +1323,8 @@ async fn relay_with_groups(on: bool) -> Fixture {
 /// Mutation: drop the membership refusal from `handle_req`, the `g` keys
 /// from `addressed_event_keys`, the group check from
 /// `gate_addressed_recipients`, the database confirmation of a group the
-/// cached member set lacks, or the cache drop after that confirmation → RED.
+/// cached member set lacks, or the close of a removed member's subscription
+/// → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn group_mentions_reach_current_members_live_and_in_history() {
@@ -1424,11 +1425,16 @@ async fn group_mentions_reach_current_members_live_and_in_history() {
     )
     .await;
     let after = post("after removal").await;
+    // The removed member gets nothing more, and the next mention of the
+    // group closes the subscription, as its REQ would now be refused.
     assert_eq!(
-        live.events_within(Duration::from_secs(2)).await,
-        vec![],
-        "nothing after the removal, including {after}"
+        live.next_frame(Duration::from_secs(5)).await,
+        Some(Frame::Closed {
+            reason: crate::addressed::NOT_IN_GROUP.to_owned()
+        }),
+        "closed, not delivered: {after}"
     );
+    assert_eq!(live.next_frame(Duration::from_secs(1)).await, None);
 
     let off = relay_with_groups(false).await;
     let mut reader = Reader::connect(&off, &bob, None);
@@ -1487,8 +1493,10 @@ async fn a_channel_member_removed_from_the_group_stops_receiving_its_mentions() 
     .await;
     let after = publish(&f, &alice, 9, "after removal", &[&["h", &h], &["g", &g]]).await;
     assert_eq!(
-        live.events_within(Duration::from_secs(2)).await,
-        vec![],
-        "nothing after the removal, including {after}"
+        live.next_frame(Duration::from_secs(5)).await,
+        Some(Frame::Closed {
+            reason: crate::addressed::NOT_IN_GROUP.to_owned()
+        }),
+        "closed, not delivered: {after}"
     );
 }
