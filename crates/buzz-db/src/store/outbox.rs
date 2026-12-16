@@ -490,6 +490,91 @@ pub async fn enqueue_in_transaction(
     Ok(inserted == 1)
 }
 
+/// Queue `items` in `tx`'s community with one statement. Returns how many it
+/// queued: an item whose channel and kind already hold its dedup key is
+/// skipped, as [`enqueue_in_transaction`] skips it, and two items of the batch
+/// with one key queue once.
+///
+/// Every item is checked as [`enqueue_in_transaction`] checks it, and `tx`'s
+/// [`WriteScope`] must cover every item's channel; nothing is queued when any
+/// item fails the check. At most [`MAX_BATCH`] items. The statement inserts
+/// in (channel, kind, dedup key) order, so two transactions that queue
+/// overlapping keys wait for each other instead of deadlocking.
+pub async fn enqueue_batch_in_transaction(
+    tx: &mut CommunityTx,
+    items: &[NewOutboxItem<'_>],
+) -> Result<u64> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    if i64::try_from(items.len()).unwrap_or(i64::MAX) > MAX_BATCH {
+        return Err(invalid(format!(
+            "an outbox batch queues at most {MAX_BATCH} items"
+        )));
+    }
+    for item in items {
+        validate(item)?;
+        if !covers(tx.scope(), item.channel_id) {
+            return Err(invalid(format!(
+                "outbox item for channel {:?} is outside the transaction's scope {:?}",
+                item.channel_id,
+                tx.scope()
+            )));
+        }
+    }
+    let mut ordered: Vec<&NewOutboxItem<'_>> = items.iter().collect();
+    ordered.sort_by_key(|item| {
+        (
+            item.channel_id.unwrap_or(HOME_CHANNEL_ID),
+            item.kind,
+            item.dedup_key,
+        )
+    });
+    let micros =
+        |duration: Duration| i64::try_from(interval(duration).as_micros()).unwrap_or(i64::MAX);
+    let channels: Vec<Uuid> = ordered
+        .iter()
+        .map(|item| item.channel_id.unwrap_or(HOME_CHANNEL_ID))
+        .collect();
+    let ids: Vec<Uuid> = ordered.iter().map(|_| Uuid::now_v7()).collect();
+    let kinds: Vec<&str> = ordered.iter().map(|item| item.kind).collect();
+    let keys: Vec<Option<&str>> = ordered.iter().map(|item| item.dedup_key).collect();
+    let payloads: Vec<&serde_json::Value> = ordered.iter().map(|item| item.payload).collect();
+    let attempts: Vec<i32> = ordered.iter().map(|item| item.max_attempts).collect();
+    let run_after: Vec<i64> = ordered.iter().map(|item| micros(item.run_after)).collect();
+    let expires: Vec<Option<i64>> = ordered
+        .iter()
+        .map(|item| item.expires_after.map(micros))
+        .collect();
+    let inserted = sqlx::query(
+        "INSERT INTO outbox \
+         (community_id, channel_id, id, kind, dedup_key, payload, state, attempts, \
+          max_attempts, next_attempt_at, expires_at, created_at) \
+         SELECT $1, t.channel_id, t.id, t.kind, t.dedup_key, t.payload, 'pending', 0, \
+                t.max_attempts, \
+                now() + t.run_after::float8 * interval '1 microsecond', \
+                now() + t.expires_after::float8 * interval '1 microsecond', now() \
+         FROM unnest($2::uuid[], $3::uuid[], $4::text[], $5::text[], $6::jsonb[], \
+                     $7::int[], $8::bigint[], $9::bigint[]) \
+              AS t(channel_id, id, kind, dedup_key, payload, max_attempts, run_after, \
+                   expires_after) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(&channels)
+    .bind(&ids)
+    .bind(&kinds)
+    .bind(&keys)
+    .bind(&payloads)
+    .bind(&attempts)
+    .bind(&run_after)
+    .bind(&expires)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    Ok(inserted)
+}
+
 /// Whether a write in `scope` may queue an item in `channel_id`.
 fn covers(scope: WriteScope, channel_id: Option<Uuid>) -> bool {
     match scope {
