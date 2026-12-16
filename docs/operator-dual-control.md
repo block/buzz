@@ -29,6 +29,9 @@ buzz operator --origin https://ops.example cancel <command-id>
 
 - Completing the quorum executes the command in the same request: the proposal in mode 1, the approval in mode 2. The action and the command's receipt commit in one transaction.
 - Retrying with the same command ID returns the committed receipt. Reusing an ID with a different intent is refused.
+- An effect after commit (policy cache invalidation, the members-only sweep, channel discovery publication) is recorded with the receipt as `effects_pending` and cleared once it completes. A retry runs only an effect still outstanding, against current state: a members-only sweep whose community has since reopened is skipped. A failed publication stays outstanding until a retry succeeds.
+- A `nip_fi_policy` command answers its saved `receipt` (the policy as accepted) and a `live` readback of the operation's current state.
+- Executed is not successful. A `backfill_start` whose capture fails or times out executes with `receipt.outcome: "failed"` and the diagnostic in `receipt.detail`, counting the attempt as a direct start does; `buzz operator propose`/`approve` exit nonzero for it.
 - Commands don't expire. Approval re-checks every signer's eligibility and the command's saved preconditions, and fails if they no longer hold. Any eligible operator can cancel a pending command.
 - For a channel rename, the operator who completes the quorum supplies the signed kind:9002; `buzz operator` builds it.
 
