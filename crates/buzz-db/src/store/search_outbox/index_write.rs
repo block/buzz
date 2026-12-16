@@ -216,6 +216,7 @@ impl SearchOutboxStore {
 }
 
 /// A generation's state as the handler needs it: whether it still takes writes.
+/// The registry is one global table, not a tenant's.
 pub async fn generation_states(
     store: &SearchOutboxStore,
     generations: &[i64],
@@ -224,7 +225,6 @@ pub async fn generation_states(
         return Ok(std::collections::HashMap::new());
     }
     let rows = sqlx::query(
-        // scope-lint: manual: search_index_generations is not a tenant table; one global registry
         "SELECT generation, state FROM search_index_generations WHERE generation = ANY($1)",
     )
     .bind(generations)
