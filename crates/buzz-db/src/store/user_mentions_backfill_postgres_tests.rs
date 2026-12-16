@@ -1059,9 +1059,9 @@ async fn paging_and_resume_do_not_depend_on_the_collation() {
     .await
     .expect("use it for the recipient");
     let author = Keys::generate();
-    let roster: Vec<String> = (0..1100)
-        .map(|_| Keys::generate().public_key().to_hex())
-        .collect();
+    // Decimal prefixes: a numeric collation puts "9a..." before "10a...", bytes
+    // put it after, so each page's last key and the bound order differently.
+    let roster: Vec<String> = (0..1100).map(|n| format!("{n:a<64}")).collect();
     let (bytewise, numeric): (Vec<String>, Vec<String>) = {
         let mut sorted = roster.clone();
         sorted.sort();
