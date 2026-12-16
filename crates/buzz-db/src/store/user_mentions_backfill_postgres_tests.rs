@@ -1005,6 +1005,8 @@ async fn a_worker_committing_the_last_row_during_validation_does_not_fail_it() {
         "{outcome:?}"
     );
     if outcome != ValidationOutcome::Completed {
+        let waiting = run.row().await;
+        assert_eq!(waiting.attempts, 0, "waiting uses no retry attempt");
         let claim = run.claim().await;
         assert_eq!(run.validate(&claim).await, ValidationOutcome::Completed);
     }
