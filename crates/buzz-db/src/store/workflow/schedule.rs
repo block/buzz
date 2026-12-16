@@ -312,7 +312,7 @@ impl ScheduleSweepCursor {
     pub fn after(workflow: &WorkflowRecord) -> Self {
         Self {
             created_at: workflow.created_at,
-            community_id: workflow.community_id.as_uuid(),
+            community_id: *workflow.community_id.as_uuid(),
             workflow_id: workflow.id,
         }
     }

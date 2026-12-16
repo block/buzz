@@ -273,7 +273,7 @@ impl WorkflowEngine {
         if now - target.scheduled_for <= MAX_FIRE_LATENESS {
             match self.fire(&live, &target, now).await {
                 Ok(Fired::Stale) => return ScheduleFire::Done,
-                Ok(Fired::Fired | Fired::Skipped) => {}
+                Ok(Fired::Started | Fired::Skipped) => {}
                 Err(retry) => return retry,
             }
         } else {
@@ -388,14 +388,14 @@ impl WorkflowEngine {
                 .finalize_run(community_id, run_id, result, None)
                 .await;
         });
-        Ok(Fired::Fired)
+        Ok(Fired::Started)
     }
 }
 
 /// What [`WorkflowEngine::fire`] did with a due instant.
 enum Fired {
     /// A run was created and started.
-    Fired,
+    Started,
     /// Nothing was started: already claimed, or the owner is denied.
     Skipped,
     /// The workflow changed after the lookup; the item does nothing more.
