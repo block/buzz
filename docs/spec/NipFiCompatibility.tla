@@ -33,7 +33,7 @@ Legacy ==
                          [] evidence = "jwt" -> "jwt"
                          [] OTHER -> "403"
 
-\* 0755bfccd: with_virtual_evidence, resolve_with_virtual_issuer,
+\* Relay: with_virtual_evidence, resolve_with_virtual_issuer,
 \* evaluate_attached_assertion. A configured list includes the candidate.
 \* "bad-nostr" also represents a valid assertion by an unlisted key.
 Virtual == evidence \in {"nostr", "bad-nostr"}
@@ -43,8 +43,8 @@ Current(other) ==
         enforce == explicit \/ mode = "enforce" \/ (mode = "shadow" /\ required)
                    \/ (Fault = "force-empty" /\ local.policy = "empty")
         mapped == local.binding = "mapped"
-        enabled == local.policy # "disabled"
-                   /\ ~(Fault = "skip-empty" /\ local.policy = "empty")
+        enabled == local.policy = "configured"
+                   \/ (local.policy = "empty" /\ (explicit \/ Fault = "fallback-empty"))
     IN CASE mode = "deny-protected" /\ Fault # "skip-repair" -> "503"
          [] OTHER ->
              IF ~enforce THEN "pass"
@@ -58,7 +58,7 @@ Now == Current(neighbor)
 \* Compare assertion-gate success separately from the exact denial class.
 Passes(result) == result \in {"pass", "jwt", "virtual"}
 OrdinaryAdmission == ~Virtual => (Passes(Now) = Passes(Legacy))
-Fallback == mode # "deny-protected" /\ binding = "unmapped" /\ policy # "disabled"
+Fallback == mode # "deny-protected" /\ binding = "unmapped" /\ policy = "configured"
             /\ (mode = "enforce" \/ (mode = "shadow" /\ required))
 OrdinaryResult == ~Virtual =>
     Now = (IF Fallback THEN IF evidence = "ordinary" THEN "401" ELSE "403" ELSE Legacy)
@@ -68,7 +68,7 @@ ExplicitResult == Virtual =>
 Repair == mode = "deny-protected" => Now = Legacy
 Independent == \A other \in Neighbors : Now = Current(other)
 
-\* Expected counterexamples witness real differences at this gate.
+\* The first two witnesses recreate the old empty-list regression.
 NoMissingChange == ~(policy = "empty" /\ evidence = "ordinary" /\ Legacy = "503" /\ Now = "401")
 NoBearerChange == ~(policy = "empty" /\ evidence = "jwt" /\ Legacy = "503" /\ Now = "403")
 NoOffChange == ~(mode = "off" /\ policy = "disabled" /\ Virtual /\ Legacy = "pass" /\ Now = "403")

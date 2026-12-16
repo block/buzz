@@ -466,12 +466,12 @@ fcheck fi-permissions  MembershipIndependent permissions
 
 fcheck fi-compat pass none NipFiCompatibility
 fcheck fi-mixed Independent neighbor NipFiCompatibility
-fcheck fi-skip-empty OrdinaryResult skip-empty NipFiCompatibility
+fcheck fi-fallback-empty OrdinaryResult fallback-empty NipFiCompatibility
 fcheck fi-force-empty OrdinaryAdmission force-empty NipFiCompatibility
 fcheck fi-ignore-scheme ExplicitResult ignore-scheme NipFiCompatibility
 fcheck fi-repair Repair skip-repair NipFiCompatibility
-fcheck fi-empty-missing NoMissingChange none NipFiCompatibility
-fcheck fi-empty-bearer NoBearerChange none NipFiCompatibility
+fcheck fi-empty-missing NoMissingChange fallback-empty NipFiCompatibility
+fcheck fi-empty-bearer NoBearerChange fallback-empty NipFiCompatibility
 fcheck fi-off-explicit NoOffChange none NipFiCompatibility
 fcheck fi-shadow-explicit NoShadowChange none NipFiCompatibility
 fcheck fi-disabled-explicit NoUnmappedChange none NipFiCompatibility

@@ -132,7 +132,9 @@ impl Db {
 
     /// A virtual sign-in's one read: `None` unless the switch is on for the
     /// caller's exact community/host pair, else the active generation of
-    /// `candidate`'s grant (`None` without a candidate or a grant).
+    /// `candidate`'s grant (`None` for an unlisted candidate). Without a
+    /// candidate, only a nonempty list can supply a virtual-only community.
+    /// This preserves the JWT resolver's response before the first grant.
     pub async fn nip_fi_virtual_candidate(
         &self,
         scope: Scope,
@@ -145,6 +147,9 @@ impl Db {
             "SELECT (SELECT g.generation FROM nip_fi_virtual_grants g
                      WHERE g.community_id = $1 AND g.pubkey = $3 AND g.generation IS NOT NULL)
              FROM communities WHERE id = $1 AND host = $2 AND nip_fi_allowlist_enabled
+               AND ($3 IS NOT NULL OR EXISTS (
+                   SELECT 1 FROM nip_fi_virtual_grants g
+                   WHERE g.community_id = $1 AND g.generation IS NOT NULL))
                AND archived_at IS NULL AND deleted_at IS NULL AND deletion_state = 'active'",
         )
         .bind(community_id)

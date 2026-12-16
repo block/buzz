@@ -141,8 +141,8 @@ impl VirtualIssuer {
     /// One read for `tenant`: its operator switch and the grant of the one
     /// key that could admit the presented event, its NIP-OA owner else its
     /// signer. The verifier still proves that key; this only chooses the row.
-    /// Missing or non-event evidence reads no grant, but still needs the
-    /// bound audience for its denial.
+    /// Without a candidate, an empty list behaves like an off switch so
+    /// ordinary traffic keeps the JWT resolver's denial class.
     pub(crate) async fn read(
         db: &buzz_db::Db,
         tenant: &buzz_core::TenantContext,

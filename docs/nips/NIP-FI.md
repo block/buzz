@@ -1359,15 +1359,15 @@ its transport. The [fixtures](../../crates/buzz-conformance/tests/nip_fi_fixture
 test the checker. Implementation tests also cover parsing, cryptography,
 transport behavior, and the cases without emitted observations. The
 [compatibility model](../spec/NipFiCompatibility.tla) compares the protected
-HTTP assertion guard and WebSocket upgrade gate at `aa6b70a7c` and
-`0755bfccd`. It assumes a served host, healthy dependencies and stable
+HTTP assertion guard and WebSocket upgrade gate on main (`aa6b70a7c`) and
+the virtual issuer implementation. It assumes a served host, healthy dependencies and stable
 policy. A JWT miss means a confirmed absent binding. Required shadow
 communities follow enforce. A mixed neighbor can change its binding and
 list independently.
 
 | Request | Comparison at the assertion gate |
 |---|---|
-| No attached evidence or Bearer | Same pass or deny decision. Under enforcement on a JWT-unmapped host, enabling even an empty list changes 503 to 401 for missing evidence or 403 for Bearer. Other modeled denial classes stay the same. |
+| No attached evidence or Bearer | Same pass or deny decision. Under enforcement on a JWT-unmapped host, only an enabled list with at least one active key changes 503 to 401 for missing evidence or 403 for Bearer. Other modeled denial classes stay the same. |
 | Explicit Nostr | Off and optional shadow previously passed through. Enforce previously returned 403 on a JWT binding and 503 without one. Now valid evidence for a listed principal on an enabled host passes as virtual, otherwise the gate returns 403. |
 | Any request in deny-protected | Both return 503. |
 

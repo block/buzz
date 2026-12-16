@@ -17,7 +17,27 @@ async fn virtual_only_enforcement_bootstraps_through_community_management() {
     let relay = Relay::start(VIRTUAL_ONLY);
     let community = seed(A, false).await;
     let client = Keys::generate();
-    relay.set_enabled(&community, true).await;
+    // A confirmed JWT miss must retain main's response until the first grant.
+    for enabled in [false, true] {
+        if enabled {
+            relay.set_enabled(&community, true).await;
+        }
+        for evidence in [vec![], vec!["Bearer a.b.c".to_owned()]] {
+            let (status, body) = relay.query(A, &client, &evidence).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "authorization unavailable\n"
+                ),
+                "enabled={enabled}, evidence={evidence:?}"
+            );
+            assert!(matches!(
+                relay.ws_auth(A, &client, &evidence).await,
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            ));
+        }
+    }
     relay.assert_entries(&community, &[]).await;
 
     let command = edit_event(A, &community.owner, ADD, &client);
@@ -57,7 +77,10 @@ async fn virtual_only_enforcement_bootstraps_through_community_management() {
         .await;
     assert_eq!(
         (status, body.as_str()),
-        (StatusCode::UNAUTHORIZED, "authentication required\n")
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authorization unavailable\n"
+        )
     );
     relay.assert_edit_applied(&community, &command).await;
     relay.assert_entries(&community, &[&client]).await;
