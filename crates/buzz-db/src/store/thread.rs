@@ -1222,8 +1222,10 @@ impl Db {
 
     /// Look up a single thread_metadata row by event_id.
     ///
-    /// Scope: any community scope (lookup by event id). The caller passes the
-    /// most specific scope it knows; this is a remaining cross-scope query.
+    /// Scope: any community scope (lookup by event id). A [`Scope::Channel`] or
+    /// [`Scope::Channels`] finds the row only in a channel it names; an id from
+    /// another channel reads as missing. Pass [`Scope::Community`] only when the
+    /// caller has no channel, which is a remaining cross-scope query.
     #[datastore_span(name = "get_thread_metadata_by_event", system = "postgresql")]
     pub async fn get_thread_metadata_by_event(
         &self,
@@ -1231,7 +1233,9 @@ impl Db {
         event_id: &[u8],
     ) -> Result<Option<crate::thread::ThreadMetadataRecord>> {
         let community_id = scope.community_key()?;
-        crate::thread::get_thread_metadata_by_event(&self.pool, community_id, event_id).await
+        let found =
+            crate::thread::get_thread_metadata_by_event(&self.pool, community_id, event_id).await?;
+        Ok(found.filter(|meta| scope.holds_channel(Some(meta.channel_id))))
     }
 }
 

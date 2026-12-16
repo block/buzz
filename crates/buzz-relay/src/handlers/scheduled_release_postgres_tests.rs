@@ -158,6 +158,37 @@ async fn stored(b: &Bench, messages: &[&Event]) -> Vec<String> {
     sorted(req(&b.f, &b.author, json!({"kinds": [9], "ids": ids})).await)
 }
 
+/// An instruction is a home row. A schedule whose instruction id resolves to
+/// a row in a channel finds no instruction at release, so nothing is sent,
+/// while a schedule with a home instruction in the same pass is.
+/// Mutation: look the instruction up with `Scope::Community` → RED (the
+/// channel row is found and the message is sent).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_release_finds_its_instruction_only_at_home() {
+    let b = bench().await;
+    let (state, community) = (&b.f.state, b.f.tenant.community());
+    let due = b.now + 3600;
+    let healthy = note(&b, b.channel, due, "home instruction", &[]);
+    let moved = note(&b, b.channel, due, "channel instruction", &[]);
+    let healthy_address = schedule(&b, &healthy).await;
+    let moved_address = schedule(&b, &moved).await;
+    let row = due_row(&b, &moved_address, due).await;
+    sqlx::query("UPDATE events SET channel_id = $3 WHERE community_id = $1 AND id = $2")
+        .bind(community.as_uuid())
+        .bind(&row.instruction_id)
+        .bind(b.channel)
+        .execute(state.db.pool())
+        .await
+        .expect("put the instruction in a channel");
+
+    pass(state, due).await;
+
+    assert_eq!(outcome(&b, &healthy_address).await, sent(&healthy));
+    assert_eq!(stored(&b, &[&moved]).await, Vec::<String>::new());
+    assert_eq!(outcome(&b, &moved_address).await, None);
+}
+
 /// Sending at the release time: a channel message, a thread reply and a DM
 /// are stored and delivered once with their statuses, and a message that is
 /// already stored ends its schedule as sent.

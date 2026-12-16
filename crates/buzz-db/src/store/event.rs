@@ -2724,6 +2724,12 @@ fn git_replica_probe(query: &EventQuery) -> Option<EventQuery> {
     Some(probe)
 }
 
+/// `event` when its channel is one `scope` names, else `None`: an id found in
+/// another channel reads as missing ([`Scope::holds_channel`]).
+fn held_by(scope: &Scope, event: Option<StoredEvent>) -> Option<StoredEvent> {
+    event.filter(|event| scope.holds_channel(event.channel_id))
+}
+
 impl Db {
     /// Inserts an event. Returns `(StoredEvent, was_inserted)` — `false` on duplicate.
     ///
@@ -3261,8 +3267,11 @@ impl Db {
     ///
     /// Returns `None` if the event does not exist or has been soft-deleted.
     ///
-    /// Scope: any community scope (lookup by event id). The caller passes the
-    /// most specific scope it knows; this is a remaining cross-scope query.
+    /// Scope: any community scope (lookup by event id). A [`Scope::Channel`],
+    /// [`Scope::Home`] or [`Scope::Channels`] finds the event only when its
+    /// channel is one the scope names; an id from another channel reads as
+    /// missing. Pass [`Scope::Community`] only when the caller has no channel,
+    /// which is a remaining cross-scope query.
     #[datastore_span(name = "get_event_by_id", system = "postgresql")]
     pub async fn get_event_by_id(
         &self,
@@ -3270,7 +3279,8 @@ impl Db {
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
         let community_id = scope.community_key()?;
-        crate::event::get_event_by_id(&self.pool, community_id, id_bytes).await
+        let found = crate::event::get_event_by_id(&self.pool, community_id, id_bytes).await?;
+        Ok(held_by(&scope, found))
     }
 
     /// Fetch an event as a prerequisite of an event write or durable
@@ -3284,35 +3294,40 @@ impl Db {
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
         let community_id = scope.community_key()?;
-        crate::event::get_event_by_id_with_operation(
+        let found = crate::event::get_event_by_id_with_operation(
             &self.pool,
             community_id,
             id_bytes,
             crate::observability::WriterOperation::EventWrite,
         )
-        .await
+        .await?;
+        Ok(held_by(&scope, found))
     }
 
     /// Partition-pruned fetch of a single event by `(community_id, created_at, id)`
     /// as a prerequisite of an event write or scheduled-send release.
+    ///
+    /// Scope: as [`Db::get_event_by_id`].
     #[datastore_span(
         name = "get_event_by_id_and_created_at_for_event_write",
         system = "postgresql"
     )]
     pub async fn get_event_by_id_and_created_at_for_event_write(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id_bytes: &[u8],
         created_at_secs: i64,
     ) -> Result<Option<StoredEvent>> {
-        crate::event::get_event_by_id_and_created_at_with_operation(
+        let community_id = scope.community_key()?;
+        let found = crate::event::get_event_by_id_and_created_at_with_operation(
             &self.pool,
             community_id,
             id_bytes,
             created_at_secs,
             crate::observability::WriterOperation::EventWrite,
         )
-        .await
+        .await?;
+        Ok(held_by(&scope, found))
     }
 
     /// Checks the writer for a live event by its signed ID and timestamp.
@@ -3340,7 +3355,10 @@ impl Db {
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
         let community_id = scope.community_key()?;
-        crate::event::get_event_by_id_including_deleted(&self.pool, community_id, id_bytes).await
+        let found =
+            crate::event::get_event_by_id_including_deleted(&self.pool, community_id, id_bytes)
+                .await?;
+        Ok(held_by(&scope, found))
     }
 
     /// Fetch an event including tombstones as a prerequisite of an event
@@ -3357,13 +3375,14 @@ impl Db {
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
         let community_id = scope.community_key()?;
-        crate::event::get_event_by_id_including_deleted_with_operation(
+        let found = crate::event::get_event_by_id_including_deleted_with_operation(
             &self.pool,
             community_id,
             id_bytes,
             crate::observability::WriterOperation::EventWrite,
         )
-        .await
+        .await?;
+        Ok(held_by(&scope, found))
     }
 
     /// Soft-delete the live row for an addressable coordinate `(kind, pubkey, d_tag)`
@@ -3444,13 +3463,15 @@ impl Db {
     #[datastore_span(name = "get_events_by_ids", system = "postgresql")]
     pub async fn get_events_by_ids(&self, scope: Scope, ids: &[&[u8]]) -> Result<Vec<StoredEvent>> {
         let community_id = scope.community_key()?;
-        crate::event::get_events_by_ids_with_operation(
+        let mut found = crate::event::get_events_by_ids_with_operation(
             &self.pool,
             community_id,
             ids,
             crate::observability::WriterOperation::Authorization,
         )
-        .await
+        .await?;
+        found.retain(|event| scope.holds_channel(event.channel_id));
+        Ok(found)
     }
 
     /// Atomically insert an event AND its thread metadata in a single transaction.

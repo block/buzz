@@ -111,6 +111,25 @@ impl Scope {
         self.community().ok_or_else(|| self.wrong("a community"))
     }
 
+    /// Whether a row stored with `channel` (the raw `channel_id` column) is in
+    /// the channels this scope names.
+    ///
+    /// A [`Scope::Channel`] holds only its channel, a [`Scope::Home`] only
+    /// channel-less rows (NULL or [`HOME_CHANNEL_ID`]), and a [`Scope::Channels`]
+    /// only the listed channels. [`Scope::Community`] and [`Scope::User`] name no
+    /// channel, so they hold every row. A lookup by event id applies this to the
+    /// row it found, so an id from another channel reads as missing.
+    pub(crate) fn holds_channel(&self, channel: Option<Uuid>) -> bool {
+        let channel = channel_from_db(channel);
+        match self {
+            Self::Channel(_, wanted) => channel == Some(*wanted),
+            Self::Home(_) => channel.is_none(),
+            Self::Channels(_, list) => list.contains(&channel.unwrap_or(HOME_CHANNEL_ID)),
+            Self::Community(_) | Self::User(..) => true,
+            Self::Fleet => false,
+        }
+    }
+
     /// The community and channel of a [`Scope::Channel`].
     pub(crate) fn channel_key(&self) -> Result<(CommunityId, Uuid)> {
         match self {
@@ -310,6 +329,41 @@ mod tests {
         wrong(ch.channels_key().map(drop));
         wrong(home.fleet_key());
         wrong(Scope::Fleet.community_key().map(drop));
+    }
+
+    #[test]
+    fn holds_channel_filters_a_found_row_by_the_scope_channels() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let pubkey = nostr::Keys::generate().public_key();
+        let in_a = Some(a);
+        let channel_less = [None, Some(HOME_CHANNEL_ID)];
+
+        let scope = Scope::Channel(community, a);
+        assert!(scope.holds_channel(in_a));
+        assert!(!scope.holds_channel(Some(b)));
+        for stored in channel_less {
+            assert!(!scope.holds_channel(stored));
+        }
+
+        let home = Scope::Home(community);
+        for stored in channel_less {
+            assert!(home.holds_channel(stored));
+        }
+        assert!(!home.holds_channel(in_a));
+
+        let list = Scope::Channels(community, vec![a, HOME_CHANNEL_ID]);
+        assert!(list.holds_channel(in_a));
+        assert!(!list.holds_channel(Some(b)));
+        for stored in channel_less {
+            assert!(list.holds_channel(stored));
+        }
+        assert!(!Scope::Channels(community, vec![a]).holds_channel(None));
+
+        for whole in [Scope::Community(community), Scope::User(community, pubkey)] {
+            assert!(whole.holds_channel(in_a) && whole.holds_channel(None));
+        }
+        assert!(!Scope::Fleet.holds_channel(in_a));
     }
 
     #[test]

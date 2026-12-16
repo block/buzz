@@ -2363,24 +2363,28 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
         }
         code.chars().filter(|c| !c.is_whitespace()).collect()
     };
-    for (source, handler, path, method) in [
+    for (source, handler, path, method, scope_kind) in [
         (
             include_str!("../../buzz-relay/src/handlers/req.rs"),
             "handle_search_req",
             "req_search_hydrate",
             "hydrate_hits",
+            "Community",
         ),
         (
             include_str!("../../buzz-relay/src/api/bridge.rs"),
             "handle_bridge_search",
             "bridge_search_hydrate",
             "hydrate_hits",
+            "Community",
         ),
         (
+            // Profiles are kind 0, which is channel-less.
             include_str!("../../buzz-relay/src/api/profiles.rs"),
             "search_inner",
             "profile_search_hydrate",
             "get_events_by_ids_at_routed",
+            "Home",
         ),
     ] {
         let handler = compact_function(source, handler);
@@ -2390,7 +2394,7 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
                 .any(|scope| {
                     let db = if method == "hydrate_hits" { "&state.db," } else { "" };
                     handler.contains(&format!(
-                        ".{method}({db}{scope}Scope::Community(tenant.community()),\"{path}\",&hit_keys,"
+                        ".{method}({db}{scope}Scope::{scope_kind}(tenant.community()),\"{path}\",&hit_keys,"
                     ))
                 }),
             "{path}: pass the paired hit keys to scoped hydration"

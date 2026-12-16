@@ -4382,6 +4382,9 @@ mod writer_pool_postgres_tests;
 #[path = "tests/event_hydration_postgres_tests.rs"]
 mod event_hydration_postgres_tests;
 
+#[path = "tests/event_id_scope_postgres_tests.rs"]
+mod event_id_scope_postgres_tests;
+
 /// `insert_event_with_serving_write_guard` indexes mentions in the event's own
 /// transaction, and an indexing failure stays best-effort: the savepoint rolls
 /// back only the mention rows, never the event.

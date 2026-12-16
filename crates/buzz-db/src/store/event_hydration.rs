@@ -76,6 +76,12 @@ async fn lookup_on(
     Ok(events)
 }
 
+/// The `events` whose channel `scope` names ([`Scope::holds_channel`]).
+fn held_by(scope: &Scope, mut events: Vec<StoredEvent>) -> Vec<StoredEvent> {
+    events.retain(|event| scope.holds_channel(event.channel_id));
+    events
+}
+
 impl Db {
     /// Hydrate non-deleted search hits by paired `(id, created_at)` keys.
     ///
@@ -91,8 +97,10 @@ impl Db {
     /// search hit downstream. The caller must use a classified search-hydration
     /// path (see [`Db::query_events_routed`] for the classification contract).
     ///
-    /// Scope: any community scope (hydration by event id). The caller passes
-    /// the most specific scope it knows; this is a remaining cross-scope query.
+    /// Scope: any community scope (hydration by event id). A [`Scope::Home`],
+    /// [`Scope::Channel`] or [`Scope::Channels`] omits hits in other channels.
+    /// A search that spans channels passes [`Scope::Community`], which is a
+    /// remaining cross-scope query.
     #[datastore_span(name = "get_events_by_ids_at_routed", system = "postgresql")]
     pub async fn get_events_by_ids_at_routed(
         &self,
@@ -117,7 +125,7 @@ impl Db {
                 match lookup_on(&mut tx, community, &keys, None).await {
                     Ok(events) => {
                         Self::record_route(path, "replica", reason);
-                        return Ok(events);
+                        return Ok(held_by(&scope, events));
                     }
                     Err(error) if error.is_statement_cancelled() => {
                         Self::record_route(path, "replica", "statement_cancelled");
@@ -139,7 +147,9 @@ impl Db {
             crate::observability::WriterOperation::SubscriptionHistory,
         )
         .await?;
-        lookup_on(&mut conn, community, &keys, None).await
+        lookup_on(&mut conn, community, &keys, None)
+            .await
+            .map(|events| held_by(&scope, events))
     }
 }
 
