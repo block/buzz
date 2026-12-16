@@ -51,6 +51,14 @@ pub struct EventQuery {
     pub kinds: Option<Vec<i32>>,
     /// Restrict results to events from this pubkey.
     pub pubkey: Option<Vec<u8>>,
+    /// Channels outside [`EventQuery::channel_ids`] whose kind:39000
+    /// [`EventQuery::reader`] may read: a private authority channel's metadata
+    /// for its authority, and for its creator until the authority's first list
+    /// (see `Db::group_metadata_channels`). Resolved up front, once per reader,
+    /// so the read keeps its `channel_id = ANY(..)` seek. A query that reads
+    /// kind:39000 admits those channels' kind:39000 rows and no other kind from
+    /// them.
+    pub group_metadata_channels: Vec<Uuid>,
     /// Return events created at or after this time.
     pub since: Option<DateTime<Utc>>,
     /// Return events created at or before this time.
@@ -159,6 +167,7 @@ impl EventQuery {
             channel_id: None,
             kinds: None,
             pubkey: None,
+            group_metadata_channels: Vec::new(),
             since: None,
             until: None,
             limit: None,
@@ -192,7 +201,8 @@ impl EventQuery {
     ///   ([`EventQuery::global_only`]).
     /// - [`Scope::Channels`] when it names a channel list. The list gains
     ///   [`HOME_CHANNEL_ID`](crate::HOME_CHANNEL_ID) when the query keeps
-    ///   channel-less events.
+    ///   channel-less events, and the channels of
+    ///   [`EventQuery::group_metadata_channels`] when it reads kind:39000.
     /// - [`Scope::Community`] otherwise: the query reads every channel.
     ///
     /// The `Db` query methods require this scope.
@@ -207,13 +217,34 @@ impl EventQuery {
         match &self.channel_ids {
             Some(channels) => {
                 let mut keys = channels.clone();
-                if self.channel_ids_include_global && !keys.contains(&crate::HOME_CHANNEL_ID) {
+                // The kind:39000 arm reads these channels too, so the scope
+                // that routes the read names them. A set, so thousands of
+                // grants cost a pass each, not a scan of the list per grant.
+                let mut named: std::collections::HashSet<Uuid> = keys.iter().copied().collect();
+                for channel in group_metadata_channels(self).into_iter().flatten() {
+                    if named.insert(*channel) {
+                        keys.push(*channel);
+                    }
+                }
+                if self.channel_ids_include_global && named.insert(crate::HOME_CHANNEL_ID) {
                     keys.push(crate::HOME_CHANNEL_ID);
                 }
                 Scope::Channels(community, keys)
             }
             None => Scope::Community(community),
         }
+    }
+}
+
+impl EventQuery {
+    /// Whether this query's channel scope also admits kind:39000 rows outside
+    /// [`EventQuery::channel_ids`], from [`EventQuery::group_metadata_channels`].
+    /// A kind:39000 row the query returns from a channel it does not name was
+    /// admitted by the database for that reason alone.
+    pub fn admits_group_metadata(&self) -> bool {
+        self.channel_ids.is_some()
+            && self.channel_id.is_none()
+            && group_metadata_channels(self).is_some()
     }
 }
 
@@ -801,7 +832,7 @@ pub(super) fn build_query_events_sql(
     if per_channel.is_some() {
         qb.push(" AND channel_id = c.ch");
     } else if let Some(ids) = unnested_channel_scope(q) {
-        push_unnested_channel_scope(&mut qb, ids);
+        push_unnested_channel_scope(&mut qb, q, ids);
     } else {
         push_channel_scope(&mut qb, col_prefix, q);
     }
@@ -1113,6 +1144,7 @@ fn per_channel_scope(q: &EventQuery) -> Option<&[Uuid]> {
         && q.channel_id.is_none()
         && !q.global_only
         && q.p_tag_hex.is_none()
+        && group_metadata_channels(q).is_none()
         && !reference_tag_fence(q)
         && artifact_head_keys(q).is_none()
         && q.offset.unwrap_or(0) == 0
@@ -1512,11 +1544,16 @@ fn push_channel_test(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q:
 /// SQL text. One `IN ($n, …)` bind per channel made a new statement for every
 /// arity, so a read rarely reused its cached plan and was planned again on
 /// each call, over every `events` partition when it has no `since`.
+///
+/// A query that reads kind:39000 also admits that kind from
+/// [`EventQuery::group_metadata_channels`], the channels whose metadata the
+/// reader may read outside the set; no other kind gains a channel.
 fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
     let Some(ref ch_ids) = q.channel_ids else {
         return;
     };
-    if ch_ids.is_empty() {
+    let metadata_channels = group_metadata_channels(q);
+    if ch_ids.is_empty() && metadata_channels.is_none() {
         if q.channel_ids_include_global {
             qb.push(" AND ")
                 .push(crate::channel_less_sql(&format!("{col_prefix}channel_id")));
@@ -1526,13 +1563,54 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         return;
     }
     qb.push(" AND (");
+    let mut first = true;
     if q.channel_ids_include_global {
-        qb.push(crate::channel_less_sql(&format!("{col_prefix}channel_id")))
-            .push(" OR ");
+        qb.push(crate::channel_less_sql(&format!("{col_prefix}channel_id")));
+        first = false;
     }
-    qb.push(format!("{col_prefix}channel_id = ANY("))
-        .push_bind(ch_ids.clone())
-        .push("))");
+    if !ch_ids.is_empty() {
+        if !first {
+            qb.push(" OR ");
+        }
+        qb.push(format!("{col_prefix}channel_id = ANY("))
+            .push_bind(ch_ids.clone());
+        qb.push(")");
+        first = false;
+    }
+    if let Some(channels) = metadata_channels {
+        if !first {
+            qb.push(" OR ");
+        }
+        push_metadata_grant(qb, col_prefix, channels);
+    }
+    qb.push(")");
+}
+
+// scope-lint: manual: pushes kind and channel_id tests on the caller's row; reads no table
+/// The channel-scope term that admits kind:39000, and no other kind, from
+/// `channels` ([`group_metadata_channels`]).
+fn push_metadata_grant(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, channels: &[Uuid]) {
+    qb.push(format!(
+        "({col_prefix}kind = {KIND_GROUP_METADATA} AND {col_prefix}channel_id = ANY("
+    ))
+    .push_bind(channels.to_vec());
+    qb.push("))");
+}
+
+/// A channel's relay-signed metadata, the one kind its authority and creator
+/// read without reading the channel (NIP-MA).
+const KIND_GROUP_METADATA: u32 = buzz_core::kind::KIND_NIP29_GROUP_METADATA;
+
+/// The channels whose kind:39000 a query reads past
+/// [`EventQuery::channel_ids`]: set when the query reads kind:39000 and the
+/// reader may read some channel's metadata without reading the channel.
+fn group_metadata_channels(q: &EventQuery) -> Option<&[Uuid]> {
+    let reads_metadata = q
+        .kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.contains(&(KIND_GROUP_METADATA as i32)));
+    Some(q.group_metadata_channels.as_slice())
+        .filter(|channels| reads_metadata && !channels.is_empty())
 }
 
 /// Fewest channels in an access scope that [`push_unnested_channel_scope`]
@@ -1582,12 +1660,23 @@ fn unnested_channel_scope(q: &EventQuery) -> Option<&[Uuid]> {
 /// [`push_channel_scope`] for a large access scope
 /// ([`unnested_channel_scope`]): the same rows, from a set the planner does not
 /// estimate id by id.
-fn push_unnested_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, ids: &[Uuid]) {
+fn push_unnested_channel_scope(
+    qb: &mut QueryBuilder<sqlx::Postgres>,
+    q: &EventQuery,
+    ids: &[Uuid],
+) {
     qb.push(" AND (")
         .push(crate::channel_less_sql("channel_id"))
         .push(" OR channel_id IN (SELECT unnest(")
         .push_bind(ids.to_vec())
-        .push("::uuid[])))");
+        .push("::uuid[]))");
+    // The grants are terms of the same `OR`, on either side of the limit. A
+    // page that unnests has no `#p` join, so its columns are unqualified.
+    if let Some(channels) = group_metadata_channels(q) {
+        qb.push(" OR ");
+        push_metadata_grant(qb, "", channels);
+    }
+    qb.push(")");
 }
 
 // scope-lint: manual: pushes kind and tag tests on the caller's row; reads no table
@@ -3774,6 +3863,54 @@ impl Db {
 mod e_tag_filter_shape_tests {
     use super::*;
 
+    /// A query that reads kind:39000 for a reader admits metadata outside its
+    /// channel set, which the per-channel candidate read cannot return: it
+    /// keeps the plain read. Other kinds keep the candidate read.
+    #[test]
+    fn a_group_metadata_read_is_not_a_per_channel_read() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let mut q = EventQuery::for_community(community);
+        q.channel_ids = Some(vec![Uuid::new_v4()]);
+        q.channel_ids_include_global = false;
+        q.kinds = Some(vec![39000]);
+        q.limit = Some(10);
+        assert!(per_channel_scope(&q).is_some(), "without channels it is");
+        assert!(!q.admits_group_metadata());
+        q.group_metadata_channels = vec![Uuid::new_v4()];
+        assert!(q.admits_group_metadata());
+        assert!(per_channel_scope(&q).is_none());
+        q.kinds = Some(vec![9]);
+        assert!(!q.admits_group_metadata());
+        assert!(per_channel_scope(&q).is_some(), "other kinds keep it");
+    }
+
+    /// The scope that routes a read names every channel its SQL reads: the
+    /// channels of the metadata grant join a kind:39000 query's channel list,
+    /// and no other kind's.
+    /// Mutation: drop the metadata channels from `EventQuery::scope` → RED.
+    #[test]
+    fn the_scope_names_the_channels_the_metadata_arm_reads() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let (named, granted) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut q = EventQuery::for_community(community);
+        q.channel_ids = Some(vec![named]);
+        q.channel_ids_include_global = false;
+        q.kinds = Some(vec![39000]);
+        q.group_metadata_channels = vec![granted, named];
+        match q.scope() {
+            Scope::Channels(_, keys) => {
+                assert!(keys.contains(&named) && keys.contains(&granted), "{keys:?}");
+                assert_eq!(keys.len(), 2, "no duplicate: {keys:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        q.kinds = Some(vec![9]);
+        match q.scope() {
+            Scope::Channels(_, keys) => assert_eq!(keys, vec![named]),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn schedule_kinds_pin_routed_reads_to_writer() {
         let community = CommunityId::from_uuid(Uuid::new_v4());
@@ -4402,6 +4539,42 @@ mod scope_rejection_tests {
         );
     }
 
+    /// The scope of a query that also reads thousands of metadata grants is
+    /// built in linear time: 50,000 channels and 50,000 grants (half of them
+    /// repeats) finish in a bound that a scan of the list per grant (2.5
+    /// billion comparisons) cannot meet, with each channel named once and in
+    /// order.
+    /// Mutation: test each grant with `keys.contains` again → the bound is
+    /// exceeded (RED).
+    #[test]
+    fn scope_of_a_query_with_many_metadata_grants_is_linear() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let many = 50_000;
+        let channels: Vec<Uuid> = (0..many).map(|_| Uuid::new_v4()).collect();
+        let grants: Vec<Uuid> = (0..many).map(|_| Uuid::new_v4()).collect();
+        let mut q = EventQuery::for_community(community);
+        q.kinds = Some(vec![KIND_GROUP_METADATA as i32]);
+        q.channel_ids = Some(channels.clone());
+        q.channel_ids_include_global = false;
+        q.group_metadata_channels = grants
+            .iter()
+            .chain(grants.iter().take(many / 2))
+            .copied()
+            .collect();
+        let started = std::time::Instant::now();
+        let Scope::Channels(_, keys) = q.scope() else {
+            panic!("a channel list");
+        };
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(keys.len(), 2 * many);
+        assert_eq!(keys[..many], channels[..]);
+        assert_eq!(keys[many..], grants[..]);
+    }
+
     /// Writes refuse a scope that cannot own a row before they wait for a
     /// connection.
     #[tokio::test]
@@ -4811,6 +4984,68 @@ mod postgres_tests {
                 .join("\n");
             assert!(plan.contains("hashed SubPlan"), "{shape}: {plan}");
             assert!(!plan.contains("Semi Join"), "{shape}: {plan}");
+        }
+    }
+
+    /// A reader's metadata grants (NIP-MA) hold for a page large enough to
+    /// unnest its access scope: it returns the granted channel's kind:39000,
+    /// and nothing else from that channel, as a smaller scope does.
+    /// Mutation: drop the grant term from `push_unnested_channel_scope` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn unnested_access_scope_keeps_the_metadata_grants() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let db = crate::Db::from_pool(pool.clone());
+        let readable = make_test_channel(&pool, community_uuid, None).await;
+        let granted = make_test_channel(&pool, community_uuid, None).await;
+        let hidden = make_test_channel(&pool, community_uuid, None).await;
+        let author = Keys::generate();
+        let now = Utc::now().timestamp() as u64;
+        let mut expected = Vec::new();
+        for (age, kind, channel, visible) in [
+            (1, 39000, hidden, false),
+            (2, 39000, granted, true),
+            (3, 9, granted, false),
+            (4, 39000, readable, true),
+            (5, 9, readable, true),
+            (6, 9, hidden, false),
+        ] {
+            let event = EventBuilder::new(Kind::Custom(kind), format!("{age} s old"))
+                .tags([Tag::parse(["d", &channel.to_string()]).expect("d tag")])
+                .custom_created_at(nostr::Timestamp::from(now - age))
+                .sign_with_keys(&author)
+                .expect("sign");
+            db.insert_event(Scope::Channel(community, channel), &event)
+                .await
+                .expect("insert");
+            if visible {
+                expected.push(event.id);
+            }
+        }
+
+        let mut conn = pool.acquire().await.expect("acquire");
+        for channels in [1, UNNESTED_CHANNEL_SCOPE_MIN] {
+            // The readable channel is last, behind ids that match no row.
+            let mut ids: Vec<Uuid> = (1..channels).map(|_| Uuid::new_v4()).collect();
+            ids.push(readable);
+            let mut q = EventQuery::for_community(community);
+            q.kinds = Some(vec![9, 39000]);
+            q.channel_ids = Some(ids);
+            q.channel_ids_include_global = true;
+            q.group_metadata_channels = vec![granted];
+            assert_eq!(
+                unnested_channel_scope(&q).is_some(),
+                channels == UNNESTED_CHANNEL_SCOPE_MIN
+            );
+            let page: Vec<_> = query_events_on(&mut conn, &q, ReadDeadline::PerRead)
+                .await
+                .expect("page")
+                .into_iter()
+                .map(|stored| stored.event.id)
+                .collect();
+            assert_eq!(page, expected, "{channels} channels");
         }
     }
 
