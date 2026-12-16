@@ -15,7 +15,10 @@
 -- backfill's lifecycle state ("missing" when the relay has not registered
 -- it). The check passes, and the migration is safe to run, only when the line
 -- is "completed|0|0". Otherwise it exits with an error. It writes nothing.
+-- One read-only snapshot holds the printed line and the check, so they agree.
 \set ON_ERROR_STOP on
+
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
 
 SELECT
     coalesce((SELECT state FROM backfills WHERE id = 'moderation.home_channel.v1'), 'missing')
@@ -32,3 +35,5 @@ BEGIN
     END IF;
 END
 $check$;
+
+COMMIT;

@@ -12,7 +12,8 @@ use crate::backfill::{
 };
 use crate::moderation_home_backfill::ModerationHomeChannel;
 
-/// The last migration before the contract.
+/// A version before the contract: migrating through it leaves both columns
+/// nullable.
 const BEFORE: i64 = 20261209192103;
 /// Adds the `backfill_audit` table, the last table the backfill store writes.
 const BACKFILL_AUDIT_TABLE: i64 = 20261209224848;
@@ -75,9 +76,12 @@ async fn nullable(pool: &PgPool, table: &str) -> bool {
     .expect("read channel_id nullability")
 }
 
-async fn not_null_checks(pool: &PgPool) -> i64 {
-    sqlx::query_scalar(
-        "SELECT count(*) FROM pg_constraint \
+/// The channel_id not-null checks on both tables: how many exist, and how
+/// many are validated. A VALIDATE step dropped for either table leaves its
+/// check unvalidated.
+async fn not_null_checks(pool: &PgPool) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE convalidated) FROM pg_constraint \
          WHERE conrelid IN ('public.moderation_reports'::regclass, \
                             'public.moderation_actions'::regclass) \
            AND conname LIKE '%channel_id_not_null'",
@@ -225,12 +229,20 @@ async fn contract_applies_after_the_backfill() {
     migration::run_migrations_through(&pool, VALIDATE)
         .await
         .expect("validate over repaired rows");
-    assert_eq!(not_null_checks(&pool).await, 2);
+    assert_eq!(
+        not_null_checks(&pool).await,
+        (2, 2),
+        "both checks validated"
+    );
     migration::run_migrations_through(&pool, SET_NOT_NULL)
         .await
         .expect("set NOT NULL");
 
-    assert_eq!(not_null_checks(&pool).await, 0, "the checks are dropped");
+    assert_eq!(
+        not_null_checks(&pool).await,
+        (0, 0),
+        "the checks are dropped"
+    );
     for table in ["moderation_reports", "moderation_actions"] {
         assert!(!nullable(&pool, table).await, "{table} is NOT NULL");
     }
