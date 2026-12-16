@@ -13147,6 +13147,124 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(unique.len(), inspected.checkpoints.len());
     }
 
+    /// The search-index checkpoint statements (`search_index.rs`): purge
+    /// progress and completion in two stages of one request, then the late
+    /// re-sweep's eligibility, claim, and totals. Each runs against the
+    /// current table shape, so a reference to `sequence` fails it after the
+    /// contract migration. The stages reuse one unit key, so the checks compare
+    /// `(stage, unit_key)` and each stage keeps its own total.
+    async fn assert_search_index_checkpoints(db: &Db, store: &DeletionStore) {
+        let (request, inventory) = inventoried_request(db, store).await;
+        let token = fence_and_drain(store, &request, &inventory).await;
+        store.purge_postgres(&token).await.expect("purge postgres");
+        store
+            .record_search_index_purge_progress(&token, DeletionStage::PostgresPurged, 2)
+            .await
+            .expect("first purge batch");
+        store
+            .record_search_index_purge_progress(&token, DeletionStage::PostgresPurged, 1)
+            .await
+            .expect("second purge batch");
+        store
+            .complete_search_index_purge(&token, DeletionStage::PostgresPurged)
+            .await
+            .expect("complete purge in postgres_purged");
+        store
+            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("cache");
+        store
+            .verify_postgres_logically_deleted(&token)
+            .await
+            .expect("verify postgres");
+        store
+            .mark_logically_verified(&token, serde_json::json!({"all": true}))
+            .await
+            .expect("logically verified");
+        store
+            .mark_retention_pending(&token, serde_json::json!({}))
+            .await
+            .expect("retention pending");
+
+        let claim = || async {
+            store
+                .claim_search_index_resweep(
+                    Some(request.id),
+                    &[],
+                    "resweep-executor",
+                    DEFAULT_LEASE_DURATION,
+                    Duration::from_secs(60),
+                )
+                .await
+                .expect("claim re-sweep")
+        };
+        assert!(claim().await.is_none(), "not due yet");
+        sqlx::query(
+            "UPDATE community_deletion_requests \
+             SET completed_at = now() - interval '10 minutes' WHERE id = $1",
+        )
+        .bind(request.id)
+        .execute(&db.pool)
+        .await
+        .expect("age the finished request");
+        let resweep = claim().await.expect("due re-sweep is claimable");
+        store
+            .record_search_index_purge_progress(&resweep.lease, DeletionStage::RetentionPending, 4)
+            .await
+            .expect("re-sweep purge batch");
+        store
+            .complete_search_index_purge(&resweep.lease, DeletionStage::RetentionPending)
+            .await
+            .expect("complete purge in retention_pending");
+        assert_eq!(
+            store
+                .complete_search_index_resweep(&resweep.lease, true)
+                .await
+                .expect("complete re-sweep"),
+            4,
+            "the re-sweep total is its own stage's"
+        );
+        assert!(
+            claim().await.is_none(),
+            "a finished re-sweep is not claimed again"
+        );
+
+        let inspected = store.inspect(request.id).await.expect("inspect");
+        let rows: BTreeMap<(&str, &str), (&str, i64)> = inspected
+            .checkpoints
+            .iter()
+            .filter(|checkpoint| checkpoint.unit_key.starts_with("search_index_"))
+            .map(|checkpoint| {
+                (
+                    (checkpoint.stage.as_str(), checkpoint.unit_key.as_str()),
+                    (
+                        checkpoint.status.as_str(),
+                        checkpoint.detail["rows"].as_i64().unwrap_or(-1),
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            BTreeMap::from([
+                (("postgres_purged", "search_index_purge"), ("completed", 3)),
+                (
+                    ("retention_pending", "search_index_purge"),
+                    ("completed", 4)
+                ),
+                (
+                    ("retention_pending", "search_index_resweep"),
+                    ("completed", -1)
+                ),
+            ])
+        );
+        assert!(inspected
+            .checkpoints
+            .iter()
+            .filter(|checkpoint| checkpoint.unit_key.starts_with("search_index_"))
+            .all(|checkpoint| checkpoint.completed_at.is_some()));
+    }
+
     /// The claim-time catalog failure writes its checkpoint with no identity.
     /// Run last: it drops a listed table.
     async fn assert_claim_catalog_failure_checkpoint(db: &Db, store: &DeletionStore) {
@@ -13176,7 +13294,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
     /// The deletion executor needs no identity column: after the contract
     /// migration drops `sequence` and makes `(request_id, stage, unit_key)` the
-    /// primary key, every writer and `inspect` still work, a resumed purge
+    /// primary key, every writer and `inspect` still work, the search-index statements run, a resumed purge
     /// still finishes its rows in place, and the exact contract SQL applies to
     /// a table that already holds checkpoint rows. Mutation oracle: add
     /// `sequence` to any checkpoint query → RED.
@@ -13221,6 +13339,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
         assert_purge_resumes_over_older_rows(&db, &store, false).await;
         assert_operator_checkpoint_writers(&db, &store).await;
+        assert_search_index_checkpoints(&db, &store).await;
         assert_claim_catalog_failure_checkpoint(&db, &store).await;
     }
 }
