@@ -510,6 +510,7 @@ async fn purge_cancels_a_pending_command_for_the_community() {
     assert_eq!(command.target_community, None);
     assert_eq!(command.intent, json!({ "redacted": true }));
     assert!(command.cancelled_at.is_some(), "purge cancels it");
+    assert_eq!(command.cancelled_by, None, "a purge names no canceller");
     assert!(command.executed_at.is_none() && command.receipt.is_none());
     assert!(matches!(
         cp.approve_operator_command(pending, &APPROVER).await,
@@ -519,4 +520,23 @@ async fn purge_cancels_a_pending_command_for_the_community() {
     ));
     let after = cp.get_operator_command(pending).await.unwrap().unwrap();
     assert!(after.approved_by.is_none() && after.executed_at.is_none());
+    assert_eq!(after.cancelled_by, None);
+
+    // A manual cancel, unlike the purge, records who cancelled.
+    let manual = Uuid::new_v4();
+    cp.propose_operator_command(NewCommand {
+        id: manual,
+        kind: "channel_rename",
+        intent: &intent,
+        target_community: None,
+        proposed_by: &PROPOSER,
+    })
+    .await
+    .expect("propose manual");
+    let cancelled = cp
+        .cancel_operator_command(manual, &APPROVER)
+        .await
+        .expect("manual cancel");
+    assert_eq!(cancelled.cancelled_by.as_deref(), Some(APPROVER.as_slice()));
+    assert!(cancelled.cancelled_at.is_some());
 }

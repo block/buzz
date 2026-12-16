@@ -35,8 +35,12 @@ CREATE TABLE IF NOT EXISTS operator_commands (
         (approved_by IS NULL) = (approved_at IS NULL)
         AND (approved_by IS NULL OR approved_by <> proposed_by)
     ),
+    -- A purge cancels a pending command with no canceller (cancelled_by NULL),
+    -- which only a redacted intent may carry.
     CONSTRAINT operator_commands_cancel_shape CHECK (
-        (cancelled_by IS NULL) = (cancelled_at IS NULL)
+        (cancelled_by IS NULL OR NOT (cancelled_at IS NULL))
+        AND (NOT (cancelled_by IS NULL) OR cancelled_at IS NULL
+            OR intent = '{"redacted": true}'::jsonb)
     ),
     -- No `IS NOT NULL` under an OR: pgschema drops such a CHECK from the
     -- desired state.
