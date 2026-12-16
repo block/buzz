@@ -23,9 +23,12 @@ Before changing anything in this directory, read
   future timestamps (more than 1 day ahead of current UTC time), and duplicate
   versions.
 - Never edit a merged migration. Fix forward.
+- Give every new table in `schema/tables/public/` an entry in `TABLE_POLICIES`
+  (`crates/buzz-db/src/store/user_deletion/table_registry.rs`) in the same
+  change: say which user-deletion stages clean it, or why none does. A unit
+  test fails until the entry exists.
 - Adding a `community_id` table has its own checklist in that document. A
-  tenant-owned one is blocked until desired-state bootstraps stop attaching
-  fence triggers to every `community_id` table.
+  tenant-owned one is fenced by application admission, never a trigger.
 - Keep every migration safe for the relay that is currently deployed, whether
   migrations run at startup or out of band. Ship in this order: new schema,
   then new code, then backfill, then constraints and cleanup. A contract

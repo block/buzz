@@ -16,9 +16,13 @@ application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 "max_rows":500,"max_intents":100,"eligible_kinds":[9,40002,45001,45003]}}
 ```
 
-Version 2 is the contract below. Version 1 (`/me/sidebar`) was never used by a
-released client and is gone; a client that finds another version shows no read
-state. Use the requesting origin plus this relative prefix. Discovery is a configured
+Version 2 is the contract below, and it stays 2: the relay adds to it and
+never changes or removes what it defines, so a client built for version 2
+keeps working against every later relay. The relay names each addition in
+NIP-11 `supported_extensions` (see [Compatibility](#compatibility)). Version 1
+(`/me/sidebar`) was never used by a released client and is gone; a client that
+finds a version other than 2 shows no read state. Use the requesting origin
+plus this relative prefix. Discovery is a configured
 capability, not a promise that the next request cannot fail. Unknown hosts and
 disabled deployments omit it, and a disabled deployment does not mount
 `/buzz/v1` at all. Absence means read state is unavailable, not that everything
@@ -80,8 +84,8 @@ those views draw; filter and re-sort the rows on the client.
 | `kind` | `id` | Listed when | `preview` |
 |---|---|---|---|
 | `channel`, `dm`, `solo` | channel UUID | you are a current member of the channel. `dm` is a DM channel, `solo` a channel labelled `buzz.solo`, `channel` the rest | newest top-level message |
-| `thread` | root event id | the thread has a reply, its channel is one you are in, and you are part of it: you replied, someone replied to your message, a reply tagged you, within the last 30 days; or you muted it or flagged it unread | newest reply |
-| `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, arrived within `retention_seconds`, is not deleted and is not yours | the message itself |
+| `thread` | root event id | the thread has a reply, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message or tagged you, within the last 30 days; or you muted it or flagged it unread | newest reply |
+| `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, arrived within `retention_seconds`, is not deleted, is not yours and [earns attention](#what-earns-attention) | the message itself |
 
 `root_id` is present on thread rows and on mentions inside a thread. Names,
 types, membership lists and archived state come from Nostr channel metadata,
@@ -107,14 +111,35 @@ not this API.
     makes a conversation unread.
   - thread: its newest reply is someone else's and arrived after your read
     position, and you were last part of it (posted, were replied to, were
-    tagged) within 30 days. Or you
-    flagged it unread.
+    tagged, by a reply that [earns attention](#what-earns-attention)) within
+    30 days. Or you flagged it unread.
   - mention: it arrived after the read position of the channel timeline or
     thread it is in, and was not read on its own (`mark_read`). Marking that
     scope read reads its mentions.
   - A `muted` conversation or thread is never unread. A mention row inside it
     is still unread and still counted: a mention gets through a mute.
 - **`state`** is `default` or `muted`.
+
+### What earns attention
+
+A message earns attention unless it is tagged `["audience","agents"]`: a
+message meant only for agents, such as coordination between them. One that
+earns none is stored, delivered and shown like any other, and a thread's row
+still moves to it and previews it. It never makes a conversation unread, is
+never a mention row or counted in `totals.mention`, and does not bring back a
+hidden DM (NIP-DV). That holds even when it tags you: agents use this tag
+exactly when people need not look. Any other `audience` value, or none, is for
+everyone. A reply for agents only does not make anyone but its author part of
+its thread: tagging you, or answering your message, puts no thread on your
+list.
+
+The relay decides this in one place (`buzz_core::attention::earns_attention`,
+with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
+the conversation preview, mentions, thread membership and DM resurfacing
+cannot disagree, and a later signal is added there. A client applying live
+events to its rows uses the same rule (below). A thread's unread and push do
+not use it yet: a thread you are part of still goes unread on a reply for
+agents only, and push still wakes for one.
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and
@@ -233,7 +258,8 @@ client that reads it.
   makes the row unread when it is top-level or a reply broadcast to the
   channel, is not yours, is not tagged `["audience","agents"]`, and the
   conversation is not muted. A reply that is not yours does the same for its
-  thread's row, whatever its audience.
+  thread's row, whatever its audience. A message that tags you is a mention
+  only when it earns attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -420,8 +446,9 @@ rebuildable from the log in every case (Limits).
   per channel and writes the shared rows about 25 ms later, in its own
   transactions of 64 channels each. A busy channel costs one write per interval per relay process,
   and no message transaction holds or waits for a shared row. The same write
-  moves the author's read position and marks the thread as one the parent's
-  author and the people tagged are part of. Only a relay with
+  moves the author's read position and, for a reply that earns attention,
+  marks the thread as one the parent's author and the people tagged are part
+  of. Only a relay with
   `BUZZ_V1_ENABLED` on does this. A relay with it off, and any other process
   that stores messages (`buzz-admin`, for one), does none of it, so the API
   costs nothing until it is turned on.
@@ -512,7 +539,12 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - Mention rows written before this migration have no arrival time and are not
   listed or counted until the backfill below fills them, for the last 30 days.
 - The unread mention total, and each page of the mention feed, examines at
-  most 2,000 of the person's mentions.
+  most 2,000 of the person's mentions, including ones for agents only, which
+  are then left out.
+- A thread a person was already listed in because a reply for agents only
+  tagged or answered them stays listed until its 30 days pass, or the
+  operator backfill rebuilds the person's rows; the rule applies to new
+  writes.
 - A read looks for a missing thread row in every thread on the person's
   list, but checks only the 512 most recently engaged threads for a stale
   one. For a person on more than 512 threads, an older thread whose row is
@@ -587,9 +619,24 @@ time.
 ## Compatibility
 
 Clients must ignore unknown response fields and unknown row kinds. Requests
-are strict: unknown parameters and intent types are rejected, so send a new one
-only after the relay advertises a version that has it. The relay sends no new
-WebSocket frames.
+are strict: unknown parameters and intent types are rejected, so send a new
+one only when the relay lists its name in NIP-11 `supported_extensions`, and
+ignore names you do not know. A name is `buzz-v1-<name>` and is listed only
+where `buzz_v1` itself is served. A relay that lacks a name does not have the
+addition, so a client that does not know one keeps using version 2 as it is.
+The relay sends no new WebSocket frames. A frame added later gets a name in
+`supported_extensions` and its own section here, which defines how a
+connection opts in.
+
+The relay keeps `version` at 2 and keeps every version-2 request and response
+working. A new request parameter, intent type or WebSocket frame gets a name
+in `supported_extensions`, its section here, and code that serves it. A new
+response field or row kind needs no name, since clients ignore what they don't
+know. No addition changes what a version-2 request does. A change that cannot
+keep version 2 working is not made under this path: it needs a new base path,
+served alongside this one until clients that know only version 2 are gone.
+Phone builds stay installed for weeks, so a relay that blanked them for a new
+version would break read state for everyone who has not updated.
 
 Version 2 includes the intents `mark_read`, `mark_unread` with a
 `message_id`, and `carry_unread`.

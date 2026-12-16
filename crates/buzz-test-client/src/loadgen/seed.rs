@@ -102,7 +102,13 @@ fn retry_after(reason: &str) -> Duration {
 /// [`channel_creator`]); history and threads are
 /// appended on every call. Fails unless every planned post was accepted and,
 /// with private channels, every member was added.
-pub async fn seed(scenario: &Scenario, net: &Net, stats: &Arc<Stats>) -> anyhow::Result<()> {
+/// Provision communities, create channels, and add private-channel members
+/// via HTTP without posting message history. Used by both `seed` and
+/// `bulk-seed`.
+pub async fn provision_structure(
+    scenario: &Scenario,
+    net: &Net,
+) -> anyhow::Result<Option<Members>> {
     let members = scenario
         .shape
         .private_channels
@@ -125,6 +131,11 @@ pub async fn seed(scenario: &Scenario, net: &Net, stats: &Arc<Stats>) -> anyhow:
             community.index, scenario.shape.channels_per_community
         );
     }
+    Ok(members)
+}
+
+pub async fn seed(scenario: &Scenario, net: &Net, stats: &Arc<Stats>) -> anyhow::Result<()> {
+    let members = provision_structure(scenario, net).await?;
 
     let communities = scenario.communities();
     let started = Instant::now();
@@ -527,7 +538,14 @@ impl Post {
         let (keys, content, spread_ts) = match self.kind {
             PostKind::History => {
                 let body = if zipf {
-                    corpus::generate_message(&scenario.run_id, salt, self.seq as u64, author_kind)
+                    corpus::generate_message_sized(
+                        &scenario.run_id,
+                        salt,
+                        self.seq as u64,
+                        author_kind,
+                        scenario.corpus.avg_bytes,
+                        scenario.corpus.agent_share,
+                    )
                 } else {
                     format!("lg-history {}", self.seq)
                 };
@@ -547,11 +565,13 @@ impl Post {
                 };
                 tags.extend(reply_tags(root_id, parent));
                 let body = if zipf {
-                    corpus::generate_message(
+                    corpus::generate_message_sized(
                         &scenario.run_id,
                         salt ^ ((root as u64).wrapping_add(1) << 16),
                         self.seq as u64,
                         author_kind,
+                        scenario.corpus.avg_bytes,
+                        scenario.corpus.agent_share,
                     )
                 } else {
                     format!("lg-reply {}", self.seq)
@@ -567,11 +587,13 @@ impl Post {
                 let root_id = roots.get(&hot_key(scenario))?;
                 tags.extend(reply_tags(root_id, root_id));
                 let body = if zipf {
-                    corpus::generate_message(
+                    corpus::generate_message_sized(
                         &scenario.run_id,
                         salt ^ 0x4070_0000,
                         self.seq as u64,
                         author_kind,
+                        scenario.corpus.avg_bytes,
+                        scenario.corpus.agent_share,
                     )
                 } else {
                     format!("lg-hot-reply {}", self.seq)
@@ -597,18 +619,27 @@ impl Post {
     }
 
     fn author_kind(&self, scenario: &Scenario) -> AuthorKind {
-        let mut z = (self.seq as u64)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(((self.community as u64) << 32) ^ (self.channel as u64));
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        let u = (z >> 11) as f64 / (1u64 << 53) as f64;
-        if u < scenario.corpus.agent_share {
-            AuthorKind::Agent
-        } else {
-            AuthorKind::Human
-        }
+        pick_author_kind(scenario, self.community, self.channel, self.seq)
+    }
+}
+
+pub(super) fn pick_author_kind(
+    scenario: &Scenario,
+    community: usize,
+    channel: usize,
+    seq: usize,
+) -> AuthorKind {
+    let mut z = (seq as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(((community as u64) << 32) ^ (channel as u64));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let u = (z >> 11) as f64 / (1u64 << 53) as f64;
+    if u < scenario.corpus.agent_share {
+        AuthorKind::Agent
+    } else {
+        AuthorKind::Human
     }
 }
 
@@ -676,34 +707,52 @@ impl Post {
         members: Option<&Members>,
         author_kind: AuthorKind,
     ) -> Keys {
-        let run_id = &scenario.run_id;
-        let preferred_role = match author_kind {
-            AuthorKind::Agent if scenario.population.agents > 0 => Role::Agent,
-            _ => Role::Human,
+        pick_author(
+            scenario,
+            members,
+            self.community,
+            self.channel,
+            self.seq,
+            author_kind,
+        )
+    }
+}
+
+pub(super) fn pick_author(
+    scenario: &Scenario,
+    members: Option<&Members>,
+    community: usize,
+    channel: usize,
+    seq: usize,
+    author_kind: AuthorKind,
+) -> Keys {
+    let run_id = &scenario.run_id;
+    let preferred_role = match author_kind {
+        AuthorKind::Agent if scenario.population.agents > 0 => Role::Agent,
+        _ => Role::Human,
+    };
+    let Some(members) = members else {
+        let count = match preferred_role {
+            Role::Agent => scenario.population.agents.max(1),
+            _ => scenario.population.humans.max(1),
         };
-        let Some(members) = members else {
-            let count = match preferred_role {
-                Role::Agent => scenario.population.agents.max(1),
-                _ => scenario.population.humans.max(1),
-            };
-            let index = (self.seq * scenario.shape.communities + self.community) % count;
-            return identity::keys(run_id, preferred_role, index);
-        };
-        let preferred: Vec<&Member> = members[self.community][self.channel]
-            .iter()
-            .filter(|m| m.role == preferred_role)
-            .collect();
-        if let Some(m) = preferred.get(self.seq % preferred.len().max(1)) {
-            return identity::keys(run_id, preferred_role, m.index);
-        }
-        let humans: Vec<&Member> = members[self.community][self.channel]
-            .iter()
-            .filter(|m| m.role == Role::Human)
-            .collect();
-        match humans.get(self.seq % humans.len().max(1)) {
-            Some(m) => identity::keys(run_id, Role::Human, m.index),
-            None => channel_creator(scenario, self.community, self.channel),
-        }
+        let index = (seq * scenario.shape.communities + community) % count;
+        return identity::keys(run_id, preferred_role, index);
+    };
+    let preferred: Vec<&Member> = members[community][channel]
+        .iter()
+        .filter(|m| m.role == preferred_role)
+        .collect();
+    if let Some(m) = preferred.get(seq % preferred.len().max(1)) {
+        return identity::keys(run_id, preferred_role, m.index);
+    }
+    let humans: Vec<&Member> = members[community][channel]
+        .iter()
+        .filter(|m| m.role == Role::Human)
+        .collect();
+    match humans.get(seq % humans.len().max(1)) {
+        Some(m) => identity::keys(run_id, Role::Human, m.index),
+        None => channel_creator(scenario, community, channel),
     }
 }
 

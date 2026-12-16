@@ -27,7 +27,9 @@
 // scope-lint: manual: mention delete binds community_id = $1; every caller retire SQL does too
 /// Wrap `$retire`, an `UPDATE`/`DELETE` on `events` that retires a
 /// coordinate's previous head, so the same statement drops those rows' mention
-/// index entries. Mention-index reads (`#p` filters and feeds) never return a
+/// index entries. The statement returns each deleted mention row as
+/// `(event_id, event_created_at, channel_id, pubkey_hex)`, which the caller
+/// passes to `user_mentions::removed_from_rows` and queues. Mention-index reads (`#p` filters and feeds) never return a
 /// retired row, so its mention rows are dead weight they must walk and
 /// discard: one per member for every kind:39002 roster republish. `$1` must
 /// bind the community.
@@ -44,14 +46,16 @@ macro_rules! superseded_with_mentions_sql {
         concat!(
             "WITH superseded AS (",
             $retire,
-            " RETURNING id) \
-             DELETE FROM event_mentions mention USING superseded \
-             WHERE mention.community_id = $1 AND mention.event_id = superseded.id"
+            " RETURNING id, channel_id), \
+             gone AS (DELETE FROM event_mentions mention USING superseded \
+             WHERE mention.community_id = $1 AND mention.event_id = superseded.id \
+             RETURNING mention.event_id, mention.event_created_at, mention.channel_id, \
+             mention.pubkey_hex) \
+             SELECT event_id, event_created_at, channel_id, pubkey_hex FROM gone"
         )
     };
 }
 
-// `#[datastore_span]` names `::buzz_db::datastore_span`, including inside this crate.
 extern crate self as buzz_db;
 
 mod runtime;
@@ -69,12 +73,12 @@ pub mod datastore_span;
 #[cfg(test)]
 mod test_support;
 
-pub(crate) use runtime::channel_less_sql;
 pub use runtime::{
     channel_from_db, migration, replica_fence, ColdStartError, CommunityTx, ControlPlane, Db,
     DbConfig, DbConnectionOutcome, DbConnectionStep, DbPoolRole, DbPoolStats, DbReadinessOutcome,
     ReadSession, Scope, SessionIdentity, WriteScope, HOME_CHANNEL_ID,
 };
+pub(crate) use runtime::{channel_less_sql, channel_to_db};
 
 /// Valid low-cardinality `(pool_role, operation)` pairs for pool-acquisition telemetry.
 pub const DB_POOL_ACQUIRE_VALID_PAIRS: [(&str, &str); 12] =
@@ -105,15 +109,16 @@ pub(crate) use runtime::{
     sweep_admitted_communities, LiveHistoryRoute, ReadSessionInner, RouteDecision, RoutePredicate,
 };
 pub use store::{
-    activity, admin_moderation, allowlist, api_token, archived_identities, artifact, artifact_sync,
-    audit, audit_log, backfill, channel, channel_members, community, community_auth, deletion, dm,
-    entity_deletion, event, feed, git_evidence, git_grants, git_land, git_receipts, git_repo,
-    git_visibility, governance, group_discovery, leader_lock, media, media_backfill,
-    membership_snapshot, moderation, nip_fi_binding, nip_fi_disconnect, operator_listener, outbox,
-    partition, personal_read, pins, product_feedback, push, reaction, read_state,
-    relay_admin_actions, relay_invite, relay_members, relay_operators, reminder, replaceable,
-    scheduled_send, search, search_backfill, search_index, search_outbox, storage_accounting,
-    thread, thread_window, user, user_deletion, user_deletion_fences, workflow,
+    activity, admin_moderation, agent_grant, allowlist, api_token, archived_identities, artifact,
+    artifact_sync, audit, audit_log, backfill, channel, channel_members, community, community_auth,
+    deletion, dm, entity_deletion, event, feed, git_evidence, git_grants, git_land, git_receipts,
+    git_repo, git_visibility, governance, group_discovery, leader_lock, media, media_backfill,
+    membership_snapshot, moderation, moderation_home_backfill, nip_fi_binding, nip_fi_disconnect,
+    operator_listener, outbox, partition, personal_read, pins, product_feedback, push, reaction,
+    read_state, relay_admin_actions, relay_invite, relay_members, relay_operators, reminder,
+    replaceable, scheduled_send, search, search_backfill, search_index, search_outbox,
+    storage_accounting, thread, thread_window, user, user_deletion, user_deletion_fences,
+    user_mentions, workflow,
 };
 
 pub use allowlist::AllowlistEntry;
@@ -135,7 +140,7 @@ pub use nip_fi_disconnect::{
     DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
 };
 pub use reaction::ReactionEventInsertOutcome;
-pub use reminder::DueReminder;
+pub use reminder::{DueReminder, DueReminderKey};
 pub use search::SearchStore;
 pub use search_outbox::SearchIndexerPool;
 pub use store::{ArtifactSnapshot, SnapshotDenied};

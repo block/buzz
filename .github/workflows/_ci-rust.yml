@@ -11,6 +11,15 @@ on:
       lane:
         required: true
         type: string
+      # runs-on specs (JSON) from ci.yml's changes job.
+      runner_8core:
+        required: false
+        default: '"ubuntu-26.04"'
+        type: string
+      runner_16core:
+        required: false
+        default: '"ubuntu-26.04"'
+        type: string
     outputs:
       rust_lint_result:
         value: ${{ jobs.results.outputs.rust_lint_result }}
@@ -36,7 +45,7 @@ jobs:
       - uses: $/.github/actions/setup
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Format check
         run: just fmt-check
       - name: Clippy
@@ -50,11 +59,16 @@ jobs:
 
   unit-tests:
     name: Unit Tests
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(inputs.runner_16core) }}
     timeout-minutes: 30
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
     permissions:
       contents: read
+    # Same sccache setup as _ci-relay.yml: pushes write, everything else reads.
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: ${{ github.event_name == 'push' && 'READ_WRITE' || 'READ_ONLY' }}
+      SCCACHE_IDLE_TIMEOUT: "0"
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: $/.github/actions/setup
@@ -65,7 +79,7 @@ jobs:
           # with shared-key set, rust-cache ignores `key`, so the cache-bust
           # suffix lives here. Bump it to discard every saved cache.
           shared-key: unit-tests-sherpa-cache-v1
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Install cargo-nextest
         uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
         with:
@@ -83,12 +97,27 @@ jobs:
       - name: Verify Git gate
         if: github.event_name == 'push' || inputs.git_gate
         run: just verify-git-gate
+      - name: Set up sccache
+        uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+      - name: Start sccache
+        id: sccache
+        run: |
+          if sccache --start-server; then
+            echo "wrapper=sccache" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::sccache did not start; building without it"
+            echo "wrapper=" >> "$GITHUB_OUTPUT"
+          fi
       - name: Unit tests
+        env:
+          RUSTC_WRAPPER: ${{ steps.sccache.outputs.wrapper }}
         run: just test-unit
 
   server-cross-compile:
     name: Server Cross-Compile
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(inputs.runner_8core) }}
     timeout-minutes: 30
     if: inputs.lane == 'cross-compile' && (github.event_name == 'push' || inputs.rust)
     permissions:
@@ -107,7 +136,7 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
           key: cross-${{ matrix.target }}
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Install cross
         uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
         with:
@@ -144,7 +173,7 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
           key: windows-msvc
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Clippy (Windows-shipped crates)
         run: cargo clippy -p buzz-cli -p buzz-audio-client --all-targets --target $env:TARGET -- -D warnings
 
