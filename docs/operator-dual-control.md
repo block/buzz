@@ -8,7 +8,7 @@ In mode 2 these actions run only through an approved operator command:
 
 - relay roster changes, including granting or revoking the service operator role;
 - NIP-FI policy and members-only policy changes;
-- community ownership transfer, including legacy provisioning that sets an owner;
+- community ownership transfer, including legacy provisioning that would replace an existing owner (legacy provisioning that only sets the first owner of a new community stays a single-operator action);
 - community and user deletion approval;
 - starting a backfill;
 - an operator channel rename that needs operator authority (an archived channel, or one the operator doesn't administer);
