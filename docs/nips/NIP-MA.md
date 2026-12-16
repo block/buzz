@@ -398,9 +398,11 @@ event, so there's never a moment when the channel has an authority but no
 signed list.
 
 When the authority is the channel's creator, every list it signs MUST
-carry `membership_authority` naming its own key. A reader pinned to the
-creator counts only the creator's lists that name a key (step 0), so an
-untagged list would strand a new reader.
+carry `membership_authority` naming its own key, except a handoff, whose
+tag names the next key or `none` (example 26; example 18 is the general
+case of a handoff to `none`). A reader pinned to the creator counts only
+the creator's lists that name a key (step 0), so an untagged list would
+strand a new reader.
 
 ### Upgrade
 
