@@ -63,6 +63,12 @@ include a non-nil UUID as `operation_id` in the signed body. The gateway stores
 no deletion record and allows later registrations. Each call removes the records
 present at that time, so keep the community offline through retries.
 
+After each successful commit, including an empty retry, the gateway logs the
+community host, signer public key, proof event ID, optional operation ID and
+number of rows deleted from each table. This structured log is enabled by
+default. If you override `RUST_LOG`, include `buzz_webhook_gateway::audit=info`
+to keep it enabled.
+
 ## Configure an individually owned integration
 
 Enable direct user management by setting `BUZZ_WEBHOOK_MANAGEMENT_ORIGINS` to a JSON

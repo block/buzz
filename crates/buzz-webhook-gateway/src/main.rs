@@ -21,10 +21,11 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
-/// Without `RUST_LOG`, keep the gateway's own warnings alongside `EnvFilter`'s
-/// error-level default for all other targets.
+/// By default keep audit events, gateway warnings and dependency errors.
 fn log_env_filter(rust_log: Option<&str>) -> EnvFilter {
-    EnvFilter::new(rust_log.unwrap_or("error,buzz_webhook_gateway=warn"))
+    EnvFilter::new(
+        rust_log.unwrap_or("error,buzz_webhook_gateway=warn,buzz_webhook_gateway::audit=info"),
+    )
 }
 
 /// Both ring and aws-lc-rs are compiled in, so rustls cannot choose a
@@ -222,6 +223,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "buzz_webhook_gateway::audit", "audit-info");
             tracing::info!(target: "buzz_webhook_gateway", "gateway-info");
             tracing::warn!(target: "buzz_webhook_gateway", "gateway-warn");
             tracing::warn!(target: "sqlx", "dependency-warn");
@@ -236,6 +238,7 @@ mod tests {
     #[test]
     fn default_log_filter_keeps_gateway_warnings_and_dependency_errors() {
         let logs = emitted(None);
+        assert!(logs.contains("audit-info"), "{logs}");
         assert!(logs.contains("gateway-warn"), "{logs}");
         assert!(logs.contains("dependency-error"), "{logs}");
         assert!(!logs.contains("gateway-info"), "{logs}");

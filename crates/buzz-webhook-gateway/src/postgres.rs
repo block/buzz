@@ -6,10 +6,10 @@ mod outbox;
 mod postgres_tests;
 
 use crate::store::{
-    transition, AppliedOperation, ApplyOutcome, ClaimedDelivery, DeliveryMode, DeliveryPage,
-    DeliveryState, DeliverySummary, InsertOutcome, Integration, IntegrationConfig,
-    IntegrationExpressions, IntegrationSecret, IntegrationView, MessageCounts, Mutation,
-    NewDelivery, Operation, OwnedIntegration, Provider, Store, StoreError, VerifiedOwner,
+    transition, AppliedOperation, ApplyOutcome, ClaimedDelivery, CommunityDeletionCounts,
+    DeliveryMode, DeliveryPage, DeliveryState, DeliverySummary, InsertOutcome, Integration,
+    IntegrationConfig, IntegrationExpressions, IntegrationSecret, IntegrationView, MessageCounts,
+    Mutation, NewDelivery, Operation, OwnedIntegration, Provider, Store, StoreError, VerifiedOwner,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -334,7 +334,7 @@ impl Store for PostgresStore {
         .collect()
     }
 
-    async fn delete_community(&self, host: &str) -> Result<(), StoreError> {
+    async fn delete_community(&self, host: &str) -> Result<CommunityDeletionCounts, StoreError> {
         community::delete(&self.pool, host).await
     }
 

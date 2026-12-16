@@ -1,10 +1,10 @@
 //! In-memory reference store: the semantics the Postgres store must match.
 use super::{
     initial_message_state, storable, transition, AppliedOperation, ApplyOutcome, ClaimedDelivery,
-    ClaimedMessage, DeliveryPage, DeliveryState, DeliverySummary, FanoutCommit, FanoutOutcome,
-    FollowUp, ForwardOutcome, InsertOutcome, Integration, IntegrationSecret, IntegrationView,
-    MessageCounts, MessageGroup, MessageKey, NewDelivery, Operation, OutboxStore, OwnedIntegration,
-    Store, StoreError, VerifiedOwner,
+    ClaimedMessage, CommunityDeletionCounts, DeliveryPage, DeliveryState, DeliverySummary,
+    FanoutCommit, FanoutOutcome, FollowUp, ForwardOutcome, InsertOutcome, Integration,
+    IntegrationSecret, IntegrationView, MessageCounts, MessageGroup, MessageKey, NewDelivery,
+    Operation, OutboxStore, OwnedIntegration, Store, StoreError, VerifiedOwner,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -201,7 +201,7 @@ impl Store for MemoryStore {
         Ok(result)
     }
 
-    async fn delete_community(&self, host: &str) -> Result<(), StoreError> {
+    async fn delete_community(&self, host: &str) -> Result<CommunityDeletionCounts, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
         let mut ids: HashSet<_> = s
             .integrations
@@ -209,6 +209,7 @@ impl Store for MemoryStore {
             .filter(|i| i.community_host == host)
             .map(|i| i.id)
             .collect();
+        let integrations = ids.len() as u64;
         ids.extend(
             s.operations
                 .values()
@@ -218,9 +219,19 @@ impl Store for MemoryStore {
                 })
                 .map(|op| op.integration_id),
         );
-        s.integrations.retain(|id, _| !ids.contains(id));
-        s.secrets.retain(|id, _| !ids.contains(id));
-        s.owners.retain(|id, _| !ids.contains(id));
+        let mut integration_secrets = 0;
+        for id in &ids {
+            s.integrations.remove(id);
+            s.owners.remove(id);
+            if let Some(secrets) = s.secrets.remove(id) {
+                integration_secrets += secrets.len() as u64;
+            }
+        }
+        let bindings_before = s.bindings.len();
+        let deliveries_before = s.deliveries.len();
+        let operations_before = s.operations.len();
+        let messages_before = s.messages.len();
+        let groups_before = s.groups.len();
         s.bindings.retain(|_, id| !ids.contains(id));
         s.deliveries.retain(|(id, _), _| !ids.contains(id));
         s.operations
@@ -237,7 +248,15 @@ impl Store for MemoryStore {
             }
             false
         });
-        Ok(())
+        Ok(CommunityDeletionCounts {
+            integrations,
+            integration_secrets,
+            agent_bindings: (bindings_before - s.bindings.len()) as u64,
+            deliveries: (deliveries_before - s.deliveries.len()) as u64,
+            applied_operations: (operations_before - s.operations.len()) as u64,
+            messages: (messages_before - s.messages.len()) as u64,
+            message_groups: (groups_before - s.groups.len()) as u64,
+        })
     }
 
     async fn delete_owned_integration(

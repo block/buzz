@@ -32,6 +32,17 @@ async fn post(app: &Router, auth: &str, body: &str) -> StatusCode {
 
 #[tokio::test]
 async fn only_private_job_signatures_can_delete_and_retries_are_no_ops() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::sync::Mutex;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_env_filter("buzz_webhook_gateway::audit=info")
+        .with_writer(|| LOGS.make_writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let state = memory_state();
     let store = Arc::clone(&state.store);
     let job = Keys::generate();
@@ -92,6 +103,32 @@ async fn only_private_job_signatures_can_delete_and_retries_are_no_ops() {
         post(&app, &sign(&job, &retry).await, &retry).await,
         StatusCode::OK
     );
+    let events: Vec<Value> = serde_json::Deserializer::from_slice(&LOGS.lock().unwrap())
+        .into_iter::<Value>()
+        .map(|event| event.unwrap()["fields"].take())
+        .collect();
+    assert_eq!(events.len(), 2, "only successful commits are audited");
+    let proof: Value = serde_json::from_slice(
+        &STANDARD
+            .decode(auth.strip_prefix("Nostr ").unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        events[0],
+        json!({
+            "message": "webhook gateway community deletion committed",
+            "community_host": host,
+            "signer_pubkey": job.public_key(),
+            "proof_event_id": proof["id"],
+            "integrations": 1, "applied_operations": 1,
+            "integration_secrets": 0, "agent_bindings": 0,
+            "deliveries": 0, "messages": 0, "message_groups": 0
+        })
+    );
+    assert_eq!(events[1]["operation_id"], json!(operation));
+    assert_eq!(events[1]["integrations"], 0);
+    assert_eq!(events[1]["applied_operations"], 0);
     assert!(store
         .applied_operation(create.operation_id)
         .await

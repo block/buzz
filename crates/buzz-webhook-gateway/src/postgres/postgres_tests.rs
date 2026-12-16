@@ -260,8 +260,22 @@ async fn community_deletion_purges_only_the_target_and_allows_reregistration() {
         () = wait_for_blocked_writer(store.pool(), holder) => {}
     }
     tx.commit().await.unwrap();
-    deletion.await.unwrap();
-    store.delete_community(&target).await.unwrap();
+    assert_eq!(
+        deletion.await.unwrap(),
+        CommunityDeletionCounts {
+            integrations: 2,
+            integration_secrets: 2,
+            agent_bindings: 2,
+            applied_operations: 3,
+            deliveries: 6,
+            messages: 3,
+            message_groups: 3,
+        }
+    );
+    assert_eq!(
+        store.delete_community(&target).await.unwrap(),
+        CommunityDeletionCounts::default()
+    );
     assert_eq!(
         store.insert_delivery(deliveries[0].clone()).await.unwrap(),
         InsertOutcome::MissingIntegration

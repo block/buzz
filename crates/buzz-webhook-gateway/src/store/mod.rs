@@ -469,6 +469,25 @@ pub struct OwnedIntegration {
     pub config: IntegrationConfig,
 }
 
+/// Rows removed by a committed community deletion, including retained history.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CommunityDeletionCounts {
+    /// Active or disabled integration records.
+    pub integrations: u64,
+    /// All secret versions, including rotated secrets.
+    pub integration_secrets: u64,
+    /// Agent ownership bindings.
+    pub agent_bindings: u64,
+    /// Journal entries for current and previously removed integrations.
+    pub applied_operations: u64,
+    /// Webhook deliveries in all states.
+    pub deliveries: u64,
+    /// Outbox messages in all states.
+    pub messages: u64,
+    /// Distinct message groups removed.
+    pub message_groups: u64,
+}
+
 /// Integrations, secrets, idempotent operations and stored deliveries. The
 /// message outbox half lives in [`OutboxStore`].
 #[async_trait]
@@ -498,7 +517,7 @@ pub trait Store: OutboxStore + Send + Sync {
         limit: usize,
     ) -> Result<Vec<OwnedIntegration>, StoreError>;
     /// Delete all gateway records attributable to this host. Succeeds if no records match.
-    async fn delete_community(&self, host: &str) -> Result<(), StoreError>;
+    async fn delete_community(&self, host: &str) -> Result<CommunityDeletionCounts, StoreError>;
     /// Remove an individually owned configuration and its secrets. A matching
     /// previous deletion also succeeds so the caller can retry safely.
     async fn delete_owned_integration(

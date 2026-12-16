@@ -67,8 +67,24 @@ async fn delete(
         Ok(false) => return Reject::ProofReused.into_response(),
         Err(e) => return store_error(e),
     }
-    match state.store.delete_community(host).await {
-        Ok(()) => Json(serde_json::json!({"deleted": true})).into_response(),
-        Err(e) => store_error(e),
-    }
+    let counts = match state.store.delete_community(host).await {
+        Ok(counts) => counts,
+        Err(e) => return store_error(e),
+    };
+    tracing::info!(
+        target: "buzz_webhook_gateway::audit",
+        community_host = %host,
+        signer_pubkey = %proof.pubkey,
+        proof_event_id = %proof.id,
+        operation_id = request.operation_id.map(tracing::field::display),
+        integrations = counts.integrations,
+        integration_secrets = counts.integration_secrets,
+        agent_bindings = counts.agent_bindings,
+        applied_operations = counts.applied_operations,
+        deliveries = counts.deliveries,
+        messages = counts.messages,
+        message_groups = counts.message_groups,
+        "webhook gateway community deletion committed"
+    );
+    Json(serde_json::json!({"deleted": true})).into_response()
 }
