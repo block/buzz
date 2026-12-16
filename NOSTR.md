@@ -423,7 +423,9 @@ relay always keeps three rules for it:
   published. The authority should keep the group people-only, but its list
   is the one that counts, so nothing enforces that.
 
-Anyone can create a group and becomes its owner. A group takes only the
+Anyone can create a group and becomes its owner, except a group created
+with a membership authority (NIP-MA), which has no members until the
+authority publishes its first list. A group takes only the
 kinds that manage it: kind:5, 9000, 9001, 9002, 9005, 9007, 9008, 9021
 and 9022, each with empty content. A kind:9021 join follows the channel
 rules. With `admin_adds` on, the relay refuses every join, a member's
