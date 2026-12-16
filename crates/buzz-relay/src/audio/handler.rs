@@ -124,15 +124,27 @@ pub async fn ws_audio_handler(
         }
     };
 
+    // A verified virtual-issuer event owes one terminal admission; every
+    // refusal from here on drops the trace, which records it.
+    let raw_host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let trace = |assertion: Option<&VerifiedAssertion>| {
+        crate::conformance::nip_fi::upgrade_trace(
+            &state,
+            buzz_conformance::nip_fi::FiTransport::Audio,
+            raw_host,
+            assertion,
+        )
+    };
+    let mut nip_fi_trace = trace(nip_fi_assertion.as_ref());
+
     // Row zero: bind this huddle-audio connection to its community from the
     // request host BEFORE the WebSocket upgrade, identical to the main relay
     // door. An unmapped host or lookup failure fails closed with a generic 404
     // — never a default tenant — so an unauthenticated caller cannot probe
     // which communities exist on this deployment.
-    let raw_host = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
     let (tenant, bound_mode) = match crate::nip_fi_policy::bind_for_upgrade(&state, raw_host).await
     {
         Ok(binding) => binding,
@@ -157,7 +169,8 @@ pub async fn ws_audio_handler(
                     shadow_assertion,
                     nip_fi_deadline,
                     shadow_line,
-                ) = assertions
+                ) = assertions;
+                nip_fi_trace = trace(nip_fi_assertion.as_ref());
             }
             Err(response) => return (*response).into_response(),
         }
@@ -229,6 +242,7 @@ pub async fn ws_audio_handler(
             shadow_line,
             connection_time,
             client_ip,
+            nip_fi_trace,
         )
     })
 }
@@ -280,6 +294,7 @@ pub(crate) async fn handle_audio_connection(
     shadow_line: Option<crate::nip_fi_shadow::PendingLine>,
     connection_time: chrono::DateTime<chrono::Utc>,
     client_ip: Option<std::net::IpAddr>,
+    nip_fi_trace: Option<crate::conformance::nip_fi::AdmitTrace>,
 ) {
     let cancel = CancellationToken::new();
 
@@ -308,11 +323,14 @@ pub(crate) async fn handle_audio_connection(
         tokio::sync::mpsc::channel::<axum::extract::ws::Message>(1);
     let control = CommunityConnectionControl::new(cancel).with_client_ip(client_ip);
     if let Some(assertion) = &nip_fi_assertion {
-        control.attach_nip_fi_enforce(crate::nip_fi_shadow::EnforceSession::new(
-            "audio",
-            crate::nip_fi_shadow::enforce_label(&state, tenant.host()),
-            assertion.asserted_key(),
-        ));
+        control.attach_nip_fi_enforce(
+            crate::nip_fi_shadow::EnforceSession::new(
+                "audio",
+                crate::nip_fi_shadow::enforce_label(&state, tenant.host()),
+                assertion.asserted_key(),
+            )
+            .traced(nip_fi_trace),
+        );
     }
     control.attach_nip_fi_shadow(nip_fi_shadow);
     // Its first verified AUTH writes it; else the read loop's end does.
@@ -6936,6 +6954,7 @@ mod tests {
                                     None,
                                     conn_time,
                                     None,
+                                    None,
                                 )
                                 .await
                             })
@@ -12509,6 +12528,7 @@ mod tests {
                                     line,
                                     Utc::now(),
                                     None,
+                                    None,
                                 )
                                 .await;
                                 ended.notify_one();
@@ -12790,6 +12810,7 @@ mod tests {
                                     None,
                                     None,
                                     Utc::now(),
+                                    None,
                                     None,
                                 )
                             })
@@ -17864,6 +17885,7 @@ mod tests {
                                 None,
                                 None,
                                 chrono::Utc::now(),
+                                None,
                                 None,
                             )
                         })

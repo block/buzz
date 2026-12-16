@@ -1615,7 +1615,7 @@ pub(crate) mod tests {
                 Scope::Home(self.community)
             }
 
-            fn host(&self) -> &str {
+            pub(crate) fn host(&self) -> &str {
                 self.audience.trim_start_matches("https://")
             }
 
@@ -1633,7 +1633,7 @@ pub(crate) mod tests {
                 let id = self
                     .edits
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let (_, outcome) = self
+                let (role, outcome) = self
                     .state
                     .db
                     .mutate_nip_fi_allowlist(
@@ -1646,16 +1646,35 @@ pub(crate) mod tests {
                     )
                     .await
                     .expect("allowlist edit");
+                crate::conformance::nip_fi::edit(
+                    &*self.state.fi_tracer,
+                    &self.audience,
+                    &key.public_key(),
+                    &[id; 32],
+                    add,
+                    role,
+                    &outcome,
+                );
                 assert!(matches!(outcome, Applied { .. }), "edit must apply");
             }
 
-            /// The assertion `signer` presents, verified against the grants
-            /// stored now: self evidence, or delegated from `owner`.
-            pub(crate) async fn assertion(
-                &self,
-                signer: &Keys,
-                owner: Option<&Keys>,
-            ) -> VerifiedAssertion {
+            /// Record this community's decisions from here on, starting
+            /// with its enabled switch, as the operator route records it.
+            pub(crate) fn trace(
+                &mut self,
+            ) -> std::sync::Arc<crate::conformance::nip_fi::VecFiTracer> {
+                let tracer =
+                    std::sync::Arc::new(crate::conformance::nip_fi::VecFiTracer::default());
+                std::sync::Arc::get_mut(&mut self.state)
+                    .expect("exclusive state")
+                    .fi_tracer = tracer.clone();
+                crate::conformance::nip_fi::switch(&*tracer, self.host(), true, true);
+                tracer
+            }
+
+            /// The headers carrying `signer`'s assertion: self evidence, or
+            /// delegated from `owner`.
+            pub(crate) fn carrier(&self, signer: &Keys, owner: Option<&Keys>) -> HeaderMap {
                 let now = chrono::Utc::now().timestamp() as u64;
                 let event = match owner {
                     None => buzz_auth::build_self_virtual_assertion_event(
@@ -1682,8 +1701,22 @@ pub(crate) mod tests {
                         .parse()
                         .unwrap(),
                 );
-                evaluate_attached_assertion(&headers, &self.resolved().await, None)
-                    .expect("listed signer verifies")
+                headers
+            }
+
+            /// The assertion `signer` presents, verified against the grants
+            /// stored now: self evidence, or delegated from `owner`.
+            pub(crate) async fn assertion(
+                &self,
+                signer: &Keys,
+                owner: Option<&Keys>,
+            ) -> VerifiedAssertion {
+                evaluate_attached_assertion(
+                    &self.carrier(signer, owner),
+                    &self.resolved().await,
+                    None,
+                )
+                .expect("listed signer verifies")
             }
 
             /// The community as resolution sees it now.

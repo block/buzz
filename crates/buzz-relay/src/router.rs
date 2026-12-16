@@ -967,6 +967,18 @@ async fn nip11_or_ws_handler(
         }
     };
 
+    // A verified virtual-issuer event owes one terminal admission; every
+    // refusal from here on drops the trace, which records it.
+    let trace = |assertion: Option<&buzz_auth::VerifiedAssertion>| {
+        crate::conformance::nip_fi::upgrade_trace(
+            &state,
+            buzz_conformance::nip_fi::FiTransport::Ws,
+            raw_host,
+            assertion,
+        )
+    };
+    let mut nip_fi_trace = trace(nip_fi_assertion.as_ref());
+
     // S4 deny-map early-bounce check: runs after assertion validation, before bind_community.
     //
     // This is an OPTIMIZATION (early HTTP bounce), not the correctness mechanism.
@@ -1039,7 +1051,8 @@ async fn nip11_or_ws_handler(
                     shadow_assertion,
                     nip_fi_deadline,
                     shadow_line,
-                ) = assertions
+                ) = assertions;
+                nip_fi_trace = trace(nip_fi_assertion.as_ref());
             }
             Err(response) => return (*response).into_response(),
         }
@@ -1087,6 +1100,7 @@ async fn nip11_or_ws_handler(
                     .into_assertions()
                 {
                     Ok((assertion, shadow, _deadline, line)) => {
+                        nip_fi_trace = trace(assertion.as_ref());
                         (assertion, shadow.map(|(a, c)| (a, c.shadow_label())), line)
                     }
                     Err(resp) => return (*resp).into_response(),
@@ -1130,6 +1144,7 @@ async fn nip11_or_ws_handler(
                         shadow,
                         shadow_line,
                         connection_time,
+                        nip_fi_trace,
                     )
                 })
                 .into_response()
@@ -3179,6 +3194,9 @@ mod tests {
 
     #[path = "members_only_postgres_tests.rs"]
     mod members_only;
+
+    #[path = "nip_fi_admission_trace_postgres_tests.rs"]
+    mod nip_fi_admission_trace;
 
     // ── F6: document fallback (postgres-only) ───────────────────────────────────
     //

@@ -62,6 +62,7 @@ use nostr::PublicKey;
 use std::fmt;
 
 use crate::access::{AccessSlot, AuthMethod, AuthResult};
+use crate::conformance::nip_fi::AdmitTrace;
 use crate::nip_fi_core::ResolvedCommunity;
 use crate::nip_fi_core::{
     asserted_key_matches, assertion_denied, evaluate_attached_assertion, http_denial, Communities,
@@ -543,7 +544,7 @@ where
     let community = resolve_for_admission(communities, headers).await;
     // Every denial names the verified NIP-98 key, as shadow's does. The
     // block ends the `Cell` borrow before the virtual issuer's awaits.
-    let (proof, assertion, now_mono) = {
+    let (proof, assertion, now_mono, trace) = {
         let signed = std::cell::Cell::new(None);
         let extract_nip98 = || {
             let proof = extract_nip98();
@@ -554,12 +555,15 @@ where
             let label = crate::nip_fi_shadow::label(&community);
             crate::nip_fi_shadow::record_denial("http", label, deny.by(signed.get()));
         };
-        let (proof, assertion, now_mono) = evaluate_enforce_steps(
+        // Verifier success owes one terminal admission: the trace records
+        // the allow below, or the denial when dropped on any other exit.
+        let (proof, assertion, now_mono, trace) = evaluate_enforce_steps(
             headers,
             community.as_ref(),
             verifier,
             deny_map,
             extract_nip98,
+            |assertion| virtual_trace(owner_state, &community, assertion),
         )
         .map_err(
             |EnforceDenial {
@@ -605,12 +609,18 @@ where
                 http_denial(class)
             })?;
         }
-        (proof, assertion, now_mono)
+        (proof, assertion, now_mono, trace)
     };
 
     // The virtual issuer's last checks: agent-key exclusivity and a grant
     // still current in shared storage. A denial is terminal, like any above.
     let label = crate::nip_fi_shadow::label(&community);
+    #[cfg(test)]
+    if let Ok(Ok(Some(virtual_community))) =
+        community.as_ref().map(ResolvedCommunity::virtual_issuer)
+    {
+        crate::nip_fi_test_hooks::after_virtual_verify(virtual_community.community).await;
+    }
     if let Some(class) = virtual_http_denial(owner_state, &community, &assertion, &proof).await {
         let deny = WouldDeny::new(Stage::Owner, class, "virtual_grant");
         crate::nip_fi_shadow::record_denial("http", label, deny.by(Some(proof.pubkey)));
@@ -622,6 +632,9 @@ where
         return Err(http_denial(class));
     }
 
+    if let Some(trace) = trace {
+        trace.admit();
+    }
     // Step 8: admit. An agent token's admission ends at its owner step, so
     // its verdict is recorded when the request ends.
     if assertion.owner().is_none() || !defer_agent_verdict(&label, proof.pubkey) {
@@ -636,6 +649,25 @@ where
         extra: proof.extra,
         signed: proof.signed,
     })
+}
+
+/// The replay trace of a verified virtual-issuer request, in the community
+/// its Host bound to.
+fn virtual_trace(
+    state: Option<&crate::state::AppState>,
+    community: &Resolution,
+    assertion: &VerifiedAssertion,
+) -> Option<AdmitTrace> {
+    let Ok(Ok(Some(virtual_community))) = community.as_ref().map(ResolvedCommunity::virtual_issuer)
+    else {
+        return None;
+    };
+    AdmitTrace::verified(
+        &state?.fi_tracer,
+        buzz_conformance::nip_fi::FiTransport::Http,
+        &virtual_community.audience,
+        assertion,
+    )
 }
 
 /// [`crate::nip_fi_core::virtual_admission_denial`] for an HTTP request: the
@@ -686,22 +718,24 @@ async fn observe_shadow_verdict<D: HttpDenyMap>(
     owner_state: Option<&crate::state::AppState>,
 ) {
     let community = resolve_for_admission(communities, headers).await;
-    let mut verdict =
-        evaluate_enforce_steps(headers, community.as_ref(), verifier, deny_map, || {
-            signed.map(|key| Nip98Proof::new(key, ())).ok_or(())
-        })
-        .map_err(|d| d.deny)
-        .and_then(|(proof, assertion, _)| match &community {
-            // Enforce's final re-check, after the handler's awaits.
-            Ok(community) => community
-                .deadline()
-                .check()
-                .map(|()| (proof.pubkey, assertion.owner()))
-                .map_err(|class| {
-                    WouldDeny::new(Stage::Deadline, class, crate::nip_fi_shadow::STALE)
-                }),
-            Err(_) => Ok((proof.pubkey, assertion.owner())),
-        });
+    let mut verdict = evaluate_enforce_steps(
+        headers,
+        community.as_ref(),
+        verifier,
+        deny_map,
+        || signed.map(|key| Nip98Proof::new(key, ())).ok_or(()),
+        |_| None,
+    )
+    .map_err(|d| d.deny)
+    .and_then(|(proof, assertion, ..)| match &community {
+        // Enforce's final re-check, after the handler's awaits.
+        Ok(community) => community
+            .deadline()
+            .check()
+            .map(|()| (proof.pubkey, assertion.owner()))
+            .map_err(|class| WouldDeny::new(Stage::Deadline, class, crate::nip_fi_shadow::STALE)),
+        Err(_) => Ok((proof.pubkey, assertion.owner())),
+    });
     // Every step names the verified proof key, if any, including community
     // and cardinality, which enforce decides before reaching it.
     verdict = verdict.map_err(|deny| deny.by(signed));
@@ -775,13 +809,24 @@ impl EnforceDenial {
 
 /// Enforce admission steps 1–7 in normative order. Pure: no access-log side
 /// effects, so shadow observation can share it. Only the enforcing caller logs.
+/// `verified` starts the replay trace the moment the verifier accepts the
+/// assertion; it is returned on success and records any later refusal.
 fn evaluate_enforce_steps<D, X, E, F>(
     headers: &HeaderMap,
     community: Result<&ResolvedCommunity, &DenialClass>,
     verifier: Option<&dyn VerifyAssertion>,
     deny_map: &D,
     extract_nip98: F,
-) -> Result<(Nip98Proof<X>, VerifiedAssertion, std::time::Instant), EnforceDenial>
+    verified: impl FnOnce(&VerifiedAssertion) -> Option<AdmitTrace>,
+) -> Result<
+    (
+        Nip98Proof<X>,
+        VerifiedAssertion,
+        std::time::Instant,
+        Option<AdmitTrace>,
+    ),
+    EnforceDenial,
+>
 where
     D: HttpDenyMap,
     F: FnOnce() -> Result<Nip98Proof<X>, E>,
@@ -858,12 +903,16 @@ where
                 Some(rejection.auth_result()),
             )
         })?;
+    let mut trace = verified(&assertion);
 
     // Step 6: key pairing — assertion.asserted_key MUST equal proven NIP-98 key.
     // A claimless assertion (no nostr_pubkey) is also a denial; key mismatch
     // is a private-state denial (403).  [FI-INV-05] [FI-TRACE-DENIAL-ORACLE]
     let denied = |deny, reason| EnforceDenial::new(deny, key, Some(AuthResult::Denied(reason)));
     if !asserted_key_matches(&assertion, proof.pubkey) {
+        if let Some(trace) = &mut trace {
+            trace.mispaired();
+        }
         let reason = if assertion.asserted_key().is_some() {
             "key_mismatch"
         } else {
@@ -890,7 +939,7 @@ where
         return Err(denied(refusal, reason));
     }
 
-    Ok((proof, assertion, admitted_at_mono))
+    Ok((proof, assertion, admitted_at_mono, trace))
 }
 
 // ── State-convenience wrapper ─────────────────────────────────────────────────
@@ -2205,6 +2254,151 @@ mod tests {
                 assert_eq!(records, [expected], "{case:?}");
             }
         }
+        /// HTTP admission replays: verifier success opens a session that ends
+        /// in exactly one admission, and a grant removed after verification
+        /// but before the shared-storage recheck ends it in a denial.
+        /// Mutations: a recheck that ignores storage (`virtual_http_denial`
+        /// returning `None`) admits the removed key, which replay rejects;
+        /// dropping the allow's record or the drop guard leaves a session
+        /// pending; recording no verification loses the session.
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn http_admission_replays_and_rechecks_the_grant_after_verification() {
+            use crate::nip_fi_core::tests::postgres_tests::Fixture;
+            use buzz_conformance::nip_fi::{
+                check_fi_trace, Expect, FiAction, FiEvidence, FiStep,
+                FiTransport::Http,
+                FiVerdict::{Allow, Deny},
+            };
+            let mut f = Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .expect("connect test database"),
+            )
+            .await;
+            let tracer = f.trace();
+            let (client, agent, owner, other) = (
+                nostr::Keys::generate(),
+                nostr::Keys::generate(),
+                nostr::Keys::generate(),
+                nostr::Keys::generate(),
+            );
+            for key in [&client, &owner] {
+                f.edit(key, true).await;
+            }
+            async fn admit(
+                f: &Fixture,
+                signer: &nostr::Keys,
+                owner: Option<&nostr::Keys>,
+                proven: &nostr::Keys,
+            ) -> Result<(), StatusCode> {
+                let (headers, proven) = (f.carrier(signer, owner), proven.public_key());
+                let slot = AccessSlot::default();
+                let admission = admit_nip_fi_http(
+                    &slot,
+                    &headers,
+                    || Ok(Nip98Proof::new(proven, ())),
+                    Communities::Relay(&f.state),
+                    None,
+                    NipFiMode::Enforce,
+                    &NoDenyMapConfigured,
+                    Some(&f.state),
+                );
+                with_resolved_community(Ok(f.resolved().await), admission)
+                    .await
+                    .map(drop)
+                    .map_err(|response| response.status())
+            }
+            assert_eq!(
+                admit(&f, &client, None, &client).await,
+                Ok(()),
+                "listed self"
+            );
+            assert_eq!(
+                admit(&f, &agent, Some(&owner), &agent).await,
+                Ok(()),
+                "listed owner"
+            );
+            assert_eq!(
+                admit(&f, &client, None, &other).await,
+                Err(StatusCode::FORBIDDEN),
+                "another key's proof"
+            );
+
+            // The grant goes between verification and the recheck.
+            let (arrived, release) =
+                crate::nip_fi_test_hooks::virtual_verify_hook::arm(f.community);
+            let (refused, ()) = tokio::join!(admit(&f, &client, None, &client), async {
+                arrived.await.expect("verified before the recheck");
+                f.edit(&client, false).await;
+                release.notify_one();
+            });
+            assert_eq!(refused, Err(StatusCode::FORBIDDEN), "removed after verify");
+
+            let jsonl: String = tracer
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|step| serde_json::to_string(step).expect("serialize FI step") + "\n")
+                .collect();
+            println!("\n{jsonl}");
+            let trace: Vec<FiStep> = jsonl
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("decode FI step"))
+                .collect();
+            let community = format!("https://{}", f.host());
+            let verified = Expect {
+                kind: "verified",
+                verdict: None,
+                community: Some(buzz_conformance::OpaqueId(community.clone())),
+                transport: Some(Http),
+            };
+            let admits = |verdict| Expect::at("admit", verdict, &community).on(Http);
+            let mut required = vec![verified; 4];
+            required.extend([admits(Allow), admits(Allow), admits(Deny), admits(Deny)]);
+            check_fi_trace(&trace, &required).expect("HTTP admission trace replays");
+
+            // Each verification is answered once, in order; the mismatched
+            // proof is invalid evidence; the removal lands inside the last
+            // session.
+            let shape: Vec<_> = trace
+                .iter()
+                .map(|step| match &step.action {
+                    FiAction::Admit {
+                        verdict, evidence, ..
+                    } => format!("admit/{verdict:?}/{evidence:?}"),
+                    action => action.kind().to_owned(),
+                })
+                .collect();
+            let valid = |v: &str| format!("admit/{v}/{:?}", FiEvidence::Valid);
+            assert_eq!(
+                shape,
+                [
+                    "enable".to_owned(),
+                    "grant".into(),
+                    "grant".into(),
+                    "verified".into(),
+                    valid("Allow"),
+                    "verified".into(),
+                    valid("Allow"),
+                    "verified".into(),
+                    format!("admit/Deny/{:?}", FiEvidence::Invalid),
+                    "verified".into(),
+                    "remove".into(),
+                    valid("Deny"),
+                ]
+            );
+
+            // Verifier success alone is not an admission.
+            let err = check_fi_trace(&trace[..trace.len() - 1], &[])
+                .expect_err("a verified session without an admission");
+            assert!(
+                format!("{err:?}").contains("never reached a terminal admission"),
+                "{err:?}"
+            );
+        }
+
         /// A database handle on which only `users` reads fail: its
         /// `search_path` puts a schema first whose `users` is a view that
         /// errors when read, so grant and community reads resolve to
