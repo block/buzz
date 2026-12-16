@@ -19,12 +19,12 @@
 //!   placeholder with a format spec, such as `{:?}`, is dynamic);
 //! - a bare name that is a `let` of the function (not `mut`, bound once in
 //!   the function: a name bound twice, in any pattern, is never read), or the
-//!   one `const` or `static` of that name in the same module (the file, and
-//!   the inline `mod` the expression is in). `crate::a::NAME` names the one
-//!   item of that name in module `a`. `Self::X`, `T::X`, `<T as Tr>::X`,
-//!   `super::` paths, names the module imports with `use`, items of a nested
-//!   or enclosing module reached by a bare name, a const declared in another
-//!   function's body, associated consts and any name with two items are
+//!   one `const` or `static` of that name in the same file, unless the module
+//!   the expression is in imports that name with `use`, has a glob `use` in a
+//!   block, or has a glob `use` and the const is not an item of that module
+//!   itself (the name may then mean the imported item). `crate::a::NAME` names the
+//!   one item of that name in module `a`. `Self::X`, `T::X`, `<T as Tr>::X`,
+//!   `super::` paths, associated consts and any name with two items are
 //!   dynamic;
 //! - a call of a crate-local `macro_rules!` macro, when no earlier arm can
 //!   match (an arm with a repetition or a fragment the lint cannot check is
@@ -66,6 +66,10 @@ const MAX_DEPTH: usize = 16;
 /// The most tokens one macro expansion may produce.
 const MAX_TOKENS: usize = 20_000;
 
+/// The import name of a glob `use` inside a block, which shadows the items of
+/// the module for the whole block.
+pub const BLOCK_GLOB: &str = "*block";
+
 /// What a first walk of the crate learns, so a second one can expand names
 /// and macros that are declared after (or in another module than) their use.
 #[derive(Default, Clone)]
@@ -75,8 +79,8 @@ pub struct Globals {
     /// Names the lint does not follow: `static mut` items and `use … as`
     /// renames.
     pub(crate) opaque: HashSet<String>,
-    /// Names a module brings in with `use`, as `(file, module, name)`: a bare
-    /// name there may be that import, not an item of the same name.
+    /// Names a module brings in with `use`, as `(file, module, name)`; a
+    /// glob is the name `*`, or [`BLOCK_GLOB`] inside a block.
     pub(crate) imports: HashSet<(PathBuf, Vec<String>, String)>,
     /// Macros whose body names SQL text (see [`Globals::finish`]).
     sqlish: HashSet<String>,
@@ -87,10 +91,8 @@ pub struct ConstDef {
     pub file: PathBuf,
     /// The modules the item sits in, from the crate root.
     pub module: Vec<String>,
-    /// `None` for an item of the module. For one declared inside a block,
-    /// the id of the function whose body holds it (`usize::MAX` outside any
-    /// function): only that function may mean it by a bare name.
-    pub owner: Option<usize>,
+    /// Declared inside a block (a function body), not an item of the module.
+    pub local: bool,
     pub expr: Expr,
 }
 
@@ -298,11 +300,10 @@ fn merge(texts: &mut Vec<(Span, String)>, more: Vec<(Span, String)>) -> Option<(
 /// Evaluates expressions to the texts they can be.
 pub struct Texts<'a> {
     pub globals: &'a Globals,
-    /// The file the expression is in: `include_str!` resolves to its
-    /// directory.
+    /// The file the expression is in: bare names resolve to its items, and
+    /// `include_str!` to its directory.
     pub file: &'a Path,
-    /// The module the expression is in, from the crate root: bare names
-    /// resolve to the items of this module of `file` only.
+    /// The module of `file` the expression is in, from the crate root.
     pub module: &'a [String],
     /// The function the expression is in, for its `let` bindings; `None`
     /// for an item such as a `const`, and inside a macro expansion (a
@@ -379,7 +380,7 @@ impl Texts<'_> {
     }
 
     /// A path: a bare name (a binding of the function, else the one item of
-    /// that name in this module, when the module does not import the name) or a `crate::module::NAME` path. `Self::X`,
+    /// that name in this file) or a `crate::module::NAME` path. `Self::X`,
     /// `T::X`, `<T as Tr>::X`, `super::X` and imported names are not
     /// followed: they may name an item other than one that looks the same.
     fn path(&self, path: &syn::ExprPath, at: Span, depth: usize) -> Option<Vec<(Span, String)>> {
@@ -418,11 +419,8 @@ impl Texts<'_> {
         }
     }
 
-    /// The text of the one `const` or `static` named `name`, in this module
-    /// of this file (`module` is `None`) or in `module`. A bare name that the
-    /// module imports, or that only a nested or enclosing module defines, is
-    /// not resolved: Rust may mean another item than the one that looks the
-    /// same.
+    /// The text of the one `const` or `static` named `name`, in this file
+    /// (`module` is `None`) or in `module`.
     fn constant(
         &self,
         name: &str,
@@ -433,34 +431,35 @@ impl Texts<'_> {
         if self.globals.opaque.contains(name) {
             return None;
         }
-        if module.is_none()
-            && self.globals.imports.contains(&(
+        // A bare name may mean an item the module imports, not the one const
+        // of that name in the file.
+        let imported = |name: &str| {
+            self.globals.imports.contains(&(
                 self.file.to_path_buf(),
                 self.module.to_vec(),
                 name.to_owned(),
             ))
-        {
+        };
+        if module.is_none() && (imported(name) || imported(BLOCK_GLOB)) {
             return None;
         }
-        // A const declared in a function body is seen only there. Another
-        // function of the module that means a module or glob-imported item
-        // of that name must not be given it. A same-named item of the module
-        // beside it makes two candidates: dynamic.
-        let current = self.function.or(self.caller).map(|function| function.id);
         let mut found = self
             .globals
             .consts
             .get(name)?
             .iter()
             .filter(|def| match module {
-                Some(module) => def.module == module && def.owner.is_none(),
-                None => {
-                    def.file == self.file
-                        && def.module == self.module
-                        && def.owner.is_none_or(|owner| Some(owner) == current)
-                }
+                Some(module) => def.module == module,
+                None => def.file == self.file,
             });
         let def = found.next().filter(|_| found.next().is_none())?;
+        // A glob `use` in the module never shadows an item the module
+        // declares itself, so the exception is the one item of this module.
+        // A block-local const, or an item of another module, may not be what
+        // the glob brings in under that name.
+        if module.is_none() && imported("*") && (def.local || def.module != self.module) {
+            return None;
+        }
         let item = Texts {
             globals: self.globals,
             file: &def.file,
