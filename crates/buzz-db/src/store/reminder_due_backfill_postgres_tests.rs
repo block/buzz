@@ -203,14 +203,14 @@ async fn drop_items(pool: &PgPool, community: CommunityId) {
         .expect("drop items");
 }
 
-/// One queued item: `(channel_id, dedup_key, state, seconds until due, attempts
-/// allowed, payload)`.
+/// One queued item: `(channel_id, dedup_key, state, seconds until due (0 for a
+/// finished item), attempts allowed, payload)`.
 type Item = (Uuid, String, String, f64, i32, serde_json::Value);
 
 async fn items(pool: &PgPool, community: CommunityId) -> Vec<Item> {
     sqlx::query_as(
         "SELECT channel_id, dedup_key, state, \
-                EXTRACT(EPOCH FROM (next_attempt_at - now()))::float8, max_attempts, payload \
+                COALESCE(EXTRACT(EPOCH FROM (next_attempt_at - now())), 0)::float8, max_attempts, payload \
          FROM outbox WHERE community_id = $1 AND kind = $2 ORDER BY dedup_key",
     )
     .bind(community.as_uuid())
