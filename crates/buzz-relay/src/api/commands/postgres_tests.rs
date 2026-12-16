@@ -27,6 +27,8 @@ const ORIGIN: &str = "operator-ingress.example";
 const ADMIN: &str = "admin.example";
 const BACKFILL: &str = "test.commands.direct";
 const BACKFILL_COMMAND: [&str; 2] = ["test.commands.mode1", "test.commands.mode2"];
+/// A backfill whose bound capture never finishes.
+const BACKFILL_SLOW: &str = "test.commands.slow";
 
 struct Fresh;
 
@@ -84,6 +86,42 @@ impl Backfill for Three {
     }
 }
 
+/// [`Three`] whose bound capture never finishes, so a start times out.
+struct Slow(Three);
+
+impl Backfill for Slow {
+    type Position = i64;
+    fn id(&self) -> &BackfillId {
+        self.0.id()
+    }
+    fn description(&self) -> &str {
+        "never captures"
+    }
+    fn batch_limit(&self) -> NonZeroU32 {
+        self.0.batch_limit()
+    }
+    fn capture_bound<'a>(
+        &'a self,
+        _tx: &'a mut BackfillTx,
+    ) -> BoxFuture<'a, StepResult<Option<i64>>> {
+        Box::pin(std::future::pending())
+    }
+    fn run_batch<'a>(
+        &'a self,
+        tx: &'a mut BackfillTx,
+        batch: Batch<'a, i64>,
+    ) -> BoxFuture<'a, StepResult<BatchProgress<i64>>> {
+        self.0.run_batch(tx, batch)
+    }
+    fn validate<'a>(
+        &'a self,
+        tx: &'a mut BackfillTx,
+        bound: Option<&'a i64>,
+    ) -> BoxFuture<'a, StepResult<Validation>> {
+        self.0.validate(tx, bound)
+    }
+}
+
 /// A relay whose only config operator is `config_key`, with the admin host
 /// and operator origin both enabled.
 async fn relay(prefix: &str, config_key: &Keys) -> (Arc<AppState>, ScratchDatabase) {
@@ -105,7 +143,8 @@ async fn relay(prefix: &str, config_key: &Keys) -> (Arc<AppState>, ScratchDataba
     let pool = sqlx::PgPool::connect(&url).await.expect("scratch pool");
     let mut state = (*crate::state::tests::build_test_state(config, pool).await).clone();
     state.nip98_replay = Arc::new(Fresh);
-    let ids: Vec<BackfillId> = std::iter::once(BACKFILL)
+    let ids: Vec<BackfillId> = [BACKFILL, BACKFILL_SLOW]
+        .into_iter()
         .chain(BACKFILL_COMMAND)
         .map(|id| BackfillId::new(id.to_owned()).unwrap())
         .collect();
@@ -120,7 +159,11 @@ async fn relay(prefix: &str, config_key: &Keys) -> (Arc<AppState>, ScratchDataba
     let registrations = ids
         .into_iter()
         .map(|id| Registration {
-            definition: Arc::new(Three(id)),
+            definition: if id.as_str() == BACKFILL_SLOW {
+                Arc::new(Slow(Three(id)))
+            } else {
+                Arc::new(Three(id))
+            },
             automatic: false,
         })
         .collect();
@@ -1054,4 +1097,41 @@ async fn service_operator_makes_only_its_role_calls() {
     )
     .await;
     assert_eq!(put.0, StatusCode::FORBIDDEN, "{}", put.1);
+}
+
+/// A `backfill_start` command whose capture times out executes with a
+/// failed receipt and counts the attempt, as a direct start does, in both
+/// modes (mode 2 resumes the approval it lost with the capture).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_timed_out_backfill_start_command_executes_with_its_failure_counted() {
+    let a = Keys::generate();
+    let (state, _scratch) = relay("cmd_backfill_timeout", &a).await;
+    let (b, _c) = operators(&state).await;
+    let id = BackfillId::new(BACKFILL_SLOW.to_owned()).unwrap();
+    for (mode, attempts) in [(1, 1), (2, 2)] {
+        set_signer_mode(&state, mode).await;
+        let command = run(
+            &state,
+            mode,
+            &a,
+            &b,
+            "backfill_start",
+            json!({ "id": BACKFILL_SLOW }),
+        )
+        .await;
+        let receipt = &command["receipt"];
+        assert_eq!(receipt["outcome"], "failed", "{command}");
+        assert_eq!(receipt["requestId"], command["id"], "{command}");
+        assert!(
+            receipt["detail"].as_str().unwrap().contains("time bound"),
+            "{command}"
+        );
+        if mode == 2 {
+            assert_eq!(command["approved_by"], b.public_key().to_hex(), "{command}");
+        }
+        let row = state.db.backfill_store().get(&id).await.unwrap().unwrap();
+        assert_eq!(row.attempts, attempts, "{row:?}");
+        assert!(row.last_error.unwrap().contains("time bound"));
+    }
 }

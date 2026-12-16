@@ -26,7 +26,8 @@ use super::auth::{authorize_read, authorize_write};
 use super::error::ApiError;
 use crate::access::AccessSlot;
 use crate::state::AppState;
-use buzz_db::operator_commands::CommandCompletion;
+use buzz_db::backfill::TransactionStart;
+use buzz_db::operator_commands::{CommandCompletion, Step};
 
 /// `POST /backfills/{id}/{action}` body.
 #[derive(Deserialize)]
@@ -237,7 +238,13 @@ async fn answer(
 /// The `backfill_start` command: start the intent's backfill on the
 /// completion's transaction, audited under the command's ID for its
 /// proposer. The receipt is the body `POST /backfills/{id}/start` answers;
-/// a refusal leaves the command pending.
+/// a refusal leaves the command pending. An executed command is not a
+/// successful start: a failed capture commits a receipt with `outcome:
+/// "failed"` and its diagnostic in `detail`. A capture that times out loses the
+/// completion's transaction; the attempt is then recorded as a direct start
+/// records it (bounded retry and failure accounting, fenced to the row as
+/// read) on a resumed completion, so the command executes with that failed
+/// receipt and the backfill retries on its own schedule.
 pub(crate) async fn start_for_command(
     state: &AppState,
     completion: Box<CommandCompletion>,
@@ -262,8 +269,8 @@ pub(crate) async fn start_for_command(
     })?;
     let CommandCompletion {
         tx,
-        command,
-        signers,
+        mut command,
+        mut signers,
     } = *completion;
     let actor: [u8; 32] = command
         .proposed_by
@@ -275,10 +282,37 @@ pub(crate) async fn start_for_command(
         actor,
     };
     let store = state.db.backfill_store();
-    let (tx, outcome) = definition
-        .start_in_transaction(&store, tx, state.backfills.limits(), &request)
+    let limits = state.backfills.limits();
+    let (tx, outcome) = match definition
+        .start_in_transaction(&store, tx, limits, &request)
         .await
-        .map_err(|error| flat(unavailable(error)))?;
+        .map_err(|error| flat(unavailable(error)))?
+    {
+        TransactionStart::Settled(tx, outcome) => (tx, outcome),
+        TransactionStart::TimedOut(current) => {
+            let resumed = state
+                .db
+                .control_plane()
+                .resume_operator_command(&command)
+                .await
+                .map_err(|error| flat(unavailable(error)))?;
+            let Step::Execute(resumed) = resumed else {
+                // Another request settled the command meanwhile, or the
+                // mode changed: a retry replays or re-proposes it.
+                return Err(flat(ApiError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: "start_timed_out",
+                    message: "the backfill start timed out; retry the command".to_owned(),
+                }));
+            };
+            let resumed = *resumed;
+            (command, signers) = (resumed.command, resumed.signers);
+            store
+                .record_start_timeout_in_transaction(resumed.tx, &current, limits, &request)
+                .await
+                .map_err(|error| flat(unavailable(error)))?
+        }
+    };
     let (refusal, body) = answer(
         state,
         &id,
