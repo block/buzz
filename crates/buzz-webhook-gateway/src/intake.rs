@@ -247,11 +247,13 @@ mod tests {
     use std::sync::Arc;
     use tower::ServiceExt;
 
+    mod baseline;
+
     const HOST_NAME: &str = "acme.communities.example.org";
 
-    struct Fixture {
+    struct Fixture<S = MemoryStore> {
         public: Router,
-        store: Arc<MemoryStore>,
+        store: Arc<S>,
         id: Uuid,
     }
 
@@ -265,7 +267,23 @@ mod tests {
         public_host: Option<Arc<str>>,
         provider_hosts: std::collections::HashMap<String, String>,
     ) -> Fixture {
-        let store = Arc::new(MemoryStore::default());
+        fixture_with_store(
+            Arc::new(MemoryStore::default()),
+            provider,
+            per_minute,
+            public_host,
+            provider_hosts,
+        )
+        .await
+    }
+
+    async fn fixture_with_store<S: Store + 'static>(
+        store: Arc<S>,
+        provider: Provider,
+        per_minute: u32,
+        public_host: Option<Arc<str>>,
+        provider_hosts: std::collections::HashMap<String, String>,
+    ) -> Fixture<S> {
         let secrets =
             Arc::new(SecretKeyring::new(vec![SecretKey::new("test", &[9; 32]).unwrap()]).unwrap());
         let id = Uuid::new_v4();
@@ -306,7 +324,7 @@ mod tests {
         Fixture { public, store, id }
     }
 
-    async fn set_secret(fx: &Fixture, revision: i64, secret: &[u8], grace_secs: i64) {
+    async fn set_secret(fx: &Fixture<impl Store>, revision: i64, secret: &[u8], grace_secs: i64) {
         let keyring = SecretKeyring::new(vec![SecretKey::new("test", &[9; 32]).unwrap()]).unwrap();
         fx.store
             .apply(
@@ -333,7 +351,7 @@ mod tests {
     }
 
     async fn deliver(
-        fx: &Fixture,
+        fx: &Fixture<impl Store>,
         host: &str,
         secret: &[u8],
         delivery_id: &str,

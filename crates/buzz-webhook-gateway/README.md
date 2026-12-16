@@ -590,3 +590,26 @@ the new lock key. For Helm, scale the gateway to `replicaCount: 0`, wait for all
 gateway pods to exit, then upgrade the image and restore the replica count.
 Apply the same sequence when rolling back across this change. Admission,
 rotation, and deletion coordinate only when every replica uses the same key.
+
+## Measure a single gateway worker pair
+
+From the repository root, point this test at a **fresh, disposable PostgreSQL
+database** for each run. It applies the gateway migrations and leaves the rows
+for inspection. Drop the scratch database afterwards.
+
+```bash
+BUZZ_LOAD_DATABASE_URL=postgres://localhost/gateway_load \
+  cargo test -p buzz-webhook-gateway --lib signed_webhook_baseline -- --ignored --nocapture
+```
+
+The test sends 500 distinct HMAC-signed GitHub requests through the in-process
+HTTP router, up to 16 at once. One fan-out worker and one forwarder each claim
+up to eight rows per poll. One cached subscription matches every request. A
+test relay accepts each signed message immediately. This excludes network
+latency, subscription sync and relay processing.
+
+All requests must return 202 and all 500 messages must reach `accepted` within
+90 seconds. Intake ends at the last HTTP response. Drain measures the time from
+then until the database shows all messages accepted, sampled every 20 ms.
+Divide the queue age sum by the count for each stage to get mean seconds
+since receipt. Compare runs on the same machine and build profile.
