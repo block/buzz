@@ -1598,6 +1598,8 @@ mod postgres_tests {
             "nip_fi_disconnects",
             "outbox",
             "scheduled_sends",
+            "moderation_reports",
+            "moderation_actions",
             "agent_grant_admissions",
             "reactions",
             "backfills",
