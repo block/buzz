@@ -17,8 +17,8 @@ use uuid::Uuid;
 use crate::client::normalize_write_response;
 use crate::client::{extract_d_tag, extract_p_tags, print_create_response, BuzzClient};
 use crate::commands::channels::{
-    add_channel_members, cmd_remove_channel_member, read_member_pubkeys, relay_supports,
-    ChannelSummary,
+    add_channel_members, cmd_remove_channel_member, read_member_pubkeys, relay_extensions,
+    relay_supports, ChannelSummary,
 };
 use crate::error::CliError;
 use crate::validate::{parse_uuid, validate_hex64};
@@ -114,10 +114,21 @@ async fn require_groups_support(client: &BuzzClient) -> Result<(), CliError> {
     if relay_supports(client, GROUPS_EXTENSION).await? {
         Ok(())
     } else {
-        Err(CliError::Other(format!(
-            "this relay does not support groups (missing \"{GROUPS_EXTENSION}\" in supported_extensions)"
-        )))
+        Err(no_groups_support())
     }
+}
+
+fn no_groups_support() -> CliError {
+    CliError::Other(format!(
+        "this relay does not support groups (missing \"{GROUPS_EXTENSION}\" in supported_extensions)"
+    ))
+}
+
+/// The refusal for `what` on a relay without [`MENTIONABLE_GROUPS_EXTENSION`].
+fn no_mentionable_groups_support(what: &str) -> CliError {
+    CliError::Other(format!(
+        "this relay does not support mentionable groups (missing \"{MENTIONABLE_GROUPS_EXTENSION}\" in supported_extensions); it would ignore {what}"
+    ))
 }
 
 /// Refuse a handle or `mentionable` setting, or a group mention, on a relay
@@ -130,10 +141,28 @@ pub(crate) async fn require_mentionable_groups_support(
     if relay_supports(client, MENTIONABLE_GROUPS_EXTENSION).await? {
         Ok(())
     } else {
-        Err(CliError::Other(format!(
-            "this relay does not support mentionable groups (missing \"{MENTIONABLE_GROUPS_EXTENSION}\" in supported_extensions); it would ignore {what}"
-        )))
+        Err(no_mentionable_groups_support(what))
     }
+}
+
+/// Refuse unless the relay advertises groups and, when `flags` names
+/// mentionable settings, [`MENTIONABLE_GROUPS_EXTENSION`] too, from one
+/// NIP-11 read.
+async fn require_group_settings_support(
+    client: &BuzzClient,
+    flags: Option<&str>,
+) -> Result<(), CliError> {
+    let Some(flags) = flags else {
+        return require_groups_support(client).await;
+    };
+    let extensions = relay_extensions(client).await?;
+    if !extensions.iter().any(|e| e == GROUPS_EXTENSION) {
+        return Err(no_groups_support());
+    }
+    if !extensions.iter().any(|e| e == MENTIONABLE_GROUPS_EXTENSION) {
+        return Err(no_mentionable_groups_support(flags));
+    }
+    Ok(())
 }
 
 /// `handle` as the relay stores it: without a leading `@`, in lowercase.
@@ -231,10 +260,11 @@ pub async fn cmd_create_group(
     )
     .map_err(|e| CliError::Usage(format!("{e}")))?
     .tags(settings);
-    require_groups_support(client).await?;
-    if let Some(flags) = mentionable_flags(handle.as_deref(), mentionable.then_some(true)) {
-        require_mentionable_groups_support(client, flags).await?;
-    }
+    require_group_settings_support(
+        client,
+        mentionable_flags(handle.as_deref(), mentionable.then_some(true)),
+    )
+    .await?;
     let event = client.sign_event(builder).await?;
     let resp = client.submit_event(event).await?;
     print_create_response(&resp, "group_id", &group_id.to_string());
@@ -390,10 +420,8 @@ pub async fn cmd_update_group(
     let builder =
         buzz_sdk::build_update_group(group_id, name, description, handle.as_deref(), mentionable)
             .map_err(|e| CliError::Usage(format!("{e}")))?;
-    require_groups_support(client).await?;
-    if let Some(flags) = mentionable_flags(handle.as_deref(), mentionable) {
-        require_mentionable_groups_support(client, flags).await?;
-    }
+    require_group_settings_support(client, mentionable_flags(handle.as_deref(), mentionable))
+        .await?;
     require_group(client, group_id).await?;
     let event = client.sign_event(builder).await?;
     let resp = client.submit_event(event).await?;
@@ -408,6 +436,15 @@ pub async fn cmd_update_group(
 pub(crate) async fn resolve_mention_groups(
     client: &BuzzClient,
     handles: &[String],
+) -> Result<Vec<(String, Uuid)>, CliError> {
+    resolve_mention_groups_capped(client, handles, MAX_RESOLVED_GROUPS).await
+}
+
+/// [`resolve_mention_groups`], reading at most `cap` labeled channels.
+async fn resolve_mention_groups_capped(
+    client: &BuzzClient,
+    handles: &[String],
+    cap: u32,
 ) -> Result<Vec<(String, Uuid)>, CliError> {
     let mut wanted: Vec<String> = Vec::new();
     for handle in handles {
@@ -432,12 +469,12 @@ pub(crate) async fn resolve_mention_groups(
                 "#t": [MENTIONABLE_LABEL],
                 "consistency": "strong",
             }),
-            MAX_RESOLVED_GROUPS + 1,
+            cap + 1,
         )
         .await?;
-    if events.len() > MAX_RESOLVED_GROUPS as usize {
+    if events.len() > cap as usize {
         return Err(CliError::Other(format!(
-            "could not resolve group handles: more than {MAX_RESOLVED_GROUPS} channels carry the mentionable label"
+            "could not resolve group handles: more than {cap} channels carry the mentionable label"
         )));
     }
     let groups: Vec<GroupSummary> = events
@@ -457,7 +494,7 @@ pub(crate) async fn resolve_mention_groups(
                 [group] => group,
                 [] => {
                     return Err(CliError::NotFound(format!(
-                        "no mentionable group has the handle @{handle}; its owners or admins can turn mentioning on with `buzz groups update --mentionable true`"
+                        "no mentionable group has the handle @{handle}; its owners or admins can turn mentioning on with `buzz groups update --group <id> --mentionable true`"
                     )))
                 }
                 _ => {
@@ -686,6 +723,7 @@ mod tests {
     #[derive(Clone)]
     struct Relay {
         extensions: Arc<Vec<&'static str>>,
+        info_reads: Arc<Mutex<u32>>,
         member: Arc<String>,
         filters: Arc<Mutex<Vec<Value>>>,
         submitted: Arc<Mutex<Vec<Value>>>,
@@ -697,6 +735,7 @@ mod tests {
         let keys = Keys::generate();
         let state = Relay {
             extensions: Arc::new(extensions),
+            info_reads: Arc::default(),
             member: Arc::new(keys.public_key().to_hex()),
             filters: Arc::default(),
             submitted: Arc::default(),
@@ -705,6 +744,7 @@ mod tests {
             .route(
                 "/info",
                 get(|State(s): State<Relay>| async move {
+                    *s.info_reads.lock().unwrap() += 1;
                     json!({"supported_extensions": *s.extensions}).to_string()
                 }),
             )
@@ -1102,5 +1142,30 @@ mod tests {
         assert_eq!(tag_values(&submitted[0], "mentionable"), vec!["true"]);
         assert_eq!(tag_values(&submitted[1], "handle"), vec!["rev2"]);
         assert_eq!(tag_values(&submitted[1], "mentionable"), vec!["false"]);
+    }
+
+    /// Past the cap the lookup fails rather than report a handle missing.
+    /// Mutation: drop the cap check → RED (it would find "reviewers").
+    #[tokio::test]
+    async fn mention_groups_refuse_past_the_cap() {
+        let (client, _) = relay(vec![GROUPS_EXTENSION, MENTIONABLE_GROUPS_EXTENSION]).await;
+        let error = resolve_mention_groups_capped(&client, &["reviewers".into()], 1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CliError::Other(m) if m.contains("more than 1 channels")),
+            "{error:?}"
+        );
+    }
+
+    /// Mentionable settings read NIP-11 once. Mutation: go back to two
+    /// separate checks → RED.
+    #[tokio::test]
+    async fn settings_checks_read_the_relay_info_once() {
+        let (client, relay) = relay(vec![GROUPS_EXTENSION, MENTIONABLE_GROUPS_EXTENSION]).await;
+        cmd_update_group(&client, GROUP, None, None, Some("rev"), Some(true))
+            .await
+            .unwrap();
+        assert_eq!(*relay.info_reads.lock().unwrap(), 1);
     }
 }

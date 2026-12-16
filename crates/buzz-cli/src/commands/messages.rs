@@ -3017,6 +3017,41 @@ mod tests {
         (format!("http://{addr}"), published, requests)
     }
 
+    /// `--mention-group` reaches the send path through parsing and dispatch.
+    /// Mutation: drop `mention_groups` from the `Send` dispatch arm → RED
+    /// (the send would go out with no group check).
+    #[tokio::test]
+    async fn mention_group_flag_reaches_send_through_dispatch() {
+        use clap::Parser;
+        let authority = Keys::generate();
+        let (url, published, _) = members_relay(advertising(&authority), vec![]).await;
+        let client = BuzzClient::new(
+            url,
+            crate::credentials::Credentials::from_keys(Keys::generate()),
+        )
+        .unwrap();
+        let cli = crate::Cli::try_parse_from([
+            "buzz",
+            "messages",
+            "send",
+            "--channel",
+            SEND_TEST_CHANNEL,
+            "--content",
+            "hi",
+            "--mention-group",
+            "design",
+        ])
+        .unwrap();
+        let crate::Cmd::Messages(cmd) = cli.command else {
+            panic!("not a messages command");
+        };
+        let error = super::dispatch(cmd, &client, &crate::OutputFormat::Json)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("--mention-group"), "{error}");
+        assert!(published.lock().unwrap().is_empty());
+    }
+
     /// `--mention-group` adds a `g` tag per group and `@handle` to the text
     /// when it lacks one, reads people's mentions without the group's,
     /// resolves handles among mentionable groups only, and refuses a handle
