@@ -243,7 +243,6 @@ fn classify_cause_message(message: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{OpenSearchConfig, SearchIndex};
     use super::*;
     use serde_json::json;
 
@@ -281,10 +280,7 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         drop(listener);
 
-        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
-            .expect("config")
-            .expect("configured");
-        let index = SearchIndex::new(&config).expect("index");
+        let index = crate::opensearch::test_client(&format!("http://{addr}"), "test-");
         let err = index.preflight().await.expect_err("connection refused");
         assert_eq!(err.kind(), "opensearch: connect failed", "{err:?}");
     }
@@ -310,10 +306,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(10)).await;
         });
 
-        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
-            .expect("config")
-            .expect("configured");
-        let index = SearchIndex::new(&config).expect("index");
+        let index = crate::opensearch::test_client(&format!("http://{addr}"), "test-");
 
         let started = std::time::Instant::now();
         let err = index.preflight().await.expect_err("503");

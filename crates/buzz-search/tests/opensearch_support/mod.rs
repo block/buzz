@@ -49,19 +49,56 @@ pub async fn unsynced_db() -> Db {
     .expect("connect database layer")
 }
 
-/// A new index of the test's own, and its index-name prefix.
-pub async fn sync_index() -> (SearchIndex, String) {
-    let url = opensearch_url();
+/// A new index of the test's own, recorded in `db` as the active generation
+/// 1 and created (see [`search_suite::recorded_index`]), and its index-name
+/// prefix.
+pub async fn sync_index(db: &Db) -> (SearchIndex, String) {
     let prefix = new_prefix();
-    let index = opensearch_client(&prefix);
-    index.ensure().await.unwrap_or_else(|err| {
-        panic!(
-            "create index on OpenSearch at {url}: {err}. \
-             Is OpenSearch running? Run `just test-search` or \
-             `docker compose --profile search up -d opensearch`."
-        )
-    });
+    let index = search_suite::recorded_index(db, &opensearch_client(&prefix)).await;
     (index, prefix)
+}
+
+/// Generation 1 at mapping `version`, named for it, recorded in `db` as
+/// active and created with `mappings` and its write alias alone, as an index
+/// of another shape would be. Returns `base` aimed at it.
+pub async fn recorded_raw_index(
+    db: &Db,
+    base: &SearchIndex,
+    version: i32,
+    mappings: serde_json::Value,
+) -> SearchIndex {
+    let index_name = base.generation_names(1).index_name.replacen(
+        &format!("messages-v{MAPPING_VERSION}-"),
+        &format!("messages-v{version}-"),
+        1,
+    );
+    let names = GenerationNames {
+        write_alias: format!("{index_name}-write"),
+        index_name,
+    };
+    let response = raw_client()
+        .indices()
+        .create(opensearch::indices::IndicesCreateParts::Index(
+            &names.index_name,
+        ))
+        .body(serde_json::json!({
+            "mappings": mappings,
+            "aliases": { names.write_alias.clone(): {} }
+        }))
+        .send()
+        .await
+        .expect("create index");
+    assert!(response.status_code().is_success());
+    let store = db.search_index_store();
+    let generation = store
+        .register_first(names, version, false)
+        .await
+        .expect("record generation 1");
+    store
+        .mark_created(generation.generation)
+        .await
+        .expect("mark generation 1 created");
+    base.at(&generation)
 }
 
 /// A search service over `db` that searches `index` as it is aimed, whatever
@@ -193,8 +230,8 @@ pub async fn delete(db: &Db, community: CommunityId, keys: &Keys, channel: Uuid,
     assert_eq!(deleted, vec![true]);
 }
 
-/// `index` aimed at the recorded active generation, or as configured while
-/// none is recorded.
+/// `index` aimed at the recorded active generation, or as it is while none
+/// is recorded.
 pub async fn active_index(db: &Db, index: &SearchIndex) -> SearchIndex {
     match buzz_db::search_index::active(db.pool())
         .await
@@ -337,9 +374,15 @@ impl Proxy {
         }
     }
 
-    /// The index behind this proxy, using `prefix`.
+    /// A client of the cluster behind this proxy, using `prefix`, for an
+    /// indexer, which aims it at each recorded generation itself.
     pub fn index(&self, prefix: &str) -> SearchIndex {
         opensearch_client_at(&self.url, prefix)
+    }
+
+    /// The active generation recorded in `db`, reached through this proxy.
+    pub async fn at(&self, db: &Db, prefix: &str) -> SearchIndex {
+        active_index(db, &self.index(prefix)).await
     }
 
     pub async fn set(&self, bulk: Bulk) {

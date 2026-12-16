@@ -935,9 +935,11 @@ fn split_items<'a>(
 }
 
 /// A client for the unauthenticated cluster at `url` that names its
-/// indexes with `prefix`.
+/// indexes with `prefix`, aimed at generation 1 at the newest mapping
+/// version: `{prefix}messages-v{MAPPING_VERSION}-g1`.
 #[cfg(test)]
 pub(crate) fn test_client(url: &str, prefix: &str) -> SearchIndex {
+    let index_name = format!("{prefix}messages-v{MAPPING_VERSION}-g1");
     SearchIndex::new(&OpenSearchConfig {
         url: url.into(),
         basic_auth: None,
@@ -946,6 +948,15 @@ pub(crate) fn test_client(url: &str, prefix: &str) -> SearchIndex {
         index_settings: Default::default(),
     })
     .expect("OpenSearch test client")
+    .at(&IndexGeneration {
+        generation: 1,
+        write_alias: format!("{index_name}-write"),
+        index_name,
+        mapping_version: MAPPING_VERSION as i32,
+        state: buzz_db::search_index::IndexState::Active,
+        created_age: None,
+        promoted_age: None,
+    })
 }
 
 #[cfg(test)]
@@ -985,7 +996,7 @@ mod tests {
                             axum::http::StatusCode::OK,
                             json!({ "errors": false, "items": [
                                 { "index": {
-                                    "_index": format!("buzz-messages-v{PRE_GENERATIONS_MAPPING_VERSION}"),
+                                    "_index": format!("buzz-messages-v{MAPPING_VERSION}-g1"),
                                     "status": 201
                                 } }
                             ] })
@@ -1070,7 +1081,7 @@ mod tests {
                     .iter()
                     .map(|(op, _)| {
                         json!({ op.as_str(): {
-                            "_index": format!("buzz-messages-v{PRE_GENERATIONS_MAPPING_VERSION}"),
+                            "_index": format!("buzz-messages-v{MAPPING_VERSION}-g1"),
                             "status": 200
                         } })
                     })
@@ -1200,11 +1211,10 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let client = test_client(&url, DEFAULT_INDEX_PREFIX);
         // The name the canned response acknowledges.
-        let names = SearchIndex::adopted_names("buzz-messages-v3-g2");
         let index = client.at(&IndexGeneration {
             generation: 2,
-            index_name: names.index_name,
-            write_alias: names.write_alias,
+            index_name: "buzz-messages-v3-g2".into(),
+            write_alias: "buzz-messages-v3-g2-write".into(),
             mapping_version: MAPPING_VERSION as i32,
             state: buzz_db::search_index::IndexState::Active,
             created_age: None,
@@ -1280,10 +1290,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
-            .expect("config")
-            .expect("configured");
-        let index = SearchIndex::new(&config).expect("index");
+        let index = test_client(&format!("http://{addr}"), DEFAULT_INDEX_PREFIX);
 
         // HTTP error path: sentinel is replaced with fixed "unknown".
         let err = index.preflight().await.expect_err("400");
@@ -1327,10 +1334,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
-            .expect("config")
-            .expect("configured");
-        let index = SearchIndex::new(&config).expect("index");
+        let index = test_client(&format!("http://{addr}"), DEFAULT_INDEX_PREFIX);
 
         let mut first = large_document(1);
         first.content = "first".into();

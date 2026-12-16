@@ -44,9 +44,26 @@ fn opensearch_client(url: &str, prefix: &str) -> SearchIndex {
     .expect("OpenSearch client")
 }
 
-/// A client for the test cluster with a prefix of its own.
+/// A client for the cluster at `url` aimed at generation 1 under `prefix`
+/// at the newest mapping version, as a fresh deployment records it. Nothing
+/// is recorded or created here.
+fn generation_one(url: &str, prefix: &str) -> SearchIndex {
+    let version = buzz_search::opensearch::MAPPING_VERSION as i32;
+    let index_name = format!("{prefix}messages-v{version}-g1");
+    opensearch_client(url, prefix).at(&buzz_db::search_index::IndexGeneration {
+        generation: 1,
+        write_alias: format!("{index_name}-write"),
+        index_name,
+        mapping_version: version,
+        state: buzz_db::search_index::IndexState::Active,
+        created_age: None,
+        promoted_age: None,
+    })
+}
+
+/// [`generation_one`] on the test cluster, with a prefix of its own.
 fn test_opensearch_client() -> SearchIndex {
-    opensearch_client(
+    generation_one(
         &opensearch_url(),
         &format!("relay-test-{}-", Uuid::new_v4().simple()),
     )
@@ -129,28 +146,10 @@ impl Fixture {
         }
     }
 
-    /// A fixture on a fresh index of its own on the local cluster.
+    /// A fixture on a fresh index of its own on the local cluster, at the
+    /// newest [`buzz_search::opensearch::MAPPING_VERSION`].
     async fn on_opensearch() -> Self {
         let index = test_opensearch_client();
-        index.ensure().await.expect("create index");
-        Self::new(index, buzz_search::backend::SHADOW_DEADLINE).await
-    }
-
-    /// A fixture on a fresh index at the current [`buzz_search::opensearch::MAPPING_VERSION`].
-    async fn on_opensearch_current() -> Self {
-        let prefix = format!("relay-test-{}-", Uuid::new_v4().simple());
-        let base = opensearch_client(&opensearch_url(), &prefix);
-        let version = buzz_search::opensearch::MAPPING_VERSION as i32;
-        let index_name = format!("{prefix}messages-v{version}-g1");
-        let index = base.at(&buzz_db::search_index::IndexGeneration {
-            generation: 1,
-            write_alias: format!("{index_name}-write"),
-            index_name,
-            mapping_version: version,
-            state: buzz_db::search_index::IndexState::Active,
-            created_age: None,
-            promoted_age: None,
-        });
         index.ensure().await.expect("create index");
         Self::new(index, buzz_search::backend::SHADOW_DEADLINE).await
     }
@@ -455,7 +454,7 @@ impl FakeCluster {
                 });
             }
         });
-        let index = opensearch_client(&format!("http://{address}"), "fake-");
+        let index = generation_one(&format!("http://{address}"), "fake-");
         Self { index, connections }
     }
 
@@ -1050,6 +1049,22 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
     // removes their documents).
     let index = test_opensearch_client();
     index.ensure().await.expect("create index");
+    let store = db.search_index_store();
+    let generation = store
+        .register_first(
+            buzz_db::search_index::GenerationNames {
+                index_name: index.index_name().to_string(),
+                write_alias: format!("{}-write", index.index_name()),
+            },
+            buzz_search::opensearch::MAPPING_VERSION as i32,
+            false,
+        )
+        .await
+        .expect("record generation 1");
+    store
+        .mark_created(generation.generation)
+        .await
+        .expect("mark generation 1 created");
     buzz_search::indexer::Indexer::new(db, index.clone())
         .drain()
         .await
@@ -1259,7 +1274,7 @@ async fn bridge_search_has_and_nip11_gating_follow_backend_switch() {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    let f = Fixture::on_opensearch_current().await;
+    let f = Fixture::on_opensearch().await;
     let community = f.community().await;
     let host = community.tenant.host().to_string();
 
