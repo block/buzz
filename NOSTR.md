@@ -58,7 +58,7 @@ PGPASSWORD=buzz_dev psql -h localhost -U buzz -d buzz -c \
 | **Group deletion (kind:9008)** | ✅ | Owner only. |
 | **Leave group (kind:9022)** | ✅ | Any member. Last-owner guard prevents orphaned groups. |
 | **Group metadata (kind:39000)** | ✅ | Relay-signed; always `d`, `name`, `t`, `P`, `created_at`, `join_role`; `public` or `private`; `restricted` and `closed` per the access flags below; `unlisted` when the channel is unlisted; `admin_adds` when only owners and admins can add people; `about` only if description non-empty; `hidden` for DM channels and private system channels; `auto_join` while the channel is a default channel |
-| **Groups** | ✅ | kind:9007 `["channel_type", "group"]`: a named list of people, always open, only owners and admins add people, and never agents. Read only by id (`#h`, or `#d` on 39000–39003) or with `#t:["group"]`. See [Groups](#groups). |
+| **Groups** | ✅ | kind:9007 `["channel_type", "group"]`: a named list of people, always open, never agents, and `admin_adds` on unless turned off. Read only by id (`#h`, or `#d` on 39000–39003) or with `#t:["group"]`. See [Groups](#groups). |
 | **Unlisted channels** | ✅ | kind:9002 `["unlisted", "true"\|"false"]`, owner/admin, or at creation on kind:9007. An unlisted open channel is left out of every read that does not name it, for non-members: channel lists, kind:39000 without `#d`, messages, COUNT, NIP-50 search and artifact queries. Naming it by `#h` (or `#d` on 39000–39003) reads it, and kind:9021 joins it, as for any open channel. See [Unlisted channels](#unlisted-channels). |
 | **Admin-only adds** | ✅ | kind:9002 `["admin_adds", "true"\|"false"]`, owner/admin, or at creation on kind:9007. While it is on, only owners and admins can add people (kind:9000) or change roles, and nobody joins on their own (kind:9021). See [Admin-only adds](#admin-only-adds). |
 | **Group admins (kind:39001)** | ✅ | Relay-signed; `d`, channel type `t` and creator `P` tags + `p` tags with roles (`owner`, `admin`) |
@@ -308,8 +308,8 @@ setting is `admin_adds` on the channel, off by default.
   setting that wins.
 - kind:39000 carries a bare `["admin_adds"]` flag while it is on, and NIP-29
   `restricted` and `closed`.
-- Only stream, forum and group channels take it, and a group always has it
-  on. On any other type, a kind:9007 that turns it on, or a kind:9002 with an
+- Only stream, forum and group channels take it, and a group has it on by
+  default. On any other type, a kind:9007 that turns it on, or a kind:9002 with an
   `admin_adds` tag of either value, is refused: `admin_adds is only available
   on stream, forum and group channels`.
 - It is refused on a starter channel: an open, unarchived stream named
@@ -400,15 +400,18 @@ relay always keeps three rules for it:
   refused (`invalid: a group is always open`), and so is one that would make
   it unlisted (`["unlisted", "true"]`) or give it a `ttl`, since either would
   hide the group from people who are not members.
-- **Only owners and admins add people.** `admin_adds` is always on, so
-  nobody else can add anyone or change a role, and nobody can join on their
-  own (kind:9021). A create without the tag gets it, and a create or edit
-  with `["admin_adds", "false"]` is refused. Members can still leave
-  (kind:9022), and owners and admins remove people with kind:9001.
+- **Adds follow `admin_adds`.** `admin_adds` is on by default and can be
+  turned off, at create or by edit (`["admin_adds", "false"]`). While it is
+  on, only owners and admins add people or change a role, and nobody can
+  join on their own (kind:9021). Once it is off, `join_role` and the channel
+  rules apply as in any open channel: a person can join with kind:9021 and
+  gets `join_role`, and a member can add people with kind:9000. Members can
+  leave (kind:9022), and owners and admins remove people with kind:9001.
 - **People only.** A group's members are people, never agents. The relay
   refuses a kind:9007 group create from an agent or naming an agent in a `p`
-  tag, and refuses each person a kind:9000 names who is an agent or asks for
-  the `bot` role, with `a group's members must be people, not agents`. An
+  tag, refuses each person a kind:9000 names who is an agent or asks for
+  the `bot` role, and refuses a kind:9021 from an agent, with `a group's
+  members must be people, not agents`. An
   agent here is a pubkey whose owner the relay has recorded from a NIP-OA
   owner attestation or a NIP-FI agent token. The check runs when someone is
   added, so a key added before its owner is first recorded counts as a
@@ -417,8 +420,9 @@ relay always keeps three rules for it:
   `a group has no writer role`.
 
 Anyone can create a group and becomes its owner. A group takes only the
-kinds that manage it: kind:5, 9000, 9001, 9002, 9005, 9007, 9008 and 9022,
-each with empty content. The relay refuses every kind:9021 join, a member's
+kinds that manage it: kind:5, 9000, 9001, 9002, 9005, 9007, 9008, 9021
+and 9022, each with empty content. A kind:9021 join follows the channel
+rules. With `admin_adds` on, the relay refuses every join, a member's
 included, with `restricted: only owners and admins can add people to this
 channel`. Anything else naming a group, such as a message, forum post,
 canvas or huddle event, is refused with `invalid: a group is a list of
@@ -431,8 +435,8 @@ its target, so one on a group event gets the reaction's own refusal,
 `invalid: reaction target event not found`.
 
 Who added or removed whom is public, like the members themselves: the
-kind:9000, 9001, 9022 and 9007 events that changed a group stay readable by
-`#h`. The relay stores no kind:40099 join, removal or leave notices in a
+kind:9000, 9001, 9021, 9022 and 9007 events that changed a group stay
+readable by `#h`. The relay stores no kind:40099 join, removal or leave notices in a
 group, an operator's kick included.
 
 Group names are unique among groups, ignoring case:
@@ -445,9 +449,9 @@ with a stream or forum.
 Owners and admins can also archive a group or set `["join_role", "guest"]`,
 as on any channel. While a group is archived, nobody can be added or
 removed, but members can still leave, and a kind:9002 can unarchive it.
-`join_role` is the role a person gets when the kind:9000 that adds them
-names none. It still matters inside a group: a guest cannot edit its
-`topic` or `purpose`.
+`join_role` is the role a person gets when they join, or when the kind:9000
+that adds them names none. It matters inside a group too: a guest cannot
+edit its `topic` or `purpose`.
 
 Groups are **named-only**, like system channels
 ([NIP-CL](docs/nips/NIP-CL.md#groups)): every read that does not name them
