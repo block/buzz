@@ -8,9 +8,12 @@
 //! moving such rows for the life of the process, so none is stranded.
 //!
 //! A row moves in one transaction: the generic item is queued with the row's
-//! dedup key, retry time, attempt count and creation time, and the row is
-//! deleted. A delivered or failed row never moves, and neither does one under
-//! a live lease. When the table is gone the loop logs once and stops.
+//! dedup key, retry deadline, attempt count and creation time, read under the
+//! row lock, and the row is deleted. A delivered or failed row never moves,
+//! and neither does one under a live lease. A pass reads one page after a
+//! cursor and the loop pages through the table, so rows that stay put (their
+//! community's deletion is under way) cannot hide the rows behind them. When
+//! the table is gone the loop logs once and stops.
 //!
 //! Remove this module with the table.
 
@@ -52,10 +55,16 @@ struct LegacyRow {
     task_type: String,
     payload: serde_json::Value,
     dedup_key: Option<String>,
-    attempt_count: i32,
     created_at: DateTime<Utc>,
-    retry_in_secs: Option<f64>,
     action_community_id: Option<Uuid>,
+}
+
+/// Where a pass stops reading: the last row of the previous page, by
+/// creation time and id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequeueCursor {
+    created_at: DateTime<Utc>,
+    id: Uuid,
 }
 
 /// What happened to one candidate.
@@ -103,13 +112,6 @@ impl LegacyRow {
             .filter(|key| !key.is_empty())
             .unwrap_or_else(|| format!("{}:{}", self.task_type, self.action_id))
     }
-
-    fn run_after(&self) -> Duration {
-        self.retry_in_secs
-            .filter(|secs| *secs > 0.0)
-            .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
-            .unwrap_or(Duration::ZERO)
-    }
 }
 
 fn is_missing_table(error: &DbError) -> bool {
@@ -120,36 +122,39 @@ fn is_missing_table(error: &DbError) -> bool {
 }
 
 impl Db {
-    /// Move up to [`BATCH`] movable rows of `relay_admin_outbox` into the
-    /// generic outbox.
+    /// Move the movable rows of one page of `relay_admin_outbox` into the
+    /// generic outbox: up to [`BATCH`] rows after `cursor`, oldest first.
+    ///
+    /// `cursor` is where the previous page ended, or `None` to start from the
+    /// oldest row. The pass sets it to the end of this page, or to `None` when
+    /// the page is short, so the next pass starts over and sees again the rows
+    /// that stayed put. A row that stays put (its community's deletion is
+    /// under way) therefore cannot hide the rows behind it.
     ///
     /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "requeue_legacy_admin_outbox", system = "postgresql")]
-    pub async fn requeue_legacy_admin_outbox(&self, scope: Scope) -> Result<RequeuePass> {
+    pub async fn requeue_legacy_admin_outbox(
+        &self,
+        scope: Scope,
+        cursor: &mut Option<RequeueCursor>,
+    ) -> Result<RequeuePass> {
         scope.fleet_key()?;
-        let candidates: std::result::Result<Vec<LegacyRow>, _> =
-            sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT o.id, o.action_id, o.task_type, o.payload, o.dedup_key, \
-                        o.attempt_count, o.created_at, \
-                        EXTRACT(EPOCH FROM (o.retry_after - now()))::float8 AS retry_in_secs, \
-                        (SELECT a.report_community_id FROM relay_admin_actions a \
-                          WHERE a.id = o.action_id) AS action_community_id \
-                 FROM relay_admin_outbox o \
-                 WHERE {MOVABLE} \
-                 ORDER BY o.created_at LIMIT {BATCH}"
-            )))
-            .fetch_all(&self.pool)
-            .await;
-        let candidates = match candidates.map_err(DbError::from) {
+        let candidates = match self.read_candidates(*cursor).await {
             Ok(rows) => rows,
-            Err(error) if is_missing_table(&error) => return Ok(RequeuePass::TableGone),
+            Err(error) if self.means_table_gone(&error).await => {
+                *cursor = None;
+                return Ok(RequeuePass::TableGone);
+            }
             Err(error) => return Err(error),
         };
         let mut handled = 0;
         for row in &candidates {
             let outcome = match self.requeue_row(row).await {
                 Ok(outcome) => outcome,
-                Err(error) if is_missing_table(&error) => return Ok(RequeuePass::TableGone),
+                Err(error) if self.means_table_gone(&error).await => {
+                    *cursor = None;
+                    return Ok(RequeuePass::TableGone);
+                }
                 Err(error) if error.is_connection_unavailable() => return Err(error),
                 Err(DbError::InvalidData(reason)) => RowOutcome::Unmovable(reason),
                 Err(error) => {
@@ -166,7 +171,42 @@ impl Db {
                 }
             }
         }
+        *cursor = match candidates.last() {
+            Some(last) if candidates.len() == BATCH => Some(RequeueCursor {
+                created_at: last.created_at,
+                id: last.id,
+            }),
+            _ => None,
+        };
         Ok(RequeuePass::Handled(handled))
+    }
+
+    /// The next page of movable rows after `cursor`.
+    async fn read_candidates(&self, cursor: Option<RequeueCursor>) -> Result<Vec<LegacyRow>> {
+        let rows = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT o.id, o.action_id, o.task_type, o.payload, o.dedup_key, o.created_at, \
+                    (SELECT a.report_community_id FROM relay_admin_actions a \
+                      WHERE a.id = o.action_id) AS action_community_id \
+             FROM relay_admin_outbox o \
+             WHERE {MOVABLE} AND ($1::timestamptz IS NULL OR (o.created_at, o.id) > ($1, $2)) \
+             ORDER BY o.created_at, o.id LIMIT {BATCH}"
+        )))
+        .bind(cursor.map(|cursor| cursor.created_at))
+        .bind(cursor.map(|cursor| cursor.id))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Whether `error` says `relay_admin_outbox` is gone, as opposed to some
+    /// other missing relation (a renamed actions table, say), which is an
+    /// ordinary failure the next pass may recover from.
+    async fn means_table_gone(&self, error: &DbError) -> bool {
+        is_missing_table(error)
+            && sqlx::query_scalar("SELECT to_regclass('public.relay_admin_outbox') IS NULL")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(false)
     }
 
     /// Move one row, or leave it as it is.
@@ -184,19 +224,20 @@ impl Db {
         else {
             return Ok(RowOutcome::Left);
         };
-        // Lock the row and check it again: another pod may have leased or
-        // finished it since the candidates were read.
-        let locked = sqlx::query(AssertSqlSafe(format!(
-            "SELECT 1 FROM relay_admin_outbox WHERE id = $1 AND {MOVABLE} \
-             FOR UPDATE SKIP LOCKED"
+        // Lock the row and read its state under the lock: another pod may have
+        // leased, failed or finished it since the candidates were read, and a
+        // retry it scheduled must not be undone by an older reading.
+        let locked: Option<(i32, Option<DateTime<Utc>>)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT attempt_count, retry_after FROM relay_admin_outbox \
+             WHERE id = $1 AND {MOVABLE} FOR UPDATE SKIP LOCKED"
         )))
         .bind(row.id)
         .fetch_optional(tx.conn())
         .await?;
-        if locked.is_none() {
+        let Some((attempts, retry_after)) = locked else {
             tx.rollback().await?;
             return Ok(RowOutcome::Left);
-        }
+        };
         let dedup_key = row.item_dedup_key();
         let payload = row.item_payload();
         enqueue_carrying(
@@ -207,12 +248,13 @@ impl Db {
                 dedup_key: Some(&dedup_key),
                 payload: &payload,
                 max_attempts: OUTBOX_MAX_ATTEMPTS,
-                run_after: row.run_after(),
+                run_after: Duration::ZERO,
                 expires_after: None,
             },
             Carryover {
-                attempts: row.attempt_count,
+                attempts,
                 created_at: Some(row.created_at),
+                next_attempt_at: retry_after,
             },
         )
         .await?;
@@ -240,15 +282,19 @@ impl Db {
 
     /// Run [`Self::requeue_legacy_admin_outbox`] every `interval` (plus up to
     /// a tenth more, so pods that started together drift apart) until
-    /// `shutdown`, or until the table is gone. A full batch is followed by
-    /// another pass at once.
+    /// `shutdown`, or until the table is gone. After a full page the next
+    /// page follows at once, so one cycle pages through the whole table.
     pub async fn run_legacy_admin_outbox_requeue(
         &self,
         interval: Duration,
         shutdown: CancellationToken,
     ) {
+        let mut cursor = None;
         loop {
-            match self.requeue_legacy_admin_outbox(Scope::Fleet).await {
+            match self
+                .requeue_legacy_admin_outbox(Scope::Fleet, &mut cursor)
+                .await
+            {
                 Ok(RequeuePass::TableGone) => {
                     info!("relay_admin_outbox is gone; legacy admin outbox requeue stopped");
                     return;
@@ -257,7 +303,7 @@ impl Db {
                     if count > 0 {
                         info!(count, "requeued legacy admin outbox rows");
                     }
-                    if count == BATCH && !shutdown.is_cancelled() {
+                    if cursor.is_some() && !shutdown.is_cancelled() {
                         continue;
                     }
                 }
@@ -297,6 +343,15 @@ mod postgres_tests {
         .await
         .expect("connect scratch DB");
         db.migrate().await.expect("migrate scratch DB");
+        let community = new_community(&db).await;
+        Fixture {
+            db,
+            community,
+            _scratch: scratch,
+        }
+    }
+
+    async fn new_community(db: &Db) -> Uuid {
         let community = Uuid::new_v4();
         sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
             .bind(community)
@@ -304,11 +359,7 @@ mod postgres_tests {
             .execute(&db.pool)
             .await
             .expect("insert community");
-        Fixture {
-            db,
-            community,
-            _scratch: scratch,
-        }
+        community
     }
 
     /// Where a legacy row stands: `state`, plus a lease or retry time in the
@@ -335,11 +386,15 @@ mod postgres_tests {
 
     /// Insert a legacy row for a fresh action; returns its id and dedup key.
     async fn insert_legacy(fx: &Fixture, legacy: Legacy) -> (Uuid, String) {
+        insert_legacy_for(fx, fx.community, legacy).await
+    }
+
+    async fn insert_legacy_for(fx: &Fixture, community: Uuid, legacy: Legacy) -> (Uuid, String) {
         let action = Uuid::new_v4();
         let channel = Uuid::new_v4();
         let dedup = format!("{}:{action}", legacy.task_type);
         let payload = serde_json::json!({
-            "community_id": fx.community.to_string(),
+            "community_id": community.to_string(),
             "channel_id": channel.to_string(),
             "action_id": action.to_string(),
         });
@@ -366,8 +421,12 @@ mod postgres_tests {
     }
 
     async fn pass(fx: &Fixture) -> RequeuePass {
+        pass_from(fx, &mut None).await
+    }
+
+    async fn pass_from(fx: &Fixture, cursor: &mut Option<RequeueCursor>) -> RequeuePass {
         fx.db
-            .requeue_legacy_admin_outbox(Scope::Fleet)
+            .requeue_legacy_admin_outbox(Scope::Fleet, cursor)
             .await
             .expect("requeue pass")
     }
@@ -404,26 +463,25 @@ mod postgres_tests {
             },
         )
         .await;
-        let legacy_created: DateTime<Utc> =
-            sqlx::query_scalar("SELECT created_at FROM relay_admin_outbox WHERE id = $1")
+        let (legacy_created, legacy_retry): (DateTime<Utc>, DateTime<Utc>) =
+            sqlx::query_as("SELECT created_at, retry_after FROM relay_admin_outbox WHERE id = $1")
                 .bind(id)
                 .fetch_one(&fx.db.pool)
                 .await
-                .expect("legacy created_at");
+                .expect("legacy row times");
 
         assert_eq!(pass(&fx).await, RequeuePass::Handled(1));
 
         assert_eq!(legacy_state(&fx, id).await, None);
-        let (channel, attempts, state, due_in_secs, created, payload): (
+        let (channel, attempts, state, due, created, payload): (
             Uuid,
             i32,
             String,
-            f64,
+            DateTime<Utc>,
             DateTime<Utc>,
             serde_json::Value,
         ) = sqlx::query_as(
-            "SELECT channel_id, attempts, state, \
-                    EXTRACT(EPOCH FROM (next_attempt_at - now()))::float8, created_at, payload \
+            "SELECT channel_id, attempts, state, next_attempt_at, created_at, payload \
              FROM outbox WHERE kind = $1 AND dedup_key = $2",
         )
         .bind(ADMIN_DELIVERY_KIND)
@@ -434,10 +492,7 @@ mod postgres_tests {
         assert_eq!(payload["task_type"], "tombstone");
         assert_eq!(channel.to_string(), payload["channel_id"]);
         assert_eq!((attempts, state.as_str()), (2, "pending"));
-        assert!(
-            due_in_secs > 3000.0,
-            "retry time kept, due in {due_in_secs}"
-        );
+        assert_eq!(due, legacy_retry, "the retry deadline is kept exactly");
         assert_eq!(created, legacy_created);
     }
 
@@ -636,5 +691,168 @@ mod postgres_tests {
             .await
             .expect("drop the table");
         assert_eq!(pass(&fx).await, RequeuePass::TableGone);
+    }
+
+    /// Put `count` pending rows of a community whose deletion has started
+    /// ahead of everything else.
+    async fn fenced_rows(fx: &Fixture, count: usize) -> Uuid {
+        let fenced = new_community(&fx.db).await;
+        for _ in 0..count {
+            insert_legacy_for(fx, fenced, Legacy::pending("reporter_notice")).await;
+        }
+        crate::test_support::set_deletion_state(&fx.db.pool, fenced, "quiescing").await;
+        fenced
+    }
+
+    /// Rows that stay put because their community is being deleted must not
+    /// hide the row behind them, from a worker that has just started.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_page_of_fenced_rows_does_not_hide_the_next_row() {
+        let fx = fixture().await;
+        let fenced = fenced_rows(&fx, BATCH).await;
+        let (active, _) = insert_legacy(&fx, Legacy::pending("reporter_notice")).await;
+
+        // A fresh worker: the loop starts with no cursor and, after the full
+        // page of rows that stay put, reads the next page at once.
+        let shutdown = CancellationToken::new();
+        let looped = tokio::spawn({
+            let db = fx.db.clone();
+            let shutdown = shutdown.clone();
+            async move {
+                db.run_legacy_admin_outbox_requeue(Duration::from_secs(3600), shutdown)
+                    .await
+            }
+        });
+        let moved = async {
+            while legacy_state(&fx, active).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), moved)
+            .await
+            .expect("the active row moves while the fence is up");
+        shutdown.cancel();
+        looped.await.expect("the loop ends");
+
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM relay_admin_outbox WHERE state = 'pending'")
+                .fetch_one(&fx.db.pool)
+                .await
+                .expect("count");
+        assert_eq!(left, i64::try_from(BATCH).expect("batch fits"));
+
+        // The deletion is aborted: a later pass moves the rest.
+        crate::test_support::set_deletion_state(&fx.db.pool, fenced, "active").await;
+        let mut cursor = None;
+        assert_eq!(
+            pass_from(&fx, &mut cursor).await,
+            RequeuePass::Handled(BATCH)
+        );
+        assert_eq!(pass_from(&fx, &mut cursor).await, RequeuePass::Handled(0));
+        assert_eq!(cursor, None, "an empty page wraps to the start");
+    }
+
+    /// A page ends at its last row, and a short page starts over.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn the_cursor_pages_and_wraps() {
+        let fx = fixture().await;
+        let fenced = fenced_rows(&fx, BATCH + 1).await;
+        let mut cursor = None;
+        assert_eq!(pass_from(&fx, &mut cursor).await, RequeuePass::Handled(0));
+        assert!(cursor.is_some(), "a full page leaves a cursor");
+        assert_eq!(pass_from(&fx, &mut cursor).await, RequeuePass::Handled(0));
+        assert_eq!(cursor, None, "the short page wraps");
+        crate::test_support::set_deletion_state(&fx.db.pool, fenced, "active").await;
+        assert_eq!(
+            pass_from(&fx, &mut cursor).await,
+            RequeuePass::Handled(BATCH)
+        );
+    }
+
+    /// An older worker can fail the row between discovery and the lock, and
+    /// the requeue keeps what it wrote: its attempts and its exact deadline.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_failure_between_discovery_and_the_lock_is_kept() {
+        let fx = fixture().await;
+        let (id, dedup) = insert_legacy(&fx, Legacy::pending("tombstone")).await;
+        let stale = fx
+            .db
+            .read_candidates(None)
+            .await
+            .expect("discover")
+            .pop()
+            .expect("one candidate");
+        assert_eq!(stale.id, id);
+
+        let failed_retry: DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE relay_admin_outbox \
+             SET attempt_count = 3, retry_after = now() + interval '90 seconds', \
+                 lease_expires_at = NULL \
+             WHERE id = $1 RETURNING retry_after",
+        )
+        .bind(id)
+        .fetch_one(&fx.db.pool)
+        .await
+        .expect("an older worker fails the row");
+
+        assert!(matches!(
+            fx.db.requeue_row(&stale).await,
+            Ok(RowOutcome::Moved)
+        ));
+
+        let (attempts, due): (i32, DateTime<Utc>) = sqlx::query_as(
+            "SELECT attempts, next_attempt_at FROM outbox WHERE kind = $1 AND dedup_key = $2",
+        )
+        .bind(ADMIN_DELIVERY_KIND)
+        .bind(&dedup)
+        .fetch_one(&fx.db.pool)
+        .await
+        .expect("generic item");
+        assert_eq!(attempts, 3);
+        assert_eq!(due, failed_retry);
+    }
+
+    /// A missing relation other than the legacy table is an ordinary failure:
+    /// the loop goes on and recovers once the relation is back.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn the_loop_survives_another_missing_table_and_recovers() {
+        let fx = fixture().await;
+        let shutdown = CancellationToken::new();
+        let looped = tokio::spawn({
+            let db = fx.db.clone();
+            let shutdown = shutdown.clone();
+            async move {
+                db.run_legacy_admin_outbox_requeue(Duration::from_millis(20), shutdown)
+                    .await
+            }
+        });
+
+        sqlx::query("ALTER TABLE relay_admin_actions RENAME TO relay_admin_actions_moved")
+            .execute(&fx.db.pool)
+            .await
+            .expect("rename the actions table");
+        let (id, _) = insert_legacy(&fx, Legacy::pending("reporter_notice")).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!looped.is_finished(), "the loop keeps running");
+        assert!(legacy_state(&fx, id).await.is_some());
+
+        sqlx::query("ALTER TABLE relay_admin_actions_moved RENAME TO relay_admin_actions")
+            .execute(&fx.db.pool)
+            .await
+            .expect("restore the actions table");
+        let moved = async {
+            while legacy_state(&fx, id).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), moved)
+            .await
+            .expect("the loop recovers");
+        shutdown.cancel();
+        looped.await.expect("the loop ends");
     }
 }
