@@ -255,7 +255,7 @@ async fn run(
         return command;
     }
     assert_eq!(command["status"], "pending", "{kind}: {command}");
-    assert_eq!(approve(state, a, id).await.1["error"], "same_signer");
+    assert_eq!(approve(state, a, id).await.1["code"], "same_signer");
     let (status, command) = approve(state, b, id).await;
     assert_eq!(status, StatusCode::OK, "{kind}: {command}");
     assert_eq!(command["status"], "executed", "{kind}: {command}");
@@ -305,13 +305,24 @@ async fn roster(state: &Arc<AppState>, keys: &Keys) -> String {
         .to_string()
 }
 
+/// A 409 `dual_control_required` in the operator origin's flat envelope.
 fn dual_control(response: &(StatusCode, Value)) {
     assert_eq!(response.0, StatusCode::CONFLICT, "{}", response.1);
     assert_eq!(
-        response.1["error"], "dual_control_required",
+        response.1["code"], "dual_control_required",
         "{}",
         response.1
     );
+    assert_eq!(response.1["error"], super::DUAL_CONTROL_REQUIRED);
+}
+
+/// A 409 `dual_control_required` in the admin host's nested envelope.
+fn admin_dual_control(response: &(StatusCode, Value)) {
+    assert_eq!(response.0, StatusCode::CONFLICT, "{}", response.1);
+    let error = &response.1["error"];
+    assert_eq!(error["code"], "dual_control_required", "{}", response.1);
+    assert_eq!(error["message"], super::DUAL_CONTROL_REQUIRED);
+    assert!(error["requestId"].is_string(), "{}", response.1);
 }
 
 /// Roster, backfill start, membership policy and ownership transfer: in mode
@@ -393,7 +404,10 @@ async fn operators_actions_run_in_both_modes_and_direct_routes_gate_in_mode_two(
                 StatusCode::OK
             );
         } else {
-            for response in [&put, &start, &membership, &moved, &nip_fi] {
+            for response in [&put, &start] {
+                admin_dual_control(response);
+            }
+            for response in [&membership, &moved, &nip_fi] {
                 dual_control(response);
             }
             assert_eq!(owner_now, owner.public_key().to_hex());
@@ -405,12 +419,16 @@ async fn operators_actions_run_in_both_modes_and_direct_routes_gate_in_mode_two(
                 None,
             )
             .await;
-            dual_control(&delete);
+            admin_dual_control(&delete);
             // Single-policy routes keep working.
             let path = format!("/backfills/{BACKFILL}/pause");
             let body = json!({ "requestId": Uuid::new_v4() });
             let pause = admin(&state, &a, "POST", &path, Some(body)).await;
-            assert_ne!(pause.1["error"], "dual_control_required", "{}", pause.1);
+            assert_ne!(
+                pause.1["error"]["code"], "dual_control_required",
+                "{}",
+                pause.1
+            );
         }
         assert_eq!(roster(&state, &a).await.contains(&target), mode == 1);
 
@@ -470,6 +488,180 @@ async fn operators_actions_run_in_both_modes_and_direct_routes_gate_in_mode_two(
     }
 }
 
+/// Legacy provisioning with an initial owner: in mode 2 it still creates a
+/// new community with its first owner and re-converges the same owner, but
+/// refuses to replace an owner (`dual_control_required`, nothing changes).
+/// Mode 1 rotates as before.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn legacy_provisioning_refuses_only_owner_replacement_in_mode_two() {
+    let a = Keys::generate();
+    let (state, _scratch) = relay("cmd_legacy_provision", &a).await;
+    let provision = |host: String, owner: String| {
+        let state = state.clone();
+        let a = a.clone();
+        async move {
+            let body = json!({ "host": host, "initial_owner_pubkey": owner });
+            op(&state, &a, "POST", "/operator/communities", Some(body)).await
+        }
+    };
+    let (owner, rival) = (
+        Keys::generate().public_key().to_hex(),
+        Keys::generate().public_key().to_hex(),
+    );
+    for mode in [1, 2] {
+        set_signer_mode(&state, mode).await;
+        let host = format!("legacy{}.example", Uuid::new_v4().simple());
+        let (status, created) = provision(host.clone(), owner.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["status"], "created", "{created}");
+        let id: Uuid = created["community_id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(owner_of(&state, id).await, owner);
+        let (status, same) = provision(host.clone(), owner.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{same}");
+        assert_eq!(same["status"], "existed", "{same}");
+
+        let rotated = provision(host.clone(), rival.clone()).await;
+        if mode == 1 {
+            assert_eq!(rotated.0, StatusCode::OK, "{}", rotated.1);
+            assert_eq!(owner_of(&state, id).await, rival);
+        } else {
+            dual_control(&rotated);
+            assert_eq!(owner_of(&state, id).await, owner);
+        }
+    }
+}
+
+/// A `nip_fi_policy` command applies the policy in mode 1 (one call) and
+/// mode 2 (propose, then a second operator approves): the receipt keeps the
+/// request's operation id and the proposing operator, whose operation
+/// readback matches it, and the live readback shows the new generation.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn nip_fi_policy_command_applies_and_reads_back_in_both_modes() {
+    const ISSUER: &str = "https://issuer.example/api/goose";
+    let a = Keys::generate();
+    let (mut state, _scratch) = relay("cmd_nip_fi", &a).await;
+    let suffix = format!("{}.example", Uuid::new_v4().simple());
+    let binding = buzz_auth::ProvisionBindingPolicy::parse(
+        &json!({"host_suffix": suffix, "authorized_issuers": [ISSUER]}).to_string(),
+        &json!([{ "issuer": ISSUER, "command_audiences": [format!("https://cmd.{suffix}")] }])
+            .to_string(),
+    )
+    .expect("binding policy");
+    let issuer = buzz_auth::IssuerPolicy::new(
+        ISSUER.to_owned(),
+        vec!["https://commands.example".into()],
+        buzz_auth::TokenClass::DedicatedNipFi,
+        buzz_auth::FreshnessClass::OfflineJwt,
+        vec![jsonwebtoken::Algorithm::ES256],
+        30,
+        3600,
+        None,
+        buzz_auth::JwksSourceContract::new(format!("{ISSUER}/jwks"), 300, 86400).unwrap(),
+    )
+    .unwrap();
+    let config = Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().config);
+    config.nip_fi_provision_binding = Some(binding);
+    config.nip_fi.registry.insert(issuer);
+    config.nip_fi.mode = buzz_auth::NipFiMode::Shadow;
+    config.nip_fi_changes = true;
+    let (b, _c) = operators(&state).await;
+    let owner = Keys::generate();
+    let host = format!("acme.{suffix}");
+    let body = json!({
+        "host": host, "initial_owner_pubkey": owner.public_key().to_hex(), "create_only": true,
+    });
+    let (status, created) = op(&state, &a, "POST", "/operator/communities", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let community_id = created["community_id"].as_str().unwrap().to_owned();
+    let path = "/operator/communities/nip-fi-policy";
+
+    for (mode, generation, desired) in [(1, 1, true), (2, 2, false)] {
+        set_signer_mode(&state, mode).await;
+        let operation_id = Uuid::new_v4();
+        let mut intent = json!({
+            "operation_id": operation_id, "community_id": community_id,
+            "expected_host": host, "actor_pubkey": owner.public_key().to_hex(),
+            "expected_owner_pubkey": owner.public_key().to_hex(),
+            "requires_nip_fi": desired, "expected_policy_generation": generation - 1,
+            "expected_requires_nip_fi": !desired,
+        });
+        if desired {
+            intent["expected_issuer"] = ISSUER.into();
+        }
+        let command = run(&state, mode, &a, &b, "nip_fi_policy", intent).await;
+        let receipt = &command["receipt"]["receipt"];
+        assert_eq!(receipt["operation_id"], json!(operation_id), "{command}");
+        assert_eq!(receipt["operator_pubkey"], a.public_key().to_hex());
+        assert_eq!(receipt["policy_generation"], generation);
+        assert_eq!(receipt["requires_nip_fi"], desired);
+        assert_eq!(command["target_community"], json!(community_id));
+
+        let by_operation = format!("{path}?operation_id={operation_id}");
+        let (status, readback) = op(&state, &a, "GET", &by_operation, None).await;
+        assert_eq!(status, StatusCode::OK, "{readback}");
+        assert_eq!(readback, command["receipt"]);
+        let (status, other) = op(&state, &b, "GET", &by_operation, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{other}");
+
+        let live = format!("{path}?community_id={community_id}&expected_host={host}");
+        let (status, live) = op(&state, &a, "GET", &live, None).await;
+        assert_eq!(status, StatusCode::OK, "{live}");
+        assert_eq!(live["expected_policy_generation"], generation);
+        assert_eq!(live["expected_requires_nip_fi"], desired);
+        assert_eq!(receipt["current_policy_generation"], generation);
+    }
+}
+
+/// The admin-host mount answers command refusals in the admin envelope;
+/// the operator origin answers the same refusal flat.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn command_refusals_use_each_hosts_envelope() {
+    let a = Keys::generate();
+    let (state, _scratch) = relay("cmd_envelope", &a).await;
+    let (b, _c) = operators(&state).await;
+    set_signer_mode(&state, 2).await;
+    let id = Uuid::new_v4();
+    let intent = json!({"pubkey": Keys::generate().public_key().to_hex(), "role": "moderator"});
+    let body = json!({ "kind": "operator_upsert", "intent": intent });
+    let (status, proposed) = admin(
+        &state,
+        &a,
+        "POST",
+        &format!("/commands/{id}/propose"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{proposed}");
+    assert_eq!(proposed["status"], "pending");
+
+    let path = format!("/commands/{id}/approve");
+    let (status, nested) = admin(&state, &a, "POST", &path, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{nested}");
+    let error = nested["error"].as_object().expect("nested error");
+    assert_eq!(error["code"], "same_signer");
+    assert!(error["message"].is_string() && error["requestId"].is_string());
+    assert_eq!(nested.as_object().unwrap().len(), 1, "{nested}");
+
+    let (status, flat) = approve(&state, &a, id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{flat}");
+    assert_eq!(flat["code"], "same_signer");
+    assert_eq!(flat["error"], error["message"]);
+
+    let (status, unknown) = admin(
+        &state,
+        &b,
+        "GET",
+        &format!("/commands/{}", Uuid::new_v4()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
+}
+
 /// A retry with the same id replays the receipt and re-runs only the
 /// post-commit effects; concurrent approvals execute once.
 #[tokio::test]
@@ -503,7 +695,7 @@ async fn retries_replay_and_concurrent_approvals_execute_once() {
     )
     .await;
     assert_eq!(reused.0, StatusCode::CONFLICT);
-    assert_eq!(reused.1["error"], "command_id_reused");
+    assert_eq!(reused.1["code"], "command_id_reused");
 
     // Mode 2 lost approval: the approver retries and gets the same receipt.
     set_signer_mode(&state, 2).await;
@@ -534,7 +726,7 @@ async fn retries_replay_and_concurrent_approvals_execute_once() {
         None,
     )
     .await;
-    assert_eq!(cancel.1["error"], "executed", "{}", cancel.1);
+    assert_eq!(cancel.1["code"], "executed", "{}", cancel.1);
 
     // Concurrent approval by two operators: one executes, both see it.
     let target = Keys::generate().public_key().to_hex();
@@ -573,7 +765,7 @@ async fn retries_replay_and_concurrent_approvals_execute_once() {
     )
     .await;
     assert_eq!(cancel.0, StatusCode::OK, "{}", cancel.1);
-    assert_eq!(approve(&state, &b, id).await.1["error"], "cancelled");
+    assert_eq!(approve(&state, &b, id).await.1["code"], "cancelled");
     let missing = op(
         &state,
         &a,
@@ -600,7 +792,7 @@ async fn signer_mode_change_needs_quorum_and_quiet() {
     )
     .await;
     assert_eq!(refused.0, StatusCode::CONFLICT, "{}", refused.1);
-    assert_eq!(refused.1["error"], "quorum");
+    assert_eq!(refused.1["code"], "quorum");
 
     let (b, _c) = operators(&state).await;
     set_signer_mode(&state, 2).await;
@@ -616,7 +808,7 @@ async fn signer_mode_change_needs_quorum_and_quiet() {
     );
     let noisy = approve(&state, &b, id).await;
     assert_eq!(noisy.0, StatusCode::CONFLICT, "{}", noisy.1);
-    assert_eq!(noisy.1["error"], "not_quiet");
+    assert_eq!(noisy.1["code"], "not_quiet");
     let path = format!("/operator/commands/{pending}/cancel");
     assert_eq!(
         op(&state, &b, "POST", &path, Some(json!({}))).await.0,
