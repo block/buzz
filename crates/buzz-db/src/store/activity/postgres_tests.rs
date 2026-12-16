@@ -799,7 +799,7 @@ impl Fixture {
 /// channel has no follow.
 ///
 /// Mutations: drop `f.state = 'followed'` from the thread's unread → RED (the
-/// followed thread's unread is NULL and the read fails); report the stored
+/// followed thread's unread is false); report the stored
 /// state as is → RED (state `followed`); drop the channel-target guard → RED
 /// (applied).
 #[tokio::test]
@@ -1111,10 +1111,11 @@ async fn activity_the_follow_move_keeps_carried_unread() {
 
 /// An unfollow of a thread in a DM is `invalid` and changes nothing: an
 /// unfollow is stored as a mute, and NIP-RS says it never silences a DM. A
-/// follow and `auto` stay valid there.
+/// follow and `auto` stay valid there. Someone outside the DM is `blocked`
+/// first, so the answer never tells them the DM exists.
 ///
-/// Mutation: drop the DM check → RED (applied, and the thread stops being
-/// unread).
+/// Mutations: drop the DM check → RED (applied, and the thread stops being
+/// unread); check for a DM before access → RED (the outsider gets `invalid`).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_a_dm_thread_cannot_be_unfollowed() {
@@ -1132,6 +1133,19 @@ async fn activity_a_dm_thread_cannot_be_unfollowed() {
     for follow in [Follow::Followed, Follow::Auto] {
         assert_eq!(f.follow(&asked, follow).await, IntentOutcome::Applied);
     }
+    let outsider = Keys::generate();
+    let unfollow = ReadIntent::SetFollow {
+        target: f.target(Some(&asked)),
+        follow: Follow::Unfollowed,
+    };
+    let outcome =
+        f.db.apply_personal_read_intent(
+            crate::Scope::User(f.community, outsider.public_key()),
+            &unfollow,
+        )
+        .await
+        .expect("apply intent");
+    assert_eq!(outcome, IntentOutcome::Blocked);
 }
 
 /// [`earns_attention_sql`](super::attention::earns_attention_sql) gives the

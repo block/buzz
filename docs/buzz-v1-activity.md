@@ -283,23 +283,29 @@ client that reads it.
   in NIP-11 `supported_extensions`. The same move, once, alongside the
   carryover ([Moving over from NIP-RS](#moving-over-from-nip-rs)), in this
   order:
-  1. One `set_follow` per followed or unfollowed thread, 100 to a request,
-     then stop writing follows to the client's own synced follows. These may
-     go before, between or after the `carry_unread` requests: a `set_follow`
-     leaves the carryover open. For a thread in a DM, send `auto` in place
-     of an unfollow: `unfollowed` is `invalid` there, because an unfollow
-     never silences a DM.
-  2. Wait until every `carry_unread` request has a known outcome for every
+  1. When the client takes its NIP-RS state for the carryover, note for each
+     followed thread the newest eligible message of it the client has at
+     that moment, by id. Step 4 marks through that message and no later one.
+  2. One `set_follow` per followed or unfollowed thread, 100 to a request,
+     then stop writing the moved follows to the client's own synced follows.
+     These may go before, between or after the `carry_unread` requests: a
+     `set_follow` leaves the carryover open. Leave an unfollowed thread in a
+     DM out of the move, and in the synced follows as it was: `unfollowed`
+     is `invalid` there, and `auto` would drop the unfollow and clear a mute
+     set with `set_state`.
+  3. Wait until every `carry_unread` request has a known outcome for every
      intent in it. The carryover's hold (its step 4) already holds every mark
      until then.
-  3. Then one `mark_through` for each followed thread that was not carried,
-     to the newest message of that thread the client has. Following a thread
-     makes its earlier replies unread ([Thread follows](#thread-follows)),
-     and NIP-RS showed this one read, so the mark puts back what the person
-     saw; without it, moving every follow at once lights up every thread.
+  4. Then one `mark_through` for each followed thread that was not carried,
+     to the message noted for it in step 1; send none for a thread with no
+     noted message. Following a thread makes its earlier replies unread
+     ([Thread follows](#thread-follows)), and NIP-RS showed this one read, so
+     the mark puts back what the person saw; without it, moving every follow
+     at once lights up every thread. A reply that arrived after step 1, live
+     or in a `set_follow` response, stays unread: the person has not seen it.
      Never send one for a carried thread: it would clear the carried flag.
      The first of these marks closes the carryover, which is why they wait
-     for step 2.
+     for step 3.
 
 All of this is client code. The relay serves the reads; it does not make them.
 For Buzz's own clients that is buzz-app for the desktop and web app, and

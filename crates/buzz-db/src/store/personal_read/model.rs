@@ -57,8 +57,8 @@ impl ReadState {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Follow {
-    /// Listed and unread on any reply that earns attention, with no 30-day
-    /// engagement window.
+    /// Listed, and unread when its newest reply is someone else's and after
+    /// the read position, with no 30-day engagement window.
     Followed,
     /// Never unread; mentions are still counted. Stored as `muted`. `invalid`
     /// on a DM thread, since an unfollow never silences a DM.
@@ -137,7 +137,7 @@ pub enum ReadIntent {
     },
     /// Follow, unfollow or reset a thread. A channel target is `invalid`, and
     /// so is an unfollow of a DM thread.
-    /// Advertised as the `thread_follow` feature.
+    /// Advertised as `buzz-v1-thread-follow` in NIP-11 `supported_extensions`.
     SetFollow {
         /// Canonical thread; `root_id` is required.
         target: ReadTarget,
