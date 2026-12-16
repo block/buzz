@@ -192,40 +192,78 @@ async fn mentionable_group_members(
     Ok(members)
 }
 
-/// `stored` as push sees it: every current member of a mentionable group it
-/// tags with `g` counts as `p`-tagged, exactly as if the author had tagged
-/// them one by one. Returns `None` when that adds no one. The copy is only
-/// for matching; it is never stored or delivered.
-fn with_group_recipients(
-    stored: &buzz_core::StoredEvent,
-    group_members: &HashMap<uuid::Uuid, Vec<String>>,
-) -> Option<buzz_core::StoredEvent> {
-    if group_members.is_empty() {
-        return None;
-    }
-    let mut recipients: HashSet<&str> = mentioned_readers(&stored.event);
-    // Writing to a group does not mention its author, who is usually a member.
-    let author = stored.event.pubkey.to_hex();
-    recipients.insert(author.as_str());
-    let mut added = Vec::new();
-    for group in crate::handlers::groups::mentioned_groups_lenient(stored) {
-        for member in group_members.get(&group).into_iter().flatten() {
-            if recipients.insert(member.as_str()) {
-                added.push(member.clone());
-            }
-        }
-    }
-    if added.is_empty() {
-        return None;
-    }
-    let mut expanded = stored.clone();
-    for member in added {
-        expanded
+/// The people an event mentions as push sees it: its `p` tags plus every
+/// current member of a mentionable group it tags with `g`, exactly as if the
+/// author had tagged them one by one (never the author for a group).
+///
+/// Matching reads this set rather than a copy of the event with one `p` tag
+/// per member: a group can have thousands of members, and a copy would be
+/// walked again for every lease's `#p` filter and every subscription's
+/// `p_tags_max`, costing members × leases per message.
+struct Recipients<'a> {
+    /// Every distinct mentioned pubkey (hex), group members included.
+    readers: HashSet<&'a str>,
+    /// The number `p_tags_max` compares: the event's own `p` tags, as
+    /// counted without groups, plus each group member they did not name.
+    count: u64,
+    /// Whether groups added anyone, so `#p` filters need the set.
+    expanded: bool,
+}
+
+impl<'a> Recipients<'a> {
+    fn of(
+        stored: &'a buzz_core::StoredEvent,
+        group_members: &'a HashMap<uuid::Uuid, Vec<String>>,
+        author: &'a str,
+    ) -> Self {
+        let mut readers = mentioned_readers(&stored.event);
+        let mut count = stored
             .event
             .tags
-            .push(nostr::Tag::parse(["p", member.as_str()]).ok()?);
+            .iter()
+            .filter(|t| {
+                t.as_slice().first().is_some_and(|name| name == "p")
+                    && !is_workflow_owner_attribution(&stored.event, t)
+            })
+            .count() as u64;
+        let mut expanded = false;
+        if !group_members.is_empty() {
+            for group in crate::handlers::groups::mentioned_groups_lenient(stored) {
+                for member in group_members.get(&group).into_iter().flatten() {
+                    // Writing to a group does not mention its author.
+                    if member != author && readers.insert(member.as_str()) {
+                        count += 1;
+                        expanded = true;
+                    }
+                }
+            }
+        }
+        Self {
+            readers,
+            count,
+            expanded,
+        }
     }
-    Some(expanded)
+
+    /// Whether `filter` matches `stored` with these recipients as its `p`
+    /// tags. A `#p` constraint is a set lookup for each of the filter's
+    /// values; the rest of the filter is matched against the event as sent.
+    fn filter_matches(&self, filter: &Filter, stored: &buzz_core::StoredEvent) -> bool {
+        let p = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
+        let wanted = match filter.generic_tags.get(&p) {
+            Some(wanted) if self.expanded => wanted,
+            _ => return filters_match(std::slice::from_ref(filter), stored),
+        };
+        if !wanted
+            .iter()
+            .any(|value| self.readers.contains(value.as_str()))
+        {
+            return false;
+        }
+        let mut rest = filter.clone();
+        rest.generic_tags.remove(&p);
+        filters_match(std::slice::from_ref(&rest), stored)
+    }
 }
 
 async fn load_match_context(
@@ -413,15 +451,14 @@ fn match_job(
     let mut wakes = Vec::new();
     // Members of the mentionable groups the event tags count as `p`-tagged
     // for every mention rule below: `#p` filters, the non-member exception
-    // and `p_tags_max`. Authorization still reads the event as sent.
-    let expanded = with_group_recipients(&job.event, &context.group_members);
-    let matched = expanded.as_ref().unwrap_or(&job.event);
-    // Collected once per event: the per-lease check below runs for every
-    // non-member lease on every listed-channel message.
-    let mentioned = match job.event.channel_id {
-        Some(channel) if context.listed.contains(&channel) => mentioned_readers(&matched.event),
-        _ => HashSet::new(),
-    };
+    // and `p_tags_max`. Authorization still reads the event as sent. The set
+    // and the count are built once per event, not per lease or subscription.
+    let event_author = job.event.event.pubkey.to_hex();
+    let recipients = Recipients::of(&job.event, &context.group_members, &event_author);
+    let listed = job
+        .event
+        .channel_id
+        .is_some_and(|channel| context.listed.contains(&channel));
     for lease in &context.leases {
         let author_hex = hex::encode(&lease.author);
         if !reader_authorized_for_event(&job.event.event, &author_hex) {
@@ -431,7 +468,7 @@ fn match_job(
             if !context
                 .memberships
                 .contains(&(channel, lease.author.clone()))
-                && !mentioned.contains(author_hex.as_str())
+                && !(listed && recipients.readers.contains(author_hex.as_str()))
             {
                 continue;
             }
@@ -443,22 +480,15 @@ fn match_job(
                 serde_json::from_value(serde_json::Value::Object(sub.filter.clone()))?;
             if !push_filter_authorized_for_event(&filter, &job.event.event, &author_hex)
                 || !push_filter_reads_channel(&filter, job.event.channel_id, &context.named_only)
-                || !filters_match(std::slice::from_ref(&filter), matched)
+                || !recipients.filter_matches(&filter, &job.event)
             {
                 continue;
             }
             let ignored = sub.ignore.iter().any(|raw| {
                 serde_json::from_value::<Filter>(serde_json::Value::Object(raw.clone()))
-                    .is_ok_and(|f| filters_match(&[f], matched))
+                    .is_ok_and(|f| recipients.filter_matches(&f, &job.event))
             });
-            let p_count = matched
-                .event
-                .tags
-                .iter()
-                .filter(|t| {
-                    t.kind().to_string() == "p" && !is_workflow_owner_attribution(&matched.event, t)
-                })
-                .count() as u64;
+            let p_count = recipients.count;
             if ignored
                 || sub
                     .suppress
@@ -1361,6 +1391,56 @@ mod tests {
             0,
             "system named by #h"
         );
+    }
+
+    /// A large group is matched as a set, never as one `p` tag per member:
+    /// the count is the event's own `p` tags plus each member they did not
+    /// name (not the author), a `#p` filter matches any member, and the rest
+    /// of a filter with `#p` still applies to the event as sent.
+    /// Mutations: count the author, count a member already `p`-tagged, or
+    /// drop the non-`p` part of a `#p` filter → RED.
+    #[test]
+    fn recipients_match_a_large_group_as_a_set() {
+        let sender = nostr::Keys::generate();
+        let author = sender.public_key().to_hex();
+        let named = nostr::Keys::generate().public_key().to_hex();
+        let group = uuid::Uuid::new_v4();
+        let mut members: Vec<String> = (0..5_000)
+            .map(|_| nostr::Keys::generate().public_key().to_hex())
+            .collect();
+        members.push(author.clone());
+        members.push(named.clone());
+        let last = members[4_999].clone();
+        let event = EventBuilder::new(Kind::Custom(9), "hi")
+            .tags([
+                Tag::parse(["p", named.as_str()]).unwrap(),
+                Tag::parse(["p", named.as_str()]).unwrap(),
+                Tag::parse(["g", &group.to_string()]).unwrap(),
+                Tag::parse(["t", "news"]).unwrap(),
+            ])
+            .sign_with_keys(&sender)
+            .unwrap();
+        let stored = buzz_core::StoredEvent::new(event, Some(uuid::Uuid::new_v4()));
+        let group_members: HashMap<uuid::Uuid, Vec<String>> =
+            [(group, members)].into_iter().collect();
+        let recipients = Recipients::of(&stored, &group_members, &author);
+        // Two `p` tags as sent, plus 5,000 members; not the author, and not
+        // `named` a second time.
+        assert_eq!(recipients.count, 5_002);
+        assert!(!recipients.readers.contains(author.as_str()));
+        let filter = |json: Value| -> Filter { serde_json::from_value(json).unwrap() };
+        assert!(recipients.filter_matches(
+            &filter(serde_json::json!({"kinds": [9], "#p": [last], "#t": ["news"]})),
+            &stored
+        ));
+        assert!(!recipients.filter_matches(
+            &filter(serde_json::json!({"kinds": [9], "#p": [last], "#t": ["other"]})),
+            &stored
+        ));
+        assert!(!recipients.filter_matches(
+            &filter(serde_json::json!({"kinds": [9], "#p": [author]})),
+            &stored
+        ));
     }
 
     /// A member of a mentionable group the event tags with `g` counts as
