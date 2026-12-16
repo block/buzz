@@ -199,11 +199,11 @@ async fn cmd_delete_record(client: &BuzzClient, agent_hex: &str) -> Result<(), C
         })?;
     if let Some(remaining) = remaining {
         let why = if remaining.created_at > created_at {
-            "it was published again after the deletion, most likely by a Buzz Desktop \
-             that still runs this agent; delete the agent there instead"
+            "a record dated after the deletion remains, which the deletion cannot cover; \
+             if a Buzz Desktop still runs this agent, delete the agent there instead"
         } else {
             "the relay did not apply the deletion; try again once your clock has passed \
-             the record's created_at (an earlier rerun resends the same deletion)"
+             the deletion's created_at (an earlier rerun resends the same deletion)"
         };
         return Err(CliError::Other(format!(
             "relay accepted deletion {event_id} but the record is still live \
@@ -1551,7 +1551,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_record_blames_a_republish_when_a_newer_record_appears() {
+    async fn delete_record_reports_a_newer_dated_record_that_survives() {
         let keys = nostr::Keys::generate();
         let agent = hex64('a');
         let now = Timestamp::now().as_secs();
@@ -1570,7 +1570,7 @@ mod tests {
         .await;
         let result = cmd_delete_record(&client_for(&url, &keys), &agent).await;
         assert!(
-            matches!(&result, Err(CliError::Other(m)) if m.contains("published again")),
+            matches!(&result, Err(CliError::Other(m)) if m.contains("dated after the deletion")),
             "{result:?}"
         );
     }
