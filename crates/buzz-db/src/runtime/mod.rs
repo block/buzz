@@ -20,7 +20,7 @@ pub(crate) use connection_observability::{
 };
 pub use control_plane::ControlPlane;
 pub use scope::{channel_from_db, Scope, WriteScope, HOME_CHANNEL_ID};
-pub(crate) use scope::{channel_less_sql, channel_to_db};
+pub(crate) use scope::{channel_less_sql, channel_to_db, ChannelFilter};
 
 use crate::{deletion, event, DbError, EventQuery, Result};
 use buzz_datastore_tracing::datastore_span;

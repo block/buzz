@@ -2430,14 +2430,15 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
     let reader = compact_function(hydration, "hydrate_git_visible");
     assert!(
         reader.contains("letkeys=validate(hits)?;")
-            && reader.contains("lookup_on(&mutconn,community,&keys,Some(reader)).await"),
+            && reader
+                .contains("lookup_on(&mutconn,community,&everything,&keys,Some(reader)).await"),
         "Git search hydration must validate and look up the original hit pairs"
     );
     let routed = compact_function(hydration, "get_events_by_ids_at_routed");
     assert!(
         routed.contains("letkeys=validate(hits)?;")
-            && routed.contains("lookup_on(&muttx,community,&keys,None).await")
-            && routed.contains("lookup_on(&mutconn,community,&keys,None).await"),
+            && routed.contains("lookup_on(&muttx,community,&channels,&keys,None).await")
+            && routed.contains("lookup_on(&mutconn,community,&channels,&keys,None).await"),
         "routed hydration must validate and use the paired keys on both pools"
     );
     let validate = compact_function(hydration, "validate");
@@ -2449,7 +2450,7 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
     );
     let lookup = compact_function(hydration, "lookup_on");
     assert!(
-        lookup.contains("letmutquery=lookup_sql(community,keys);")
+        lookup.contains("letmutquery=lookup_sql(community,channels,keys);")
             && lookup.contains("query.build().persistent(false).fetch_all(conn).await?"),
         "hydration must execute the SQL built from the paired keys"
     );

@@ -863,6 +863,9 @@ async fn run_atomic_mutation(
                     action_id,
                     lease_token,
                     target,
+                    // A target stored in another channel is refused before it
+                    // is deleted: the counters above were read in this one.
+                    ctx.channel_id,
                     parent_id.as_deref(),
                     root_id.as_deref(),
                     &state.relay_keypair,

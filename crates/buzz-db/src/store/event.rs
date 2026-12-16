@@ -1939,25 +1939,33 @@ pub async fn get_event_by_id(
     get_event_by_id_with_operation(
         pool,
         community_id,
+        &crate::ChannelFilter::all(),
         id_bytes,
         crate::observability::WriterOperation::Authorization,
     )
     .await
 }
 
+/// [`get_event_by_id`] in the channels `channels` names. The channel test is
+/// in the SQL, so a row of another channel is never decoded.
 pub(crate) async fn get_event_by_id_with_operation(
     pool: &PgPool,
     community_id: CommunityId,
+    channels: &crate::ChannelFilter,
     id_bytes: &[u8],
     operation: crate::observability::WriterOperation,
 ) -> Result<Option<StoredEvent>> {
     let mut connection = crate::observability::acquire_writer(pool, operation).await?;
     let row = sqlx::query(
         "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
-         FROM events WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+         FROM events WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL \
+           AND ($3 OR COALESCE(channel_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY($4)) \
+         ORDER BY created_at DESC LIMIT 1",
     )
     .bind(community_id.as_uuid())
     .bind(id_bytes)
+    .bind(channels.all)
+    .bind(&channels.channels)
     .fetch_optional(&mut *connection)
     .await?;
 
@@ -1973,6 +1981,7 @@ pub(crate) async fn get_event_by_id_with_operation(
 pub(crate) async fn get_event_by_id_and_created_at_with_operation(
     pool: &PgPool,
     community_id: CommunityId,
+    channels: &crate::ChannelFilter,
     id_bytes: &[u8],
     created_at_secs: i64,
     operation: crate::observability::WriterOperation,
@@ -1982,11 +1991,14 @@ pub(crate) async fn get_event_by_id_and_created_at_with_operation(
     let mut connection = crate::observability::acquire_writer(pool, operation).await?;
     let row = sqlx::query(
         "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
-         FROM events WHERE community_id = $1 AND created_at = $2 AND id = $3 AND deleted_at IS NULL",
+         FROM events WHERE community_id = $1 AND created_at = $2 AND id = $3 AND deleted_at IS NULL \
+           AND ($4 OR COALESCE(channel_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY($5))",
     )
     .bind(community_id.as_uuid())
     .bind(created_at)
     .bind(id_bytes)
+    .bind(channels.all)
+    .bind(&channels.channels)
     .fetch_optional(&mut *connection)
     .await?;
 
@@ -2070,25 +2082,32 @@ pub async fn get_event_by_id_including_deleted(
     get_event_by_id_including_deleted_with_operation(
         pool,
         community_id,
+        &crate::ChannelFilter::all(),
         id_bytes,
         crate::observability::WriterOperation::Authorization,
     )
     .await
 }
 
+/// [`get_event_by_id_including_deleted`] in the channels `channels` names.
 pub(crate) async fn get_event_by_id_including_deleted_with_operation(
     pool: &PgPool,
     community_id: CommunityId,
+    channels: &crate::ChannelFilter,
     id_bytes: &[u8],
     operation: crate::observability::WriterOperation,
 ) -> Result<Option<StoredEvent>> {
     let mut connection = crate::observability::acquire_writer(pool, operation).await?;
     let row = sqlx::query(
         "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
-         FROM events WHERE community_id = $1 AND id = $2 ORDER BY created_at DESC LIMIT 1",
+         FROM events WHERE community_id = $1 AND id = $2 \
+           AND ($3 OR COALESCE(channel_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY($4)) \
+         ORDER BY created_at DESC LIMIT 1",
     )
     .bind(community_id.as_uuid())
     .bind(id_bytes)
+    .bind(channels.all)
+    .bind(&channels.channels)
     .fetch_optional(&mut *connection)
     .await?;
 
@@ -2110,15 +2129,18 @@ pub async fn get_events_by_ids(
     get_events_by_ids_with_operation(
         pool,
         community_id,
+        &crate::ChannelFilter::all(),
         ids,
         crate::observability::WriterOperation::SubscriptionHistory,
     )
     .await
 }
 
+/// [`get_events_by_ids`] in the channels `channels` names.
 pub(crate) async fn get_events_by_ids_with_operation(
     pool: &PgPool,
     community_id: CommunityId,
+    channels: &crate::ChannelFilter,
     ids: &[&[u8]],
     operation: crate::observability::WriterOperation,
 ) -> Result<Vec<StoredEvent>> {
@@ -2126,16 +2148,17 @@ pub(crate) async fn get_events_by_ids_with_operation(
         return Ok(vec![]);
     }
     let mut conn = crate::observability::acquire_writer(pool, operation).await?;
-    get_events_by_ids_on(&mut conn, community_id, ids).await
+    get_events_by_ids_on(&mut conn, community_id, channels, ids).await
 }
 
 /// [`get_events_by_ids`] on a specific session.
 pub(crate) async fn get_events_by_ids_on(
     conn: &mut sqlx::PgConnection,
     community_id: CommunityId,
+    channels: &crate::ChannelFilter,
     ids: &[&[u8]],
 ) -> Result<Vec<StoredEvent>> {
-    // scope-lint: manual: events WHERE community_id = bind
+    // scope-lint: manual: events WHERE community_id = bind first; the channel test only ANDs
     if ids.is_empty() {
         return Ok(vec![]);
     }
@@ -2146,7 +2169,11 @@ pub(crate) async fn get_events_by_ids_on(
          FROM events WHERE community_id = ",
     );
     qb.push_bind(community_id.as_uuid());
-    qb.push(" AND deleted_at IS NULL AND id IN (");
+    qb.push(" AND deleted_at IS NULL AND (");
+    qb.push_bind(channels.all);
+    qb.push(" OR COALESCE(channel_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY(");
+    qb.push_bind(channels.channels.clone());
+    qb.push(")) AND id IN (");
     let mut sep = qb.separated(", ");
     for id in ids {
         sep.push_bind(id.to_vec());
@@ -2724,12 +2751,6 @@ fn git_replica_probe(query: &EventQuery) -> Option<EventQuery> {
     Some(probe)
 }
 
-/// `event` when its channel is one `scope` names, else `None`: an id found in
-/// another channel reads as missing ([`Scope::holds_channel`]).
-fn held_by(scope: &Scope, event: Option<StoredEvent>) -> Option<StoredEvent> {
-    event.filter(|event| scope.holds_channel(event.channel_id))
-}
-
 impl Db {
     /// Inserts an event. Returns `(StoredEvent, was_inserted)` — `false` on duplicate.
     ///
@@ -3279,8 +3300,14 @@ impl Db {
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
         let community_id = scope.community_key()?;
-        let found = crate::event::get_event_by_id(&self.pool, community_id, id_bytes).await?;
-        Ok(held_by(&scope, found))
+        crate::event::get_event_by_id_with_operation(
+            &self.pool,
+            community_id,
+            &scope.channel_filter(),
+            id_bytes,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await
     }
 
     /// Fetch an event as a prerequisite of an event write or durable
@@ -3294,14 +3321,14 @@ impl Db {
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
         let community_id = scope.community_key()?;
-        let found = crate::event::get_event_by_id_with_operation(
+        crate::event::get_event_by_id_with_operation(
             &self.pool,
             community_id,
+            &scope.channel_filter(),
             id_bytes,
             crate::observability::WriterOperation::EventWrite,
         )
-        .await?;
-        Ok(held_by(&scope, found))
+        .await
     }
 
     /// Partition-pruned fetch of a single event by `(community_id, created_at, id)`
@@ -3319,15 +3346,15 @@ impl Db {
         created_at_secs: i64,
     ) -> Result<Option<StoredEvent>> {
         let community_id = scope.community_key()?;
-        let found = crate::event::get_event_by_id_and_created_at_with_operation(
+        crate::event::get_event_by_id_and_created_at_with_operation(
             &self.pool,
             community_id,
+            &scope.channel_filter(),
             id_bytes,
             created_at_secs,
             crate::observability::WriterOperation::EventWrite,
         )
-        .await?;
-        Ok(held_by(&scope, found))
+        .await
     }
 
     /// Checks the writer for a live event by its signed ID and timestamp.
@@ -3355,10 +3382,14 @@ impl Db {
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
         let community_id = scope.community_key()?;
-        let found =
-            crate::event::get_event_by_id_including_deleted(&self.pool, community_id, id_bytes)
-                .await?;
-        Ok(held_by(&scope, found))
+        crate::event::get_event_by_id_including_deleted_with_operation(
+            &self.pool,
+            community_id,
+            &scope.channel_filter(),
+            id_bytes,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await
     }
 
     /// Fetch an event including tombstones as a prerequisite of an event
@@ -3375,14 +3406,14 @@ impl Db {
         id_bytes: &[u8],
     ) -> Result<Option<StoredEvent>> {
         let community_id = scope.community_key()?;
-        let found = crate::event::get_event_by_id_including_deleted_with_operation(
+        crate::event::get_event_by_id_including_deleted_with_operation(
             &self.pool,
             community_id,
+            &scope.channel_filter(),
             id_bytes,
             crate::observability::WriterOperation::EventWrite,
         )
-        .await?;
-        Ok(held_by(&scope, found))
+        .await
     }
 
     /// Soft-delete the live row for an addressable coordinate `(kind, pubkey, d_tag)`
@@ -3463,15 +3494,14 @@ impl Db {
     #[datastore_span(name = "get_events_by_ids", system = "postgresql")]
     pub async fn get_events_by_ids(&self, scope: Scope, ids: &[&[u8]]) -> Result<Vec<StoredEvent>> {
         let community_id = scope.community_key()?;
-        let mut found = crate::event::get_events_by_ids_with_operation(
+        crate::event::get_events_by_ids_with_operation(
             &self.pool,
             community_id,
+            &scope.channel_filter(),
             ids,
             crate::observability::WriterOperation::Authorization,
         )
-        .await?;
-        found.retain(|event| scope.holds_channel(event.channel_id));
-        Ok(found)
+        .await
     }
 
     /// Atomically insert an event AND its thread metadata in a single transaction.

@@ -301,6 +301,7 @@ pub async fn enqueue_pending_reminder(pool: &PgPool, reminder: &DueReminderKey) 
 pub async fn pending_reminder(
     pool: &PgPool,
     community_id: CommunityId,
+    channel_id: Option<Uuid>,
     event_id: &[u8],
     created_at: DateTime<Utc>,
 ) -> Result<Option<PendingReminder>> {
@@ -315,6 +316,7 @@ pub async fn pending_reminder(
           AND e.created_at = $2
           AND e.id = $3
           AND e.kind = $4
+          AND COALESCE(e.channel_id, '00000000-0000-0000-0000-000000000000'::uuid) = $5
           AND e.not_before IS NOT NULL
           AND e.deleted_at IS NULL
         "#,
@@ -323,6 +325,7 @@ pub async fn pending_reminder(
     .bind(created_at)
     .bind(event_id)
     .bind(KIND_EVENT_REMINDER as i32)
+    .bind(crate::channel_to_db(channel_id))
     .fetch_optional(pool)
     .await?;
 
@@ -539,11 +542,15 @@ impl Db {
         event_id: &[u8],
         event_created_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<PendingReminder>> {
-        let (community_id, _) = scope.channel_or_home_key()?;
-        let found =
-            crate::reminder::pending_reminder(&self.pool, community_id, event_id, event_created_at)
-                .await?;
-        Ok(found.filter(|pending| scope.holds_channel(pending.reminder.channel_id)))
+        let (community_id, channel_id) = scope.channel_or_home_key()?;
+        crate::reminder::pending_reminder(
+            &self.pool,
+            community_id,
+            channel_id,
+            event_id,
+            event_created_at,
+        )
+        .await
     }
 
     /// Atomically claim a due reminder using a caller-supplied delivery stamp.
@@ -1102,7 +1109,7 @@ mod postgres_tests {
         let id = event.id.as_bytes().to_vec();
         let created = DateTime::from_timestamp(now, 0).unwrap();
 
-        let found = pending_reminder(&pool, community, &id, created)
+        let found = pending_reminder(&pool, community, None, &id, created)
             .await
             .unwrap()
             .expect("live reminder resolves");
@@ -1112,18 +1119,19 @@ mod postgres_tests {
         assert!(!found.community_archived);
 
         // The same id in another community is not this reminder.
-        assert!(pending_reminder(&pool, other, &id, created)
+        assert!(pending_reminder(&pool, other, None, &id, created)
             .await
             .unwrap()
             .is_none());
         // An unknown id and a wrong created_at resolve to nothing.
-        assert!(pending_reminder(&pool, community, &[7; 32], created)
+        assert!(pending_reminder(&pool, community, None, &[7; 32], created)
             .await
             .unwrap()
             .is_none());
         assert!(pending_reminder(
             &pool,
             community,
+            None,
             &id,
             created + chrono::Duration::seconds(1)
         )
@@ -1138,7 +1146,7 @@ mod postgres_tests {
             .await
             .unwrap();
         assert!(
-            pending_reminder(&pool, community, &id, created)
+            pending_reminder(&pool, community, None, &id, created)
                 .await
                 .unwrap()
                 .expect("archived community resolves")
@@ -1152,7 +1160,7 @@ mod postgres_tests {
 
         // `delivered_at` follows the claim: held, released, confirmed.
         let delivered_at = || async {
-            pending_reminder(&pool, community, &id, created)
+            pending_reminder(&pool, community, None, &id, created)
                 .await
                 .unwrap()
                 .expect("live reminder resolves")
@@ -1191,7 +1199,7 @@ mod postgres_tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(pending_reminder(&pool, community, &id, created)
+        assert!(pending_reminder(&pool, community, None, &id, created)
             .await
             .unwrap()
             .is_none());
@@ -1295,6 +1303,94 @@ mod postgres_tests {
                 .await
                 .unwrap();
             assert_eq!(pending.is_some(), found, "{scope:?}");
+        }
+    }
+
+    /// The nil channel is the home channel: a home reminder stored with either
+    /// home form (NULL or the nil id) is found, claimed, released and confirmed
+    /// the same way through [`Scope::Home`] and through `Scope::Channel(nil)`,
+    /// and no other channel reaches it.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_home_reminder_is_reached_through_home_and_the_nil_channel() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let db = Db::new(&crate::DbConfig {
+            database_url: std::env::var("BUZZ_TEST_DATABASE_URL")
+                .or_else(|_| std::env::var("DATABASE_URL"))
+                .unwrap_or_else(|_| TEST_DB_URL.to_owned()),
+            ..crate::DbConfig::default()
+        })
+        .await
+        .expect("connect");
+        let channel_less = [
+            ("home-null", "NULL::uuid"),
+            ("home-nil", "'00000000-0000-0000-0000-000000000000'::uuid"),
+        ];
+        for (form, stored) in channel_less {
+            for (name, scope) in [
+                ("home", Scope::Home(community)),
+                ("nil", Scope::Channel(community, crate::HOME_CHANNEL_ID)),
+            ] {
+                let d = format!("{form}-{name}");
+                let (id, created) = stored_reminder(&pool, community, &d).await;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE events SET channel_id = {stored} WHERE community_id = $1 AND id = $2"
+                )))
+                .bind(community.as_uuid())
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+                let at = format!("{d} ({scope:?})");
+                let stamp = claim_token(Uuid::now_v7());
+
+                assert!(
+                    db.pending_reminder(scope.clone(), &id, created)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    "pending {at}"
+                );
+                assert!(
+                    db.claim_due_reminder_with_stamp(scope.clone(), &id, created, stamp)
+                        .await
+                        .unwrap(),
+                    "claim {at}"
+                );
+                assert_eq!(delivered_at(&pool, community, &id).await, Some(stamp));
+                assert!(
+                    db.release_due_reminder(scope.clone(), &id, created, stamp)
+                        .await
+                        .unwrap(),
+                    "release {at}"
+                );
+                assert_eq!(delivered_at(&pool, community, &id).await, None);
+                assert!(
+                    db.claim_due_reminder_with_stamp(scope.clone(), &id, created, stamp)
+                        .await
+                        .unwrap(),
+                    "claim again {at}"
+                );
+                assert!(
+                    db.confirm_due_reminder(scope.clone(), &id, created, stamp)
+                        .await
+                        .unwrap(),
+                    "confirm {at}"
+                );
+
+                // A real channel reaches neither home form.
+                let other = Scope::Channel(community, Uuid::new_v4());
+                assert!(db
+                    .pending_reminder(other.clone(), &id, created)
+                    .await
+                    .unwrap()
+                    .is_none());
+                assert!(!db
+                    .claim_due_reminder_with_stamp(other, &id, created, stamp)
+                    .await
+                    .unwrap());
+            }
         }
     }
 
@@ -1539,7 +1635,7 @@ mod postgres_tests {
         insert_event(&pool, community, &event, None).await.unwrap();
         let created = DateTime::from_timestamp(now, 0).unwrap();
         assert!(
-            pending_reminder(&pool, community, event.id.as_bytes(), created)
+            pending_reminder(&pool, community, None, event.id.as_bytes(), created)
                 .await
                 .unwrap()
                 .is_none()
