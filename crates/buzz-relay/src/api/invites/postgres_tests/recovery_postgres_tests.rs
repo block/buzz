@@ -327,11 +327,11 @@ mod postgres_tests {
         }
     }
 
-    /// Recovery preserves a leave made during partial completion, rejects stale
-    /// generations after removal/re-addition, and still enforces the original actor.
+    /// Recovery preserves a leave made during partial completion, finishes only the
+    /// current generation after removal/re-addition, and still enforces the original actor.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn pending_join_preserves_leaves_and_fences_old_admissions() {
+    async fn pending_join_preserves_leaves_and_finishes_only_the_current_admission() {
         let host = format!("join-fence-{}.example", Uuid::new_v4().simple());
         let state = invite_test_state(&host).await.unwrap();
         let community = state
@@ -364,19 +364,19 @@ mod postgres_tests {
                 .await
                 .unwrap();
         }
-        let old = state
+        let first = state
             .db
             .pending_default_channel_join(Scope::Home(community), &member_hex)
             .await
             .unwrap()
-            .unwrap()
-            .token;
+            .unwrap();
+        let old = first.token;
         assert!(state
             .db
-            .put_pending_default_member(
+            .put_default_member(
                 Scope::Channel(community, a),
                 &member.public_key().to_bytes(),
-                old
+                first.admitted_at
             )
             .await
             .unwrap()
@@ -412,28 +412,18 @@ mod postgres_tests {
             )
             .await
             .unwrap();
-        let new = state
+        let renewed = state
             .db
             .pending_default_channel_join(Scope::Home(community), &member_hex)
             .await
             .unwrap()
-            .unwrap()
-            .token;
+            .unwrap();
+        let new = renewed.token;
         assert_ne!(old, new);
         let c = create_channel(&state, &tenant, &owner, &[]).await;
         edit_channel(&state, &tenant, &owner, c, &[&["auto_join", "true"]])
             .await
             .unwrap();
-        assert!(state
-            .db
-            .put_pending_default_member(
-                Scope::Channel(community, c),
-                &member.public_key().to_bytes(),
-                old
-            )
-            .await
-            .unwrap()
-            .is_none());
         state
             .db
             .finish_default_channel_join(Scope::Home(community), &member_hex, old)
@@ -452,10 +442,10 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .put_pending_default_member(
+                .put_default_member(
                     Scope::Channel(community, a),
                     &member.public_key().to_bytes(),
-                    new
+                    renewed.admitted_at
                 )
                 .await
                 .unwrap()
@@ -488,5 +478,507 @@ mod postgres_tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    // ---- Home step, then channel steps by the durable outbox job ----
+
+    use crate::handlers::default_channel_join_worker as join_worker;
+    use crate::handlers::side_effects::finish_default_channel_joins;
+    use crate::test_support::OneCommunity;
+    use buzz_db::relay_members::DEFAULT_CHANNEL_JOIN_KIND;
+    use tokio_util::sync::CancellationToken;
+
+    /// `(dedup_key, channel_id, state)` of the community's default-channel items.
+    async fn join_items(
+        state: &AppState,
+        community: buzz_core::CommunityId,
+    ) -> Vec<(Option<String>, Uuid, String)> {
+        sqlx::query_as(
+            "SELECT dedup_key, channel_id, state FROM outbox \
+             WHERE community_id = $1 AND kind = $2 ORDER BY created_at, id",
+        )
+        .bind(community.as_uuid())
+        .bind(DEFAULT_CHANNEL_JOIN_KIND)
+        .fetch_all(state.db.pool())
+        .await
+        .unwrap()
+    }
+
+    /// Make the community's items due and run one tick of the relay's own
+    /// worker over that community only.
+    async fn run_join_worker(state: &Arc<AppState>, community: buzz_core::CommunityId) {
+        sqlx::query("UPDATE outbox SET next_attempt_at = now() WHERE community_id = $1")
+            .bind(community.as_uuid())
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        let queue = OneCommunity {
+            store: state.db.outbox_store(),
+            community,
+        };
+        let handler = join_worker::DefaultChannelJoinHandler::new(state.clone());
+        buzz_outbox::Worker::new(queue, handler, join_worker::policy())
+            .tick(&CancellationToken::new())
+            .await
+            .unwrap();
+    }
+
+    /// Each home writer queues exactly one item in its own transaction, keyed by the
+    /// roster token and scoped to the home; a claim by an existing member queues none.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn each_roster_admission_queues_one_durable_item_in_the_home_transaction() {
+        let host = format!("join-items-{}.example", Uuid::new_v4().simple());
+        let state = invite_test_state(&host).await.expect("test state");
+        let community = state
+            .db
+            .lookup_community_by_host(Scope::Fleet, &host)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let owner = Keys::generate();
+        let owner_hex = owner.public_key().to_hex();
+        let _ = state
+            .db
+            .add_relay_member(
+                Scope::Home(community),
+                &owner_hex,
+                "owner",
+                None,
+                &state.relay_keypair,
+            )
+            .await
+            .unwrap();
+        assert!(
+            join_items(&state, community).await.is_empty(),
+            "a roster-only add queues nothing"
+        );
+
+        let admin_added = Keys::generate().public_key().to_hex();
+        let _ = state
+            .db
+            .add_relay_member_with_default_channels(
+                Scope::Home(community),
+                &admin_added,
+                "member",
+                &owner_hex,
+                &state.relay_keypair,
+            )
+            .await
+            .unwrap();
+        let claimed = Keys::generate().public_key().to_hex();
+        let write = buzz_db::relay_invite::claim_relay_membership_with_owner(
+            state.db.pool(),
+            community,
+            &claimed,
+            "member",
+            None,
+            None,
+            &state.relay_keypair,
+        )
+        .await
+        .unwrap();
+        assert!(write.outcome.inserted);
+        let invited = Keys::generate().public_key().to_hex();
+        let minted = state
+            .db
+            .mint_relay_invite_as_admin(
+                Scope::Home(community),
+                &owner_hex,
+                buzz_db::relay_invite::InviteExpiry::After(3600),
+                None,
+            )
+            .await
+            .unwrap();
+        let hash = buzz_core::invite::hash_v2_code(&minted.code);
+        let write = state
+            .db
+            .claim_relay_invite_with_owner(
+                Scope::Home(community),
+                &hash,
+                &invited,
+                None,
+                None,
+                &state.relay_keypair,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            write.outcome.outcome,
+            buzz_db::relay_invite::ClaimOutcome::Joined { .. }
+        ));
+
+        let items = join_items(&state, community).await;
+        assert_eq!(items.len(), 3, "one item per admission: {items:?}");
+        for (member, (key, channel, item_state)) in
+            [&admin_added, &claimed, &invited].iter().zip(&items)
+        {
+            let pending = state
+                .db
+                .pending_default_channel_join(Scope::Home(community), member)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(key.as_deref(), Some(pending.token.to_string().as_str()));
+            assert_eq!(*channel, Uuid::nil(), "a home item");
+            assert_eq!(item_state, "pending");
+        }
+
+        // A repeat claim by a member queues no second item.
+        let again = state
+            .db
+            .claim_relay_invite_with_owner(
+                Scope::Home(community),
+                &hash,
+                &invited,
+                None,
+                None,
+                &state.relay_keypair,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            again.outcome.outcome,
+            buzz_db::relay_invite::ClaimOutcome::AlreadyMember { .. }
+        ));
+        assert_eq!(join_items(&state, community).await.len(), 3);
+    }
+
+    /// Interruption after the home step: the admission committed and no channel step
+    /// ran. The worker finishes the joins without the member signing in again, and
+    /// running the inline pass and the item twice joins each channel once.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn the_outbox_job_finishes_joins_after_an_interrupted_admission() {
+        let (state, tenant, _, member, channels) = recovery_fixture("job", 2).await;
+        let community = tenant.community();
+        let member_hex = member.public_key().to_hex();
+        assert_eq!(
+            channel_roles(&state, community, &channels, &member).await,
+            [None, None]
+        );
+        assert_eq!(join_items(&state, community).await.len(), 1);
+
+        run_join_worker(&state, community).await;
+        assert_eq!(
+            channel_roles(&state, community, &channels, &member).await,
+            [Some("member".into()), Some("member".into())]
+        );
+        assert!(state
+            .db
+            .pending_default_channel_join(Scope::Home(community), &member_hex)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            join_items(&state, community).await.is_empty(),
+            "a done item is deleted"
+        );
+
+        // Duplicate runs: the AUTH retry and a second pass find nothing to do.
+        auto_join_default_channels(&tenant, &state, &member_hex, None).await;
+        finish_default_channel_joins(&tenant, &state, &member_hex, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            added_notification_count(&state, community, &member_hex).await,
+            2
+        );
+        for channel in &channels {
+            assert_eq!(
+                member_joined_notice_count(&state, community, *channel, &member_hex).await,
+                1
+            );
+        }
+    }
+
+    /// The inline pass runs first and leaves its item behind; the item's later run
+    /// changes nothing, and a leave made in between survives it.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_late_item_keeps_a_leave_made_after_the_inline_pass() {
+        let (state, tenant, _, member, channels) = recovery_fixture("late", 2).await;
+        let community = tenant.community();
+        let member_hex = member.public_key().to_hex();
+        auto_join_default_channels(&tenant, &state, &member_hex, None).await;
+        assert_eq!(
+            join_items(&state, community).await.len(),
+            1,
+            "the backstop stays queued"
+        );
+        state
+            .db
+            .remove_member(
+                Scope::Channel(community, channels[0]),
+                &member.public_key().to_bytes(),
+                &member.public_key().to_bytes(),
+            )
+            .await
+            .unwrap();
+        run_join_worker(&state, community).await;
+        assert_eq!(
+            channel_roles(&state, community, &channels, &member).await,
+            [None, Some("member".into())],
+            "the late job must not undo the member's leave"
+        );
+        assert!(join_items(&state, community).await.is_empty());
+        assert_eq!(
+            added_notification_count(&state, community, &member_hex).await,
+            2
+        );
+    }
+
+    /// Removal and re-admission while steps are pending: both admissions' items run,
+    /// each channel is joined once, and only the current admission is finished.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn two_admissions_pending_at_once_join_each_channel_once() {
+        let (state, tenant, owner, member, channels) = recovery_fixture("twice", 2).await;
+        let community = tenant.community();
+        let member_hex = member.public_key().to_hex();
+        let _ = state
+            .db
+            .remove_relay_member(Scope::Home(community), &member_hex, &state.relay_keypair)
+            .await
+            .unwrap();
+        let _ = state
+            .db
+            .add_relay_member_with_default_channels(
+                Scope::Home(community),
+                &member_hex,
+                "member",
+                &owner.public_key().to_hex(),
+                &state.relay_keypair,
+            )
+            .await
+            .unwrap();
+        assert_eq!(join_items(&state, community).await.len(), 2);
+        run_join_worker(&state, community).await;
+        assert_eq!(
+            channel_roles(&state, community, &channels, &member).await,
+            [Some("member".into()), Some("member".into())]
+        );
+        assert!(join_items(&state, community).await.is_empty());
+        assert!(state
+            .db
+            .pending_default_channel_join(Scope::Home(community), &member_hex)
+            .await
+            .unwrap()
+            .is_none());
+        for channel in &channels {
+            assert_eq!(
+                member_joined_notice_count(&state, community, *channel, &member_hex).await,
+                1
+            );
+        }
+    }
+
+    /// Start a pass that pauses before its first channel step.
+    async fn paused_pass(
+        state: &Arc<AppState>,
+        tenant: &buzz_core::TenantContext,
+        member_hex: &str,
+    ) -> (
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let (arrived, release) =
+            crate::nip_fi_test_hooks::auto_join_channel_hook::arm(tenant.community());
+        let pass = tokio::spawn({
+            let (state, tenant, member_hex) =
+                (state.clone(), tenant.clone(), member_hex.to_owned());
+            async move { finish_default_channel_joins(&tenant, &state, &member_hex, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), arrived)
+            .await
+            .expect("the pass reaches its first channel")
+            .unwrap();
+        (pass, release)
+    }
+
+    /// The member is removed from the roster after a pass read its admission: the
+    /// home check before the channel step ends the pass with no channel row.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn removal_mid_way_stops_the_pass_before_any_channel_write() {
+        let (state, tenant, _, member, channels) = recovery_fixture("removed", 2).await;
+        let community = tenant.community();
+        let member_hex = member.public_key().to_hex();
+        let (pass, release) = paused_pass(&state, &tenant, &member_hex).await;
+        let _ = state
+            .db
+            .remove_relay_member(Scope::Home(community), &member_hex, &state.relay_keypair)
+            .await
+            .unwrap();
+        release.notify_one();
+        pass.await.unwrap().unwrap();
+        assert_eq!(
+            channel_roles(&state, community, &channels, &member).await,
+            [None, None]
+        );
+        // The item is a no-op for a member who is gone.
+        run_join_worker(&state, community).await;
+        assert_eq!(
+            channel_roles(&state, community, &channels, &member).await,
+            [None, None]
+        );
+        assert!(join_items(&state, community).await.is_empty());
+    }
+
+    /// A re-admission mid-way: the old pass writes nothing, and the new
+    /// admission's pass joins the channels and finishes its own token.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn re_admission_mid_way_stops_the_old_pass_and_the_new_one_finishes() {
+        let (state, tenant, owner, member, channels) = recovery_fixture("readmit", 2).await;
+        let community = tenant.community();
+        let member_hex = member.public_key().to_hex();
+        let (pass, release) = paused_pass(&state, &tenant, &member_hex).await;
+        let _ = state
+            .db
+            .remove_relay_member(Scope::Home(community), &member_hex, &state.relay_keypair)
+            .await
+            .unwrap();
+        let _ = state
+            .db
+            .add_relay_member_with_default_channels(
+                Scope::Home(community),
+                &member_hex,
+                "member",
+                &owner.public_key().to_hex(),
+                &state.relay_keypair,
+            )
+            .await
+            .unwrap();
+        let current = state
+            .db
+            .pending_default_channel_join(Scope::Home(community), &member_hex)
+            .await
+            .unwrap()
+            .unwrap();
+        release.notify_one();
+        pass.await.unwrap().unwrap();
+        assert_eq!(
+            channel_roles(&state, community, &channels, &member).await,
+            [None, None]
+        );
+        assert_eq!(
+            state
+                .db
+                .pending_default_channel_join(Scope::Home(community), &member_hex)
+                .await
+                .unwrap()
+                .unwrap()
+                .token,
+            current.token,
+            "the old pass must not finish the new admission"
+        );
+        finish_default_channel_joins(&tenant, &state, &member_hex, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            channel_roles(&state, community, &channels, &member).await,
+            [Some("member".into()), Some("member".into())]
+        );
+    }
+
+    /// A channel deleted mid-way is skipped; the other channels join and the
+    /// admission finishes.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_channel_deleted_mid_way_does_not_strand_the_others() {
+        let (state, tenant, _, member, channels) = recovery_fixture("chan-deleted", 2).await;
+        let community = tenant.community();
+        let member_hex = member.public_key().to_hex();
+        let (pass, release) = paused_pass(&state, &tenant, &member_hex).await;
+        assert!(state
+            .db
+            .soft_delete_channel(Scope::Channel(community, channels[0]))
+            .await
+            .unwrap());
+        release.notify_one();
+        pass.await.unwrap().unwrap();
+        assert_eq!(
+            channel_roles(&state, community, &channels[1..], &member).await,
+            [Some("member".into())]
+        );
+        assert!(state
+            .db
+            .pending_default_channel_join(Scope::Home(community), &member_hex)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A community whose deletion has started refuses the channel step: the
+    /// pass fails, writes nothing, and keeps the token and its item.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_deleting_community_refuses_the_channel_step_and_keeps_the_retry_record() {
+        let (state, tenant, _, member, channels) = recovery_fixture("deleting", 1).await;
+        let community = tenant.community();
+        let member_hex = member.public_key().to_hex();
+        let (pass, release) = paused_pass(&state, &tenant, &member_hex).await;
+        sqlx::query("UPDATE communities SET deletion_state = 'quiescing' WHERE id = $1")
+            .bind(community.as_uuid())
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        release.notify_one();
+        let result = pass.await.unwrap();
+        assert!(
+            result.is_err(),
+            "the refused channel step is a failure, not a success"
+        );
+        assert_eq!(
+            channel_roles(&state, community, &channels, &member).await,
+            [None]
+        );
+        assert!(state
+            .db
+            .pending_default_channel_join(Scope::Home(community), &member_hex)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(join_items(&state, community).await.len(), 1);
+    }
+
+    /// The channel step is one scope key: it neither reads nor locks the member's
+    /// roster row, so it completes while another transaction holds that row.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn the_channel_step_does_not_touch_the_roster_row() {
+        let (state, tenant, _, member, channels) = recovery_fixture("no-roster-lock", 1).await;
+        let community = tenant.community();
+        let member_hex = member.public_key().to_hex();
+        let admission = state
+            .db
+            .pending_default_channel_join(Scope::Home(community), &member_hex)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut holder = state.db.pool().begin().await.unwrap();
+        sqlx::query(
+            "SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = $2 FOR UPDATE",
+        )
+        .bind(community.as_uuid())
+        .bind(&member_hex)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+        let joined = tokio::time::timeout(
+            Duration::from_secs(5),
+            state.db.put_default_member(
+                Scope::Channel(community, channels[0]),
+                &member.public_key().to_bytes(),
+                admission.admitted_at,
+            ),
+        )
+        .await
+        .expect("the channel step must not wait on the roster row")
+        .unwrap();
+        assert!(joined.is_some());
+        holder.rollback().await.unwrap();
     }
 }

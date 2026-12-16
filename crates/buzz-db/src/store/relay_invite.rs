@@ -789,17 +789,22 @@ pub async fn claim_relay_invite_with_owner(
     #[cfg(test)]
     test_hook::before_membership_insert(community).await;
 
+    let token = crate::relay_members::new_default_channel_token();
     let inserted = sqlx::query(
         "INSERT INTO relay_members (community_id, pubkey, role, added_by, auto_join_pending) \
-         VALUES ($1, $2, 'member', 'invite', gen_random_uuid()) \
+         VALUES ($1, $2, 'member', 'invite', $3) \
          ON CONFLICT (community_id, pubkey) DO NOTHING",
     )
     .bind(community.as_uuid())
     .bind(claimer_pubkey)
+    .bind(token)
     .execute(tx.conn())
     .await?
     .rows_affected()
         > 0;
+    if inserted {
+        crate::relay_members::enqueue_default_channel_join(&mut tx, claimer_pubkey, token).await?;
+    }
 
     if let Some(version) = policy_version {
         // When the insert above hit a conflict, the member row is another

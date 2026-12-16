@@ -792,42 +792,28 @@ pub async fn put_first_member(
     channel_id: Uuid,
     pubkey: &[u8],
 ) -> Result<Option<MemberRecord>> {
-    put_first_member_with_pending(pool, community_id, channel_id, pubkey, None).await
+    put_first_member_since(pool, community_id, channel_id, pubkey, None).await
 }
 
-async fn put_first_member_with_pending(
+/// [`put_first_member`], or with `admitted_at` set, the recovery of one roster
+/// admission's default-channel join. The recovery preserves a leave from this
+/// admission, while a fresh admission restores earlier removed memberships.
+///
+/// One channel key: nothing here reads or locks the community's relay roster.
+/// The caller reads the admission (and its time) in the home step.
+async fn put_first_member_since(
     pool: &PgPool,
     community_id: CommunityId,
     channel_id: Uuid,
     pubkey: &[u8],
-    pending: Option<Uuid>,
+    admitted_at: Option<DateTime<Utc>>,
 ) -> Result<Option<MemberRecord>> {
-    let mut tx = crate::begin_community_write_transaction(
+    let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    let admitted_at = if let Some(pending) = pending {
-        // Fence removal/re-admission and completion against an older worker.
-        // Keep this lock through the channel write, on the same connection.
-        let current = sqlx::query_scalar::<_, DateTime<Utc>>(
-            "SELECT created_at FROM relay_members \
-             WHERE community_id = $1 AND pubkey = $2 AND auto_join_pending = $3 FOR SHARE",
-        )
-        .bind(community_id.as_uuid())
-        .bind(hex::encode(pubkey))
-        .bind(pending)
-        .fetch_optional(tx.conn())
-        .await?;
-        let Some(created_at) = current else {
-            tx.rollback().await?;
-            return Ok(None);
-        };
-        Some(created_at)
-    } else {
-        None
-    };
     lock_channel_for_member_put(&mut tx, channel_id).await?;
     let history: Option<(Option<DateTime<Utc>>,)> = sqlx::query_as(
         "SELECT removed_at FROM channel_members \
@@ -862,7 +848,7 @@ async fn put_first_member_with_pending(
         }
         Err(refused) => {
             tx.rollback().await?;
-            if pending.is_some() && matches!(refused, DbError::AccessDenied(_)) {
+            if admitted_at.is_some() && matches!(refused, DbError::AccessDenied(_)) {
                 Ok(None)
             } else {
                 Err(refused)
@@ -2743,20 +2729,20 @@ impl Db {
         .await
     }
 
-    /// Complete one pending default-channel join, preserving leaves since admission.
-    /// A stale token or a removed relay member writes nothing.
+    /// Complete one default-channel join of the roster admission made at
+    /// `admitted_at`, preserving leaves made since. Writes the channel only:
+    /// whether the admission is still current is the caller's home read.
     ///
-    /// Scope: [`Scope::Channel`]. The call also reads the community's relay
-    /// roster, which is outside the channel.
-    #[datastore_span(name = "put_pending_default_member", system = "postgresql")]
-    pub async fn put_pending_default_member(
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "put_default_member", system = "postgresql")]
+    pub async fn put_default_member(
         &self,
         scope: Scope,
         pubkey: &[u8],
-        pending: Uuid,
+        admitted_at: DateTime<Utc>,
     ) -> Result<Option<MemberRecord>> {
         let (community, channel) = scope.channel_key()?;
-        put_first_member_with_pending(&self.pool, community, channel, pubkey, Some(pending)).await
+        put_first_member_since(&self.pool, community, channel, pubkey, Some(admitted_at)).await
     }
 
     /// Self-joins `pubkey` with the channel's `join_role` only if they have

@@ -29,6 +29,8 @@ pub mod community_provisioning;
 pub mod count;
 #[cfg(test)]
 mod create_with_members_postgres_tests;
+/// The durable default-channel join of a roster admission.
+pub mod default_channel_join_worker;
 #[cfg(test)]
 mod deletion_postgres_tests;
 /// Republishing channel discovery events a failed emission left missing.

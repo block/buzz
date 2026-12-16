@@ -1302,6 +1302,18 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     ));
     info!("Admin outbox delivery worker started");
 
+    // Default-channel joins of roster admissions: each admission queues an item
+    // in the transaction that adds the member. The admitting request runs the
+    // joins itself first; this is the durable retry that needs no sign-in.
+    outbox_workers.push((
+        "default-channel join worker",
+        tokio::spawn(buzz_relay::handlers::default_channel_join_worker::run_worker(
+            Arc::clone(&state),
+            outbox_shutdown.clone(),
+        )),
+    ));
+    info!("Default-channel join worker started");
+
     // Relays that predate the generic outbox queued deliveries in
     // `relay_admin_outbox`, and may still do so during a rolling deploy. Drain
     // what is left there until a later release drops the table.

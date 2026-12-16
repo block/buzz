@@ -255,7 +255,57 @@ async fn add_relay_member_with_pending(
     .execute(tx.conn())
     .await?;
     let added = result.rows_affected() > 0;
+    if let (true, Some(token)) = (added, pending) {
+        enqueue_default_channel_join(&mut tx, pubkey, token).await?;
+    }
     commit_membership_write(tx, added, added, relay_keypair).await
+}
+
+/// Outbox kind of the durable default-channel work of one roster admission.
+pub const DEFAULT_CHANNEL_JOIN_KIND: &str = "relay_member.default_channels";
+
+/// Claims the durable default-channel item gets before it fails as exhausted.
+/// The roster token outlives it: a later sign-in still finishes the work.
+const DEFAULT_CHANNEL_JOIN_ATTEMPTS: i32 = 12;
+
+/// How long after the admission the item first becomes due. The admitting
+/// request runs the channel steps itself right after it commits, so the
+/// item is the backstop for a request that dies or fails before it finishes.
+const DEFAULT_CHANNEL_JOIN_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A fresh generation token for one roster admission.
+pub(crate) fn new_default_channel_token() -> Uuid {
+    Uuid::now_v7()
+}
+
+/// Queue the durable job for the admission that wrote `token`, in the home
+/// transaction that wrote it. One item per admission: the channels to join
+/// are chosen by the job, not by this home write, which must not read
+/// `channels`. Each channel step then runs in its own channel transaction.
+///
+/// The dedup key is the token, so the item is queued once however often the
+/// admission is retried, and a re-admission (a new token) queues its own.
+pub(crate) async fn enqueue_default_channel_join(
+    tx: &mut crate::CommunityTx,
+    pubkey: &str,
+    token: Uuid,
+) -> Result<()> {
+    let key = token.to_string();
+    let payload = serde_json::json!({ "pubkey": pubkey });
+    crate::outbox::enqueue_in_transaction(
+        tx,
+        &crate::outbox::NewOutboxItem {
+            channel_id: None,
+            kind: DEFAULT_CHANNEL_JOIN_KIND,
+            dedup_key: Some(&key),
+            payload: &payload,
+            max_attempts: DEFAULT_CHANNEL_JOIN_ATTEMPTS,
+            run_after: DEFAULT_CHANNEL_JOIN_DELAY,
+            expires_after: None,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 /// Commit a membership transaction, first writing the NIP-43 snapshot when
@@ -1457,6 +1507,9 @@ pub async fn rewrite_nip43_membership_list(
 pub struct PendingDefaultChannelJoin {
     /// Generation checked before writing or completing this work.
     pub token: Uuid,
+    /// When this admission joined the roster: a leave made at or after it is
+    /// the member's own and survives the work.
+    pub admitted_at: DateTime<Utc>,
     /// Original actor; `invite` denotes a self-claim.
     pub added_by: Option<String>,
 }
@@ -1477,7 +1530,7 @@ async fn pending_default_channel_join_on(
     pubkey: &str,
 ) -> Result<Option<PendingDefaultChannelJoin>> {
     Ok(sqlx::query_as(
-        "SELECT auto_join_pending AS token, added_by FROM relay_members \
+        "SELECT auto_join_pending AS token, created_at AS admitted_at, added_by FROM relay_members \
          WHERE community_id = $1 AND pubkey = $2 AND auto_join_pending IS NOT NULL",
     )
     .bind(community.as_uuid())
@@ -1734,7 +1787,7 @@ impl Db {
             pubkey,
             role,
             Some(added_by),
-            Some(Uuid::new_v4()),
+            Some(new_default_channel_token()),
             relay_keypair,
         )
         .await

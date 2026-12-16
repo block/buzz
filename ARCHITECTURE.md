@@ -671,6 +671,16 @@ once. An item whose version was replaced, deleted or delivered finishes without
 publishing. The scan now only queues items for reminders written before the
 queue; it stays until they are backfilled.
 
+The default-channel join worker (`handlers/default_channel_join_worker.rs`)
+handles `relay_member.default_channels` items, the first multi-scope write split
+into home-then-channel steps. A roster admission (admin add, invite claim)
+commits `relay_members` and a pending-join token in its home transaction and
+queues one item, keyed by the token, in that same transaction. The channel joins
+are separate steps, each in its own channel transaction that reads and locks
+nothing outside the channel. The admitting request runs them first; the item (due
+30 seconds later) and the member's next sign-in are the retries, and all three
+run the same idempotent pass, which checks the roster token before each channel.
+
 **Does NOT:** run the other per-feature outboxes (push wake and match queue,
 operator-listener mentions, search indexing). They keep their own tables until
 each moves here in its own change.
