@@ -81,6 +81,8 @@ pub struct Globals {
     /// Names the lint does not follow: `static mut` items and `use … as`
     /// renames.
     pub(crate) opaque: HashSet<String>,
+    /// Every `use … as` rename, as `(name, rename)`.
+    pub(crate) renames: HashSet<(String, String)>,
     /// Names a module brings in with `use`, as `(file, module, name)`; a
     /// glob is the name `*`, or [`BLOCK_GLOB`] inside a block.
     pub(crate) imports: HashSet<(PathBuf, Vec<String>, String)>,
@@ -165,12 +167,14 @@ impl Globals {
             self.macros.entry(name).or_default().extend(defs);
         }
         self.opaque.extend(other.opaque);
+        self.renames.extend(other.renames);
         self.imports.extend(other.imports);
         self.uses.extend(other.uses);
     }
 
     /// Works out which macros name SQL: a literal in the body that looks
-    /// like SQL, or a call of another such macro. A call the lint cannot
+    /// like SQL, or a call of another such macro. A rename
+    /// (`use run as execute;`) of such a macro names SQL too. A call the lint cannot
     /// expand is a dynamic site only for these, so a macro that builds a
     /// number or a column list needs no comment.
     pub fn finish(&mut self) {
@@ -188,6 +192,11 @@ impl Globals {
                 });
                 if names_sql {
                     sqlish.insert(name.clone());
+                }
+            }
+            for (name, rename) in &self.renames {
+                if sqlish.contains(name) {
+                    sqlish.insert(rename.clone());
                 }
             }
             if sqlish.len() == before {
