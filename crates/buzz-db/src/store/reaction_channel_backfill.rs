@@ -33,8 +33,8 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::backfill::{
-    Backfill, BackfillId, BackfillTx, Batch, BatchProgress, BoxFuture, InvalidBackfillId,
-    StepError, StepResult, Validation,
+    AdmittedCommunity, Backfill, BackfillId, BackfillTx, Batch, BatchProgress, BoxFuture,
+    InvalidBackfillId, StepError, StepResult, Validation,
 };
 use crate::HOME_CHANNEL_ID;
 
@@ -158,27 +158,23 @@ impl Backfill for ReactionChannel {
             // with a row to repair on this page is admitted: one whose rows
             // already have a channel changes nothing, so a deletion that may
             // still be aborted must not hold up the repair of the others.
-            let mut repair = Vec::new();
-            let mut admitted: Option<(Uuid, bool)> = None;
-            for (group, needs_repair) in &page {
-                if !needs_repair {
+            let needing: Vec<&Position> = page
+                .iter()
+                .filter(|(_, needs_repair)| *needs_repair)
+                .map(|(group, _)| group)
+                .collect();
+            // Groups sort by community first, so each community's groups are
+            // one run.
+            for run in needing.chunk_by(|a, b| a.community_id == b.community_id) {
+                let Some(first) = run.first() else { continue };
+                let Some(admitted) = tx
+                    .admit_community_for_write(CommunityId::from_uuid(first.community_id))
+                    .await?
+                else {
                     continue;
-                }
-                let active = match admitted {
-                    Some((current, active)) if current == group.community_id => active,
-                    _ => {
-                        let active = tx
-                            .admit_community(CommunityId::from_uuid(group.community_id))
-                            .await?;
-                        admitted = Some((group.community_id, active));
-                        active
-                    }
                 };
-                if active {
-                    repair.push(group.clone());
-                }
+                set_channels(admitted, run).await?;
             }
-            set_channels(tx, &repair).await?;
             let items = u32::try_from(page.len())
                 .map_err(|_| StepError::blocked("batch read more rows than its limit"))?;
             Ok(BatchProgress {
@@ -268,12 +264,13 @@ async fn page_groups(
 }
 
 /// Set the target event's channel on the listed groups' rows that still have
-/// none: the home id when the event has no channel or is gone.
-async fn set_channels(tx: &mut BackfillTx, groups: &[Position]) -> StepResult<()> {
+/// none: the home id when the event has no channel or is gone. The rows are
+/// the admitted community's: the proof, not the groups, names it.
+async fn set_channels(mut admitted: AdmittedCommunity<'_>, groups: &[&Position]) -> StepResult<()> {
     if groups.is_empty() {
         return Ok(());
     }
-    let communities: Vec<Uuid> = groups.iter().map(|group| group.community_id).collect();
+    let community = *admitted.community().as_uuid();
     let created: Vec<DateTime<Utc>> = groups.iter().map(|group| group.event_created_at).collect();
     let events: Vec<Vec<u8>> = groups.iter().map(|group| group.event_id.clone()).collect();
     let pubkeys: Vec<Vec<u8>> = groups.iter().map(|group| group.pubkey.clone()).collect();
@@ -283,17 +280,17 @@ async fn set_channels(tx: &mut BackfillTx, groups: &[Position]) -> StepResult<()
              (SELECT e.channel_id FROM events e \
               WHERE e.community_id = r.community_id AND e.created_at = r.event_created_at \
                 AND e.id = r.event_id), $1) \
-         FROM unnest($2::uuid[], $3::timestamptz[], $4::bytea[], $5::bytea[]) \
-              AS k(community_id, event_created_at, event_id, pubkey) \
-         WHERE r.community_id = k.community_id AND r.event_created_at = k.event_created_at \
+         FROM unnest($3::timestamptz[], $4::bytea[], $5::bytea[]) \
+              AS k(event_created_at, event_id, pubkey) \
+         WHERE r.community_id = $2 AND r.event_created_at = k.event_created_at \
            AND r.event_id = k.event_id AND r.pubkey = k.pubkey AND r.channel_id IS NULL",
     )
     .bind(HOME_CHANNEL_ID)
-    .bind(communities)
+    .bind(community)
     .bind(created)
     .bind(events)
     .bind(pubkeys)
-    .execute(tx.conn())
+    .execute(admitted.conn())
     .await?;
     Ok(())
 }

@@ -937,62 +937,16 @@ fn has_any_tenant_local_chokepoint(source: &str) -> bool {
         || source.contains(COMMUNITY_CHOKEPOINT_LEGACY_MARKER)
 }
 
-const COMMUNITY_TX_SIGNATURE_MARKERS: [&str; 2] = ["&mut CommunityTx", "&mut crate::CommunityTx"];
-
-/// Backfill writers to a guarded table that run on the framework's
-/// `BackfillTx`: `(source file under src/, writer, its only caller)`.
-///
-/// A `BackfillTx` is built from `pool.begin()` before any community is
-/// admitted, so the type alone proves nothing and is not a route. A writer is
-/// a route only when it is listed here and the scan finds, in that file, that
-/// it is called from exactly one place, and that caller takes the community
-/// deletion lock (`admit_community(`) before the call. A second caller, or a
-/// caller that never admits, fails the scan.
-const ADMITTED_BACKFILL_WRITERS: [(&str, &str, &str); 1] = [(
-    "store/reaction_channel_backfill.rs",
-    "async fn set_channels(",
-    "fn run_batch<",
-)];
-
-/// Whether `writer_header` is a pinned backfill writer in `relative_path`
-/// whose single caller admits the community before calling it.
-fn backfill_writer_is_pinned_and_admitted(
-    relative_path: &str,
-    production_source: &str,
-    writer_header: &str,
-) -> bool {
-    ADMITTED_BACKFILL_WRITERS
-        .iter()
-        .filter(|(file, writer, _)| *file == relative_path && writer_header.starts_with(writer))
-        .any(|(_, writer, caller)| {
-            let name = writer
-                .trim_start_matches("async ")
-                .trim_start_matches("fn ");
-            // Read code only: a comment or string that names the writer or
-            // the admission call proves nothing.
-            let masked = mask_comments_and_literals(production_source);
-            // One definition plus exactly one call.
-            if masked.matches(name).count() != 2 {
-                return false;
-            }
-            let callers: Vec<&str> = function_slices(production_source)
-                .into_iter()
-                .filter(|function_source| {
-                    !function_header(function_source).starts_with(writer)
-                        && mask_comments_and_literals(function_source).contains(name)
-                })
-                .collect();
-            let [only] = callers.as_slice() else {
-                return false;
-            };
-            let only_code = mask_comments_and_literals(only);
-            function_header(only).starts_with(caller)
-                && match (only_code.find("admit_community("), only_code.find(name)) {
-                    (Some(admit), Some(call)) => admit < call,
-                    _ => false,
-                }
-        })
-}
+/// `AdmittedCommunity` is the proof `BackfillTx::admit_community_for_write`
+/// returns. It has private fields, no constructor and a lifetime tied to the
+/// batch transaction, so a writer that takes one was admitted by construction.
+/// A bare `&mut BackfillTx` is not a route: the framework builds it before any
+/// community is admitted.
+const COMMUNITY_TX_SIGNATURE_MARKERS: [&str; 3] = [
+    "&mut CommunityTx",
+    "&mut crate::CommunityTx",
+    "AdmittedCommunity<",
+];
 
 const GUARDED_TX_ADAPTER_METHOD_PINS: [(&str, &str); 1] = [(
     "pub async fn replace_member_event(",
@@ -1134,7 +1088,6 @@ fn adapter_constructor_is_chokepoint_pinned(production_source: &str, method_head
 }
 
 fn function_has_syntactic_guarded_write_route(
-    relative_path: &str,
     function_source: &str,
     production_source: &str,
 ) -> bool {
@@ -1142,28 +1095,16 @@ fn function_has_syntactic_guarded_write_route(
 
     has_any_tenant_local_chokepoint(function_source)
         || function_accepts_admitted_transaction(function_source)
-        || backfill_writer_is_pinned_and_admitted(relative_path, production_source, header)
         || (function_uses_guarded_tx_adapter_state(function_source)
             && adapter_constructor_is_chokepoint_pinned(production_source, header))
 }
 
 fn syntactic_guarded_write_route_violations(production_source: &str) -> Vec<String> {
-    syntactic_guarded_write_route_violations_in("", production_source)
-}
-
-fn syntactic_guarded_write_route_violations_in(
-    relative_path: &str,
-    production_source: &str,
-) -> Vec<String> {
     function_slices(production_source)
         .into_iter()
         .filter(|function_source| {
             production_contains_guarded_write(function_source)
-                && !function_has_syntactic_guarded_write_route(
-                    relative_path,
-                    function_source,
-                    production_source,
-                )
+                && !function_has_syntactic_guarded_write_route(function_source, production_source)
         })
         .map(|function_source| function_header(function_source).to_owned())
         .collect()
@@ -1205,127 +1146,36 @@ pub async fn unguarded_writer(pool: &sqlx::PgPool) {
     );
 }
 
-const PINNED_BACKFILL_PATH: &str = "store/reaction_channel_backfill.rs";
+#[test]
+fn serving_table_policy_requires_the_admission_proof_for_backfill_writers() {
+    let proof = r#"
+async fn set_channels(mut admitted: AdmittedCommunity<'_>, rows: &[Row]) -> StepResult<()> {
+    sqlx::query("UPDATE reactions SET channel_id = $1 WHERE community_id = $2")
+        .execute(admitted.conn())
+        .await?;
+    Ok(())
+}
+"#;
+    assert!(
+        syntactic_guarded_write_route_violations(proof).is_empty(),
+        "a writer that takes the admission proof is a route"
+    );
 
-/// The pinned shape: one writer, called once, after the caller admits.
-fn pinned_backfill_source(caller_body: &str) -> String {
-    format!(
-        r#"
-impl Backfill for ReactionChannel {{
-    fn run_batch<'a>(&'a self, tx: &'a mut BackfillTx) -> BoxFuture<'a, StepResult<()>> {{
-        Box::pin(async move {{
-            {caller_body}
-            Ok(())
-        }})
-    }}
-}}
-
-async fn set_channels(tx: &mut BackfillTx, groups: &[Position]) -> StepResult<()> {{
+    let bare = r#"
+async fn set_channels(tx: &mut BackfillTx, rows: &[Row]) -> StepResult<()> {
     sqlx::query("UPDATE reactions SET channel_id = $1 WHERE community_id = $2")
         .execute(tx.conn())
         .await?;
     Ok(())
-}}
-"#
-    )
 }
-
-#[test]
-fn serving_table_policy_accepts_the_pinned_admitted_backfill_writer() {
-    let source = pinned_backfill_source(
-        "tx.admit_community(community).await?;\n            set_channels(tx, &repair).await?;",
-    );
-    let violations = syntactic_guarded_write_route_violations_in(PINNED_BACKFILL_PATH, &source);
-    assert!(
-        violations.is_empty(),
-        "the pinned writer with one admitted caller must pass; violations: {violations:?}"
-    );
-}
-
-#[test]
-fn serving_table_policy_rejects_a_pinned_backfill_writer_without_admission() {
-    let source = pinned_backfill_source("set_channels(tx, &repair).await?;");
-    let violations = syntactic_guarded_write_route_violations_in(PINNED_BACKFILL_PATH, &source);
+"#;
+    let violations = syntactic_guarded_write_route_violations(bare);
     assert!(
         violations
             .iter()
             .any(|name| name.starts_with("async fn set_channels(")),
-        "a caller that never admits the community must fail the guard; violations: {violations:?}"
-    );
-
-    let admits_only_in_a_comment = pinned_backfill_source(
-        "// tx.admit_community(community) is not called here\n            set_channels(tx, &repair).await?;",
-    );
-    let violations = syntactic_guarded_write_route_violations_in(
-        PINNED_BACKFILL_PATH,
-        &admits_only_in_a_comment,
-    );
-    assert!(
-        !violations.is_empty(),
-        "a comment that names the admission call must not count as admission"
-    );
-}
-
-#[test]
-fn serving_table_policy_rejects_a_pinned_backfill_writer_admitted_after_the_write() {
-    let source = pinned_backfill_source(
-        "set_channels(tx, &repair).await?;\n            tx.admit_community(community).await?;",
-    );
-    let violations = syntactic_guarded_write_route_violations_in(PINNED_BACKFILL_PATH, &source);
-    assert!(
-        !violations.is_empty(),
-        "admission after the write must fail the guard; violations: {violations:?}"
-    );
-}
-
-#[test]
-fn serving_table_policy_rejects_a_second_caller_of_a_pinned_backfill_writer() {
-    let source = format!(
-        "{}\nfn another_path(tx: &mut BackfillTx) {{\n    tx.admit_community(community);\n    set_channels(tx, &[]);\n}}\n",
-        pinned_backfill_source(
-            "tx.admit_community(community).await?;\n            set_channels(tx, &repair).await?;"
-        )
-    );
-    let violations = syntactic_guarded_write_route_violations_in(PINNED_BACKFILL_PATH, &source);
-    assert!(
-        violations
-            .iter()
-            .any(|name| name.starts_with("async fn set_channels(")),
-        "a second caller must fail the count pin; violations: {violations:?}"
-    );
-}
-
-#[test]
-fn serving_table_policy_rejects_an_unpinned_backfill_tx_writer() {
-    // The same shape in another file, and a second writer in the pinned file,
-    // are not routes: `&mut BackfillTx` is built before any admission.
-    let source = pinned_backfill_source(
-        "tx.admit_community(community).await?;\n            set_channels(tx, &repair).await?;",
-    );
-    let elsewhere = syntactic_guarded_write_route_violations_in("store/other.rs", &source);
-    assert!(
-        !elsewhere.is_empty(),
-        "the pin names one file; another file's writer must fail"
-    );
-
-    let with_second_writer = format!(
-        "{source}\nasync fn rewrite_channels(tx: &mut BackfillTx) -> StepResult<()> {{\n    \
-         sqlx::query(\"UPDATE reactions SET channel_id = $1\")\n        .execute(tx.conn())\n        \
-         .await?;\n    Ok(())\n}}\n"
-    );
-    let violations =
-        syntactic_guarded_write_route_violations_in(PINNED_BACKFILL_PATH, &with_second_writer);
-    assert!(
-        violations
-            .iter()
-            .any(|name| name.starts_with("async fn rewrite_channels(")),
-        "an unadmitted `&mut BackfillTx` writer to reactions must fail; violations: {violations:?}"
-    );
-    assert!(
-        !violations
-            .iter()
-            .any(|name| name.starts_with("async fn set_channels(")),
-        "the pinned writer stays allowed beside it; violations: {violations:?}"
+        "a bare `&mut BackfillTx` is built before admission and is not a route; \
+         violations: {violations:?}"
     );
 }
 
@@ -1646,8 +1496,7 @@ fn serving_table_writes_expose_syntactic_chokepoint_or_guarded_tx_routes() {
             let production = strip_cfg_test_items(&source);
             if production_contains_guarded_write(&production) {
                 checked_guarded_files += 1;
-                let violations =
-                    syntactic_guarded_write_route_violations_in(&relative, &production);
+                let violations = syntactic_guarded_write_route_violations(&production);
                 assert!(
                     violations.is_empty(),
                     "{crate_name}/src/{relative} has guarded-table INSERT/UPDATE/DELETE seams \

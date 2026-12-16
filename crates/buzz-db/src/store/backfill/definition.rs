@@ -97,10 +97,26 @@ impl BackfillTx {
     ///   later without moving the checkpoint past those rows. A deferral does
     ///   not use up the retry budget.
     pub async fn admit_community(&mut self, community: CommunityId) -> StepResult<bool> {
+        Ok(self.admit_community_for_write(community).await?.is_some())
+    }
+
+    /// [`admit_community`](Self::admit_community), returning the proof of
+    /// admission instead of a flag: `Some` for an active community, `None` for
+    /// one that is gone. The proof borrows this transaction, so it cannot
+    /// outlive the batch whose deletion lock it stands for. A writer to a
+    /// table whose writes need admission takes the proof, so the compiler
+    /// checks that its caller admitted the community first.
+    pub async fn admit_community_for_write(
+        &mut self,
+        community: CommunityId,
+    ) -> StepResult<Option<AdmittedCommunity<'_>>> {
         use crate::store::deletion::{community_write_admission, CommunityAdmission};
         match community_write_admission(&mut self.tx, community).await {
-            Ok(CommunityAdmission::Active) => Ok(true),
-            Ok(CommunityAdmission::Gone) => Ok(false),
+            Ok(CommunityAdmission::Active) => Ok(Some(AdmittedCommunity {
+                community,
+                conn: &mut self.tx,
+            })),
+            Ok(CommunityAdmission::Gone) => Ok(None),
             Ok(CommunityAdmission::Fenced(state)) => Err(StepError::deferred(format!(
                 "community {community} is write-fenced ({state})"
             ))),
@@ -120,6 +136,39 @@ impl BackfillTx {
     #[cfg(any(test, feature = "test-support"))]
     pub fn connection_for_tests(&mut self) -> &mut PgConnection {
         &mut self.tx
+    }
+}
+
+/// Proof that [`BackfillTx::admit_community_for_write`] admitted a community on
+/// the batch's transaction, and the way to write that community's rows on it.
+///
+/// Only that method can build one: the fields are private and the type has no
+/// constructor, `Default`, `From`, `Clone` or `Deserialize`. It borrows the
+/// transaction, so it ends before the next statement on it and cannot be kept
+/// past the batch.
+///
+/// ```compile_fail,E0451
+/// use buzz_core::CommunityId;
+/// use buzz_db::backfill::AdmittedCommunity;
+///
+/// fn forge(community: CommunityId, conn: &mut sqlx::PgConnection) {
+///     let _proof = AdmittedCommunity { community, conn };
+/// }
+/// ```
+pub struct AdmittedCommunity<'tx> {
+    community: CommunityId,
+    conn: &'tx mut PgConnection,
+}
+
+impl AdmittedCommunity<'_> {
+    /// The admitted community. A writer repairs only this community's rows.
+    pub fn community(&self) -> CommunityId {
+        self.community
+    }
+
+    /// The batch connection, for the writer that took the proof.
+    pub(crate) fn conn(&mut self) -> &mut PgConnection {
+        self.conn
     }
 }
 
