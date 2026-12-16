@@ -288,7 +288,7 @@ pub(crate) async fn start_for_command(
         .await
         .map_err(|error| flat(unavailable(error)))?
     {
-        TransactionStart::Settled(tx, outcome) => (tx, outcome),
+        TransactionStart::Settled(tx, outcome) => (tx, *outcome),
         TransactionStart::TimedOut(current) => {
             let resumed = state
                 .db
