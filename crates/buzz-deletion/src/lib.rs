@@ -554,6 +554,7 @@ async fn run_with_services(command: Command, services: Services) -> Result<i32> 
                 .await?;
             let sweep = services
                 .store
+                .control_plane()
                 .record_taxonomy_sweep(
                     started_at,
                     outcome.listed_objects,

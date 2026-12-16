@@ -105,6 +105,177 @@ const MOVED: &[Moved] = &[
             },
         ],
     },
+    Moved {
+        table: "operator_listener_pubkeys",
+        owner: "src/store/operator_listener.rs",
+        exceptions: &[
+            // User deletion removes the registrations a deleted account made or
+            // is the target of. It runs as a deployment-global account batch
+            // (`GlobalCommand`), like the operator roster removal above.
+            //
+            // The key column and cursor for the batch selector.
+            Exception {
+                file: "src/store/user_deletion/account_batches/operations.rs",
+                item: "pagination",
+                references: 1,
+            },
+            // The batch delete itself.
+            Exception {
+                file: "src/store/user_deletion/account_batches/operations.rs",
+                item: "GLOBAL_OPERATIONS",
+                references: 1,
+            },
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
+    Moved {
+        table: "operator_listener_outbox",
+        owner: "src/store/operator_listener.rs",
+        exceptions: &[
+            // The community-deletion catalog lists the table as one it does not
+            // purge. It runs no SQL.
+            Exception {
+                file: "src/store/deletion.rs",
+                item: "EXCLUDED_SCOPED_TABLES",
+                references: 1,
+            },
+            // User deletion deletes and scrubs the delivery rows of a deleted
+            // account, one batch family per deletion command. Each runs in the
+            // tenant transaction of that batch, so these are cross-store writes.
+            //
+            // Account batches: the key column and cursor, and the batch delete.
+            Exception {
+                file: "src/store/user_deletion/account_batches/operations.rs",
+                item: "pagination",
+                references: 1,
+            },
+            Exception {
+                file: "src/store/user_deletion/account_batches/operations.rs",
+                item: "OPERATIONS",
+                references: 1,
+            },
+            // Content batches: the selector, the grouped checks, the owned-row
+            // plan and the event rows.
+            Exception {
+                file: "src/store/user_deletion/content_batches/execute.rs",
+                item: "SELECTIONS",
+                references: 1,
+            },
+            Exception {
+                file: "src/store/user_deletion/content_batches/grouped.rs",
+                item: "active",
+                references: 1,
+            },
+            Exception {
+                file: "src/store/user_deletion/content_batches/grouped.rs",
+                item: "children",
+                references: 1,
+            },
+            Exception {
+                file: "src/store/user_deletion/content_batches/grouped.rs",
+                item: "remains",
+                references: 1,
+            },
+            Exception {
+                file: "src/store/user_deletion/content_batches/owned.rs",
+                item: "plan",
+                references: 2,
+            },
+            Exception {
+                file: "src/store/user_deletion/content_batches/rows.rs",
+                item: "event_rows",
+                references: 1,
+            },
+            // Profile batches: the child table list.
+            Exception {
+                file: "src/store/user_deletion/profile_batches/rows.rs",
+                item: "CHILDREN",
+                references: 1,
+            },
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
+    // Not a table: the owner module's own name. Tenant code that calls the
+    // module by path (`crate::operator_listener::...`) reaches the two tables
+    // above without naming them, so this entry pins those calls too.
+    Moved {
+        table: "operator_listener",
+        owner: "src/store/operator_listener.rs",
+        exceptions: &[
+            // The module is re-exported from the crate root.
+            Exception {
+                file: "src/lib.rs",
+                item: "",
+                references: 1,
+            },
+            // The known cross-scope write: an event insert enqueues its mention
+            // deliveries in the same tenant transaction as the event, so a
+            // delivery is never lost or sent for a rolled-back event. The two
+            // event writers that call it are listed here. Moving the enqueue
+            // out of the tenant transaction means splitting it into idempotent
+            // steps.
+            Exception {
+                file: "src/store/event.rs",
+                item: "insert_event_in_transaction",
+                references: 1,
+            },
+            Exception {
+                file: "src/store/event.rs",
+                item: "insert_event_with_thread_metadata_tx",
+                references: 1,
+            },
+            // The push path reuses the module's `DeliveryAdmission` type to
+            // decide whether an author may reach a target. It names no table.
+            Exception {
+                file: "src/store/push.rs",
+                item: "author_admitted",
+                references: 1,
+            },
+            Exception {
+                file: "src/store/push.rs",
+                item: "push_author_admitted",
+                references: 1,
+            },
+        ],
+    },
+    Moved {
+        table: "storage_accounting_snapshots",
+        owner: "src/store/storage_accounting.rs",
+        exceptions: &[
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
+    Moved {
+        table: "storage_taxonomy_sweeps",
+        owner: "src/store/storage_accounting.rs",
+        exceptions: &[
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
 ];
 
 /// Every place outside the owner that names a moved table, as problems:

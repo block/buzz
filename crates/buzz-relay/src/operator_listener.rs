@@ -1,6 +1,5 @@
 //! Deployment-global operator-listener mention matching and notification delivery.
 
-use buzz_db::Scope;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -48,7 +47,8 @@ pub async fn run_reaper(state: Arc<AppState>) {
             loop {
                 if let Err(error) = state
                     .db
-                    .delete_expired_operator_listener_pubkeys(Scope::Fleet)
+                    .control_plane()
+                    .delete_expired_operator_listener_pubkeys()
                     .await
                 {
                     warn!(%error, "operator-listener registration cleanup failed");
@@ -60,7 +60,8 @@ pub async fn run_reaper(state: Arc<AppState>) {
             loop {
                 if let Err(error) = state
                     .db
-                    .reap_operator_listener_deliveries(Scope::Fleet)
+                    .control_plane()
+                    .reap_operator_listener_deliveries()
                     .await
                 {
                     warn!(%error, "operator-listener outbox reap failed");
@@ -136,35 +137,40 @@ impl DeliveryStore for DbDeliveryStore<'_> {
         delivery: &buzz_db::operator_listener::ClaimedDelivery,
     ) -> Result<Option<buzz_core::StoredEvent>, String> {
         self.db
-            .load_operator_listener_delivery_event(Scope::Fleet, delivery, self.admission)
+            .control_plane()
+            .load_operator_listener_delivery_event(delivery, self.admission)
             .await
             .map_err(|error| error.to_string())
     }
 
     async fn release(&self, id: Uuid, claim_id: Uuid, next: DateTime<Utc>) -> Result<bool, String> {
         self.db
-            .release_operator_listener_delivery(Scope::Fleet, id, claim_id, next)
+            .control_plane()
+            .release_operator_listener_delivery(id, claim_id, next)
             .await
             .map_err(|error| error.to_string())
     }
 
     async fn complete(&self, id: Uuid, claim_id: Uuid) -> Result<bool, String> {
         self.db
-            .complete_operator_listener_delivery(Scope::Fleet, id, claim_id)
+            .control_plane()
+            .complete_operator_listener_delivery(id, claim_id)
             .await
             .map_err(|error| error.to_string())
     }
 
     async fn retry(&self, id: Uuid, claim_id: Uuid, next: DateTime<Utc>) -> Result<bool, String> {
         self.db
-            .retry_operator_listener_delivery(Scope::Fleet, id, claim_id, next)
+            .control_plane()
+            .retry_operator_listener_delivery(id, claim_id, next)
             .await
             .map_err(|error| error.to_string())
     }
 
     async fn fail(&self, id: Uuid, claim_id: Uuid) -> Result<bool, String> {
         self.db
-            .fail_operator_listener_delivery(Scope::Fleet, id, claim_id)
+            .control_plane()
+            .fail_operator_listener_delivery(id, claim_id)
             .await
             .map_err(|error| error.to_string())
     }
@@ -200,8 +206,8 @@ async fn run_delivery_once_with_transport<T: DeliveryTransport>(
 ) -> WorkerIteration {
     let claimed = match state
         .db
+        .control_plane()
         .claim_operator_listener_deliveries(
-            Scope::Fleet,
             DELIVERY_BATCH_LIMIT,
             Utc::now() + TimeDelta::seconds(CLAIM_SECS),
         )
