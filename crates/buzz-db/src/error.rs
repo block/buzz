@@ -49,6 +49,14 @@ pub enum DbError {
     #[error("database error: {0}")]
     ReadOnly(#[source] DriverError),
 
+    /// A live subscription's history read could not be served by a replica
+    /// proved to hold everything committed before its live confirm, within
+    /// its deadline. With replica routing configured the read is not sent to
+    /// the writer; the caller should end the subscription retryably. The
+    /// string is the route reason.
+    #[error("live history read unavailable: {0}")]
+    LiveHistoryUnavailable(&'static str),
+
     /// Any other driver failure.
     #[error("database error: {0}")]
     Database(#[source] DriverError),
@@ -186,6 +194,12 @@ impl DbError {
     /// Whether the server cancelled the statement. See [`DbError::Cancelled`].
     pub fn is_statement_cancelled(&self) -> bool {
         matches!(self, DbError::Cancelled(_))
+    }
+
+    /// Whether a live history read was refused for want of a proved replica.
+    /// See [`DbError::LiveHistoryUnavailable`].
+    pub fn is_live_history_unavailable(&self) -> bool {
+        matches!(self, DbError::LiveHistoryUnavailable(_))
     }
 
     /// Whether a lock wait hit `lock_timeout`. See [`DbError::LockTimeout`].
@@ -443,6 +457,7 @@ impl DatastoreSpanError for DbError {
             E::NotFound(_) => "not_found",
             E::AccessDenied(_) => "access_denied",
             E::NipFiBindingRequired => "nip_fi_binding_required",
+            E::LiveHistoryUnavailable(_) => "live_history_unavailable",
             E::InviteRestricted => "invite_restricted",
             E::InviteIssuerNotAdmin => "invite_issuer_not_admin",
             E::InviteOwnerMismatch => "invite_owner_mismatch",

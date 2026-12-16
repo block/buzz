@@ -44,6 +44,10 @@ pub struct RelayInfo {
     /// Opt-in host-bound public membership discovery.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub membership_public: Option<serde_json::Value>,
+    /// Live mention subscription: the marker, kinds and limits a client
+    /// sends. Present only when the relay serves it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_mentions: Option<serde_json::Value>,
     /// Opt-in, host-bound private accessory API; separate from legacy NIP-RS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buzz_v1: Option<BuzzV1Descriptor>,
@@ -111,7 +115,8 @@ pub struct RelayInfo {
 /// Private read-state accessory contract and enforced client request limits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuzzV1Descriptor {
-    /// Accessory contract version, not a Nostr protocol number.
+    /// Accessory contract version, not a Nostr protocol number. Stays 2 as
+    /// additions are made; those are named in `supported_extensions`.
     pub version: u32,
     /// Relay-relative API prefix; callers retain the requesting origin.
     pub base_path: String,
@@ -186,10 +191,8 @@ pub struct RelayLimitation {
 /// `AuthState::Authenticated`. This is independent of the REST API token
 /// toggle (`config.require_auth_token`).
 fn relay_limitation(max_message_length: usize, advertise_fi: bool) -> RelayLimitation {
-    let max_not_before_delta: u64 = std::env::var("SPROUT_MAX_NOT_BEFORE_DELTA")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(31_536_000); // 1 year default
+    // `nip11_document` advertises the configured value over this default.
+    let max_not_before_delta = crate::process_env::max_not_before_delta(None);
 
     RelayLimitation {
         max_message_length: Some(max_message_length as u64),
@@ -218,6 +221,10 @@ pub(crate) struct RelayCapabilityFlags {
     pub advertise_nip43: bool,
     /// Whether NIP-FI (federated identity) is advertised.
     pub advertise_fi: bool,
+    /// Whether `buzz-search-has` (`search_has` bridge extension) is advertised.
+    /// True only when OpenSearch is the active serving backend and its active
+    /// generation supports the `has` field (mapping version 6+).
+    pub advertise_search_has: bool,
 }
 
 /// The build's source SHA as NIP-11 advertises it: `None` unless the build
@@ -268,6 +275,7 @@ impl RelayInfo {
         let RelayCapabilityFlags {
             advertise_nip43,
             advertise_fi,
+            advertise_search_has,
         } = flags;
         debug_assert!(
             !advertise_nip43 || relay_self.is_some(),
@@ -303,6 +311,11 @@ impl RelayInfo {
             // tag, so a client checks this before sending it.
             "buzz-dm-agents".to_string(),
         ];
+        if advertise_search_has {
+            // Bridge `/query` search accepts `search_has: ["link" | "media" |
+            // "image" | "video" | "file" | "code"]` (OpenSearch only).
+            supported_extensions.push("buzz-search-has".to_string());
+        }
         let gif = gif_provider.map(|provider| {
             supported_extensions.push("buzz-gif".to_string());
             GifDescriptor {
@@ -333,6 +346,7 @@ impl RelayInfo {
             read_state_snapshot: None,
             membership_snapshot: None,
             membership_public: None,
+            live_mentions: None,
             buzz_v1: None,
             artifacts: serde_json::json!({
                 "version": 1, "revision_kind": 45010, "removal_kind": 45011,
@@ -511,18 +525,27 @@ pub(crate) async fn nip11_document(
     };
     let admin_api = admin_api_advertisement(state.config.admin.as_ref());
     let advertise_fi = state.config.nip_fi.mode.evaluates() || policy.required;
+    let advertise_search_has = state.search.supports_search_has().await;
     let mut info = RelayInfo::build(
         relay_self.as_deref(),
         icon.as_deref(),
         RelayCapabilityFlags {
             advertise_nip43,
             advertise_fi,
+            advertise_search_has,
         },
         state.config.max_frame_bytes,
         state.config.pairing_relay_url.as_deref(),
         admin_api.as_deref(),
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
+    if let Some(limitation) = info.limitation.as_mut() {
+        limitation.max_not_before_delta = Some(
+            state
+                .feature_flags
+                .startup(&crate::settings::MAX_NOT_BEFORE_DELTA),
+        );
+    }
     // `channel_type = group` (NOSTR.md, Groups). A relay without it refuses
     // the type on create; `BUZZ_GROUPS_ENABLED=false` turns creation off.
     if state.config.groups_enabled {
@@ -543,8 +566,10 @@ pub(crate) async fn nip11_document(
         }
         if state.config.buzz_v1_enabled {
             use buzz_db::personal_read::{ELIGIBLE_KINDS, MAX_INTENTS};
+            // An addition to version 2 pushes its `buzz-v1-<name>` onto
+            // `supported_extensions` here (`docs/buzz-v1-activity.md`).
             info.buzz_v1 = Some(BuzzV1Descriptor {
-                version: 2,
+                version: crate::api::buzz_v1::VERSION,
                 base_path: crate::api::buzz_v1::BASE_PATH.to_owned(),
                 retention_seconds: state.config.buzz_v1_retention_seconds,
                 max_rows: buzz_db::activity::MAX_LIMIT,
@@ -571,6 +596,12 @@ pub(crate) async fn nip11_document(
                 "max_channels": buzz_db::membership_snapshot::MAX_CHANNELS,
                 "max_response_bytes": buzz_db::membership_snapshot::MAX_RESPONSE_BYTES,
             }));
+        }
+        if state.config.live_mentions_enabled {
+            info.supported_extensions
+                .get_or_insert_default()
+                .push(crate::addressed::EXTENSION.to_string());
+            info.live_mentions = Some(crate::addressed::descriptor(state.config.send_buffer_size));
         }
         info.read_state_snapshot = Some(serde_json::json!({
             "version": 1,
@@ -753,23 +784,34 @@ mod tests {
     }
 
     /// The flags that are on.
-    struct On(&'static [buzz_feature_flags::BooleanFlag]);
+    struct On(&'static [&'static crate::settings::registry::Live<bool>]);
 
-    impl buzz_feature_flags::FlagEvaluator for On {
-        fn evaluate_bool(
+    impl crate::settings::flags::FlagEvaluator for On {
+        fn bool_value(
             &self,
-            flag: buzz_feature_flags::BooleanFlag,
-            _: &buzz_feature_flags::EvaluationContext,
-        ) -> bool {
-            self.0.iter().any(|on| on.key() == flag.key())
+            key: &str,
+            _: &crate::settings::flags::EvaluationContext,
+            _: bool,
+        ) -> Option<bool> {
+            Some(self.0.iter().any(|on| on.key == key))
         }
 
-        fn evaluate_int(
+        fn int_value(
             &self,
-            flag: buzz_feature_flags::IntegerFlag,
-            _: &buzz_feature_flags::EvaluationContext,
-        ) -> i64 {
-            flag.default()
+            _: &str,
+            _: &crate::settings::flags::EvaluationContext,
+            _: i64,
+        ) -> Option<i64> {
+            None
+        }
+
+        fn str_value(
+            &self,
+            _: &str,
+            _: &crate::settings::flags::EvaluationContext,
+            _: &str,
+        ) -> Option<String> {
+            None
         }
     }
 
@@ -830,7 +872,7 @@ mod tests {
             config.relay_private_key = None;
             no_self.config = std::sync::Arc::new(config);
             no_self.feature_flags =
-                std::sync::Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+                std::sync::Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
                     "test",
                     std::sync::Arc::new(On(&[ACCEPTING_FLAG, ENABLED_FLAG])),
                 ));
@@ -846,7 +888,7 @@ mod tests {
             assert!(!extensions.contains(&serde_json::json!("nip-sl")));
         }
 
-        const CASES: [(&[buzz_feature_flags::BooleanFlag], Option<bool>); 4] = [
+        const CASES: [(&[&crate::settings::registry::Live<bool>], Option<bool>); 4] = [
             (&[], None),
             (&[ENABLED_FLAG], Some(false)),
             (&[ACCEPTING_FLAG], Some(true)),
@@ -858,7 +900,7 @@ mod tests {
             config.relay_private_key = Some(state.relay_keypair.secret_key().to_secret_hex());
             state.config = std::sync::Arc::new(config);
             state.feature_flags =
-                std::sync::Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+                std::sync::Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
                     "test",
                     std::sync::Arc::new(On(on)),
                 ));
@@ -1086,6 +1128,26 @@ mod tests {
         assert!(extensions.contains(&"nip-cl".to_string()));
         assert!(extensions.contains(&"buzz-search-sort".to_string()));
         assert!(extensions.contains(&"buzz-search-from".to_string()));
+        assert!(
+            !extensions.contains(&"buzz-search-has".to_string()),
+            "buzz-search-has must not be advertised by default (Postgres)"
+        );
+        let with_has = RelayInfo::build(
+            None,
+            None,
+            RelayCapabilityFlags {
+                advertise_search_has: true,
+                ..RelayCapabilityFlags::default()
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+            None,
+            None,
+            None,
+        );
+        assert!(with_has
+            .supported_extensions
+            .expect("extensions")
+            .contains(&"buzz-search-has".to_string()));
         assert!(extensions.contains(&"buzz-unlisted-channels".to_string()));
         assert!(extensions.contains(&"buzz-admin-adds".to_string()));
         assert!(extensions.contains(&"buzz-solo-member-role".to_string()));
@@ -1227,7 +1289,7 @@ mod tests {
             None,
             RelayCapabilityFlags {
                 advertise_nip43: true,
-                advertise_fi: false,
+                ..RelayCapabilityFlags::default()
             },
             DEFAULT_MAX_FRAME_BYTES,
             None,
@@ -1249,7 +1311,7 @@ mod tests {
             None,
             RelayCapabilityFlags {
                 advertise_nip43: true,
-                advertise_fi: false,
+                ..RelayCapabilityFlags::default()
             },
             DEFAULT_MAX_FRAME_BYTES,
             None,

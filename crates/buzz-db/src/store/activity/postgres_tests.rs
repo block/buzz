@@ -8,7 +8,7 @@ use crate::{
     personal_read::{IntentOutcome, ReadIntent, ReadState, ReadTarget, DEFAULT_RETENTION_SECONDS},
     Db,
 };
-use buzz_core::CommunityId;
+use buzz_core::{channel::MemberRole, CommunityId};
 use chrono::DateTime;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
@@ -231,6 +231,21 @@ impl Fixture {
 
     async fn conversation(&self) -> Row {
         self.row(&self.channel.to_string()).await
+    }
+
+    /// Change my role in the fixture's channel; returns the role written.
+    async fn put_my_role(&self, role: MemberRole) -> String {
+        self.db
+            .put_member(
+                crate::Scope::Channel(self.community, self.channel),
+                &self.me.public_key().to_bytes(),
+                Some(role),
+                // The channel's creator, its owner, makes the change.
+                Some(&self.other.public_key().to_bytes()),
+            )
+            .await
+            .expect("change my role")
+            .role
     }
 
     fn target(&self, root: Option<&Event>) -> ReadTarget {
@@ -698,6 +713,96 @@ async fn activity_threads_and_mentions_follow_the_thread_position() {
     assert_eq!(f.mention_ids(false).await, []);
 }
 
+/// A message for agents only earns no attention: a tag in it is no mention,
+/// and it pulls no one else into its thread. Mutations: drop the attention
+/// check from the mention reads → RED (the quiet tag is listed and counted);
+/// drop it from the writer's engagement of tagged and answered people → RED
+/// (a quiet reply lists a thread for the person it tags or answers).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_agents_only_replies_earn_no_attention() {
+    let f = fixture().await;
+    f.list().await;
+    let agents = || Tag::parse(["audience", "agents"]).expect("tag");
+    let root = f.post(&f.me, "my question", 10).await;
+    f.reply(&f.other, &root, "an answer", 20).await;
+    let thread = f.row(&root.id.to_hex()).await;
+    assert!(thread.unread);
+
+    // A quiet reply that tags me moves the row and is its preview. The tag
+    // is no mention: neither counted nor in the feed.
+    let status = f.event(&f.other, 9, "agent status", 30, vec![f.tag_me(), agents()]);
+    f.store(&status, f.channel, Some((&root, false))).await;
+    let page = f.list().await;
+    let moved = page
+        .rows
+        .iter()
+        .find(|row| row.id == root.id.to_hex())
+        .expect("thread row");
+    assert!(moved.sort_at > thread.sort_at);
+    assert_eq!(preview_text(moved), Some("agent status"));
+    let totals = page.totals.expect("totals");
+    assert_eq!(totals.mention, 0);
+    assert_eq!(f.mention_ids(false).await, []);
+
+    // A quiet reply that answers me, or tags me, puts no thread on my
+    // list: not my own note, and not someone else's thread, though it has
+    // a reply I have not read.
+    let note = f.post(&f.me, "my note", 70).await;
+    let quiet = f.event(&f.other, 9, "noted", 80, vec![agents()]);
+    f.store(&quiet, f.channel, Some((&note, false))).await;
+    let other_topic = f.post(&f.other, "another topic", 100).await;
+    f.reply(&f.other, &other_topic, "thinking aloud", 110).await;
+    let quiet = f.event(&f.other, 9, "fyi", 120, vec![f.tag_me(), agents()]);
+    f.store(&quiet, f.channel, Some((&other_topic, false)))
+        .await;
+    let listed: Vec<String> = f.list().await.rows.into_iter().map(|row| row.id).collect();
+    assert!(!listed.contains(&note.id.to_hex()), "answered quietly");
+    assert!(!listed.contains(&other_topic.id.to_hex()), "tagged quietly");
+}
+
+/// [`earns_attention_sql`](super::attention::earns_attention_sql) gives the
+/// answer of [`buzz_core::attention::earns_attention`] for every tag shape.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_attention_sql_matches_the_rule() {
+    let f = fixture().await;
+    let shapes: [&[&[&str]]; 9] = [
+        &[],
+        &[&["audience", "details"]],
+        &[&["audience"]],
+        &[&["audience", "Agents"]],
+        &[&["p", "agents"]],
+        &[&["audience", "agents"]],
+        &[&["t", "x"], &["audience", "agents", "extra"]],
+        &[&["audience", "details"], &["audience", "agents"]],
+        &[&["Audience", "agents"]],
+    ];
+    for (offset, shape) in shapes.into_iter().enumerate() {
+        let tags = shape
+            .iter()
+            .map(|parts| Tag::parse(parts.iter().copied()).expect("tag"))
+            .collect();
+        let event = f.event(&f.other, 9, "shape", offset as u64, tags);
+        f.store(&event, f.channel, None).await;
+        let sql = format!(
+            "SELECT {} FROM events WHERE community_id = $1 AND id = $2",
+            super::attention::earns_attention_sql("tags")
+        );
+        let earns: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(f.community.as_uuid())
+            .bind(event.id.as_bytes().as_slice())
+            .fetch_one(&f.pool)
+            .await
+            .expect("attention");
+        assert_eq!(
+            earns,
+            buzz_core::attention::earns_attention(&event),
+            "{shape:?}"
+        );
+    }
+}
+
 /// A cold cache with more live threads than one read checks for staleness
 /// still lists every thread: each read builds the missing rows, not the same
 /// most recently engaged ones again.
@@ -906,6 +1011,42 @@ async fn activity_pages_cover_every_row_once_in_order() {
     assert!(named.totals.is_none());
 }
 
+/// Mentions in the home, stored with either channel-less form, take no part
+/// of a scan's budget: the unread total and the feed still reach the
+/// channel mention behind a full scan of them.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_mention_scans_skip_home_mentions() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let ping = f.event(&f.other, 9, "ping", 20, vec![f.tag_me()]);
+    f.store(&ping, f.channel, Some((&root, false))).await;
+    for home in [None, Some(crate::HOME_CHANNEL_ID)] {
+        sqlx::query(
+            "INSERT INTO event_mentions (community_id, pubkey_hex, event_id, event_created_at, \
+                channel_id, event_kind, received_at) \
+             SELECT $1, $2, sha256((n::text || $3::text)::bytea), now(), $4, 9, \
+                now() + n * interval '1 microsecond' \
+             FROM generate_series(1, $5) AS n",
+        )
+        .bind(f.community.as_uuid())
+        .bind(f.me.public_key().to_hex())
+        .bind(home.is_some().to_string())
+        .bind(home)
+        .bind(MENTION_SCAN)
+        .execute(&f.pool)
+        .await
+        .expect("add home mentions");
+    }
+    let totals = f.list().await.totals.expect("totals");
+    assert_eq!(totals.mention, 1);
+    let feed = f.mentions(None, 2, false).await;
+    let ids: Vec<&str> = feed.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, [ping.id.to_hex().as_str()]);
+    assert!(feed.next.is_none());
+}
+
 /// A `since` read returns what changed after its marker, and what left.
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -972,9 +1113,10 @@ async fn activity_since_returns_changes_and_removals() {
     assert_eq!(ids, [root.id.to_hex()]);
     let marker = page.marker.expect("marker");
 
-    // A mention is not a row of the list. One that changes no row (it is
-    // for agents only, so it is not the conversation's preview) still
-    // refreshes the totals.
+    // A mention is not a row of the list. One that changes no row still
+    // refreshes the totals: this one is for agents only, so it is not the
+    // conversation's preview, and it earns no attention, so it counts
+    // nothing.
     f.age().await;
     let ping = f.event(
         &f.other,
@@ -986,7 +1128,7 @@ async fn activity_since_returns_changes_and_removals() {
     f.store(&ping, f.channel, None).await;
     let page = f.read(&since(marker)).await;
     assert!(page.rows.is_empty());
-    assert_eq!(page.totals.expect("totals").mention, 1);
+    assert_eq!(page.totals.expect("totals").mention, 0);
     let marker = page.marker.expect("marker");
     f.age().await;
     assert!(f.read(&since(marker)).await.totals.is_none());
@@ -2710,4 +2852,51 @@ async fn activity_carry_closes_on_any_mark_or_unread_and_on_nothing_else() {
         );
         assert!(!carry_open_then_reopen(&f).await, "{intent:?} left it open");
     }
+}
+
+/// A `writer` reads nothing in its channels, so its list holds none of their
+/// rows. Demoting a member to `writer` reports the conversation as left, and
+/// promoting it back lists it again.
+///
+/// Mutation: drop the `role <> 'writer'` filter from the list, mention or
+/// removal queries and a writer sees the channel's rows or is never told the
+/// conversation is gone.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_leaves_out_a_writers_channels() {
+    let f = fixture().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let ping = f.event(&f.other, 9, "ping", 20, vec![f.tag_me()]);
+    f.store(&ping, f.channel, Some((&root, false))).await;
+    assert_eq!(f.list().await.rows.len(), 2);
+    assert_eq!(f.mention_ids(false).await.len(), 1);
+    let since = |marker: Marker| Query {
+        select: Select::Since(marker),
+        ..all()
+    };
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+
+    assert_eq!(f.put_my_role(MemberRole::Writer).await, "writer");
+    let page = f.read(&since(marker)).await;
+    assert_eq!(
+        page.removed,
+        [Removed {
+            kind: RowKind::Channel,
+            id: f.channel.to_string()
+        }]
+    );
+    assert!(page.rows.is_empty(), "{page:?}");
+    let marker = page.marker.expect("marker");
+    let page = f.list().await;
+    assert!(page.rows.is_empty(), "{page:?}");
+    assert_eq!(page.totals.expect("totals"), Totals::default());
+    assert!(f.mention_ids(false).await.is_empty());
+
+    f.age().await;
+    f.put_my_role(MemberRole::Member).await;
+    let page = f.read(&since(marker)).await;
+    assert!(page.removed.is_empty(), "{page:?}");
+    assert!(page.rows.iter().any(|row| row.id == f.channel.to_string()));
+    assert_eq!(f.mention_ids(false).await.len(), 1);
 }

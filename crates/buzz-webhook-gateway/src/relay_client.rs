@@ -33,6 +33,15 @@ use uuid::Uuid;
 /// Seam between the forwarder and the relay transport.
 #[async_trait]
 pub trait RelayClient: Send + Sync {
+    /// Check the posting agent's membership of one destination on its community relay.
+    async fn is_member(
+        &self,
+        url: &Url,
+        channel: Uuid,
+        agent: nostr::PublicKey,
+        author: &Identity,
+    ) -> Result<bool, String>;
+
     /// Submit one signed event to the relay's `/events` endpoint at `url` as
     /// `author` (the event's author), and classify the relay's answer.
     async fn submit(&self, url: &Url, event: &Event, author: &Identity) -> SubmitResult;
@@ -207,6 +216,43 @@ fn classify_ok(accepted: bool, message: String) -> SubmitResult {
 
 #[async_trait]
 impl RelayClient for NetworkRelayClient {
+    async fn is_member(
+        &self,
+        url: &Url,
+        channel: Uuid,
+        agent: nostr::PublicKey,
+        author: &Identity,
+    ) -> Result<bool, String> {
+        let filter = serde_json::json!({"kinds":[buzz_core::kind::KIND_NIP29_GROUP_MEMBERS],"#d":[channel],"#p":[agent]});
+        let count = match author {
+            Identity::Remote { custodian, .. } => custodian
+                .count(&websocket_origin(url), agent, filter)
+                .await
+                .map_err(|_| "relay membership count unavailable".to_owned())?,
+            Identity::Local(signer) => {
+                #[derive(Deserialize)]
+                struct Count {
+                    count: u64,
+                }
+                let body = serde_json::json!([filter]).to_string().into_bytes();
+                let (status, text) = self
+                    .post(url, body, signer, RESPONSE_LIMIT_BYTES)
+                    .await
+                    .map_err(|(PostError::Signing(e) | PostError::Transport(e))| e)?;
+                if status != StatusCode::OK {
+                    return Err(format!(
+                        "relay answered membership count with {}",
+                        status.as_u16()
+                    ));
+                }
+                serde_json::from_str::<Count>(&text)
+                    .map_err(|_| "invalid relay membership count".to_owned())?
+                    .count
+            }
+        };
+        Ok(count > 0)
+    }
+
     async fn submit(&self, url: &Url, event: &Event, author: &Identity) -> SubmitResult {
         match author {
             Identity::Local(signer) => {

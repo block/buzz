@@ -1265,7 +1265,19 @@ impl Client {
         let mut deferred_since: Option<Instant> = None;
         let mut probe: Option<Probe<'_>> = None;
         let mut probe_id: Option<String> = None;
-        let mut activity = Activity::new(&scenario.human, &mut self.rng, self.split);
+        let peer_author_hex = reader
+            .profiles
+            .first()
+            .cloned()
+            .unwrap_or_else(|| reader.viewer.clone());
+        let mut activity = Activity::new(
+            &scenario.human,
+            &scenario.search,
+            &mut self.rng,
+            self.split,
+            peer_author_hex,
+            None,
+        );
         activity.root_bound = Some(HTTP_TIMEOUT);
         let tick_every = Duration::from_secs_f64(profile.tick_secs);
         let backstop = Duration::from_secs_f64(profile.backstop_secs);
@@ -1514,6 +1526,7 @@ impl Client {
                     }
                 }
                 Ok(Step::SessionEnd) => break End::Dropped,
+                Ok(Step::LiveClosed) => break End::Failed,
                 Err(e) => break disconnected(e),
             }
 

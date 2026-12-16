@@ -123,7 +123,25 @@ async fn exercise(store: Arc<dyn Store>) {
     }
     assert_eq!(fanout.run_once().await.unwrap(), 6);
     assert_eq!(fanout.run_once().await.unwrap(), 0);
-    let relay = FakeRelay::new(vec![SubmitResult::Accepted, SubmitResult::Accepted]);
+    let relay = FakeRelay::new(vec![SubmitResult::Accepted; 2]);
+    relay.memberships.lock().unwrap().extend([
+        (
+            first,
+            [
+                Ok(false),
+                Err("roster unavailable".into()), // accepted join, unknown membership
+                Ok(false),                        // lost join acknowledgment
+                Ok(false),
+                Ok(false), // accepted join without membership
+                Ok(false),
+                Ok(true),  // replacement join takes effect
+                Ok(false), // a private channel's roster has not published an invitation yet
+                Ok(true),  // the invited agent becomes visible on retry
+            ]
+            .into(),
+        ),
+        (second, [Ok(true)].into()),
+    ]);
     let mut sender = Forwarder {
         store: store.clone(),
         client: relay.clone(),
@@ -134,15 +152,66 @@ async fn exercise(store: Arc<dyn Store>) {
         now: one_second_later,
     };
     assert_eq!(sender.run_once().await.unwrap(), 2);
+    // Neither an unavailable roster nor a missing acknowledgment establishes membership.
+    assert_eq!(sender.run_once().await.unwrap(), 0);
+    relay
+        .responses
+        .lock()
+        .unwrap()
+        .push(SubmitResult::Retry("lost join acknowledgment".into()));
+    sender.now = || t0() + Duration::seconds(2);
+    assert_eq!(sender.run_once().await.unwrap(), 1);
+    relay.responses.lock().unwrap().push(SubmitResult::Accepted);
+    sender.now = || t0() + Duration::seconds(7);
+    assert_eq!(sender.run_once().await.unwrap(), 1);
+    {
+        let seen = relay.seen.lock().unwrap();
+        let joins: Vec<_> = seen
+            .iter()
+            .filter(|(_, e, _)| e.kind.as_u16() == 9021)
+            .collect();
+        assert_eq!(seen.len(), 4, "only the existing member could post");
+        assert_eq!(joins.len(), 3);
+        assert!(joins.iter().all(|(_, event, _)| event.id == joins[0].1.id));
+    }
+    // The accepted-but-unapplied join needs a different ID. Only the join is restamped.
+    relay
+        .responses
+        .lock()
+        .unwrap()
+        .extend([SubmitResult::Accepted, SubmitResult::Accepted]);
+    sender.now = || t0() + Duration::seconds(37);
+    assert_eq!(sender.run_once().await.unwrap(), 1);
     {
         let seen = relay.seen.lock().unwrap();
         let mut expected = std::collections::HashSet::from([first.to_string(), second.to_string()]);
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 6);
+        let mut join_ids = Vec::new();
         for (_, event, request_key) in seen.iter() {
             event.verify().unwrap();
             assert_eq!(
                 (*request_key, event.pubkey),
                 (agent.public_key(), agent.public_key())
+            );
+            if event.kind.as_u16() == 9021 {
+                assert_eq!(
+                    event.tags.first().unwrap().as_slice(),
+                    ["h", &first.to_string()]
+                );
+                join_ids.push(event.id);
+                continue;
+            }
+            if event.tags.first().unwrap().content() == Some(first.to_string().as_str()) {
+                assert_eq!(
+                    join_ids.len(),
+                    4,
+                    "confirmed replacement join before posting"
+                );
+                assert_ne!(join_ids[2], join_ids[3]);
+            }
+            assert_eq!(
+                event.created_at.as_secs(),
+                one_second_later().timestamp() as u64
             );
             assert_eq!(event.content, message);
             assert_eq!(event.kind, CHANNEL_MESSAGE_KIND);
@@ -151,6 +220,29 @@ async fn exercise(store: Arc<dyn Store>) {
         }
         assert!(expected.is_empty());
     }
+    // A refused self-join cannot fall through to a post (even where
+    // the relay would allow a nonmember to post).
+    relay.responses.lock().unwrap().push(SubmitResult::Rejected(
+        "restricted: channel is private".into(),
+    ));
+    store
+        .insert_delivery(delivery("private-invite", payload(first)))
+        .await
+        .unwrap();
+    assert_eq!(fanout.run_once().await.unwrap(), 1);
+    assert_eq!(sender.run_once().await.unwrap(), 1);
+    {
+        let seen = relay.seen.lock().unwrap();
+        assert_eq!(seen.len(), 7);
+        assert_eq!(seen.last().unwrap().1.kind.as_u16(), 9021);
+    }
+    relay.responses.lock().unwrap().push(SubmitResult::Accepted);
+    sender.now = || t0() + Duration::seconds(38);
+    assert_eq!(sender.run_once().await.unwrap(), 1);
+    assert_eq!(
+        relay.seen.lock().unwrap().last().unwrap().1.kind,
+        CHANNEL_MESSAGE_KIND
+    );
     // The configured key cannot use its own posting rights for this agent.
     store
         .insert_delivery(delivery("wrong-signer", payload(first)))
@@ -159,7 +251,7 @@ async fn exercise(store: Arc<dyn Store>) {
     assert_eq!(fanout.run_once().await.unwrap(), 1);
     sender.signer = Arc::new(GatewayKeySigner::new(Keys::generate()));
     assert_eq!(sender.run_once().await.unwrap(), 1);
-    assert_eq!(relay.seen.lock().unwrap().len(), 2);
+    assert_eq!(relay.seen.lock().unwrap().len(), 8);
     assert!(relay.asked.lock().unwrap().is_empty());
     let mut unbound_delivery = delivery("unbound", payload(first));
     unbound_delivery.integration_id = unbound_id;
@@ -189,10 +281,10 @@ async fn exercise(store: Arc<dyn Store>) {
         )
         .await
         .unwrap();
-    assert_eq!(timeline.len(), 8);
+    assert_eq!(timeline.len(), 9);
     for row in timeline {
         match row.delivery_id.as_str() {
-            "first" | "second" => assert_eq!(row.messages.accepted, 1),
+            "first" | "second" | "private-invite" => assert_eq!(row.messages.accepted, 1),
             "wrong-signer" => assert_eq!(row.messages.failed, 1),
             _ => {
                 assert_eq!(row.state, DeliveryState::Failed);

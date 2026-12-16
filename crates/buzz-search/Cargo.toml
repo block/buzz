@@ -17,7 +17,6 @@ test-support = []
 [dependencies]
 buzz-core   = { workspace = true }
 buzz-db     = { workspace = true }
-buzz-feature-flags = { workspace = true }
 uuid        = { workspace = true }
 thiserror   = { workspace = true }
 tracing     = { workspace = true }

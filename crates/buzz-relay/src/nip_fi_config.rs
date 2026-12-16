@@ -13,7 +13,7 @@
 //! | `BUZZ_NIP_FI_ISSUERS` | If enforce | JSON array of issuer configs (see [`IssuerEnvConfig`]). |
 //! | `BUZZ_NIP_FI_COMMUNITIES` | If enforce | JSON array mapping each community's canonical URI to its authorized issuers (see [`CommunityEnvConfig`]). |
 //! | `BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS` | If enforce | Per-partition limit on session lifetime. |
-//! | `BUZZ_NIP_FI_ENFORCE_PERCENT` | No | Integer 0-100 (default 0), validated in every mode. In `shadow`, communities whose stable [`rollout_bucket`] is below it are required as if stored Required. |
+//! | `BUZZ_NIP_FI_ENFORCE_PERCENT` | No | Integer 0-100 (default 0), validated in every mode. In `shadow`, communities whose stable [`rollout_bucket`](buzz_core::nip_fi::rollout_bucket) is below it are required as if stored Required. |
 //! | `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS` | No | `true` lets an enforce pod honor disconnects accepted by shadow pods, for the deploy that switches shadow → enforce. Default `false`; rejected unless the mode is `enforce`. |
 //! | `BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER` | No | Positive integer ceiling on unexpired retained historical (`is_active = false` and `retain_until_secs > now`) disconnect rows per `(mode, issuer)`. Default `50000`. |
 //! | `BUZZ_NIP_FI_PROVISION_BINDING` | No | JSON `{"host_suffix", "authorized_issuers"}` binding communities created one label under the suffix; read in every mode (see [`buzz_auth::ProvisionBindingPolicy`]). |
@@ -34,6 +34,7 @@
 //! Absent or empty `BUZZ_NIP_FI_MODE` defaults to `off`, keeping the relay
 //! backward-compatible until an operator explicitly enables enforcement.
 
+use crate::settings::registry::EnvSnapshot;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -265,8 +266,10 @@ impl NipFiCommunities {
 /// Parse `BUZZ_NIP_FI_PROVISION_BINDING`, independent of `BUZZ_NIP_FI_MODE`.
 /// [`buzz_auth::ProvisionBindingPolicy::from_env`] also refuses a suffix that
 /// covers a `BUZZ_NIP_FI_COMMUNITIES` host, for `buzz-admin` too.
-pub fn parse_provision_binding() -> Result<Option<buzz_auth::ProvisionBindingPolicy>, ConfigError> {
-    buzz_auth::ProvisionBindingPolicy::from_env()
+pub fn parse_provision_binding(
+    env: &EnvSnapshot,
+) -> Result<Option<buzz_auth::ProvisionBindingPolicy>, ConfigError> {
+    buzz_auth::ProvisionBindingPolicy::from_vars(|name| env.var(name).unwrap_or_default())
         .map_err(|e| ConfigError::InvalidValue(e.to_string()))
 }
 
@@ -314,11 +317,12 @@ impl NipFiRelayConfig {
     ///
     /// Returns `Err` when `BUZZ_NIP_FI_MODE=enforce` but required config is
     /// missing or invalid (fail-closed: no token is accepted until this passes).
-    pub fn from_env() -> Result<Self, ConfigError> {
-        let mode = parse_mode()?;
-        let enforce_percent = parse_enforce_percent()?;
-        let accept_shadow_disconnects =
-            crate::config::parse_bool("BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS", false)?;
+    pub fn from_snapshot(env: &EnvSnapshot) -> Result<Self, ConfigError> {
+        let mode = parse_mode(env)?;
+        let enforce_percent = parse_enforce_percent(env)?;
+        let accept_shadow_disconnects = env
+            .get(&crate::settings::NIP_FI_ACCEPT_SHADOW_DISCONNECTS)
+            .map_err(ConfigError::InvalidValue)?;
         if accept_shadow_disconnects && mode != NipFiMode::Enforce {
             return Err(ConfigError::InvalidValue(
                 "BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS requires BUZZ_NIP_FI_MODE=enforce"
@@ -326,6 +330,7 @@ impl NipFiRelayConfig {
             ));
         }
         let max_retained_disconnect_records_per_issuer = parse_u64_bounded(
+            env,
             "BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER",
             1,
             10_000_000,
@@ -334,9 +339,10 @@ impl NipFiRelayConfig {
             buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
             |v| v as i64,
         );
-        let source = parse_community_source()?;
+        let source = parse_community_source(env)?;
         if source == CommunitySource::Database
-            && !std::env::var("BUZZ_NIP_FI_COMMUNITIES")
+            && !env
+                .var("BUZZ_NIP_FI_COMMUNITIES")
                 .unwrap_or_default()
                 .trim()
                 .is_empty()
@@ -368,7 +374,7 @@ impl NipFiRelayConfig {
         }
 
         // Enforce and Shadow: all fields required.
-        let issuers_json = std::env::var("BUZZ_NIP_FI_ISSUERS").map_err(|_| {
+        let issuers_json = env.var("BUZZ_NIP_FI_ISSUERS").map_err(|_| {
             mode_requires(
                 mode,
                 "BUZZ_NIP_FI_ISSUERS is not set; set it to a JSON array of issuer configs",
@@ -406,6 +412,7 @@ impl NipFiRelayConfig {
         // trap — removed in this PR.
 
         let max_connection_lifetime_secs = match parse_u64_bounded(
+            env,
             "BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS",
             1,
             MAX_CONNECTION_LIFETIME_SECS,
@@ -541,7 +548,7 @@ impl NipFiRelayConfig {
             CommunitySource::Env => {
                 let configured: BTreeSet<&str> =
                     policies.iter().map(IssuerPolicy::issuer).collect();
-                let communities = parse_communities(mode, &configured)?;
+                let communities = parse_communities(env, mode, &configured)?;
                 // Reject an issuer no community authorizes (NIP-FI.md:183).
                 for (issuer_idx, policy) in policies.iter().enumerate() {
                     if !communities.authorizes_anywhere(policy.issuer()) {
@@ -590,10 +597,11 @@ impl NipFiRelayConfig {
 
 /// Parse and validate `BUZZ_NIP_FI_COMMUNITIES` against `registry`.
 fn parse_communities(
+    env: &EnvSnapshot,
     mode: NipFiMode,
     configured: &BTreeSet<&str>,
 ) -> Result<NipFiCommunities, ConfigError> {
-    let raw = std::env::var("BUZZ_NIP_FI_COMMUNITIES").unwrap_or_default();
+    let raw = env.var("BUZZ_NIP_FI_COMMUNITIES").unwrap_or_default();
     if raw.trim().is_empty() {
         return Err(mode_requires(
             mode,
@@ -625,8 +633,9 @@ pub enum CommunitySource {
     Database,
 }
 
-fn parse_community_source() -> Result<CommunitySource, ConfigError> {
-    match std::env::var("BUZZ_NIP_FI_COMMUNITY_SOURCE")
+fn parse_community_source(env: &EnvSnapshot) -> Result<CommunitySource, ConfigError> {
+    match env
+        .var("BUZZ_NIP_FI_COMMUNITY_SOURCE")
         .ok()
         .as_deref()
         .map(str::trim)
@@ -639,12 +648,8 @@ fn parse_community_source() -> Result<CommunitySource, ConfigError> {
     }
 }
 
-fn parse_mode() -> Result<NipFiMode, ConfigError> {
-    match std::env::var("BUZZ_NIP_FI_MODE")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-    {
+fn parse_mode(env: &EnvSnapshot) -> Result<NipFiMode, ConfigError> {
+    match env.var("BUZZ_NIP_FI_MODE").ok().as_deref().map(str::trim) {
         None | Some("") | Some("off") => Ok(NipFiMode::Off),
         Some("enforce") => Ok(NipFiMode::Enforce),
         Some("deny_protected") => Ok(NipFiMode::DenyProtected),
@@ -656,8 +661,8 @@ fn parse_mode() -> Result<NipFiMode, ConfigError> {
     }
 }
 
-fn parse_enforce_percent() -> Result<u8, ConfigError> {
-    let raw = match std::env::var("BUZZ_NIP_FI_ENFORCE_PERCENT") {
+fn parse_enforce_percent(env: &EnvSnapshot) -> Result<u8, ConfigError> {
+    let raw = match env.var("BUZZ_NIP_FI_ENFORCE_PERCENT") {
         Ok(raw) => raw,
         Err(std::env::VarError::NotPresent) => String::new(),
         Err(std::env::VarError::NotUnicode(_)) => {
@@ -677,30 +682,28 @@ fn parse_enforce_percent() -> Result<u8, ConfigError> {
     }
 }
 
-/// Stable rollout bucket in `0..100`: SHA-256 of the UUID's RFC 4122 bytes,
-/// first 8 bytes as a big-endian `u64`, mod 100. Raising the percentage only
-/// adds communities.
-pub(crate) fn rollout_bucket(community_id: uuid::Uuid) -> u8 {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(community_id.as_bytes());
-    let mut prefix = [0u8; 8];
-    prefix.copy_from_slice(&digest[..8]);
-    let head = u64::from_be_bytes(prefix);
-    (head % 100) as u8
-}
+#[cfg(test)]
+pub(crate) use buzz_core::nip_fi::rollout_bucket;
 
 impl NipFiRelayConfig {
+    /// Process-wide inputs for deciding NIP-FI policy from a community row.
+    pub fn community_policy(&self) -> buzz_core::nip_fi::CommunityPolicy {
+        buzz_core::nip_fi::CommunityPolicy {
+            mode: self.mode,
+            enforce_percent: self.enforce_percent,
+        }
+    }
+
     /// A community's requirement: stored Required, or, in shadow only, inside
     /// the `BUZZ_NIP_FI_ENFORCE_PERCENT` cohort. Stored policy stays raw.
     pub(crate) fn policy_required(&self, community_id: uuid::Uuid, stored: bool) -> bool {
-        stored || (self.mode.observes_only() && rollout_bucket(community_id) < self.enforce_percent)
+        self.community_policy().required(community_id, stored)
     }
 
     /// The mode a community runs under: the relay mode narrowed by
     /// [`Self::policy_required`].
     pub(crate) fn effective_mode(&self, community_id: uuid::Uuid, stored: bool) -> NipFiMode {
-        self.mode
-            .with_requirement(self.policy_required(community_id, stored))
+        self.community_policy().effective_mode(community_id, stored)
     }
 }
 
@@ -723,11 +726,12 @@ fn mode_requires(mode: NipFiMode, missing: &str) -> ConfigError {
 /// Parse an optional positive `u64` env var bounded to `[min_val, max_val]`.
 /// Returns `None` when the variable is absent or empty.
 pub(crate) fn parse_u64_bounded(
+    env: &EnvSnapshot,
     name: &str,
     min_val: u64,
     max_val: u64,
 ) -> Result<Option<u64>, ConfigError> {
-    match std::env::var(name) {
+    match env.var(name) {
         Err(_) => Ok(None),
         Ok(raw) if raw.trim().is_empty() => Ok(None),
         Ok(raw) => {
@@ -904,6 +908,14 @@ impl NipFiCommunities {
 /// env-var window without racing this module's own tests.
 /// [Fix 5: FI-TRACE-ENV-RACE]
 #[cfg(test)]
+impl NipFiRelayConfig {
+    /// [`Self::from_snapshot`] over the process environment.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_snapshot(&*crate::config::load_env()?)
+    }
+}
+
+#[cfg(test)]
 pub(crate) static NIP_FI_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Threads that reached `Config::for_test()`'s `NIP_FI_ENV_LOCK` acquisition;
@@ -1022,19 +1034,6 @@ mod tests {
             accept_shadow_disconnects: false,
             max_retained_disconnect_records_per_issuer:
                 buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
-        }
-    }
-
-    // Frozen: changing the hash reshuffles every rollout cohort.
-    #[test]
-    fn rollout_bucket_golden_vectors() {
-        for (id, bucket) in [
-            ("00000000-0000-0000-0000-000000000000", 69),
-            ("ffffffff-ffff-ffff-ffff-ffffffffffff", 77),
-            ("6ba7b810-9dad-11d1-80b4-00c04fd430c8", 11),
-            ("123e4567-e89b-12d3-a456-426614174000", 22),
-        ] {
-            assert_eq!(rollout_bucket(id.parse().unwrap()), bucket, "{id}");
         }
     }
 

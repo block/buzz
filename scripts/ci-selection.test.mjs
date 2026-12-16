@@ -267,7 +267,6 @@ const scenarios = [
     ["docs/relay/design.md", "crates/buzz-relay/src/lib.rs"],
     ["rust"],
   ],
-  ["embedded ACP prompt", ["crates/buzz-acp/src/base_prompt.md"], ["rust"]],
 ];
 for (const [name, paths, expected] of scenarios) {
   test(`real paths-filter: ${name}`, async () => {
@@ -406,4 +405,29 @@ test("PR API denial fails path selection instead of reporting no changes", async
     assert.match(error.stdout + error.stderr, /Fixture access denied/);
     return true;
   });
+});
+
+test("merge queue selects every suite without path filter outputs", () => {
+  assert.match(
+    workflow,
+    /id: filter\n {8}if: github\.event_name != 'merge_group'\n/,
+  );
+  const output = join(scratch, "merge-group-output");
+  writeFileSync(output, "");
+  execFileSync(
+    process.execPath,
+    [new URL("./ci-runtime-selection.mjs", import.meta.url).pathname],
+    {
+      env: {
+        ...process.env,
+        FILTER_OUTPUTS: "{}",
+        GITHUB_EVENT_NAME: "merge_group",
+        GITHUB_OUTPUT: output,
+      },
+    },
+  );
+  assert.equal(
+    readFileSync(output, "utf8"),
+    "rust=true\ngit-gate=true\nweb=true\n",
+  );
 });

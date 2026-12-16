@@ -17,6 +17,7 @@ buzz-pubsub = { workspace = true }
 buzz-search = { workspace = true }
 chrono = { workspace = true }
 clap = { version = "4", features = ["derive"] }
+futures-util = { workspace = true }
 hex = { workspace = true }
 nostr = { workspace = true }
 redis = { workspace = true }

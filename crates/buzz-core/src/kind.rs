@@ -142,6 +142,11 @@ pub const KIND_PRIVATE_MANAGED_AGENT: u32 = 30179;
 /// See `docs/nips/NIP-CE.md`.
 pub const KIND_EMOJI_ENTRY: u32 = 30180;
 
+/// NIP-OA delegation: an agent's recorded owner grants one of the agent's roles
+/// to a group (parameterized replaceable, owner-signed,
+/// d=`<agent pubkey>:<role>:<group id>`). See `docs/nips/NIP-OA.md`.
+pub const KIND_AGENT_ROLE_GRANT: u32 = 30181;
+
 /// Kinds whose stored events are readable only by their author.
 ///
 /// The relay must never reveal the existence, count, tags, content, schedule,
@@ -790,6 +795,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_MANAGED_AGENT,
     KIND_TEAM_CATALOG,
     KIND_PRIVATE_MANAGED_AGENT,
+    KIND_AGENT_ROLE_GRANT,
     KIND_REPORT,
     KIND_PRODUCT_FEEDBACK,
     KIND_NIP29_PUT_USER,
@@ -908,6 +914,12 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_GIT_STATUS_CLOSED,
     KIND_GIT_STATUS_DRAFT,
     KIND_PROJECT,
+    // Auth and ephemeral identity binding, push leases and relay-signed
+    // verified profiles: defined above and handled by the relay.
+    KIND_AUTH,
+    KIND_NOSTR_IDENTITY_BINDING,
+    KIND_PUSH_LEASE,
+    KIND_VERIFIED_PROFILE,
 ];
 
 /// Metric label for an event kind: the decimal kind when it is registered in
@@ -1036,6 +1048,7 @@ const _: () = assert!(is_parameterized_replaceable(KIND_MANAGED_AGENT)); // 3017
 const _: () = assert!(is_parameterized_replaceable(KIND_TEAM_CATALOG)); // 30178 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_PRIVATE_MANAGED_AGENT)); // 30179 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_EMOJI_ENTRY)); // 30180 ∈ 30000–39999
+const _: () = assert!(is_parameterized_replaceable(KIND_AGENT_ROLE_GRANT)); // 30181 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_WORKFLOW_DEF)); // 30620 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_EVENT_REMINDER)); // 30300 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_SCHEDULE_INSTRUCTION)); // 30360 ∈ 30000–39999
@@ -1079,6 +1092,33 @@ const _: () = assert!(!is_moderation_command_kind(KIND_REPORT));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kind declared here but left out of `ALL_KINDS` would escape every
+    /// registry check, including user deletion's classification. Read the
+    /// declarations from source so a new constant cannot be missed.
+    #[test]
+    fn every_declared_kind_is_registered() {
+        let source = include_str!("kind.rs");
+        let registry = source
+            .split_once("pub const ALL_KINDS: &[u32] = &[")
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .map(|(list, _)| list)
+            .expect("ALL_KINDS declaration");
+        let registered: std::collections::HashSet<&str> = registry
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        let missing: Vec<&str> = source
+            .lines()
+            .filter_map(|line| line.strip_prefix("pub const KIND_"))
+            .filter_map(|rest| rest.split_once(": u32 ="))
+            .map(|(name, _)| name)
+            .filter(|name| !registered.contains(format!("KIND_{name}").as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "KIND_ constants {missing:?} are missing from ALL_KINDS"
+        );
+    }
 
     #[test]
     fn no_duplicate_kind_values() {

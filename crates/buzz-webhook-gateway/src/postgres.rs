@@ -8,7 +8,7 @@ use crate::store::{
     transition, AppliedOperation, ApplyOutcome, ClaimedDelivery, DeliveryMode, DeliveryPage,
     DeliveryState, DeliverySummary, InsertOutcome, Integration, IntegrationConfig,
     IntegrationExpressions, IntegrationSecret, IntegrationView, MessageCounts, Mutation,
-    NewDelivery, Operation, OwnedIntegration, Provider, Store, StoreError,
+    NewDelivery, Operation, OwnedIntegration, Provider, Store, StoreError, VerifiedOwner,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -271,13 +271,13 @@ impl Store for PostgresStore {
         .transpose()
     }
 
-    async fn individual_source_agent(
+    async fn individual_binding(
         &self,
         id: Uuid,
         community: &str,
-    ) -> Result<Option<nostr::PublicKey>, StoreError> {
+    ) -> Result<Option<VerifiedOwner>, StoreError> {
         let row = sqlx::query(
-            "SELECT b.agent_pubkey FROM webhook_gateway_agent_bindings b
+            "SELECT b.agent_pubkey, b.owner_pubkey FROM webhook_gateway_agent_bindings b
              JOIN webhook_gateway_integrations i ON i.id = b.integration_id
              WHERE i.id = $1 AND i.community_host = $2",
         )
@@ -285,10 +285,14 @@ impl Store for PostgresStore {
         .bind(community)
         .fetch_optional(&self.pool)
         .await?;
-        match row {
-            Some(row) => public_key_column(&row, "agent_pubkey"),
-            None => Ok(None),
-        }
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let agent = public_key_column(&row, "agent_pubkey")?;
+        let owner = public_key_column(&row, "owner_pubkey")?;
+        Ok(agent
+            .zip(owner)
+            .map(|(agent, owner)| VerifiedOwner { agent, owner }))
     }
 
     async fn owned_integrations(
@@ -299,7 +303,8 @@ impl Store for PostgresStore {
         limit: usize,
     ) -> Result<Vec<OwnedIntegration>, StoreError> {
         sqlx::query(
-            "SELECT i.id, i.provider, b.agent_pubkey
+            "SELECT i.id, i.provider, i.revision, i.delivery_mode, i.channel_expr, i.message_expr,
+                    i.message_data_expr, i.group_key_expr, i.group_key_action, b.agent_pubkey
              FROM webhook_gateway_integrations i
              JOIN webhook_gateway_agent_bindings b ON b.integration_id = i.id
              WHERE i.community_host = $1 AND b.owner_pubkey = $2
@@ -321,6 +326,8 @@ impl Store for PostgresStore {
                     .ok_or(StoreError::Invalid("missing integration source agent"))?,
                 provider: Provider::parse(&provider)
                     .ok_or(StoreError::Invalid("unknown provider stored"))?,
+                revision: row.try_get("revision")?,
+                config: config_from_row(&row)?,
             })
         })
         .collect()
@@ -492,12 +499,16 @@ impl Store for PostgresStore {
         if let Some(r) = operation.verified_owner() {
             // The integration advisory lock covers unbound rows too. The unique agent key
             // arbitrates concurrent creates for the same agent at different URLs.
+            // An edit replaces only the owner it was verified against.
             let bound = if integration.is_some() {
-                sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_pubkey = $3 WHERE integration_id = $1 AND agent_pubkey = $2")
+                sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_pubkey = $3 WHERE integration_id = $1 AND agent_pubkey = $2 AND owner_pubkey = $4")
+                    .bind(operation.integration_id).bind(r.agent.to_hex()).bind(r.owner.to_hex())
+                    .bind(operation.recorded_owner().map(|owner| owner.to_hex()))
             } else {
                 sqlx::query("INSERT INTO webhook_gateway_agent_bindings (integration_id, agent_pubkey, owner_pubkey) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
-            }.bind(operation.integration_id).bind(r.agent.to_hex()).bind(r.owner.to_hex())
-             .execute(&mut *tx).await?;
+                    .bind(operation.integration_id).bind(r.agent.to_hex()).bind(r.owner.to_hex())
+            }
+            .execute(&mut *tx).await?;
             if bound.rows_affected() != 1 {
                 tx.rollback().await?;
                 return Ok(ApplyOutcome::BindingConflict);

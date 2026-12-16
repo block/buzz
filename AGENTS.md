@@ -20,7 +20,10 @@ Before planning or reviewing a non-trivial change:
    schema location; keep every migration compatible with the relay that
    is currently deployed; and never make a migration refuse a populated
    table.
-5. Check that the proposed design advances, or at least does not contradict,
+5. For any change to how media is uploaded, resized, served or loaded,
+   read [docs/media-handling.md](docs/media-handling.md) and update it in
+   the same change.
+6. Check that the proposed design advances, or at least does not contradict,
    that product intent. Call out any intentional tension explicitly.
 
 Implementation describes the product today; the vision documents describe the
@@ -55,6 +58,14 @@ confirmation, not app runs.
    attests the checklist, and automated reviewers may skip review because of it.
    If later edits change behavior, remove it and return the PR to draft until the
    affected steps are redone.
+
+If an upgrade requires operator action, add an **Upgrade notes** section to
+the PR before requesting review. Write it for someone running their own Buzz
+instance. State which installations are affected, when operators need to act,
+what they need to do, and how they can verify it is safe to proceed. Link
+public documentation for longer procedures. Keep environment names, internal
+topology, contacts, schedules, and private links in the affected deployment's
+private coordination channel.
 
 ## Reviewing
 
@@ -98,7 +109,7 @@ This repository (`block/buzz`) holds the relay and the web pages it serves (invi
 | [block/buzz-mobile](https://github.com/block/buzz-mobile) | iOS and Android app |
 | [block/buzz-plugins](https://github.com/block/buzz-plugins) | Directory of publicly installable Buzz plugins |
 
-See [RELEASING.md](RELEASING.md) for the relay release flow. Protocol changes (event kinds, NIPs) start in block/buzz; the apps follow its specs. File issues in the repo that holds the code.
+See [RELEASING.md](RELEASING.md) for the relay release flow. Protocol changes (event kinds, NIPs) start in block/buzz; the apps follow its specs. Every NIP spec lives in block/buzz `docs/nips/`, and its formal models in `docs/formal/nip-<name>/`; never in block/buzz-app or block/buzz-mobile. File issues in the repo that holds the code.
 
 ---
 
@@ -115,10 +126,8 @@ crates/
   buzz-search         # Postgres FTS and OpenSearch message search + indexer
   buzz-audit          # Hash-chain audit log
   buzz-media          # Blossom/S3 media storage
+  buzz-outbox         # Workers for the generic transactional outbox in buzz-db
   # Agent surface
-  buzz-acp            # ACP harness bridging Buzz events to AI agents
-  buzz-agent          # Minimal ACP-compliant agent (non-streaming, tool-calls-as-output)
-  buzz-dev-mcp        # Developer MCP server — shell + file-edit tools
   buzz-persona        # Agent persona packs
   buzz-workflow       # YAML-as-code workflow engine (evalexpr conditions)
   # Clients + interop
@@ -132,7 +141,6 @@ crates/
   buzz-admin          # Operator CLI for relay administration
   buzz-ws-client      # Shared NIP-42 WebSocket client (connect, auth, publish)
   buzz-test-client    # Integration test client and E2E test suite
-  sprig               # All-in-one harness bundling ACP, agent, and dev MCP
 
 web/                  # Browser web client (repo browser, served by the relay)
 migrations/           # SQL migrations (run at relay startup when BUZZ_AUTO_MIGRATE is on: binary default off, Helm default on; deployments at scale apply them out of band — see docs/database.md)
@@ -357,7 +365,7 @@ from the `d` tag of their kind:39002 events, not from `h`. The relay leaves
 system channels out of these reads unless the filter asks for them (see
 `docs/nips/NIP-CL.md`).
 
-**Agent-facing operations go in `buzz-cli`**: New agent-facing features belong in `buzz-cli` — add a subcommand there first, then wire the REST/WebSocket call in `client.rs`. `buzz-dev-mcp` (shell + file tools for `buzz-agent`) is separate.
+**Agent-facing operations go in `buzz-cli`**: New agent-facing features belong in `buzz-cli` — add a subcommand there first, then wire the REST/WebSocket call in `client.rs`.
 
 **Workflow conditions**: `buzz-workflow` uses
 [evalexpr](https://docs.rs/evalexpr) for condition evaluation. Keep expressions
@@ -408,7 +416,7 @@ canonical signed Nostr event fields (`id`, `pubkey`, `kind`, `content`,
 `--format` is a **global** flag — it goes before the subcommand:
 `buzz --format compact channels list`, NOT `buzz channels list --format compact`.
 Without the flag it falls back to `BUZZ_OUTPUT_FORMAT` (unknown values mean
-`json`); buzz-acp sets that to `agent` for agent
+`json`); agent harnesses set that to `agent` for agent
 processes, so their event reads drop `sig`, trim the NIP-OA `auth` tag to
 `["auth", <owner>]`, and fold the NIP-10 `root`/`reply` tags into `reply_to`
 (plus `thread_root` on nested replies); other tags remain.
