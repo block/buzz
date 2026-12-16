@@ -192,6 +192,7 @@ async fn children(
         "scheduled_workflow_fires" => workflows::FIRE_HISTORY,
         _ => return Ok(()),
     };
+    // scope-lint: manual: outer query reads temp table; every dependent EXISTS has community_id=$1
     let query = format!(
         "SELECT EXISTS(SELECT 1 FROM content_batch_work w
         WHERE w.table_name=$2 AND w.batch=$3 AND ({dependent}))"

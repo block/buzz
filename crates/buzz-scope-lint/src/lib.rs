@@ -321,6 +321,26 @@ mod tests {
 
     const UNFILTERED: &str = "SELECT id FROM events WHERE id = $1";
 
+    /// The production inventory, pinned: a change in the lint that stops
+    /// it from finding statements (or finds fewer as dynamic) fails here
+    /// instead of passing silently. A change to `buzz-db` SQL that adds or
+    /// removes a statement changes these numbers too: update them in the
+    /// same commit, after reading the new site's verdict.
+    #[test]
+    fn the_buzz_db_inventory_is_pinned() {
+        let report = lint(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../buzz-db"));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            (report.statements, report.dynamic_sites),
+            (PINNED_STATEMENTS, PINNED_DYNAMIC_SITES)
+        );
+    }
+
+    /// Statements the lint checks in `crates/buzz-db`.
+    const PINNED_STATEMENTS: usize = 1261;
+    /// Sites in `crates/buzz-db` that need a `manual` or `fleet` comment.
+    const PINNED_DYNAMIC_SITES: usize = 133;
+
     #[test]
     fn a_filtered_statement_needs_no_comment() {
         let errors = run(
