@@ -340,6 +340,70 @@ pub(crate) async fn require_person_joining(
     Ok(put_error(None, owner))
 }
 
+/// Which of `groups` `pubkey` is a member of: the one group-membership check
+/// behind every `#g` read, live admission and live delivery alike.
+///
+/// A group in the reader's cached member set (any role but `writer`, which a
+/// group never gives) is a member. A group the cache lacks is confirmed
+/// against the database (active membership and group type, one batch for all
+/// of them) before it is reported as not a member, since the cache may
+/// predate the reader joining it on another pod: the same rule as
+/// `req::confirm_requested_channel_access` for channels. A group confirmed
+/// that way drops the stale cached set on this pod, so later checks agree.
+pub(crate) async fn reader_groups_among(
+    state: &AppState,
+    community: CommunityId,
+    pubkey: &[u8],
+    groups: &[uuid::Uuid],
+) -> Result<std::collections::HashSet<uuid::Uuid>, buzz_db::DbError> {
+    let cached = state.member_groups_cached(community, pubkey).await?;
+    let mut found: std::collections::HashSet<uuid::Uuid> = groups
+        .iter()
+        .filter(|group| cached.contains(group))
+        .copied()
+        .collect();
+    let mut missing: Vec<uuid::Uuid> = groups
+        .iter()
+        .filter(|group| !cached.contains(group))
+        .copied()
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    if missing.is_empty() {
+        return Ok(found);
+    }
+    let members: std::collections::HashSet<uuid::Uuid> = state
+        .db
+        .membership_pairs(
+            buzz_db::Scope::Channels(community, missing.clone()),
+            &[pubkey.to_vec()],
+        )
+        .await?
+        .into_iter()
+        .map(|(channel_id, _)| channel_id)
+        .collect();
+    if members.is_empty() {
+        return Ok(found);
+    }
+    let group_type = ChannelType::Group.as_str();
+    let confirmed: Vec<uuid::Uuid> = state
+        .db
+        .named_only_channels_among(buzz_db::Scope::Channels(
+            community,
+            members.into_iter().collect(),
+        ))
+        .await?
+        .into_iter()
+        .filter(|(_, channel_type)| channel_type == group_type)
+        .map(|(id, _)| id)
+        .collect();
+    if let Some(&first) = confirmed.first() {
+        state.invalidate_membership_local(community, first, pubkey);
+    }
+    found.extend(confirmed);
+    Ok(found)
+}
+
 /// Refuses a group create whose creator or initial members include an agent.
 pub(crate) async fn require_people(
     state: &Arc<AppState>,

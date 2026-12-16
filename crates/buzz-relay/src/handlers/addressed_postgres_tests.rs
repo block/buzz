@@ -1322,8 +1322,8 @@ async fn relay_with_groups(on: bool) -> Fixture {
 ///
 /// Mutation: drop the membership refusal from `handle_req`, the `g` keys
 /// from `addressed_event_keys`, the group check from
-/// `gate_addressed_recipients`, or the database confirmation of a group the
-/// cached member set lacks → RED.
+/// `gate_addressed_recipients`, the database confirmation of a group the
+/// cached member set lacks, or the cache drop after that confirmation → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn group_mentions_reach_current_members_live_and_in_history() {
@@ -1382,6 +1382,13 @@ async fn group_mentions_reach_current_members_live_and_in_history() {
     .expect("add carol behind the cache");
     let joined = outsider.req(&f, "j", vec![group_mentions.clone()]).await;
     assert!(matches!(joined.last(), Some(Frame::Eose)), "{joined:?}");
+    // Live delivery gates on the same cached set, so it reaches her too.
+    let welcome = post("after carol joined").await;
+    assert_eq!(
+        outsider.next_event().await,
+        ("j".to_owned(), welcome.clone())
+    );
+    assert_eq!(live.next_event().await, ("g".to_owned(), welcome.clone()));
     // A channel id is not a group, even for a member of the channel: its
     // creator is refused.
     let stream =
@@ -1402,7 +1409,10 @@ async fn group_mentions_reach_current_members_live_and_in_history() {
     one["limit"] = json!(1);
     let page = ids(&pager.req(&f, "p", vec![one]).await);
     assert_eq!(page.len(), 1, "{page:?}");
-    assert!(page[0] == later || page[0] == earlier, "{page:?}");
+    assert!(
+        page[0] == later || page[0] == earlier || page[0] == welcome,
+        "{page:?}"
+    );
     assert_ne!(page[0], unrelated);
 
     publish(

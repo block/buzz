@@ -288,23 +288,28 @@ async fn gate_addressed_recipients(
             .buffer_unordered(ADDRESSED_ACCESS_LOOKUPS)
             .collect()
             .await;
-    // Likewise one read of each `#g` reader's groups (the cached member set
-    // their REQs already use), several readers at once, before any match is
-    // passed: a group mention can match many readers.
-    let group_readers: std::collections::HashSet<Vec<u8>> = readers
-        .iter()
-        .zip(&matches)
-        .filter(|(_, found)| !found.groups.is_empty())
-        .filter_map(|(reader, _)| reader.clone())
-        .collect();
-    let group_lookups = group_readers.into_iter().map(|pubkey| async move {
-        let groups = match state.member_groups_cached(community_id, &pubkey).await {
-            Ok(groups) => Some(groups),
-            Err(e) => {
-                warn!(error_kind = %e.kind(), "addressed fan-out: group membership lookup failed");
-                None
-            }
-        };
+    // Likewise one group-membership check per `#g` reader, over every group
+    // its matches name, several readers at once, before any match is passed
+    // (see `groups::reader_groups_among`).
+    let mut group_readers: std::collections::HashMap<Vec<u8>, Vec<uuid::Uuid>> =
+        std::collections::HashMap::new();
+    for (reader, found) in readers.iter().zip(&matches) {
+        if let (Some(pubkey), false) = (reader, found.groups.is_empty()) {
+            group_readers
+                .entry(pubkey.clone())
+                .or_default()
+                .extend(&found.groups);
+        }
+    }
+    let group_lookups = group_readers.into_iter().map(|(pubkey, groups)| async move {
+        let groups =
+            match super::groups::reader_groups_among(state, community_id, &pubkey, &groups).await {
+                Ok(groups) => Some(groups),
+                Err(e) => {
+                    warn!(error_kind = %e.kind(), "addressed fan-out: group membership lookup failed");
+                    None
+                }
+            };
         (pubkey, groups)
     });
     let member_groups: std::collections::HashMap<
