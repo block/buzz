@@ -223,6 +223,13 @@ and initial `p` members MUST be rejected, so nothing is silently dropped or
 turned into requests. An upgraded channel starts from the list that
 upgraded it.
 
+Until the relay accepts the authority's first list, the creator may delete
+the channel with kind:9008. Nobody is an owner yet, so without this a
+channel whose authority never publishes (a mistyped key, or a service that
+never comes online) could never be deleted, and a group would keep its name
+for good. Once the relay accepts a list, only its owners can delete the
+channel.
+
 The authority doesn't need to be a channel member. It still has to be
 allowed on the relay (NIP-42 and the community's admission rules). It may
 publish lists and decisions for the channel and read its pending requests,
@@ -254,9 +261,10 @@ name and description, but no messages.
 - A decided request and its kind:9023 can't be deleted either. The relay
   rejects a kind:5 or kind:9005 that targets one, so the record of who asked
   and what the authority answered stays whole.
-- While a channel is archived, the relay stores no new requests, accepts no
-  withdrawals and accepts no decisions. It still accepts any list from the
-  authority, so the authority can always remove someone, or name a new
+- While a channel is archived, the relay stores no new requests and accepts
+  no withdrawals. It still accepts the authority's decisions, so the
+  authority can decline requests that would otherwise stay pending, and any
+  list from the authority, so it can always remove someone, or name a new
   owner who can unarchive the channel.
 - When a channel is deleted, its pending requests go with it, and the relay
   stops serving its list.
@@ -731,7 +739,9 @@ close. These are known and accepted.
   nothing from the next key, and the outgoing key is cut off at once, so
   handing to a mistyped or unreachable key leaves the channel with an
   authority nobody holds, and no owner can recover it. An authority SHOULD
-  confirm it can reach the next key before handing off.
+  confirm it can reach the next key before handing off. At creation the
+  same mistake is recoverable: until the relay accepts the first list, the
+  creator can delete the channel (see [What the relay does with it](#what-the-relay-does-with-it)).
 - **Kind:39000 is discovery only,** before and after any change. An update
   to it never moves a reader's pin.
 
