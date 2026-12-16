@@ -753,7 +753,7 @@ impl Origin {
 
 /// Map a command API error answer to a CLI error with its code and message.
 /// The admin host nests `{"error":{"code","message"}}`; the operator origin
-/// answers flat `{"error":"<code>","message"}`.
+/// answers flat `{"error":"<message>","code"}`.
 fn command_error(status: StatusCode, value: Option<&Value>) -> CliError {
     let detail = match value {
         Some(value) => {
