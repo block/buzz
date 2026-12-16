@@ -589,10 +589,13 @@ impl Walker {
     /// True when `mac` is a bare call of the built-in `name` that nothing in
     /// the crate may have replaced (see [`Globals::builtin_shadowed`]).
     fn is_builtin(&self, mac: &Macro, name: &str) -> bool {
-        mac.path.is_ident(name)
-            && !self
-                .globals
-                .builtin_shadowed(&self.file, &self.module, name)
+        mac.path.is_ident(name) && !self.shadowed(name)
+    }
+
+    /// True when a bare `name!` of a built-in macro may not be the built-in.
+    fn shadowed(&self, name: &str) -> bool {
+        self.globals
+            .builtin_shadowed(&self.file, &self.module, name)
     }
 
     /// True for the macros whose text the lint joins: `concat!`, `format!`
@@ -712,7 +715,7 @@ impl Walker {
                 .collect(),
             None => match expr {
                 // The walk reports a mixed `concat!` that looks like SQL.
-                Expr::Macro(mac) if mac.mac.path.is_ident("concat") => {
+                Expr::Macro(mac) if self.is_builtin(&mac.mac, "concat") => {
                     match concat_text(mac.mac.tokens.clone()) {
                         Concat::Mixed(first) if !first.as_deref().is_some_and(is_sql) => {
                             let span = syn::spanned::Spanned::span(&mac.mac);
@@ -762,7 +765,7 @@ impl Walker {
                         self.literal(literal.span(), literal.value());
                     }
                 }
-                TokenTree::Ident(ident) if ident == "concat" => {
+                TokenTree::Ident(ident) if ident == "concat" && !self.shadowed("concat") => {
                     // concat ! ( … )
                     if let (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(group))) =
                         (tokens.get(index + 1), tokens.get(index + 2))
@@ -776,7 +779,9 @@ impl Walker {
                 TokenTree::Ident(ident) if ident == "AssertSqlSafe" => {
                     self.site(ident.span(), SiteKind::Dynamic("AssertSqlSafe"));
                 }
-                TokenTree::Ident(ident) if ident == "include_str" => {
+                TokenTree::Ident(ident)
+                    if ident == "include_str" && !self.shadowed("include_str") =>
+                {
                     // include_str ! ( "path" )
                     if let Some(TokenTree::Group(group)) = tokens.get(index + 2) {
                         let stream = group.stream();
@@ -1122,7 +1127,7 @@ impl<'ast> Visit<'ast> for Walker {
             let span = syn::spanned::Spanned::span(mac);
             return self.concat(span, mac.tokens.clone(), false);
         }
-        if mac.path.is_ident("include_str") {
+        if self.is_builtin(mac, "include_str") {
             if let Ok(path) = syn::parse2::<LitStr>(mac.tokens.clone()) {
                 self.include(path.span(), &path.value());
             }
@@ -2636,6 +2641,40 @@ mod tests {
             .scan(),
         );
         assert_dynamic(&concat);
+        // A macro that takes the literal and ignores it, through a const.
+        let through_const = errors_of(
+            Tree::new(
+                "builtin-concat-const",
+                &[
+                    ("src/lib.rs", "mod real;\nmod user;\n"),
+                    (
+                        "src/real.rs",
+                        "macro_rules! ignoring {\n    ($e:expr) => { \"id = $1\" };\n}\npub(crate) use ignoring;\n",
+                    ),
+                    (
+                        "src/user.rs",
+                        "use crate::real::ignoring as concat;\nconst Q: &str = concat!(\"SELECT id FROM events WHERE community_id = $1\");\nfn f() {\n    let _ = sqlx::query(Q);\n}\n",
+                    ),
+                ],
+            )
+            .scan(),
+        );
+        assert_dynamic(&through_const);
+        // The built-in `concat!` of the same const is SQL like any other.
+        let control = errors_of(
+            Tree::new(
+                "builtin-concat-const-control",
+                &[
+                    ("src/lib.rs", "mod user;\n"),
+                    (
+                        "src/user.rs",
+                        "const Q: &str = concat!(\"SELECT id FROM events WHERE community_id = $1\");\nfn f() {\n    let _ = sqlx::query(Q);\n}\n",
+                    ),
+                ],
+            )
+            .scan(),
+        );
+        assert!(control.is_empty(), "{control:?}");
     }
 
     #[test]
