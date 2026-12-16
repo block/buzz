@@ -15,12 +15,13 @@
 //! That is what makes a stale pod visible: a pod still serving a removed
 //! key emits an allow the checker's current state forbids.
 //!
-//! The six invariants and where they bite:
+//! The seven invariants visible in the trace (`StateAvailable` requires a relay test):
 //!
 //! | Invariant | Rule |
 //! |-----------|------|
-//! | `SelfTrusted` | an allowed Client admission's signer is listed |
-//! | `DelegationTrusted` | an allowed Agent admission's owner is listed, its OA verified and owner ≠ agent |
+//! | `AuthoritySeparated` | operator switches, community owners/admins edit once per signed command while enabled |
+//! | `SelfTrusted` | an allowed Client admission's signer is listed and has no recorded owner |
+//! | `DelegationTrusted` | an allowed Agent admission's owner is listed, its OA verified and owner ≠ agent and consistent with any recorded owner |
 //! | `CommunityBound` | an allowed admission's signed audience is the bound community, which is configured |
 //! | `MembershipIndependent` | an allowed use or execution had access; listing never grants it |
 //! | `LiveTrustCurrent` | an allowed live use or enqueue is fresh, currently trusted and unfenced |
@@ -440,6 +441,8 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
     let mut lists: BTreeMap<&OpaqueId, BTreeSet<&ActorLabel>> = BTreeMap::new();
     // (community, command) pairs an allowed edit consumed.
     let mut consumed: BTreeSet<(&OpaqueId, &OpaqueId)> = BTreeSet::new();
+    // A refusal is terminal too, even though it creates no usable session.
+    let mut decided = BTreeSet::new();
     let mut sessions: BTreeMap<&OpaqueId, Session<'_>> = BTreeMap::new();
     // work -> the session that enqueued it.
     let mut work: BTreeMap<&OpaqueId, &OpaqueId> = BTreeMap::new();
@@ -546,14 +549,6 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                     return Err(illegal(i, "owner link replaced a recorded owner".into()));
                 }
                 owners.insert((community, agent), owner);
-                // Only `agent`'s own Client sessions: a session another
-                // signer holds on `agent`'s delegation also has `agent` as
-                // its principal, and the link does not end it.
-                for s in sessions.values_mut() {
-                    if s.community == community && s.principal == agent && !s.delegated {
-                        s.fenced = true;
-                    }
-                }
                 seen.push(Seen::at(kind, None, community, None));
             }
             FiAction::Verified {
@@ -561,7 +556,7 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                 transport,
                 community,
             } => {
-                if sessions.contains_key(session)
+                if decided.contains(session)
                     || pending.insert(session, (community, *transport)).is_some()
                 {
                     return Err(illegal(
@@ -582,8 +577,8 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                 deadline,
                 verdict,
             } => {
-                if sessions.contains_key(session) {
-                    return Err(illegal(i, "session admitted twice".into()));
+                if !decided.insert(session) {
+                    return Err(illegal(i, "session decided twice".into()));
                 }
                 if let Some((bound, via)) = pending.remove(session) {
                     if bound != community {
@@ -710,6 +705,14 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                         ),
                     });
                 }
+                // Ownership changes end self sessions without retiring the
+                // grant captured by work that was already accepted.
+                if !s.delegated && owners.contains_key(&(s.community, s.principal)) {
+                    return Err(TransitionError::StateMismatch {
+                        step_index: i,
+                        detail: format!("LiveTrustCurrent: {kind} allowed after self trust ended"),
+                    });
+                }
                 trusted(i, kind, "LiveTrustCurrent", s)?;
                 if let Some(w) = queued {
                     if work.insert(w, session).is_some() {
@@ -795,10 +798,7 @@ fn augment(
     false
 }
 
-/// The session's principal is listed now and its admission is unfenced.
-/// Every way trust ends (removal, disablement, an owner link) fences the
-/// sessions it covers, and nothing unfences, so a session is currently
-/// trusted exactly when it is unfenced.
+/// Removal or disablement permanently fences the captured grant generation.
 fn trusted(i: usize, kind: &str, inv: &str, s: &Session<'_>) -> Result<(), TransitionError> {
     if s.fenced {
         return Err(TransitionError::StateMismatch {

@@ -436,6 +436,16 @@ fcheck fi-disabled-release DeferredTrustCurrent disabled-release
 fcheck fi-live-switch LiveTrustCurrent live-switch
 fcheck fi-enqueue-switch LiveTrustCurrent enqueue-switch
 fcheck fi-release-switch DeferredTrustCurrent release-switch
+fcheck fi-read-admit StateAvailable unavailable
+fcheck fi-read-live StateAvailable unavailable-live
+fcheck fi-read-release StateAvailable unavailable-release
+fcheck fi-link-release NoReleaseAfterLink
+fcheck fi-replay     AuthoritySeparated replay
+fcheck fi-owner-self SelfTrusted owner-conflict
+fcheck fi-owner-agent DelegationTrusted owner-conflict
+fcheck fi-owner-ok   NoMatchingOwner
+fcheck fi-owner-link LiveTrustCurrent late-link
+fcheck fi-pairing    SelfTrusted pairing
 fcheck fi-client     SelfTrusted           client
 fcheck fi-owner      DelegationTrusted     owner
 fcheck fi-oa         DelegationTrusted     oa

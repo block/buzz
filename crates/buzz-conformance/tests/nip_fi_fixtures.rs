@@ -1143,6 +1143,46 @@ fn verifier_success_without_a_terminal_admission_is_rejected() {
 }
 
 #[test]
+fn a_refusal_is_terminal_even_when_the_key_is_listed() {
+    for repeated in [
+        verified("s1", A),
+        admit(client("s1", A), Deny),
+        admit(client("s1", A), Allow),
+    ] {
+        let mut steps = trace![
+            policy(A, &[P]),
+            verified("s1", A),
+            admit(client("s1", A), Deny),
+        ];
+        check_fi_trace(&steps, &[]).unwrap();
+        steps.push(repeated);
+        assert!(matches!(
+            check_fi_trace(&steps, &[]),
+            Err(TransitionError::IllegalTransition { step_index, .. })
+                if step_index == steps.len() - 1
+        ));
+    }
+}
+
+#[test]
+fn an_owner_link_ends_self_use_but_does_not_retire_an_accepted_grant() {
+    let mut steps = trace![
+        policy(A, &[P]),
+        admit(client("s1", A), Allow),
+        enqueue("s1", "w1", 1_000, Allow),
+        owner_link(A, P, "owner-of-p"),
+        execute("w1", 2_000, FiAccess::Allowed, Allow),
+    ];
+    check_fi_trace(&steps, &[]).unwrap();
+    steps.push(enqueue("s1", "w2", 2_100, Allow));
+    assert!(matches!(
+        check_fi_trace(&steps, &[]),
+        Err(TransitionError::StateMismatch { step_index, detail })
+            if step_index == steps.len() - 1 && detail.contains("self trust ended")
+    ));
+}
+
+#[test]
 fn an_owner_link_for_an_owner_spares_its_delegates() {
     passes(
         "nip_fi_owner_link_owner.jsonl",

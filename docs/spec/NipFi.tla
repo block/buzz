@@ -5,12 +5,12 @@
 \* HTTP and WS share admission. JWT is outside this model.
 CONSTANT Fault
 Roles == {"Client", "Agent"}
-VARIABLES enabled, disabledSince, managementOK, other, local, configured,
+VARIABLES enabled, disabledSince, managementOK, consumed, owner, available, other, local, configured,
           role, evidence, access, stage, current, fresh, fenced, enqueueOK
-request == <<other, role, evidence, access>>
-policy == <<enabled, disabledSince, managementOK>>
+request == <<other, role, evidence, access, owner>>
+policy == <<enabled, disabledSince, managementOK, consumed>>
 context == <<request, local, configured, policy>>
-vars == <<context, stage, current, fresh, fenced, enqueueOK>>
+vars == <<available, context, stage, current, fresh, fenced, enqueueOK>>
 Keys == {"principal", "delegate"}
 
 Init ==
@@ -20,7 +20,12 @@ Init ==
     /\ enabled = FALSE
     /\ disabledSince = FALSE
     /\ managementOK = TRUE
+    /\ available = TRUE
+    /\ consumed = FALSE
     /\ role \in Roles
+    \* A conflict means any recorded owner for Client, a different one for Agent.
+    /\ owner \in (IF role = "Client" THEN {"none", "conflict"}
+                  ELSE {"none", "matching", "conflict"})
     \* Abstract signature, signer, lifetime and OA checks at admission.
     /\ evidence \in {"valid", "invalid", "foreign", "badOA"}
     /\ (evidence = "badOA" => role = "Agent")
@@ -31,10 +36,20 @@ Init ==
     /\ fenced = FALSE
     /\ enqueueOK = FALSE
 
+\* Each decision reads authoritative state independently. A failed read
+\* blocks the transition. Store its result for the decision invariant.
+ReadState ==
+    /\ available' \in BOOLEAN
+    /\ available' \/ (Fault = "unavailable" /\ stage = "request")
+       \/ (Fault = "unavailable-live" /\ stage = "live")
+       \/ (Fault = "unavailable-release" /\ stage = "queued")
+
 Admit ==
+    /\ ReadState
     /\ stage = "request"
     /\ enabled \/ Fault = "disabled-admit"
-    /\ evidence # "invalid"
+    /\ owner # "conflict" \/ Fault = "owner-conflict"
+    /\ evidence # "invalid" \/ Fault = "pairing"
     /\ evidence # "foreign" \/ Fault = "audience"
     /\ evidence # "badOA" \/ Fault = "oa"
     /\ "principal" \in current
@@ -51,7 +66,7 @@ Admit ==
 Actors == {"operator", "owner", "admin", "member"}
 Pending == stage \in {"live", "queued"}
 Mutable == stage = "request" \/ Pending
-unchangedRequest == <<request, local, configured, stage, fresh, enqueueOK>>
+unchangedRequest == <<available, request, local, configured, stage, fresh, enqueueOK>>
 
 Switch(actor) ==
     /\ Mutable
@@ -59,38 +74,52 @@ Switch(actor) ==
     /\ enabled' = ~enabled
     /\ disabledSince' = (disabledSince \/ (Pending /\ enabled))
     /\ managementOK' = (actor = "operator")
-    /\ UNCHANGED <<unchangedRequest, current, fenced>>
+    /\ UNCHANGED <<unchangedRequest, current, fenced, consumed>>
 
-Edit(actor, key) ==
+\* Track the first Add(principal) receipt. Other edits use fresh command IDs.
+\* Redelivery after removal would change the list if the receipt were lost.
+Edit(actor, key, replay) ==
     /\ Mutable
     /\ enabled \/ Fault = "disabled-edit"
+    /\ ~replay \/ Fault = "replay"
+    /\ consumed' = (consumed \/ (key = "principal" /\ key \notin current))
     /\ actor \in {"owner", "admin"}
        \/ (actor = "operator" /\ Fault = "operator-edit")
        \/ (actor = "member" /\ Fault = "member-edit")
     /\ current' = IF key \in current THEN current \ {key} ELSE current \cup {key}
     /\ fenced' = (fenced \/ (Pending /\ key = "principal" /\ key \in current))
-    /\ managementOK' = (enabled /\ actor \in {"owner", "admin"})
+    /\ managementOK' = (~replay /\ enabled /\ actor \in {"owner", "admin"})
     /\ UNCHANGED <<unchangedRequest, enabled, disabledSince>>
 
 Enable == ~enabled /\ (\E actor \in Actors : Switch(actor))
 Disable == enabled /\ (\E actor \in Actors : Switch(actor))
 Add == \E actor \in Actors, key \in (Keys \ current) :
     /\ ~fenced \/ key # "principal"
-    /\ Edit(actor, key)
-Remove == \E actor \in Actors, key \in current : Edit(actor, key)
+    /\ Edit(actor, key, FALSE)
+Remove == \E actor \in Actors, key \in current : Edit(actor, key, FALSE)
 Regrant == fenced /\ "principal" \notin current
-    /\ (\E actor \in Actors : Edit(actor, "principal"))
+    /\ (\E actor \in Actors : Edit(actor, "principal", FALSE))
+
+ReplayAdd == consumed /\ "principal" \notin current /\ Edit("admin", "principal", TRUE)
+
+\* Linking the signer after Client admission ends its authority. Linking
+\* the principal does not change the signer of an Agent admission.
+OwnerLink ==
+    /\ Pending /\ role = "Client" /\ owner = "none"
+    /\ owner' = "linkedLater"
+    /\ UNCHANGED <<available, policy, other, local, configured, role, evidence, access,
+                   stage, current, fresh, fenced, enqueueOK>>
 
 \* Earliest live deadline, including the owner's OA bound for Agent.
 Expire ==
     /\ Pending /\ fresh
     /\ fresh' = FALSE
-    /\ UNCHANGED <<context, stage, current, fenced, enqueueOK>>
+    /\ UNCHANGED <<available, context, stage, current, fenced, enqueueOK>>
 
 LoseAccess ==
     /\ stage = "queued" /\ access = "allowed"
     /\ access' \in {"nonmember", "banned", "noChannel"}
-    /\ UNCHANGED <<policy, other, local, configured, role, evidence, stage, current,
+    /\ UNCHANGED <<available, policy, other, local, configured, role, evidence, owner, stage, current,
                    fresh, fenced, enqueueOK>>
 
 \* Removal leaves the socket open throughout the trace (no notification).
@@ -98,12 +127,15 @@ LoseAccess ==
 \* Snapshot the enqueue decision for the invariant. Live admission
 \* expiry cannot undo it. Execution checks all durable gates atomically.
 Listed == "principal" \in current
-Trusted == enabled /\ Listed /\ ~fenced /\ ~disabledSince
+GrantCurrent == enabled /\ Listed /\ ~fenced /\ ~disabledSince
+LiveCurrent == GrantCurrent /\ owner # "linkedLater"
 Use ==
+    /\ ReadState
     /\ Pending
     /\ stage = "queued" \/ fresh \/ Fault = "expired"
     /\ stage' \in (IF stage = "live" THEN {"served", "queued"} ELSE {"executed"})
-    /\ Trusted
+    /\ (IF stage = "queued" THEN GrantCurrent ELSE LiveCurrent)
+       \/ (Fault = "late-link" /\ owner = "linkedLater" /\ Listed /\ enabled)
        \/ (stage' = "served" /\ Fault = "cached" /\ ~Listed)
        \/ (stage' = "served" /\ Fault = "live-regrant" /\ Listed /\ fenced)
        \/ (stage = "queued" /\ Fault = "snapshot" /\ ~Listed)
@@ -117,29 +149,33 @@ Use ==
     /\ access = "allowed" \/ Fault = "grant"
        \/ (stage = "queued" /\ Fault = "permissions")
     /\ enqueueOK' = IF stage' = "queued"
-                    THEN fresh /\ Trusted /\ access = "allowed"
+                    THEN fresh /\ LiveCurrent /\ access = "allowed"
                     ELSE enqueueOK
     /\ UNCHANGED <<context, current, fresh, fenced>>
 
-Next == Enable \/ Disable \/ Add \/ Remove \/ Regrant \/ Admit \/ Expire \/ LoseAccess \/ Use
+Next == Enable \/ Disable \/ Add \/ Remove \/ Regrant \/ ReplayAdd \/ OwnerLink
+        \/ Admit \/ Expire \/ LoseAccess \/ Use
 Spec == Init /\ [][Next]_vars
 
 AuthoritySeparated == managementOK
+StateAvailable == available
 
 Accepted == stage # "request"
 SelfTrusted == (Accepted /\ role = "Client") =>
-    "principal" \in local /\ evidence # "invalid"
+    owner # "conflict" /\ "principal" \in local /\ evidence # "invalid"
 DelegationTrusted == (Accepted /\ role = "Agent") =>
-    "principal" \in local /\ evidence \notin {"badOA", "invalid"}
+    owner # "conflict" /\ "principal" \in local /\ evidence \notin {"badOA", "invalid"}
 CommunityBound == Accepted =>
     evidence # "foreign" /\ configured /\ "principal" \in local
 MembershipIndependent == stage \in {"served", "executed"} => access = "allowed"
 LiveTrustCurrent ==
-    /\ (stage = "served" => Trusted /\ fresh)
+    /\ (stage = "served" => LiveCurrent /\ fresh)
     /\ (stage \in {"queued", "executed"} => enqueueOK)
-DeferredTrustCurrent == stage = "executed" => Trusted
+DeferredTrustCurrent == stage = "executed" => GrantCurrent
 
 \* Expected counterexamples demonstrate reachability.
+NoReleaseAfterLink == ~(stage = "executed" /\ owner = "linkedLater")
+NoMatchingOwner == ~(stage = "served" /\ role = "Agent" /\ owner = "matching")
 NoDisabledEntry == ~(~enabled /\ Listed)
 NoSelf == ~(stage = "served" /\ role = "Client")
 NoAgent == ~(stage = "executed" /\ role = "Agent" /\ "delegate" \notin local)

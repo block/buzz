@@ -1335,18 +1335,30 @@ deployment-local identifiers.  [FI-TRACE-DISCOVERY-PRIVATE]
 | `FI-TRACE-CROSS-DOMAIN-COLLISION` | Equal `sub` values under different `iss` values remain distinct identities. |
 | `FI-TRACE-PRIVACY-NONPUBLIC` | Private identity does not enter public surfaces. |
 
-The virtual issuer oracles map to invariants in the [NipFi model](../spec/NipFi.tla).
-The model covers policy, admission, and revocation. A runtime witness must
-exercise the decision and observe its effect. `Admit` represents the paired
-admission decision, `Use` the live, enqueue, or release decision, and
-`Enable`, `Disable`, `Add`, `Remove`, and `Regrant` committed policy changes.
-Replay must be independent of the relay's policy helpers and fail when a
-scenario-required decision is absent, including refusals represented by
-blocked transitions. Each required decision needs a distinct observation
-for its transport. The [replay fixtures](../../crates/buzz-conformance/tests/nip_fi_fixtures.rs)
-exercise the checker. Relay-emitted traces cover the implementation paths
-exercised. Signature, parsing, and transport assertions also require
-implementation tests.
+The [NipFi model](../spec/NipFi.tla) follows one virtual admission in a
+host-bound community. It varies the list in a second community independently.
+It abstracts signature, pairing, and time checks into evidence and freshness.
+It tracks one representative add command across removal and redelivery.
+The [disconnect model](../spec/NipFiDisconnect.tla) follows two pods, root
+and audio sockets, and two generations of a grant. It checks safety before
+and after a peer scan without imposing a delivery or polling deadline.
+
+| Model decision | [Replay action](../../crates/buzz-conformance/src/nip_fi.rs) | [Relay observation](../../crates/buzz-relay/src/conformance/nip_fi.rs) when tracing is enabled |
+|---|---|---|
+| Enable, disable | `Enable`, `Disable` | Authenticated operator switches answered by the store. |
+| Add, regrant, remove | `Grant`, `Remove` | Signed edits with the transaction's roster role and outcome. |
+| Admit | `Verified` then `Admit` | A verified virtual assertion on HTTP, root WebSocket or audio has exactly one terminal allow or deny for the same session, community and transport. Earlier refusals have no such pair. |
+| Record an owner | `OwnerLink` | Fixture only. Linking ends live Client use. Previously accepted work retains its grant and still needs release checks. |
+| Use live, enqueue, release | `Use(Live)`, `Use(Enqueue)`, `Execute` | Fixture only. Replay infers generation changes from committed policy actions. |
+| Read authoritative state, close sockets | No dedicated action | Exercise failed reads and actual socket effects in relay tests. |
+
+A runtime witness must exercise the decision and observe its effect. Replay
+must be independent of the relay's policy helpers and fail when a required
+decision is absent. Each required decision needs a distinct observation for
+its transport. The [fixtures](../../crates/buzz-conformance/tests/nip_fi_fixtures.rs)
+test the checker. Implementation tests also cover parsing, cryptography,
+transport behavior, and the cases without emitted observations. The virtual
+models do not establish compatibility for JWT or ordinary relay traffic.
 
 | ID | Model invariant | Required outcome |
 |---|---|---|
@@ -1355,8 +1367,8 @@ implementation tests.
 | `FI-TRACE-VIRTUAL-COMMUNITY` | `CommunityBound` | Evidence for community A denies on B, including when both communities list the same key. A key listed only in A cannot sign in for B even with a valid assertion naming B. Enablement and the applicable allowlist are both required, including for dynamically provisioned communities. Unknown or ambiguous Host resolution cannot bind an assertion. |
 | `FI-TRACE-VIRTUAL-AUTHORITY` | `AuthoritySeparated` | Only the operator changes enablement. While enabled, only the bound community’s owner or admins can add or remove keys. Operator status alone, authority in a different community, and an entry edit while disabled all deny without mutating the list. Wrong audience, NIP-98 body or signer mismatch, and replay all leave the list unchanged. A valid first add succeeds with an empty list in enforce mode. Ordinary HTTP and WebSocket access remain gated. Reads stay scoped to the bound community. |
 | `FI-TRACE-VIRTUAL-MEMBERSHIP` | `MembershipIndependent` | Both Client and Agent admission still require any applicable independent membership and permission checks. Adding a key to a policy never mutates a roster. Membership alone never grants virtual issuer admission. A banned actor or owner is denied. |
-| `FI-TRACE-VIRTUAL-LIVE-TRUST` | `LiveTrustCurrent` | With peer notification withheld, removal and disablement refuse the next HTTP request, WebSocket admission, and live REQ or EVENT under a revoked grant. Root and audio sockets match by issuer, actor or verified owner, and revoked generation. A session under another issuer or a fresh grant survives delayed closure. |
-| `FI-TRACE-VIRTUAL-DEFERRED-TRUST` | `DeferredTrustCurrent` | A send accepted before assertion expiry and before its NIP-OA deadline can execute at or after those deadlines while trust and permissions still hold. Enqueue at either deadline denies. Removal and disablement both fence past admissions across processes and restarts, including after re-add or re-enable. |
+| `FI-TRACE-VIRTUAL-LIVE-TRUST` | `LiveTrustCurrent`, `StateAvailable`, `ImmediateRevocation`, `ScopedDisconnect` | With peer notification withheld, removal and disablement refuse the next HTTP request, WebSocket admission, and live REQ or EVENT under a revoked grant. Root and audio sockets match by issuer, actor or verified owner, and revoked generation. A session under another issuer or a fresh grant survives delayed closure. |
+| `FI-TRACE-VIRTUAL-DEFERRED-TRUST` | `DeferredTrustCurrent`, `StateAvailable` | A send accepted before assertion expiry and before its NIP-OA deadline can execute at or after those deadlines while trust and permissions still hold. Enqueue at either deadline denies. Removal and disablement both fence past admissions across processes and restarts, including after re-add or re-enable. |
 
 ## Security considerations
 
