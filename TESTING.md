@@ -211,6 +211,10 @@ deploying the current relay, apply through the latest migration, following
 all applicable index-prebuild procedures in [docs/database.md](docs/database.md),
 including [artifact sync](docs/artifact-sync-deployment.md) and
 [profile search](docs/profile-search.md#deployment).
+Before migration `20261210222000`, complete the `moderation.home_channel.v1`
+backfill and verify that `check-moderation-home-channel-ready.sql` exits
+successfully with `completed|0|0`. See the stop procedure in the
+[Helm upgrade guide](deploy/charts/buzz/README.md#upgrades).
 
 There is no invitation-maintenance feature switch. Operators must prevent
 invitation mint/claim, ban lifts, and **new timeout/mute restrictions** throughout
@@ -237,6 +241,10 @@ Before running the repair, capture an operator-approved snapshot of candidate
 invitation IDs, community IDs, `revoked_at` and `legacy_admission`. Revocation is
 permanent; retain the snapshot for audit and any separately reviewed recovery.
 The repair does not provide an automatic rollback.
+If relay instances stay up, invitation retention can remove invites that
+expired or were revoked more than 30 days ago between snapshots. Use the
+maintenance window above if verification requires every snapshotted ID to
+remain present.
 
 Run the approved historical invitation repair script with the operator command:
 

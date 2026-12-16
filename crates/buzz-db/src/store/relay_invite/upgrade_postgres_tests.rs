@@ -703,6 +703,13 @@ async fn migration_schema_legacy_claim_lazily_revokes_history_after_a_fenced_com
     migrate_after_moderation_backfill(&pool).await;
     run_invite_repair_script().await;
 
+    // The issuer is still an admin, so only the legacy history can revoke.
+    sqlx::query("INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'admin')")
+        .bind(cases[1].community)
+        .bind(hex::encode([1u8; 32]))
+        .execute(&pool)
+        .await
+        .unwrap();
     let community = cases[1].community;
     let token_hash = [2u8; 32];
     let fenced = claim_relay_invite(
