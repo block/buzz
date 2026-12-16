@@ -67,9 +67,9 @@
 //! and finishes its item while validation runs cannot make a covered row look
 //! uncovered. A missing row that no pending item covers is a violation,
 //! whatever else is queued. If every missing row is covered, validation defers:
-//! it retries later without using an attempt. The statement streams the rows
-//! that pass a cheap shape check, and the exact key rule runs in Rust on each
-//! one, with no limit before it.
+//! it retries later without using an attempt. The worker writes a recipient
+//! when it is 64 hex digits (any 32 bytes is a key), and the statement applies
+//! that rule to every row, with no limit before it.
 //!
 //! The framework gives validation no resume point, so its cost is the whole
 //! pass in one statement under the validation timeout; see the PR for its
@@ -80,7 +80,6 @@ use std::num::NonZeroU32;
 
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
-use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -381,8 +380,8 @@ struct Missing {
     uncovered: u64,
 }
 
-/// Read the missing rows and, in the same statement and so the same snapshot,
-/// whether a pending item names each of them.
+/// Count the missing rows and, in the same statement and so the same
+/// snapshot, whether a pending item names each of them.
 ///
 /// The `pending` side lists the (community, event, time, recipient) tuples of
 /// the pending `user_mentions` items, once each. A row is covered when its own
@@ -390,16 +389,16 @@ struct Missing {
 /// one. The payload is read defensively: an item the worker would refuse names
 /// nothing here.
 ///
-/// The shape check keeps only recipients that look like a key; the exact rule
-/// ([`user_mentions::is_indexable`], which includes a curve check that SQL
-/// cannot do here) runs in Rust on every row that remains, and nothing limits
-/// the rows before it.
+/// A recipient counts when the worker can write it: 64 hex digits, which is
+/// all [`user_mentions::is_indexable`] checks (a public key is any 32 bytes).
+/// The shape test is in the `WHERE`, so it applies to every row and nothing
+/// limits the rows before it.
 async fn missing_rows(
     conn: &mut PgConnection,
     bound: &UserMentionsPosition,
 ) -> StepResult<Missing> {
     // scope-lint: fleet: validation covers every community's rows
-    let mut rows = sqlx::query_as::<_, (String, bool)>(
+    let (covered, uncovered): (i64, i64) = sqlx::query_as(
         "WITH pending AS ( \
              SELECT DISTINCT item.community_id, item.payload->>'id' AS event_id, \
                     CASE WHEN jsonb_typeof(item.payload->'created_at') = 'number' \
@@ -410,7 +409,8 @@ async fn missing_rows(
                  CASE WHEN jsonb_typeof(item.payload->'recipients') = 'array' \
                       THEN item.payload->'recipients' ELSE '[]'::jsonb END) AS recipient \
              WHERE item.kind = $4 AND item.state = 'pending') \
-         SELECT mention.pubkey_hex, pending.recipient IS NOT NULL AS covered \
+         SELECT count(*) FILTER (WHERE pending.recipient IS NOT NULL), \
+                count(*) FILTER (WHERE pending.recipient IS NULL) \
          FROM event_mentions mention \
          JOIN events ev ON ev.community_id = mention.community_id AND ev.id = mention.event_id \
           AND ev.created_at = mention.event_created_at \
@@ -438,20 +438,11 @@ async fn missing_rows(
     .bind(&bound.event_id)
     .bind(&bound.pubkey_hex)
     .bind(user_mentions::OUTBOX_KIND)
-    .fetch(conn);
-    let mut missing = Missing {
-        covered: 0,
-        uncovered: 0,
+    .fetch_one(conn)
+    .await?;
+    let missing = Missing {
+        covered: covered.max(0).unsigned_abs(),
+        uncovered: uncovered.max(0).unsigned_abs(),
     };
-    while let Some((recipient, covered)) = rows.try_next().await? {
-        if !user_mentions::is_indexable(&recipient) {
-            continue;
-        }
-        if covered {
-            missing.covered += 1;
-        } else {
-            missing.uncovered += 1;
-        }
-    }
     Ok(missing)
 }

@@ -888,8 +888,7 @@ async fn a_missing_row_that_no_item_names_fails_validation_among_unrelated_work(
     assert_eq!(run.validate(&claim).await, ValidationOutcome::Completed);
 }
 
-/// The filter that drops recipients the index cannot hold runs before any
-/// limit: a thousand malformed recipients do not hide one valid hole.
+/// The filter that drops recipients the index cannot hold applies to every row: a thousand malformed recipients do not hide one valid hole.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_hole_behind_a_thousand_malformed_recipients_is_found() {
@@ -897,14 +896,10 @@ async fn a_hole_behind_a_thousand_malformed_recipients_is_found() {
     let (a, b, author) = (Keys::generate(), Keys::generate(), Keys::generate());
     let first = by(&author, &[&b], now() - 20);
     f.write_message(&first, true).await;
-    // Off-curve keys: 64 hex digits that name no public key.
-    let mut malformed = Vec::new();
-    while malformed.len() < 1000 {
-        let candidate = hex::encode(rand::random::<[u8; 32]>());
-        if !crate::user_mentions::is_indexable(&candidate) {
-            malformed.push(candidate);
-        }
-    }
+    // 64 characters that are not hex digits, so the worker cannot write them.
+    let malformed: Vec<String> = (0..1000)
+        .map(|n| format!("{}{n:04}", "z".repeat(60)))
+        .collect();
     sqlx::query(
         "INSERT INTO event_mentions (community_id, pubkey_hex, event_id, event_created_at, \
                                      channel_id, event_kind) \
