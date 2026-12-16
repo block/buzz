@@ -2390,10 +2390,11 @@ pub async fn reap_expired_ephemeral_channels(pool: &PgPool) -> Result<Vec<Reaped
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            for reaped in &parsed {
-                channel_directory::sync_channel(tx.conn(), reaped.community_id, reaped.channel_id)
-                    .await?;
-            }
+            // One statement for every channel this sweep archived, so the
+            // locks the UPDATE took are held for one round trip, not N.
+            let reaped_ids: Vec<Uuid> = parsed.iter().map(|reaped| reaped.channel_id).collect();
+            channel_directory::sync_channels(tx.conn(), CommunityId::from_uuid(id), &reaped_ids)
+                .await?;
             tx.commit().await?;
             Ok(parsed)
         },

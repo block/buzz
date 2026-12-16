@@ -24,15 +24,23 @@ const NOISE: [&str; 4] = ["only", "table", "public", "if"];
 /// an optional schema or quotes, also inside a CTE.
 fn writes_table(sql: &str) -> bool {
     let lowered = sql.to_ascii_lowercase();
+    // Split on anything that cannot be part of a (quoted, qualified) name,
+    // then trim each identifier part, so `"public"."channel_directory"` and
+    // `public."channel_directory"` both end in the table name.
     let words: Vec<&str> = lowered
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '"'))
         .filter(|word| !word.is_empty())
         .collect();
+    let bare = |word: &str| {
+        word.rsplit('.')
+            .next()
+            .map(|part| part.trim_matches('"').to_owned())
+    };
     let names_table = |after: usize| {
         words[after..]
             .iter()
-            .find(|word| !NOISE.contains(word))
-            .is_some_and(|word| word.trim_matches('"').rsplit('.').next() == Some(TABLE))
+            .find(|word| !NOISE.contains(&word.trim_matches('"')))
+            .is_some_and(|word| bare(word).as_deref() == Some(TABLE))
     };
     words.iter().enumerate().any(|(at, word)| match *word {
         "insert" | "merge" => words.get(at + 1) == Some(&"into") && names_table(at + 2),
@@ -101,6 +109,9 @@ fn statements_are_recognised_in_any_spelling() {
         "INSERT INTO channel_directory (a) VALUES ($1)",
         "insert\n   into public.channel_directory(a) values ($1)",
         "UPDATE ONLY \"channel_directory\" SET a = 1",
+        "UPDATE \"public\".\"channel_directory\" SET a = 1",
+        "INSERT INTO \"public\".\"channel_directory\" (a) VALUES ($1)",
+        "DELETE FROM public.\"channel_directory\" WHERE a = 1",
         "WITH d AS (DELETE FROM channel_directory RETURNING 1) SELECT 1",
         "TRUNCATE TABLE channel_directory",
         "MERGE INTO channel_directory USING x ON true WHEN MATCHED THEN DELETE",
@@ -111,6 +122,8 @@ fn statements_are_recognised_in_any_spelling() {
         "SELECT * FROM channel_directory",
         "INSERT INTO channels (a) SELECT a FROM channel_directory",
         "UPDATE channels SET name = 'channel_directory'",
+        "UPDATE \"public\".\"channel_directory_archive\" SET a = 1",
+        "INSERT INTO \"public\".\"my_channel_directory\" (a) VALUES ($1)",
     ] {
         assert!(!writes_table(sql), "{sql}");
     }
