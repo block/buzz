@@ -1470,3 +1470,277 @@ async fn expiring_a_status_queues_cleanup_of_the_authors_index_row() {
     indexer.apply(&cleanup[0]).await.unwrap();
     assert_eq!(rows().await, 0);
 }
+
+/// The channel a schedule row is keyed to, read straight from the table.
+async fn row_channel(
+    f: &Fixture,
+    community: CommunityId,
+    author: &Keys,
+    schedule: &str,
+) -> Option<Uuid> {
+    sqlx::query_scalar(
+        "SELECT channel_id FROM scheduled_sends \
+         WHERE community_id = $1 AND author = $2 AND schedule_id = $3",
+    )
+    .bind(community.as_uuid())
+    .bind(author.public_key().to_bytes().as_slice())
+    .bind(schedule)
+    .fetch_one(f.db.pool())
+    .await
+    .expect("schedule row")
+}
+
+async fn cancel_in_tx(f: &Fixture, target: CancelTarget<'_>) -> u64 {
+    let mut tx =
+        f.db.begin_event_write_transaction(crate::WriteScope::Home(f.community))
+            .await
+            .unwrap();
+    let n = cancel_schedules_in_transaction(&mut tx, target, "banned", T)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    n
+}
+
+/// Ending a schedule keeps its channel key. Every end path (author cancel,
+/// failed, missed, sent, relay cancel by key, by channel and by address, and
+/// the disconnect sweep) leaves `channel_id` on the row, and a channel
+/// cancellation still selects only pending rows.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn ending_a_schedule_keeps_its_channel_key() {
+    let f = fixture().await;
+    let author = Keys::generate();
+    let author_key = author.public_key().to_bytes();
+    let channel = ACTIVE.channel_id;
+    let relay = Keys::generate();
+
+    // Author cancel: a generation-2 instruction without an active body.
+    let s_author = schedule_id();
+    f.open(&author, &s_author, ACTIVE).await;
+    let cancel = instruction_event(&author, &s_author, 2);
+    assert_eq!(
+        f.store(&cancel, &s_author, 2, None).await,
+        InstructionOutcome::Stored
+    );
+    assert_eq!(f.state(&author, &s_author).await, "author_cancelled");
+
+    // Failed and missed through `end_schedule`.
+    let (s_failed, s_missed) = (schedule_id(), schedule_id());
+    for (schedule, reason) in [(&s_failed, Some("archived")), (&s_missed, None)] {
+        f.open(&author, schedule, ACTIVE).await;
+        let pending = PendingSchedule {
+            author: &author_key,
+            schedule_id: schedule,
+            generation: 1,
+        };
+        let status = status_event(&relay, &author, schedule);
+        assert!(f
+            .db
+            .end_schedule(f.community, &pending, reason, &status, f.max_pending, T)
+            .await
+            .unwrap());
+    }
+    assert_eq!(f.state(&author, &s_failed).await, "failed");
+    assert_eq!(f.state(&author, &s_missed).await, "missed");
+
+    // Sent.
+    let s_sent = schedule_id();
+    f.open(&author, &s_sent, ACTIVE).await;
+    let pending = PendingSchedule {
+        author: &author_key,
+        schedule_id: &s_sent,
+        generation: 1,
+    };
+    let status = status_event(&relay, &author, &s_sent);
+    let mut tx =
+        f.db.begin_event_write_transaction(crate::WriteScope::Home(f.community))
+            .await
+            .unwrap();
+    let sent =
+        mark_schedule_sent_in_transaction(&mut tx, &pending, None, 300, || Ok((T, status.clone())))
+            .await
+            .unwrap();
+    assert!(matches!(sent, MarkSentOutcome::Sent(_)));
+    tx.commit().await.unwrap();
+    assert_eq!(f.state(&author, &s_sent).await, "sent");
+
+    // Relay cancellation by key, by address and by channel.
+    let (s_key, s_addr, s_chan, s_still) =
+        (schedule_id(), schedule_id(), schedule_id(), schedule_id());
+    let other_channel = Uuid::from_u128(7);
+    let (by_key, by_addr, by_chan, still) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let elsewhere = ActiveSchedule {
+        channel_id: other_channel,
+        ..ACTIVE
+    };
+    f.open(&by_key, &s_key, ACTIVE).await;
+    f.open(&by_addr, &s_addr, ACTIVE).await;
+    f.open(&by_chan, &s_chan, elsewhere).await;
+    f.open(&still, &s_still, elsewhere).await;
+    let by_key_pk = by_key.public_key().to_bytes();
+    let by_addr_pk = by_addr.public_key().to_bytes();
+    assert_eq!(cancel_in_tx(&f, CancelTarget::Pubkey(&by_key_pk)).await, 1);
+    let target = CancelTarget::Schedule {
+        author: &by_addr_pk,
+        schedule_id: &s_addr,
+        generation: 1,
+    };
+    assert_eq!(cancel_in_tx(&f, target).await, 1);
+    assert_eq!(
+        cancel_in_tx(&f, CancelTarget::Channel(other_channel)).await,
+        2
+    );
+
+    for (who, schedule, state) in [
+        (&author, &s_author, "author_cancelled"),
+        (&author, &s_failed, "failed"),
+        (&author, &s_missed, "missed"),
+        (&author, &s_sent, "sent"),
+        (&by_key, &s_key, "cancelled"),
+        (&by_addr, &s_addr, "cancelled"),
+    ] {
+        assert_eq!(f.state(who, schedule).await, state);
+        assert_eq!(
+            row_channel(&f, f.community, who, schedule).await,
+            Some(channel),
+            "{state} keeps its channel key"
+        );
+    }
+    for (who, schedule) in [(&by_chan, &s_chan), (&still, &s_still)] {
+        assert_eq!(f.state(who, schedule).await, "cancelled");
+        assert_eq!(
+            row_channel(&f, f.community, who, schedule).await,
+            Some(other_channel),
+            "a channel cancellation keeps the key it selected by"
+        );
+    }
+
+    // The channel cancellation selects pending rows only: the ended rows that
+    // keep their key are not cancelled a second time.
+    assert_eq!(cancel_in_tx(&f, CancelTarget::Channel(channel)).await, 0);
+    assert_eq!(f.state(&author, &s_sent).await, "sent");
+}
+
+/// The disconnect sweep ends a fenced send and keeps its channel key.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn disconnect_sweep_keeps_the_channel_key() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let owner_pk = owner.public_key().to_bytes();
+    let issuer = format!("https://issuer-key-{}.example", Uuid::new_v4().simple());
+    let cutoff: i64 = 1_800_000_000;
+    let now = f.db.storage_clock_now().await.expect("storage clock");
+    let schedule = schedule_id();
+    let (_, outcome) = store_gen1(
+        &f.db,
+        f.community,
+        &owner,
+        &schedule,
+        ACTIVE,
+        Some(fi_ctx(&issuer, (cutoff, 0), now, None)),
+        T,
+    )
+    .await;
+    assert_eq!(outcome, InstructionOutcome::Stored);
+    assert_eq!(
+        f.db.claim_nip_fi_disconnect(
+            NipFiDisconnectMode::Enforce,
+            &disconnect_claim(&issuer, "jti-key", owner_pk, Some(cutoff), now.0 + 60, 0, 1),
+        )
+        .await
+        .expect("record disconnect"),
+        NipFiClaimOutcome::Claimed
+    );
+    let swept =
+        f.db.cancel_disconnected_schedules(ENFORCE_ONLY, now.0, None, 100)
+            .await
+            .expect("sweep");
+    assert!(swept.cancelled >= 1);
+    assert_eq!(f.state(&owner, &schedule).await, "cancelled");
+    assert_eq!(
+        row_channel(&f, f.community, &owner, &schedule).await,
+        Some(ACTIVE.channel_id)
+    );
+}
+
+/// A mixed fleet: an older build still clears the key when it ends a schedule.
+/// Readers do not look at the key of an ended row, so such a row still waits
+/// for its status, takes the status, and expires like one that kept its key.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn ended_rows_with_a_cleared_key_behave_like_keyed_ones() {
+    let f = fixture().await;
+    let (kept, cleared) = (Keys::generate(), Keys::generate());
+    let (s_kept, s_cleared) = (schedule_id(), schedule_id());
+    f.open(&kept, &s_kept, ACTIVE).await;
+    f.open(&cleared, &s_cleared, ACTIVE).await;
+
+    let mut tx =
+        f.db.begin_event_write_transaction(crate::WriteScope::Home(f.community))
+            .await
+            .unwrap();
+    let n = cancel_schedules_in_transaction(
+        &mut tx,
+        CancelTarget::Channel(ACTIVE.channel_id),
+        "channel_deleted",
+        T,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(n, 2);
+    // What a build from before this change leaves behind.
+    sqlx::query(
+        "UPDATE scheduled_sends SET channel_id = NULL \
+         WHERE community_id = $1 AND schedule_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&s_cleared)
+    .execute(f.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        row_channel(&f, f.community, &cleared, &s_cleared).await,
+        None
+    );
+
+    let waiting: Vec<String> =
+        f.db.schedules_awaiting_status(T, i64::MAX)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.community_id == f.community)
+            .map(|row| row.schedule_id)
+            .collect();
+    assert_eq!(waiting.len(), 2);
+    for (who, schedule) in [(&kept, &s_kept), (&cleared, &s_cleared)] {
+        let status = status_event(&Keys::generate(), who, schedule);
+        assert!(
+            f.db.store_cancellation_status(
+                f.community,
+                &who.public_key().to_bytes(),
+                schedule,
+                &status,
+            )
+            .await
+            .unwrap()
+        );
+    }
+    f.db.expire_schedules(T, T).await.unwrap();
+    for (who, schedule) in [(&kept, &s_kept), (&cleared, &s_cleared)] {
+        assert_eq!(
+            f.db.schedule_head(f.community, &who.public_key().to_bytes(), schedule)
+                .await
+                .unwrap(),
+            None,
+            "an ended row expires whatever its key"
+        );
+    }
+}
