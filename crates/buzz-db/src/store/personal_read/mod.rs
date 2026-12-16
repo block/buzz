@@ -10,5 +10,5 @@ mod model;
 mod writes;
 
 pub use follows::{FollowPage, ThreadFollow};
-pub use model::*;
+pub use self::model::*;
 pub(crate) use writes::deadlines;

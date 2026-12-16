@@ -87,8 +87,6 @@ pub struct Globals {
     /// Every `use` leaf as `(file, module, name, first path segment, in a
     /// block)`; the first segment is empty for `use name;`.
     pub(crate) uses: HashSet<(PathBuf, Vec<String>, String, String, bool)>,
-    /// The names of all the crate's modules.
-    pub(crate) modules: HashSet<String>,
     /// Macros whose body names SQL text (see [`Globals::finish`]).
     sqlish: HashSet<String>,
     /// Names some `use` brings in from outside the crate (see
@@ -169,7 +167,6 @@ impl Globals {
         self.opaque.extend(other.opaque);
         self.imports.extend(other.imports);
         self.uses.extend(other.uses);
-        self.modules.extend(other.modules);
     }
 
     /// Works out which macros name SQL: a literal in the body that looks
@@ -198,12 +195,12 @@ impl Globals {
             }
         }
         self.sqlish = sqlish;
-        // A `use` starts in this crate with `crate`, `self`, `super`, a lone
-        // name (`pub(crate) use name;`) or the name of one of its modules.
-        // Anything else is another crate (or a path the lint cannot place).
+        // A `use` starts in this crate with `crate`, `self` or `super`, or is a
+        // lone name (`pub(crate) use name;`, the only way to re-export a
+        // `macro_rules!` macro). Anything else is foreign: another crate, a
+        // `::` path, or a relative path the lint does not place.
         for (file, module, name, root, block) in &self.uses {
-            let local = matches!(root.as_str(), "" | "crate" | "self" | "super")
-                || self.modules.contains(root);
+            let local = matches!(root.as_str(), "" | "crate" | "self" | "super");
             if local {
                 continue;
             }
@@ -216,6 +213,17 @@ impl Globals {
                 self.foreign_glob_anywhere |= !block;
             }
         }
+    }
+
+    /// True when a bare `name!` of a built-in macro (`format`, `concat`,
+    /// `include_str`) may not be the built-in: the crate defines a macro of
+    /// that name, renames something to it, or the module imports it.
+    pub fn builtin_shadowed(&self, file: &Path, module: &[String], name: &str) -> bool {
+        self.macros.contains_key(name)
+            || self.opaque.contains(name)
+            || self
+                .imports
+                .contains(&(file.to_path_buf(), module.to_vec(), name.to_owned()))
     }
 
     /// True when `name` is a crate-local macro.
@@ -540,6 +548,14 @@ impl Texts<'_> {
     fn mac(&self, mac: &syn::Macro, depth: usize) -> Option<Vec<(Span, String)>> {
         let span = syn::spanned::Spanned::span(mac);
         let name = macro_name(mac)?;
+        // A bare `format!` may be a macro of the crate or an import, not the
+        // built-in: it is not read as one.
+        if mac.path.segments.len() == 1
+            && matches!(name.as_str(), "concat" | "format" | "include_str")
+            && self.globals.builtin_shadowed(self.file, self.module, &name)
+        {
+            return None;
+        }
         match name.as_str() {
             "concat" | "format" | "include_str"
                 if mac.path.segments.len() > 1 && mac.path.segments[0].ident == "crate" =>
