@@ -255,6 +255,7 @@ fn walk(lib: &Path, globals: Rc<Globals>) -> (Scan, Globals) {
             globals: Rc::clone(&globals),
             collected: Globals::default(),
             quiet: 0,
+            template: 0,
             forced: false,
         };
         walker.visit_file(&parsed);
@@ -365,6 +366,9 @@ struct Walker {
     /// joined whole, or a macro template: a literal there is a mention but
     /// not a statement of its own.
     quiet: usize,
+    /// Above zero while visiting the body of a `macro_rules!` macro: an
+    /// `include_str!` file there is still a statement, as no call joins it.
+    template: usize,
     /// The next macro the walk cannot expand is a dynamic site: a `sqlx`
     /// call sends it.
     forced: bool,
@@ -815,7 +819,15 @@ impl Walker {
         let dir = self.file.parent().unwrap_or(Path::new(""));
         let target = dir.join(path);
         match fs::read_to_string(&target) {
-            Ok(text) => self.literal(span, text),
+            Ok(text) => {
+                // A file a macro template includes is read where it is
+                // written: the lint cannot tell which call sends it, and a
+                // call is not text it can join.
+                let quiet = std::mem::take(&mut self.quiet);
+                self.quiet = if self.template > 0 { 0 } else { quiet };
+                self.literal(span, text);
+                self.quiet = quiet;
+            }
             Err(error) => self.errors.push(format!(
                 "{}:{}: cannot read {}: {error}",
                 self.file.display(),
@@ -1102,7 +1114,10 @@ impl<'ast> Visit<'ast> for Walker {
         // A `macro_rules!` body is a template: its text is SQL where a call
         // expands it.
         if mac.path.is_ident("macro_rules") {
-            return self.quiet_tokens(mac.tokens.clone());
+            self.template += 1;
+            self.quiet_tokens(mac.tokens.clone());
+            self.template -= 1;
+            return;
         }
         if self.expandable(mac) {
             let expr = Expr::Macro(syn::ExprMacro {
@@ -1409,6 +1424,18 @@ fn rebound_names(globals: &Globals, sig: &syn::Signature, block: &syn::Block) ->
         fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
             *self.names.entry(pat.ident.to_string()).or_default() += 1;
             visit::visit_pat_ident(self, pat);
+        }
+
+        // A `const` or `static` in a block shadows a `let` of the same name
+        // there, so the name is not read as the `let`'s value.
+        fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+            *self.names.entry(item.ident.to_string()).or_default() += 2;
+            visit::visit_item_const(self, item);
+        }
+
+        fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
+            *self.names.entry(item.ident.to_string()).or_default() += 2;
+            visit::visit_item_static(self, item);
         }
 
         // The body of a macro of the crate may bind a name its caller
@@ -2641,6 +2668,86 @@ mod tests {
             ],
         );
         assert_unfiltered(&foreign_bad);
+    }
+
+    #[test]
+    fn a_file_a_macro_template_includes_is_still_checked() {
+        fn errors(name: &str, path: &str, text: &str) -> Vec<String> {
+            let source = format!(
+                "macro_rules! run {{\n    () => {{ sqlx::query({path}!(\"query.sql\")) }};\n}}\nfn f() {{\n    let _ = run!();\n}}\n"
+            );
+            let scan = Tree::new(name, &[("src/lib.rs", &source), ("src/query.sql", text)]).scan();
+            assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+            errors_of(scan)
+        }
+        let unscoped = "SELECT id FROM events WHERE id = $1";
+        let scoped = "SELECT id FROM events WHERE community_id = $1";
+        for (name, path) in [
+            ("template-bare", "include_str"),
+            ("template-std", "std::include_str"),
+        ] {
+            assert_unfiltered(&errors(&format!("{name}-bad"), path, unscoped));
+            let good = errors(&format!("{name}-good"), path, scoped);
+            assert!(good.is_empty(), "{path}: {good:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_const_of_the_name_makes_a_let_dynamic() {
+        let send = "        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {pred}\")));";
+        let shadowed = source_errors(
+            "block-const-shadow",
+            &[
+                "fn f() {",
+                "    let pred = \"community_id = $1\";",
+                "    {",
+                "        const pred: &str = \"id = $1\";",
+                send,
+                "    }",
+                "}",
+            ],
+        );
+        assert_dynamic(&shadowed);
+        let shadowed_static = source_errors(
+            "block-static-shadow",
+            &[
+                "fn f() {",
+                "    let pred = \"community_id = $1\";",
+                "    {",
+                "        static pred: &str = \"id = $1\";",
+                send,
+                "    }",
+                "}",
+            ],
+        );
+        assert_dynamic(&shadowed_static);
+        // A block const of another name leaves the capture alone.
+        let other = source_errors(
+            "block-const-other",
+            &[
+                "fn f() {",
+                "    let pred = \"community_id = $1\";",
+                "    {",
+                "        const OTHER: &str = \"id = $1\";",
+                send,
+                "    }",
+                "}",
+            ],
+        );
+        assert!(other.is_empty(), "{other:?}");
+        let other_bad = source_errors(
+            "block-const-other-bad",
+            &[
+                "fn f() {",
+                "    let pred = \"id = $1\";",
+                "    {",
+                "        const OTHER: &str = \"id = $1\";",
+                send,
+                "    }",
+                "}",
+            ],
+        );
+        assert_unfiltered(&other_bad);
     }
 
     #[test]
