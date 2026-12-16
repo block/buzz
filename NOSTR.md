@@ -69,7 +69,7 @@ PGPASSWORD=buzz_dev psql -h localhost -U buzz -d buzz -c \
 | **Typing indicators (kind:20002)** | ✅ | Ephemeral, not stored; published via Redis pub/sub (multi-node capable unlike presence fan-out) |
 | **NIP-42 authentication** | ✅ | Proactive challenge; optional pubkey allowlist |
 | **NIP-11 relay info** | ✅ | `GET /` with `Accept: application/nostr+json` |
-| **Blossom media** | ✅ | `PUT /media/upload` (BUD-02), `GET /media/{sha256}.{ext}` (BUD-01) |
+| **Blossom media** | ✅ | `PUT /media/upload` (BUD-02), `GET /media/{sha256}.{ext}` (BUD-01). An upload's auth event may carry a `usage` tag ([NIP-B7-labels](docs/nips/NIP-B7-labels.md)) |
 | **NIP-50 search** | ✅ | One-shot search REQs: `{"search":"query","kinds":[9],"#h":["<uuid>"]}` → relevance-sorted results → EOSE. Not registered as persistent subscriptions. HTTP `POST /query` also accepts `search_sort: "newest"` (advertised as `buzz-search-sort` in NIP-11 `supported_extensions`) for newest-first results, paged with `page`, and `search_from: "people"` or `"agents"` (advertised as `buzz-search-from`) to keep only messages people or agents wrote. An agent is an author with a stored NIP-OA owner, or the relay key, which signs workflow output. An unknown `search_from`, or one on a filter without search text or `search_has`, is refused with 400. `search_has` (advertised as `buzz-search-has` only while OpenSearch serves searches from an index that stores it) keeps messages that have every listed facet: `"link"` (a web link or a `buzz://message?`/`buzz://repo?` link, not attachments or mentions), `"image"`, `"video"`, `"file"`, `"media"` (image or video) and `"code"` (a fenced code block). A filter with `search_has` and no search text returns matching messages newest first. `search_has` is refused with 400 when a value is unknown, when the relay does not advertise it, for kinds the index does not hold, and with phrase (`"`), exclusion (`-word`) or `OR` search syntax. |
 | **NIP-10 threads** | ✅ | WS-submitted replies with `["e","<root>","","reply"]` tags create `thread_metadata` atomically. Visible in REST thread queries. Unknown parents rejected. |
 | **NIP-17 DMs (gift wrap)** | ✅ | kind:1059 accepted with ephemeral signing keys. Stored community-globally (`channel_id=None` inside the connected community). Delivered via `#p`-filtered subscriptions. Not indexed in search. |
@@ -469,6 +469,32 @@ managing them, only on a relay that advertises `buzz-groups`.
 
 The CLI manages groups with `buzz groups create|list|get|update|add|remove`.
 
+### Community maintainers
+
+A community member has one role (`owner`, `admin` or `member`) and any number
+of **grants**. Grants are independent of community and channel roles.
+
+- `maintainer` — identifies a community channel curator. Individual channel
+  operations document when they consult this grant.
+
+A relay that supports grants lists `buzz-community-maintainers` in NIP-11
+`supported_extensions`.
+
+Owners and admins appoint them with **kind:9034**, `["p", <member>]` and
+exactly one `["grant", "maintainer", "true"|"false"]` tag. The relay refuses
+a kind:9034 with no `grant` tag or more than one. The target must already
+be a member of the community. An owner may change the grants of admins and
+members; an admin only of members; nobody changes an owner's. The relay
+decides the sender's and the target's roles with both roster rows locked, so
+a demotion or removal racing the change either refuses it or waits for it.
+Transferring community ownership demotes the outgoing owners to `member` and
+clears their grants; the new owner keeps theirs. A kind:9032 role change and
+owner rotation at relay startup change only the role. The kind:13534 roster
+lists each grant as `["grant", <pubkey>, <grant>]` after every `member` tag.
+A relay older than this feature that rebuilds the roster leaves the `grant`
+tags out until the next change. The relay records grant changes in its
+membership table and publishes them in the roster.
+
 ### Group Discovery
 
 The relay emits NIP-29 group state events when channels are created, updated, or membership changes.
@@ -755,6 +781,7 @@ the sender to be authenticated (NIP-42) as the relay owner or an admin.
 | 9031 | Remove member | `["p", "<hex-pubkey>"]`, optional `["role", "member\|admin"]` |
 | 9032 | Change role | `["p", "<hex-pubkey>"]`, `["role", "member\|admin"]` |
 | 9033 | Set workspace profile (icon) | `["icon", "<https-url or data:image/* URL>"]` (empty clears) |
+| 9034 | Set grant | `["p", "<hex-pubkey>"]`, `["grant", "maintainer", "true\|false"]` (see [Community maintainers](#community-maintainers)) |
 
 Example using `nak`:
 

@@ -795,9 +795,9 @@ async fn migration_schema_optional_expiry_keeps_populated_invites_and_admits_per
         .execute(&pool)
         .await
         .unwrap();
-    // Spend it directly: a claim at this schema would run the current event
-    // writer against an `events` table that predates its columns.
-    sqlx::query("UPDATE relay_invites SET use_count = 1 WHERE id = $1")
+    // Seed the exhausted row in the historical schema. The current claim
+    // writer uses columns added after this schema version.
+    sqlx::query("UPDATE relay_invites SET use_count = max_uses WHERE id = $1")
         .bind(exhausted.invite_id)
         .execute(&pool)
         .await

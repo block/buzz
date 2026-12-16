@@ -2,7 +2,7 @@
 use crate::config::RelayScheme;
 use crate::intake::RateLimiter;
 use crate::secrets::SecretKeyring;
-use crate::store::Store;
+use crate::store::{Provider, Store};
 use axum::{
     extract::{MatchedPath, Request, State},
     http::StatusCode,
@@ -13,6 +13,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use metrics_exporter_prometheus::PrometheusHandle;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -37,11 +38,21 @@ pub struct AppState {
     pub public_scheme: RelayScheme,
     /// Configured public intake hostname.
     pub public_host: Option<Arc<str>>,
+    /// Provider-specific public intake hostnames.
+    pub provider_hosts: Arc<HashMap<String, String>>,
 }
 
 impl AppState {
-    pub(crate) fn delivery_host<'a>(&'a self, community_host: &'a str) -> &'a str {
-        self.public_host.as_deref().unwrap_or(community_host)
+    pub(crate) fn delivery_host<'a>(
+        &'a self,
+        provider: Provider,
+        community_host: &'a str,
+    ) -> &'a str {
+        self.provider_hosts
+            .get(provider.as_str())
+            .map(String::as_str)
+            .or(self.public_host.as_deref())
+            .unwrap_or(community_host)
     }
 }
 
@@ -198,6 +209,7 @@ mod tests {
             draining: CancellationToken::new(),
             public_scheme: RelayScheme::Https,
             public_host: None,
+            provider_hosts: Default::default(),
         };
         let public = router(state.clone());
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -248,6 +260,7 @@ mod tests {
             draining: CancellationToken::new(),
             public_scheme: RelayScheme::Https,
             public_host: None,
+            provider_hosts: Default::default(),
         }
     }
 

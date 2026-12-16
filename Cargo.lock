@@ -1618,6 +1618,8 @@ dependencies = [
  "imagesize",
  "infer",
  "libwebp-sys",
+ "metrics",
+ "metrics-util",
  "mp4",
  "nostr 0.44.7",
  "png",

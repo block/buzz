@@ -13,7 +13,9 @@ pub const CONTENT: &[i32] = &[
     7, 9, 30023, 40001, 40002, 40003, 40004, 40005, 40006, 40007, 40008, 45001, 45002, 45003,
     // Signer-owned definitions, including shared publications. Project membership
     // grants no ownership over its repositories; their events remain excluded.
-    30175, 30176, 30178, 30030, 30180, 30621,
+    // Kind 30181 role grants go with their owner. Deleting only the agent leaves
+    // them stored. The owner can still retire them (NIP-OA, Lifecycle).
+    30175, 30176, 30178, 30030, 30180, 30181, 30621,
     // Private per-viewer state: only the trusted relay's matching d/p snapshot.
     30622, 1063,
     // NIP-PM pin and unpin commands. A recent one keeps its ID and timestamp
@@ -110,10 +112,12 @@ pub const RETAINED: &[i32] = &[30617, 30618, 40100];
 pub const NOT_DELETED: &[i32] = &[
     // Repository governance and NIP-34 patches, pull requests, issues, statuses.
     9060, 9061, 9062, 1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633,
-    // Channel and community administration and moderation commands.
-    9000, 9001, 9002, 9005, 9008, 9050, 9030, 9031, 9032, 9033, 9040, 9041, 9042, 9043, 9044,
+    // Channel administration and moderation commands.
+    9000, 9001, 9002, 9005, 9008, 9050, 9040, 9041, 9042, 9043, 9044,
     // Huddle lifecycle and guidelines.
     48100, 48101, 48102, 48103, 48106,
+    // Community administration commands: membership, roles, workspace profile and grants.
+    9030, 9031, 9032, 9033, 9034,
     // Artifacts, and NIP-59 gift wraps (signed by a one-time key, not the user).
     45010, 1059,
 ];
