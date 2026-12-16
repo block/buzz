@@ -665,12 +665,11 @@ async fn aux_scan_is_not_cached_as_a_prepared_statement() {
     for _ in 0..6 {
         select_aux(&mut conn, &query, &mut budget).await.unwrap();
     }
-    let prepared: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE $1",
-    )
-    .bind("%jsonb_array_elements(tags) tag%")
-    .fetch_one(&mut *conn)
-    .await
-    .unwrap();
+    let prepared: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE $1")
+            .bind("%jsonb_array_elements(tags) tag%")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
     assert_eq!(prepared, 0, "the auxiliary scan must plan with its values");
 }
