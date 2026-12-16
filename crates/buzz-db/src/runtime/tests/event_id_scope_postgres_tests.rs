@@ -63,6 +63,8 @@ fn scopes(fx: &Fixture) -> Vec<(Scope, [bool; 3])> {
         (Scope::Channel(c, fx.b), [false, true, false]),
         (Scope::Channel(c, Uuid::new_v4()), [false, false, false]),
         (Scope::Home(c), [false, false, true]),
+        // The nil channel is the home channel.
+        (Scope::Channel(c, HOME_CHANNEL_ID), [false, false, true]),
         (Scope::Channels(c, vec![fx.a, fx.b]), [true, true, false]),
         (
             Scope::Channels(c, vec![fx.b, HOME_CHANNEL_ID]),
@@ -225,4 +227,80 @@ async fn thread_metadata_by_event_is_missing_in_another_channel() {
             .unwrap();
         assert_eq!(found.is_some(), expected[0], "{scope:?}");
     }
+}
+
+/// A row of another channel is not decoded: one with an unreadable stored kind
+/// cannot fail a read of a valid event, a batch, or a hydration in its sibling
+/// channel, and a read that does name its channel still reports the error.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_unreadable_row_in_another_channel_does_not_fail_a_scoped_read() {
+    let fx = fixture().await;
+    sqlx::query("UPDATE events SET kind = 70000 WHERE community_id = $1 AND id = $2")
+        .bind(fx.community.as_uuid())
+        .bind(fx.in_b.id.as_bytes().as_slice())
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let ids: Vec<&[u8]> = [&fx.in_a, &fx.in_b, &fx.home]
+        .iter()
+        .map(|e| e.id.as_bytes().as_slice())
+        .collect();
+    let hits = [key(&fx.in_a), key(&fx.in_b), key(&fx.home)];
+    let a_only = [
+        Scope::Channel(fx.community, fx.a),
+        Scope::Channels(fx.community, vec![fx.a]),
+    ];
+    for scope in a_only {
+        let id_a = fx.in_a.id.as_bytes();
+        let id_b = fx.in_b.id.as_bytes();
+        assert!(fx
+            .db
+            .get_event_by_id(scope.clone(), id_a)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(fx
+            .db
+            .get_event_by_id(scope.clone(), id_b)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(fx
+            .db
+            .get_event_by_id_including_deleted(scope.clone(), id_b)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(fx
+            .db
+            .get_event_by_id_and_created_at_for_event_write(
+                scope.clone(),
+                id_b,
+                fx.in_b.created_at.as_secs() as i64,
+            )
+            .await
+            .unwrap()
+            .is_none());
+        let batch = fx.db.get_events_by_ids(scope.clone(), &ids).await.unwrap();
+        assert_eq!(contents(&batch), ["in-a"], "batch in {scope:?}");
+        let hydrated = fx
+            .db
+            .get_events_by_ids_at_routed(scope.clone(), "req_search_hydrate", &hits)
+            .await
+            .unwrap();
+        assert_eq!(contents(&hydrated), ["in-a"], "hydration in {scope:?}");
+    }
+    // Control: the row really is unreadable where it is read.
+    let own = Scope::Channel(fx.community, fx.b);
+    assert!(fx
+        .db
+        .get_event_by_id(own, fx.in_b.id.as_bytes())
+        .await
+        .is_err());
+    assert!(fx
+        .db
+        .get_events_by_ids(Scope::Community(fx.community), &ids)
+        .await
+        .is_err());
 }

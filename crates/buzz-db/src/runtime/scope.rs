@@ -41,6 +41,47 @@ pub(crate) fn channel_less_sql(column: &str) -> String {
     format!("({column} IS NULL OR {column} = '00000000-0000-0000-0000-000000000000'::uuid)")
 }
 
+/// The channels a [`Scope`] names, as the two binds of a lookup by event id.
+///
+/// The SQL is `AND ($all OR COALESCE(channel_id, '0000...'::uuid) = ANY($channels))`:
+/// `all` holds every row, otherwise `channels` lists the stored channel ids to
+/// match, with [`HOME_CHANNEL_ID`] standing for a channel-less row (NULL or the
+/// nil id both match it).
+#[derive(Clone, Debug)]
+pub(crate) struct ChannelFilter {
+    /// Every row of the community matches.
+    pub(crate) all: bool,
+    /// Otherwise the channels that match.
+    pub(crate) channels: Vec<Uuid>,
+}
+
+impl ChannelFilter {
+    /// Matches a row in any channel, for a caller with no channel.
+    pub(crate) fn all() -> Self {
+        Self {
+            all: true,
+            channels: Vec::new(),
+        }
+    }
+
+    fn of(channels: Vec<Uuid>) -> Self {
+        Self {
+            all: false,
+            channels,
+        }
+    }
+
+    /// Whether a row stored with `channel` (the raw `channel_id` column)
+    /// matches: the Rust side of the SQL test, for tests.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, channel: Option<Uuid>) -> bool {
+        self.all
+            || self
+                .channels
+                .contains(&channel_to_db(channel_from_db(channel)))
+    }
+}
+
 /// The data a store call touches.
 ///
 /// A store call names one scope, so the caller states which rows it reads or
@@ -111,22 +152,21 @@ impl Scope {
         self.community().ok_or_else(|| self.wrong("a community"))
     }
 
-    /// Whether a row stored with `channel` (the raw `channel_id` column) is in
-    /// the channels this scope names.
+    /// The channels this scope names, to bind in the SQL of a lookup by event
+    /// id, so a row of another channel is never read, never decoded and never
+    /// counted against a batch.
     ///
-    /// A [`Scope::Channel`] holds only its channel, a [`Scope::Home`] only
-    /// channel-less rows (NULL or [`HOME_CHANNEL_ID`]), and a [`Scope::Channels`]
-    /// only the listed channels. [`Scope::Community`] and [`Scope::User`] name no
-    /// channel, so they hold every row. A lookup by event id applies this to the
-    /// row it found, so an id from another channel reads as missing.
-    pub(crate) fn holds_channel(&self, channel: Option<Uuid>) -> bool {
-        let channel = channel_from_db(channel);
+    /// A [`Scope::Channel`] names only its channel, a [`Scope::Home`] only
+    /// channel-less rows, and a [`Scope::Channels`] only the listed channels.
+    /// [`Scope::Community`] and [`Scope::User`] name no channel, so they hold
+    /// every row. [`Scope::Fleet`] holds nothing.
+    pub(crate) fn channel_filter(&self) -> ChannelFilter {
         match self {
-            Self::Channel(_, wanted) => channel == Some(*wanted),
-            Self::Home(_) => channel.is_none(),
-            Self::Channels(_, list) => list.contains(&channel.unwrap_or(HOME_CHANNEL_ID)),
-            Self::Community(_) | Self::User(..) => true,
-            Self::Fleet => false,
+            Self::Channel(_, channel) => ChannelFilter::of(vec![*channel]),
+            Self::Home(_) => ChannelFilter::of(vec![HOME_CHANNEL_ID]),
+            Self::Channels(_, list) => ChannelFilter::of(list.clone()),
+            Self::Community(_) | Self::User(..) => ChannelFilter::all(),
+            Self::Fleet => ChannelFilter::of(Vec::new()),
         }
     }
 
@@ -143,7 +183,8 @@ impl Scope {
     /// channel, such as events.
     pub(crate) fn channel_or_home_key(&self) -> Result<(CommunityId, Option<Uuid>)> {
         match self {
-            Self::Channel(community, channel) => Ok((*community, Some(*channel))),
+            // The nil channel id is the home channel, so it keys as no channel.
+            Self::Channel(community, channel) => Ok((*community, channel_from_db(Some(*channel)))),
             Self::Home(community) => Ok((*community, None)),
             _ => Err(self.wrong("a channel or home")),
         }
@@ -332,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn holds_channel_filters_a_found_row_by_the_scope_channels() {
+    fn channel_filter_names_the_channels_a_scope_holds() {
         let community = CommunityId::from_uuid(Uuid::new_v4());
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         let pubkey = nostr::Keys::generate().public_key();
@@ -340,30 +381,43 @@ mod tests {
         let channel_less = [None, Some(HOME_CHANNEL_ID)];
 
         let scope = Scope::Channel(community, a);
-        assert!(scope.holds_channel(in_a));
-        assert!(!scope.holds_channel(Some(b)));
+        assert!(scope.channel_filter().holds(in_a));
+        assert!(!scope.channel_filter().holds(Some(b)));
         for stored in channel_less {
-            assert!(!scope.holds_channel(stored));
+            assert!(!scope.channel_filter().holds(stored));
         }
 
         let home = Scope::Home(community);
         for stored in channel_less {
-            assert!(home.holds_channel(stored));
+            assert!(home.channel_filter().holds(stored));
         }
-        assert!(!home.holds_channel(in_a));
+        assert!(!home.channel_filter().holds(in_a));
 
         let list = Scope::Channels(community, vec![a, HOME_CHANNEL_ID]);
-        assert!(list.holds_channel(in_a));
-        assert!(!list.holds_channel(Some(b)));
+        assert!(list.channel_filter().holds(in_a));
+        assert!(!list.channel_filter().holds(Some(b)));
         for stored in channel_less {
-            assert!(list.holds_channel(stored));
+            assert!(list.channel_filter().holds(stored));
         }
-        assert!(!Scope::Channels(community, vec![a]).holds_channel(None));
+        assert!(!Scope::Channels(community, vec![a])
+            .channel_filter()
+            .holds(None));
 
         for whole in [Scope::Community(community), Scope::User(community, pubkey)] {
-            assert!(whole.holds_channel(in_a) && whole.holds_channel(None));
+            assert!(whole.channel_filter().holds(in_a) && whole.channel_filter().holds(None));
         }
-        assert!(!Scope::Fleet.holds_channel(in_a));
+        assert!(!Scope::Fleet.channel_filter().holds(in_a));
+    }
+
+    #[test]
+    fn the_nil_channel_is_the_home_channel() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let nil = Scope::Channel(community, HOME_CHANNEL_ID);
+        assert_eq!(nil.channel_or_home_key().unwrap(), (community, None));
+        for stored in [None, Some(HOME_CHANNEL_ID)] {
+            assert!(nil.channel_filter().holds(stored));
+        }
+        assert!(!nil.channel_filter().holds(Some(Uuid::new_v4())));
     }
 
     #[test]

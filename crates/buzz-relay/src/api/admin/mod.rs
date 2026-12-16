@@ -6474,10 +6474,20 @@ mod postgres_tests {
 
     // ── 0. a report's delete reads the thread rows of the report's channel ─────
 
+    /// What a report's delete left behind.
+    struct ReportDeleteOutcome {
+        /// The delete enforcement succeeded.
+        succeeded: bool,
+        /// The root's `(reply_count, descendant_count)`.
+        root_counters: (i32, i32),
+        /// The reply row is soft-deleted.
+        reply_deleted: bool,
+    }
+
     /// A reply under a root, both in one channel, and an event report on the
-    /// reply that names `report_channel`. Returns the root's `reply_count` once
-    /// the report's delete has run.
-    async fn root_reply_count_after_report_delete(label: &str, wrong_channel: bool) -> i32 {
+    /// reply that names that channel, or another one when `wrong_channel`.
+    /// Returns what the report's delete left behind.
+    async fn run_report_delete(label: &str, wrong_channel: bool) -> ReportDeleteOutcome {
         let pool = e2e_pool().await;
         let (community_id, host) = e2e_community(&pool, label).await;
         let actor = vec![5u8; 32];
@@ -6572,7 +6582,7 @@ mod postgres_tests {
             .await
             .expect("load report")
             .expect("report exists");
-        crate::handlers::report_resolution::resolve_report_with_enforcement(
+        let resolved = crate::handlers::report_resolution::resolve_report_with_enforcement(
             &state,
             &tenant,
             &report,
@@ -6584,36 +6594,55 @@ mod postgres_tests {
             "operator",
             "relay_operator",
         )
-        .await
-        .expect("delete enforcement must succeed");
-        sqlx::query_scalar(
-            "SELECT reply_count FROM thread_metadata WHERE community_id = $1 AND event_id = $2",
+        .await;
+        let root_counters: (i32, i32) = sqlx::query_as(
+            "SELECT reply_count, descendant_count FROM thread_metadata \
+             WHERE community_id = $1 AND event_id = $2",
         )
         .bind(community_id)
         .bind(root_id.as_slice())
         .fetch_one(&pool)
         .await
-        .expect("root counters")
+        .expect("root counters");
+        let reply_deleted: bool = sqlx::query_scalar(
+            "SELECT deleted_at IS NOT NULL FROM events WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community_id)
+        .bind(reply_id.as_slice())
+        .fetch_one(&pool)
+        .await
+        .expect("reply row");
+        ReportDeleteOutcome {
+            succeeded: resolved.is_ok(),
+            root_counters,
+            reply_deleted,
+        }
     }
 
+    /// The report names the target's channel: the delete runs and both of the
+    /// root's counters go down.
     #[tokio::test]
     #[ignore = "requires Postgres — report delete reads the report channel's thread rows"]
-    async fn report_delete_updates_the_parent_counters_in_the_report_channel() {
-        assert_eq!(
-            root_reply_count_after_report_delete("report-delete-counters", false).await,
-            0
-        );
+    async fn report_delete_updates_both_parent_counters_in_the_report_channel() {
+        let out = run_report_delete("report-delete-counters", false).await;
+        assert!(out.succeeded, "the delete must succeed");
+        assert!(out.reply_deleted, "the reply must be deleted");
+        assert_eq!(out.root_counters, (0, 0));
     }
 
+    /// The report names another channel than the one the target is stored in:
+    /// the delete is refused before it deletes anything, so the reply stays
+    /// live and neither counter moves. (A later delete could not repair the
+    /// counters, which move only on the first deletion.) Without the channel
+    /// guard in `execute_delete_with_marker` the reply is deleted with both
+    /// counters left at 1.
     #[tokio::test]
-    #[ignore = "requires Postgres — report delete does not read another channel's thread rows"]
-    async fn report_delete_does_not_find_thread_rows_in_another_channel() {
-        // The report names another channel, so the target's thread row is not
-        // found there and no counter moves.
-        assert_eq!(
-            root_reply_count_after_report_delete("report-delete-other-ch", true).await,
-            1
-        );
+    #[ignore = "requires Postgres — report delete refuses a target in another channel"]
+    async fn report_delete_refuses_a_target_stored_in_another_channel() {
+        let out = run_report_delete("report-delete-other-ch", true).await;
+        assert!(!out.succeeded, "a mismatched target must be refused");
+        assert!(!out.reply_deleted, "the reply must stay live");
+        assert_eq!(out.root_counters, (1, 1));
     }
 
     // ── 1. delete-then-crash-before-tombstone re-drive ────────────────────────
@@ -6737,6 +6766,7 @@ mod postgres_tests {
             lease_token,
             cid,
             target_event_id.as_slice(),
+            None, // no such event, so no channel to match
             None, // no parent
             None,
             &nostr::Keys::generate(),
