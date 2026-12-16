@@ -1836,6 +1836,9 @@ pub struct AppState {
     /// Per-uploader sliding-window rate limiter for media upload starts.
     /// Key: (community_id, uploader pubkey bytes). Value: (count, window_start).
     pub media_upload_rate_limiter: Arc<ScopedRateLimiter>,
+    /// Background shadow media-read evaluations this relay runs at once.
+    /// A read that finds none free skips its evaluation (`reason="skipped"`).
+    pub media_shadow_permits: Arc<tokio::sync::Semaphore>,
     /// Per-claimer fixed-window rate limiter for invite claim attempts
     /// (`POST /api/invites/claim`). Entries expire after the claim window and
     /// the cache has a hard capacity because pre-membership callers can cheaply
@@ -1976,7 +1979,7 @@ pub struct AppState {
 
     /// The process feature flags. Declared defaults until `main.rs` installs
     /// the provider chosen at startup.
-    pub feature_flags: Arc<crate::feature_flags::FeatureFlags>,
+    pub feature_flags: Arc<crate::settings::provider::FeatureFlags>,
 }
 
 impl AppState {
@@ -2188,6 +2191,9 @@ impl AppState {
             admission_rate_limiter,
             observer_rate_limiter: Arc::new(DashMap::new()),
             media_upload_rate_limiter: Arc::new(DashMap::new()),
+            media_shadow_permits: Arc::new(tokio::sync::Semaphore::new(
+                crate::api::media_access::SHADOW_EVALUATIONS,
+            )),
             invite_claim_rate_limiter: Arc::new(
                 moka::sync::Cache::builder()
                     .max_capacity(crate::api::invites::CLAIM_RATE_CACHE_CAPACITY)
@@ -2253,9 +2259,9 @@ impl AppState {
             nip_fi_command_replay,
             nip_fi_publish_tasks: tokio_util::task::TaskTracker::new(),
             nip_fi_shadow_sessions: Arc::default(),
-            feature_flags: Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+            feature_flags: Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
                 "static",
-                Arc::new(buzz_feature_flags::StaticEvaluator),
+                Arc::new(crate::settings::flags::StaticEvaluator),
             )),
         };
         (
@@ -4442,7 +4448,7 @@ pub(crate) mod tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
