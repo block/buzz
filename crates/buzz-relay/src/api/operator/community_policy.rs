@@ -137,6 +137,28 @@ pub(crate) async fn execute_command(
     accepted(state, outcome)
 }
 
+/// The live readback of an executed `nip_fi_policy` command's operation, in
+/// the `?operation_id=` read's shape: current generation, requirement and
+/// mode, unlike the receipt saved at acceptance. `None` when unreadable.
+pub(crate) async fn live_readback(
+    state: &AppState,
+    intent: &Value,
+    operator: &str,
+) -> Option<Value> {
+    let operation = intent["operation_id"].as_str()?.parse::<Uuid>().ok()?;
+    match state
+        .db
+        .community_auth_policy_status(Scope::Fleet, operation, operator)
+        .await
+    {
+        Ok(record) => record.map(|record| response(state, record).0),
+        Err(error) => {
+            tracing::warn!(%error, "nip-fi policy live readback unavailable");
+            None
+        }
+    }
+}
+
 /// The `nip_fi_policy` command's community and host, from its intent.
 pub(crate) fn command_target(intent: &Value) -> Option<(Uuid, String)> {
     let request: Request = serde_json::from_value(intent.clone()).ok()?;

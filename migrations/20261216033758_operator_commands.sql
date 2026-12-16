@@ -4,6 +4,16 @@
 -- needs (absent row: 1). Service operators are machine identities allowed the
 -- single-operator actions plus expected-owner transfer. All three tables are
 -- deployment-wide; `target_community` is provenance only.
+--
+-- `effects_pending` holds the effect after commit an executed command still
+-- owes (cache invalidation, a members-only sweep, discovery publication),
+-- written with the receipt and cleared once the effect completes; a replay
+-- runs only what is still outstanding.
+--
+-- operator_commands is provenance-only: community deletion severs
+-- `target_community` and redacts `intent` and `receipt` to
+-- `{"redacted":true}`, keeping id, kind, signers and timestamps as the
+-- deployment's approval audit.
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '30s';
 
@@ -20,6 +30,7 @@ CREATE TABLE IF NOT EXISTS operator_commands (
     cancelled_at TIMESTAMPTZ,
     executed_at TIMESTAMPTZ,
     receipt JSONB,
+    effects_pending JSONB,
     CONSTRAINT operator_commands_approval_shape CHECK (
         (approved_by IS NULL) = (approved_at IS NULL)
         AND (approved_by IS NULL OR approved_by <> proposed_by)
@@ -30,6 +41,7 @@ CREATE TABLE IF NOT EXISTS operator_commands (
     CONSTRAINT operator_commands_outcome_shape CHECK (
         (executed_at IS NULL) = (receipt IS NULL)
         AND NOT (executed_at IS NOT NULL AND cancelled_at IS NOT NULL)
+        AND (effects_pending IS NULL OR executed_at IS NOT NULL)
     )
 );
 

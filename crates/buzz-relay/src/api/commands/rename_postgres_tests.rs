@@ -49,7 +49,7 @@ async fn run(
     let receipt =
         super::rename(state, &mut completion, intent, Some(event), &b.public_key()).await?;
     completion.finish(&receipt).await.expect("finish");
-    super::after_commit(state, &receipt).await;
+    assert!(super::after_commit(state, &receipt).await, "published");
     Ok(receipt)
 }
 
@@ -122,4 +122,89 @@ async fn an_approved_command_renames_an_archived_listed_channel() {
             .any(|tag| tag.len() >= 2 && tag[0] == "name" && tag[1] == "repaired"),
         "{tags:?}"
     );
+}
+
+/// A rename whose discovery publication did not complete leaves the effect
+/// outstanding; a replay of the command publishes the new name and clears it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_outstanding_publication_runs_on_replay() {
+    let (state, _scratch) = scratch_state("rename_replay").await;
+    let tenant = community(&state, "rename-replay").await;
+    let owner = Keys::generate();
+    let (a, b) = (Keys::generate(), Keys::generate());
+    grant_operator(&state, &a).await;
+    grant_operator(&state, &b).await;
+    set_signer_mode(&state, 2).await;
+    let channel = create_channel(&state, &tenant, &owner, &[]).await;
+    let scope = || buzz_db::Scope::Channel(tenant.community(), channel);
+    let old = state.db.get_channel(scope()).await.expect("channel").name;
+    let h = channel.to_string();
+    let intent = json!({
+        "community_host": tenant.host(),
+        "channel_id": channel,
+        "expected_name": old,
+        "new_name": "republished",
+    });
+    let cp = state.db.control_plane();
+    let id = Uuid::new_v4();
+    cp.propose_operator_command(NewCommand {
+        id,
+        kind: "channel_rename",
+        intent: &intent,
+        target_community: None,
+        proposed_by: &a.public_key().to_bytes(),
+    })
+    .await
+    .expect("propose");
+    let Step::Execute(mut completion) = cp
+        .approve_operator_command(id, &b.public_key().to_bytes())
+        .await
+        .expect("approve")
+    else {
+        panic!("the approval completes the quorum");
+    };
+    let rename = event(&b, &[&["h", &h], &["name", "republished"]]);
+    let receipt = super::rename(
+        &state,
+        &mut completion,
+        &intent,
+        Some(&rename),
+        &b.public_key(),
+    )
+    .await
+    .expect("rename");
+    // Commit with the publication owed, and never run it: a failed
+    // publication leaves exactly this state.
+    completion
+        .finish_with_effects(&receipt, Some(&json!({ "effect": "publish_discovery" })))
+        .await
+        .expect("finish");
+    let published = |tags: &[Vec<String>]| {
+        tags.iter()
+            .any(|tag| tag.len() >= 2 && tag[0] == "name" && tag[1] == "republished")
+    };
+    assert!(!published(
+        &group_state_tags(&state, &tenant, channel, 39000).await
+    ));
+
+    let step = cp
+        .approve_operator_command(id, &b.public_key().to_bytes())
+        .await
+        .expect("replay");
+    let response = crate::api::commands::complete(
+        &state,
+        crate::api::commands::Kind::ChannelRename,
+        step,
+        None,
+        &b.public_key(),
+    )
+    .await
+    .expect("replay completes");
+    assert!(response.0["effects_pending"].is_null(), "{}", response.0);
+    assert!(published(
+        &group_state_tags(&state, &tenant, channel, 39000).await
+    ));
+    let stored = cp.get_operator_command(id).await.unwrap().unwrap();
+    assert!(stored.effects_pending.is_none());
 }

@@ -141,8 +141,10 @@ fn check_event(event: &Event, intent: &Intent, signer: &PublicKey) -> Result<(),
     Ok(())
 }
 
-/// Publish the renamed channel's discovery events. Safe to run again.
-pub(super) async fn after_commit(state: &Arc<AppState>, receipt: &Value) {
+/// Publish the renamed channel's discovery events, from current channel
+/// state, so a retry never republishes an obsolete name. Whether it
+/// published: a failure leaves the effect outstanding for a replay.
+pub(super) async fn after_commit(state: &Arc<AppState>, receipt: &Value) -> bool {
     let (Some(host), Some(channel)) = (
         receipt["community_host"].as_str(),
         receipt["channel_id"]
@@ -150,19 +152,22 @@ pub(super) async fn after_commit(state: &Arc<AppState>, receipt: &Value) {
             .and_then(|id| Uuid::parse_str(id).ok()),
     ) else {
         tracing::warn!("channel_rename receipt without host or channel");
-        return;
+        return true;
     };
     let tenant = match crate::tenant::bind_community(state.as_ref(), host).await {
         Ok(tenant) => tenant,
         Err(_) => {
             tracing::warn!(%host, "channel_rename discovery: community lookup failed");
-            return;
+            return false;
         }
     };
-    if let Err(e) =
-        crate::handlers::side_effects::emit_group_discovery_events(&tenant, state, channel).await
+    match crate::handlers::side_effects::emit_group_discovery_events(&tenant, state, channel).await
     {
-        tracing::warn!(channel = %channel, error = %e, "NIP-29 group discovery emission failed");
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(channel = %channel, error = %e, "NIP-29 group discovery emission failed");
+            false
+        }
     }
 }
 

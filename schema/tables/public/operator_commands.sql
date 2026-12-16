@@ -1,4 +1,5 @@
 -- Operator command proposals, approvals and executed receipts (dual control).
+-- `effects_pending`: the effect after commit an executed command still owes.
 CREATE TABLE operator_commands (
     id UUID PRIMARY KEY,
     kind TEXT NOT NULL CHECK (length(kind) BETWEEN 1 AND 64),
@@ -12,6 +13,7 @@ CREATE TABLE operator_commands (
     cancelled_at TIMESTAMPTZ,
     executed_at TIMESTAMPTZ,
     receipt JSONB,
+    effects_pending JSONB,
     CONSTRAINT operator_commands_approval_shape CHECK (
         (approved_by IS NULL) = (approved_at IS NULL)
         AND (approved_by IS NULL OR approved_by <> proposed_by)
@@ -22,6 +24,7 @@ CREATE TABLE operator_commands (
     CONSTRAINT operator_commands_outcome_shape CHECK (
         (executed_at IS NULL) = (receipt IS NULL)
         AND NOT (executed_at IS NOT NULL AND cancelled_at IS NOT NULL)
+        AND (effects_pending IS NULL OR executed_at IS NOT NULL)
     )
 );
 

@@ -88,17 +88,18 @@ pub async fn set_community_membership_policy(
         .await
         .map_err(unavailable)?;
     let (receipt, changed) = applied(&state, &request, outcome)?;
-    after_commit(&state, &receipt, changed).await?;
+    after_commit(&state, &receipt, changed, false).await?;
     Ok(Json(receipt))
 }
 
 /// The `membership_policy` command: the route's body as `intent`, applied
-/// on `tx`. Its effects run in [`after_commit`].
+/// on `tx`: the receipt and whether the stored value changed. Its effects
+/// run in [`after_commit`].
 pub(crate) async fn execute_command(
     state: &AppState,
     tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
     intent: &Value,
-) -> Result<Value, Error> {
+) -> Result<(Value, bool), Error> {
     let body = serde_json::to_vec(intent).map_err(|_| invalid())?;
     let request = prepare(state, &body)?;
     let outcome = state
@@ -111,7 +112,7 @@ pub(crate) async fn execute_command(
         )
         .await
         .map_err(unavailable)?;
-    applied(state, &request, outcome).map(|(receipt, _)| receipt)
+    applied(state, &request, outcome)
 }
 
 /// The `membership_policy` command's community, from its intent.
@@ -164,11 +165,13 @@ fn applied(
 /// After a policy write commits, from its receipt: drop the host's cached
 /// policy when it `changed`, and when closed, this pod's live non-member
 /// sockets. Unconditional when closed, so a retry after a failed sweep
-/// converges; harmless to repeat.
+/// converges. A `replay` sweeps only while the community is still
+/// members-only now: a later reopen supersedes the receipt.
 pub(crate) async fn after_commit(
     state: &AppState,
     receipt: &Value,
     changed: bool,
+    replay: bool,
 ) -> Result<(), Error> {
     let target = receipt["community_id"]
         .as_str()
@@ -181,7 +184,16 @@ pub(crate) async fn after_commit(
     if changed {
         state.invalidate_community_host(&TenantContext::resolved(community, host));
     }
-    if receipt["require_relay_membership"].as_bool() == Some(true) {
+    let mut closed = receipt["require_relay_membership"].as_bool() == Some(true);
+    if closed && replay {
+        closed = state
+            .db
+            .community_auth_policy_for_host(Scope::Fleet, host)
+            .await
+            .map_err(unavailable)?
+            .is_some_and(|policy| policy.community_id == id && policy.require_relay_membership);
+    }
+    if closed {
         state
             .disconnect_non_members(community)
             .await
