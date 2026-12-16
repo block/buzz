@@ -706,6 +706,15 @@ signature instead. A relay-signed membership answer (such as NIP-CL's
 compact membership modes) can still find a channel, but a reader that
 grants anything outside the relay uses the list from [Readers](#readers).
 
+NIP-CL's and Buzz's NOSTR.md channel-type rules, such as a group having
+no agents, are rules the relay enforces when it decides membership. In a
+channel with a membership authority the relay applies the authority's list
+as published (see [What the authority promises](#what-the-authority-promises)),
+so those rules bind the authority only as a SHOULD. Likewise, NOSTR.md's
+rule that a group's creator becomes its owner doesn't apply: a channel
+created with an authority, group or not, has no owner until the
+authority's first list names one.
+
 ## Security considerations
 
 Changing authorities leaves gaps that a reader outside the relay can't

@@ -418,26 +418,22 @@ relay always keeps three rules for it:
   added, so a key added before its owner is first recorded counts as a
   person and stays in the group. A group takes no posts, so a kind:9000 that
   asks for the [`writer`](#writer-role) role is refused too, with
-  `a group has no writer role`. A group with a membership authority
-  (NIP-MA) is the exception: the relay applies the authority's list as
-  published. The authority should keep the group people-only, but its list
-  is the one that counts, so nothing enforces that.
+  `a group has no writer role`.
 
-Anyone can create a group and becomes its owner, except a group created with
-a membership authority (NIP-MA), which has no members until the authority
-publishes its first list. A group takes only the kinds that manage it:
-kind:5, 9000, 9001, 9002, 9005, 9007, 9008, 9021 and 9022, each with empty
-content. A kind:9021 join follows the channel rules. With `admin_adds` on,
-the relay refuses every join, a member's included, with `restricted: only
-owners and admins can add people to this channel`. Anything else naming a
-group, such as a message, forum post, canvas or huddle event, is refused
-with `invalid: a group is a list of people and takes no posts`. The same
-holds for the other ways in: a workflow (kind:30620) saved in a group or
-posting into one, joining a huddle in a group, and ephemeral events such as
-typing indicators. A sender who is not a member, a guest, or anyone writing
-to an archived group gets that earlier refusal instead. A reaction takes its
-channel from its target, so one on a group event gets the reaction's own
-refusal, `invalid: reaction target event not found`.
+Anyone can create a group and becomes its owner. A group takes only the
+kinds that manage it: kind:5, 9000, 9001, 9002, 9005, 9007, 9008, 9021
+and 9022, each with empty content. A kind:9021 join follows the channel
+rules. With `admin_adds` on, the relay refuses every join, a member's
+included, with `restricted: only owners and admins can add people to this
+channel`. Anything else naming a group, such as a message, forum post,
+canvas or huddle event, is refused with `invalid: a group is a list of
+people and takes no posts`. The same holds for the other
+ways in: a workflow (kind:30620) saved in a group or posting into one,
+joining a huddle in a group, and ephemeral events such as typing indicators.
+A sender who is not a member, a guest, or anyone writing to an archived
+group gets that earlier refusal instead. A reaction takes its channel from
+its target, so one on a group event gets the reaction's own refusal,
+`invalid: reaction target event not found`.
 
 Who added or removed whom is public, like the members themselves: the
 kind:9000, 9001, 9021, 9022 and 9007 events that changed a group stay
