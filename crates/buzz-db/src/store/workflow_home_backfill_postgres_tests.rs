@@ -720,3 +720,54 @@ async fn readiness_check_needs_a_completed_backfill_and_no_null_rows() {
         );
     }
 }
+
+/// A row above the bound the backfill captured at start is outside its source
+/// set: validation counts NULL rows only through the bound, so the run still
+/// completes, and the readiness check, which counts every row, fails until
+/// the row is repaired. This is why the contract change gates on the script
+/// and not on `completed` alone.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_null_row_above_the_bound_completes_and_fails_readiness() {
+    const READY: &str = "check-workflow-home-channel-ready.sql";
+    let (pool, scratch, store) = scratch("workflow_home_above_bound").await;
+    let definition = WorkflowHomeChannel::new().expect("definition");
+    let active = community(&pool, Uuid::new_v4()).await;
+    let wf = Uuid::new_v4();
+    seed_workflow(&pool, active, wf, None).await;
+    seed_children(&pool, active, wf, None, 2).await;
+    let claim = started(&store, &definition).await;
+
+    // A relay that still stores NULL writes a fire after the bound was
+    // captured. Fires come last in the source order and sort by time, so this
+    // one is above the bound.
+    sqlx::query(
+        "INSERT INTO scheduled_workflow_fires (community_id, workflow_id, scheduled_for) \
+         VALUES ($1, $2, now() + interval '10 years')",
+    )
+    .bind(active)
+    .bind(wf)
+    .execute(&pool)
+    .await
+    .expect("seed a late NULL fire");
+
+    assert!(matches!(
+        run_batches(&store, &definition, &claim).await.last(),
+        Some(BatchOutcome::ReachedBound { .. })
+    ));
+    complete(&store, &definition, &claim).await;
+    assert_eq!(
+        run_script(scratch.url(), READY).await,
+        (false, "completed|0|0|0|1".into())
+    );
+
+    sqlx::query("UPDATE scheduled_workflow_fires SET channel_id = $1 WHERE channel_id IS NULL")
+        .bind(HOME_CHANNEL_ID)
+        .execute(&pool)
+        .await
+        .expect("repair the late row");
+    assert_eq!(
+        run_script(scratch.url(), READY).await,
+        (true, "completed|0|0|0|0".into())
+    );
+}

@@ -623,3 +623,44 @@ async fn readiness_check_needs_a_completed_backfill_and_no_null_rows() {
         (true, "completed|0".into())
     );
 }
+
+/// A row above the bound the backfill captured at start is outside its source
+/// set: validation counts NULL rows only through the bound, so the run still
+/// completes, and the readiness check, which counts every row, fails until
+/// the row is repaired. This is why the contract change gates on the script
+/// and not on `completed` alone.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_null_row_above_the_bound_completes_and_fails_readiness() {
+    const READY: &str = "check-reaction-channel-ready.sql";
+    let (pool, scratch, store) = scratch("reaction_above_bound").await;
+    let definition = ReactionChannel::new().expect("definition");
+    let active = community(&pool, Uuid::new_v4()).await;
+    seed_reactions(&pool, active, "target", "a", None, 2).await;
+    let claim = started(&store, &definition).await;
+
+    // A relay that still stores NULL writes a reaction after the bound was
+    // captured, to an event whose id sorts after every captured one.
+    seed_reactions(&pool, active, "zlate", "a", None, 1).await;
+
+    assert!(matches!(
+        run_batches(&store, &definition, &claim).await.last(),
+        Some(BatchOutcome::ReachedBound { .. })
+    ));
+    complete(&store, &definition, &claim).await;
+    assert_eq!(null_rows(&pool).await, 1);
+    assert_eq!(
+        run_script(scratch.url(), READY).await,
+        (false, "completed|1".into())
+    );
+
+    sqlx::query("UPDATE reactions SET channel_id = $1 WHERE channel_id IS NULL")
+        .bind(HOME_CHANNEL_ID)
+        .execute(&pool)
+        .await
+        .expect("repair the late row");
+    assert_eq!(
+        run_script(scratch.url(), READY).await,
+        (true, "completed|0".into())
+    );
+}

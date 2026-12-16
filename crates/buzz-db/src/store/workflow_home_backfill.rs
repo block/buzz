@@ -21,8 +21,11 @@
 //! remain. A rerun changes nothing.
 //!
 //! Start it only after every relay that writes these tables stores the home
-//! id: a relay that still writes NULL after the bound is captured leaves rows
-//! the backfill never visits, and validation then fails.
+//! id. A relay that still writes NULL after the bound is captured leaves rows
+//! above the bound. The backfill never visits them, and validation, which
+//! counts NULL rows only through the bound, does not see them: the run can
+//! complete with such rows left. The readiness script counts every row in
+//! every community, so gate the NOT NULL change on it, not on `completed`.
 
 use std::num::NonZeroU32;
 
