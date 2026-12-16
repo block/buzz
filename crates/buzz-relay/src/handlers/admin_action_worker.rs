@@ -41,7 +41,8 @@ pub async fn run(state: Arc<AppState>) {
         let lease_until = Utc::now() + chrono::Duration::seconds(LEASE_SECS);
         let batch = match state
             .db
-            .claim_stranded_admin_action_batch(Scope::Fleet, &worker_id, lease_until, BATCH_SIZE)
+            .control_plane()
+            .claim_stranded_admin_action_batch(&worker_id, lease_until, BATCH_SIZE)
             .await
         {
             Ok(rows) => rows,
@@ -155,7 +156,8 @@ pub(crate) async fn recover_one(state: &Arc<AppState>, claim: StrandedActionClai
         // result as a legacy-context fallback (see report_resolution.rs).
         let report = match state
             .db
-            .admin_get_report_for_enforcement(Scope::Fleet, report_id)
+            .control_plane()
+            .admin_get_report_for_enforcement(report_id)
             .await
         {
             Ok(Some(r)) => r,

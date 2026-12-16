@@ -135,6 +135,16 @@ pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<ProductFeedbackRecord
         .collect()
 }
 
+/// Update product_feedback status.
+pub(crate) async fn update_status(pool: &PgPool, id: Uuid, status: &str) -> Result<bool> {
+    let result = sqlx::query("UPDATE product_feedback SET status = $2 WHERE id = $1")
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 impl Db {
     /// Sidecar an accepted product-feedback event, idempotent by event id.
     ///
@@ -148,18 +158,19 @@ impl Db {
         let community = scope.home_key()?;
         insert(&self.pool, community, feedback).await
     }
+}
 
+impl crate::ControlPlane {
     /// List product feedback across the deployment, newest first.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "list_product_feedback", system = "postgresql")]
-    pub async fn list_product_feedback(
-        &self,
-        scope: Scope,
-        limit: i64,
-    ) -> Result<Vec<ProductFeedbackRecord>> {
-        scope.fleet_key()?;
+    pub async fn list_product_feedback(&self, limit: i64) -> Result<Vec<ProductFeedbackRecord>> {
         list(&self.pool, limit).await
+    }
+
+    /// Update product_feedback status (operator-managed lifecycle).
+    #[datastore_span(name = "update_feedback_status", system = "postgresql")]
+    pub async fn update_feedback_status(&self, id: Uuid, status: &str) -> Result<bool> {
+        update_status(&self.pool, id, status).await
     }
 }
 

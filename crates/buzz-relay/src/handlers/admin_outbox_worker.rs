@@ -460,7 +460,8 @@ async fn deliver_reporter_notice(state: &Arc<AppState>, delivery: &Delivery) -> 
     // Load the action record to find the report_id.
     let action = state
         .db
-        .get_admin_action(Scope::Fleet, action_id)
+        .control_plane()
+        .get_admin_action(action_id)
         .await
         .map_err(|e| format!("reporter_notice: action lookup failed: {e}"))?
         .ok_or_else(|| "reporter_notice: action not found".to_string())?;
@@ -473,7 +474,8 @@ async fn deliver_reporter_notice(state: &Arc<AppState>, delivery: &Delivery) -> 
     // Load the report to find reporter_pubkey (hex string in AdminReportDetail).
     let report = state
         .db
-        .admin_get_report(Scope::Fleet, report_id)
+        .control_plane()
+        .admin_get_report(report_id)
         .await
         .map_err(|e| format!("reporter_notice: report lookup failed: {e}"))?
         .ok_or_else(|| "reporter_notice: report not found".to_string())?;

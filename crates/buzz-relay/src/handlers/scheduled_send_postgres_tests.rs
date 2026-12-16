@@ -804,6 +804,7 @@ async fn ws_live_connection_propagates_admission_time_fences_past_until_disconne
     assert_eq!(
         b.f.state
             .db
+            .control_plane()
             .claim_nip_fi_disconnect(buzz_db::NipFiDisconnectMode::Enforce, &claim)
             .await
             .expect("record past-until disconnect"),

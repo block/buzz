@@ -1665,11 +1665,6 @@ mod wrong_scope_tests {
             db.lookup_community_by_host(Scope::Home(community), "example.test")
                 .await,
         );
-        // The admin-action calls are fleet scoped.
-        invalid_data(
-            db.get_admin_action(Scope::Home(community), Uuid::new_v4())
-                .await,
-        );
 
         // Calls whose input also names a community reject a home scope for
         // another community.
