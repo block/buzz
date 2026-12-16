@@ -185,6 +185,12 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i seeds/backfills.sql
 \i tables/public/backfill_audit.sql
 \i seeds/backfill_audit.sql
+\i tables/public/operator_commands.sql
+\i seeds/operator_commands.sql
+\i tables/public/operator_signer_mode.sql
+\i seeds/operator_signer_mode.sql
+\i tables/public/service_operators.sql
+\i seeds/service_operators.sql
 
 \i tables/public/scheduled_sends.sql
 \i tables/public/agent_grant_admissions.sql

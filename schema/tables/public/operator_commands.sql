@@ -1,0 +1,30 @@
+-- Operator command proposals, approvals and executed receipts (dual control).
+CREATE TABLE operator_commands (
+    id UUID PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (length(kind) BETWEEN 1 AND 64),
+    intent JSONB NOT NULL,
+    target_community UUID,
+    proposed_by BYTEA NOT NULL CHECK (length(proposed_by) = 32),
+    proposed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    approved_by BYTEA CHECK (length(approved_by) = 32),
+    approved_at TIMESTAMPTZ,
+    cancelled_by BYTEA CHECK (length(cancelled_by) = 32),
+    cancelled_at TIMESTAMPTZ,
+    executed_at TIMESTAMPTZ,
+    receipt JSONB,
+    CONSTRAINT operator_commands_approval_shape CHECK (
+        (approved_by IS NULL) = (approved_at IS NULL)
+        AND (approved_by IS NULL OR approved_by <> proposed_by)
+    ),
+    CONSTRAINT operator_commands_cancel_shape CHECK (
+        (cancelled_by IS NULL) = (cancelled_at IS NULL)
+    ),
+    CONSTRAINT operator_commands_outcome_shape CHECK (
+        (executed_at IS NULL) = (receipt IS NULL)
+        AND NOT (executed_at IS NOT NULL AND cancelled_at IS NOT NULL)
+    )
+);
+
+CREATE INDEX operator_commands_pending
+    ON operator_commands (proposed_at)
+    WHERE executed_at IS NULL AND cancelled_at IS NULL;
