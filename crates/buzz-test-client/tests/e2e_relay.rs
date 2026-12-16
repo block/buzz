@@ -582,6 +582,62 @@ async fn test_send_event_and_receive_via_subscription() {
     client_b.disconnect().await.expect("disconnect B");
 }
 
+/// A live subscription naming the relay's full explicit-channel cap still
+/// delivers events from a channel it names.
+#[tokio::test]
+#[ignore]
+async fn test_live_subscription_at_channel_cap_delivers_named_channel() {
+    let url = relay_url();
+    let kind: u16 = 9;
+
+    let keys_a = Keys::generate();
+    let keys_b = Keys::generate();
+    let named = create_test_channel(&keys_a).await;
+
+    // One real channel among 2047 fixed IDs that don't exist.
+    let mut channels: Vec<String> = (1..=2047).map(|n| Uuid::from_u128(n).to_string()).collect();
+    channels.push(named.clone());
+
+    let mut client_a = BuzzTestClient::connect(&url, &keys_a)
+        .await
+        .expect("client A connect");
+    let sid = sub_id("channel-cap");
+    let filter = Filter::new()
+        .kind(Kind::Custom(kind))
+        .custom_tags(SingleLetterTag::lowercase(Alphabet::H), channels)
+        .limit(0);
+    client_a
+        .subscribe(&sid, vec![filter])
+        .await
+        .expect("client A subscribe");
+    client_a
+        .collect_until_eose(&sid, Duration::from_secs(5))
+        .await
+        .expect("client A EOSE");
+
+    let mut client_b = BuzzTestClient::connect(&url, &keys_b)
+        .await
+        .expect("client B connect");
+    let content = format!("named channel at {}", Uuid::new_v4());
+    let ok = client_b
+        .send_text_message(&keys_b, &named, &content, kind)
+        .await
+        .expect("client B send to named channel");
+    assert!(ok.accepted, "relay rejected event: {}", ok.message);
+
+    match client_a
+        .recv_event(Duration::from_secs(5))
+        .await
+        .expect("client A recv")
+    {
+        RelayMessage::Event { event, .. } => assert_eq!(event.content, content),
+        other => panic!("Expected Event, got {other:?}"),
+    }
+
+    client_a.disconnect().await.expect("disconnect A");
+    client_b.disconnect().await.expect("disconnect B");
+}
+
 /// Live events keep a subscription id that needs JSON escaping.
 #[tokio::test]
 #[ignore]

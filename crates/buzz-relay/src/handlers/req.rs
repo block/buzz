@@ -1158,6 +1158,7 @@ async fn handle_search_req(
                 mode: buzz_search::SearchMode::FullText,
                 sort: buzz_search::SearchSort::Relevance,
                 from: None,
+                has: Vec::new(),
             };
 
             let search_result = match state
@@ -1444,9 +1445,10 @@ pub fn filter_fully_pushable(filter: &Filter) -> bool {
             }
             _ => {
                 // Any other generic tag (#t, #k, etc.) is not pushed exactly.
-                // #t/#P on group-state kinds are matched in SQL
-                // (`group_state_tag_values`), but this fast path does not
-                // model them, so COUNT still post-filters them.
+                // #t/#P on group-state kinds and tags on kind:0 are matched
+                // in SQL (`group_state_tag_values`, `profile_tag_values`), but
+                // this fast path does not model them, so COUNT still
+                // post-filters them.
                 if !tag_values.is_empty() {
                     return false;
                 }
@@ -1649,7 +1651,8 @@ fn filter_to_query_params(
         .filter(|values| !values.is_empty())
         .map(|values| values.iter().map(|v| v.to_string()).collect());
 
-    let tag_values = group_state_tag_values(filter);
+    let mut tag_values = group_state_tag_values(filter);
+    tag_values.extend(profile_tag_values(filter));
     // NIP-CL: a membership notice's `#t` is its channel type. SQL keeps only
     // the types this filter may see; a filter without `#t` sees legacy types.
     let notice_channel_types = buzz_core::filter::notice_channel_types(filter);
@@ -1708,6 +1711,47 @@ fn group_state_tag_values(filter: &Filter) -> Vec<(String, Vec<String>)> {
         })
     })
     .collect()
+}
+
+/// Tag values to match in SQL before `LIMIT` when every filter kind is
+/// kind:0 (profile metadata). Without this, a page of the newest profiles is
+/// read first and the tag match runs after it, so a selective
+/// `{kinds:[0], #t:[<tag>], limit:n}` can return fewer than `n` matches, or
+/// none, while older matches exist.
+///
+/// Returns every tag `filter_to_query_params` does not already match in SQL:
+/// `#h` is the channel scope, `#e` and `#a` are exact tag matches, and a
+/// single `#p` reads `event_mentions`. As in [`group_state_tag_values`], the
+/// match is exact NIP-01 tag matching, and the caller's NIP-01 post-filter
+/// still runs on each event.
+fn profile_tag_values(filter: &Filter) -> Vec<(String, Vec<String>)> {
+    let profile_only = filter.kinds.as_ref().is_some_and(|kinds| {
+        !kinds.is_empty()
+            && kinds
+                .iter()
+                .all(|kind| u32::from(kind.as_u16()) == buzz_core::kind::KIND_PROFILE)
+    });
+    if !profile_only {
+        return Vec::new();
+    }
+    filter
+        .generic_tags
+        .iter()
+        .filter(|(key, values)| {
+            !values.is_empty()
+                && match key.as_char() {
+                    'h' | 'e' | 'a' => false,
+                    'p' => values.len() > 1,
+                    _ => true,
+                }
+        })
+        .map(|(key, values)| {
+            (
+                key.to_string(),
+                values.iter().map(|value| value.to_string()).collect(),
+            )
+        })
+        .collect()
 }
 
 /// Push channel constraints into SQL before `LIMIT`.
@@ -4083,6 +4127,90 @@ mod tests {
         assert!(
             !filter_fully_pushable(&filter(serde_json::json!([39000]))),
             "containment can over-match, so COUNT must still post-filter"
+        );
+    }
+
+    /// Mutation: drop `profile_tag_values` from `filter_to_query_params` → RED.
+    #[test]
+    fn profile_tags_reach_sql_only_for_profile_kinds() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil());
+        let key = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let filter = |kinds: serde_json::Value, p: serde_json::Value| -> Filter {
+            serde_json::from_value(serde_json::json!({
+                "kinds": kinds,
+                "#t": ["integration", "bot"],
+                "#k": ["github"],
+                "#p": p,
+                "#h": [uuid::Uuid::nil().to_string()],
+                "#e": ["ef".repeat(32)],
+                "#a": [format!("30175:{key}:persona")],
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            query_params(
+                &filter(serde_json::json!([0]), serde_json::json!([key, other])),
+                None,
+                community
+            )
+            .tag_values,
+            vec![
+                ("k".to_string(), vec!["github".to_string()]),
+                ("p".to_string(), vec![key.clone(), other.clone()]),
+                (
+                    "t".to_string(),
+                    // Filter tag values are a set, so they arrive sorted.
+                    vec!["bot".to_string(), "integration".to_string()]
+                ),
+            ],
+            "#h, #e and #a already reach SQL"
+        );
+        let single_p = query_params(
+            &filter(serde_json::json!([0]), serde_json::json!([key])),
+            None,
+            community,
+        );
+        assert_eq!(single_p.p_tag_hex, Some(key.clone()));
+        assert!(
+            single_p.tag_values.iter().all(|(name, _)| name != "p"),
+            "a single #p already reads event_mentions"
+        );
+        for kinds in [serde_json::json!([0, 1]), serde_json::json!([1])] {
+            assert!(
+                query_params(
+                    &filter(kinds.clone(), serde_json::json!([key])),
+                    None,
+                    community
+                )
+                .tag_values
+                .is_empty(),
+                "kinds {kinds} must keep tags as a post-filter"
+            );
+        }
+        for filter in [
+            serde_json::json!({"#t": ["x"]}),
+            serde_json::json!({"kinds": [], "#t": ["x"]}),
+        ] {
+            let filter: Filter = serde_json::from_value(filter).unwrap();
+            assert!(
+                query_params(&filter, None, community).tag_values.is_empty(),
+                "kindless and empty kinds must keep tags as a post-filter"
+            );
+        }
+        // The skip list is lowercase: `#H` and `#P` are ordinary tags.
+        let uppercase: Filter = serde_json::from_value(serde_json::json!({
+            "kinds": [0],
+            "#H": ["x"],
+            "#P": [key],
+        }))
+        .unwrap();
+        let tag_values = query_params(&uppercase, None, community).tag_values;
+        assert!(tag_values.contains(&("H".to_string(), vec!["x".to_string()])));
+        assert!(tag_values.contains(&("P".to_string(), vec![key.clone()])));
+        assert!(
+            !filter_fully_pushable(&filter(serde_json::json!([0]), serde_json::json!([key]))),
+            "COUNT does not model profile tags, so it must still post-filter"
         );
     }
 

@@ -79,7 +79,8 @@ use buzz_db::search::{normalized_search_text, page_bounds, PageBounds};
 /// 3: the agent owner of each message's author (`author_owner`).
 /// 4: drop the `content.prefix` edge n-gram subfield.
 /// 5: keep the message text (`content`) in `_source`.
-pub const MAPPING_VERSION: u32 = 5;
+/// 6: content and attachment facets (`has`).
+pub const MAPPING_VERSION: u32 = 6;
 
 /// The mapping version of the index from before generations, which
 /// [`SearchIndex::new`] names `{prefix}messages-v4`: the last relays from
@@ -622,6 +623,11 @@ impl SearchIndex {
         self.search_scored(query, timeout).await.map(Into::into)
     }
 
+    /// Whether this index's mapping supports `search_has` queries.
+    pub(crate) fn supports_has(&self) -> bool {
+        self.mapping().is_ok_and(Mapping::supports_has)
+    }
+
     /// [`Self::search`], keeping each hit's score parts.
     pub(crate) async fn search_scored(
         &self,
@@ -640,14 +646,21 @@ impl SearchIndex {
             })
         };
         let mapping = self.mapping()?;
-        let Some(text) = normalized_search_text(&query.q) else {
+        if !query.has.is_empty() && !mapping.supports_has() {
+            return Err(SearchError::Unsupported(
+                "search_has requires mapping version 6 or newer",
+            ));
+        }
+        let text = normalized_search_text(&query.q);
+        if text.is_none() && query.has.is_empty() {
             return empty();
-        };
+        }
         if offset + i64::from(per_page) > MAX_RESULT_WINDOW {
             return empty();
         }
         let now = chrono::Utc::now().timestamp();
-        let Some(request) = mapping.search_request(query, &text, offset, per_page, now, timeout)
+        let Some(request) =
+            mapping.search_request(query, text.as_deref(), offset, per_page, now, timeout)
         else {
             return empty();
         };
@@ -940,6 +953,7 @@ mod tests {
             author_owner: None,
             thread_root: None,
             mentions: Vec::new(),
+            has: Vec::new(),
         }
     }
 

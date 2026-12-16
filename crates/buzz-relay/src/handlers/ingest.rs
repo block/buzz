@@ -12,14 +12,14 @@ use uuid::Uuid;
 use buzz_auth::Scope;
 use buzz_core::kind::{
     event_kind_u32, is_identity_archive_request_kind, is_parameterized_replaceable,
-    is_relay_admin_kind, KIND_AGENT_ENGRAM, KIND_AGENT_PROFILE, KIND_AGENT_TURN_METRIC,
-    KIND_APPROVAL_DENY, KIND_APPROVAL_GRANT, KIND_AUTH, KIND_BOOKMARK_LIST, KIND_BOOKMARK_SET,
-    KIND_CANVAS, KIND_CONTACT_LIST, KIND_DELETION, KIND_DM_ADD_MEMBER, KIND_DM_HIDE, KIND_DM_OPEN,
-    KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET, KIND_EVENT_REMINDER, KIND_FOLLOW_SET,
-    KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_GIFT_WRAP, KIND_GIT_ISSUE,
-    KIND_GIT_PATCH, KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST, KIND_GIT_REPO_ANNOUNCEMENT,
-    KIND_GIT_REPO_STATE, KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT, KIND_GIT_STATUS_MERGED,
-    KIND_GIT_STATUS_OPEN, KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES,
+    is_relay_admin_kind, KIND_AGENT_ENGRAM, KIND_AGENT_PROFILE, KIND_AGENT_ROLE_GRANT,
+    KIND_AGENT_TURN_METRIC, KIND_APPROVAL_DENY, KIND_APPROVAL_GRANT, KIND_AUTH, KIND_BOOKMARK_LIST,
+    KIND_BOOKMARK_SET, KIND_CANVAS, KIND_CONTACT_LIST, KIND_DELETION, KIND_DM_ADD_MEMBER,
+    KIND_DM_HIDE, KIND_DM_OPEN, KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET,
+    KIND_EVENT_REMINDER, KIND_FOLLOW_SET, KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE,
+    KIND_GIFT_WRAP, KIND_GIT_ISSUE, KIND_GIT_PATCH, KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST,
+    KIND_GIT_REPO_ANNOUNCEMENT, KIND_GIT_REPO_STATE, KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT,
+    KIND_GIT_STATUS_MERGED, KIND_GIT_STATUS_OPEN, KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES,
     KIND_HUDDLE_PARTICIPANT_JOINED, KIND_HUDDLE_PARTICIPANT_LEFT, KIND_HUDDLE_STARTED,
     KIND_IA_ARCHIVE_REQUEST, KIND_IA_UNARCHIVE_REQUEST, KIND_LONG_FORM, KIND_MANAGED_AGENT,
     KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_MODERATION_BAN,
@@ -35,7 +35,7 @@ use buzz_core::kind::{
     KIND_STREAM_MESSAGE_V2, KIND_STREAM_REMINDER, KIND_TEAM, KIND_TEAM_CATALOG, KIND_TEXT_NOTE,
     KIND_UNPIN_MESSAGE, KIND_USER_STATUS, KIND_WORKFLOW_DEF, KIND_WORKFLOW_TRIGGER,
     RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
-    RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    RELAY_ADMIN_SET_GRANT, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
@@ -623,6 +623,9 @@ fn map_relay_admin_error(error: super::relay_admin::RelayAdminError) -> IngestEr
             IngestError::AuthFailed("blocked: you are banned from this community".to_string()),
         ),
         RelayAdminError::Rejected(reason) => IngestError::Rejected(format!("invalid: {reason}")),
+        RelayAdminError::GrantWriteFailed => {
+            IngestError::Internal("error: failed to set grant".to_string())
+        }
         // Only the restriction lookup produces this arm.
         RelayAdminError::Internal(reason) => IngestError::ban(
             BanRefusal::Unavailable,
@@ -653,6 +656,7 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         KIND_CONTACT_LIST | KIND_READ_STATE | KIND_USER_STATUS | KIND_AGENT_ENGRAM
         | KIND_EVENT_REMINDER | KIND_PERSONA | KIND_TEAM | KIND_MANAGED_AGENT
         | KIND_PRIVATE_MANAGED_AGENT | KIND_TEAM_CATALOG | super::push_lease::KIND_PUSH_LEASE
+        | KIND_AGENT_ROLE_GRANT
         | buzz_core::kind::KIND_SCHEDULE_INSTRUCTION => Ok(Scope::UsersWrite),
         // NIP-AM: agent turn metrics are agent-authored global events (encrypted to owner).
         KIND_AGENT_TURN_METRIC => Ok(Scope::MessagesWrite),
@@ -702,14 +706,8 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
             Ok(Scope::AdminChannels)
         }
         // NIP-43: relay membership admin commands (9030–9032) + Buzz
-        // workspace-profile command (9033).
-        k if k == RELAY_ADMIN_ADD_MEMBER
-            || k == RELAY_ADMIN_REMOVE_MEMBER
-            || k == RELAY_ADMIN_CHANGE_ROLE
-            || k == RELAY_ADMIN_SET_WORKSPACE_PROFILE =>
-        {
-            Ok(Scope::AdminUsers)
-        }
+        // community admin commands (9033, 9034).
+        k if is_relay_admin_kind(k) => Ok(Scope::AdminUsers),
         // NIP-IA: identity archive/unarchive requests (9035/9036).
         // Scope is intentionally UsersWrite, not AdminUsers: NIP-IA's self and
         // owner-of-agent paths are open to ordinary users (a user retiring their
@@ -910,6 +908,8 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
             | KIND_MANAGED_AGENT
             | KIND_PRIVATE_MANAGED_AGENT
             | KIND_TEAM_CATALOG
+            // NIP-OA role grants (30181): owner-signed, keyed by (owner, kind, d_tag).
+            | KIND_AGENT_ROLE_GRANT
             // NIP-34: git events use `a` tags (repo reference), not `h` tags (channel scope).
             // Parameterized replaceable kinds are keyed by (pubkey, kind, d_tag).
             | KIND_GIT_REPO_ANNOUNCEMENT
@@ -944,6 +944,7 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
             | RELAY_ADMIN_REMOVE_MEMBER
             | RELAY_ADMIN_CHANGE_ROLE
             | RELAY_ADMIN_SET_WORKSPACE_PROFILE
+            | RELAY_ADMIN_SET_GRANT
             | KIND_NIP43_LEAVE_REQUEST
             // NIP-IA: identity archive/unarchive requests drive relay-global
             // archive state (8002/8003/13535) and are audited as global request
@@ -2531,7 +2532,7 @@ pub(crate) fn validate_not_before(tag_value: &str) -> Result<u64, &'static str> 
 /// are present — `expiration` MUST be strictly after `not_before` (an
 /// `expiration <= not_before` window would expire the reminder before it ever
 /// became due).
-fn validate_event_reminder(event: &Event) -> Result<(), &'static str> {
+fn validate_event_reminder(event: &Event, max_delta: u64) -> Result<(), &'static str> {
     let mut not_before: Option<u64> = None;
     let mut expiration: Option<&str> = None;
     let mut d_count = 0u8;
@@ -2578,10 +2579,6 @@ fn validate_event_reminder(event: &Event) -> Result<(), &'static str> {
     if let Some(nb) = not_before {
         // Reject reminders scheduled beyond the configured horizon. The same
         // SPROUT_MAX_NOT_BEFORE_DELTA env var is advertised in NIP-11.
-        let max_delta: u64 = std::env::var("SPROUT_MAX_NOT_BEFORE_DELTA")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(31_536_000); // 1 year default
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -2650,6 +2647,7 @@ async fn author_type_label(
 /// signalled during a write-block), the moderation commands that lift a
 /// restriction, and schedule instructions (a timeout must not stop a cancel;
 /// the message inside an active instruction meets this gate as a message).
+/// Kind 30181 retirements are exempted by the event-specific ingest check.
 /// Bans exempt nothing.
 fn allowed_while_timed_out(kind: u32) -> bool {
     matches!(
@@ -2663,7 +2661,7 @@ fn allowed_while_timed_out(kind: u32) -> bool {
 
 /// The write-path verdict for a restriction snapshot, or `None` to admit.
 fn write_restriction_denial(
-    kind: u32,
+    allowed_during_timeout: bool,
     restriction: &buzz_db::moderation::RestrictionState,
     now: chrono::DateTime<Utc>,
 ) -> Option<IngestError> {
@@ -2674,12 +2672,9 @@ fn write_restriction_denial(
         ));
     }
     match restriction.muted_until {
-        Some(until) if until > now && !allowed_while_timed_out(kind) => {
-            Some(IngestError::AuthFailed(format!(
-                "restricted: you are timed out until {}",
-                until.timestamp()
-            )))
-        }
+        Some(until) if until > now && !allowed_during_timeout => Some(IngestError::AuthFailed(
+            format!("restricted: you are timed out until {}", until.timestamp()),
+        )),
         _ => None,
     }
 }
@@ -2705,6 +2700,15 @@ pub(crate) async fn enforce_write_restriction(
     kind: u32,
     pubkey: &nostr::PublicKey,
 ) -> Result<(), IngestError> {
+    enforce_write_restriction_for_action(state, tenant, pubkey, allowed_while_timed_out(kind)).await
+}
+
+async fn enforce_write_restriction_for_action(
+    state: &AppState,
+    tenant: &TenantContext,
+    pubkey: &nostr::PublicKey,
+    allowed_during_timeout: bool,
+) -> Result<(), IngestError> {
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_write_ban_check(tenant.community()).await;
     let restriction = state
@@ -2718,11 +2722,11 @@ pub(crate) async fn enforce_write_restriction(
                 )),
             )
         })?;
-    write_restriction_denial(kind, &restriction, Utc::now()).map_or(Ok(()), Err)
+    write_restriction_denial(allowed_during_timeout, &restriction, Utc::now()).map_or(Ok(()), Err)
 }
 
-/// Admission metadata carried from the WS session or HTTP request into NIP-SL
-/// deferred-action acceptance (NIP-SL §Acceptance checks, NIP-FI §Deferred actions).
+/// Admission metadata carried from the WS session or HTTP request into
+/// deferred-action acceptance (NIP-FI §Deferred actions).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DeferredActionAdmission {
     /// Verified NIP-FI assertion and durable-storage admission instant, if
@@ -2768,6 +2772,30 @@ impl DeferredNipFi {
             admitted_at_storage,
             owner: assertion.owner().map(|pk| pk.to_bytes()),
         }
+    }
+
+    pub(super) fn admission_context(
+        &self,
+        fallback_owner: Option<[u8; 32]>,
+    ) -> Result<buzz_db::scheduled_send::NipFiAdmissionContext<'_>, IngestError> {
+        use buzz_db::scheduled_send::{NipFiAdmissionContext, NipFiAdmissionTime};
+
+        let admission = if let Some((secs, nanos)) = self.admitted_at_storage {
+            NipFiAdmissionTime::Exact(secs, nanos)
+        } else if let Some(admitted_at_mono) = self.admitted_at_mono {
+            NipFiAdmissionTime::Monotonic(admitted_at_mono)
+        } else {
+            return Err(IngestError::Internal(
+                "error: missing NIP-FI admission instant".into(),
+            ));
+        };
+        Ok(NipFiAdmissionContext {
+            issuer: &self.issuer,
+            iat_secs: self.iat_secs,
+            iat_nanos: self.iat_nanos,
+            admission,
+            admission_owner: self.owner.or(fallback_owner),
+        })
     }
 }
 
@@ -3220,7 +3248,10 @@ async fn ingest_event_in_mode(
 
     // Ban / timeout write-block. Runs before every kind-specific branch below
     // (commands, feedback, reports, moderation) so no write returns ahead of it.
-    enforce_write_restriction(state, tenant, kind_u32, auth.pubkey()).await?;
+    let allowed_during_timeout = allowed_while_timed_out(kind_u32)
+        || (kind_u32 == KIND_AGENT_ROLE_GRANT && super::agent_grant::is_retirement(&event));
+    enforce_write_restriction_for_action(state, tenant, auth.pubkey(), allowed_during_timeout)
+        .await?;
 
     let migration_write = matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
         && crate::admission::migration::is_labeled(&event);
@@ -3825,8 +3856,13 @@ async fn ingest_event_in_mode(
     }
 
     if kind_u32 == KIND_EVENT_REMINDER {
-        validate_event_reminder(&event)
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        validate_event_reminder(
+            &event,
+            state
+                .feature_flags
+                .startup(&crate::settings::MAX_NOT_BEFORE_DELTA),
+        )
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
     if kind_u32 == KIND_PERSONA {
@@ -4381,6 +4417,9 @@ async fn ingest_event_in_mode(
         })?;
         message = ok_message;
         (stored, inserted)
+    } else if kind_u32 == KIND_AGENT_ROLE_GRANT {
+        let nip_fi = deferred.and_then(|admission| admission.nip_fi.as_ref());
+        super::agent_grant::persist(tenant, state, &event, nip_fi).await?
     } else if kind_u32 == KIND_SOLO_MEMBER_ROLE {
         super::solo_member_role::persist(tenant, state, &event).await?
     } else if pin_command {
@@ -5336,6 +5375,7 @@ mod postgres_tests {
                 mode: buzz_search::SearchMode::Prefix,
                 sort: buzz_search::SearchSort::Relevance,
                 from: None,
+                has: Vec::new(),
             };
             async move { service.search(&query).await.expect("search").hits.len() }
         };
@@ -6498,7 +6538,9 @@ mod postgres_tests {
     #[test]
     fn reminder_accepts_single_valid_not_before() {
         let ev = make_reminder(&[&["d", "abc"], &["not_before", "1717000000"]]);
-        assert!(validate_event_reminder(&ev).is_ok());
+        assert!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)).is_ok()
+        );
     }
 
     #[test]
@@ -6508,14 +6550,18 @@ mod postgres_tests {
             &["not_before", "1717000000"],
             &["expiration", "1717000001"],
         ]);
-        assert!(validate_event_reminder(&ev).is_ok());
+        assert!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)).is_ok()
+        );
     }
 
     #[test]
     fn reminder_accepts_missing_not_before() {
         // Terminal states (done/cancelled) and bookmarks omit not_before
         let ev = make_reminder(&[&["d", "abc"]]);
-        assert!(validate_event_reminder(&ev).is_ok());
+        assert!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)).is_ok()
+        );
     }
 
     #[test]
@@ -6524,7 +6570,7 @@ mod postgres_tests {
         let far_future = (chrono::Utc::now().timestamp() as u64) + 63_072_000; // ~2 years
         let ev = make_reminder(&[&["d", "abc"], &["not_before", &far_future.to_string()]]);
         assert_eq!(
-            validate_event_reminder(&ev),
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
             Err("not_before too far in future")
         );
     }
@@ -6536,13 +6582,19 @@ mod postgres_tests {
             &["not_before", "1717000000"],
             &["not_before", "1717000005"],
         ]);
-        assert_eq!(validate_event_reminder(&ev), Err("malformed not_before"));
+        assert_eq!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
+            Err("malformed not_before")
+        );
     }
 
     #[test]
     fn reminder_rejects_malformed_not_before() {
         let ev = make_reminder(&[&["d", "abc"], &["not_before", "007"]]);
-        assert_eq!(validate_event_reminder(&ev), Err("malformed not_before"));
+        assert_eq!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
+            Err("malformed not_before")
+        );
     }
 
     #[test]
@@ -6553,7 +6605,7 @@ mod postgres_tests {
             &["expiration", "1717000000"],
         ]);
         assert_eq!(
-            validate_event_reminder(&ev),
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
             Err("expiration before not_before")
         );
     }
@@ -6566,7 +6618,7 @@ mod postgres_tests {
             &["expiration", "1716000000"],
         ]);
         assert_eq!(
-            validate_event_reminder(&ev),
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
             Err("expiration before not_before")
         );
     }
@@ -6581,7 +6633,9 @@ mod postgres_tests {
             &["not_before", "1717000000"],
             &["expiration", "notanumber"],
         ]);
-        assert!(validate_event_reminder(&ev).is_ok());
+        assert!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)).is_ok()
+        );
     }
 
     #[test]
@@ -6596,7 +6650,9 @@ mod postgres_tests {
         // A terminal/bookmark with expiration but no not_before is valid —
         // no ordering check applies when not_before is absent.
         let ev = make_reminder(&[&["d", "abc"], &["expiration", "1777542730"]]);
-        assert!(validate_event_reminder(&ev).is_ok());
+        assert!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)).is_ok()
+        );
     }
 
     #[test]
@@ -6606,7 +6662,10 @@ mod postgres_tests {
             "ciphertext",
             &[&["not_before", "1717000000"]],
         );
-        assert_eq!(validate_event_reminder(&ev), Err("missing d tag"));
+        assert_eq!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
+            Err("missing d tag")
+        );
     }
 
     #[test]
@@ -6616,7 +6675,10 @@ mod postgres_tests {
             "ciphertext",
             &[&["d", ""], &["not_before", "1717000000"]],
         );
-        assert_eq!(validate_event_reminder(&ev), Err("empty d tag"));
+        assert_eq!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
+            Err("empty d tag")
+        );
     }
 
     #[test]
@@ -6626,7 +6688,10 @@ mod postgres_tests {
             "ciphertext",
             &[&["d", "abc"], &["d", "def"], &["not_before", "1717000000"]],
         );
-        assert_eq!(validate_event_reminder(&ev), Err("duplicate d tag"));
+        assert_eq!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
+            Err("duplicate d tag")
+        );
     }
 
     fn make_persona(tags: &[&[&str]]) -> Event {
@@ -7681,7 +7746,7 @@ mod postgres_tests {
         config.require_relay_membership = false;
 
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth_svc = buzz_auth::AuthService::new(config.auth.clone());
+        let auth_svc = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -7964,7 +8029,7 @@ mod postgres_tests {
         config.require_relay_membership = false;
 
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth_svc = buzz_auth::AuthService::new(config.auth.clone());
+        let auth_svc = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),

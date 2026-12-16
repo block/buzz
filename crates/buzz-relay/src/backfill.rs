@@ -27,6 +27,7 @@ use buzz_db::backfill::{
     AnyBackfill, BackfillId, BackfillState, BackfillStore, BatchOutcome, Claim, Control,
     EventsWalk, ExecutionLimits, ValidationOutcome,
 };
+use buzz_db::moderation_home_backfill::ModerationHomeChannel;
 use buzz_db::Db;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -60,11 +61,20 @@ pub struct Registration {
 
 /// Every backfill definition this build runs. Add new definitions here.
 ///
+/// A definition that ships in the same release as the write path it depends
+/// on is not `automatic`: an operator starts it once that release is on every
+/// relay and the old writers are gone.
+///
 /// `example` adds [`EventsWalk`], a read-only template definition, for
 /// operators who want to exercise the lifecycle (`BUZZ_EXAMPLE_BACKFILL`). It
 /// is never automatic.
 pub fn registrations(example: bool) -> Result<Vec<Registration>> {
-    let mut registrations = Vec::new();
+    let mut registrations = vec![Registration {
+        definition: Arc::new(
+            ModerationHomeChannel::new().context("moderation home channel backfill")?,
+        ),
+        automatic: false,
+    }];
     if example {
         registrations.push(Registration {
             definition: Arc::new(EventsWalk::new()?),
