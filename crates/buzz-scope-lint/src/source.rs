@@ -2759,7 +2759,23 @@ mod tests {
         for (name, template, call) in cases {
             let source = format!("{template}fn f() {{\n{call}\n}}\n");
             let scan = Tree::new(name, &[("src/lib.rs", &source)]).scan();
-            assert!(scan.errors.is_empty(), "{name}: {:?}", scan.errors);
+            // Importing a `sqlx` query function is a scan error of its own,
+            // and the report still holds the macro's dynamic site.
+            let imports = template.starts_with("use sqlx::");
+            assert_eq!(
+                scan.errors
+                    .iter()
+                    .any(|error| error.contains("do not import")),
+                imports,
+                "{name}: {:?}",
+                scan.errors
+            );
+            assert_eq!(
+                scan.errors.is_empty(),
+                !imports,
+                "{name}: {:?}",
+                scan.errors
+            );
             let errors = errors_of(scan);
             assert!(
                 errors.iter().any(|error| error.contains("cannot see")),
