@@ -28,6 +28,12 @@ use uuid::Uuid;
 
 use crate::{CommunityTx, Result};
 
+mod index_write;
+
+pub use index_write::{
+    generation_states, FollowUp, IndexRequest, IndexWrite, INDEX_ITEM_KIND, INDEX_ITEM_MAX_ATTEMPTS,
+};
+
 /// Event kinds the search index holds; no other kind is ever indexed. They
 /// are the message kinds an edit can replace, so the list has one owner.
 pub const SEARCHABLE_KINDS: [i32; EDIT_GOVERNED_KINDS.len()] = {
