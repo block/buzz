@@ -22,9 +22,9 @@
 //!   user's own transactions, and queues the same items for the rows of the
 //!   events it erases.
 //! - The backfill ([`crate::user_mentions_backfill`]) fills the interval
-//!   before activation. One of its batches is a transaction of the backfill
-//!   framework, not a [`CommunityTx`]; it covers the rows of one user at most,
-//!   and writes them through [`upsert_rows`], the statement the worker uses.
+//!   before activation. It writes no row of this table: it queues the same
+//!   items for `event_mentions` rows that predate the marker, and the worker
+//!   writes them.
 //!
 //! # Items
 //!
@@ -354,26 +354,47 @@ async fn enqueue(
     }
     let channel_id = routing_channel(tx, channel_id);
     for chunk in recipients.chunks(RECIPIENTS_PER_ITEM) {
-        let payload = serde_json::to_value(Payload {
-            id: hex::encode(id),
-            created_at,
-            recipients: chunk.to_vec(),
-        })?;
-        outbox::enqueue_in_transaction(
-            tx,
-            &NewOutboxItem {
-                channel_id,
-                kind: OUTBOX_KIND,
-                dedup_key: None,
-                payload: &payload,
-                max_attempts: MAX_ATTEMPTS,
-                run_after: std::time::Duration::ZERO,
-                expires_after: None,
-            },
-        )
-        .await?;
+        let payload = reconcile_payload(id, created_at, chunk)?;
+        outbox::enqueue_in_transaction(tx, &reconcile_item(channel_id, &payload)).await?;
     }
     Ok(())
+}
+
+/// The payload of an item that reconciles the event `id` (created at
+/// `created_at` seconds) for `recipients`, at most [`RECIPIENTS_PER_ITEM`].
+pub(crate) fn reconcile_payload(
+    id: &[u8],
+    created_at: i64,
+    recipients: &[String],
+) -> Result<serde_json::Value> {
+    Ok(serde_json::to_value(Payload {
+        id: hex::encode(id),
+        created_at,
+        recipients: recipients.to_vec(),
+    })?)
+}
+
+/// The outbox item that carries `payload`: no dedup key, no expiry and no
+/// attempt limit, as every item of this kind.
+pub(crate) fn reconcile_item(
+    channel_id: Option<Uuid>,
+    payload: &serde_json::Value,
+) -> NewOutboxItem<'_> {
+    NewOutboxItem {
+        channel_id,
+        kind: OUTBOX_KIND,
+        dedup_key: None,
+        payload,
+        max_attempts: MAX_ATTEMPTS,
+        run_after: std::time::Duration::ZERO,
+        expires_after: None,
+    }
+}
+
+/// Whether the worker can write a row for `pubkey_hex`: 64 hex digits that
+/// name a public key. An item that names anything else is refused whole.
+pub(crate) fn is_indexable(pubkey_hex: &str) -> bool {
+    pubkey_hex.len() == 64 && nostr::PublicKey::from_hex(pubkey_hex).is_ok()
 }
 
 fn distinct(recipients: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -463,89 +484,38 @@ pub(crate) async fn write_rows(
     mention: &Mention,
 ) -> Result<()> {
     require_user_scope(tx, pubkey_hex)?;
-    let community = tx.community();
-    upsert_rows(
-        tx.conn(),
-        community,
-        pubkey_hex,
-        &[IndexRow {
-            event_id: event_id.to_vec(),
-            created_at,
-            mention: mention.clone(),
-        }],
-    )
-    .await
-}
-
-/// One row to upsert into a user's index.
-pub(crate) struct IndexRow {
-    pub(crate) event_id: Vec<u8>,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) mention: Mention,
-}
-
-/// Upsert `rows` of one user, in one statement, on `conn`, a READ COMMITTED
-/// transaction. Rows of one call must name distinct events. Both the worker
-/// (in the user's own transaction, one row at a time) and the backfill
-/// ([`crate::user_mentions_backfill`], a page of one user's rows) write
-/// through this function, so they share one upsert key, one set of values and
-/// one erasure protocol.
-///
-/// For the recipient and for every author in `rows` the call takes the shared
-/// side of the identity-fence protocol before the fence is read. An erasure
-/// that installs a fence takes those locks exclusively, so it waits for this
-/// transaction, and its count then sees the rows this transaction writes.
-/// Held until commit. A row whose recipient or author is under a fence is not
-/// written.
-pub(crate) async fn upsert_rows(
-    conn: &mut sqlx::PgConnection,
-    community: CommunityId,
-    pubkey_hex: &str,
-    rows: &[IndexRow],
-) -> Result<()> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let mut identities = Vec::new();
-    let mut seen = BTreeSet::new();
-    let authors = rows.iter().map(|row| row.mention.author.as_str());
-    for hex in std::iter::once(pubkey_hex).chain(authors) {
-        if !seen.insert(hex) {
-            continue;
-        }
+    // The shared side of the identity-fence protocol, for both keys, before
+    // the fence is read: an erasure that installs a fence takes these locks
+    // exclusively, so it waits for this transaction, and its count then sees
+    // the row this transaction writes. Held until commit.
+    let mut identities = Vec::with_capacity(4);
+    for hex in [pubkey_hex, mention.author.as_str()] {
         let key = nostr::PublicKey::from_hex(hex)
             .map_err(|error| DbError::InvalidData(format!("fenced pubkey: {error}")))?;
         identities.push(FenceIdentity::user(key));
-        identities.push(FenceIdentity::agent(community, key));
+        identities.push(FenceIdentity::agent(tx.community(), key));
     }
-    crate::user_deletion_fences::lock_shared_on(conn, &identities).await?;
-    let ids: Vec<&[u8]> = rows.iter().map(|row| row.event_id.as_slice()).collect();
-    let times: Vec<DateTime<Utc>> = rows.iter().map(|row| row.created_at).collect();
-    let channels: Vec<Uuid> = rows.iter().map(|row| row.mention.channel_id).collect();
-    let kinds: Vec<i32> = rows.iter().map(|row| row.mention.kind).collect();
-    let authors: Vec<&str> = rows.iter().map(|row| row.mention.author.as_str()).collect();
+    crate::user_deletion_fences::lock_shared_on(tx.conn(), &identities).await?;
     sqlx::query(
         "INSERT INTO user_mentions \
          (community_id, pubkey_hex, event_id, event_created_at, channel_id, event_kind) \
-         SELECT $1, $2, r.event_id, r.created_at, r.channel_id, r.kind \
-         FROM unnest($3::bytea[], $4::timestamptz[], $5::uuid[], $6::int4[], $7::text[]) \
-              AS r(event_id, created_at, channel_id, kind, author) \
+         SELECT $1, $2, $3, $4, $5, $6 \
          WHERE NOT EXISTS ( \
              SELECT 1 FROM user_deletion_fences fence \
-             WHERE fence.pubkey = ANY(ARRAY[$2::text, r.author]) \
+             WHERE fence.pubkey = ANY($7) \
                AND (fence.scope_community_id IS NULL OR fence.scope_community_id = $1)) \
          ON CONFLICT (community_id, pubkey_hex, event_id) DO UPDATE SET \
          event_created_at = EXCLUDED.event_created_at, channel_id = EXCLUDED.channel_id, \
          event_kind = EXCLUDED.event_kind",
     )
-    .bind(community.as_uuid())
+    .bind(tx.community().as_uuid())
     .bind(pubkey_hex)
-    .bind(&ids)
-    .bind(&times)
-    .bind(&channels)
-    .bind(&kinds)
-    .bind(&authors)
-    .execute(conn)
+    .bind(event_id)
+    .bind(created_at)
+    .bind(mention.channel_id)
+    .bind(mention.kind)
+    .bind(vec![pubkey_hex.to_owned(), mention.author.clone()])
+    .execute(tx.conn())
     .await?;
     Ok(())
 }

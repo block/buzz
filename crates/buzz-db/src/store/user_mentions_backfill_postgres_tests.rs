@@ -1,18 +1,17 @@
-//! The `user_mentions.index.v1` backfill fills the per-user mentions index for
-//! mentions stored before activation, through the production store
+//! The `user_mentions.index.v1` backfill queues the per-user mentions index
+//! items for mentions stored before activation, through the production store
 //! (`register`, `start`, `claim`, `run_batch`, `validate_and_complete`) and
-//! next to the production worker.
+//! next to the production worker, which writes the rows.
 //!
 //! Every test runs on a database of its own, because the backfill reads every
 //! community's `event_mentions`. A database starts inactive, as a deployment
 //! does before a relay turns the index on.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use nostr::{EventBuilder, Keys, Kind, Timestamp};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{inactive_fixture, mention, now, Fixture};
@@ -20,12 +19,9 @@ use crate::backfill::{
     Audited, Backfill, BackfillRecord, BackfillState, BackfillStore, BatchOutcome, Claim, Control,
     Disposition, ExecutionLimits, OperatorRequest, RetryPolicy, ValidationOutcome,
 };
-use crate::user_deletion_fences::{self as fences, FenceIdentity};
-use crate::user_mentions::activate;
+use crate::user_mentions::{activate, OUTBOX_KIND};
 use crate::user_mentions_backfill::UserMentionsIndex;
 use crate::Scope;
-
-const BOUND: Duration = Duration::from_secs(20);
 
 fn limits() -> ExecutionLimits {
     ExecutionLimits {
@@ -139,12 +135,24 @@ impl Run {
             .expect("registered")
     }
 
-    /// Start, run to the bound and validate.
-    async fn complete(&self) -> Vec<u32> {
-        let claim = self.started().await;
-        let items = self.batches(&claim).await;
+    /// Validate until it completes. The rows are the worker's, so a first
+    /// validation may wait for it: it does, then the worker drains the queue
+    /// and the next one completes.
+    async fn settle(&self, f: &Fixture, claim: &Claim) {
+        if self.validate(claim).await == ValidationOutcome::Completed {
+            return;
+        }
+        drain_worker(f).await;
+        let claim = self.claim().await;
         assert_eq!(self.validate(&claim).await, ValidationOutcome::Completed);
         assert_eq!(self.row().await.state, BackfillState::Completed);
+    }
+
+    /// Start, run to the bound, let the worker drain and validate.
+    async fn complete(&self, f: &Fixture) -> Vec<u32> {
+        let claim = self.started().await;
+        let items = self.batches(&claim).await;
+        self.settle(f, &claim).await;
         items
     }
 }
@@ -219,33 +227,6 @@ async fn assert_index_matches_truth(f: &Fixture) {
     assert_eq!(index, truth);
 }
 
-/// Wait, for a bounded time, until some backend is blocked on backend `pid`.
-async fn wait_until_blocked_on(pool: &PgPool, pid: i32) {
-    let deadline = Instant::now() + BOUND;
-    while Instant::now() < deadline {
-        let blocked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity \
-             WHERE pid <> $1 AND $1 = ANY(pg_blocking_pids(pid))",
-        )
-        .bind(pid)
-        .fetch_one(pool)
-        .await
-        .expect("blocking pids");
-        if blocked > 0 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("no backend became blocked on backend {pid}");
-}
-
-async fn backend(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> i32 {
-    sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut **tx)
-        .await
-        .expect("pid")
-}
-
 /// Keys whose hex pubkey sorts after (`above`) or before `other`.
 fn keys_ordered(other: &Keys, above: bool) -> Keys {
     loop {
@@ -277,16 +258,17 @@ async fn a_start_before_activation_waits_and_one_after_it_runs() {
     assert_eq!(current.state, BackfillState::Pending);
     assert_eq!(current.attempts, 0, "waiting uses no retry attempt");
     assert_eq!(current.upper_bound, None, "no bound was captured");
+    assert!(f.outbox_items().await.is_empty());
 
     activate(&f.db.pool).await.expect("activate");
     let claim = run.started().await;
     assert_eq!(run.batches(&claim).await, vec![1]);
-    assert_eq!(run.validate(&claim).await, ValidationOutcome::Completed);
+    run.settle(&f, &claim).await;
     assert_eq!(rows_of(&f, &a).await.len(), 1);
 }
 
 /// The batch checks the marker itself, so a definition started from an older
-/// state cannot write before activation.
+/// state queues nothing before activation.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_batch_waits_when_the_marker_is_missing() {
@@ -311,17 +293,17 @@ async fn a_batch_waits_when_the_marker_is_missing() {
     assert!(waiting
         .last_error
         .is_some_and(|error| error.contains("not activated")));
-    assert_eq!(f.all_user_rows().await, 0);
+    assert!(f.outbox_items().await.is_empty());
 
     activate(&f.db.pool).await.expect("activate again");
     let claim = run.claim().await;
     assert_eq!(run.batches(&claim).await, vec![1]);
-    assert_eq!(run.validate(&claim).await, ValidationOutcome::Completed);
+    run.settle(&f, &claim).await;
     assert_index_matches_truth(&f).await;
 }
 
 /// Mentions stored before activation come from the backfill, those after it
-/// from the worker, and a mention both see ends up as one row.
+/// from the live path, and a mention both queue ends up as one row.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn mentions_before_and_after_activation_are_indexed_once() {
@@ -331,10 +313,9 @@ async fn mentions_before_and_after_activation_are_indexed_once() {
     let before_2 = by(&Keys::generate(), &[&a], now() - 20);
     f.write_message(&before_1, true).await;
     f.write_message(&before_2, true).await;
-    assert_eq!(
-        f.all_user_rows().await,
-        0,
-        "nothing indexes before activation"
+    assert!(
+        f.outbox_items().await.is_empty(),
+        "nothing is queued before activation"
     );
 
     activate(&f.db.pool).await.expect("activate");
@@ -343,19 +324,31 @@ async fn mentions_before_and_after_activation_are_indexed_once() {
     assert_eq!(
         f.outbox_items().await.len(),
         1,
-        "the worker's item is queued after activation"
+        "the live item is queued after activation"
     );
 
     let run = Run::new(&f).await;
-    let mut items = run.complete().await;
-    items.sort();
-    assert_eq!(items, vec![1, 3], "a batch covers one user's rows");
+    let claim = run.started().await;
+    assert_eq!(run.batches(&claim).await, vec![4], "four mention rows");
+    assert_eq!(f.all_user_rows().await, 0, "the batch writes no row");
+    let queued = f.outbox_items().await;
+    let mut sizes: Vec<usize> = queued.iter().map(|(_, who)| who.len()).collect();
+    sizes.sort();
+    assert_eq!(
+        sizes,
+        vec![1, 1, 1, 2],
+        "one live item, then one item per event with its recipients"
+    );
+    assert!(queued.iter().all(|(channel, _)| *channel == f.channel));
+
+    run.settle(&f, &claim).await;
     assert_eq!(
         rows_of(&f, &a).await,
         ids(&[&before_1, &before_2, &after]),
-        "the backfill also indexes a mention that is already queued"
+        "the event the live path also queued has one row"
     );
     assert_eq!(rows_of(&f, &b).await, ids(&[&before_1]));
+    assert_eq!(f.all_user_rows().await, 4);
     let (channel, kind): (Uuid, i32) = sqlx::query_as(
         "SELECT channel_id, event_kind FROM user_mentions \
          WHERE community_id = $1 AND event_id = $2 AND pubkey_hex = $3",
@@ -367,10 +360,6 @@ async fn mentions_before_and_after_activation_are_indexed_once() {
     .await
     .expect("row");
     assert_eq!((channel, kind), (f.channel, 9));
-
-    // The worker then applies the queued item: the same row, no second one.
-    drain_worker(&f).await;
-    assert_eq!(f.all_user_rows().await, 4);
     assert_index_matches_truth(&f).await;
     assert!(f.outbox_items().await.is_empty());
 
@@ -393,6 +382,8 @@ async fn a_worker_running_beside_the_backfill_agrees_with_it() {
     let lister = Keys::generate();
     f.replace_contact_list(&lister, &[&users[0]], now() - 50)
         .await;
+    // Enough rows for a second batch.
+    seed_mentions(&f, &users[0], &Keys::generate(), 600, "bulk").await;
 
     activate(&f.db.pool).await.expect("activate");
     // After activation: a replacement that removes a mention, and new writes.
@@ -416,21 +407,19 @@ async fn a_worker_running_beside_the_backfill_agrees_with_it() {
     };
     let items = run.batches(&claim).await;
     worker.await.expect("worker");
-    assert_eq!(items.len(), 4, "one batch for each user");
-    assert_eq!(run.validate(&claim).await, ValidationOutcome::Completed);
+    assert!(items.len() >= 2, "{items:?}");
+    run.settle(&f, &claim).await;
     drain_worker(&f).await;
     assert_index_matches_truth(&f).await;
     assert!(f.outbox_items().await.is_empty(), "every item was applied");
 }
 
-/// A removal that is in flight when the batch reads the event blocks the
-/// batch's share lock; once it commits, the batch sees the event as gone and
-/// writes nothing for it. Without the lock the batch would read the live event,
-/// the removal and its cleanup could finish, and the batch would then write a
-/// row for a removed event.
+/// An event removed after its item was queued, before the worker runs, gets no
+/// row: the worker reads the truth when it runs, so the backfill needs no lock
+/// on the event.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_removal_in_flight_is_seen_by_the_batch_that_waits_for_it() {
+async fn an_event_removed_after_its_item_was_queued_gets_no_row() {
     let f = inactive_fixture().await;
     let a = Keys::generate();
     let gone = by(&Keys::generate(), &[&a], now() - 20);
@@ -440,30 +429,16 @@ async fn a_removal_in_flight_is_seen_by_the_batch_that_waits_for_it() {
     activate(&f.db.pool).await.expect("activate");
     let run = Run::new(&f).await;
     let claim = run.started().await;
+    assert_eq!(run.batches(&claim).await, vec![2]);
 
-    let mut removal = f.db.pool.begin().await.expect("begin");
     sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
         .bind(f.community.as_uuid())
         .bind(gone.id.as_bytes().as_slice())
-        .execute(&mut *removal)
+        .execute(&f.db.pool)
         .await
-        .expect("soft delete, not yet committed");
-    let removal_backend = backend(&mut removal).await;
-
-    let batches = tokio::spawn({
-        let run = Run {
-            store: run.store.clone(),
-            definition: UserMentionsIndex::new().expect("definition"),
-        };
-        let claim = claim.clone();
-        async move { run.batches(&claim).await }
-    });
-    wait_until_blocked_on(&f.db.pool, removal_backend).await;
-    removal.commit().await.expect("commit the removal");
-    assert_eq!(batches.await.expect("batches"), vec![2]);
-
+        .expect("soft delete");
+    run.settle(&f, &claim).await;
     assert_eq!(rows_of(&f, &a).await, ids(&[&kept]));
-    assert_eq!(run.validate(&claim).await, ValidationOutcome::Completed);
 }
 
 /// Soft-deleted events and mentions a removal path deleted get no row, and
@@ -489,7 +464,7 @@ async fn deleted_and_removed_events_get_no_row() {
     f.replace_contact_list(&lister, &[&b], now()).await;
     activate(&f.db.pool).await.expect("activate");
 
-    Run::new(&f).await.complete().await;
+    Run::new(&f).await.complete(&f).await;
     assert_eq!(
         rows_of(&f, &a).await,
         ids(&[&live]),
@@ -499,7 +474,8 @@ async fn deleted_and_removed_events_get_no_row() {
 }
 
 /// A recipient or an author under an erasure fence gets no row, and the
-/// backfill completes: validation does not count what the fence refuses.
+/// backfill completes: validation does not count what the fence refuses. The
+/// worker, not the backfill, applies the fence.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn an_erased_user_gets_no_row() {
@@ -526,50 +502,122 @@ async fn an_erased_user_gets_no_row() {
     }
     activate(&f.db.pool).await.expect("activate");
 
-    Run::new(&f).await.complete().await;
+    Run::new(&f).await.complete(&f).await;
     assert_eq!(rows_of(&f, &erased).await.len(), 0);
     assert_eq!(rows_of(&f, &a).await, ids(&[&both, &plain]));
 }
 
-/// An erasure that installs its fence while a batch waits for the identity
-/// lock is honored: the batch takes the shared locks before it reads the fence,
-/// so it queues behind the installer and then sees the fence.
+/// A recipient the index cannot hold is left out of its item, so it does not
+/// make the worker refuse the item's other recipients, and validation does not
+/// count it.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_fence_installed_while_a_batch_waits_is_honored() {
+async fn a_recipient_that_is_not_a_key_does_not_spoil_the_item() {
+    let f = inactive_fixture().await;
+    let (a, author) = (Keys::generate(), Keys::generate());
+    let message = by(&author, &[&a], now());
+    f.write_message(&message, true).await;
+    sqlx::query(
+        "INSERT INTO event_mentions (community_id, pubkey_hex, event_id, event_created_at, \
+                                     channel_id, event_kind) \
+         SELECT community_id, $2, event_id, event_created_at, channel_id, event_kind \
+         FROM event_mentions WHERE community_id = $1 AND pubkey_hex = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind("not-a-key")
+    .bind(a.public_key().to_hex())
+    .execute(&f.db.pool)
+    .await
+    .expect("a malformed recipient");
+    activate(&f.db.pool).await.expect("activate");
+
+    let run = Run::new(&f).await;
+    assert_eq!(run.complete(&f).await, vec![2]);
+    assert_eq!(rows_of(&f, &a).await, ids(&[&message]));
+    assert_eq!(f.all_user_rows().await, 1);
+}
+
+/// A community that is being deleted defers the batch: nothing is queued, no
+/// attempt is used, and the backfill runs once the deletion is aborted.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_deleting_community_defers_the_batch() {
     let f = inactive_fixture().await;
     let (a, author) = (Keys::generate(), Keys::generate());
     f.write_message(&by(&author, &[&a], now()), true).await;
     activate(&f.db.pool).await.expect("activate");
     let run = Run::new(&f).await;
     let claim = run.started().await;
-
-    let mut erasure = f.db.pool.begin().await.expect("begin");
-    fences::lock_exclusive(&mut erasure, &[FenceIdentity::user(a.public_key())])
+    sqlx::query("UPDATE communities SET deletion_state = 'quiescing' WHERE id = $1")
+        .bind(f.community.as_uuid())
+        .execute(&f.db.pool)
         .await
-        .expect("exclusive identity lock");
-    sqlx::query("INSERT INTO user_deletion_fences (pubkey, request_id) VALUES ($1, $2)")
-        .bind(a.public_key().to_hex())
-        .bind(Uuid::new_v4())
-        .execute(&mut *erasure)
+        .expect("start deleting the community");
+
+    assert_eq!(
+        run.batch(&claim).await,
+        BatchOutcome::Failed(Disposition::RetryScheduled)
+    );
+    let waiting = run.row().await;
+    assert_eq!(waiting.attempts, 0, "a deferral uses no retry attempt");
+    assert_eq!(waiting.checkpoint, None);
+    assert!(f.outbox_items().await.is_empty());
+
+    sqlx::query("UPDATE communities SET deletion_state = 'active' WHERE id = $1")
+        .bind(f.community.as_uuid())
+        .execute(&f.db.pool)
         .await
-        .expect("fence, not yet committed");
-    let erasure_backend = backend(&mut erasure).await;
+        .expect("abort the deletion");
+    let claim = run.claim().await;
+    assert_eq!(run.batches(&claim).await, vec![1]);
+    run.settle(&f, &claim).await;
+    assert_index_matches_truth(&f).await;
+}
 
-    let batches = tokio::spawn({
-        let run = Run {
-            store: run.store.clone(),
-            definition: UserMentionsIndex::new().expect("definition"),
-        };
-        let claim = claim.clone();
-        async move { run.batches(&claim).await }
-    });
-    wait_until_blocked_on(&f.db.pool, erasure_backend).await;
-    erasure.commit().await.expect("commit the fence");
-    assert_eq!(batches.await.expect("batches"), vec![1]);
+/// The batch does not grow the worker's queue past a limit: it waits, using no
+/// attempt, until the worker has drained it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_full_queue_defers_the_batch_until_the_worker_drains_it() {
+    let f = inactive_fixture().await;
+    let (a, author) = (Keys::generate(), Keys::generate());
+    f.write_message(&by(&author, &[&a], now()), true).await;
+    activate(&f.db.pool).await.expect("activate");
+    let run = Run::new(&f).await;
+    let claim = run.started().await;
+    sqlx::query(
+        "INSERT INTO outbox (community_id, channel_id, id, kind, payload, state, attempts, \
+                             max_attempts, next_attempt_at, created_at) \
+         SELECT $1, $2, gen_random_uuid(), $3, '{}'::jsonb, 'pending', 0, 1, now(), now() \
+         FROM generate_series(1, 10000)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(Uuid::nil())
+    .bind(OUTBOX_KIND)
+    .execute(&f.db.pool)
+    .await
+    .expect("fill the queue");
 
-    assert_eq!(rows_of(&f, &a).await.len(), 0, "the fence won");
-    assert_eq!(run.validate(&claim).await, ValidationOutcome::Completed);
+    assert_eq!(
+        run.batch(&claim).await,
+        BatchOutcome::Failed(Disposition::RetryScheduled)
+    );
+    let waiting = run.row().await;
+    assert_eq!(waiting.attempts, 0, "waiting uses no retry attempt");
+    assert!(waiting
+        .last_error
+        .is_some_and(|error| error.contains("waiting for the index worker")));
+    assert_eq!(waiting.checkpoint, None);
+
+    sqlx::query("DELETE FROM outbox WHERE community_id = $1 AND kind = $2")
+        .bind(f.community.as_uuid())
+        .bind(OUTBOX_KIND)
+        .execute(&f.db.pool)
+        .await
+        .expect("drain the queue");
+    let claim = run.claim().await;
+    assert_eq!(run.batches(&claim).await, vec![1]);
+    run.settle(&f, &claim).await;
 }
 
 /// Seed `count` live mentions of `who` by one author, in bulk.
@@ -609,7 +657,7 @@ async fn seed_mentions(f: &Fixture, who: &Keys, author: &Keys, count: i32, label
 
 /// A worker that stops between batches, or a new one that takes the claim,
 /// continues after the checkpoint, inside a user's rows, and the whole run
-/// writes each row once.
+/// queues each row once.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_restart_resumes_from_the_checkpoint() {
@@ -631,14 +679,19 @@ async fn a_restart_resumes_from_the_checkpoint() {
     );
     let paused = run.row().await;
     assert!(paused.checkpoint.is_some());
-    assert_eq!(f.all_user_rows().await, 500);
+    assert_eq!(f.outbox_items().await.len(), 500);
 
     // The worker dies: its claim lapses and another process takes over.
     run.store.release(&claim).await.expect("release");
     let again = Run::new(&f).await;
     let claim = again.claim().await;
     assert_eq!(again.batches(&claim).await, vec![500, 100, 3]);
-    assert_eq!(again.validate(&claim).await, ValidationOutcome::Completed);
+    assert_eq!(
+        f.outbox_items().await.len(),
+        1103,
+        "each row was queued once"
+    );
+    again.settle(&f, &claim).await;
     assert_eq!(f.all_user_rows().await, 1103);
     assert_eq!(rows_of(&f, &first).await.len(), 1100);
     assert_eq!(again.row().await.items, 1103);
@@ -646,7 +699,8 @@ async fn a_restart_resumes_from_the_checkpoint() {
 }
 
 /// Validation waits while the worker still has items queued and a live mention
-/// is not indexed yet, and finishes once the worker catches up.
+/// is not indexed yet, and finishes once the worker catches up. The batch only
+/// queued the items, so this is the usual state right after the last batch.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn validation_waits_for_the_worker_that_has_not_caught_up() {
@@ -658,11 +712,6 @@ async fn validation_waits_for_the_worker_that_has_not_caught_up() {
     let run = Run::new(&f).await;
     let claim = run.started().await;
     run.batches(&claim).await;
-
-    // A mention stored after the bound was captured, at a key below it.
-    let late = keys_ordered(&a, false);
-    f.write_message(&by(&Keys::generate(), &[&late], now()), true)
-        .await;
     assert_eq!(
         run.validate(&claim).await,
         ValidationOutcome::Failed(Disposition::RetryScheduled)
@@ -693,6 +742,7 @@ async fn a_missing_row_with_nothing_queued_fails_validation() {
     let run = Run::new(&f).await;
     let claim = run.started().await;
     run.batches(&claim).await;
+    drain_worker(&f).await;
     sqlx::query("DELETE FROM user_mentions WHERE community_id = $1")
         .bind(f.community.as_uuid())
         .execute(&f.db.pool)
