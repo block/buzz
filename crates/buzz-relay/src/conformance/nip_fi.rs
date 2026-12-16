@@ -194,3 +194,14 @@ impl FiTracer for VecFiTracer {
         self.0.lock().expect("trace").push(step);
     }
 }
+
+#[cfg(any(test, feature = "nip-fi-conformance-breakpoint"))]
+mod breakpoint;
+
+#[cfg(any(test, feature = "nip-fi-conformance-breakpoint"))]
+pub use breakpoint::{
+    BreakpointFiTracer, SyntheticFault, MAX_BREAKPOINT_TRACE_STEPS, NIP_FI_BREAKPOINT_EXIT_CODE,
+};
+
+#[cfg(test)]
+mod tests;

@@ -774,6 +774,40 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         media_storage,
     );
     app_state.feature_flags = Arc::clone(&feature_flags);
+    #[cfg(feature = "nip-fi-conformance-breakpoint")]
+    if buzz_relay::process_env::opt_in(
+        std::env::var("BUZZ_NIP_FI_CONFORMANCE_BREAKPOINT")
+            .ok()
+            .as_deref(),
+    ) {
+        let synthetic_fault = match std::env::var("BUZZ_NIP_FI_CONFORMANCE_SYNTHETIC_FAULT") {
+            Ok(raw) if !raw.trim().is_empty() => Some(
+                buzz_relay::conformance::SyntheticFault::parse(&raw)
+                    .map_err(|e| anyhow::anyhow!(e))?,
+            ),
+            _ => None,
+        };
+        let (enabled_communities, grant_rows) = app_state
+            .db
+            .nip_fi_virtual_state_counts()
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("NIP-FI conformance breakpoint startup check failed: {e}")
+            })?;
+        if enabled_communities > 0 || grant_rows > 0 {
+            return Err(anyhow::anyhow!(
+                "NIP-FI conformance breakpoint requires a closed empty-allowlist start: found {enabled_communities} enabled community(ies) and {grant_rows} virtual grant row(s); missing prior history would misreport legitimate grants as model violations"
+            ));
+        }
+        app_state.fi_tracer = Arc::new(buzz_relay::conformance::BreakpointFiTracer::halting(
+            synthetic_fault,
+        ));
+        tracing::warn!(
+            exit_code = buzz_relay::conformance::NIP_FI_BREAKPOINT_EXIT_CODE,
+            synthetic_fault = ?synthetic_fault,
+            "NIP-FI conformance breakpoint armed: model invariant violations will halt the relay"
+        );
+    }
     // NIP-FI S4: construct deny map + command verifier from startup config,
     // before Arc::new so we can mutate app_state directly. The installer does
     // no JWKS I/O; the warm + refresh block below is the single key lifecycle

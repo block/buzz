@@ -23,6 +23,8 @@ use super::{
 mod fixtures;
 use fixtures::*;
 
+#[path = "nip_fi_nostr_breakpoint.rs"]
+mod breakpoint_postgres_tests;
 #[path = "nip_fi_nostr_compat.rs"]
 mod compat_postgres_tests;
 #[path = "nip_fi_nostr_live_audio.rs"]
@@ -52,7 +54,8 @@ enum Refusal {
 }
 
 struct Relay {
-    _process: RelayProcess,
+    process: RelayProcess,
+    health_port: u16,
     addr: String,
     http: reqwest::Client,
     operator: Keys,
@@ -63,7 +66,7 @@ impl Relay {
         Self::start_on(&std::env::var("REDIS_URL").expect("test Redis URL"), extra)
     }
 
-    fn start_on(redis_url: &str, extra: &[(&str, &str)]) -> Self {
+    fn spawn_process(redis_url: &str, extra: &[(&str, &str)]) -> (RelayProcess, String, u16, Keys) {
         let database_url = std::env::var("DATABASE_URL").expect("isolated test database");
         let health_port = reserve_closed_port();
         let health = health_port.to_string();
@@ -86,7 +89,12 @@ impl Relay {
             ("BUZZ_GIT_CONFORMANCE_PROBE", "false"),
         ];
         env.extend_from_slice(extra);
-        let mut process = RelayProcess::spawn(&env);
+        let process = RelayProcess::spawn(&env);
+        (process, addr, health_port, operator)
+    }
+
+    fn start_on(redis_url: &str, extra: &[(&str, &str)]) -> Self {
+        let (mut process, addr, health_port, operator) = Self::spawn_process(redis_url, extra);
         let readiness = wait_for_readiness(&mut process, health_port);
         if !readiness.starts_with("HTTP/1.1 200") {
             let output = match process.try_wait() {
@@ -100,7 +108,8 @@ impl Relay {
             );
         }
         Self {
-            _process: process,
+            process,
+            health_port,
             addr,
             operator,
             http: reqwest::Client::builder()
@@ -109,6 +118,19 @@ impl Relay {
                 .build()
                 .unwrap(),
         }
+    }
+
+    fn probe_readiness(&self) -> String {
+        use std::io::{Read as _, Write as _};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", self.health_port))
+            .expect("connect readiness listener");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+        stream
+            .write_all(b"GET /_readiness HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .expect("write readiness request");
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        response
     }
 
     async fn http_post(
@@ -123,7 +145,7 @@ impl Relay {
             .await
     }
 
-    async fn http_request(
+    async fn try_http_request(
         &self,
         method: Method,
         host: &str,
@@ -131,7 +153,7 @@ impl Relay {
         evidence: &[String],
         path: &str,
         body: Option<String>,
-    ) -> (StatusCode, String) {
+    ) -> Result<(StatusCode, String), reqwest::Error> {
         let proof = EventBuilder::new(Kind::HttpAuth, "").tags([
             tag(["u", &format!("http://{host}{path}")]),
             tag(["method", method.as_str()]),
@@ -155,8 +177,24 @@ impl Relay {
                 .header("content-type", "application/json")
                 .body(body);
         }
-        let response = request.send().await.expect("HTTP response");
-        (response.status(), response.text().await.unwrap())
+        let response = request.send().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        Ok((status, text))
+    }
+
+    async fn http_request(
+        &self,
+        method: Method,
+        host: &str,
+        keys: &Keys,
+        evidence: &[String],
+        path: &str,
+        body: Option<String>,
+    ) -> (StatusCode, String) {
+        self.try_http_request(method, host, keys, evidence, path, body)
+            .await
+            .expect("HTTP response")
     }
 
     async fn toggle(

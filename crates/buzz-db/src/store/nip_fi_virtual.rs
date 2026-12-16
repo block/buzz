@@ -160,6 +160,23 @@ impl Db {
         Ok(row)
     }
 
+    /// Count active communities with the virtual allowlist switch enabled and
+    /// rows in `nip_fi_virtual_grants`. Used by conformance-only breakpoint
+    /// startup to refuse an armed run against pre-existing history.
+    pub async fn nip_fi_virtual_state_counts(&self) -> Result<(i64, i64)> {
+        let mut conn = acquire_writer(&self.pool, WriterOperation::Authorization).await?;
+        // scope-lint: fleet: conformance startup verifies the whole database starts empty of virtual grants.
+        let (enabled, grants): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM communities
+                     WHERE nip_fi_allowlist_enabled AND archived_at IS NULL
+                       AND deleted_at IS NULL AND deletion_state = 'active'),
+                    (SELECT COUNT(*) FROM nip_fi_virtual_grants)",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok((enabled, grants))
+    }
+
     /// Snapshot of the active grants for the local socket close scan.
     pub async fn nip_fi_virtual_grants(&self) -> Result<Vec<(String, [u8; 32], i64)>> {
         let mut conn = acquire_writer(&self.pool, WriterOperation::Authorization).await?;

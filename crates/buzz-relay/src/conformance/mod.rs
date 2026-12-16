@@ -43,6 +43,10 @@ pub use buzz_conformance::{
 };
 
 pub(crate) mod nip_fi;
+#[cfg(any(test, feature = "nip-fi-conformance-breakpoint"))]
+pub use nip_fi::{
+    BreakpointFiTracer, SyntheticFault, MAX_BREAKPOINT_TRACE_STEPS, NIP_FI_BREAKPOINT_EXIT_CODE,
+};
 mod tracers;
 pub use tracers::{JsonlTracer, NoopTracer};
 
