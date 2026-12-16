@@ -625,6 +625,7 @@ mod tests {
     const STREAM: &str = "8b3e1c74-6d80-4e3f-9f20-4c9d0e5f6071";
     const LABELED: &str = "9c4f2d85-7e91-4f40-a031-5d0e1f607182";
     const QUIET: &str = "ad503e96-8fa2-4051-b142-6e1f20718293";
+    const CREATOR: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
     fn metadata(id: &str, tags: &[&[&str]]) -> Value {
         let mut all = vec![json!(["d", id]), json!(["name", format!("n-{id}")])];
@@ -643,6 +644,8 @@ mod tests {
                     &["t", "group"],
                     &["public"],
                     &["admin_adds"],
+                    // The relay writes the marker after `P`, as #10472 does.
+                    &["P", CREATOR],
                     &["t", "mentionable"],
                     &["handle", "reviewers"],
                     &["mentionable"],
@@ -652,6 +655,8 @@ mod tests {
                 ARCHIVED,
                 &[
                     &["t", "group"],
+                    // The relay writes the marker after `P`, as #10472 does.
+                    &["P", CREATOR],
                     &["t", "mentionable"],
                     &["archived", "true"],
                     &["handle", "retired"],
@@ -663,6 +668,8 @@ mod tests {
                 // A stream that claims the label and flag is still no group.
                 &[
                     &["t", "stream"],
+                    // The relay writes the marker after `P`, as #10472 does.
+                    &["P", CREATOR],
                     &["t", "mentionable"],
                     &["public"],
                     &["handle", "stream"],
@@ -946,7 +953,7 @@ mod tests {
         assert_eq!(output[0]["group_id"], GROUP);
         assert_eq!(output[0]["handle"], "reviewers");
         assert_eq!(output[0]["mentionable"], true);
-        // The relay's `["t", "mentionable"]` marker is not a label.
+        // The relay's `["t", "mentionable"]` marker follows `P`, so it is no label.
         assert_eq!(output[0]["labels"], json!([]));
         assert_eq!(output[1]["handle"], "quiet");
         assert_eq!(output[1]["mentionable"], false);
