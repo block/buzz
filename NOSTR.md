@@ -120,7 +120,7 @@ What each role can do:
 
 | Action | Guest | Writer | Member or bot | Admin / owner |
 |--------|-------|--------|---------------|---------------|
-| Read events, member list, channel metadata, search, canvas, git, huddles; receive push of channel content | Yes | No | Yes | Yes |
+| Read events, member list, channel metadata, search, canvas, git, huddles; receive push of channel content | Yes | No (it may count its own member-list entry, below) | Yes | Yes |
 | Leave | Yes | Yes | Yes | Yes |
 | Post chat messages, reply in threads, edit and delete own, react | No | Yes | Yes | Yes |
 | Artifacts, canvas, forum, pins, typing, workflow messages, huddles | No | No | Yes | Yes |
@@ -142,8 +142,9 @@ threads, react (kind:7), edit its own chat messages (kind:40003) and delete its
 own chat messages and reactions (kind:5 or 9005), and who can leave. What it
 wrote before it became a writer follows the same rule: it cannot edit or delete
 its forum posts or artifacts. It cannot read: nothing in a
-private channel is returned to it by REQ, `/query`, `/count`, search, thread
-windows, git, huddles or the membership snapshot, no channel content is pushed
+private channel is returned to it by REQ, `/query`, `/count` (except its own
+member-list entry, below), search, thread windows, git, huddles or the
+membership snapshot, no channel content is pushed
 to it, and no live channel event is delivered to it. Membership notices about its own
 membership (kind:44100 and 44101) are still delivered; they reveal only the
 channel id, type and actor. Anyone, a writer included, may count their own entry in the
