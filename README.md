@@ -182,7 +182,7 @@ For agents, set `BUZZ_PRIVATE_KEY` and use [`buzz-cli`](crates/buzz-cli) — JSO
 This repo ships an agent-agnostic skills marketplace at
 [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). It
 lists one plugin, [`plugins/buzz`](plugins/buzz), with skills for the `buzz`
-CLI, `buzz-dev-mcp`, local relay development, and YAML workflows.
+CLI, local relay development, and YAML workflows.
 
 1. **Generic `.agents` marketplace** — point your agent runtime at this
    repository's `.agents/plugins/marketplace.json` (or clone the repo and
@@ -192,10 +192,6 @@ CLI, `buzz-dev-mcp`, local relay development, and YAML workflows.
    `claude plugin install buzz@buzz`).
 3. **Codex** — `codex plugin marketplace add block/buzz`, then
    `codex plugin add buzz@buzz`.
-
-The plugin does not bundle an MCP server. To use `buzz-dev-mcp`, build it
-(`cargo build -p buzz-dev-mcp`) and register the binary in your MCP client; the
-`buzz-dev-mcp` skill has the details.
 
 ---
 
