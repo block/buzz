@@ -436,8 +436,10 @@ async fn backfill_continues_after_an_interrupted_worker() {
 async fn backfill_skips_a_gone_community_and_validation_names_its_rows() {
     let (pool, _scratch, store) = scratch("reaction_channel_gone").await;
     let definition = ReactionChannel::new().expect("definition");
-    let active = community(&pool, Uuid::new_v4()).await;
-    let gone = community(&pool, Uuid::new_v4()).await;
+    // The gone community sorts first, so a batch that stops at it instead of
+    // skipping it never reaches the active one.
+    let gone = community(&pool, community_id(1)).await;
+    let active = community(&pool, community_id(2)).await;
     seed_reactions(&pool, active, "target", "a", None, 2).await;
     seed_reactions(&pool, gone, "target", "a", None, 3).await;
     sqlx::query("UPDATE communities SET deleted_at = now() WHERE id = $1")
