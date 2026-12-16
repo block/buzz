@@ -11,7 +11,7 @@ description: >
 `buzz-dev-mcp` is Buzz's stdio MCP server for coding agents. It exposes a
 small, hardened tool surface: shell, file read/edit, image view, and a
 session todo list. It pairs with any MCP client (Claude Code, Codex,
-`buzz-agent`, Goose, Zed). See [VISION_AGENT.md](../../../../VISION_AGENT.md).
+`buzz-agent`, Goose, Zed). See [VISION_AGENT.md](https://github.com/block/buzz/blob/main/VISION_AGENT.md).
 
 ## Start it
 
@@ -24,9 +24,11 @@ export PATH="$PWD/target/debug:$PATH"
 ```
 
 Sprig (the all-in-one `buzz-acp` + `buzz-agent` + `buzz-dev-mcp` binary) also
-exposes the same MCP entrypoint. Register it in your MCP client with the binary's absolute path as the command and
-no args. This plugin does not bundle the server, because the binary is built
-from this repository.
+exposes the same MCP entrypoint when invoked via a `buzz-dev-mcp` symlink
+(`ln -s sprig buzz-dev-mcp`; invoking `sprig` directly exits with code 1).
+Register the standalone `buzz-dev-mcp` binary (or that symlink) by its absolute
+path as the command with no args. This plugin does not bundle the server,
+because the binary is built from this repository.
 
 Transport is **stdio only** (JSON-RPC 2.0). No HTTP or SSE.
 
@@ -43,8 +45,9 @@ MCP servers they appear as `buzz-dev-mcp__<tool>` (double underscore).
 | `view_image` | Load a path, `http(s)` URL, or `data:` URL as an MCP image block for multimodal models. |
 | `todo` | Persist a checklist across turns / compaction. Omit `todos` to read; pass the full `{text, done}` list to replace. |
 
-Internal hook tools (`list_incomplete_todos`, post-handoff) are for the agent
-runtime's `_Stop` lifecycle — do not call them from ordinary turns.
+Internal hook tools (`_Stop`, `_PostCompact`) are for the agent runtime's
+end-of-turn and post-compaction lifecycles — do not call them from ordinary
+turns.
 
 ## Shell contract
 
@@ -54,8 +57,10 @@ runtime's `_Stop` lifecycle — do not call them from ordinary turns.
   Use `300000+` for `cargo build`, test suites, or `git push` with hooks.
 - Output returned to the model is tail-truncated (~8 KB). Full output (first
   10 MB) is saved to an artifact file the tool result names.
-- Relative paths in file tools resolve under `workdir` (defaults to server
-  cwd) and must not escape it. Leading `~` is expanded.
+- Relative paths in file tools resolve against `workdir` (defaults to server
+  cwd) and leading `~` is expanded. There is no workspace containment
+  enforcement — resolved paths may land anywhere the server process can access
+  (consistent with `shell`'s trust posture).
 
 ## When to use which tool
 

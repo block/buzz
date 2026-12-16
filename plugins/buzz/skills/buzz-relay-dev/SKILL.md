@@ -12,8 +12,8 @@ This repository (`block/buzz`) holds the relay, NIP specs, shared Rust crates,
 and the `buzz` CLI. Desktop and mobile clients live in other repos — do not
 land client-only work here.
 
-Read [AGENTS.md](../../../../AGENTS.md) and [CONTRIBUTING.md](../../../../CONTRIBUTING.md)
-before non-trivial changes. For product direction, read [VISION.md](../../../../VISION.md)
+Read [AGENTS.md](https://github.com/block/buzz/blob/main/AGENTS.md) and [CONTRIBUTING.md](https://github.com/block/buzz/blob/main/CONTRIBUTING.md)
+before non-trivial changes. For product direction, read [VISION.md](https://github.com/block/buzz/blob/main/VISION.md)
 and the relevant `VISION_*.md` docs.
 
 ## Toolchain
@@ -58,7 +58,7 @@ curl -s http://localhost:3000/_liveness
 ## Schema and migrations
 
 Changes under `migrations/`, `schema/`, or schema-dependent `buzz-db` queries
-must follow [docs/database.md](../../../../docs/database.md): no new triggers,
+must follow [docs/database.md](https://github.com/block/buzz/blob/main/docs/database.md): no new triggers,
 functions, or foreign keys; no data backfills in migrations; update every
 schema location; keep migrations compatible with the currently deployed relay;
 never make a migration refuse a populated table.
@@ -83,12 +83,12 @@ bridge.
 
 | You changed | Run |
 |-------------|-----|
-| Formatting / docs / plugin manifests only | Validate JSON; skip full `just ci` if unchanged code — still run any manifest checks |
+| Formatting / docs / plugin manifests only (local iteration) | Validate JSON and run any manifest checks; still run `just ci` before opening a PR (row below) |
 | `buzz-cli` / MCP / agent crates | `cargo test -p <crate>` and relevant unit tests |
 | `buzz-relay`, `buzz-db`, `buzz-auth` | `just test` (Postgres + Redis) |
 | Anything destined for a PR | `just ci` |
 
-E2E suites live under `crates/buzz-test-client/tests/` — see [TESTING.md](../../../../TESTING.md).
+E2E suites live under `crates/buzz-test-client/tests/` — see [TESTING.md](https://github.com/block/buzz/blob/main/TESTING.md).
 
 ## Gotchas
 

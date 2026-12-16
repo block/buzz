@@ -39,7 +39,8 @@ steps:
     text: "Hello from workflow"'
 ```
 
-Writes return `{event_id, accepted, message, workflow_id}`.
+`create` returns `{event_id, accepted, message, workflow_id}`; `update`,
+`delete`, `trigger`, and `approve` return `{event_id, accepted, message}`.
 
 ## Inspect and update
 
@@ -70,22 +71,30 @@ buzz workflows approve --token <approval-token-uuid>
 buzz workflows approve --token <approval-token-uuid> --approved false --note "needs revision"
 ```
 
+Approval suspension/resumption is still pending in the executor (WF-08 in
+[VISION.md](https://github.com/block/buzz/blob/main/VISION.md)): today a run
+that reaches a `request_approval` step is marked Failed rather than waiting.
+
 `buzz workflows runs --workflow <uuid>` often returns `[]`: run history lives in
 the relay database, not as Nostr events. Empty does not mean the trigger failed.
 
-## Indexing lag
+## Trigger errors
 
-After `workflows create`, the relay indexes the definition asynchronously. A
-immediate `workflows trigger` can return 400 "workflow not found". Wait briefly
-and retry, or confirm with `workflows get` first.
+The relay upserts the workflow row synchronously before acknowledging
+`workflows create` / `update` with `accepted: true`, so an immediate
+`workflows trigger` works. If the workflow does not exist or you may not
+trigger it, the relay rejects with
+`invalid: workflow not found or not triggerable by you` — check the UUID and
+your channel membership/role with `workflows get` and `workflows list`.
 
 ## Pack validation
 
-Persona / pack YAML can be checked locally without a relay:
+Persona packs can be checked locally without a relay. Both commands take a
+pack directory, not a standalone YAML file:
 
 ```bash
-buzz pack validate <path>
-buzz pack inspect <path>
+buzz pack validate <pack-dir>
+buzz pack inspect <pack-dir>
 ```
 
 These print human-readable text, not JSON.
