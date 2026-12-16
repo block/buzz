@@ -602,7 +602,7 @@ fn principal<'a>(name: &str, principals: &[&'a Principal]) -> &'a Principal {
 #[tokio::test]
 #[ignore]
 async fn community_http_ban_matrix() {
-    let client = Client::builder()
+    let client = buzz_core::http::client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .expect("build HTTP client");
@@ -773,7 +773,7 @@ async fn community_http_ban_matrix() {
 #[tokio::test]
 #[ignore]
 async fn ban_is_scoped_to_host_resolved_community() {
-    let client = Client::builder()
+    let client = buzz_core::http::client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .expect("build HTTP client");
