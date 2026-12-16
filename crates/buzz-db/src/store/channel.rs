@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::error::{DbError, Result};
 use crate::{Db, Scope};
-use buzz_core::{CommunityId, StoredEvent};
+use buzz_core::{nip_fi::CommunityPolicy, CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 
 // Re-export the canonical enum definitions from buzz-core.
@@ -136,6 +136,10 @@ pub async fn create_channel(
         return Err(DbError::InvalidData("channel name is required".into()));
     }
 
+    // Channel ids stay UUIDv4, not `buzz_core::new_row_id()`: push leases
+    // accept only v4 `#h` values (`h_grammar` in nip11.rs, see
+    // docs/buzz-push.md), so a v7 channel id would stop its members' leases
+    // from renewing.
     let id = Uuid::new_v4();
 
     let mut tx = crate::begin_community_write_transaction(
@@ -245,6 +249,7 @@ pub async fn create_channel_with_id(
             admin_adds: false,
             members: &[],
         },
+        CommunityPolicy::default(),
     )
     .await?;
 
@@ -290,8 +295,8 @@ pub struct NewChannel<'a> {
     pub unlisted: bool,
     /// Let only owners and admins add people from the start.
     pub admin_adds: bool,
-    /// 32-byte pubkeys added as ordinary members invited by the creator. The
-    /// caller has authorized each addition.
+    /// 32-byte pubkeys added as ordinary members invited by the creator.
+    /// Event-based creation rechecks agent placement policy in the transaction.
     pub members: &'a [Vec<u8>],
 }
 
@@ -310,22 +315,21 @@ pub enum ChannelCreate {
 
 /// See [`Db::create_channel_with_event`].
 pub(crate) async fn create_channel_with_event(
-    pool: &PgPool,
-    push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
+    db: &Db,
     community_id: CommunityId,
     channel_id: Uuid,
     channel: NewChannel<'_>,
     event: &nostr::Event,
 ) -> Result<ChannelCreate> {
     let mut tx = crate::begin_community_event_write_transaction(
-        pool,
+        &db.pool,
         crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    tx.set_push_enqueue(push_enqueue);
+    tx.set_push_enqueue(db.push_enqueue.clone());
 
-    if !insert_channel_rows(&mut tx, channel_id, channel).await? {
+    if !insert_channel_rows(&mut tx, channel_id, channel, db.nip_fi_community_policy).await? {
         let resent = crate::event::live_event_exists(tx.conn(), community_id, event).await?;
         return Ok(ChannelCreate::Exists { resent });
     }
@@ -347,6 +351,7 @@ async fn insert_channel_rows(
     tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     channel: NewChannel<'_>,
+    nip_fi_policy: CommunityPolicy,
 ) -> Result<bool> {
     let NewChannel {
         name,
@@ -412,55 +417,71 @@ async fn insert_channel_rows(
     .map_err(|e| listed_name_taken(e, Some(name)))?
     .rows_affected();
 
-    let was_created = rows_affected > 0;
+    if rows_affected == 0 {
+        return Ok(false);
+    }
+    let refusals =
+        crate::channel_members::channel_invite_refusals(tx, members, created_by, nip_fi_policy)
+            .await?;
+    if let Some(reason) = members.iter().find_map(|member| refusals.get(member)) {
+        return Err(DbError::AccessDenied((*reason).into()));
+    }
+    insert_initial_channel_members(tx, channel_id, created_by, members).await?;
+    Ok(true)
+}
 
-    if was_created {
-        // Bootstrap the creator as owner.
+async fn insert_initial_channel_members(
+    tx: &mut crate::CommunityTx,
+    channel_id: Uuid,
+    created_by: &[u8],
+    members: &[Vec<u8>],
+) -> Result<()> {
+    let community_id = tx.community();
+
+    // Bootstrap the creator as owner.
+    sqlx::query(
+        r#"
+        INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
+        VALUES ($1, $2, $3, 'owner', $4)
+        ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
+            sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+            removed_at = NULL,
+            removed_by = NULL,
+            role = EXCLUDED.role
+        "#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(created_by)
+    .bind(created_by)
+    .execute(tx.conn())
+    .await?;
+
+    for member in members
+        .iter()
+        .filter(|member| member.as_slice() != created_by)
+    {
+        if member.len() != 32 {
+            return Err(DbError::InvalidData(format!(
+                "pubkey must be 32 bytes, got {}",
+                member.len()
+            )));
+        }
         sqlx::query(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-            VALUES ($1, $2, $3, 'owner', $4)
-            ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
-                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
-                removed_at = NULL,
-                removed_by = NULL,
-                role = EXCLUDED.role
+            VALUES ($1, $2, $3, 'member', $4)
+            ON CONFLICT (community_id, channel_id, pubkey) DO NOTHING
             "#,
         )
         .bind(community_id.as_uuid())
         .bind(channel_id)
-        .bind(created_by)
+        .bind(member)
         .bind(created_by)
         .execute(tx.conn())
         .await?;
-
-        for member in members
-            .iter()
-            .filter(|member| member.as_slice() != created_by)
-        {
-            if member.len() != 32 {
-                return Err(DbError::InvalidData(format!(
-                    "pubkey must be 32 bytes, got {}",
-                    member.len()
-                )));
-            }
-            sqlx::query(
-                r#"
-                INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-                VALUES ($1, $2, $3, 'member', $4)
-                ON CONFLICT (community_id, channel_id, pubkey) DO NOTHING
-                "#,
-            )
-            .bind(community_id.as_uuid())
-            .bind(channel_id)
-            .bind(member)
-            .bind(created_by)
-            .execute(tx.conn())
-            .await?;
-        }
     }
-
-    Ok(was_created)
+    Ok(())
 }
 
 /// The unique index (migration 0083) that keeps two channels the channel
@@ -489,8 +510,7 @@ pub(crate) const LISTED_CHANNEL_SQL: &str =
 const STARTER_CHANNEL_NAMES: [&str; 2] = ["general", "welcome-everyone"];
 
 /// The channel types that may turn `admin_adds` on. Other types admit people
-/// on paths that never read it: a DM grows by kind:41011, for one. A group
-/// always has it on.
+/// on paths that never read it: a DM grows by kind:41011, for one.
 const ADMIN_ADDS_CHANNEL_TYPES: [ChannelType; 3] =
     [ChannelType::Stream, ChannelType::Forum, ChannelType::Group];
 
@@ -1559,6 +1579,8 @@ async fn update_channel_on(
     // One static statement. A `None` field binds NULL and keeps the column
     // (`COALESCE`); no field can be set to NULL, except through the TTL flag,
     // which sets or clears the TTL and resets its deadline from now.
+    // Keep each audience's last loss separately: unlisting can take a channel
+    // out of broad reads before another edit takes it out of named reads.
     let ttl_set = updates.ttl_seconds.is_some();
     let ttl_seconds = updates.ttl_seconds.flatten();
     let q = sqlx::query(
@@ -1574,6 +1596,24 @@ async fn update_channel_on(
          ttl_deadline = CASE WHEN $8 THEN NOW() + $9::int * INTERVAL '1 second' \
                              ELSE ttl_deadline END, \
          labels = COALESCE($10::text[], labels), \
+         artifact_access_modified_at = CASE \
+             WHEN (COALESCE($3::channel_visibility, visibility) = 'open' \
+                   AND (visibility <> 'open' OR (unlisted AND NOT COALESCE($5, unlisted)))) \
+               OR ($8 AND $9::int IS NULL AND ttl_seconds IS NOT NULL) \
+             THEN clock_timestamp() ELSE artifact_access_modified_at END, \
+         artifact_listed_access_lost_at = CASE \
+             WHEN ttl_seconds IS NULL AND visibility = 'open' AND NOT unlisted \
+               AND (COALESCE($3::channel_visibility, visibility) <> 'open' \
+                    OR COALESCE($5, unlisted) OR ($8 AND $9::int IS NOT NULL)) \
+             THEN clock_timestamp() ELSE artifact_listed_access_lost_at END, \
+         artifact_open_access_lost_at = CASE \
+             WHEN ttl_seconds IS NULL AND visibility = 'open' \
+               AND (COALESCE($3::channel_visibility, visibility) <> 'open' \
+                    OR ($8 AND $9::int IS NOT NULL)) \
+             THEN clock_timestamp() ELSE artifact_open_access_lost_at END, \
+         artifact_member_access_lost_at = CASE \
+             WHEN ttl_seconds IS NULL AND $8 AND $9::int IS NOT NULL \
+             THEN clock_timestamp() ELSE artifact_member_access_lost_at END, \
          updated_at = NOW() \
          WHERE community_id = $11 AND id = $12 AND deleted_at IS NULL",
     )
@@ -1590,35 +1630,14 @@ async fn update_channel_on(
     .bind(community_id.as_uuid())
     .bind(channel_id);
 
-    // The current name is what a visibility or unlisted change that
+    // The locked name is what a visibility or unlisted change that
     // [`LISTED_NAME_INDEX`] refuses would have listed.
-    let (policy_changed, current_name) = if updates.visibility.is_some()
-        || updates.ttl_seconds.is_some()
-        || updates.unlisted.is_some()
-    {
-        sqlx::query_as::<_,(bool, String)>("SELECT (($3::text IS NOT NULL AND visibility::text IS DISTINCT FROM $3) OR ($4 AND ttl_seconds IS DISTINCT FROM $5::int) OR ($6::bool IS NOT NULL AND unlisted IS DISTINCT FROM $6)), name FROM channels WHERE community_id=$1 AND id=$2")
-            .bind(community_id.as_uuid()).bind(channel_id).bind(updates.visibility.as_deref())
-            .bind(updates.ttl_seconds.is_some()).bind(updates.ttl_seconds.flatten()).bind(updates.unlisted)
-            .fetch_one(tx.conn()).await
-            .map(|(changed, name)| (changed, Some(name)))?
-    } else {
-        (false, None)
-    };
     let result = q
         .execute(tx.conn())
         .await
-        .map_err(|e| listed_name_taken(e, updates.name.as_deref().or(current_name.as_deref())))?;
+        .map_err(|e| listed_name_taken(e, Some(updates.name.as_deref().unwrap_or(&w.name))))?;
     if result.rows_affected() == 0 {
         return Err(DbError::ChannelNotFound(channel_id));
-    }
-    if policy_changed {
-        sqlx::query(
-            "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() \
-             WHERE id=$1 AND deletion_state = 'active'",
-        )
-        .bind(community_id.as_uuid())
-        .execute(tx.conn())
-        .await?;
     }
     Ok(())
 }
@@ -2098,16 +2117,12 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
     }
     let channel_id = w.channel_id;
     let community_id = w.tx.community();
-    sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .execute(w.tx.conn())
-        .await?;
+    // Artifact sync reads `deleted_at` as a change time, like other sync stamps.
     sqlx::query(
-        "UPDATE communities SET artifact_policy_modified_at=clock_timestamp() \
-         WHERE id=$1 AND deletion_state = 'active'",
+        "UPDATE channels SET deleted_at = clock_timestamp() WHERE community_id = $1 AND id = $2",
     )
     .bind(community_id.as_uuid())
+    .bind(channel_id)
     .execute(w.tx.conn())
     .await?;
     Ok(())
@@ -2266,15 +2281,7 @@ impl Db {
         event: &nostr::Event,
     ) -> Result<ChannelCreate> {
         let (community_id, channel_id) = scope.channel_key()?;
-        create_channel_with_event(
-            &self.pool,
-            self.push_enqueue.clone(),
-            community_id,
-            channel_id,
-            channel,
-            event,
-        )
-        .await
+        create_channel_with_event(self, community_id, channel_id, channel, event).await
     }
 
     /// Stores the kind:9002 `event` for `channel_id`, applies `edit`, and
@@ -3571,7 +3578,8 @@ mod postgres_tests {
         assert!(insert_channel_rows(
             &mut first,
             channel_id,
-            new_channel(&creator_bytes, &members)
+            new_channel(&creator_bytes, &members),
+            CommunityPolicy::default(),
         )
         .await
         .expect("first create's rows"));
@@ -3593,8 +3601,7 @@ mod postgres_tests {
             );
             async move {
                 create_channel_with_event(
-                    &pool,
-                    None,
+                    &Db::from_pool(pool),
                     community,
                     channel_id,
                     new_channel(&creator_bytes, &members),
@@ -3670,11 +3677,14 @@ mod postgres_tests {
         )
         .await
         .expect("begin first create");
-        assert!(
-            insert_channel_rows(&mut first, Uuid::new_v4(), listed("race"))
-                .await
-                .expect("first create's rows")
-        );
+        assert!(insert_channel_rows(
+            &mut first,
+            Uuid::new_v4(),
+            listed("race"),
+            CommunityPolicy::default()
+        )
+        .await
+        .expect("first create's rows"));
 
         let second_id = Uuid::new_v4();
         let second = tokio::spawn({
@@ -3682,8 +3692,7 @@ mod postgres_tests {
             async move {
                 let pool = crate::test_support::named_pool("listed-name-race").await;
                 create_channel_with_event(
-                    &pool,
-                    None,
+                    &Db::from_pool(pool),
                     community,
                     second_id,
                     NewChannel {
@@ -3744,8 +3753,7 @@ mod postgres_tests {
             .expect("sign");
         let members = [random_pubkey()];
         create_channel_with_event(
-            &pool,
-            None,
+            &Db::from_pool(pool.clone()),
             community,
             channel_id,
             new_channel(&creator_bytes, &members),
@@ -3758,8 +3766,7 @@ mod postgres_tests {
             "the channel rolls back with its event"
         );
         let retry = create_channel_with_event(
-            &pool,
-            None,
+            &Db::from_pool(pool.clone()),
             community,
             channel_id,
             new_channel(&creator_bytes, &members),
@@ -3779,8 +3786,7 @@ mod postgres_tests {
         let creator_bytes = creator.public_key().to_bytes().to_vec();
         let channel_id = Uuid::new_v4();
         let first = create_channel_with_event(
-            &pool,
-            None,
+            &Db::from_pool(pool.clone()),
             community,
             channel_id,
             new_channel(&creator_bytes, &[]),
@@ -3794,8 +3800,7 @@ mod postgres_tests {
         let other_bytes = other.public_key().to_bytes().to_vec();
         let intruder = random_pubkey();
         let second = create_channel_with_event(
-            &pool,
-            None,
+            &Db::from_pool(pool.clone()),
             community,
             channel_id,
             new_channel(&other_bytes, std::slice::from_ref(&intruder)),

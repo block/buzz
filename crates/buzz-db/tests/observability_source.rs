@@ -395,11 +395,36 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
         .split_once("/// Fetch the full ban/timeout row")
         .expect("restriction state must precede full ban reads")
         .0;
-    assert!(restriction_state.contains("WriterOperation::Authorization"));
-    // The single aggregate row is read on the attributed writer connection,
-    // never directly on the pool.
-    assert!(restriction_state.contains("fetch_one(&mut *connection)"));
+    let (wrapper, query) = restriction_state
+        .split_once("pub(crate) async fn restriction_state_on(")
+        .expect("restriction state must reuse the connection-scoped query");
+    assert!(wrapper.contains("WriterOperation::Authorization"));
+    assert!(wrapper.contains("restriction_state_on(&mut connection, community, pubkey)"));
+    assert!(query.contains("connection: &mut sqlx::PgConnection"));
+    assert!(query.contains("fetch_one(connection)"));
     assert!(!restriction_state.contains("(pool)"));
+
+    let relay_members = include_str!("../src/store/relay_members.rs");
+    let grant_write = relay_members
+        .split_once("pub async fn set_relay_member_grant(")
+        .expect("relay members store must expose the grant write")
+        .1
+        .split_once("/// Ensures the configured owner pubkey")
+        .expect("grant writes must precede owner bootstrap")
+        .0;
+    let admission_lock = grant_write
+        .find("lock_admission(tx.conn(), community).await?")
+        .expect("grant write must hold the admission lock");
+    let restriction_check = grant_write
+        .find("restriction_state_on(tx.conn(), community, &actor_pubkey)")
+        .expect("grant write must reuse the restriction query on its transaction");
+    let grant_update = grant_write
+        .find("UPDATE relay_members SET grants")
+        .expect("grant write must update the grant list");
+    assert!(
+        admission_lock < restriction_check && restriction_check < grant_update,
+        "grant writes must check the restriction after taking the admission lock and before updating grants"
+    );
 
     let community_store = include_str!("../src/store/community.rs");
     let ensure_community = community_store
@@ -884,7 +909,7 @@ fn legacy_compatibility_metrics_remain_pinned_to_the_preexisting_event_write_ent
 ///
 /// A raw `&mut Transaction` or `&mut PgConnection` parameter is not a route:
 /// nothing about its type says the transaction was admitted.
-const GUARDED_TABLE_WRITE_MARKERS: [&str; 9] = [
+const GUARDED_TABLE_WRITE_MARKERS: [&str; 12] = [
     "INSERT INTO events",
     "UPDATE events",
     "DELETE FROM events",
@@ -894,6 +919,9 @@ const GUARDED_TABLE_WRITE_MARKERS: [&str; 9] = [
     "INSERT INTO event_mentions",
     "UPDATE event_mentions",
     "DELETE FROM event_mentions",
+    "INSERT INTO user_mentions",
+    "UPDATE user_mentions",
+    "DELETE FROM user_mentions",
 ];
 
 const COMMUNITY_CHOKEPOINT_MARKER: &str = "begin_community_event_write_transaction(";
@@ -919,7 +947,42 @@ const GUARDED_TX_ADAPTER_METHOD_PINS: [(&str, &str); 1] = [(
 fn production_contains_guarded_write(production_source: &str) -> bool {
     GUARDED_TABLE_WRITE_MARKERS
         .iter()
-        .any(|marker| production_source.contains(marker))
+        .any(|marker| contains_write_marker(production_source, marker))
+}
+
+/// Whether `source` holds `marker` as a whole table name: the next character
+/// is not part of an identifier, so `INSERT INTO user_mentions(` and
+/// `INSERT INTO user_mentions\n` match while `INSERT INTO
+/// user_mentions_activation` (another table) does not.
+fn contains_write_marker(source: &str, marker: &str) -> bool {
+    source.match_indices(marker).any(|(at, _)| {
+        !source[at + marker.len()..]
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_')
+    })
+}
+
+#[test]
+fn a_write_marker_matches_a_whole_table_name_only() {
+    let marker = "INSERT INTO user_mentions";
+    for write in [
+        "INSERT INTO user_mentions(community_id) VALUES ($1)",
+        "INSERT INTO user_mentions (community_id)",
+        "INSERT INTO user_mentions\n(community_id)",
+        "\"INSERT INTO user_mentions",
+        "INSERT INTO user_mentions_activation DEFAULT VALUES; INSERT INTO user_mentions(",
+    ] {
+        assert!(contains_write_marker(write, marker), "{write}");
+    }
+    for other in [
+        "INSERT INTO user_mentions_activation DEFAULT VALUES",
+        "INSERT INTO user_mentions_activation (singleton)",
+        "INSERT INTO user_mentions2 (a)",
+        "INSERT INTO events",
+    ] {
+        assert!(!contains_write_marker(other, marker), "{other}");
+    }
 }
 
 fn fn_signature_starts_here(trimmed_line: &str) -> bool {
@@ -1955,8 +2018,7 @@ fn production_event_writer_source_files() -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(crates_root).expect("read crates directory") {
         let crate_dir = entry.expect("read crates entry").path();
-        // The migration lint matches SQL keywords as text and never writes to
-        // a database: it has no SQLx dependency (`just sqlx-boundary-check`).
+        // The migration lint matches SQL keywords as text; it is not a writer.
         if crate_dir.ends_with("buzz-migration-lint") {
             continue;
         }
@@ -1965,6 +2027,10 @@ fn production_event_writer_source_files() -> Vec<std::path::PathBuf> {
             collect_production_rs_files(&src, &mut files);
         }
     }
+
+    // `bulk_seed.rs` emits offline PostgreSQL COPY/INSERT fixture SQL for
+    // loadgen bulk-seeding rather than executing SQLx queries in the relay.
+    files.retain(|path| !path.ends_with(Path::new("buzz-test-client/src/loadgen/bulk_seed.rs")));
 
     files
 }
@@ -2062,9 +2128,9 @@ fn event_insert_hook_inventory_carries_the_insert_timestamp() {
 // Exemptions match by function header, so a kind 39002 insert added inside one
 // of these functions would pass the policy; keep them single-purpose.
 const EVENT_INSERT_ROSTER_GUARD_EXCEPTIONS: [&str; 2] = [
-    // NIP-43 membership is kind 13534 with channel_id NULL.
+    // NIP-43 membership is kind 13534 with the home channel id.
     "pub(crate) async fn write_nip43_membership_snapshot(",
-    // Push leases are kind 30350 with channel_id NULL.
+    // Push leases are kind 30350 with the home channel id.
     "pub async fn accept_lease_event(",
 ];
 
@@ -2394,19 +2460,23 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
     );
 }
 
-// The two serving channel-NULL writers are exempt only while their INSERT
-// remains structurally channel-NULL (checked below).
+// The two serving home-row writers are exempt only while their INSERT
+// remains structurally home-only: the channel_id value is the literal home id
+// (the nil UUID), never a bind (checked below). Home rows skip the floor.
+const HOME_UUID_LITERAL: &str = "'00000000-0000-0000-0000-000000000000'::uuid";
 
 fn is_channel_null_event_writer(function: &str) -> bool {
     let header = function_header(function);
     let sql = normalized_sql(function).replace(' ', "");
     if header.starts_with("pub(crate) async fn write_nip43_membership_snapshot(") {
-        // Kind 13534: channel_id is the tenth value, a literal NULL.
-        return sql.contains("values($1,$2,$3,$4,$5,$6,$7,$8,$9,null,$10)");
+        // Kind 13534: channel_id is the tenth value, the literal home id.
+        return sql.contains(&format!(
+            "values($1,$2,$3,$4,$5,$6,$7,$8,$9,{HOME_UUID_LITERAL},$10)"
+        ));
     }
     if header.starts_with("pub async fn accept_lease_event(") {
-        // Kind 30350: channel_id is the literal NULL after received_at.
-        return sql.contains("now(),null,$8)");
+        // Kind 30350: channel_id is the literal home id after received_at.
+        return sql.contains(&format!("now(),{HOME_UUID_LITERAL},$8)"));
     }
     false
 }
@@ -3037,17 +3107,31 @@ async fn events_prefixed_table(tx: &mut CommunityTx) {
 }
 
 #[test]
-fn event_floor_policy_requires_nip43_channel_null_at_its_insert_position() {
-    let literal_null = r#"
+fn event_floor_policy_requires_nip43_home_id_at_its_insert_position() {
+    let literal_home = r#"
 pub(crate) async fn write_nip43_membership_snapshot(tx: &mut CommunityTx) {
-    sqlx::query("INSERT INTO events (community_id,id,pubkey,kind,content,tags,sig,created_at,received_at,channel_id,d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,$10)");
+    sqlx::query("INSERT INTO events (community_id,id,pubkey,kind,content,tags,sig,created_at,received_at,channel_id,d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'00000000-0000-0000-0000-000000000000'::uuid,$10)");
 }
 "#;
-    assert!(event_floor_policy_violations(literal_null).is_empty());
-    let unrelated_null_bind = literal_null.replace("$9,NULL,$10", "$9,$10,$11").replace(
-        "sqlx::query(",
-        "let unrelated = query.bind::<Option<Uuid>>(None); sqlx::query(",
+    assert!(event_floor_policy_violations(literal_home).is_empty());
+    let bound_channel = literal_home.replace(
+        "'00000000-0000-0000-0000-000000000000'::uuid,$10",
+        "$10,$11",
     );
+    assert_eq!(
+        event_floor_policy_violations(&bound_channel).len(),
+        1,
+        "a bound channel must not exempt a channel-bearing INSERT"
+    );
+    let unrelated_null_bind = literal_home
+        .replace(
+            "'00000000-0000-0000-0000-000000000000'::uuid,$10",
+            "$10,$11",
+        )
+        .replace(
+            "sqlx::query(",
+            "let unrelated = query.bind::<Option<Uuid>>(None); sqlx::query(",
+        );
     assert_eq!(
         event_floor_policy_violations(&unrelated_null_bind).len(),
         1,
@@ -4232,9 +4316,7 @@ fn every_production_single_table_guard_writer_preserves_its_invariants() {
             "set_community_icon",
             "set_community_nip_fi_policy",
             "set_community_require_relay_membership",
-            "soft_delete_on",
             "unarchive_community_owned_by",
-            "update_channel_on",
         ],
         vec![
             "complete_owner_preparation",
@@ -4285,7 +4367,7 @@ fn queues_search_outbox(function_source: &str) -> bool {
 /// kinds that are never searchable (or columns search never reads). A slice
 /// runs to the next function, so a module-level SQL constant counts toward the
 /// function above it.
-const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 12] = [
+const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 13] = [
     (
         "store/event.rs: pub async fn soft_delete_discovery_events(",
         "NIP-29 discovery kinds 39000-39002",
@@ -4317,6 +4399,10 @@ const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 12] = [
     ),
     (
         "store/reminder.rs: pub async fn claim_due_reminder_with_stamp(",
+        "reminder kind 30300 delivery stamp",
+    ),
+    (
+        "store/reminder.rs: pub async fn confirm_due_reminder(",
         "reminder kind 30300 delivery stamp",
     ),
     (

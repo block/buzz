@@ -45,13 +45,11 @@ export const infraTest = (binaryName, name) =>
 
 // The feature graphs the regular lanes test a package in, in order, where
 // that is not just its default graph: the Justfile's test-unit runs
-// buzz-push-gateway without and with its feature and buzz-feature-flags only
-// with LaunchDarkly. A test behind `#[cfg(feature = …)]` is listed only in its
-// graph, and one listed in several can compile differently in each
-// (`#[cfg(not(feature = …))]` arms).
+// buzz-push-gateway without and with its feature. A test behind
+// `#[cfg(feature = …)]` is listed only in its graph, and one listed in several
+// can compile differently in each (`#[cfg(not(feature = …))]` arms).
 export const rustFeatureGraphs = {
   "buzz-core": [{ features: [] }, { features: ["http-client"] }],
-  "buzz-feature-flags": [{ features: ["launchdarkly"] }],
   "buzz-workflow": [{ features: ["reqwest"] }],
   "buzz-push-gateway": [
     { features: [] },

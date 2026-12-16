@@ -6,6 +6,7 @@
 //! read is served to whoever can reach the relay, and act and operator routes
 //! answer 403.
 
+mod agent_tier;
 mod auth;
 mod backfills;
 mod direct;
@@ -69,6 +70,8 @@ pub fn router(state: Arc<crate::state::AppState>) -> Router {
         .route("/operators/{pubkey}", delete(delete_operator))
         .route("/migration-write-limit", get(migration::get))
         .route("/migration-write-limit", put(migration::put))
+        .route("/agents/{pubkey}/rate-tier", get(agent_tier::get))
+        .route("/agents/{pubkey}/rate-tier", put(agent_tier::put))
         .route("/backfills", get(backfills::list))
         .route("/backfills/{id}", get(backfills::detail))
         .route(
@@ -1568,7 +1571,7 @@ mod postgres_tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -2320,7 +2323,7 @@ mod postgres_tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -3178,7 +3181,7 @@ mod postgres_tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -3670,7 +3673,7 @@ mod postgres_tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -3746,7 +3749,7 @@ mod postgres_tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -3872,7 +3875,7 @@ mod postgres_tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -4339,7 +4342,7 @@ mod postgres_tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -4410,7 +4413,7 @@ mod postgres_tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -4478,7 +4481,7 @@ mod postgres_tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -4745,8 +4748,8 @@ mod postgres_tests {
         let report_id = {
             let row = sqlx::query(
                 r#"
-                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type)
-                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment')
+                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type, channel_id)
+                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid)
                 RETURNING id
                 "#,
             )
@@ -4844,8 +4847,8 @@ mod postgres_tests {
         let report_id = {
             let row = sqlx::query(
                 r#"
-                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type)
-                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment')
+                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type, channel_id)
+                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid)
                 RETURNING id
                 "#,
             )
@@ -4947,8 +4950,8 @@ mod postgres_tests {
         let report_id = {
             let row = sqlx::query(
                 r#"
-                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type)
-                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment')
+                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type, channel_id)
+                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid)
                 RETURNING id
                 "#,
             )
@@ -5044,8 +5047,8 @@ mod postgres_tests {
         let report_id = {
             let row = sqlx::query(
                 r#"
-                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type)
-                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment')
+                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type, channel_id)
+                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid)
                 RETURNING id
                 "#,
             )
@@ -5163,7 +5166,7 @@ mod postgres_tests {
             INSERT INTO moderation_reports (
                 community_id, report_event_id, reporter_pubkey, target_kind,
                 target_pubkey, report_type, status
-            ) VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', $5)
+            , channel_id) VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', $5, '00000000-0000-0000-0000-000000000000'::uuid)
             RETURNING id
             "#,
         )
@@ -6109,8 +6112,8 @@ mod postgres_tests {
         let report_id = {
             let row = sqlx::query(
                 r#"
-                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type)
-                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment')
+                INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type, channel_id)
+                VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid)
                 RETURNING id
                 "#,
             )
@@ -6281,7 +6284,7 @@ mod postgres_tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -6418,7 +6421,7 @@ mod postgres_tests {
             INSERT INTO moderation_reports (
                 community_id, report_event_id, reporter_pubkey, target_kind,
                 target_pubkey, report_type
-            ) VALUES ($1, $2, $3, 'pubkey', $4, 'harassment')
+            , channel_id) VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid)
             RETURNING id
             "#,
         )
@@ -8901,8 +8904,8 @@ mod postgres_tests {
         let report_id: uuid::Uuid = sqlx::query_scalar(
             r#"INSERT INTO moderation_reports
                (community_id, report_event_id, reporter_pubkey, target_kind,
-                target_pubkey, report_type)
-               VALUES ($1, $2, $3, 'pubkey', $4, 'harassment') RETURNING id"#,
+                target_pubkey, report_type, channel_id)
+               VALUES ($1, $2, $3, 'pubkey', $4, 'harassment', '00000000-0000-0000-0000-000000000000'::uuid) RETURNING id"#,
         )
         .bind(community_id)
         .bind(report_event_id_bytes.as_slice())
