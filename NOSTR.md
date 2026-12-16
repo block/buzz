@@ -477,12 +477,19 @@ of **grants**. Grants are independent of community and channel roles.
 - `maintainer` — identifies a community channel curator. Individual channel
   operations document when they consult this grant.
 
+A relay that supports grants lists `buzz-community-maintainers` in NIP-11
+`supported_extensions`.
+
 Owners and admins appoint them with **kind:9034**, `["p", <member>]` and
-`["grant", "maintainer", "true"|"false"]`. The target must already
+exactly one `["grant", "maintainer", "true"|"false"]` tag. The relay refuses
+a kind:9034 with no `grant` tag or more than one. The target must already
 be a member of the community. An owner may change the grants of admins and
 members; an admin only of members; nobody changes an owner's. The relay
 decides the sender's and the target's roles with both roster rows locked, so
-a demotion or removal racing the change either refuses it or waits for it. The kind:13534 roster
+a demotion or removal racing the change either refuses it or waits for it.
+Transferring community ownership demotes the outgoing owners to `member` and
+clears their grants; the new owner keeps theirs. A kind:9032 role change and
+owner rotation at relay startup change only the role. The kind:13534 roster
 lists each grant as `["grant", <pubkey>, <grant>]` after every `member` tag.
 A relay older than this feature that rebuilds the roster leaves the `grant`
 tags out until the next change. The relay records grant changes in its
