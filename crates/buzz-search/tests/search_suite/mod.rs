@@ -203,6 +203,14 @@ pub fn search_query(community: CommunityId, q: &str) -> SearchQuery {
 /// one aimed at the generation.
 pub async fn test_index(db: &buzz_db::Db) -> (SearchIndex, SearchIndex) {
     let base = opensearch_client(&new_prefix());
+    let index = recorded_index(db, &base).await;
+    (base, index)
+}
+
+/// Generation 1 at the newest mapping version, recorded in `db` as active
+/// and created through `base`, as the indexer leaves it on a fresh
+/// deployment. Returns a client aimed at it.
+pub async fn recorded_index(db: &buzz_db::Db, base: &SearchIndex) -> SearchIndex {
     let store = db.search_index_store();
     let generation = store
         .register_first(
@@ -225,7 +233,7 @@ pub async fn test_index(db: &buzz_db::Db) -> (SearchIndex, SearchIndex) {
         .mark_created(generation.generation)
         .await
         .expect("mark generation 1 created");
-    (base, index)
+    index
 }
 
 pub const TEST_DB_URL: &str = "postgres://buzz:buzz_dev@localhost:5432/buzz"; // sadscan:disable np.postgres.1 -- local test-only credentials

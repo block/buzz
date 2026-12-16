@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::{resweep_search_index, SEARCH_INDEX_RESWEEP_DELAY};
 use crate::postgres_tests::{
-    claimed_test_deletion, empty_storage_manifest, opensearch_client, test_opensearch_url,
+    claimed_test_deletion, empty_storage_manifest, test_opensearch_url, unrecorded_index,
 };
 use crate::{purge_search_index, run_loop, LoopMode, Services, RETRY_DELAY};
 
@@ -51,7 +51,7 @@ fn document(text: &str) -> SearchDocument {
 
 impl Fixture {
     async fn postgres_purged(prefix: &str, target_documents: u8) -> Self {
-        let index = opensearch_client(
+        let index = unrecorded_index(
             &test_opensearch_url(),
             &format!("buzz-test-{}-", Uuid::new_v4().simple()),
         );
@@ -126,8 +126,7 @@ impl Fixture {
         self.index.refresh().await.expect("refresh");
     }
 
-    /// Documents for `community` in the configured index itself, not through
-    /// the read alias, which may also cover a recorded generation.
+    /// Documents for `community` in the fixture's index itself.
     async fn count(&self, community: CommunityId) -> u64 {
         self.index
             .at_index(self.index.index_name())
@@ -271,8 +270,8 @@ async fn resweep_removes_documents_written_after_verification() {
         "a finished search purge does not show as running"
     );
 
-    // Timed-out indexer bulk requests land after verification: one in the
-    // configured index, one in a generation recorded by a later rebuild.
+    // Timed-out indexer bulk requests land after verification: one in an
+    // index nothing records, one in a generation recorded by a later rebuild.
     fixture
         .write(fixture.target, &[document("late resweep target")])
         .await;

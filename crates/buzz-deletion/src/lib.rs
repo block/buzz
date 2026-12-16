@@ -2400,6 +2400,23 @@ mod postgres_tests {
         .expect("OpenSearch test client")
     }
 
+    /// A client for the cluster at `url` aimed at an index named like a
+    /// message index under `prefix` that no generation records, as another
+    /// relay or an operator may have created. Nothing is created here.
+    pub(crate) fn unrecorded_index(url: &str, prefix: &str) -> SearchIndex {
+        let version = buzz_search::opensearch::MAPPING_VERSION as i32;
+        let index_name = format!("{prefix}messages-v{version}");
+        opensearch_client(url, prefix).at(&buzz_db::search_index::IndexGeneration {
+            generation: 1,
+            write_alias: format!("{index_name}-write"),
+            index_name,
+            mapping_version: version,
+            state: buzz_db::search_index::IndexState::Active,
+            created_age: None,
+            promoted_age: None,
+        })
+    }
+
     fn test_database_url() -> String {
         std::env::var("BUZZ_TEST_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
@@ -3961,7 +3978,7 @@ mod postgres_tests {
         );
 
         let prefix = format!("buzz-test-{}-", Uuid::new_v4().simple());
-        let index = opensearch_client(&opensearch_url, &prefix);
+        let index = unrecorded_index(&opensearch_url, &prefix);
         index.ensure().await.expect("ensure test index");
 
         let target = claim.request.community_id;
@@ -4226,15 +4243,14 @@ mod postgres_tests {
         );
 
         // Wire real OpenSearch index with 2 target docs and 1 bystander doc.
-        // The documents live in a recorded generation, as after a rebuild:
-        // the alias `{prefix}messages` points at it, not at the configured
-        // index, and preflight, purge and verification must all follow it.
-        // One more target doc sits in an index nothing recorded, created
-        // under the configured name as a relay from before generations
-        // would: the sweep of indexes named like message indexes purges it.
+        // The documents live in a recorded generation, and preflight, purge
+        // and verification must all follow it. One more target doc sits in
+        // an index nothing recorded, named like a message index: the sweep
+        // of indexes named like message indexes purges it.
         let prefix = format!("buzz-deletion-wiring-{}-", Uuid::new_v4().simple());
         let gate = ListingGate::start(opensearch_url).await;
         let configured = opensearch_client(&gate.url, &prefix);
+        let unrecorded = unrecorded_index(&gate.url, &prefix);
         let generation = buzz_db::search_index::register_first(
             db.pool(),
             configured.generation_names(1),
@@ -4261,7 +4277,7 @@ mod postgres_tests {
             content: text.to_string(),
         };
         let target_docs = [make_doc(1, "target one"), make_doc(2, "target two")];
-        configured
+        unrecorded
             .ensure()
             .await
             .expect("create the unrecorded index");
@@ -4270,13 +4286,13 @@ mod postgres_tests {
             .next_search_index_version()
             .await
             .expect("unrecorded version");
-        assert!(configured
+        assert!(unrecorded
             .write(target, &[make_doc(4, "target unrecorded")], &[], v0)
             .await
             .expect("write the unrecorded target doc")
             .failed
             .is_empty());
-        configured.refresh().await.expect("refresh unrecorded doc");
+        unrecorded.refresh().await.expect("refresh unrecorded doc");
         index.ensure().await.expect("ensure OpenSearch index");
         let v1 = services
             .store
@@ -4337,7 +4353,7 @@ mod postgres_tests {
                 assert_eq!(reloaded.stage, stage);
                 assert_eq!(
                     configured
-                        .at_index(configured.index_name())
+                        .at_index(unrecorded.index_name())
                         .count_community_documents(target)
                         .await
                         .expect("unrecorded target count while listing is refused"),
@@ -4363,7 +4379,7 @@ mod postgres_tests {
         // W2 & W3: verify target purged, bystander intact, and checkpoints record search details.
         assert_eq!(
             configured
-                .at_index(configured.index_name())
+                .at_index(unrecorded.index_name())
                 .count_community_documents(target)
                 .await
                 .expect("unrecorded target count after execute_stage"),
@@ -4409,7 +4425,7 @@ mod postgres_tests {
 
         s3_server.abort();
         index.delete().await.expect("cleanup test index");
-        configured.delete().await.expect("cleanup unrecorded index");
+        unrecorded.delete().await.expect("cleanup unrecorded index");
         drop_scratch_test_db(db, &scratch_name).await;
     }
 
