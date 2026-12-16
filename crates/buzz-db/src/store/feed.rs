@@ -89,6 +89,10 @@ fn kinds_param(kinds: &[u32]) -> Vec<i32> {
 /// ANY('{}')` matches nothing. The channel-less predicate spells out
 /// [`crate::channel_less_sql`]; a unit test pins it. Static text, so the scope
 /// lint reads it in full.
+///
+/// The floor is `>= COALESCE($5, '-infinity')`, not `$5 IS NULL OR ...`: a
+/// non-null comparison lets a generic plan prune and stop early on the sorted
+/// index, which the `OR` form blocks. The column is `NOT NULL`.
 const TAGGED_EVENTS_SQL: &str = "SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, \
          e.sig, e.received_at, e.channel_id \
      FROM events e \
@@ -98,7 +102,7 @@ const TAGGED_EVENTS_SQL: &str = "SELECT e.id, e.pubkey, e.created_at, e.kind, e.
          AND e.deleted_at IS NULL AND e.kind = ANY($3) \
          AND ((e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid) \
               OR e.channel_id = ANY($4)) \
-         AND ($5::timestamptz IS NULL OR m.event_created_at >= $5) \
+         AND m.event_created_at >= COALESCE($5::timestamptz, '-infinity'::timestamptz) \
      ORDER BY m.event_created_at DESC LIMIT $6";
 
 /// Recent events of [`ACTIVITY_KINDS`] across the accessible channels, with the
@@ -109,7 +113,7 @@ const ACTIVITY_SQL: &str = "SELECT id, pubkey, created_at, kind, tags, content, 
      WHERE community_id = $1 AND deleted_at IS NULL AND kind = ANY($2) \
          AND ((channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) \
               OR channel_id = ANY($3)) \
-         AND ($4::timestamptz IS NULL OR created_at >= $4) \
+         AND created_at >= COALESCE($4::timestamptz, '-infinity'::timestamptz) \
      ORDER BY created_at DESC LIMIT $5";
 
 /// Convert fetched rows into `Vec<StoredEvent>`, skipping any that fail conversion.
@@ -968,10 +972,115 @@ mod postgres_tests {
         assert_eq!(names(&rows), ["new_global"]);
     }
 
+    /// An empty accessible-channel list must return both encodings of "no channel" (NULL and the nil UUID),
+    /// never an event of a channel the caller cannot read, and apply the floor.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn empty_channel_list_reads_both_global_encodings_only() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let hidden = insert_test_channel(&pool, community).await;
+        let person = "05".repeat(32);
+        let person_bytes = hex::decode(&person).expect("hex pubkey");
+        let tag = || vec![Tag::parse(["p", person.as_str()]).unwrap()];
+        let now = chrono::Utc::now().timestamp() as u64;
+        let (old, new) = (now - 600, now - 60);
+        let floor = DateTime::from_timestamp((now - 300) as i64, 0).expect("floor");
+
+        for (name, channel, at) in [
+            ("old_null", None, old),
+            ("new_null", None, new),
+            ("old_nil", Some(Uuid::nil()), old),
+            ("new_nil", Some(Uuid::nil()), new),
+            ("new_hidden", Some(hidden), new),
+        ] {
+            store_feed_event_at(
+                &pool,
+                community,
+                KIND_STREAM_MESSAGE,
+                name,
+                channel,
+                tag(),
+                Some(at),
+            )
+            .await;
+        }
+        let contents = |rows: Vec<StoredEvent>| {
+            let mut contents: Vec<String> = rows.into_iter().map(|row| row.event.content).collect();
+            contents.sort_unstable();
+            contents
+        };
+
+        let rows = query_mentions(&pool, community, &person_bytes, &[], None, 50)
+            .await
+            .expect("mentions, no channels");
+        assert_eq!(
+            contents(rows),
+            ["new_nil", "new_null", "old_nil", "old_null"]
+        );
+        let rows = query_mentions(&pool, community, &person_bytes, &[], Some(floor), 50)
+            .await
+            .expect("mentions, no channels, floor");
+        assert_eq!(contents(rows), ["new_nil", "new_null"]);
+        let rows = query_mentions(&pool, community, &person_bytes, &[], None, 1)
+            .await
+            .expect("mentions, no channels, limit");
+        assert_eq!(rows.len(), 1);
+        // The channel-list statement agrees once the hidden channel is listed.
+        let rows = query_mentions(&pool, community, &person_bytes, &[hidden], Some(floor), 50)
+            .await
+            .expect("mentions with a channel");
+        assert_eq!(contents(rows), ["new_hidden", "new_nil", "new_null"]);
+    }
+
+    /// A NULL floor must read old rows through the `COALESCE` form, and a set
+    /// floor must exclude them, for both feeds that take one.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_null_floor_reads_old_rows_and_a_set_floor_drops_them() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let person = "06".repeat(32);
+        let person_bytes = hex::decode(&person).expect("hex pubkey");
+        let tag = vec![Tag::parse(["p", person.as_str()]).unwrap()];
+        let now = chrono::Utc::now().timestamp() as u64;
+        let floor = DateTime::from_timestamp((now - 300) as i64, 0).expect("floor");
+        for (name, at) in [("old", now - 600), ("new", now - 60)] {
+            store_feed_event_at(
+                &pool,
+                community,
+                KIND_STREAM_MESSAGE,
+                name,
+                None,
+                tag.clone(),
+                Some(at),
+            )
+            .await;
+        }
+        let activity = |floor| query_activity(&pool, community, &[], floor, 50);
+        assert_eq!(activity(None).await.expect("activity").len(), 2);
+        assert_eq!(activity(Some(floor)).await.expect("activity").len(), 1);
+        let mentions = |floor| query_mentions(&pool, community, &person_bytes, &[], floor, 50);
+        assert_eq!(mentions(None).await.expect("mentions").len(), 2);
+        assert_eq!(mentions(Some(floor)).await.expect("mentions").len(), 1);
+    }
+
     #[test]
     fn feed_statements_spell_the_channel_less_predicate() {
         assert!(TAGGED_EVENTS_SQL.contains(&crate::channel_less_sql("e.channel_id")));
         assert!(ACTIVITY_SQL.contains(&crate::channel_less_sql("channel_id")));
+    }
+
+    #[test]
+    fn floors_are_non_null_comparisons_so_partitions_prune_under_a_generic_plan() {
+        for sql in [TAGGED_EVENTS_SQL, ACTIVITY_SQL] {
+            assert!(
+                sql.contains("COALESCE($"),
+                "floor must be a COALESCE: {sql}"
+            );
+            assert!(!sql.contains("IS NULL OR m.event_created_at"));
+            assert!(!sql.contains("IS NULL OR created_at"));
+        }
     }
 
     // -- Hex encoding of pubkey -----------------------------------------------
