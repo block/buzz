@@ -4,10 +4,10 @@
 //! request signing and replay protection, but they do not run through event
 //! ingest, relay membership, channel scoping, storage, or fan-out.
 
-mod community_policy;
+pub(crate) mod community_policy;
 mod invites;
 mod members;
-mod membership_policy;
+pub(crate) mod membership_policy;
 mod nip_fi_allowlist;
 pub use community_policy::{community_nip_fi_policy_status, set_community_nip_fi_policy};
 pub use invites::mint_community_invite;
@@ -203,18 +203,43 @@ fn verify_registration_proof(
 }
 
 /// A signer whose request passed deployment operator authentication and authorization.
-pub(crate) struct AuthorizedOperator(nostr::PublicKey);
+pub(crate) struct AuthorizedOperator {
+    pubkey: nostr::PublicKey,
+    /// A service operator (kgoose), admitted only by
+    /// [`authorize_service_capable_request`]; never an explicit operator.
+    service: bool,
+}
 
 impl AuthorizedOperator {
     pub(crate) fn to_hex(&self) -> String {
-        self.0.to_hex()
+        self.pubkey.to_hex()
+    }
+
+    pub(crate) fn pubkey(&self) -> nostr::PublicKey {
+        self.pubkey
+    }
+
+    /// Whether the signer holds the service operator role.
+    pub(crate) fn is_service(&self) -> bool {
+        self.service
     }
 }
 
-/// Shared deployment-global operator auth prelude. The canonical management
-/// origin and replay namespace are configuration, never tenant registry state
-/// or an inbound proxy `Host` header.
-async fn authorize_operator_request(
+/// The 403 a service operator gets from a route outside its role.
+fn service_forbidden(slot: &AccessSlot) -> (StatusCode, Json<Value>) {
+    slot.finish(AuthResult::Denied(crate::access::AuthReason::NotOperator));
+    coded_api_error(
+        StatusCode::FORBIDDEN,
+        "service_operator_forbidden",
+        "actor not authorized: a service operator cannot make this request",
+    )
+}
+
+/// Shared deployment-global operator auth prelude: an explicit relay
+/// operator only. The canonical management origin and replay namespace are
+/// configuration, never tenant registry state or an inbound proxy `Host`
+/// header.
+pub(crate) async fn authorize_operator_request(
     state: &Arc<AppState>,
     slot: &AccessSlot,
     headers: &HeaderMap,
@@ -222,6 +247,36 @@ async fn authorize_operator_request(
     path: &str,
     raw_query: Option<&str>,
     body: Option<&[u8]>,
+) -> Result<AuthorizedOperator, (StatusCode, Json<Value>)> {
+    authorize_signer(state, slot, headers, method, path, raw_query, body, false).await
+}
+
+/// [`authorize_operator_request`] that also admits a service operator
+/// (kgoose), for the routes its role covers: reads, create-only
+/// provisioning, archive and unarchive, deletion intake, owner- or
+/// admin-mediated invites and member writes, and expected-owner transfer.
+pub(crate) async fn authorize_service_capable_request(
+    state: &Arc<AppState>,
+    slot: &AccessSlot,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    raw_query: Option<&str>,
+    body: Option<&[u8]>,
+) -> Result<AuthorizedOperator, (StatusCode, Json<Value>)> {
+    authorize_signer(state, slot, headers, method, path, raw_query, body, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authorize_signer(
+    state: &Arc<AppState>,
+    slot: &AccessSlot,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    raw_query: Option<&str>,
+    body: Option<&[u8]>,
+    admit_service: bool,
 ) -> Result<AuthorizedOperator, (StatusCode, Json<Value>)> {
     let origin = state
         .config
@@ -241,15 +296,27 @@ async fn authorize_operator_request(
     slot.attempt(AuthMethod::Nip98, Some(pubkey), true);
     check_operator_replay(state, event_id_bytes, slot).await?;
 
-    let authorized = super::admin::is_explicit_relay_operator(state, pubkey.to_bytes())
+    let roster_unavailable = |status: StatusCode, message: &str| {
+        slot.finish(AuthResult::Denied(
+            crate::access::AuthReason::RosterUnavailable,
+        ));
+        api_error(status, message)
+    };
+    let explicit = super::admin::is_explicit_relay_operator(state, pubkey.to_bytes())
         .await
-        .map_err(|error| {
-            slot.finish(AuthResult::Denied(
-                crate::access::AuthReason::RosterUnavailable,
-            ));
-            api_error(error.status, &error.message)
-        })?;
-    if !authorized {
+        .map_err(|error| roster_unavailable(error.status, &error.message))?;
+    let service = !explicit
+        && admit_service
+        && state
+            .db
+            .control_plane()
+            .is_service_operator(&pubkey.to_bytes())
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "service_operators lookup failed");
+                roster_unavailable(StatusCode::INTERNAL_SERVER_ERROR, "request failed")
+            })?;
+    if !explicit && !service {
         slot.finish(AuthResult::Denied(crate::access::AuthReason::NotOperator));
         return Err(api_error(
             StatusCode::FORBIDDEN,
@@ -257,7 +324,7 @@ async fn authorize_operator_request(
         ));
     }
     slot.finish(AuthResult::Success);
-    Ok(AuthorizedOperator(pubkey))
+    Ok(AuthorizedOperator { pubkey, service })
 }
 
 /// Authenticate a deployment-global operator listener using its configured
@@ -416,7 +483,7 @@ pub async fn provision_community(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let operator = authorize_operator_request(
+    let operator = authorize_service_capable_request(
         &state,
         &slot,
         &headers,
@@ -433,6 +500,20 @@ pub async fn provision_community(
             &format!("invalid provision-community JSON: {e}"),
         )
     })?;
+    // Legacy convergence can rotate an existing owner: an ownership change,
+    // never a service operator's, and a command's in mode 2.
+    if !request.create_only {
+        if operator.is_service() {
+            return Err(service_forbidden(&slot));
+        }
+        if request.initial_owner_pubkey.is_some() {
+            crate::api::commands::require_single(
+                &state,
+                crate::api::commands::Action::ProvisionOwnerRotation,
+            )
+            .await?;
+        }
+    }
 
     match crate::handlers::community_provisioning::provision_community(&state, &operator, request)
         .await
@@ -508,7 +589,8 @@ pub async fn archive_community(
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     const PATH: &str = "/operator/communities/archive";
-    authorize_operator_request(&state, &slot, &headers, "POST", PATH, None, Some(&body)).await?;
+    authorize_service_capable_request(&state, &slot, &headers, "POST", PATH, None, Some(&body))
+        .await?;
     let request: ArchiveCommunityRequest = serde_json::from_slice(&body).map_err(|e| {
         api_error(
             StatusCode::BAD_REQUEST,
@@ -575,7 +657,8 @@ pub async fn unarchive_community(
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     const PATH: &str = "/operator/communities/unarchive";
-    authorize_operator_request(&state, &slot, &headers, "POST", PATH, None, Some(&body)).await?;
+    authorize_service_capable_request(&state, &slot, &headers, "POST", PATH, None, Some(&body))
+        .await?;
     let request: ArchiveCommunityRequest = serde_json::from_slice(&body).map_err(|e| {
         api_error(
             StatusCode::BAD_REQUEST,
@@ -663,7 +746,7 @@ pub async fn delete_community(
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     const PATH: &str = "/operator/communities/delete";
     let operator =
-        authorize_operator_request(&state, &slot, &headers, "POST", PATH, None, Some(&body))
+        authorize_service_capable_request(&state, &slot, &headers, "POST", PATH, None, Some(&body))
             .await?;
     let request: DeleteCommunityRequest = serde_json::from_slice(&body).map_err(|e| {
         coded_api_error(
@@ -776,7 +859,7 @@ pub async fn list_joined_communities(
     RawQuery(raw_query): RawQuery,
     Query(query): Query<JoinedCommunitiesQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authorize_operator_request(
+    authorize_service_capable_request(
         &state,
         &slot,
         &headers,
@@ -813,7 +896,7 @@ pub async fn list_owned_communities(
     RawQuery(raw_query): RawQuery,
     Query(query): Query<ListCommunitiesQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authorize_operator_request(
+    authorize_service_capable_request(
         &state,
         &slot,
         &headers,
@@ -869,7 +952,7 @@ pub async fn transfer_community(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authorize_operator_request(
+    let operator = authorize_service_capable_request(
         &state,
         &slot,
         &headers,
@@ -879,127 +962,160 @@ pub async fn transfer_community(
         Some(&body),
     )
     .await?;
-
-    let request: TransferCommunityRequest = serde_json::from_slice(&body).map_err(|e| {
-        api_error(
-            StatusCode::BAD_REQUEST,
-            &format!("invalid transfer-community JSON: {e}"),
+    // A service operator's expected-owner transfer is its one solo
+    // exception; an ordinary operator's needs a command in mode 2.
+    if !operator.is_service() {
+        crate::api::commands::require_single(
+            &state,
+            crate::api::commands::Action::CommunityTransfer,
         )
-    })?;
-
-    let community_uuid = Uuid::parse_str(&request.community_id).map_err(|e| {
-        api_error(
-            StatusCode::BAD_REQUEST,
-            &format!("invalid community_id: {e}"),
-        )
-    })?;
-
-    let new_owner_pubkey = validate_pubkey_hex(&request.new_owner_pubkey).ok_or_else(|| {
-        api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid new_owner_pubkey: expected 64-char hex pubkey",
-        )
-    })?;
-
-    let expected_owner_pubkey =
-        validate_pubkey_hex(&request.expected_owner_pubkey).ok_or_else(|| {
-            api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid expected_owner_pubkey: expected 64-char hex pubkey",
-            )
-        })?;
-
-    let community = CommunityId::from_uuid(community_uuid);
-
+        .await?;
+    }
+    let request = TransferIntent::parse(&body)?;
     let write = state
         .db
         .transfer_ownership(
-            Scope::Home(community),
-            &new_owner_pubkey,
-            &expected_owner_pubkey,
+            Scope::Home(request.community),
+            &request.new_owner_pubkey,
+            &request.expected_owner_pubkey,
             &state.relay_keypair,
         )
         .await
         .map_err(|e| internal_error(&format!("transfer ownership: {e}")))?;
+    deliver_membership_list(&state, request.community, write.snapshot).await;
+    Ok(Json(request.response(write.outcome)?))
+}
 
-    // The transfer committed the NIP-43 membership list with it; deliver it
-    // to live subscribers. A delivery failure must not turn a success into an
-    // HTTP error, and the next fetch is already correct.
-    if write.snapshot.is_some() {
-        match state
-            .db
-            .lookup_community_host(Scope::Fleet, community)
-            .await
-        {
-            Ok(Some(host)) => {
-                let tenant = TenantContext::resolved(community, host);
-                crate::handlers::side_effects::fan_out_nip43_membership_list(
-                    &tenant,
-                    &state,
-                    write.snapshot,
+/// A parsed `POST /operator/communities/transfer` body, also the
+/// `community_transfer` command intent.
+pub(crate) struct TransferIntent {
+    pub(crate) community: CommunityId,
+    community_id: String,
+    pub(crate) new_owner_pubkey: String,
+    pub(crate) expected_owner_pubkey: String,
+}
+
+impl TransferIntent {
+    pub(crate) fn parse(body: &[u8]) -> Result<Self, (StatusCode, Json<Value>)> {
+        let request: TransferCommunityRequest = serde_json::from_slice(body).map_err(|e| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid transfer-community JSON: {e}"),
+            )
+        })?;
+        let community_uuid = Uuid::parse_str(&request.community_id).map_err(|e| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid community_id: {e}"),
+            )
+        })?;
+        let new_owner_pubkey = validate_pubkey_hex(&request.new_owner_pubkey).ok_or_else(|| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid new_owner_pubkey: expected 64-char hex pubkey",
+            )
+        })?;
+        let expected_owner_pubkey = validate_pubkey_hex(&request.expected_owner_pubkey)
+            .ok_or_else(|| {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid expected_owner_pubkey: expected 64-char hex pubkey",
                 )
-                .await;
-            }
-            Ok(None) => {}
-            Err(error) => tracing::warn!(
-                community = %community,
-                error = %error,
-                "ownership transferred but the community host lookup for list delivery failed"
-            ),
-        }
+            })?;
+        Ok(Self {
+            community: CommunityId::from_uuid(community_uuid),
+            community_id: request.community_id,
+            new_owner_pubkey,
+            expected_owner_pubkey,
+        })
     }
 
-    let (status, previous_owner) = match write.outcome {
-        buzz_db::relay_members::TransferResult::Transferred { previous_owner } => {
-            ("transferred", previous_owner)
-        }
-        buzz_db::relay_members::TransferResult::AlreadyOwner => ("already_owner", None),
-        buzz_db::relay_members::TransferResult::NoOwner => {
-            return Err(api_error(
-                StatusCode::NOT_FOUND,
-                "community has no owner to transfer from",
-            ));
-        }
-        buzz_db::relay_members::TransferResult::OwnerConflict => {
-            return Err(api_error(
-                StatusCode::CONFLICT,
-                "owner_conflict: the current owner no longer matches expected_owner_pubkey",
-            ));
-        }
-        buzz_db::relay_members::TransferResult::LifecycleConflict => {
-            return Err(api_error(
-                StatusCode::CONFLICT,
-                "community must be active to transfer ownership",
-            ));
-        }
-        buzz_db::relay_members::TransferResult::DeletionPending => {
-            return Err(coded_api_error(
-                StatusCode::CONFLICT,
-                "deletion_lifecycle_conflict",
-                "community deletion is pending",
-            ));
-        }
-        buzz_db::relay_members::TransferResult::LimitReached => {
-            return Err(coded_api_error(
-                StatusCode::CONFLICT,
-                "limit_reached",
-                "limit_reached: transferee has reached the community limit",
-            ));
-        }
-    };
-
-    let response = TransferCommunityResponse {
-        community_id: request.community_id,
-        new_owner_pubkey,
-        status,
-        previous_owner,
-    };
-
-    Ok(Json(serde_json::to_value(response).map_err(|e| {
-        tracing::error!("failed to serialize transfer-community response: {e}");
-        internal_error("operator transfer response serialization failed")
-    })?))
+    /// The route's answer for `outcome`: the response body, or its refusal.
+    pub(crate) fn response(
+        &self,
+        outcome: buzz_db::relay_members::TransferResult,
+    ) -> Result<Value, (StatusCode, Json<Value>)> {
+        let (status, previous_owner) = match outcome {
+            buzz_db::relay_members::TransferResult::Transferred { previous_owner } => {
+                ("transferred", previous_owner)
+            }
+            buzz_db::relay_members::TransferResult::AlreadyOwner => ("already_owner", None),
+            buzz_db::relay_members::TransferResult::NoOwner => {
+                return Err(api_error(
+                    StatusCode::NOT_FOUND,
+                    "community has no owner to transfer from",
+                ));
+            }
+            buzz_db::relay_members::TransferResult::OwnerConflict => {
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    "owner_conflict: the current owner no longer matches expected_owner_pubkey",
+                ));
+            }
+            buzz_db::relay_members::TransferResult::LifecycleConflict => {
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    "community must be active to transfer ownership",
+                ));
+            }
+            buzz_db::relay_members::TransferResult::DeletionPending => {
+                return Err(coded_api_error(
+                    StatusCode::CONFLICT,
+                    "deletion_lifecycle_conflict",
+                    "community deletion is pending",
+                ));
+            }
+            buzz_db::relay_members::TransferResult::LimitReached => {
+                return Err(coded_api_error(
+                    StatusCode::CONFLICT,
+                    "limit_reached",
+                    "limit_reached: transferee has reached the community limit",
+                ));
+            }
+        };
+        serde_json::to_value(TransferCommunityResponse {
+            community_id: self.community_id.clone(),
+            new_owner_pubkey: self.new_owner_pubkey.clone(),
+            status,
+            previous_owner,
+        })
+        .map_err(|e| {
+            tracing::error!("failed to serialize transfer-community response: {e}");
+            internal_error("operator transfer response serialization failed")
+        })
+    }
 }
+
+/// Deliver a committed NIP-43 membership list to live subscribers. A
+/// delivery failure must not turn a success into an HTTP error, and the next
+/// fetch is already correct.
+pub(crate) async fn deliver_membership_list(
+    state: &Arc<AppState>,
+    community: CommunityId,
+    snapshot: Option<buzz_core::StoredEvent>,
+) {
+    if snapshot.is_none() {
+        return;
+    }
+    match state
+        .db
+        .lookup_community_host(Scope::Fleet, community)
+        .await
+    {
+        Ok(Some(host)) => {
+            let tenant = TenantContext::resolved(community, host);
+            crate::handlers::side_effects::fan_out_nip43_membership_list(&tenant, state, snapshot)
+                .await;
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(
+            community = %community,
+            error = %error,
+            "ownership transferred but the community host lookup for list delivery failed"
+        ),
+    }
+}
+
 /// Check whether a community host is available, returning the relay-canonical
 /// normalized authority used by create.
 pub async fn community_availability(
@@ -1009,7 +1125,7 @@ pub async fn community_availability(
     RawQuery(raw_query): RawQuery,
     Query(query): Query<CommunityAvailabilityQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authorize_operator_request(
+    authorize_service_capable_request(
         &state,
         &slot,
         &headers,
@@ -1071,7 +1187,7 @@ pub async fn community_nip_fi_binding(
     RawQuery(raw_query): RawQuery,
     Query(query): Query<CommunityNipFiBindingQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    authorize_operator_request(
+    authorize_service_capable_request(
         &state,
         &slot,
         &headers,

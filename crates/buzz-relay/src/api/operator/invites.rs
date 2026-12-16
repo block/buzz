@@ -51,7 +51,7 @@ pub async fn mint_community_invite(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, Error> {
-    authorize_operator_request(&state, &slot, &headers, "POST", PATH, None, Some(&body))
+    authorize_service_capable_request(&state, &slot, &headers, "POST", PATH, None, Some(&body))
         .await
         .map_err(|error| match error.0 {
             StatusCode::FORBIDDEN => with_code(error, "not_operator"),

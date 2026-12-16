@@ -75,7 +75,54 @@ pub async fn set_community_membership_policy(
         Some(&body_bytes),
     )
     .await?;
-    let request: Request = serde_json::from_slice(&body_bytes).map_err(|_| invalid())?;
+    crate::api::commands::require_single(&state, crate::api::commands::Action::MembershipPolicy)
+        .await?;
+    let request = prepare(&state, &body_bytes)?;
+    let outcome = state
+        .db
+        .set_community_require_relay_membership(
+            Scope::Home(CommunityId::from_uuid(request.community_id)),
+            &request.expected_host,
+            request.require_relay_membership,
+        )
+        .await
+        .map_err(unavailable)?;
+    let (receipt, changed) = applied(&state, &request, outcome)?;
+    after_commit(&state, &receipt, changed).await?;
+    Ok(Json(receipt))
+}
+
+/// The `membership_policy` command: the route's body as `intent`, applied
+/// on `tx`. Its effects run in [`after_commit`].
+pub(crate) async fn execute_command(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    intent: &Value,
+) -> Result<Value, Error> {
+    let body = serde_json::to_vec(intent).map_err(|_| invalid())?;
+    let request = prepare(state, &body)?;
+    let outcome = state
+        .db
+        .set_community_require_relay_membership_in_transaction(
+            tx,
+            Scope::Home(CommunityId::from_uuid(request.community_id)),
+            &request.expected_host,
+            request.require_relay_membership,
+        )
+        .await
+        .map_err(unavailable)?;
+    applied(state, &request, outcome).map(|(receipt, _)| receipt)
+}
+
+/// The `membership_policy` command's community, from its intent.
+pub(crate) fn command_target(intent: &Value) -> Option<Uuid> {
+    serde_json::from_value::<Request>(intent.clone())
+        .ok()
+        .map(|request| request.community_id)
+}
+
+fn prepare(state: &AppState, body: &[u8]) -> Result<Request, Error> {
+    let request: Request = serde_json::from_slice(body).map_err(|_| invalid())?;
     let host = normalize_candidate_host(&request.expected_host).map_err(|_| invalid())?;
     if request.community_id.is_nil() || host != request.expected_host {
         return Err(invalid());
@@ -87,40 +134,60 @@ pub async fn set_community_membership_policy(
             "members-only communities need a stable relay key",
         ));
     }
-    let community = CommunityId::from_uuid(request.community_id);
-    match state
-        .db
-        .set_community_require_relay_membership(
-            Scope::Home(community),
-            &host,
-            request.require_relay_membership,
-        )
-        .await
-        .map_err(unavailable)?
-    {
-        MembershipPolicyOutcome::Applied { previous, policy } => {
-            if previous != policy.require_relay_membership {
-                state.invalidate_community_host(&TenantContext::resolved(community, &host));
-            }
-            // Unconditional when closed, so a retry after a failed sweep converges.
-            if policy.require_relay_membership {
-                state
-                    .disconnect_non_members(community)
-                    .await
-                    .map_err(unavailable)?;
-            }
-            Ok(body(
-                &state,
+    Ok(request)
+}
+
+/// The receipt for `outcome` and whether the stored value changed.
+fn applied(
+    state: &AppState,
+    request: &Request,
+    outcome: MembershipPolicyOutcome,
+) -> Result<(Value, bool), Error> {
+    match outcome {
+        MembershipPolicyOutcome::Applied { previous, policy } => Ok((
+            body(
+                state,
                 request.community_id,
-                &host,
+                &request.expected_host,
                 policy.require_relay_membership,
-            ))
-        }
+            )
+            .0,
+            previous != policy.require_relay_membership,
+        )),
         MembershipPolicyOutcome::Refused("community_not_found") => Err(not_found()),
         MembershipPolicyOutcome::Refused(code) => {
             Err(coded_api_error(StatusCode::CONFLICT, code, code))
         }
     }
+}
+
+/// After a policy write commits, from its receipt: drop the host's cached
+/// policy when it `changed`, and when closed, this pod's live non-member
+/// sockets. Unconditional when closed, so a retry after a failed sweep
+/// converges; harmless to repeat.
+pub(crate) async fn after_commit(
+    state: &AppState,
+    receipt: &Value,
+    changed: bool,
+) -> Result<(), Error> {
+    let target = receipt["community_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .zip(receipt["expected_host"].as_str());
+    let Some((id, host)) = target else {
+        return Err(internal_error("membership policy receipt has no community"));
+    };
+    let community = CommunityId::from_uuid(id);
+    if changed {
+        state.invalidate_community_host(&TenantContext::resolved(community, host));
+    }
+    if receipt["require_relay_membership"].as_bool() == Some(true) {
+        state
+            .disconnect_non_members(community)
+            .await
+            .map_err(unavailable)?;
+    }
+    Ok(())
 }
 
 /// Read a community's stored and effective members-only admission.
@@ -130,7 +197,8 @@ pub async fn community_membership_policy(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, Error> {
-    authorize_operator_request(&state, &slot, &headers, "GET", PATH, raw.as_deref(), None).await?;
+    authorize_service_capable_request(&state, &slot, &headers, "GET", PATH, raw.as_deref(), None)
+        .await?;
     let query: MembershipPolicyQuery =
         serde_urlencoded::from_str(raw.as_deref().unwrap_or_default()).map_err(|_| invalid())?;
     if query.community_id.is_nil()

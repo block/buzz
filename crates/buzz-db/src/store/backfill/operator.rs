@@ -322,6 +322,33 @@ async fn append(
     }
 }
 
+/// Stage the audit row for `outcome` on `conn`, refusing a request ID that
+/// settled concurrently (the transaction is then aborted).
+pub(super) async fn append_outcome<T: Outcome>(
+    conn: &mut PgConnection,
+    request: &OperatorRequest,
+    action: OperatorAction,
+    id: &BackfillId,
+    prior: Option<BackfillState>,
+    outcome: &T,
+) -> Result<()> {
+    let entry = Entry {
+        action,
+        id,
+        outcome: outcome.name(),
+        prior,
+        current: outcome.row(),
+        detail: outcome.detail(),
+    };
+    if append(conn, request, entry).await? {
+        Ok(())
+    } else {
+        Err(DbError::InvalidData(
+            "backfill request ID settled concurrently".to_owned(),
+        ))
+    }
+}
+
 /// Whether `request`'s ID has any audit row yet.
 async fn request_used(conn: &mut PgConnection, request: &OperatorRequest) -> Result<bool> {
     Ok(
@@ -334,7 +361,7 @@ async fn request_used(conn: &mut PgConnection, request: &OperatorRequest) -> Res
 
 /// Take the advisory lock for `request`'s ID until the current transaction
 /// ends.
-async fn lock_request(conn: &mut PgConnection, request: &OperatorRequest) -> Result<()> {
+pub(super) async fn lock_request(conn: &mut PgConnection, request: &OperatorRequest) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("buzz.backfill.request:{}", request.request_id))
         .execute(&mut *conn)
@@ -419,6 +446,26 @@ impl BackfillStore {
         action: OperatorAction,
         id: &BackfillId,
     ) -> Result<Admission<T>> {
+        Ok(match self.admit_open(&mut tx, request, action, id).await? {
+            None => Admission::Proceed(tx),
+            Some(done) => {
+                if matches!(done, Audited::RequestReused(_)) {
+                    tx.commit().await?;
+                }
+                Admission::Done(Box::new(done))
+            }
+        })
+    }
+
+    /// [`Self::admit`] without committing: `None` to proceed, else the
+    /// answer. A refused reuse has its audit row staged on `tx`.
+    pub(super) async fn admit_open<T: Rebuild>(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        request: &OperatorRequest,
+        action: OperatorAction,
+        id: &BackfillId,
+    ) -> Result<Option<Audited<T>>> {
         // The settled row first, then the earliest.
         let owner = sqlx::query(
             "SELECT action, backfill_id, actor_pubkey, outcome, detail FROM backfill_audit \
@@ -426,15 +473,15 @@ impl BackfillStore {
              ORDER BY outcome = 'current_state', seq LIMIT 1",
         )
         .bind(request.request_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         let Some(owner) = owner else {
-            return Ok(Admission::Proceed(tx));
+            return Ok(None);
         };
         let same = owner.try_get::<String, _>("action")? == action.as_str()
             && owner.try_get::<String, _>("backfill_id")? == id.as_str()
             && owner.try_get::<Vec<u8>, _>("actor_pubkey")?.as_slice() == request.actor;
-        let current = read_row(&mut tx, id).await?;
+        let current = read_row(tx, id).await?;
         if !same {
             let entry = Entry {
                 action,
@@ -444,19 +491,17 @@ impl BackfillStore {
                 current: current.as_ref(),
                 detail: None,
             };
-            append(&mut tx, request, entry).await?;
-            tx.commit().await?;
-            return Ok(Admission::Done(Box::new(Audited::RequestReused(
-                current.map(Box::new),
-            ))));
+            append(tx, request, entry).await?;
+            return Ok(Some(Audited::RequestReused(current.map(Box::new))));
         }
         let outcome: String = owner.try_get("outcome")?;
         if outcome == "current_state" {
-            return Ok(Admission::Proceed(tx));
+            return Ok(None);
         }
         let detail = owner.try_get("detail")?;
-        let replayed = T::rebuild(&outcome, detail, current)?;
-        Ok(Admission::Done(Box::new(Audited::Replayed(replayed))))
+        Ok(Some(Audited::Replayed(T::rebuild(
+            &outcome, detail, current,
+        )?)))
     }
 
     /// Audit `outcome` for `request` in `tx` and commit. Without a request (an
