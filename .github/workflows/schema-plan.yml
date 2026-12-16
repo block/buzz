@@ -1,0 +1,76 @@
+name: schema plan
+
+# Plans every change to the declarative schema in schema/ with pg-sprite and
+# shows the plan in the job summary: the SQL that would run, the safer form
+# pg-sprite runs instead where it has one, and what needs a reviewed step of
+# its own. pg-sprite loads the base branch's schema/ into a scratch PostgreSQL
+# 17, the version Buzz's compose files run, so no database or secret is
+# needed, and the check works the same on pull requests from forks.
+#
+# scripts/schema-plan.mjs decides what fails the check (docs/database.md
+# Rule 6, and a run that did not finish) and what only warns (Rule 5 drops,
+# and changes pg-sprite cannot run online yet). Rules 1, 2 and 4 stay with
+# `just migration-lint`.
+
+on:
+  pull_request:
+    paths:
+      - "schema/**"
+      - "bin/pg-sprite"
+      - "bin/.pg-sprite-*.pkg"
+      - "scripts/schema-plan.mjs"
+      - "scripts/schema-plan.test.mjs"
+      - ".github/workflows/schema-plan.yml"
+
+permissions: {}
+
+concurrency:
+  group: schema-plan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Plan schema changes
+    runs-on: ubuntu-latest
+    # A plan of the whole schema takes under a minute; the rest is fetching
+    # tools, which ci-hermit-retry.sh bounds.
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      # The schema this PR changes from. It goes in base/ after the main
+      # checkout, which would otherwise clean it away.
+      - name: Check out the base branch's schema
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          sparse-checkout: schema
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Fetch pg-sprite and Node
+        run: scripts/ci-hermit-retry.sh sh -c './bin/pg-sprite --version && ./bin/node --version'
+      - name: Test the plan review
+        run: ./bin/node --test scripts/schema-plan.test.mjs
+      # pg-sprite downloads its scratch PostgreSQL build on first use and
+      # checks it against the SHA-256 it pins. It exits 0 when every file
+      # planned, 2 when some file was refused, and 1 when the run failed; the
+      # next step reads the exit code with the report.
+      - name: Plan
+        id: plan
+        run: |
+          set +e
+          ./bin/pg-sprite diff \
+            --source-dir base/schema \
+            --target-dir schema \
+            --exclude seeds,schema.sql \
+            --scratch-version 17 \
+            --json > "$RUNNER_TEMP/schema-plan.json"
+          echo "exit=$?" >> "$GITHUB_OUTPUT"
+      - name: Review the plan
+        env:
+          PG_SPRITE_EXIT: ${{ steps.plan.outputs.exit }}
+        run: ./bin/node scripts/schema-plan.mjs "$RUNNER_TEMP/schema-plan.json" "$PG_SPRITE_EXIT"
