@@ -1327,6 +1327,20 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("Admin action recovery worker started");
     }
 
+    // NIP-PL wake delivery from the generic outbox (`push.wake` items). Every pod
+    // drains these items before any pod queues them; writers still queue wakes
+    // in the legacy table, which the delivery worker above drains. Items are
+    // leased in the database, so any number of pods may run this worker.
+    if state.config.push_enabled {
+        if let Some(worker) = buzz_relay::push_runtime::wake_handler::worker(&state) {
+            outbox_workers.push((
+                "push wake worker",
+                tokio::spawn(worker.run(outbox_shutdown.clone())),
+            ));
+            info!("NIP-PL push wake outbox worker started");
+        }
+    }
+
     // NIP-ER due items: each stored reminder queued a `reminder.due` outbox item,
     // and the worker is the only code that claims and publishes a reminder. The
     // scan below queues an item for the pending reminders stored before relays

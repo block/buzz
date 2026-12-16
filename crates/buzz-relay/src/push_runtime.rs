@@ -24,6 +24,8 @@ use crate::{
     state::AppState,
 };
 
+pub mod wake_handler;
+
 // Dropping a SQLx transaction rolls it back; committed claims remain leased
 // until expiry. Dropping HTTP cannot recall requests already accepted by the
 // gateway. Do not acknowledge, delete, or retry a job merely on cancellation.
@@ -577,152 +579,217 @@ async fn delivery_worker_loop(state: &AppState) {
     }
 }
 
+/// Where a claimed wake comes from. Both sources revalidate themselves by the
+/// state they hold; everything after that is shared by [`deliver_wake`].
+enum WakeSource<'a> {
+    /// A claimed row of the legacy `push_wake_outbox` table.
+    Row(&'a buzz_db::push::ClaimedWake),
+    /// A claimed `push.wake` item of the generic outbox.
+    Item {
+        item: &'a buzz_outbox::ClaimedItem,
+        payload: &'a buzz_db::push::WakePayload,
+    },
+}
+
+impl WakeSource<'_> {
+    /// The send-time fence: the claim, lease generation, endpoint and source
+    /// event must all still authorize the wake.
+    async fn revalidate(
+        &self,
+        state: &AppState,
+    ) -> buzz_db::Result<buzz_db::push::RevalidateWakeOutcome> {
+        match self {
+            Self::Row(wake) => {
+                state
+                    .db
+                    .revalidate_push_wake(Scope::Community(wake.community), wake.id, wake.claim_id)
+                    .await
+            }
+            Self::Item { item, payload } => {
+                state
+                    .db
+                    .revalidate_push_wake_item(
+                        Scope::channel_or_home(item.community, item.channel_id),
+                        item,
+                        payload,
+                    )
+                    .await
+            }
+        }
+    }
+}
+
+/// How one delivery attempt ended, before a queue records it. `&'static str`
+/// labels are the `outcome` of `buzz_push_deliveries_total`.
+enum Disposition {
+    /// Delivered, or a replay of a request the gateway already finished.
+    Done(&'static str),
+    /// Try again after `delay`; the queue fails the wake once its attempts
+    /// are used.
+    Retry {
+        delay: Duration,
+        reason: &'static str,
+    },
+    /// The wake can never be delivered.
+    Fail(&'static str),
+    /// The attempt reached no conclusion. The wake is claimed again, so it
+    /// takes the queue's own retry path.
+    Unfinished { label: &'static str, error: String },
+}
+
+/// A wake outlives its usefulness after this long, so no retry waits longer.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(EVENT_USEFUL_SECS as u64);
+
+/// `base_secs` doubled for each earlier attempt, up to 64 times, at most
+/// [`MAX_RETRY_DELAY`].
+fn retry_delay(attempt: i32, base_secs: i64) -> Duration {
+    let secs = base_secs.saturating_mul(1_i64 << (attempt - 1).clamp(0, 6));
+    Duration::from_secs(u64::try_from(secs).unwrap_or(0)).min(MAX_RETRY_DELAY)
+}
+
+/// Deliver one wake of the legacy `push_wake_outbox` table.
 async fn deliver_one(
     state: &AppState,
     http: &reqwest::Client,
     claimed: buzz_db::push::ClaimedWake,
 ) {
-    let outcome = match state
-        .db
-        .revalidate_push_wake(
-            Scope::Community(claimed.community),
-            claimed.id,
-            claimed.claim_id,
-        )
-        .await
-    {
-        Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
-        Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
+    let disposition = deliver_wake(state, http, &WakeSource::Row(&claimed)).await;
+    let scope = Scope::Community(claimed.community);
+    let label = match disposition {
+        Disposition::Done(label) => {
             let _ = state
                 .db
-                .fail_push_wake(
-                    Scope::Community(claimed.community),
-                    claimed.id,
-                    claimed.claim_id,
-                )
+                .complete_push_wake(scope, claimed.id, claimed.claim_id)
                 .await;
-            record_delivery("suppressed");
-            return;
+            label
+        }
+        Disposition::Fail(label) => {
+            let _ = state
+                .db
+                .fail_push_wake(scope, claimed.id, claimed.claim_id)
+                .await;
+            label
+        }
+        Disposition::Retry { .. } if claimed.attempt >= MAX_ATTEMPTS => {
+            let _ = state
+                .db
+                .fail_push_wake(scope, claimed.id, claimed.claim_id)
+                .await;
+            "exhausted"
+        }
+        Disposition::Retry { delay, .. } => {
+            let next = TimeDelta::from_std(delay).map_or(Utc::now(), |delay| Utc::now() + delay);
+            let _ = state
+                .db
+                .retry_push_wake(scope, claimed.id, claimed.claim_id, next)
+                .await;
+            "retry"
+        }
+        // The claim's lease runs out and the row is claimed again.
+        Disposition::Unfinished { label, .. } => label,
+    };
+    record_delivery(label);
+}
+
+/// Revalidate, authorize and send one claimed wake to the gateway, and say
+/// how it ended. The caller records that in its queue.
+async fn deliver_wake(
+    state: &AppState,
+    http: &reqwest::Client,
+    source: &WakeSource<'_>,
+) -> Disposition {
+    let wake = match source.revalidate(state).await {
+        Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
+        Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
+            return Disposition::Fail("suppressed")
         }
         Err(e) => {
-            warn!(wake=%claimed.id, "push revalidation failed: {e}");
-            record_delivery("worker_error");
-            return;
+            warn!("push revalidation failed: {e}");
+            return Disposition::Unfinished {
+                label: "worker_error",
+                error: e.to_string(),
+            };
         }
     };
-    if outcome.attempt == 1 {
+    if wake.attempt == 1 {
         let wake_queue_seconds = Utc::now()
-            .signed_duration_since(outcome.queued_at)
+            .signed_duration_since(wake.queued_at)
             .num_milliseconds()
             .max(0) as f64
             / 1_000.0;
         metrics::histogram!("buzz_push_wake_queue_seconds").record(wake_queue_seconds);
     }
-    match wake_authorized(state, &outcome).await {
+    match wake_authorized(state, &wake).await {
         Ok(true) => {}
-        Ok(false) => {
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                )
-                .await;
-            record_delivery("suppressed");
-            return;
-        }
+        Ok(false) => return Disposition::Fail("suppressed"),
         Err(e) => {
-            warn!(wake=%outcome.id, "push membership revalidation failed: {e}");
-            let _ = state
-                .db
-                .retry_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                    Utc::now() + TimeDelta::seconds(2),
-                )
-                .await;
-            record_delivery("retry");
-            return;
+            warn!(wake=%wake.id, "push membership revalidation failed: {e}");
+            return Disposition::Retry {
+                delay: retry_delay(wake.attempt, 2),
+                reason: "membership revalidation failed",
+            };
         }
     }
     // Membership I/O above can race lease replacement. Re-run the generation
     // fence as the final database operation before transport.
-    let outcome = match state
-        .db
-        .revalidate_push_wake(
-            Scope::Community(outcome.community),
-            outcome.id,
-            outcome.claim_id,
-        )
-        .await
-    {
+    let wake = match source.revalidate(state).await {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
         Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                )
-                .await;
-            record_delivery("suppressed");
-            return;
+            return Disposition::Fail("suppressed")
         }
         Err(e) => {
-            warn!(wake=%outcome.id, "final push revalidation failed: {e}");
-            record_delivery("worker_error");
-            return;
+            warn!(wake=%wake.id, "final push revalidation failed: {e}");
+            return Disposition::Unfinished {
+                label: "worker_error",
+                error: e.to_string(),
+            };
         }
     };
     let serving_write = match buzz_deletion::acquire_serving_write(
         &state.db,
-        outcome.community,
+        wake.community,
         "push_delivery",
     )
     .await
     {
         Ok(guard) => guard,
         Err(error) => {
-            warn!(wake=%outcome.id, %error, "push delivery suppressed by community deletion fence");
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                )
-                .await;
-            record_delivery("suppressed");
-            return;
+            warn!(wake=%wake.id, %error, "push delivery suppressed by community deletion fence");
+            return Disposition::Fail("suppressed");
         }
     };
     let Some(url) = state.config.push_gateway_delivery_url.as_ref() else {
-        record_delivery("configuration_error");
-        return;
+        return Disposition::Unfinished {
+            label: "configuration_error",
+            error: "push gateway delivery URL is not configured".into(),
+        };
     };
-    let body = match delivery_body(&outcome.endpoint_grant, outcome.id, outcome.expires_at) {
+    let body = match delivery_body(&wake.endpoint_grant, wake.id, wake.expires_at) {
         Ok(body) => body,
         Err(error) => {
-            warn!(wake=%outcome.id, %error, "push delivery body encoding failed");
-            record_delivery("worker_error");
-            return;
+            warn!(wake=%wake.id, %error, "push delivery body encoding failed");
+            return Disposition::Unfinished {
+                label: "worker_error",
+                error: error.to_string(),
+            };
         }
     };
     let auth = match nip98_header(&state.relay_keypair, url.as_str(), &body) {
         Ok(auth) => auth,
         Err(e) => {
-            warn!(wake=%outcome.id, "push auth failed: {e}");
-            record_delivery("worker_error");
-            return;
+            warn!(wake=%wake.id, "push auth failed: {e}");
+            return Disposition::Unfinished {
+                label: "worker_error",
+                error: e.to_string(),
+            };
         }
     };
     if let Err(error) = serving_write.verify().await {
-        warn!(wake=%outcome.id, %error, "push serving lease lost before delivery");
-        record_delivery("suppressed");
-        return;
+        warn!(wake=%wake.id, %error, "push serving lease lost before delivery");
+        return Disposition::Unfinished {
+            label: "suppressed",
+            error: error.to_string(),
+        };
     }
     metrics::counter!("buzz_push_gateway_requests_total").increment(1);
     let gateway_started = Instant::now();
@@ -734,35 +801,17 @@ async fn deliver_one(
     let response = match protected {
         Ok(response) => response,
         Err(error) => {
-            warn!(wake=%outcome.id, %error, "push serving lease lost during delivery");
-            record_delivery("suppressed");
-            return;
+            warn!(wake=%wake.id, %error, "push serving lease lost during delivery");
+            return Disposition::Unfinished {
+                label: "suppressed",
+                error: error.to_string(),
+            };
         }
     };
-    match response {
+    let disposition = match response {
         Ok(r) if r.status().is_success() => match r.json::<DeliveryResponse>().await {
-            Ok(DeliveryResponse::Accepted) => {
-                let _ = state
-                    .db
-                    .complete_push_wake(
-                        Scope::Community(outcome.community),
-                        outcome.id,
-                        outcome.claim_id,
-                    )
-                    .await;
-                record_delivery("accepted");
-            }
-            _ => {
-                let _ = state
-                    .db
-                    .fail_push_wake(
-                        Scope::Community(outcome.community),
-                        outcome.id,
-                        outcome.claim_id,
-                    )
-                    .await;
-                record_delivery("failed");
-            }
+            Ok(DeliveryResponse::Accepted) => Disposition::Done("accepted"),
+            _ => Disposition::Fail("failed"),
         },
         Ok(r) if r.status() == reqwest::StatusCode::GONE => {
             match r.json::<DeliveryResponse>().await {
@@ -770,30 +819,22 @@ async fn deliver_one(
                     generation,
                     invalid_at,
                 }) => {
-                    if generation == outcome.lease_generation {
-                        if let Ok(scope) = author_scope(outcome.community, &outcome.author) {
+                    if generation == wake.lease_generation {
+                        if let Ok(scope) = author_scope(wake.community, &wake.author) {
                             let _ = state
                                 .db
-                                .disable_push_endpoint(scope, &outcome.installation_id, generation)
+                                .disable_push_endpoint(scope, &wake.installation_id, generation)
                                 .await;
                         }
                     }
-                    warn!(wake=%outcome.id, ?invalid_at, "push endpoint permanently invalid");
+                    warn!(wake=%wake.id, ?invalid_at, "push endpoint permanently invalid");
                 }
-                _ => warn!(wake=%outcome.id, "invalid closed-protocol 410 response"),
+                _ => warn!(wake=%wake.id, "invalid closed-protocol 410 response"),
             }
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                )
-                .await;
-            record_delivery("invalid_endpoint");
+            Disposition::Fail("invalid_endpoint")
         }
         Ok(r) if r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
-            let delay = match r.json::<DeliveryResponse>().await {
+            let seconds = match r.json::<DeliveryResponse>().await {
                 Ok(DeliveryResponse::Retry {
                     retry_after_seconds,
                 }) => retry_after_seconds
@@ -801,45 +842,33 @@ async fn deliver_one(
                     .unwrap_or(2),
                 _ => 2,
             };
-            record_delivery(retry_or_fail(state, &outcome, delay).await);
+            Disposition::Retry {
+                delay: retry_delay(wake.attempt, seconds),
+                reason: "gateway unavailable",
+            }
         }
-        Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-            record_delivery(retry_or_fail(state, &outcome, 2).await);
-        }
+        Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => Disposition::Retry {
+            delay: retry_delay(wake.attempt, 2),
+            reason: "gateway rate limited",
+        },
         // A timed-out terminal attempt burns the stable request id. Its replay
         // is indistinguishable from another invalid-grant 404, but sending a
         // fresh id would double-deliver and defeat the gateway replay fence.
         // A gateway that is still sending the timed-out attempt answers 503
         // retry instead, so a 404 here means that attempt already finished.
-        Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND && outcome.attempt > 1 => {
-            let _ = state
-                .db
-                .complete_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                )
-                .await;
-            record_delivery("replay_terminal");
+        Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND && wake.attempt > 1 => {
+            Disposition::Done("replay_terminal")
         }
-        Err(e) if e.is_timeout() || e.is_connect() => {
-            record_delivery(retry_or_fail(state, &outcome, 2).await);
-        }
-        _ => {
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                )
-                .await;
-            record_delivery("failed");
-        }
-    }
+        Err(e) if e.is_timeout() || e.is_connect() => Disposition::Retry {
+            delay: retry_delay(wake.attempt, 2),
+            reason: "gateway unreachable",
+        },
+        _ => Disposition::Fail("failed"),
+    };
     if let Err(error) = serving_write.finish().await {
-        warn!(wake=%outcome.id, %error, "failed to release community serving lease after push delivery");
+        warn!(wake=%wake.id, %error, "failed to release community serving lease after push delivery");
     }
+    disposition
 }
 
 fn delivery_body(
@@ -878,32 +907,6 @@ fn author_scope(community: buzz_core::CommunityId, author: &[u8]) -> buzz_db::Re
 
 fn record_delivery(outcome: &'static str) {
     metrics::counter!("buzz_push_deliveries_total", "outcome" => outcome).increment(1);
-}
-
-async fn retry_or_fail(
-    state: &AppState,
-    wake: &buzz_db::push::ClaimedWake,
-    delay: i64,
-) -> &'static str {
-    if wake.attempt >= MAX_ATTEMPTS {
-        let _ = state
-            .db
-            .fail_push_wake(Scope::Community(wake.community), wake.id, wake.claim_id)
-            .await;
-        "exhausted"
-    } else {
-        let secs = delay * (1_i64 << (wake.attempt - 1).clamp(0, 6));
-        let _ = state
-            .db
-            .retry_push_wake(
-                Scope::Community(wake.community),
-                wake.id,
-                wake.claim_id,
-                Utc::now() + TimeDelta::seconds(secs),
-            )
-            .await;
-        "retry"
-    }
 }
 
 fn class_rank(_: &str) -> u8 {
@@ -1287,6 +1290,10 @@ mod tests {
 #[cfg(test)]
 #[path = "push_runtime/delivery_postgres_tests.rs"]
 mod delivery_postgres_tests;
+
+#[cfg(test)]
+#[path = "push_runtime/wake_handler_postgres_tests.rs"]
+mod wake_handler_postgres_tests;
 
 #[cfg(test)]
 mod shutdown_tests {
