@@ -172,13 +172,28 @@ mod postgres_tests {
         assert!(!joined(&reply), "removed audio: {reply}");
         server.abort();
 
-        let trace: Vec<FiStep> = tracer
+        let jsonl: String = tracer
             .0
             .lock()
             .unwrap()
             .iter()
-            .map(|step| serde_json::from_str(&serde_json::to_string(step).unwrap()).unwrap())
+            .map(|step| serde_json::to_string(step).expect("serialize FI step") + "\n")
             .collect();
+        println!("\n{jsonl}");
+        let trace: Vec<FiStep> = jsonl
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("decode FI step"))
+            .collect();
+        // These sockets authenticate serially. A removal may intervene.
+        let mut pending = None;
+        for step in &trace {
+            match &step.action {
+                FiAction::Verified { session, .. } => assert!(pending.replace(session).is_none()),
+                FiAction::Admit { session, .. } => assert_eq!(pending.take(), Some(session)),
+                _ => {}
+            }
+        }
+        assert!(pending.is_none());
         let community = format!("https://{}", f.host());
         let verified = |transport| Expect {
             kind: "verified",
