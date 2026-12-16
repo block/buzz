@@ -84,7 +84,6 @@ pub(super) async fn event_rows(
         .await?;
     }
     // Wake items of the generic outbox name the event in their payload.
-    // scope-lint: manual: selects WHERE community_id=$1
     rows(
         conn,
         output,
