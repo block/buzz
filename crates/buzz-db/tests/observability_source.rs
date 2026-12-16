@@ -236,7 +236,7 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
 
     let thread = include_str!("../src/store/thread.rs");
     let thread_metadata = thread
-        .split_once("pub async fn get_thread_metadata_by_event(")
+        .split_once("pub(crate) async fn get_thread_metadata_by_event(")
         .expect("thread store must expose metadata lookup")
         .1
         .split_once("// -- Db API")
