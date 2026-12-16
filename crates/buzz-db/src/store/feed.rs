@@ -994,7 +994,7 @@ mod postgres_tests {
             ("new_nil", Some(Uuid::nil()), new),
             ("new_hidden", Some(hidden), new),
         ] {
-            store_feed_event_at(
+            let event = store_feed_event_at(
                 &pool,
                 community,
                 KIND_STREAM_MESSAGE,
@@ -1004,7 +1004,34 @@ mod postgres_tests {
                 Some(at),
             )
             .await;
+            if channel.is_none() {
+                // The insert path stores "no channel" as the nil UUID. Make
+                // these two rows the SQL NULL encoding, so the test reads both.
+                for sql in [
+                    "UPDATE events SET channel_id = NULL \
+                     WHERE community_id = $1 AND id = $2",
+                    "UPDATE event_mentions SET channel_id = NULL \
+                     WHERE community_id = $1 AND event_id = $2",
+                ] {
+                    let updated = sqlx::query(sql)
+                        .bind(community.as_uuid())
+                        .bind(event.id.as_bytes().as_slice())
+                        .execute(&pool)
+                        .await
+                        .expect("store the channel as SQL NULL")
+                        .rows_affected();
+                    assert_eq!(updated, 1, "{name}: {sql}");
+                }
+            }
         }
+        let null_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events WHERE community_id = $1 AND channel_id IS NULL",
+        )
+        .bind(community.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .expect("count NULL-channel events");
+        assert_eq!(null_rows, 2, "the fixture must hold both encodings");
         let contents = |rows: Vec<StoredEvent>| {
             let mut contents: Vec<String> = rows.into_iter().map(|row| row.event.content).collect();
             contents.sort_unstable();
@@ -1031,6 +1058,19 @@ mod postgres_tests {
             .await
             .expect("mentions with a channel");
         assert_eq!(contents(rows), ["new_hidden", "new_nil", "new_null"]);
+
+        // The activity feed reads the same two encodings.
+        let rows = query_activity(&pool, community, &[], None, 50)
+            .await
+            .expect("activity, no channels");
+        assert_eq!(
+            contents(rows),
+            ["new_nil", "new_null", "old_nil", "old_null"]
+        );
+        let rows = query_activity(&pool, community, &[], Some(floor), 50)
+            .await
+            .expect("activity, no channels, floor");
+        assert_eq!(contents(rows), ["new_nil", "new_null"]);
     }
 
     /// A NULL floor must read old rows through the `COALESCE` form, and a set
