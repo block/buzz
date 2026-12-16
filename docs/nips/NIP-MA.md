@@ -204,15 +204,17 @@ modes) follows the list.
 Nothing else changes membership in these channels. The relay doesn't
 auto-join anyone into one (a default channel can't have a membership
 authority, and a 9002 that would make one a default is rejected), and
-moderation can't remove someone from the channel. The community's bans and
-admission rules decide who can connect to the relay at all, which is a
-different question from who's in the channel. Someone on the list whom the
-community has banned is still on the list; they just can't connect. A relay
-MUST refuse any moderation action that would remove a channel member
-directly (for example, a kick from report resolution) for these channels,
-and MUST NOT turn it into a community ban on its own. Removing someone from
-the channel goes through the authority. A community ban is its own action,
-taken by whoever is allowed to ban.
+moderation can't remove someone from the channel directly. The
+community's bans and admission rules decide who can connect to the relay at
+all, which is a different question from who's in the channel. Someone on the
+list whom the community has banned is still on the list; they just can't
+connect. A relay MUST refuse any moderation action that would remove a
+channel member directly (for example, a kick from report resolution) for
+these channels, and MUST NOT turn it into a community ban on its own.
+Removing someone from the channel goes through the authority: a community
+moderator who wants someone out sends a kind:9001, which the relay stores
+as a request like any other (see [Requests](#requests)). A community ban is
+its own action, taken by whoever is allowed to ban.
 
 Until the authority publishes its first list, a channel created with one
 has no members. An upgraded channel starts from the list that upgraded it.
@@ -274,23 +276,31 @@ them**.
 
 The relay applies the checks it would apply to the same event in any
 channel (for example, `admin_adds` still limits who can send a kind:9000),
-and rejects a request that fails them. Unlike other channels, a kind:9000
-or kind:9001 that names several people is rejected whole if the checks
-refuse any one of them. Each person is checked against the current list;
-earlier people in the same request don't count as added. So a stored
-request's targets are exactly the people it names: every `p` in a
-kind:9000 or kind:9001 is a target, including a kind:9001, which elsewhere
-acts only on its first `p`. A request that would change nothing gets the
-same `OK` it gets in any channel and isn't stored: a kind:9021 from
-someone already on the list at any role (a `writer` too, as elsewhere), a
-kind:9000 whose targets are all already listed at the role it asks for, or
-a kind:9001 or kind:9022 whose targets are all already off it. In
-particular, a private channel still takes no kind:9021, so the way into a
-private authority channel is a kind:9000 from a member, or the authority
+and rejects a request that fails them. One addition: a community moderator,
+meaning a key the relay would let resolve reports in the community, may
+send a kind:9001 in these channels even without a role in the channel, so a
+moderator acting on a report can ask the authority to remove someone. The
+relay skips the role checks for a moderator's kind:9001, even when the
+moderator also has a role in the channel, since the authority decides
+anyway, so it can name an owner or admin too. It's stored and decided like
+any other kind:9001, and the moderator can read its own request and the
+decision even in a private channel it can't otherwise read. Unlike other
+channels, a kind:9000 or kind:9001 that names several people is rejected
+whole if the checks refuse any one of them. Each person is checked against
+the current list; earlier people in the same request don't count as added.
+So a stored request's targets are exactly the people it names: every `p` in
+a kind:9000 or kind:9001 is a target, including a kind:9001, which
+elsewhere acts only on its first `p`. A request that would change nothing
+gets the same `OK` it gets in any channel and isn't stored: a kind:9021
+from someone already on the list at any role (a `writer` too, as
+elsewhere), a kind:9000 whose targets are all already listed at the role it
+asks for, or a kind:9001 or kind:9022 whose targets are all already off it.
+In particular, a private channel still takes no kind:9021, so the way into
+a private authority channel is a kind:9000 from a member, or the authority
 adding someone on its own. A request that passes is stored, and the relay
-answers `OK` true with a message that starts with `pending:`. A client
-MUST read that as "stored", not "applied". A relay MAY cap how many
-pending requests one key has in a channel, counting all four request kinds
+answers `OK` true with a message that starts with `pending:`. A client MUST
+read that as "stored", not "applied". A relay MAY cap how many pending
+requests one key has in a channel, counting all four request kinds
 together, and reject more with `rate-limited:`.
 
 A role in a kind:9000 is what the requester asked for. The role the person
